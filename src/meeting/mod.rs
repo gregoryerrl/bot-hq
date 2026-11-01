@@ -66,11 +66,23 @@ impl MeetingInner {
 pub struct MeetingRegistry {
     data_dir: PathBuf,
     slots: std::sync::Mutex<HashMap<String, Arc<MeetingSlot>>>,
+    /// How long a hold change waits for a live ring (tests shorten it).
+    delivery_timeout: std::time::Duration,
 }
 
 impl MeetingRegistry {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir, slots: std::sync::Mutex::new(HashMap::new()) }
+        Self {
+            data_dir,
+            slots: std::sync::Mutex::new(HashMap::new()),
+            delivery_timeout: crate::signaling::WORK_HOLD_DELIVERY_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_delivery_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.delivery_timeout = timeout;
+        self
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -98,31 +110,65 @@ impl MeetingRegistry {
         Ok(inner.hold_view())
     }
 
-    /// Turn the work hold on or off, write-through. On error nothing changed:
-    /// neither the file, the in-memory state nor (the caller's job, after
-    /// this returns) the ring.
+    /// Turn the work hold on or off, write-through, WITHOUT telling a live
+    /// session (tests and the store's own seam). The app uses
+    /// [`set_hold_live`](Self::set_hold_live).
     pub async fn set_hold(&self, session_id: &str, on: bool, by: &str) -> Result<HoldView> {
         let slot = self.slot(session_id)?;
         let mut inner = slot.inner.lock().await;
-        let mut next = inner.state.clone();
-        next.version = store::STATE_VERSION;
-        if on {
-            if !next.hold.active || next.hold.since.is_none() {
-                next.hold.since = Some(crate::storage::now_utc());
-            }
-            next.hold.active = true;
-            next.hold.by = Some(by.to_string());
-        } else {
-            next.hold = store::HoldState::default();
-        }
-        if inner.state_error.is_some() {
-            keep_unreadable_copy(&self.data_dir, session_id);
-        }
-        store::save(&self.data_dir, session_id, &next)?;
-        inner.state = next;
-        inner.state_error = None;
-        Ok(inner.hold_view())
+        write_hold(&self.data_dir, session_id, &mut inner, on, by)
     }
+
+    /// The hold change end to end, under ONE lock (EYES-2 b211990a): persist,
+    /// then apply to the live session (tracker latch, ring command, deferred
+    /// temporary halt). Holding the session's meeting lock across the
+    /// publication means two changes reach the tracker and the ring in the
+    /// order they were written — a stale release cannot land after a newer
+    /// hold. On a write error nothing is published. The delivery says whether
+    /// the ring took the command; the caller reports anything but delivered.
+    pub async fn set_hold_live(
+        &self,
+        bridge: &Arc<crate::signaling::SignalingBridge>,
+        session_id: &str,
+        on: bool,
+        by: &str,
+    ) -> Result<(HoldView, crate::signaling::WorkHoldDelivery)> {
+        let slot = self.slot(session_id)?;
+        let mut inner = slot.inner.lock().await;
+        let view = write_hold(&self.data_dir, session_id, &mut inner, on, by)?;
+        let delivery = bridge.set_work_hold_within(session_id, on, self.delivery_timeout).await;
+        drop(inner);
+        Ok((view, delivery))
+    }
+}
+
+/// Persist a hold change into `inner` (the caller holds the slot lock). On a
+/// write error neither the file nor `inner` changed.
+fn write_hold(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    inner: &mut MeetingInner,
+    on: bool,
+    by: &str,
+) -> Result<HoldView> {
+    let mut next = inner.state.clone();
+    next.version = store::STATE_VERSION;
+    if on {
+        if !next.hold.active || next.hold.since.is_none() {
+            next.hold.since = Some(crate::storage::now_utc());
+        }
+        next.hold.active = true;
+        next.hold.by = Some(by.to_string());
+    } else {
+        next.hold = store::HoldState::default();
+    }
+    if inner.state_error.is_some() {
+        keep_unreadable_copy(data_dir, session_id);
+    }
+    store::save(data_dir, session_id, &next)?;
+    inner.state = next;
+    inner.state_error = None;
+    Ok(inner.hold_view())
 }
 
 /// Before the first write over a state file that could not be read, copy the
@@ -192,6 +238,77 @@ mod tests {
         std::fs::write(&mdir, b"not a dir").unwrap();
         assert!(reg.set_hold("s-3", false, "user").await.is_err());
         assert!(reg.hold_view("s-3").await.unwrap().active, "memory still says held");
+    }
+
+    fn live_session(bridge: &Arc<crate::signaling::SignalingBridge>) -> Arc<crate::core::ActivityTracker> {
+        crate::core::ActivityTracker::new(
+            "s-live",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone(bridge),
+            vec!["hands".into()],
+        )
+    }
+
+    /// EYES-2 b211990a: the whole change — file, tracker, ring command — runs
+    /// under the session's meeting lock, so concurrent Start/Resume calls
+    /// publish in the order they were written: at the end the tracker, the
+    /// registry, the disk AND the last command the ring received all agree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hold_changes_reach_the_tracker_and_ring_in_write_order() {
+        use crate::core::sequencer::SequencerCommand;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = crate::signaling::SignalingBridge::new();
+        let tracker = live_session(&bridge);
+        bridge.register_session_activity("s-live".into(), Arc::downgrade(&tracker)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        bridge.register_session_sequencer("s-live".into(), tx).await;
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let (reg, bridge) = (Arc::clone(&reg), Arc::clone(&bridge));
+            tasks.push(tokio::spawn(async move {
+                reg.set_hold_live(&bridge, "s-live", i % 3 != 0, "user").await.unwrap().1
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), crate::signaling::WorkHoldDelivery::Delivered);
+        }
+        let mut last = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let SequencerCommand::WorkHold { on } = cmd { last = Some(on); }
+        }
+        let memory = reg.hold_view("s-live").await.unwrap().active;
+        assert_eq!(store::hold_seed(dir.path(), "s-live").held(), memory, "disk");
+        assert_eq!(tracker.is_work_held(), memory, "tracker");
+        assert_eq!(last, Some(memory), "the ring's last command");
+    }
+
+    /// A ring that cannot take the command does not lose the hold state: the
+    /// tracker (authoritative) carries it, and the caller is told — a full
+    /// channel times out, a closed one reports closed, no ring reports none.
+    #[tokio::test]
+    async fn an_undelivered_hold_change_is_reported_and_the_tracker_still_carries_it() {
+        use crate::signaling::WorkHoldDelivery as D;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = crate::signaling::SignalingBridge::new();
+        let tracker = live_session(&bridge);
+        bridge.register_session_activity("s-live".into(), Arc::downgrade(&tracker)).await;
+        let reg = MeetingRegistry::new(dir.path().to_path_buf()).with_delivery_timeout(std::time::Duration::from_millis(50));
+        assert_eq!(reg.set_hold_live(&bridge, "s-live", true, "user").await.unwrap().1, D::NoRing);
+        assert!(tracker.is_work_held());
+        // A full channel: one slot, already taken, nobody reading.
+        let (tx, _rx_full) = tokio::sync::mpsc::channel(1);
+        tx.try_send(crate::core::sequencer::SequencerCommand::Pause).unwrap();
+        bridge.register_session_sequencer("s-live".into(), tx).await;
+        assert_eq!(reg.set_hold_live(&bridge, "s-live", false, "user").await.unwrap().1, D::TimedOut);
+        assert!(!tracker.is_work_held(), "the release applies through the tracker");
+        assert!(!store::hold_seed(dir.path(), "s-live").held(), "and on disk");
+        // A closed channel: the ring is ending.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(rx);
+        bridge.register_session_sequencer("s-live".into(), tx).await;
+        assert_eq!(reg.set_hold_live(&bridge, "s-live", true, "user").await.unwrap().1, D::Closed);
+        assert!(tracker.is_work_held());
     }
 
     /// Concurrent writers are serialized: N toggles from N tasks leave the file

@@ -996,12 +996,13 @@ impl AppState {
 
     /// The meeting work hold (B(a), plan of s-fcf14763). Written to the
     /// meeting state file FIRST, then applied to the live session (the
-    /// tracker latch, then the ring) and announced. `on = false` is Resume
-    /// work, the only release. A failed write changes nothing and returns
-    /// the error, so the UI never shows a hold the disk does not record.
-    pub async fn set_work_hold(&self, session_id: &str, on: bool) -> Result<crate::meeting::HoldView> {
-        let view = self.meetings.set_hold(session_id, on, "user").await?;
-        self.bridge.set_work_hold(session_id, on).await;
+    /// tracker latch, then the ring) under the session's meeting lock, and
+    /// announced. `on = false` is Resume work, the only release. A failed
+    /// write changes nothing and returns the error, so the UI never shows a
+    /// hold the disk does not record; the delivery says whether the ring took
+    /// the command.
+    pub async fn set_work_hold(&self, session_id: &str, on: bool) -> Result<(crate::meeting::HoldView, crate::signaling::WorkHoldDelivery)> {
+        let (view, delivery) = self.meetings.set_hold_live(&self.bridge, session_id, on, "user").await?;
         if let Some(app) = self.app_handle.get() {
             use tauri::Emitter;
             let _ = app.emit(
@@ -1012,7 +1013,7 @@ impl AppState {
                 },
             );
         }
-        Ok(view)
+        Ok((view, delivery))
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<()> {

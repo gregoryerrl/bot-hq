@@ -58,6 +58,23 @@ describe("WorkHoldBanner", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(/could not be read — work is held/);
   });
 
+  it("keeps a warning visible when the session did not take the resume in time", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "meeting_hold_get") return Promise.resolve(view());
+      if (cmd === "meeting_hold_set")
+        return Promise.resolve({ ...view({ active: false, since: null }), warning: "send a message to continue" });
+      return Promise.resolve(null);
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <WorkHoldBanner sessionId="s1" busyLabels={[]} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Resume work" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("send a message to continue");
+  });
+
   it("Resume work is the release: it asks the backend to turn the hold off", async () => {
     renderBanner(view());
     fireEvent.click(await screen.findByRole("button", { name: "Resume work" }));

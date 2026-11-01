@@ -13,6 +13,8 @@ export interface MeetingHoldView {
   busy: string[];
   /** An approved gated command is still running; a hold cannot stop it. */
   running_gate: boolean;
+  /** Set on a change the live session did not acknowledge in time. */
+  warning?: string | null;
 }
 
 /**
@@ -45,14 +47,24 @@ export function WorkHoldBanner({
   );
   const [resuming, setResuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A resume the session did not acknowledge in time: the hold is off, so the
+  // banner would vanish with the one thing the user needs to know.
+  const [notice, setNotice] = useState<string | null>(null);
 
-  if (!data?.hold?.active) return null;
+  if (!data?.hold?.active) {
+    return notice ? (
+      <div role="alert" className="border-b border-outline-variant bg-surface-container-low px-3 py-2 font-code-sm text-code-sm text-error">
+        {notice}
+      </div>
+    ) : null;
+  }
   const busy = busyLabels;
   const resume = async () => {
     setResuming(true);
     setError(null);
     try {
       const next = await invoke<MeetingHoldView>("meeting_hold_set", { sessionId, on: false });
+      setNotice(next.warning ?? null);
       queryClient.setQueryData(queryKey, next);
     } catch (err) {
       setError(errorMessage(err));

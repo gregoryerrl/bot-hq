@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 pub const STATE_VERSION: u32 = 1;
 
 /// Whether the session's work is held for a meeting, since when, and by whom.
+/// `active` is REQUIRED on read (no serde default): a present record that does
+/// not say whether work is held is evidence of nothing, so it is Unreadable —
+/// held — rather than a silent release (EYES-2 baad56d3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldState {
     pub active: bool,
@@ -49,7 +52,7 @@ pub struct MeetingState {
     /// When the latest meeting started (RFC 3339 UTC).
     #[serde(default)]
     pub last_started_at: Option<String>,
-    #[serde(default)]
+    /// Required on read, like `HoldState::active`: the writer always emits it.
     pub hold: HoldState,
 }
 
@@ -242,8 +245,18 @@ mod tests {
         assert!(matches!(load(dir.path(), "s-2"), Loaded::Unreadable(_)));
         let seed = hold_seed(dir.path(), "s-2");
         assert!(seed.held(), "corrupt state must hold: {seed:?}");
-        std::fs::write(&path, br#"{"version":99,"meeting_no":1}"#).unwrap();
+        std::fs::write(&path, br#"{"version":99,"meeting_no":1,"hold":{"active":false}}"#).unwrap();
         assert!(matches!(hold_seed(dir.path(), "s-2"), HoldSeed::Unreadable(why) if why.contains("version 99")));
+        // A present record that does not say whether work is held is not a
+        // release (EYES-2 baad56d3): a missing hold, a missing `active` and a
+        // wrong-typed hold all hold.
+        for partial in [r#"{"version":1}"#, r#"{"version":1,"hold":{}}"#, r#"{"version":1,"hold":{"since":null}}"#,
+                        r#"{"version":1,"hold":true}"#, r#"{"version":1,"hold":{"active":"no"}}"#] {
+            std::fs::write(&path, partial).unwrap();
+            assert!(matches!(hold_seed(dir.path(), "s-2"), HoldSeed::Unreadable(_)), "{partial}");
+        }
+        std::fs::write(&path, br#"{"version":1,"hold":{"active":false}}"#).unwrap();
+        assert_eq!(hold_seed(dir.path(), "s-2"), HoldSeed::NotHeld, "a complete record that says not held is not held");
         // A directory where the file should be is unreadable, not missing.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

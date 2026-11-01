@@ -47,7 +47,7 @@ mod webview_js;
 
 pub use bridge::{
     gate_age_secs, is_scheduled, GateDecision, PendingChoice, ResolveOutcome, SignalingBridge, SignalingEvent,
-    RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS,
+    WorkHoldDelivery, RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS, WORK_HOLD_DELIVERY_TIMEOUT,
 };
 
 /// MCP server keys bot-hq strips from a spawned agent's forwarded

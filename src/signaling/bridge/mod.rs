@@ -1474,30 +1474,40 @@ impl SignalingBridge {
 
     /// Apply the meeting work hold to a live session (B(a), plan of
     /// s-fcf14763). The caller has ALREADY written it to the meeting state
-    /// file. Order matters: the tracker latch first (the ring's predicates
-    /// read it), then the ring's `WorkHold` (its fast path: halt when idle, or
-    /// serve what waited), then — on release only — a temporary halt that
-    /// expired during the hold is re-armed, so a past wake instant fires now.
-    /// A session with no live ring has nothing to tell; its ring seeds the
-    /// hold from the file when it starts.
-    pub async fn set_work_hold(self: &Arc<Self>, session_id: &str, on: bool) {
+    /// file and holds the session's meeting lock across this call
+    /// (`MeetingRegistry::set_hold_live`), so two changes publish in the order
+    /// they were persisted (EYES-2 b211990a). Order inside: the tracker latch
+    /// first — it is AUTHORITATIVE for the ring's predicates whenever it
+    /// exists, so a release the ring never hears cannot strand a hidden hold —
+    /// then the ring's `WorkHold`, AWAITED with a bound rather than dropped
+    /// on a full channel (it is the release's wake: the command serves what
+    /// the hold kept waiting), then, on release only, a temporary halt that
+    /// expired during the hold is re-armed so a past instant fires now.
+    pub async fn set_work_hold(self: &Arc<Self>, session_id: &str, on: bool) -> WorkHoldDelivery {
+        self.set_work_hold_within(session_id, on, WORK_HOLD_DELIVERY_TIMEOUT).await
+    }
+
+    pub(crate) async fn set_work_hold_within(self: &Arc<Self>, session_id: &str, on: bool, within: std::time::Duration) -> WorkHoldDelivery {
         let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
         if let Some(tracker) = &tracker {
             tracker.set_work_hold(on);
         }
         let seq = self.session_sequencer.lock().await.get(session_id).cloned();
-        if let Some(tx) = seq {
-            if tx.try_send(crate::core::sequencer::SequencerCommand::WorkHold { on }).is_err() {
-                tracing::warn!(
-                    session_id,
-                    on,
-                    "the work-hold change did not reach the ring; the tracker latch carries it and the ring reseeds on respawn"
-                );
-            }
-        }
+        let delivery = match seq {
+            None => WorkHoldDelivery::NoRing,
+            Some(tx) => match tokio::time::timeout(within, tx.send(crate::core::sequencer::SequencerCommand::WorkHold { on })).await {
+                Ok(Ok(())) => WorkHoldDelivery::Delivered,
+                Ok(Err(_)) => WorkHoldDelivery::Closed,
+                Err(_) => {
+                    tracing::warn!(session_id, on, "the work-hold change waited {within:?} for the ring and was not delivered; the tracker latch carries it");
+                    WorkHoldDelivery::TimedOut
+                }
+            },
+        };
         if !on {
             self.rearm_temporary_halt_for(session_id).await;
         }
+        delivery
     }
 
     /// The slugs still finishing a turn (empty when no session is live).
@@ -3611,4 +3621,23 @@ mod tests {
         bridge.discard_push_nonce(&n);
         assert!(bridge.redeem_push_nonce("s1", &n, &spec).is_err());
     }
+}
+
+/// How long a work-hold change waits for room in a live ring's channel.
+pub const WORK_HOLD_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How a work-hold change reached the live session's ring. The tracker latch
+/// (authoritative for dealing) is set in every case; this says whether the
+/// ring's own command — the release's wake — arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkHoldDelivery {
+    Delivered,
+    /// No live ring: the session is not running; its ring seeds the hold from
+    /// the meeting state file when it starts.
+    NoRing,
+    /// The ring's channel closed (it is ending); same as `NoRing` on respawn.
+    Closed,
+    /// The ring did not make room in time. The hold state still applies
+    /// through the tracker, but a release's wake did not arrive.
+    TimedOut,
 }

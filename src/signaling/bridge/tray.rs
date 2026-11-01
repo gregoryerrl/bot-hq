@@ -3700,6 +3700,45 @@ mod tests {
         );
     }
 
+    /// A temporary halt that expires while the work is held for a meeting is
+    /// DEFERRED, never dropped and never dealt under the hold: the halt and
+    /// its instant stand, the ring hears nothing; Resume work re-arms it and
+    /// the past instant fires then (3c05b555, B(a)).
+    #[tokio::test]
+    async fn a_temporary_halt_expiring_under_a_work_hold_fires_at_resume() {
+        use crate::core::sequencer::SequencerCommand;
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        let tracker = crate::core::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into(), "eyes".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        tracker.set_work_hold(true);
+        bridge.mark_temporary_halt("s1".into(), "hands".into(), "CI".into(), std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(storage.session_halt("s1").await.unwrap().is_some(), "the halt stands under the hold");
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(!matches!(cmd, SequencerCommand::UserMessage { .. }), "no wake under the hold: {cmd:?}");
+        }
+        // Resume work: the release reaches the ring, then the halt fires.
+        assert_eq!(bridge.set_work_hold("s1", false).await, crate::signaling::WorkHoldDelivery::Delivered);
+        let mut woke = false;
+        for _ in 0..40 {
+            if storage.session_halt("s1").await.unwrap().is_none() { woke = true; break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(woke, "the deferred halt fired at Resume");
+        let mut seen = Vec::new();
+        while let Ok(cmd) = rx.try_recv() { seen.push(cmd); }
+        let release = seen.iter().position(|c| matches!(c, SequencerCommand::WorkHold { on: false }));
+        let wake = seen.iter().position(|c| matches!(c, SequencerCommand::UserMessage { .. }));
+        assert!(matches!((release, wake), (Some(r), Some(w)) if r < w), "release first, then the wake: {seen:?}");
+    }
+
     /// Round 12 (the user's Q2): a TEMPORARY halt fills the slot with a wake
     /// instant, and when it passes the bridge clears the halt, posts a row and
     /// releases the ring WITH A SUMMONS for the declarer — the session wakes

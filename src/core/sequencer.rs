@@ -1643,7 +1643,7 @@ struct RingState {
     /// The session's work is HELD for a meeting ([`SequencerCommand::WorkHold`]).
     /// Seeded at ring start from the meeting state file; an unreadable file
     /// seeds it ON (only Resume work releases a hold). Read through
-    /// [`work_held`], which also reads the activity tracker's latch.
+    /// [`work_held`], which prefers the activity tracker's latch.
     work_hold: bool,
     /// The ring is HOLDING for a participant still orienting (D4): a step found
     /// nobody else to deal — everyone left was still orienting, or everyone
@@ -3163,11 +3163,14 @@ async fn release_ring(
     advance_turn(deps, rx, state, true, restarts_rotation).await;
 }
 
-/// Is the session's work held for a meeting? The ring's copy OR the activity
-/// tracker's latch: the tracker is set before [`SequencerCommand::WorkHold`]
-/// is sent, so a command dropped on a full channel still holds.
+/// Is the session's work held for a meeting? The activity tracker's latch is
+/// AUTHORITATIVE whenever the ring has one (production always does): it is
+/// seeded from the same file and set before [`SequencerCommand::WorkHold`] is
+/// sent, so a release the ring never hears cannot leave a hidden hold that no
+/// banner shows (EYES-1, EYES-2 b211990a). The ring's own copy answers only
+/// when there is no tracker.
 fn work_held(deps: &SequencerDeps, state: &RingState) -> bool {
-    state.work_hold || deps.activity.as_ref().is_some_and(|a| a.is_work_held())
+    deps.activity.as_ref().map_or(state.work_hold, |a| a.is_work_held())
 }
 
 /// The notice when the user resumes work and nothing was waiting.
@@ -3426,9 +3429,9 @@ async fn advance_turn(
     // command is the fast path. When the command DID arrive, the pause gate up
     // in the read loop holds everything and this is never reached.
     let paused_latch = deps.activity.as_ref().is_some_and(|a| a.is_paused());
-    // The meeting work hold, read the same two ways (the ring's copy and the
-    // tracker's latch, set before the command is sent).
-    let work_held = *work_hold || deps.activity.as_ref().is_some_and(|a| a.is_work_held());
+    // The meeting work hold: the tracker's latch when there is one (it is
+    // authoritative — see `work_held`), else the ring's own copy.
+    let work_held = deps.activity.as_ref().map_or(*work_hold, |a| a.is_work_held());
     if *halted_pending_user || !open_gates.is_empty() || paused_latch || work_held {
         debug!(
             session = %deps.session_id,
@@ -14244,6 +14247,73 @@ mod tests {
         seats[0].quiet().await;
         let rows = notices(&storage).await;
         assert!(rows.iter().any(|n| n == WORK_RESUMED_IDLE_NOTICE), "{rows:?}");
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+
+    /// The tracker is AUTHORITATIVE for the hold whenever the ring has one
+    /// (EYES-1, EYES-2 b211990a): a release the ring never heard (its own copy
+    /// still says held) does not strand the session, and a hold the ring never
+    /// heard still parks it.
+    #[tokio::test]
+    async fn the_tracker_latch_is_authoritative_for_the_work_hold() {
+        for (ring_copy, tracker_says, deals) in [(true, false, true), (false, true, false)] {
+            let (mut deps, storage, mut seats) = ring(&[("a", "active")]).await;
+            let bridge = crate::signaling::SignalingBridge::new();
+            let tracker = crate::core::ActivityTracker::new(
+                "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge, vec!["a".into()]);
+            tracker.set_work_hold(tracker_says);
+            deps.activity = Some(Arc::clone(&tracker));
+            let dir = tempdir().unwrap(); // kept alive for the iteration
+            if ring_copy {
+                let mut st = crate::meeting::store::MeetingState::fresh();
+                st.hold.active = true;
+                crate::meeting::store::save(dir.path(), "s1", &st).unwrap();
+                deps.data_dir = Some(dir.path().to_path_buf());
+            }
+            post(&storage, "user", None, "go").await;
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, user_message()).await;
+            if deals {
+                assert_eq!(seats[0].expect(1).await, vec!["go"], "ring copy {ring_copy}, tracker {tracker_says}");
+            } else {
+                seats[0].quiet().await;
+            }
+            drop(tx);
+            assert!(exited(task).await);
+        }
+    }
+
+    /// A watch's host wake is withheld while the work is held, and the claim
+    /// is handed back to the engine for a later attempt (3c05b555).
+    #[tokio::test]
+    async fn a_host_wake_is_withheld_while_the_work_is_held() {
+        let (mut deps, storage, mut seats) = ring(&[("a", "active"), ("b", "active")]).await;
+        let b = seats[1].id;
+        let bridge = crate::signaling::SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(Arc::clone(&bridge));
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'eyes'").execute(storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]', role_id = (SELECT id FROM roles WHERE slug = 'eyes') WHERE id = ?").bind(b).execute(storage.pool()).await.unwrap();
+        let b_slug: String = sqlx::query_scalar("SELECT slug FROM session_participants WHERE id = ?").bind(b).fetch_one(storage.pool()).await.unwrap();
+        let watch = storage.upsert_control_watch("s1", b, &b_slug, "w", None, None, true, 0).await.unwrap();
+        for _ in 0..7 {
+            storage.insert_control_event(&crate::storage::NewControlEvent { session_id: "t".into(), kind: "decision_pending".into(), ..Default::default() }).await.unwrap();
+        }
+        assert!(storage.arm_control_watch(watch.id, 7, "decision_pending").await.unwrap());
+        assert!(storage.claim_control_watch_wake(watch.id, 7).await.unwrap());
+        let attempt = storage.control_watch_by_id(watch.id).await.unwrap().unwrap().wake_attempt_at.unwrap();
+        storage.post_wake_notice("s1", b, &format!("watch:{}:7", watch.id), "[System: watch w woke b]").await.unwrap().unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, work_hold(true)).await;
+        send(&tx, SequencerCommand::HostWake { participant_id: b, watch_id: watch.id, pending: 7, attempt }).await;
+        seats[1].quiet().await;
+        seats[0].quiet().await;
+        assert_eq!(storage.control_watch_by_id(watch.id).await.unwrap().unwrap().woke_for, None,
+            "withheld under the hold: the claim was handed back to the engine");
         drop(tx);
         assert!(exited(task).await);
     }
