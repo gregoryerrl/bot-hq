@@ -336,6 +336,10 @@ pub struct AppState {
     /// `terminal_open`, killed on `close_session`. Shared as an `Arc` so the
     /// signaling bridge's MCP handlers can reach the same PTYs.
     pub terminals: Arc<crate::core::TerminalRegistry>,
+    /// Per-session meeting owners (the voice meeting, plan of s-fcf14763):
+    /// every meeting mutation is serialized per session and written to disk
+    /// before it is reported.
+    pub meetings: Arc<crate::meeting::MeetingRegistry>,
     /// Sessions currently running rc3 D15's close-out learnings turn.
     ///
     /// The epilogue leaves the session handle ALIVE while it runs, so a second
@@ -518,6 +522,7 @@ impl AppState {
         }
         let bridge = Arc::clone(&server.bridge);
         let addr = server.local_addr;
+        let meetings = Arc::new(crate::meeting::MeetingRegistry::new(paths.data_dir.clone()));
         Self {
             helpers,
             paths,
@@ -536,6 +541,7 @@ impl AppState {
             staged_responses: Mutex::new(std::collections::HashMap::new()),
             staged_attempts: std::sync::Mutex::new(HashMap::new()),
             terminals: Arc::new(crate::core::TerminalRegistry::new()),
+            meetings,
             epilogue_in_flight: Mutex::new(HashSet::new()),
             closing: std::sync::Mutex::new(HashSet::new()),
         }
@@ -986,6 +992,27 @@ impl AppState {
         self.bridge.authorize_control_effect(claim).await?;
         let text = format!("Session resumed by delegated controller {} of {}. Continue the recorded task and queued directions.", claim.actor.slug, claim.actor.session_id);
         self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(claim)).await
+    }
+
+    /// The meeting work hold (B(a), plan of s-fcf14763). Written to the
+    /// meeting state file FIRST, then applied to the live session (the
+    /// tracker latch, then the ring) and announced. `on = false` is Resume
+    /// work, the only release. A failed write changes nothing and returns
+    /// the error, so the UI never shows a hold the disk does not record.
+    pub async fn set_work_hold(&self, session_id: &str, on: bool) -> Result<crate::meeting::HoldView> {
+        let view = self.meetings.set_hold(session_id, on, "user").await?;
+        self.bridge.set_work_hold(session_id, on).await;
+        if let Some(app) = self.app_handle.get() {
+            use tauri::Emitter;
+            let _ = app.emit(
+                crate::tauri_events::types::MEETING_HOLD,
+                crate::tauri_events::types::MeetingHoldEvent {
+                    session_id: session_id.to_string(),
+                    active: view.active,
+                },
+            );
+        }
+        Ok(view)
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<()> {

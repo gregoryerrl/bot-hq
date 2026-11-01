@@ -1306,6 +1306,15 @@ pub enum SequencerCommand {
         /// the close-out request takes ownership of the session.
         resume: bool,
     },
+    /// The session's work is held for a meeting, or released (B(a), plan of
+    /// s-fcf14763). `on` is a LATCH like an open gate: a live turn finishes,
+    /// then nothing is dealt. `off` is minted ONLY by the user's Resume work
+    /// (`AppState::set_work_hold`), after the meeting state file says so; a
+    /// gate answer, a Wake, a Driver resume or a temporary halt's expiry
+    /// never sends it. The activity tracker carries the same latch
+    /// (`ActivityTracker::is_work_held`), set BEFORE this command is sent, so
+    /// a dropped command still cannot let the ring deal under a hold.
+    WorkHold { on: bool },
     /// Put `participant_id` at the head of the turn order WITHOUT a ring reset
     /// (round 12 — the transient-error retry ladder's wake). A summons in rc3
     /// D17's sense: it takes the next turn INSTEAD of the ring step and the
@@ -1631,6 +1640,11 @@ struct RingState {
     /// Neither is readable without the other: a caller that reads the set and not
     /// this flag is reading "no gates" from "I could not tell".
     gate_seed_failed: bool,
+    /// The session's work is HELD for a meeting ([`SequencerCommand::WorkHold`]).
+    /// Seeded at ring start from the meeting state file; an unreadable file
+    /// seeds it ON (only Resume work releases a hold). Read through
+    /// [`work_held`], which also reads the activity tracker's latch.
+    work_hold: bool,
     /// The ring is HOLDING for a participant still orienting (D4): a step found
     /// nobody else to deal — everyone left was still orienting, or everyone
     /// dealable had already voted done. Not a halt for the user: the next
@@ -2007,6 +2021,17 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         boot_hold: deps.boots,
         ..Default::default()
     };
+    if let Some(dir) = deps.data_dir.as_ref() {
+        let seed = crate::meeting::store::hold_seed(dir, &deps.session_id);
+        if let crate::meeting::store::HoldSeed::Unreadable(why) = &seed {
+            warn!(
+                session = %deps.session_id,
+                %why,
+                "sequencer: the meeting state could not be read; work starts HELD until Resume work"
+            );
+        }
+        state.work_hold = seed.held();
+    }
     if !state.open_gates.is_empty() {
         tracing::info!(
             session = %deps.session_id,
@@ -2385,6 +2410,8 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 };
                 let withheld = if !granted {
                     Some("the controller's grant is not current")
+                } else if work_held(&deps, &state) {
+                    Some("work is held for a meeting")
                 } else if state.paused || deps.activity.as_ref().is_some_and(|a| a.holds_wakes()) {
                     Some("paused")
                 } else if state.boot_hold {
@@ -2660,6 +2687,20 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 );
                 if removed && resume {
                     continue_after_gate(&deps, &mut rx, &mut state, &choice_id).await;
+                }
+            }
+            SequencerCommand::WorkHold { on } => {
+                state.work_hold = on;
+                debug!(session = %deps.session_id, on, "sequencer: the meeting work hold changed");
+                if on {
+                    // Exactly the gate's shape: a live turn finishes; with
+                    // nothing in flight the epoch moves now so a straggler
+                    // cannot bind the retired turn while the hold stands.
+                    if state.holder.is_none() {
+                        halt(&deps, &mut state.holder, &mut state.epoch).await;
+                    }
+                } else {
+                    resume_after_work_hold(&deps, &mut rx, &mut state).await;
                 }
             }
             SequencerCommand::Summon { participant_id } => {
@@ -3067,7 +3108,7 @@ async fn release_ring(
         mentions = merged;
         restarts_rotation |= earlier.restarts;
     }
-    if state.open_gates.is_empty() {
+    if state.open_gates.is_empty() && !work_held(deps, state) {
         restarts_rotation |= state.gated_restart.take().unwrap_or(false);
     } else {
         state.gated_restart = Some(state.gated_restart.unwrap_or(false) || restarts_rotation);
@@ -3122,6 +3163,84 @@ async fn release_ring(
     advance_turn(deps, rx, state, true, restarts_rotation).await;
 }
 
+/// Is the session's work held for a meeting? The ring's copy OR the activity
+/// tracker's latch: the tracker is set before [`SequencerCommand::WorkHold`]
+/// is sent, so a command dropped on a full channel still holds.
+fn work_held(deps: &SequencerDeps, state: &RingState) -> bool {
+    state.work_hold || deps.activity.as_ref().is_some_and(|a| a.is_work_held())
+}
+
+/// The notice when the user resumes work and nothing was waiting.
+pub(crate) const WORK_RESUMED_IDLE_NOTICE: &str =
+    "Work resumed after the meeting; nothing is waiting — send a message to continue.";
+
+/// The user pressed Resume work. Serve what the hold kept waiting — and touch
+/// NOTHING another stop owns: a standing halt, an open gate, a pause, a live
+/// turn or a pending pause release each keeps its own stop and its own
+/// release, so this returns without clearing their state (EYES-2: Resume must
+/// not resolve unrelated gates or clear unrelated halts; `continue_after_gate`
+/// clears the awaiting flag, which this does not).
+async fn resume_after_work_hold(
+    deps: &SequencerDeps,
+    rx: &mut mpsc::Receiver<SequencerCommand>,
+    state: &mut RingState,
+) {
+    state.reseed_gates_if_needed(deps).await;
+    if !state.open_gates.is_empty() || state.holder.is_some() || state.winding_down.is_some()
+        || state.boot_hold || state.paused || state.halted_pending_user
+        || deps.activity.as_ref().is_some_and(|a| a.holds_wakes())
+        || state.pause_releases_pending != 0
+        || work_held(deps, state)
+    {
+        return;
+    }
+    // A halt the ring did not see (declared while the hold stood, or by a
+    // host path) is still the user's: the slot is read, and an unreadable
+    // slot is treated as standing — Resume must never clear or skip one.
+    match deps.storage.session_halt(&deps.session_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return,
+    }
+    if deliver_staged_if_pending(deps, &mut state.staged_pending).await {
+        return;
+    }
+    if let Some(restart) = state.gated_restart.take() {
+        release_ring(deps, rx, state, Vec::new(), restart, Vec::new()).await;
+        return;
+    }
+    let unread = async {
+        for p in deps.storage.participants_for_session(&deps.session_id).await? {
+            if p.enabled && p.participation_mode == crate::storage::MODE_ACTIVE {
+                let page = deps.storage.unread_for_participant(p.id).await?;
+                if !page.rows.is_empty() || page.more {
+                    return Ok::<bool, anyhow::Error>(true);
+                }
+            }
+        }
+        Ok(false)
+    }.await;
+    match unread {
+        Ok(true) => {
+            advance_turn(deps, rx, state, false, false).await;
+            return;
+        }
+        Ok(false) if !state.summons.queue.is_empty() => {
+            advance_turn(deps, rx, state, false, false).await;
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            warn!(session = %deps.session_id, %error, "could not read work after the meeting hold");
+        }
+    }
+    let _ = crate::core::post_system_notice(&deps.storage, deps.bridge.as_deref(), &deps.session_id,
+        crate::storage::MessageKind::SystemNotice, WORK_RESUMED_IDLE_NOTICE, None).await;
+    halt(deps, &mut state.holder, &mut state.epoch).await;
+    if let Some(bridge) = &deps.bridge {
+        bridge.declare_host_halt(&deps.session_id, WORK_RESUMED_IDLE_NOTICE.to_string()).await;
+    }
+}
+
 /// The final approval can be the only remaining wake: a waiting push hook
 /// receives its answer in-band and posts no UserMessage to the ring (#113).
 async fn continue_after_gate(
@@ -3135,6 +3254,7 @@ async fn continue_after_gate(
         || state.boot_hold || state.paused || state.halted_pending_user
         || deps.activity.as_ref().is_some_and(|a| a.holds_wakes())
         || state.pause_releases_pending != 0
+        || work_held(deps, state)
     {
         return;
     }
@@ -3281,6 +3401,7 @@ async fn advance_turn(
         staged_pending,
         held_for_orienting,
         oriented_next,
+        work_hold,
         ..
     } = state;
     // **rc3 D35: nothing is dealt while the session is halted or gated.**
@@ -3305,9 +3426,13 @@ async fn advance_turn(
     // command is the fast path. When the command DID arrive, the pause gate up
     // in the read loop holds everything and this is never reached.
     let paused_latch = deps.activity.as_ref().is_some_and(|a| a.is_paused());
-    if *halted_pending_user || !open_gates.is_empty() || paused_latch {
+    // The meeting work hold, read the same two ways (the ring's copy and the
+    // tracker's latch, set before the command is sent).
+    let work_held = *work_hold || deps.activity.as_ref().is_some_and(|a| a.is_work_held());
+    if *halted_pending_user || !open_gates.is_empty() || paused_latch || work_held {
         debug!(
             session = %deps.session_id,
+            work_held,
             halted_pending_user = *halted_pending_user,
             // Still the COUNT in the log line, not the set: the field kept its
             // meaning across the conversion so a log grep written against the
@@ -13987,6 +14112,138 @@ mod tests {
              a counted latch cannot be brought back to zero by the one resolve \
              that exists"
         );
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+
+    // ---- The meeting work hold (voice meeting slice 1, plan of s-fcf14763).
+
+    fn work_hold(on: bool) -> SequencerCommand {
+        SequencerCommand::WorkHold { on }
+    }
+
+    /// B(a): the hold is a latch like an open gate — the live turn finishes,
+    /// nothing is dealt after it, and only Resume work serves what waited.
+    #[tokio::test]
+    async fn a_work_hold_parks_the_ring_and_resume_serves_what_waited() {
+        let (deps, storage, mut seats) = ring(&[("a", "active"), ("b", "active")]).await;
+        let a = seats[0].id;
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        assert_eq!(seats[0].expect(1).await, vec!["go"]);
+
+        send(&tx, work_hold(true)).await;
+        post(&storage, "user", None, "for b").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: a, epoch: 1, ending: SPOKE }).await;
+        seats[1].quiet().await;
+
+        send(&tx, work_hold(false)).await;
+        seats[0].quiet().await;
+        assert_eq!(seats[1].expect(2).await, vec!["go", "for b"], "Resume serves the next participant");
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    /// A Send during the hold waits in the channel and is delivered at Resume
+    /// — the same treatment as under an open gate. Wake and a Driver resume
+    /// reach the ring as this same user-message path, so they wait too.
+    #[tokio::test]
+    async fn a_user_message_waits_under_a_work_hold() {
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, work_hold(true)).await;
+        send(&tx, user_message()).await;
+        seats[0].quiet().await;
+        send(&tx, work_hold(false)).await;
+        assert_eq!(seats[0].expect(1).await, vec!["go"], "the held message is delivered at Resume");
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    /// Resolving a gate does not release a work hold: two independent stops,
+    /// each lifted only by its own release.
+    #[tokio::test]
+    async fn a_gate_answer_does_not_release_a_work_hold() {
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, work_hold(true)).await;
+        send(&tx, gate_opened("g1")).await;
+        send(&tx, user_message()).await;
+        send(&tx, gate_resolved("g1")).await;
+        seats[0].quiet().await;
+        send(&tx, work_hold(false)).await;
+        assert_eq!(seats[0].expect(1).await, vec!["go"]);
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    /// The hold survives a restart: a ring starts held from the meeting state
+    /// file — and from an UNREADABLE one, which fails closed (EYES-1 89c5ce83).
+    #[tokio::test]
+    async fn the_work_hold_seeds_from_the_meeting_state_and_fails_closed() {
+        for corrupt in [false, true] {
+            let (mut deps, storage, mut seats) = ring(&[("a", "active")]).await;
+            let dir = tempdir().unwrap();
+            if corrupt {
+                let path = crate::meeting::store::state_path(dir.path(), "s1").unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"{torn").unwrap();
+            } else {
+                let mut st = crate::meeting::store::MeetingState::fresh();
+                st.hold.active = true;
+                crate::meeting::store::save(dir.path(), "s1", &st).unwrap();
+            }
+            deps.data_dir = Some(dir.path().to_path_buf());
+            post(&storage, "user", None, "go").await;
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, user_message()).await;
+            seats[0].quiet().await;
+            send(&tx, work_hold(false)).await;
+            assert_eq!(seats[0].expect(1).await, vec!["go"], "corrupt={corrupt}");
+            drop(tx);
+            assert!(exited(task).await);
+        }
+    }
+
+    /// Resume work touches nothing another stop owns: a standing halt stays
+    /// standing (EYES-2), no turn is dealt and no "resumed" notice claims the
+    /// session is free.
+    #[tokio::test]
+    async fn resume_work_leaves_a_standing_halt_alone() {
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        post(&storage, "user", None, "go").await;
+        storage.declare_session_halt("s1", "a", "waiting on CI").await.unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, work_hold(true)).await;
+        send(&tx, work_hold(false)).await;
+        seats[0].quiet().await;
+        assert!(storage.session_halt("s1").await.unwrap().is_some(), "the halt is the user's to answer");
+        assert!(!notices(&storage).await.iter().any(|n| n == WORK_RESUMED_IDLE_NOTICE));
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    /// Resume with nothing waiting says so instead of leaving the session
+    /// bare-idle.
+    #[tokio::test]
+    async fn resume_work_with_nothing_waiting_says_so() {
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, work_hold(true)).await;
+        send(&tx, work_hold(false)).await;
+        seats[0].quiet().await;
+        let rows = notices(&storage).await;
+        assert!(rows.iter().any(|n| n == WORK_RESUMED_IDLE_NOTICE), "{rows:?}");
         drop(tx);
         assert!(exited(task).await);
     }

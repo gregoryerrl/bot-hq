@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, feedback, files, findings, messages, models, notifications,
+    claude_config, cl, docs, feedback, files, findings, meeting, messages, models, notifications,
     participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, tray,
     updates,
 };
@@ -66,6 +66,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         messages::broadcast_message,
         // Terminal subtab (per-session PTY)
         terminal::terminal_open,
+        // The session meeting (voice meeting slice 1): the work hold.
+        meeting::meeting_hold_get,
+        meeting::meeting_hold_set,
         terminal::terminal_input,
         terminal::terminal_resize,
         // Agent configs

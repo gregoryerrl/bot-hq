@@ -221,6 +221,9 @@ pub(crate) struct IdleDecision {
 ///   and the floor is the user's. With every legitimate stop declared, this
 ///   watchdog's remaining subject is the WEDGE — idle with an empty slot,
 ///   empty tray and no gate, which normal operation can no longer produce.
+/// - `held` — the work is held for a meeting (B(a), plan of s-fcf14763): the
+///   floor is the user's until Resume work, exactly like a declared halt.
+#[allow(clippy::too_many_arguments)] // one flag per independent input; a struct would only rename them
 pub(crate) fn idle_unflagged_decision(
     idle_for: Option<Duration>,
     user_broadcasts: u64,
@@ -228,12 +231,14 @@ pub(crate) fn idle_unflagged_decision(
     nudged_at: Option<u64>,
     hands_down: bool,
     halted: bool,
+    held: bool,
     grace: Duration,
 ) -> IdleDecision {
     let chip = idle_for.is_some_and(|d| d >= grace)
         && user_broadcasts > 0
         && !pending_tray
-        && !halted;
+        && !halted
+        && !held;
     let nudge = chip && nudged_at != Some(user_broadcasts) && !hands_down;
     IdleDecision { chip, nudge }
 }
@@ -436,6 +441,7 @@ pub async fn run_stall_watchdog(
                     nudged_at,
                     hands_down,
                     halted,
+                    activity.is_work_held(),
                     IDLE_GRACE,
                 );
                 // One call covers both directions: sets the chip while the
@@ -665,27 +671,27 @@ mod tests {
 
     #[test]
     fn idle_decision_fires_after_grace_with_task_and_no_flag() {
-        let d = idle_unflagged_decision(OVER, 3, false, None, false, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 3, false, None, false, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: true, nudge: true });
     }
 
     #[test]
     fn idle_decision_quiet_before_first_prompt() {
         // The pre-first-task wait is legitimate — never chip, never nudge.
-        let d = idle_unflagged_decision(OVER, 0, false, None, false, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 0, false, None, false, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: false, nudge: false });
     }
 
     #[test]
     fn idle_decision_quiet_under_grace_or_not_idle() {
-        assert!(!idle_unflagged_decision(UNDER, 3, false, None, false, false, GRACE).chip);
-        assert!(!idle_unflagged_decision(None, 3, false, None, false, false, GRACE).chip);
+        assert!(!idle_unflagged_decision(UNDER, 3, false, None, false, false, false, GRACE).chip);
+        assert!(!idle_unflagged_decision(None, 3, false, None, false, false, false, GRACE).chip);
     }
 
     #[test]
     fn idle_decision_suppressed_by_pending_tray() {
         // A parked question/halt/gate = legitimately waiting on the user.
-        let d = idle_unflagged_decision(OVER, 3, true, None, false, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 3, true, None, false, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: false, nudge: false });
     }
 
@@ -703,21 +709,21 @@ mod tests {
         // What the poll computes with the mark up: pending, so no nudge.
         let pending = bridge.has_running_gate("s1");
         assert_eq!(
-            idle_unflagged_decision(OVER, 3, pending, None, false, false, GRACE),
+            idle_unflagged_decision(OVER, 3, pending, None, false, false, false, GRACE),
             IdleDecision { chip: false, nudge: false }
         );
         drop(guard);
         assert!(!bridge.has_running_gate("s1"));
-        assert!(idle_unflagged_decision(OVER, 3, bridge.has_running_gate("s1"), None, false, false, GRACE).nudge);
+        assert!(idle_unflagged_decision(OVER, 3, bridge.has_running_gate("s1"), None, false, false, false, GRACE).nudge);
     }
 
     #[test]
     fn idle_decision_nudges_once_per_user_silence_window() {
         // Already nudged at broadcast #3 → chip stays, nudge doesn't repeat.
-        let d = idle_unflagged_decision(OVER, 3, false, Some(3), false, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 3, false, Some(3), false, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: true, nudge: false });
         // A new user prompt (count moved to 4) re-arms the nudge.
-        let d = idle_unflagged_decision(OVER, 4, false, Some(3), false, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 4, false, Some(3), false, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: true, nudge: true });
     }
 
@@ -726,8 +732,16 @@ mod tests {
         // A dead/retrying/stalled HANDS can't answer — chip without nudge,
         // and the nudge stays un-consumed (nudged_at untouched by caller) so
         // recovery gets exactly one.
-        let d = idle_unflagged_decision(OVER, 3, false, None, true, false, GRACE);
+        let d = idle_unflagged_decision(OVER, 3, false, None, true, false, false, GRACE);
         assert_eq!(d, IdleDecision { chip: true, nudge: false });
+    }
+
+    #[test]
+    fn idle_decision_suppressed_while_the_work_is_held() {
+        // A meeting work hold is a declared stop the user owns (B(a)): no
+        // chip, no nudge, until Resume work.
+        let d = idle_unflagged_decision(OVER, 3, false, None, false, false, true, GRACE);
+        assert!(!d.chip && !d.nudge, "{d:?}");
     }
 
     #[test]
@@ -737,7 +751,7 @@ mod tests {
         // chip and no nudge, exactly like a pending tray row. (The retired
         // `declare_working` used to be the suppression here; the halt slot
         // replaced it.)
-        let d = idle_unflagged_decision(OVER, 3, false, None, false, true, GRACE);
+        let d = idle_unflagged_decision(OVER, 3, false, None, false, true, false, GRACE);
         assert_eq!(d, IdleDecision { chip: false, nudge: false });
     }
 

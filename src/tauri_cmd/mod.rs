@@ -5,6 +5,7 @@
 //!
 //! Commands are domain-grouped:
 //! - [`sessions`] — session CRUD + lifecycle
+//! - [`meeting`] — the session meeting (the voice meeting): its work hold
 //! - [`messages`] — chronological chat fetch
 //! - [`roles`] — Roles tab: role templates + their default model (rc3 D8)
 //! - [`models`] — saved-model registry + default-model app setting
@@ -34,6 +35,7 @@ pub mod error;
 pub mod feedback;
 pub mod files;
 pub mod findings;
+pub mod meeting;
 pub mod messages;
 pub mod models;
 pub mod notifications;

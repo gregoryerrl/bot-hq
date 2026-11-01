@@ -57,6 +57,7 @@ listed. `PINNED`/`UNPINNED` verdicts are as of HEAD `f8127b0` (2026-08-15); late
 | **K** FE — shell/dashboard/settings | app shell, Dashboard + New Session dialog, all Settings panels, shared atoms/libs | `frontend/src/app/`, `frontend/src/components/`, `frontend/src/lib/` | ARCHITECTURE §Tauri + React UI; `docs/design/industrial_terminal/DESIGN.md` |
 | **L** FE — Context Library UI | the 2-pane CL explorer/editor, ContextManager, FileViewerDialog | `frontend/src/app/ContextLibrary*` | ARCHITECTURE §Context Library |
 | **M** Docs + repo hygiene | canonical docs, `docs/`, examples, packaging, deps | repo root, `docs/`, `examples/`, `packaging/`, `site/` | `CLAUDE.md` read order |
+| **N** Session meeting | the per-session voice meeting (slice 1, branch `voice-agent`): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
 
 Cross-cutting traces (the paths a request actually takes) are in §13; the seams
 table is §14.
@@ -875,6 +876,32 @@ the other sections + README for restatements. · New decision → append `D<n>` 
 the decisions doc. · New MCP tool →
 mirror into ARCHITECTURE.md + README tool lists (both drift; regenerate from the
 registry).
+
+---
+
+## N. Session meeting — `src/meeting/`
+
+**What it does.** The optional voice meeting attached to one session (plan of
+s-fcf14763): the user meets a read-only Codex voice agent in a dialog, outside
+the turn ring. Slice 1 adds its state on disk and the WORK HOLD a meeting
+requests: a latch like an open gate — a live turn finishes, nothing is dealt
+until the user's Resume work, which is the only release. Meeting state lives in
+FILES, not tables, while the feature is a branch prototype: a branch migration
+on the real data dir would stop main's binary booting (`ignore_missing` is
+false).
+
+| path | role | size |
+|---|---|---|
+| `src/meeting/mod.rs` | `MeetingRegistry` (on `AppState`, `core.meetings`): one `MeetingSlot` per session behind a tokio mutex — every mutation serialized and written through to disk before it is reported (EYES-2 68a5d6bc); `HoldView`; `set_hold` (a failed write changes nothing; the first write over an unreadable file keeps a copy of its bytes) | S |
+| `src/meeting/store.rs` | `<data>/.local/meetings/<sid>/state.json` (atomic temp+fsync+rename) and `transcript.jsonl` (append-only); `load` → Missing / Valid / Unreadable; `hold_seed` — unreadable state seeds the hold ON (EYES-1 89c5ce83); session ids validated before they become a path | M |
+| `src/tauri_cmd/meeting.rs` | `meeting_hold_get` / `meeting_hold_set` (the Resume work button is the only `on = false` caller); `MeetingHoldView` adds the busy participants and a running approved gate | S |
+| `frontend/src/components/WorkHoldBanner.tsx` | the hold banner above the composer (dialog open or not): "Hold requested" while a participant finishes its turn (from the session's live busy map), "Work held for your meeting" after; a running approved command; the unreadable-state reason; **Resume work** → `meeting_hold_set(on: false)`; refetches on `meeting:hold` | S |
+
+**Entry points.** `AppState::set_work_hold` (write the file → `SignalingBridge::set_work_hold`: the tracker latch, then the ring's `SequencerCommand::WorkHold`, then re-arm a deferred temporary halt on release) · `meeting::store::hold_seed` (read at session spawn into `ActivityTracker::set_work_hold`, and at ring start into `RingState.work_hold`).
+
+**Seams.** The ring: `work_hold` joins the D35 no-deal predicate, the watch-wake withheld reasons, `continue_after_gate`'s early return and the gated-restart branch; `resume_after_work_hold` serves what waited and touches no other stop (a standing halt, an open gate, a pause). The tracker: `holds_wakes` includes the hold, and clearing the pause latch never clears it. `fire_temporary_halt` defers under a hold; the idle watchdog's `held` input suppresses the chip and the nudge; the Driver's session view carries `work_held`.
+
+**Tests pin.** store round trip, fail-closed seed, id validation, transcript tail (`store.rs`); write-through, unreadable → held until a write, a failed write changes nothing, concurrent changes serialized (`mod.rs`); ring: parks and resumes, a Send waits, a gate answer does not release, seeded and fail-closed, a standing halt left alone, the idle notice (`sequencer.rs`); the pause release leaves the hold (`activity.rs`); watchdog suppression (`watchdog.rs`). Not pinned: the watch-wake withheld branch, the temporary-halt deferral (both read the same latch as the pinned paths).
 
 ---
 

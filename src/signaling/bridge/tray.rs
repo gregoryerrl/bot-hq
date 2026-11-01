@@ -2736,6 +2736,13 @@ impl SignalingBridge {
                 tracing::debug!(session_id, "temporary halt expired on a PAUSED session; the pause is the user's — no wake");
                 return;
             }
+            // A meeting work hold DEFERS the wake: the halt and its instant
+            // stand, and Resume work re-arms it (`set_work_hold`), so a past
+            // instant fires then. Never dropped, never dealt under the hold.
+            if self.work_held(session_id).await {
+                tracing::debug!(session_id, "temporary halt expired while the work is held for a meeting; it fires at Resume work");
+                return;
+            }
             let gates = storage.pending_gate_ids(session_id).await.unwrap_or_default();
             if gates.is_empty() {
                 break;

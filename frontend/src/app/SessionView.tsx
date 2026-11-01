@@ -25,6 +25,7 @@ import {
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
 import { picksDiffer, stagedKey } from "../lib/staging";
 import { ApprovalGate } from "../components/ApprovalGate";
+import { WorkHoldBanner } from "../components/WorkHoldBanner";
 import { ScheduledRuns } from "../components/ScheduledRuns";
 import { ChatPane } from "../components/ChatPane";
 import { DocumentPane } from "../components/DocumentPane";
@@ -995,6 +996,14 @@ export function SessionView() {
               label={(agent) => authorLabel(agent, labels)}
               hues={hues}
               onOpenTray={openTray}
+            />
+            {/* The meeting work hold (voice meeting slice 1): above the box
+                whose messages it holds, with its one release, Resume work. */}
+            <WorkHoldBanner
+              sessionId={sessionId}
+              busyLabels={Object.entries(busy ?? {})
+                .filter(([, isBusy]) => isBusy)
+                .map(([key]) => authorLabel(key, labels))}
             />
             {/* rc3 D33: an approval TAKES the input slot. Something is
                 synchronously blocked on it — a pre-push hook, a gated command —

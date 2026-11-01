@@ -1472,6 +1472,46 @@ impl SignalingBridge {
         self.session_activity.lock().await.insert(session_id, tracker);
     }
 
+    /// Apply the meeting work hold to a live session (B(a), plan of
+    /// s-fcf14763). The caller has ALREADY written it to the meeting state
+    /// file. Order matters: the tracker latch first (the ring's predicates
+    /// read it), then the ring's `WorkHold` (its fast path: halt when idle, or
+    /// serve what waited), then — on release only — a temporary halt that
+    /// expired during the hold is re-armed, so a past wake instant fires now.
+    /// A session with no live ring has nothing to tell; its ring seeds the
+    /// hold from the file when it starts.
+    pub async fn set_work_hold(self: &Arc<Self>, session_id: &str, on: bool) {
+        let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
+        if let Some(tracker) = &tracker {
+            tracker.set_work_hold(on);
+        }
+        let seq = self.session_sequencer.lock().await.get(session_id).cloned();
+        if let Some(tx) = seq {
+            if tx.try_send(crate::core::sequencer::SequencerCommand::WorkHold { on }).is_err() {
+                tracing::warn!(
+                    session_id,
+                    on,
+                    "the work-hold change did not reach the ring; the tracker latch carries it and the ring reseeds on respawn"
+                );
+            }
+        }
+        if !on {
+            self.rearm_temporary_halt_for(session_id).await;
+        }
+    }
+
+    /// The slugs still finishing a turn (empty when no session is live).
+    pub async fn busy_participants(&self, session_id: &str) -> Vec<String> {
+        self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade)
+            .map(|t| t.busy_slugs()).unwrap_or_default()
+    }
+
+    /// Whether the live session's work is held for a meeting.
+    pub async fn work_held(&self, session_id: &str) -> bool {
+        self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade)
+            .is_some_and(|t| t.is_work_held())
+    }
+
     /// Hand the bridge a Weak ref to the session's IPAV state — see the
     /// `session_phase` field for why the bridge needs to read a phase at all.
     pub async fn register_session_phase(

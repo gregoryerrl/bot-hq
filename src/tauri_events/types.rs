@@ -318,6 +318,16 @@ pub const SESSION_HALT_CLEARED: &str = "session:halt_cleared";
 /// `session:stage_delivered` — a staged user message landed at the turn
 /// boundary; `{ session_id }`.
 pub const SESSION_STAGE_DELIVERED: &str = "session:stage_delivered";
+/// `meeting:hold` — a session's meeting work hold turned on or off (the
+/// banner refetches its view); [`MeetingHoldEvent`].
+pub const MEETING_HOLD: &str = "meeting:hold";
+
+/// The [`MEETING_HOLD`] payload.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct MeetingHoldEvent {
+    pub session_id: String,
+    pub active: bool,
+}
 
 #[cfg(test)]
 mod tests {

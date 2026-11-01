@@ -921,6 +921,11 @@ async fn spawn_session_handle(
     bridge
         .register_session_activity(session.id.clone(), Arc::downgrade(&activity))
         .await;
+    // The meeting work hold survives restarts: seed the latch from the
+    // meeting state file before any turn can be dealt (the ring seeds its own
+    // copy from the same file). Unreadable state seeds it ON — only Resume
+    // work releases a hold (EYES-1 89c5ce83).
+    activity.set_work_hold(crate::meeting::store::hold_seed(&paths.data_dir, &session.id).held());
     // The out-of-band tray answer posts its row inside the bridge, and that row
     // has to carry the phase envelope the agent will read — so the bridge needs
     // to be able to read this session's phase.

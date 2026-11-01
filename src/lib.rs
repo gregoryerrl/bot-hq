@@ -5,6 +5,7 @@ pub mod agents;
 pub mod appimage_env;
 pub mod claude_config;
 pub mod core;
+pub mod meeting;
 pub mod paths;
 pub mod plugins;
 pub mod policy;

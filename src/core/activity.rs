@@ -150,6 +150,11 @@ pub struct ActivityTracker {
     paused: AtomicBool,
     /// Changes even if a Pause is later released before a queued control acts.
     pause_generation: AtomicU64,
+    /// The meeting work hold (B(a), plan of s-fcf14763). Seeded from the
+    /// meeting state file at spawn (unreadable state seeds it ON) and set by
+    /// `SignalingBridge::set_work_hold` BEFORE the ring hears `WorkHold`.
+    /// Only the user's Resume work clears it.
+    work_hold: AtomicBool,
     /// Did EVERY participant reach idle at any point since the current cancel began?
     ///
     /// This is the difference between "the interrupt was honored and the agent
@@ -202,6 +207,7 @@ impl ActivityTracker {
             awaiting,
             paused: AtomicBool::new(false),
             pause_generation: AtomicU64::new(0),
+            work_hold: AtomicBool::new(false),
             idled_since_cancel: AtomicBool::new(false),
             bridge,
             session_id: session_id.into(),
@@ -304,7 +310,29 @@ impl ActivityTracker {
     /// exactly that bug). Read by `AppState::tray_wake` and the idle watchdog.
     pub fn holds_wakes(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.cancelling || self.paused.load(Ordering::Acquire)
+        g.cancelling || self.paused.load(Ordering::Acquire) || self.work_hold.load(Ordering::Acquire)
+    }
+
+    /// Set or clear the meeting work hold. A plain store, like `set_paused`:
+    /// the ring's own `WorkHold` command and this latch are both read where
+    /// turns are dealt, so either alone keeps the session held.
+    pub fn set_work_hold(&self, held: bool) {
+        self.work_hold.store(held, Ordering::Release);
+    }
+
+    /// Whether the meeting work hold is set. Clearing the pause latch
+    /// (`set_paused(false)`: Wake, a Send, a Driver resume) never touches it.
+    pub fn is_work_held(&self) -> bool {
+        self.work_hold.load(Ordering::Acquire)
+    }
+
+    /// The participants with a turn still in flight, by slug: what a work
+    /// hold is waiting on before it is "held" rather than "requested".
+    pub fn busy_slugs(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slugs: Vec<String> = g.busy.iter().filter(|(_, b)| **b).map(|(s, _)| s.clone()).collect();
+        slugs.sort();
+        slugs
     }
 
     /// Re-derive + emit after the shared `awaiting` flag was flipped elsewhere
@@ -613,6 +641,21 @@ mod tests {
             .await
             .expect("expected a SessionActivity emit within 2s; none arrived")
             .unwrap()
+    }
+
+    /// The meeting work hold holds every wake, and clearing the pause latch —
+    /// what Wake, a Send and a Driver resume do — never clears it (B(a)).
+    #[test]
+    fn the_work_hold_holds_wakes_and_a_pause_release_does_not_clear_it() {
+        let t = tracker("s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new());
+        assert!(!t.is_work_held() && !t.holds_wakes());
+        t.set_work_hold(true);
+        assert!(t.is_work_held() && t.holds_wakes());
+        t.set_paused(true);
+        t.set_paused(false);
+        assert!(t.is_work_held(), "a pause release leaves the hold");
+        t.set_work_hold(false);
+        assert!(!t.holds_wakes());
     }
 
     fn tracker(
