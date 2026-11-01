@@ -26,6 +26,7 @@ import { useTrayStaging, stagedFor } from "../stores/trayStaging";
 import { picksDiffer, stagedKey } from "../lib/staging";
 import { ApprovalGate } from "../components/ApprovalGate";
 import { WorkHoldBanner } from "../components/WorkHoldBanner";
+import { MeetingDialog } from "../components/MeetingDialog";
 import { ScheduledRuns } from "../components/ScheduledRuns";
 import { ChatPane } from "../components/ChatPane";
 import { DocumentPane } from "../components/DocumentPane";
@@ -53,7 +54,7 @@ import { SpawnBadge } from "../components/SpawnBadge";
 import type { AppError, ResolveResult, SessionInfo } from "../lib/bindings";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { ArrowLeftIcon, BranchIcon, EditIcon, GearIcon, WarnIcon } from "../components/icons";
+import { ArrowLeftIcon, BranchIcon, EditIcon, GearIcon, MicIcon, WarnIcon } from "../components/icons";
 import { SubTabButton } from "../components/SubTabButton";
 import { Skeleton } from "../components/ui/Skeleton";
 import { SessionContextTab } from "./SessionContextTab";
@@ -307,6 +308,9 @@ export function SessionView() {
   // next attempt.
   const [phaseError, setPhaseError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // The session's voice meeting (slice 1): opening the dialog starts nothing;
+  // Start meeting does. Closing it ends the meeting and keeps any hold.
+  const [meetingOpen, setMeetingOpen] = useState(false);
 
   // Active subtab. All three panels stay MOUNTED — inactive ones are `hidden`
   // (display:none) — so chat scroll position, CL editor state, and the xterm
@@ -729,6 +733,16 @@ export function SessionView() {
           <div className="flex shrink-0 items-center gap-2">
             <Button
               variant="ghost"
+              size="sm"
+              title="Meeting — talk with a read-only voice assistant about this session"
+              aria-label="Meeting"
+              onClick={() => setMeetingOpen(true)}
+            >
+              <MicIcon className="mr-1 inline-block size-3.5 align-middle" />
+              Meeting
+            </Button>
+            <Button
+              variant="ghost"
               size="icon"
               title="Session settings — policy & push gate"
               aria-label="Session settings"
@@ -837,6 +851,8 @@ export function SessionView() {
           )}
         </div>
       </header>
+
+      <MeetingDialog sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
 
       <ConfirmDialog
         open={showCloseConfirm}

@@ -1,0 +1,153 @@
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { MeetingDialog } from "./MeetingDialog";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const listeners = new Map<string, (e: { payload: unknown }) => void>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn((name: string, handler: (e: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => listeners.delete(name));
+  }),
+}));
+const mockInvoke = vi.mocked(invoke);
+
+class FakePC {
+  static last: FakePC | null = null;
+  iceGatheringState = "complete";
+  localDescription: { sdp: string } | null = null;
+  remote: unknown = null;
+  closed = false;
+  ontrack: ((e: unknown) => void) | null = null;
+  constructor() {
+    FakePC.last = this;
+  }
+  addTrack() {}
+  addTransceiver() {}
+  createDataChannel() {
+    return {};
+  }
+  async createOffer() {
+    return { type: "offer", sdp: "v=0 offer" };
+  }
+  async setLocalDescription(d: { sdp: string }) {
+    this.localDescription = d;
+  }
+  async setRemoteDescription(d: unknown) {
+    this.remote = d;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  close() {
+    this.closed = true;
+  }
+}
+
+const track = { enabled: true, stopped: false, stop() { this.stopped = true; } };
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+  listeners.clear();
+  FakePC.last = null;
+  track.enabled = true;
+  track.stopped = false;
+  (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = FakePC;
+  Object.defineProperty(globalThis.navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [track], getTracks: () => [track] })) },
+  });
+  // jsdom implements no media playback; the dialog only starts and stops it.
+  window.HTMLMediaElement.prototype.play = vi.fn(() => Promise.resolve());
+  window.HTMLMediaElement.prototype.pause = vi.fn();
+});
+
+function setup(connect: () => Promise<string> = () => Promise.resolve("v=0 answer")) {
+  mockInvoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case "meeting_models":
+        return Promise.resolve([{ id: "m1", display_name: "Astra (OpenAI)", model_name: "gpt-6-astra" }]);
+      case "meeting_get":
+        return Promise.resolve({
+          hold: { hold: { active: false, since: null, state_error: null }, busy: [], running_gate: false },
+          run_id: null, phase: null, model_id: null,
+          transcript: [{ meeting_no: 1, run_id: 1, role: "assistant", source: "speech", text: "earlier answer", at: "2026-11-01T00:00:00Z" }],
+        });
+      case "meeting_start":
+        return Promise.resolve({ run_id: 2, meeting_no: 2 });
+      case "meeting_connect":
+        return connect();
+      default:
+        return Promise.resolve(null);
+    }
+  });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MeetingDialog sessionId="s1" open onClose={() => {}} />
+    </QueryClientProvider>,
+  );
+}
+
+/** Click Start once the model list has loaded (the button waits for a model). */
+async function clickStart() {
+  const button = await screen.findByRole("button", { name: "Start meeting" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+}
+
+describe("MeetingDialog", () => {
+  it("shows the saved transcript and starts with a hold by default", async () => {
+    setup();
+    expect(await screen.findByText("earlier answer")).toBeInTheDocument();
+    await clickStart();
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("meeting_start", { sessionId: "s1", modelId: "m1", holdWork: true }),
+    );
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", { sessionId: "s1", runId: 2, offerSdp: "v=0 offer" }),
+    );
+    await waitFor(() => expect(FakePC.last?.remote).toEqual({ type: "answer", sdp: "v=0 answer" }));
+    expect(await screen.findByText("Live")).toBeInTheDocument();
+  });
+
+  it("shows events of its own run only: rows, checks and the live partial line", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
+    emit({ session_id: "s1", run_id: 2, kind: "delta", role: "assistant", text: "DNS turns" });
+    expect(await screen.findByText("DNS turns")).toBeInTheDocument();
+    emit({ session_id: "s1", run_id: 2, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
+    emit({ session_id: "s1", run_id: 2, kind: "check", role: "check", text: "Checking: session_doc_read" });
+    emit({ session_id: "s1", run_id: 1, kind: "final", role: "assistant", text: "a stale run's line" });
+    emit({ session_id: "s2", run_id: 2, kind: "final", role: "assistant", text: "another session's line" });
+    expect(await screen.findByText("DNS turns names into addresses.")).toBeInTheDocument();
+    expect(screen.getByText("Checking: session_doc_read")).toBeInTheDocument();
+    expect(screen.queryByText("a stale run's line")).toBeNull();
+    expect(screen.queryByText("another session's line")).toBeNull();
+  });
+
+  it("an End while connecting abandons the attempt: no answer is applied and the microphone stops", async () => {
+    let resolve: (s: string) => void = () => {};
+    setup(() => new Promise((r) => (resolve = r)));
+    await clickStart();
+    fireEvent.click(await screen.findByRole("button", { name: "End meeting" }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 2 }));
+    resolve("v=0 late answer");
+    await waitFor(() => expect(track.stopped).toBe(true));
+    expect(FakePC.last?.remote).toBeNull();
+  });
+
+  it("typing asks the meeting through meeting_send_text", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "What did Tom ask?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("meeting_send_text", { sessionId: "s1", runId: 2, text: "What did Tom ask?" }),
+    );
+  });
+});
