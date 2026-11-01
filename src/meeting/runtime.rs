@@ -313,13 +313,12 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             "thread/realtime/transcript/delta" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 let delta = p["delta"].as_str().unwrap_or_default();
-                let text = partial.entry(role.clone()).or_default();
-                text.push_str(delta);
-                // The WHOLE partial line is redacted and sent, never a chunk:
-                // a secret split across chunks is caught (EYES-2 42cf6c37).
-                if live {
-                    emit(&sink, &session_id, run_id, "partial", Some(&role), Some(crate::policy::secret_scan::redact(text).into_owned()));
-                }
+                // Kept for the flush at close, and NEVER shown: a partial line
+                // can carry the first characters of a secret before the
+                // scanner can recognize it, so the dialog shows completed,
+                // redacted rows only (EYES-2 42cf6c37, d06ef04e).
+                partial.entry(role).or_default().push_str(delta);
+                let _ = live;
             }
             "thread/realtime/transcript/done" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
@@ -582,9 +581,8 @@ mod tests {
         let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1,
             Arc::new(std::sync::Mutex::new(None)), rx, sink));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let partials: Vec<String> = seen.lock().unwrap().iter().filter(|e| e.kind == "partial").filter_map(|e| e.text.clone()).collect();
-        assert_eq!(partials.len(), 2);
-        assert!(!partials[1].contains(&token), "the whole partial is redacted: {:?}", partials[1]);
+        assert!(seen.lock().unwrap().iter().all(|e| e.kind != "partial" && !e.text.as_deref().unwrap_or("").contains("ghp_")),
+            "no partial text leaves the backend: {:?}", seen.lock().unwrap());
         assert_eq!(slot.inner.lock().await.run.as_ref().map(|r| r.phase), Some(RunPhase::Ready), "a remote close can reconnect");
         drop(tx);
         pump.await.unwrap();

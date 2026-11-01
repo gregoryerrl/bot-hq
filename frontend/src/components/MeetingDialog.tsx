@@ -106,10 +106,7 @@ export function MeetingDialog({
     "meeting:event",
     (e) => {
       if (e.session_id !== sessionId || e.run_id !== runRef.current) return;
-      if (e.kind === "partial" && e.role) {
-        // The backend sends the whole redacted partial line each time.
-        setPartial((p) => ({ ...p, [e.role as string]: e.text ?? "" }));
-      } else if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
+      if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
         const role = e.role ?? "system";
         if (e.kind === "final") setPartial((p) => ({ ...p, [role]: "" }));
         if (e.kind === "check") setChecking(true);
@@ -142,7 +139,9 @@ export function MeetingDialog({
 
   // Closing the dialog ends the meeting (the hold stays).
   useEffect(() => {
-    if (!open && runRef.current !== null) teardown(true);
+    // Unconditionally: a Start still pending has no run yet, and must be
+    // cancelled too (EYES-2 b425dfff).
+    if (!open) teardown(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
   useEffect(() => () => teardown(true), []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -164,8 +163,12 @@ export function MeetingDialog({
         holdWork,
       });
       if (attemptRef.current !== attempt) {
-        // Ended while starting: end THIS run and open nothing.
-        void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
+        // Ended while starting: open nothing, and end THIS run unless a newer
+        // Start already adopted the same run (the backend returns a starting
+        // run to a second Start), which must not be stopped by this attempt.
+        if (runRef.current !== started.run_id) {
+          void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
+        }
         return;
       }
       runRef.current = started.run_id;

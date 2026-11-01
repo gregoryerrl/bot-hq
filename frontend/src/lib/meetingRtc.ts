@@ -49,13 +49,15 @@ export async function openLink(audio: HTMLAudioElement): Promise<MeetingLink> {
   } catch (err) {
     micError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   }
-  const pc = new RTCPeerConnection();
+  let pc: RTCPeerConnection | null = null;
   try {
+    pc = new RTCPeerConnection();
     return await offer(pc, mic, micError, audio);
   } catch (err) {
-    // Setup failed after the microphone opened: release it (EYES-1 e09530bc).
+    // Setup failed after the microphone opened — the connection's own
+    // constructor included: release it (EYES-1 e09530bc, EYES-2).
     for (const track of mic?.getTracks() ?? []) track.stop();
-    pc.close();
+    pc?.close();
     throw err;
   }
 }

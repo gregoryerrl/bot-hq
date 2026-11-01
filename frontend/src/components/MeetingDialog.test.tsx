@@ -117,8 +117,6 @@ describe("MeetingDialog", () => {
     await clickStart();
     await screen.findByText("Live");
     const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
-    emit({ session_id: "s1", run_id: 2, kind: "partial", role: "assistant", text: "DNS turns" });
-    expect(await screen.findByText("DNS turns")).toBeInTheDocument();
     emit({ session_id: "s1", run_id: 2, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
     emit({ session_id: "s1", run_id: 2, kind: "check", role: "check", text: "Checking: session_doc_read" });
     emit({ session_id: "s1", run_id: 1, kind: "final", role: "assistant", text: "a stale run's line" });
@@ -153,6 +151,24 @@ describe("MeetingDialog", () => {
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 7 }));
     expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
     expect(mockInvoke).not.toHaveBeenCalledWith("meeting_connect", expect.anything());
+  });
+
+  it("closing the dialog while Start is pending cancels it: no microphone afterwards", async () => {
+    let resolveStart: (v: unknown) => void = () => {};
+    const { rerender } = setup();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_start" ? new Promise((r) => (resolveStart = r)) : base(cmd, args as never),
+    );
+    await clickStart();
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MeetingDialog sessionId="s1" open={false} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    resolveStart({ run_id: 9, meeting_no: 9 });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 9 }));
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
   });
 
   it("a setup failure after the microphone opened releases it", async () => {
