@@ -664,10 +664,11 @@ mod tests {
         Incoming::Notification(crate::agents::codex::client::Notification { method: method.into(), params })
     }
 
-    /// EYES-2 42cf6c37 and 37561221 through the real pump: a secret split
-    /// across transcript chunks is redacted in the partial line shown; a
-    /// remote close returns the run to Ready (it can connect again); the
-    /// process ending clears the run so the next Start is fresh.
+    /// EYES-2 42cf6c37, d06ef04e and 37561221 through the real pump: no
+    /// partial transcript text leaves the backend, so a secret split across
+    /// chunks is never shown and the stored row is redacted whole; a remote
+    /// close returns the run to Ready (it can connect again); the process
+    /// ending clears the run so the next Start is fresh.
     #[tokio::test]
     async fn the_pump_redacts_whole_partials_and_clears_closed_runs() {
         let dir = tempfile::tempdir().unwrap();
