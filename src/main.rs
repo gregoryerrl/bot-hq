@@ -22,6 +22,15 @@ use tauri::Emitter;
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 
+// The session meeting opens the microphone in the webview, and WebKit refuses
+// it unless the app's Info.plist describes microphone use. `./start` runs the
+// bare binary, which has no bundle to carry one: tauri-codegen embeds a plist
+// only in dev mode, and bot-hq always builds with `custom-protocol`. So the
+// root `Info.plist` is embedded here (`__TEXT,__info_plist`); the bundler
+// merges the same file into a packaged `.app` on its own.
+#[cfg(target_os = "macos")]
+tauri::embed_plist::embed_info_plist!("../Info.plist");
+
 fn main() -> Result<()> {
     // Default RUST_BACKTRACE=full so a Rust panic anywhere prints a full
     // backtrace to stderr. Without this the panic dies as a bare `abort()`
