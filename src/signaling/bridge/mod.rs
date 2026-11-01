@@ -547,6 +547,11 @@ pub struct SignalingBridge {
     /// cycle and leak the tracker past session close; `upgrade()` returns None
     /// after close → a silent no-op.
     session_activity: Mutex<HashMap<String, Weak<ActivityTracker>>>,
+    /// session_id → the lock that orders a tracker's STARTUP seed against a
+    /// live hold change (EYES-2 f8d33987). The tracker is authoritative for
+    /// the meeting work hold, so its seed must never overwrite a newer change
+    /// applied while the session was starting.
+    work_hold_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// session_id → Weak ref to the session's IPAV state.
     ///
     /// Registered for exactly one reader: `deliver_oob` needs the current phase
@@ -810,6 +815,7 @@ impl SignalingBridge {
             gate_preparations: Mutex::new(HashMap::new()),
             participant_controls: Mutex::new(HashMap::new()),
             session_activity: Mutex::new(HashMap::new()),
+            work_hold_locks: std::sync::Mutex::new(HashMap::new()),
             session_phase: Mutex::new(HashMap::new()),
             storage: Mutex::new(None),
             app_handle: std::sync::OnceLock::new(),
@@ -1472,6 +1478,29 @@ impl SignalingBridge {
         self.session_activity.lock().await.insert(session_id, tracker);
     }
 
+    fn work_hold_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.work_hold_locks.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(locks.entry(session_id.to_string()).or_default())
+    }
+
+    /// Register a starting session's tracker with its work-hold seed, as ONE
+    /// step with respect to hold changes (EYES-2 f8d33987). `seed` reads the
+    /// meeting state file INSIDE the lock: a hold change persisted before the
+    /// read is in the seed; one persisted after it applies its tracker step
+    /// under this same lock, after the registration, so it lands on the
+    /// registered tracker instead of being overwritten by a stale seed.
+    pub async fn register_session_activity_seeded(
+        &self,
+        session_id: String,
+        tracker: &Arc<ActivityTracker>,
+        seed: impl FnOnce() -> bool,
+    ) {
+        let lock = self.work_hold_lock(&session_id);
+        let _ordered = lock.lock().await;
+        tracker.set_work_hold(seed());
+        self.register_session_activity(session_id, Arc::downgrade(tracker)).await;
+    }
+
     /// Apply the meeting work hold to a live session (B(a), plan of
     /// s-fcf14763). The caller has ALREADY written it to the meeting state
     /// file and holds the session's meeting lock across this call
@@ -1488,9 +1517,17 @@ impl SignalingBridge {
     }
 
     pub(crate) async fn set_work_hold_within(self: &Arc<Self>, session_id: &str, on: bool, within: std::time::Duration) -> WorkHoldDelivery {
-        let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
-        if let Some(tracker) = &tracker {
-            tracker.set_work_hold(on);
+        // The tracker step is ordered against a starting session's seed
+        // (`register_session_activity_seeded`); the ring send below is not —
+        // the caller's meeting lock already orders hold changes among
+        // themselves, and a starting ring seeds from the file.
+        {
+            let lock = self.work_hold_lock(session_id);
+            let _ordered = lock.lock().await;
+            let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
+            if let Some(tracker) = &tracker {
+                tracker.set_work_hold(on);
+            }
         }
         let seq = self.session_sequencer.lock().await.get(session_id).cloned();
         let delivery = match seq {
@@ -1600,6 +1637,12 @@ impl SignalingBridge {
         self.session_projects.lock().await.remove(session_id);
         self.session_awaiting.lock().await.remove(session_id);
         self.session_activity.lock().await.remove(session_id);
+        // The work-hold ordering lock goes with the session unless a hold
+        // change or a startup step is holding it right now.
+        self.work_hold_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|sid, lock| sid != session_id || Arc::strong_count(lock) > 1);
         self.session_phase.lock().await.remove(session_id);
         self.session_close_gate.lock().await.remove(session_id);
         self.agent_health
@@ -3154,6 +3197,47 @@ mod phase_vote_tests {
 mod tests {
     use super::*;
 
+    /// EYES-2 f8d33987: a hold change that lands while a session is starting
+    /// — between the seed's read and the tracker's publication — is applied
+    /// to the registered tracker AFTER the seed, in both directions, instead
+    /// of being overwritten by the stale seed. The interleaving is forced: the
+    /// test holds the ordering lock where the startup step holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_change_during_startup_is_not_overwritten_by_the_seed() {
+        for (stale_seed, change) in [(false, true), (true, false)] {
+            let bridge = SignalingBridge::new();
+            let tracker = crate::core::ActivityTracker::new(
+                "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into()]);
+            // Startup is mid-step: it holds the ordering lock and has read a
+            // seed that is about to go stale.
+            let lock = bridge.work_hold_lock("s1");
+            let startup = lock.lock().await;
+            let applying = {
+                let bridge = Arc::clone(&bridge);
+                tokio::spawn(async move { bridge.set_work_hold_within("s1", change, std::time::Duration::from_millis(50)).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!applying.is_finished(), "the change waits for the startup step");
+            tracker.set_work_hold(stale_seed);
+            bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+            drop(startup);
+            applying.await.unwrap();
+            assert_eq!(tracker.is_work_held(), change, "seed {stale_seed}: the newer change wins");
+        }
+    }
+
+    /// The real startup step seeds inside the lock: a change persisted BEFORE
+    /// the seed's read is in the seed itself.
+    #[tokio::test]
+    async fn the_startup_seed_is_read_inside_the_ordering_step() {
+        let bridge = SignalingBridge::new();
+        let tracker = crate::core::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into()]);
+        bridge.register_session_activity_seeded("s1".into(), &tracker, || true).await;
+        assert!(tracker.is_work_held());
+        assert!(bridge.work_held("s1").await, "registered and seeded in one step");
+    }
+
     #[test]
     fn agent_health_registry_round_trips() {
         // Batch 7: notify_agent_health caches health per (session, agent); the
@@ -3214,6 +3298,7 @@ mod tests {
                 .await
                 .insert(s.into(), Arc::new(AtomicBool::new(true)));
             b.session_activity.lock().await.insert(s.into(), Weak::new());
+            b.work_hold_locks.lock().unwrap().insert(s.into(), Arc::new(Mutex::new(())));
             b.session_phase.lock().await.insert(s.into(), Weak::new());
             b.session_close_gate
                 .lock()
@@ -3318,6 +3403,9 @@ mod tests {
         check!("session_activity", b.session_activity.lock().await, |m, s| {
             m.contains_key(s)
         });
+        check!("work_hold_locks", b.work_hold_locks.lock().unwrap(), |m, s| {
+            m.contains_key(s)
+        });
         check!("session_phase", b.session_phase.lock().await, |m, s| {
             m.contains_key(s)
         });
@@ -3384,8 +3472,9 @@ mod tests {
         // `session_open_blocking` with the rest of the router's orphaned cache,
         // 16 again since `running_gates` became a map that carries each run's
         // start (2026-10-03), 17 with `doc_seen` (feedback #102, 2026-10-12),
-        // 19 with `cl_write_log` + `digest_cursor` (feedback #76, 2026-10-13).
-        assert_eq!(report.len(), 19, "a map was dropped from this test's sweep");
+        // 19 with `cl_write_log` + `digest_cursor` (feedback #76, 2026-10-13),
+        // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01).
+        assert_eq!(report.len(), 20, "a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)

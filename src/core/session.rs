@@ -918,14 +918,19 @@ async fn spawn_session_handle(
     // AwaitingUser the moment a question is parked (instead of waiting for the
     // agent's next TurnComplete set_busy). Weak — the tracker is owned here and by
     // the SessionHandle; a strong bridge ref would cycle. Mirrors the awaiting reg.
+    //
+    // The meeting work hold survives restarts: the latch is seeded from the
+    // meeting state file in the SAME step that registers the tracker,
+    // ordered against any hold change landing meanwhile (EYES-2 f8d33987),
+    // and before any turn can be dealt. Unreadable state seeds it ON — only
+    // Resume work releases a hold (EYES-1 89c5ce83).
+    let seed_dir = paths.data_dir.clone();
+    let seed_session = session.id.clone();
     bridge
-        .register_session_activity(session.id.clone(), Arc::downgrade(&activity))
+        .register_session_activity_seeded(session.id.clone(), &activity, move || {
+            crate::meeting::store::hold_seed(&seed_dir, &seed_session).held()
+        })
         .await;
-    // The meeting work hold survives restarts: seed the latch from the
-    // meeting state file before any turn can be dealt (the ring seeds its own
-    // copy from the same file). Unreadable state seeds it ON — only Resume
-    // work releases a hold (EYES-1 89c5ce83).
-    activity.set_work_hold(crate::meeting::store::hold_seed(&paths.data_dir, &session.id).held());
     // The out-of-band tray answer posts its row inside the bridge, and that row
     // has to carry the phase envelope the agent will read — so the bridge needs
     // to be able to read this session's phase.
