@@ -84,6 +84,9 @@ export function MeetingDialog({
   // Bumped by every Start and every teardown: an attempt that finds it changed
   // after an await was cancelled (EYES-2 861090ff).
   const attemptRef = useRef(0);
+  // Starts still awaiting their reply: a cancelled attempt must not end a run
+  // a newer, still-pending Start will adopt (EYES-2 3412696c).
+  const inflightRef = useRef(0);
   const linkRef = useRef<MeetingLink | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -144,7 +147,12 @@ export function MeetingDialog({
     if (!open) teardown(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  useEffect(() => () => teardown(true), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Leaving the session (or the view) ends its meeting; the next session's
+  // dialog starts clean (EYES-2 3412696c).
+  useEffect(() => {
+    setRows([]);
+    return () => teardown(true);
+  }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = async () => {
     setError(null);
@@ -156,17 +164,21 @@ export function MeetingDialog({
     audioRef.current = audio;
     setStatus("starting");
     const attempt = ++attemptRef.current;
+    inflightRef.current += 1;
+    let replied = false;
     try {
       const started = await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
         sessionId,
         modelId,
         holdWork,
       });
+      replied = true;
+      inflightRef.current -= 1;
       if (attemptRef.current !== attempt) {
         // Ended while starting: open nothing, and end THIS run unless a newer
         // Start already adopted the same run (the backend returns a starting
         // run to a second Start), which must not be stopped by this attempt.
-        if (runRef.current !== started.run_id) {
+        if (runRef.current !== started.run_id && inflightRef.current === 0) {
           void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
         }
         return;
@@ -188,9 +200,14 @@ export function MeetingDialog({
       });
       if (runRef.current !== started.run_id) return;
       await link.pc.setRemoteDescription({ type: "answer", sdp: answer });
+      if (attemptRef.current !== attempt) {
+        closeLink(link, null);
+        return;
+      }
       setMicEnabled(link, !muted);
       setStatus("live");
     } catch (err) {
+      if (!replied) inflightRef.current -= 1;
       // Only the current attempt may report or tear down: an old failure must
       // not stop a newer meeting.
       if (attemptRef.current !== attempt) return;

@@ -171,6 +171,35 @@ describe("MeetingDialog", () => {
     expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
   });
 
+  it("a cancelled Start whose reply comes first does not end the run a newer Start adopts", async () => {
+    const replies: ((v: unknown) => void)[] = [];
+    setup();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_start" ? new Promise((r) => replies.push(r)) : base(cmd, args as never),
+    );
+    await clickStart();
+    fireEvent.click(await screen.findByRole("button", { name: "End meeting" }));
+    await clickStart();
+    replies[0]({ run_id: 7, meeting_no: 7 });
+    replies[1]({ run_id: 7, meeting_no: 7 });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", expect.objectContaining({ runId: 7 })));
+    expect(mockInvoke).not.toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 7 });
+  });
+
+  it("switching sessions ends the old session's meeting", async () => {
+    const { rerender } = setup();
+    await clickStart();
+    await screen.findByText("Live");
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MeetingDialog sessionId="s2" open onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 2 }));
+    expect(track.stopped).toBe(true);
+  });
+
   it("a setup failure after the microphone opened releases it", async () => {
     setup();
     FakePC.prototype.createOffer = async () => {
