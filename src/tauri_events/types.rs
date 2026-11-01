@@ -322,6 +322,11 @@ pub const SESSION_STAGE_DELIVERED: &str = "session:stage_delivered";
 /// banner refetches its view); [`MeetingHoldEvent`].
 pub const MEETING_HOLD: &str = "meeting:hold";
 
+/// `meeting:event` — one session-meeting event for the dialog (a transcript
+/// delta or row, a check, a phase change, an error, the close), always
+/// tagged with its run; `meeting::runtime::MeetingEvent`.
+pub const MEETING_EVENT: &str = "meeting:event";
+
 /// The [`MEETING_HOLD`] payload.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
 pub struct MeetingHoldEvent {

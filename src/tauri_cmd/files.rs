@@ -186,15 +186,9 @@ fn secret_class_under(root: &Path, candidate: &Path) -> bool {
         let std::path::Component::Normal(n) = c else {
             return false;
         };
-        let n = n.to_string_lossy();
-        let lower = n.to_ascii_lowercase();
-        if matches!(lower.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg") {
-            return true;
-        }
-        // One list serves the viewer and the CL push scanner: `.env*` (minus
-        // the value-less `.example`/`.template` forms), keys, keystores,
-        // credentials files — `filename_reason` owns it.
-        crate::policy::secret_scan::filename_reason(&n).is_some()
+        // One list serves the viewer, the CL push scanner and the meeting's
+        // research reads: `secret_class_component` owns it.
+        crate::policy::secret_scan::secret_class_component(&n.to_string_lossy())
     })
 }
 

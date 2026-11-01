@@ -161,7 +161,7 @@ pub fn save(data_dir: &Path, session_id: &str, state: &MeetingState) -> Result<(
 }
 
 /// One line of a meeting transcript.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct TranscriptRow {
     pub meeting_no: u64,
     pub run_id: u64,

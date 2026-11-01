@@ -52,22 +52,29 @@ fn request_handler(reads: Arc<RepoReads>) -> ServerRequestHandler {
     })
 }
 
-fn helper_catalog(cfg: &mut SpawnConfig) -> Result<tempfile::TempDir> {
-    let home=cfg.account_dir.as_deref().context("helper account is missing")?;
-    let source: Value=serde_json::from_slice(&std::fs::read(std::path::Path::new(home).join("models_cache.json"))?)?;
+/// A private one-model catalog from the home's own: text input only and NO
+/// patch tool. The caller keeps the returned dir alive; the file is
+/// `<dir>/model.json`. Shared by managed helpers and the session meeting.
+pub(crate) fn text_only_catalog(home: &std::path::Path, model_name: &str, context_window: Option<i64>) -> Result<tempfile::TempDir> {
+    let source: Value=serde_json::from_slice(&std::fs::read(home.join("models_cache.json"))?)?;
     let mut model=source["models"].as_array().context("model catalog missing")?.iter()
-        .find(|m|m["slug"]==cfg.config.model_name).context("helper model is absent from the account catalog; test its connection first")?.clone();
+        .find(|m|m["slug"]==model_name).context("the model is absent from the account catalog; test its connection first")?.clone();
     model["input_modalities"]=json!(["text"]);
     model["apply_patch_tool_type"]=Value::Null;
-    if let Some(window)=cfg.config.context_window.filter(|w|*w>0) {model["context_window"]=json!(window);model["max_context_window"]=json!(window);}
+    if let Some(window)=context_window.filter(|w|*w>0) {model["context_window"]=json!(window);model["max_context_window"]=json!(window);}
     let temp=tempfile::Builder::new().prefix("bot-hq-helper-catalog-").tempdir()?;
-    let path=temp.path().join("model.json");
-    std::fs::write(&path,serde_json::to_vec(&json!({"models":[model]}))?)?;
-    cfg.codex.as_mut().context("Codex helper settings missing")?.model_catalog=Some(path);
+    std::fs::write(temp.path().join("model.json"),serde_json::to_vec(&json!({"models":[model]}))?)?;
     Ok(temp)
 }
 
-fn validate_mcp_inventory(status: &Value) -> Result<()> {
+fn helper_catalog(cfg: &mut SpawnConfig) -> Result<tempfile::TempDir> {
+    let home=cfg.account_dir.as_deref().context("helper account is missing")?;
+    let temp=text_only_catalog(std::path::Path::new(home),&cfg.config.model_name,cfg.config.context_window)?;
+    cfg.codex.as_mut().context("Codex helper settings missing")?.model_catalog=Some(temp.path().join("model.json"));
+    Ok(temp)
+}
+
+pub(crate) fn validate_mcp_inventory(status: &Value) -> Result<()> {
     ensure!(status.get("nextCursor").is_none_or(Value::is_null),"helper MCP inventory was not fully checked");
     for server in status["data"].as_array().context("helper MCP inventory missing")? {
         ensure!(server["tools"].as_object().is_some_and(serde_json::Map::is_empty),"helper exposed an MCP tool");
@@ -93,10 +100,9 @@ fn check_tool_start(method: &str, item: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn start_thread(client: &CodexClient, cfg: &SpawnConfig) -> Result<(String, usize)> {
-    client.request("initialize",json!({"clientInfo":{"name":"bot-hq-helper","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":super::spawn::OPT_OUT_NOTIFICATIONS}})).await?;
-    client.notify("initialized",json!({})).await?;
-    let cwd=cfg.working_dir.as_ref().context("missing helper repository")?.canonicalize()?;
+/// The home's configured MCP servers, each rewritten as a DISABLED per-thread
+/// override. Shared by managed helpers and the session meeting.
+pub(crate) async fn disabled_mcp_config(client: &CodexClient, cwd: &std::path::Path) -> Result<serde_json::Map<String, Value>> {
     let resolved=client.request("config/read",json!({"includeLayers":false,"cwd":cwd})).await?;
     let mut servers=serde_json::Map::new();
     if let Some(configured)=resolved["config"].get("mcp_servers") {
@@ -110,6 +116,29 @@ async fn start_thread(client: &CodexClient, cfg: &SpawnConfig) -> Result<(String
             servers.insert(name.clone(),Value::Object(disabled));
         }
     }
+    Ok(servers)
+}
+
+/// The thread's feature inventory, checked strictly: complete (no cursor),
+/// every `off` name present and false, every `on` name present and true.
+pub(crate) async fn check_features(client: &CodexClient, thread: &str, off: &[&str], on: &[&str]) -> Result<()> {
+    let features=client.request("experimentalFeature/list",json!({"threadId":thread,"limit":1000})).await?;
+    ensure!(features.get("nextCursor").is_none_or(Value::is_null),"feature inventory was not fully checked");
+    let features=features["data"].as_array().context("feature inventory missing")?;
+    for name in off {
+        ensure!(features.iter().any(|f|f["name"]==*name && f["enabled"]==false),"feature {name} was not disabled");
+    }
+    for name in on {
+        ensure!(features.iter().any(|f|f["name"]==*name && f["enabled"]==true),"feature {name} is not enabled");
+    }
+    Ok(())
+}
+
+async fn start_thread(client: &CodexClient, cfg: &SpawnConfig) -> Result<(String, usize)> {
+    client.request("initialize",json!({"clientInfo":{"name":"bot-hq-helper","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":super::spawn::OPT_OUT_NOTIFICATIONS}})).await?;
+    client.notify("initialized",json!({})).await?;
+    let cwd=cfg.working_dir.as_ref().context("missing helper repository")?.canonicalize()?;
+    let servers=disabled_mcp_config(client,&cwd).await?;
     let instructions=std::fs::read_to_string(&cfg.system_prompt_path)?;
     let started=client.request("thread/start",json!({
         "model":cfg.config.model_name,"cwd":cwd,"approvalPolicy":"never","sandbox":"read-only","ephemeral":true,
@@ -118,12 +147,7 @@ async fn start_thread(client: &CodexClient, cfg: &SpawnConfig) -> Result<(String
     })).await?;
     ensure!(started["sandbox"]["type"]=="readOnly" && started["approvalPolicy"]=="never","helper sandbox or approval policy was not installed");
     let thread=started["thread"]["id"].as_str().context("helper thread id missing")?.to_string();
-    let features=client.request("experimentalFeature/list",json!({"threadId":thread,"limit":1000})).await?;
-    ensure!(features.get("nextCursor").is_none_or(Value::is_null),"helper feature inventory was not fully checked");
-    let features=features["data"].as_array().context("helper feature inventory missing")?;
-    for name in ["view_image","shell_tool","hooks","apps","plugins","memories","multi_agent","multi_agent_v2"] {
-        ensure!(features.iter().any(|f|f["name"]==name && f["enabled"]==false),"helper feature {name} was not disabled");
-    }
+    check_features(client,&thread,&["view_image","shell_tool","hooks","apps","plugins","memories","multi_agent","multi_agent_v2"],&[]).await?;
     let status=client.request("mcpServerStatus/list",json!({"threadId":thread,"limit":100})).await?;
     validate_mcp_inventory(&status)?;
     Ok((thread,servers.len()))

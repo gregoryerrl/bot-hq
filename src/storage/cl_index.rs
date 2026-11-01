@@ -135,6 +135,18 @@ impl Storage {
             .await
     }
 
+    /// The project's CL files the user hid from agents (`agent_visible = 0`):
+    /// the session meeting's CL reads refuse them on every path.
+    pub async fn cl_agent_invisible_paths(&self, project_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT file_path FROM cl_index WHERE project_id = ? AND agent_visible = 0",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Flip a file's agent visibility. Returns false when no such row exists.
     pub async fn set_cl_agent_visibility(
         &self,

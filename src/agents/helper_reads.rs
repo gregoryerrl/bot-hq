@@ -11,7 +11,12 @@ const MAX_REPLY: usize = 24 * 1024;
 const MAX_SCAN: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2000;
 
-pub struct RepoReads { root: PathBuf, directory: File }
+/// A path a reader must not open, list or search (repo-relative). The
+/// meeting's research reads refuse credential-class components and CL files
+/// the user hid from agents; managed helpers use none.
+pub type ExcludeFn = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+pub struct RepoReads { root: PathBuf, directory: File, exclude: Option<ExcludeFn> }
 
 impl RepoReads {
     pub fn new(root: &Path) -> Result<Self> {
@@ -22,7 +27,24 @@ impl RepoReads {
         let directory = File::open(&root)?;
         ensure!(directory.metadata()?.is_dir(), "helper root is not a directory");
         ensure!(cfg!(unix), "Codex helper file access currently requires Unix descriptor-relative reads");
-        Ok(Self { root, directory })
+        Ok(Self { root, directory, exclude: None })
+    }
+
+    /// Refuse every path `exclude` names — the direct read of one, and any
+    /// candidate a list or search walk reaches, BEFORE it is opened. A
+    /// directory the rule names is never entered.
+    pub fn with_exclusion(mut self, exclude: ExcludeFn) -> Self {
+        self.exclude = Some(exclude);
+        self
+    }
+
+    /// The rule sees the path NORMALIZED (no `.` components): a walk from
+    /// the root yields `./notes/x.md`, and a set of hidden paths names
+    /// `notes/x.md`.
+    fn excluded(&self, relative: &Path) -> bool {
+        let Some(exclude) = self.exclude.as_ref() else { return false };
+        let normal: PathBuf = relative.components().filter(|c| matches!(c, Component::Normal(_))).collect();
+        exclude(&normal)
     }
 
     fn relative(&self, raw: &str) -> Result<PathBuf> {
@@ -113,6 +135,7 @@ impl RepoReads {
         ensure!(args.keys().all(|k| keys.contains(&k.as_str())), "unknown helper argument");
         let raw = match args.get("path") { None => ".", Some(v) => v.as_str().context("path must be a string")? };
         let path = self.relative(raw)?;
+        ensure!(!self.excluded(&path), "read refused: that path is a credential-class or hidden file");
         let mut out = Vec::new();
         let mut bytes = 0;
         let mut truncated = false;
@@ -138,6 +161,9 @@ impl RepoReads {
             let mut scanned = 0;
             let deadline = std::time::Instant::now()+std::time::Duration::from_secs(2);
             while let Some(path) = pending.pop() {
+                // Checked before the open: an excluded file is never read,
+                // an excluded directory never listed.
+                if self.excluded(&path) { continue; }
                 visited += 1;
                 if visited > MAX_ENTRIES || scanned >= MAX_SCAN || std::time::Instant::now()>=deadline { truncated=true; break; }
                 let file = match self.open(&path) { Ok(f)=>f, Err(_) => continue };
@@ -202,6 +228,39 @@ mod tests {
         std::fs::rename(&root,t.path().join("moved")).unwrap(); std::os::unix::fs::symlink(t.path(),&root).unwrap();
         assert!(r.call("repo_read",&json!({"path":"secret"})).is_err());
     }
+    /// The meeting's credential rule (EYES-1 2f5dc35a): `env/prod.env` is
+    /// refused on a direct read, absent from a list, and never searched — even
+    /// when the search pattern is inside it; a symlink alias to it is refused
+    /// (descriptor walk, O_NOFOLLOW); a forbidden descendant is not found by
+    /// a search from the root; a path the user hid is refused the same way.
+    #[test]
+    fn an_exclusion_refuses_reads_lists_and_searches_before_opening() {
+        let t=tempfile::tempdir().unwrap(); let root=t.path().join("cl"); std::fs::create_dir_all(root.join("env")).unwrap();
+        std::fs::create_dir_all(root.join("notes/.ssh")).unwrap();
+        std::fs::write(root.join("env/prod.env"),"DB_PASSWORD=hunter2-needle\n").unwrap();
+        std::fs::write(root.join("notes/.ssh/id_rsa"),"needle key\n").unwrap();
+        std::fs::write(root.join("notes/diary.md"),"private needle\n").unwrap();
+        std::fs::write(root.join("notes/plan.md"),"public needle\n").unwrap();
+        std::os::unix::fs::symlink(root.join("env/prod.env"),root.join("alias.txt")).unwrap();
+        let hidden: std::collections::HashSet<PathBuf> = [PathBuf::from("notes/diary.md")].into_iter().collect();
+        let r=RepoReads::new(&root).unwrap().with_exclusion(std::sync::Arc::new(move |p: &Path| {
+            p.components().any(|c| matches!(c, Component::Normal(n) if crate::policy::secret_scan::secret_class_component(&n.to_string_lossy())))
+                || hidden.contains(p)
+        }));
+        for path in ["env/prod.env","./env/prod.env","notes/.ssh/id_rsa","notes/diary.md"] {
+            assert!(r.call("repo_read",&json!({"path":path})).is_err(), "{path}");
+        }
+        assert!(r.call("repo_read",&json!({"path":"alias.txt"})).is_err(), "a symlink alias is refused");
+        let list=r.call("repo_list",&json!({})).unwrap().to_string();
+        assert!(list.contains("notes/plan.md") && !list.contains("prod.env") && !list.contains("id_rsa") && !list.contains("diary"), "{list}");
+        let search=r.call("repo_search",&json!({"pattern":"needle"})).unwrap().to_string();
+        assert!(search.contains("public needle"), "{search}");
+        for leaked in ["hunter2","needle key","private needle"] { assert!(!search.contains(leaked), "{leaked} in {search}"); }
+        let inside=r.call("repo_search",&json!({"path":"env","pattern":"needle"})).unwrap().to_string();
+        assert!(!inside.contains("hunter2"), "a search started beside the file still never reads it: {inside}");
+        assert!(r.call("repo_list",&json!({"path":"notes/.ssh"})).is_err());
+    }
+
     #[test]
     fn large_results_are_bounded_and_special_files_refused() {
         let t=tempfile::tempdir().unwrap(); let r=RepoReads::new(t.path()).unwrap();

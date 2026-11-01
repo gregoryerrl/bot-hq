@@ -74,3 +74,190 @@ fn delivery_warning(on: bool, delivery: crate::signaling::WorkHoldDelivery) -> O
         ),
     }
 }
+
+/// A Codex model row the meeting's researcher can run on (it needs a signed-in
+/// Codex home: realtime voice uses that home's ChatGPT login).
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct MeetingModelView {
+    pub id: String,
+    pub display_name: String,
+    pub model_name: String,
+}
+
+/// The Codex rows with a home, favorites first then by name.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_models(core: tauri::State<'_, Arc<CoreAppState>>) -> Result<Vec<MeetingModelView>, AppError> {
+    let mut models: Vec<_> = core.storage.list_models().await.map_err(|e| AppError::DbError(format!("{e:#}")))?
+        .into_iter()
+        .filter(|m| m.runtime() == crate::agents::runtime::Runtime::Codex
+            && m.claude_config_dir.as_deref().is_some_and(|d| !d.trim().is_empty()))
+        .collect();
+    models.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| a.display_name.cmp(&b.display_name)));
+    Ok(models.into_iter().map(|m| MeetingModelView { id: m.id, display_name: m.display_name, model_name: m.model_name }).collect())
+}
+
+/// What the dialog paints first: the hold, the live run and the transcript.
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct MeetingView {
+    pub hold: MeetingHoldView,
+    pub run_id: Option<u64>,
+    pub phase: Option<crate::meeting::runtime::RunPhase>,
+    pub model_id: Option<String>,
+    pub transcript: Vec<crate::meeting::store::TranscriptRow>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_get(core: tauri::State<'_, Arc<CoreAppState>>, session_id: String) -> Result<MeetingView, AppError> {
+    let hold = hold_view(&core, &session_id).await?;
+    let run = core.meetings.run_view(&session_id).await.map_err(|e| AppError::Validation(format!("{e:#}")))?;
+    let model_id = match crate::meeting::store::load(core.meetings.data_dir(), &session_id) {
+        crate::meeting::store::Loaded::Valid(state) => state.model_id,
+        _ => None,
+    };
+    let (transcript, _) = crate::meeting::store::read_transcript(core.meetings.data_dir(), &session_id, 400)
+        .map_err(|e| AppError::Internal(format!("{e:#}")))?;
+    Ok(MeetingView { hold, run_id: run.map(|r| r.0), phase: run.map(|r| r.1), model_id, transcript })
+}
+
+/// The researcher's reach for this session: its repository and its project's
+/// Context Library, each refusing credential-class paths (and, for the CL,
+/// the files hidden from agents).
+async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::meeting::tools::ToolContext, AppError> {
+    use crate::agents::helper_reads::RepoReads;
+    use crate::meeting::tools;
+    let session = core.storage.get_session(session_id).await.map_err(|e| AppError::DbError(format!("{e:#}")))?
+        .ok_or_else(|| AppError::NotFound(format!("session {session_id}")))?;
+    let repo = session.working_repo_path.as_deref()
+        .filter(|p| std::path::Path::new(p).is_dir())
+        .map(|p| RepoReads::new(std::path::Path::new(p)).map(|r| r.with_exclusion(tools::repo_exclusion())))
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("the session repository cannot be read: {e:#}")))?;
+    let cl = match core.bridge.project_for_session(session_id).await {
+        Some(project) => {
+            let root = core.paths.cl_dir.join("projects").join(&project);
+            if root.is_dir() {
+                let hidden = core.storage.cl_agent_invisible_paths(&project).await
+                    .map_err(|e| AppError::DbError(format!("{e:#}")))?
+                    .into_iter().map(std::path::PathBuf::from).collect();
+                Some(RepoReads::new(&root).map(|r| r.with_exclusion(tools::cl_exclusion(hidden)))
+                    .map_err(|e| AppError::Internal(format!("the Context Library cannot be read: {e:#}")))?)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    Ok(tools::ToolContext {
+        session_id: session_id.to_string(),
+        storage: core.storage.clone(),
+        handle: tokio::runtime::Handle::current(),
+        data_dir: core.meetings.data_dir().to_path_buf(),
+        repo,
+        cl,
+    })
+}
+
+fn event_sink(app: tauri::AppHandle) -> crate::meeting::runtime::EventSink {
+    Arc::new(move |event| {
+        use tauri::Emitter;
+        let _ = app.emit(crate::tauri_events::types::MEETING_EVENT, event);
+    })
+}
+
+/// Start a meeting: hold the work first when asked (the user's default), then
+/// start the read-only researcher. The hold stays even if the start fails.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_start(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    model_id: String,
+    hold_work: bool,
+) -> Result<crate::meeting::runtime::StartedView, AppError> {
+    if hold_work {
+        core.set_work_hold(&session_id, true).await
+            .map_err(|e| AppError::Internal(format!("the work hold could not be saved: {e:#}")))?;
+    }
+    let model = core.storage.get_model(&model_id).await.map_err(|e| AppError::DbError(format!("{e:#}")))?
+        .ok_or_else(|| AppError::NotFound(format!("model {model_id}")))?;
+    if model.runtime() != crate::agents::runtime::Runtime::Codex {
+        return Err(AppError::Validation("the meeting needs a Codex model row (realtime voice runs through Codex)".into()));
+    }
+    let home = model.claude_config_dir.clone().filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| AppError::Validation("that Codex model row has no Codex home".into()))?;
+    let ctx = tool_context(&core, &session_id).await?;
+    let req = crate::meeting::runtime::StartRequest {
+        session_id: session_id.clone(),
+        codex_bin: "codex".into(),
+        model_id: model.id.clone(),
+        model_name: model.model_name.clone(),
+        codex_home: std::path::PathBuf::from(home),
+        context_window: model.context_window,
+    };
+    core.meetings.start_run(req, ctx, event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+/// The typed facts the voice's developer item carries — no stored text.
+async fn machine_facts(core: &CoreAppState, session_id: &str) -> Result<crate::meeting::prompts::MachineFacts, AppError> {
+    let db = |e: anyhow::Error| AppError::DbError(format!("{e:#}"));
+    let phase = core.storage.persisted_ipav_phase(session_id).await.map_err(db)?
+        .and_then(|p| crate::core::ipav::IpavPhase::parse(&p));
+    let hold = core.meetings.hold_view(session_id).await.map_err(|e| AppError::Validation(format!("{e:#}")))?;
+    let participants = core.storage.participants_for_session(session_id).await.map_err(db)?
+        .iter().filter(|p| p.enabled).count();
+    let documents = core.storage.session_documents_for(session_id, None, None).await.map_err(db)?
+        .iter().filter(|d| !d.slug.contains('@')).count();
+    let (rows, _) = crate::meeting::store::read_transcript(core.meetings.data_dir(), session_id, 5000)
+        .map_err(|e| AppError::Internal(format!("{e:#}")))?;
+    let current = match crate::meeting::store::load(core.meetings.data_dir(), session_id) {
+        crate::meeting::store::Loaded::Valid(s) => s.meeting_no,
+        _ => 0,
+    };
+    let latest_meeting_at = rows.iter().rev().find(|r| r.meeting_no < current)
+        .and_then(|r| r.at.parse::<chrono::DateTime<chrono::Utc>>().ok());
+    Ok(crate::meeting::prompts::MachineFacts {
+        phase,
+        work_held: hold.active,
+        hold_since: hold.since.as_deref().and_then(|s| s.parse().ok()),
+        now: chrono::Utc::now(),
+        participants,
+        documents,
+        earlier_meetings: current.saturating_sub(1),
+        latest_meeting_at,
+    })
+}
+
+/// Connect the dialog's WebRTC offer; returns the voice service's answer SDP.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_connect(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    offer_sdp: String,
+) -> Result<String, AppError> {
+    let facts = machine_facts(&core, &session_id).await?;
+    core.meetings.connect_run(&session_id, run_id, &offer_sdp, facts).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_send_text(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    text: String,
+) -> Result<(), AppError> {
+    core.meetings.send_text(&session_id, run_id, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+/// End the meeting (the dialog's End or close). The work hold is untouched.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_end(core: tauri::State<'_, Arc<CoreAppState>>, session_id: String, run_id: u64) -> Result<(), AppError> {
+    core.meetings.end_run(&session_id, run_id).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}

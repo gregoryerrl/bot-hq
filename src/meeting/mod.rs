@@ -7,7 +7,10 @@
 //! reported (EYES-2 68a5d6bc): an atomic rename protects the file's bytes, not
 //! a read-modify-write raced by two callbacks.
 
+pub mod prompts;
+pub mod runtime;
 pub mod store;
+pub mod tools;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -29,6 +32,13 @@ pub struct HoldView {
 /// One session's meeting, behind its own lock.
 pub struct MeetingSlot {
     pub(crate) inner: tokio::sync::Mutex<MeetingInner>,
+    /// The newest run ever started here (0 = none). A run's pump persists
+    /// transcript rows only while it is still the latest: a stale run's late
+    /// events never reach the record (EYES-2 68a5d6bc).
+    pub(crate) latest_run: std::sync::atomic::AtomicU64,
+    /// The run the dialog is showing (0 = none). Events are emitted only for
+    /// it; End clears it after the pump has flushed.
+    pub(crate) live_run: std::sync::atomic::AtomicU64,
 }
 
 /// The in-memory source of truth for one session's meeting.
@@ -38,17 +48,19 @@ pub struct MeetingInner {
     /// (fail closed) and the next successful write replaces it, keeping the
     /// unreadable bytes beside it for inspection.
     pub state_error: Option<String>,
+    /// The meeting's live run, if one is starting, connected or ending.
+    pub run: Option<runtime::ActiveRun>,
 }
 
 impl MeetingInner {
     fn load(data_dir: &std::path::Path, session_id: &str) -> Self {
         match store::load(data_dir, session_id) {
-            store::Loaded::Missing => Self { state: store::MeetingState::fresh(), state_error: None },
-            store::Loaded::Valid(state) => Self { state, state_error: None },
+            store::Loaded::Missing => Self { state: store::MeetingState::fresh(), state_error: None, run: None },
+            store::Loaded::Valid(state) => Self { state, state_error: None, run: None },
             store::Loaded::Unreadable(why) => {
                 let mut state = store::MeetingState::fresh();
                 state.hold.active = true;
-                Self { state, state_error: Some(why) }
+                Self { state, state_error: Some(why), run: None }
             }
         }
     }
@@ -99,6 +111,8 @@ impl MeetingRegistry {
         }
         let slot = Arc::new(MeetingSlot {
             inner: tokio::sync::Mutex::new(MeetingInner::load(&self.data_dir, session_id)),
+            latest_run: std::sync::atomic::AtomicU64::new(0),
+            live_run: std::sync::atomic::AtomicU64::new(0),
         });
         slots.insert(session_id.to_string(), Arc::clone(&slot));
         Ok(slot)

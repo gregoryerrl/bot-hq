@@ -1758,6 +1758,9 @@ impl AppState {
         }
         // Reap the session's PTY terminal alongside the agent subprocesses.
         self.terminals.kill_and_remove(id).await;
+        // …and its meeting's Codex process, if a meeting is running. The
+        // work hold and the transcript stay on disk with the session.
+        self.meetings.end_session(id).await;
         // The session's pending tray items are moot now the agents are gone —
         // withdraw them so a closed session doesn't leave dead `pending` rows.
         // A QUEUED outward publish (0080) is named first: the sweep below

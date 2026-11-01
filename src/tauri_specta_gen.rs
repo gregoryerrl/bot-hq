@@ -69,6 +69,12 @@ pub fn builder() -> Builder<tauri::Wry> {
         // The session meeting (voice meeting slice 1): the work hold.
         meeting::meeting_hold_get,
         meeting::meeting_hold_set,
+        meeting::meeting_models,
+        meeting::meeting_get,
+        meeting::meeting_start,
+        meeting::meeting_connect,
+        meeting::meeting_send_text,
+        meeting::meeting_end,
         terminal::terminal_input,
         terminal::terminal_resize,
         // Agent configs

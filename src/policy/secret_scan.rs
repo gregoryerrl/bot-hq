@@ -64,6 +64,17 @@ pub(crate) fn filename_reason(name: &str) -> Option<&'static str> {
     None
 }
 
+/// One path component that marks a credential-bearing place: the dot-dirs
+/// that hold keys and tokens (`.git`, `.ssh`, `.aws`, `.gnupg`) or a
+/// [`filename_reason`] name (`.env*` except the value-less forms, `prod.env`,
+/// keys, keystores, credentials files). The ONE list the file viewer and the
+/// meeting's research reads refuse by — a reader checks every component of a
+/// path, so a credential file inside an innocent directory is refused too.
+pub(crate) fn secret_class_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg") || filename_reason(name).is_some()
+}
+
 /// One secret-shaped stretch of a DECODED text: byte offsets (always on char
 /// boundaries — every shape is ASCII) and what it is.
 ///
