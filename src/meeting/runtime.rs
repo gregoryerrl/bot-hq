@@ -313,9 +313,12 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             "thread/realtime/transcript/delta" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 let delta = p["delta"].as_str().unwrap_or_default();
-                partial.entry(role.clone()).or_default().push_str(delta);
+                let text = partial.entry(role.clone()).or_default();
+                text.push_str(delta);
+                // The WHOLE partial line is redacted and sent, never a chunk:
+                // a secret split across chunks is caught (EYES-2 42cf6c37).
                 if live {
-                    emit(&sink, &session_id, run_id, "delta", Some(&role), Some(crate::policy::secret_scan::redact(delta).into_owned()));
+                    emit(&sink, &session_id, run_id, "partial", Some(&role), Some(crate::policy::secret_scan::redact(text).into_owned()));
                 }
             }
             "thread/realtime/transcript/done" => {
@@ -342,6 +345,13 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             }
             "thread/realtime/closed" => {
                 flush(&mut partial);
+                // The call ended (remotely or by stop): the run can connect
+                // again with a fresh offer (EYES-2 37561221).
+                if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == run_id) {
+                    if matches!(run.phase, RunPhase::Live | RunPhase::Connecting) {
+                        run.phase = RunPhase::Ready;
+                    }
+                }
                 if live {
                     emit(&sink, &session_id, run_id, "closed", None, p["reason"].as_str().map(Into::into));
                 }
@@ -350,7 +360,15 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
         }
     }
     flush(&mut partial);
-    if slot.live_run.load(Ordering::Acquire) == run_id {
+    // The process is gone: a dead run must not be handed to the next Start
+    // (EYES-2 37561221).
+    {
+        let mut inner = slot.inner.lock().await;
+        if inner.run.as_ref().is_some_and(|r| r.run_id == run_id && r.phase != RunPhase::Ending) {
+            inner.run = None;
+        }
+    }
+    if slot.live_run.compare_exchange(run_id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         emit(&sink, &session_id, run_id, "closed", None, Some("the meeting process ended".into()));
     }
 }
@@ -531,6 +549,48 @@ mod tests {
             phase: None, work_held: false, hold_since: None, now: "2026-11-01T00:00:00Z".parse().unwrap(),
             participants: 2, documents: 0, earlier_meetings: 0, latest_meeting_at: None,
         }
+    }
+
+    fn note(method: &str, params: Value) -> Incoming {
+        Incoming::Notification(crate::agents::codex::client::Notification { method: method.into(), params })
+    }
+
+    /// EYES-2 42cf6c37 and 37561221 through the real pump: a secret split
+    /// across transcript chunks is redacted in the partial line shown; a
+    /// remote close returns the run to Ready (it can connect again); the
+    /// process ending clears the run so the next Start is fresh.
+    #[tokio::test]
+    async fn the_pump_redacts_whole_partials_and_clears_closed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let slot = reg.slot("s-1").unwrap();
+        {
+            let mut inner = slot.inner.lock().await;
+            let mut run = ActiveRun::starting(1, 1);
+            run.phase = RunPhase::Live;
+            inner.run = Some(run);
+        }
+        slot.latest_run.store(1, Ordering::Release);
+        slot.live_run.store(1, Ordering::Release);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<MeetingEvent>::new()));
+        let sink: EventSink = { let seen = Arc::clone(&seen); Arc::new(move |e| seen.lock().unwrap().push(e)) };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": format!("my token {}", &token[..10])}))).unwrap();
+        tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": &token[10..]}))).unwrap();
+        tx.send(note("thread/realtime/closed", json!({"reason": "remote"}))).unwrap();
+        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1,
+            Arc::new(std::sync::Mutex::new(None)), rx, sink));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let partials: Vec<String> = seen.lock().unwrap().iter().filter(|e| e.kind == "partial").filter_map(|e| e.text.clone()).collect();
+        assert_eq!(partials.len(), 2);
+        assert!(!partials[1].contains(&token), "the whole partial is redacted: {:?}", partials[1]);
+        assert_eq!(slot.inner.lock().await.run.as_ref().map(|r| r.phase), Some(RunPhase::Ready), "a remote close can reconnect");
+        drop(tx);
+        pump.await.unwrap();
+        assert!(slot.inner.lock().await.run.is_none(), "a dead run is not handed to the next Start");
+        let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
+        assert!(rows.iter().all(|r| !r.text.contains(&token)), "{rows:?}");
     }
 
     #[test]

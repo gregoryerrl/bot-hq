@@ -117,7 +117,7 @@ describe("MeetingDialog", () => {
     await clickStart();
     await screen.findByText("Live");
     const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
-    emit({ session_id: "s1", run_id: 2, kind: "delta", role: "assistant", text: "DNS turns" });
+    emit({ session_id: "s1", run_id: 2, kind: "partial", role: "assistant", text: "DNS turns" });
     expect(await screen.findByText("DNS turns")).toBeInTheDocument();
     emit({ session_id: "s1", run_id: 2, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
     emit({ session_id: "s1", run_id: 2, kind: "check", role: "check", text: "Checking: session_doc_read" });
@@ -138,6 +138,35 @@ describe("MeetingDialog", () => {
     resolve("v=0 late answer");
     await waitFor(() => expect(track.stopped).toBe(true));
     expect(FakePC.last?.remote).toBeNull();
+  });
+
+  it("an End while Start is pending ends that run and never opens the microphone", async () => {
+    let resolveStart: (v: unknown) => void = () => {};
+    setup();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_start" ? new Promise((r) => (resolveStart = r)) : base(cmd, args as never),
+    );
+    await clickStart();
+    fireEvent.click(await screen.findByRole("button", { name: "End meeting" }));
+    resolveStart({ run_id: 7, meeting_no: 7 });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 7 }));
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalledWith("meeting_connect", expect.anything());
+  });
+
+  it("a setup failure after the microphone opened releases it", async () => {
+    setup();
+    FakePC.prototype.createOffer = async () => {
+      throw new Error("no offer");
+    };
+    try {
+      await clickStart();
+      expect(await screen.findByRole("alert")).toHaveTextContent("no offer");
+      expect(track.stopped).toBe(true);
+    } finally {
+      FakePC.prototype.createOffer = async () => ({ type: "offer", sdp: "v=0 offer" });
+    }
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {

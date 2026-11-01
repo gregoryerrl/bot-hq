@@ -81,6 +81,9 @@ export function MeetingDialog({
   const [checking, setChecking] = useState(false);
   const [text, setText] = useState("");
   const runRef = useRef<number | null>(null);
+  // Bumped by every Start and every teardown: an attempt that finds it changed
+  // after an await was cancelled (EYES-2 861090ff).
+  const attemptRef = useRef(0);
   const linkRef = useRef<MeetingLink | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -103,8 +106,9 @@ export function MeetingDialog({
     "meeting:event",
     (e) => {
       if (e.session_id !== sessionId || e.run_id !== runRef.current) return;
-      if (e.kind === "delta" && e.role) {
-        setPartial((p) => ({ ...p, [e.role as string]: (p[e.role as string] ?? "") + (e.text ?? "") }));
+      if (e.kind === "partial" && e.role) {
+        // The backend sends the whole redacted partial line each time.
+        setPartial((p) => ({ ...p, [e.role as string]: e.text ?? "" }));
       } else if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
         const role = e.role ?? "system";
         if (e.kind === "final") setPartial((p) => ({ ...p, [role]: "" }));
@@ -115,13 +119,14 @@ export function MeetingDialog({
           { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
         ]);
       } else if (e.kind === "closed") {
-        teardown(false);
+        teardown(true);
       }
     },
     [sessionId],
   );
 
   const teardown = (callEnd: boolean) => {
+    attemptRef.current += 1;
     const run = runRef.current;
     runRef.current = null;
     closeLink(linkRef.current, audioRef.current);
@@ -151,12 +156,18 @@ export function MeetingDialog({
     void audio.play().catch(() => {});
     audioRef.current = audio;
     setStatus("starting");
+    const attempt = ++attemptRef.current;
     try {
       const started = await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
         sessionId,
         modelId,
         holdWork,
       });
+      if (attemptRef.current !== attempt) {
+        // Ended while starting: end THIS run and open nothing.
+        void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
+        return;
+      }
       runRef.current = started.run_id;
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
       const link = await openLink(audio);
@@ -177,6 +188,9 @@ export function MeetingDialog({
       setMicEnabled(link, !muted);
       setStatus("live");
     } catch (err) {
+      // Only the current attempt may report or tear down: an old failure must
+      // not stop a newer meeting.
+      if (attemptRef.current !== attempt) return;
       setError(errorMessage(err));
       if (runRef.current !== null) teardown(true);
       setStatus("error");

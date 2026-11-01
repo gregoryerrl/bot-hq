@@ -50,6 +50,17 @@ export async function openLink(audio: HTMLAudioElement): Promise<MeetingLink> {
     micError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   }
   const pc = new RTCPeerConnection();
+  try {
+    return await offer(pc, mic, micError, audio);
+  } catch (err) {
+    // Setup failed after the microphone opened: release it (EYES-1 e09530bc).
+    for (const track of mic?.getTracks() ?? []) track.stop();
+    pc.close();
+    throw err;
+  }
+}
+
+async function offer(pc: RTCPeerConnection, mic: MediaStream | null, micError: string | null, audio: HTMLAudioElement): Promise<MeetingLink> {
   if (mic) {
     for (const track of mic.getAudioTracks()) pc.addTrack(track, mic);
   } else {
