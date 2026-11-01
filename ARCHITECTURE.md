@@ -2551,6 +2551,16 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   `transcript.jsonl` (append-only) — files, because a branch migration on the
   real data dir would stop main's binary booting. Runs are numbered; a stale
   run's events are neither saved nor shown.
+- **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
+  run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
+  `meeting_end` must name it, so a cancelled request's late reply can only end
+  its own run. The session's `MeetingSlot` is the coordinator — it outlives the
+  dialog's remounts: the newest request is the slot's claim (taken before the
+  hold), an older or ended request stops before it creates or replaces
+  anything, `meeting_end` with no run id withdraws a request still starting
+  (its process is abandoned at once), and Starts and Ends pass one lifecycle
+  gate, so a replacement Start begins only after the earlier run has stopped
+  and flushed.
 
 ## Glossary
 

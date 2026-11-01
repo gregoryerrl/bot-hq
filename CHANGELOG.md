@@ -18,7 +18,10 @@ anything is opened. Starting a meeting holds the session's work by default: the
 current turn finishes, then nothing new starts until you press **Resume work**
 in the banner above the composer — closing the meeting keeps the hold. The
 transcript is saved per session and shown again when you reopen the dialog.
-Meeting state is kept in files under `.local/meetings/`, not the database.
+Leaving and reopening a session while a meeting is still starting cannot stop
+the new meeting: each Start owns its own run, and a newer Start waits until an
+older one has fully stopped. Meeting state is kept in files under
+`.local/meetings/`, not the database.
 
 Deferred (owed, not cancelled): sending a confirmed decision to the work
 session, a meeting draft document and the project CL recap, GitHub/Discord

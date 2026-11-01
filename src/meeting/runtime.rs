@@ -14,6 +14,15 @@
 //! **Runs** (EYES-2 68a5d6bc): each Start allocates a run id under the
 //! session's meeting lock; every later command and every event carries it,
 //! and a stale run's late events are neither persisted nor shown.
+//!
+//! **Ownership** (EYES-2 2b389712): a run belongs to the Start request (the
+//! dialog's attempt id) that created it. Another request never receives it;
+//! connect, typed text and End must name its owner; a session's Starts and
+//! Ends pass one lifecycle gate, so a replacement Start begins only after an
+//! earlier run has fully stopped; and only the session's newest request may
+//! start — an older or ended one stops before it creates or replaces
+//! anything. The backend slot, not the dialog, is the coordinator, so it
+//! survives the dialog's remounts.
 
 use super::{prompts, store, tools, MeetingRegistry};
 use crate::agents::codex::client::{CodexClient, Incoming, ServerAnswer, ServerRequestHandler};
@@ -26,12 +35,16 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The voice model the meeting talks through (Codex realtime V3).
 pub const VOICE_MODEL: &str = "gpt-live-1-codex";
 /// How long a connect waits for the realtime answer SDP.
 const SDP_WAIT: Duration = Duration::from_secs(60);
+/// How long a Start may take to bring its process up. Each request already
+/// has its own 60 s limit; this bounds their sum, so a stuck start cannot hold
+/// the session's lifecycle gate.
+const START_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Features the meeting's app-server runs without. bot-hq's participant list
 /// minus `realtime_conversation` (the meeting IS realtime), plus the tools a
@@ -133,6 +146,9 @@ pub enum RunPhase {
 pub struct ActiveRun {
     pub run_id: u64,
     pub meeting_no: u64,
+    /// The Start request that created the run: only it may connect, type to
+    /// or end it.
+    pub owner: String,
     pub phase: RunPhase,
     pub client: Option<Arc<CodexClient>>,
     pub thread_id: Option<String>,
@@ -142,8 +158,8 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
-    fn starting(run_id: u64, meeting_no: u64) -> Self {
-        Self { run_id, meeting_no, phase: RunPhase::Starting, client: None, thread_id: None,
+    fn starting(run_id: u64, meeting_no: u64, owner: &str) -> Self {
+        Self { run_id, meeting_no, owner: owner.to_string(), phase: RunPhase::Starting, client: None, thread_id: None,
             sdp: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
     }
 }
@@ -156,6 +172,14 @@ pub struct StartRequest {
     pub model_name: String,
     pub codex_home: PathBuf,
     pub context_window: Option<i64>,
+}
+
+/// A started meeting process, handed to its run.
+pub(crate) struct Spawned {
+    client: Arc<CodexClient>,
+    incoming: mpsc::UnboundedReceiver<Incoming>,
+    thread_id: String,
+    stop: oneshot::Sender<()>,
 }
 
 /// The answer to a Start.
@@ -192,7 +216,7 @@ fn handler(ctx: Arc<tools::ToolContext>) -> ServerRequestHandler {
 }
 
 /// Start the app-server, the ephemeral thread and every posture check.
-async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::ToolContext>) -> Result<(Arc<CodexClient>, mpsc::UnboundedReceiver<Incoming>, String, oneshot::Sender<()>)> {
+async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::ToolContext>) -> Result<Spawned> {
     std::fs::create_dir_all(scratch)?;
     let catalog = crate::agents::codex::helpers::text_only_catalog(&req.codex_home, &req.model_name, req.context_window)?;
     let mut cmd = command(&req.codex_bin, &req.codex_home, scratch, Some(&catalog.path().join("model.json")))?;
@@ -257,7 +281,7 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
         Ok::<String, anyhow::Error>(thread_id)
     }.await;
     match started {
-        Ok(thread_id) => Ok((client, incoming, thread_id, stop_tx)),
+        Ok(thread_id) => Ok(Spawned { client, incoming, thread_id, stop: stop_tx }),
         Err(e) => {
             let _ = stop_tx.send(());
             Err(e)
@@ -372,76 +396,159 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
     }
 }
 
+/// A Start whose request is no longer the session's newest — it was ended, or
+/// a newer Start arrived — stops with this.
+const SUPERSEDED: &str = "this Start was cancelled or replaced by a newer one";
+
+/// A Start request's id (the dialog's attempt): 8–64 letters, digits, dashes
+/// or underscores.
+pub fn check_attempt(attempt: &str) -> Result<()> {
+    ensure!((8..=64).contains(&attempt.len()) && attempt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "a meeting request id must be 8–64 letters, digits, dashes or underscores");
+    Ok(())
+}
+
+fn is_claim(claim: &watch::Receiver<Option<String>>, attempt: &str) -> bool {
+    claim.borrow().as_deref() == Some(attempt)
+}
+
+/// Stop a run already taken out of its slot: stop the voice, give the pump a
+/// moment to save what was still being said, stop the process. Called with
+/// the session's lifecycle gate held, so nothing new starts until it is done.
+async fn retire(slot: &super::MeetingSlot, mut run: ActiveRun) {
+    let was_live = matches!(run.phase, RunPhase::Live | RunPhase::Connecting);
+    run.phase = RunPhase::Ending;
+    if let (true, Some(client), Some(thread_id)) = (was_live, &run.client, &run.thread_id) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.request("thread/realtime/stop", json!({"threadId": thread_id}))).await;
+    }
+    if let Some(stop) = run.stop.take() {
+        let _ = stop.send(());
+    }
+    if let Some(pump) = run.pump.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+    // Only now: the pump has flushed into the transcript as the live run.
+    let _ = slot.live_run.compare_exchange(run.run_id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
 impl MeetingRegistry {
-    /// Start a meeting. A second Start while one is starting or live returns
-    /// the same run (idempotent). The new run's number is written to disk
-    /// before the process starts; the process starts OUTSIDE the lock, and an
-    /// End that lands meanwhile wins: the late process is stopped.
-    pub async fn start_run(self: &Arc<Self>, req: StartRequest, tool_ctx: tools::ToolContext, sink: EventSink) -> Result<StartedView> {
-        let session_id = req.session_id.clone();
-        let slot = self.slot(&session_id)?;
+    /// Record a Start request as the session's newest, before its hold is
+    /// written: claims follow the order the requests arrived, so an older
+    /// request that reaches the lifecycle gate late stops instead of
+    /// replacing the newer one's run (EYES-2 2b389712).
+    pub fn claim_start(&self, session_id: &str, attempt: &str) -> Result<()> {
+        check_attempt(attempt)?;
+        self.slot(session_id)?.claim.send_replace(Some(attempt.to_string()));
+        Ok(())
+    }
+
+    /// Start a meeting for the request `attempt`, claimed first with
+    /// [`claim_start`](Self::claim_start).
+    ///
+    /// Ownership (EYES-2 2b389712): the run belongs to that request alone —
+    /// another request never receives it, and only its owner may connect,
+    /// type to or end it. A session's Starts and Ends pass its lifecycle gate
+    /// one at a time, so a replacement Start waits until an earlier request's
+    /// run has fully stopped and flushed before its own run exists. The
+    /// request must still be the session's claim when it passes the gate,
+    /// when its run is created and while its process starts: its End, or a
+    /// newer Start, abandons the start at once and the half-started process
+    /// is stopped. The run number is written to disk before the process
+    /// starts.
+    pub async fn start_run(self: &Arc<Self>, req: StartRequest, attempt: &str, tool_ctx: tools::ToolContext, sink: EventSink) -> Result<StartedView> {
+        let scratch = store::meeting_dir(self.data_dir(), &req.session_id)?.join("run");
+        let spawn = spawn_process(&req, &scratch, Arc::new(tool_ctx));
+        self.start_with(&req.session_id, &req.model_id, attempt, sink, spawn).await
+    }
+
+    async fn start_with(self: &Arc<Self>, session_id: &str, model_id: &str, attempt: &str, sink: EventSink,
+                        spawn: impl std::future::Future<Output = Result<Spawned>>) -> Result<StartedView> {
+        check_attempt(attempt)?;
+        let slot = self.slot(session_id)?;
+        let mut claim = slot.claim.subscribe();
+        let _gate = slot.lifecycle.lock().await;
+        ensure!(is_claim(&claim, attempt), "{SUPERSEDED}");
+        let earlier = {
+            let mut inner = slot.inner.lock().await;
+            match &inner.run {
+                Some(run) if run.owner == attempt => return Ok(StartedView { run_id: run.run_id, meeting_no: run.meeting_no }),
+                Some(_) => inner.run.take(),
+                None => None,
+            }
+        };
+        // An earlier request's run (its End was lost, or never sent) stops
+        // and flushes before this one exists.
+        if let Some(run) = earlier {
+            retire(&slot, run).await;
+        }
         let run_id = {
             let mut inner = slot.inner.lock().await;
-            if let Some(run) = &inner.run {
-                if run.phase != RunPhase::Ending {
-                    return Ok(StartedView { run_id: run.run_id, meeting_no: run.meeting_no });
-                }
-            }
+            ensure!(is_claim(&claim, attempt), "{SUPERSEDED}");
             let mut next = inner.state.clone();
             next.version = store::STATE_VERSION;
             next.meeting_no += 1;
             next.last_started_at = Some(crate::storage::now_utc());
-            next.model_id = Some(req.model_id.clone());
-            store::save(self.data_dir(), &session_id, &next)?;
+            next.model_id = Some(model_id.to_string());
+            store::save(self.data_dir(), session_id, &next)?;
             inner.state = next;
             let run_id = inner.state.meeting_no;
-            inner.run = Some(ActiveRun::starting(run_id, run_id));
+            inner.run = Some(ActiveRun::starting(run_id, run_id, attempt));
             slot.latest_run.store(run_id, Ordering::Release);
             slot.live_run.store(run_id, Ordering::Release);
             run_id
         };
-        emit(&sink, &session_id, run_id, "phase", None, Some("starting".into()));
-        let scratch = store::meeting_dir(self.data_dir(), &session_id)?.join("run");
-        let spawned = spawn_process(&req, &scratch, Arc::new(tool_ctx)).await;
+        emit(&sink, session_id, run_id, "phase", None, Some("starting".into()));
+        let spawned = tokio::select! {
+            spawned = tokio::time::timeout(START_TIMEOUT, spawn) => spawned
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the meeting did not start within {}s", START_TIMEOUT.as_secs()))),
+            _ = claim.wait_for(|c| c.as_deref() != Some(attempt)) => Err(anyhow::anyhow!(SUPERSEDED)),
+        };
         let mut inner = slot.inner.lock().await;
-        let current = inner.run.as_ref().is_some_and(|r| r.run_id == run_id && r.phase == RunPhase::Starting);
+        let ours = inner.run.as_ref().is_some_and(|r| r.run_id == run_id && r.owner == attempt);
         match spawned {
-            Ok((client, incoming, thread_id, stop)) if current => {
-                let run = inner.run.as_mut().expect("checked current");
-                run.client = Some(client);
-                run.thread_id = Some(thread_id);
-                run.stop = Some(stop);
+            Ok(s) if ours && is_claim(&claim, attempt) => {
+                let run = inner.run.as_mut().expect("checked ours");
+                run.client = Some(s.client);
+                run.thread_id = Some(s.thread_id);
+                run.stop = Some(s.stop);
                 run.phase = RunPhase::Ready;
-                run.pump = Some(tokio::spawn(pump(Arc::clone(self), Arc::clone(&slot), session_id.clone(), run_id,
-                    run_id, Arc::clone(&run.sdp), incoming, Arc::clone(&sink))));
+                run.pump = Some(tokio::spawn(pump(Arc::clone(self), Arc::clone(&slot), session_id.to_string(), run_id,
+                    run_id, Arc::clone(&run.sdp), s.incoming, Arc::clone(&sink))));
                 drop(inner);
-                emit(&sink, &session_id, run_id, "phase", None, Some("ready".into()));
+                emit(&sink, session_id, run_id, "phase", None, Some("ready".into()));
                 Ok(StartedView { run_id, meeting_no: run_id })
             }
-            Ok((_, _, _, stop)) => {
-                let _ = stop.send(());
-                bail!("the meeting was ended before it finished starting")
-            }
-            Err(e) => {
-                if current {
+            outcome => {
+                if ours {
                     inner.run = None;
-                    slot.live_run.store(0, Ordering::Release);
                 }
                 drop(inner);
-                emit(&sink, &session_id, run_id, "error", None, Some(format!("{e:#}")));
-                Err(e)
+                let _ = slot.live_run.compare_exchange(run_id, 0, Ordering::AcqRel, Ordering::Acquire);
+                match outcome {
+                    Ok(s) => {
+                        let _ = s.stop.send(());
+                        bail!("{SUPERSEDED}")
+                    }
+                    Err(e) => {
+                        if is_claim(&claim, attempt) {
+                            emit(&sink, session_id, run_id, "error", None, Some(format!("{e:#}")));
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }
 
-    /// Connect the dialog's WebRTC offer to the run and return the answer
-    /// SDP. The lock is released while the voice service answers; if the run
-    /// changed meanwhile (End, a new Start) the answer is discarded.
-    pub async fn connect_run(&self, session_id: &str, run_id: u64, offer_sdp: &str, facts: prompts::MachineFacts) -> Result<String> {
+    /// Connect the dialog's WebRTC offer to the request's run and return the
+    /// answer SDP. The lock is released while the voice service answers; if
+    /// the run changed meanwhile (End, a new Start) the answer is discarded.
+    pub async fn connect_run(&self, session_id: &str, run_id: u64, attempt: &str, offer_sdp: &str, facts: prompts::MachineFacts) -> Result<String> {
         let slot = self.slot(session_id)?;
         let (client, params, rx) = {
             let mut inner = slot.inner.lock().await;
-            let run = inner.run.as_mut().filter(|r| r.run_id == run_id).context("that meeting is no longer running")?;
+            let run = inner.run.as_mut().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
             ensure!(run.phase == RunPhase::Ready, "the meeting is {:?}, not ready to connect", run.phase);
             let client = Arc::clone(run.client.as_ref().context("meeting process missing")?);
             let thread_id = run.thread_id.clone().context("meeting thread missing")?;
@@ -458,7 +565,7 @@ impl MeetingRegistry {
                 .map_err(|_| anyhow::anyhow!("the meeting ended while connecting"))
         }.await;
         let mut inner = slot.inner.lock().await;
-        let Some(run) = inner.run.as_mut().filter(|r| r.run_id == run_id) else {
+        let Some(run) = inner.run.as_mut().filter(|r| r.run_id == run_id && r.owner == attempt) else {
             bail!("the meeting ended while connecting");
         };
         match answer {
@@ -478,13 +585,14 @@ impl MeetingRegistry {
 
     /// The user typed to the meeting: append it as realtime context (answered
     /// while audio is flowing — probe §8) and keep it in the transcript.
-    pub async fn send_text(&self, session_id: &str, run_id: u64, text: &str, sink: &EventSink) -> Result<()> {
+    pub async fn send_text(&self, session_id: &str, run_id: u64, attempt: &str, text: &str, sink: &EventSink) -> Result<()> {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
         let slot = self.slot(session_id)?;
         let (client, thread_id, meeting_no) = {
             let inner = slot.inner.lock().await;
-            let run = inner.run.as_ref().filter(|r| r.run_id == run_id).context("that meeting is no longer running")?;
+            let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
             ensure!(run.phase == RunPhase::Live, "the meeting is not connected");
             (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?, run.meeting_no)
         };
@@ -493,41 +601,43 @@ impl MeetingRegistry {
         Ok(())
     }
 
-    /// End a run: stop the voice, give the pump a moment to save what was
-    /// still being said, stop the process. The work hold is NOT touched —
-    /// only Resume work releases it. Ending a run that is not current is a
-    /// no-op (a stale End cannot stop a newer meeting).
-    pub async fn end_run(&self, session_id: &str, run_id: u64) -> Result<()> {
+    /// End the request's meeting (the dialog's End, its close, a session
+    /// switch, a cancelled Start's late reply). The request is withdrawn
+    /// first, so a Start of it that has not finished stops and creates
+    /// nothing; then, through the lifecycle gate, the run it still owns —
+    /// matching `run_id` when one is given — is retired. Another request's
+    /// run is never touched, so a stale End cannot stop a newer meeting. The
+    /// work hold is NOT touched — only Resume work releases it.
+    pub async fn end_run(&self, session_id: &str, run_id: Option<u64>, attempt: &str) -> Result<()> {
         let slot = self.slot(session_id)?;
-        let (client, thread_id, stop, pump, was_live) = {
+        slot.claim.send_if_modified(|c| {
+            let mine = c.as_deref() == Some(attempt);
+            if mine {
+                *c = None;
+            }
+            mine
+        });
+        let _gate = slot.lifecycle.lock().await;
+        let run = {
             let mut inner = slot.inner.lock().await;
-            let Some(run) = inner.run.as_mut().filter(|r| r.run_id == run_id) else { return Ok(()) };
-            let was_live = matches!(run.phase, RunPhase::Live | RunPhase::Connecting);
-            run.phase = RunPhase::Ending;
-            let out = (run.client.clone(), run.thread_id.clone(), run.stop.take(), run.pump.take(), was_live);
-            inner.run = None;
-            out
+            let owned = inner.run.as_ref().is_some_and(|r| r.owner == attempt && run_id.is_none_or(|id| id == r.run_id));
+            if owned { inner.run.take() } else { None }
         };
-        if let (true, Some(client), Some(thread_id)) = (was_live, &client, &thread_id) {
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.request("thread/realtime/stop", json!({"threadId": thread_id}))).await;
+        if let Some(run) = run {
+            retire(&slot, run).await;
         }
-        if let Some(stop) = stop {
-            let _ = stop.send(());
-        }
-        if let Some(pump) = pump {
-            let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
-        }
-        // Only now: the pump has flushed into the transcript as the live run.
-        let _ = slot.live_run.compare_exchange(run_id, 0, Ordering::AcqRel, Ordering::Acquire);
         Ok(())
     }
 
-    /// Session close/teardown: end whatever run the session has.
+    /// Session close/teardown: withdraw any Start in progress and retire the
+    /// session's run, whichever request owns it.
     pub async fn end_session(&self, session_id: &str) {
         let Ok(slot) = self.slot(session_id) else { return };
-        let current = slot.inner.lock().await.run.as_ref().map(|r| r.run_id);
-        if let Some(run_id) = current {
-            let _ = self.end_run(session_id, run_id).await;
+        slot.claim.send_replace(None);
+        let _gate = slot.lifecycle.lock().await;
+        let run = slot.inner.lock().await.run.take();
+        if let Some(run) = run {
+            retire(&slot, run).await;
         }
     }
 
@@ -565,7 +675,7 @@ mod tests {
         let slot = reg.slot("s-1").unwrap();
         {
             let mut inner = slot.inner.lock().await;
-            let mut run = ActiveRun::starting(1, 1);
+            let mut run = ActiveRun::starting(1, 1, "attempt-a1");
             run.phase = RunPhase::Live;
             inner.run = Some(run);
         }
@@ -589,6 +699,180 @@ mod tests {
         assert!(slot.inner.lock().await.run.is_none(), "a dead run is not handed to the next Start");
         let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
         assert!(rows.iter().all(|r| !r.text.contains(&token)), "{rows:?}");
+    }
+
+    fn sink() -> (Arc<std::sync::Mutex<Vec<MeetingEvent>>>, EventSink) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<MeetingEvent>::new()));
+        let sink: EventSink = { let seen = Arc::clone(&seen); Arc::new(move |e| seen.lock().unwrap().push(e)) };
+        (seen, sink)
+    }
+
+    fn flag() -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// A stand-in for the meeting's app-server: a client over an in-memory
+    /// pipe whose far end closes (ending the pump) when the run is stopped.
+    fn fake_spawned(stopped: Arc<std::sync::atomic::AtomicBool>) -> Spawned {
+        let (near, far) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(near);
+        let (client, incoming) = CodexClient::start(reader, writer);
+        let (stop, stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = stop_rx.await;
+            stopped.store(true, Ordering::Release);
+            drop(far);
+        });
+        Spawned { client: Arc::new(client), incoming, thread_id: "thread-1".into(), stop }
+    }
+
+    /// Sets its flag when dropped: a start abandoned mid-way drops its spawn.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// A spawn that never finishes on its own.
+    fn stuck(dropped: Arc<std::sync::atomic::AtomicBool>) -> impl std::future::Future<Output = Result<Spawned>> {
+        async move {
+            let _guard = DropFlag(dropped);
+            std::future::pending::<Result<Spawned>>().await
+        }
+    }
+
+    async fn ready(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, stopped: Arc<std::sync::atomic::AtomicBool>) -> StartedView {
+        reg.claim_start(session, attempt).unwrap();
+        reg.start_with(session, "m1", attempt, sink().1, async move { Ok(fake_spawned(stopped)) }).await.unwrap()
+    }
+
+    async fn until_starting(reg: &MeetingRegistry, session: &str) {
+        for _ in 0..200 {
+            if matches!(reg.run_view(session).await.unwrap(), Some((_, RunPhase::Starting))) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the start never created its run");
+    }
+
+    /// EYES-2 2b389712, the reproducer: view A's Start is still starting when
+    /// A unmounts; a remounted view B starts. A's End (with no run yet)
+    /// abandons A's start, and A's late End — by B's number or none — and a
+    /// stale Start of A cannot stop B's meeting.
+    #[tokio::test]
+    async fn a_cancelled_start_is_abandoned_and_its_late_calls_cannot_stop_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let dropped = flag();
+        reg.claim_start("s-1", "attempt-a1").unwrap();
+        let a = {
+            let (reg, dropped) = (Arc::clone(&reg), Arc::clone(&dropped));
+            tokio::spawn(async move { reg.start_with("s-1", "m1", "attempt-a1", sink().1, stuck(dropped)).await })
+        };
+        until_starting(&reg, "s-1").await;
+        reg.end_run("s-1", None, "attempt-a1").await.unwrap();
+        let a = tokio::time::timeout(Duration::from_secs(5), a).await.expect("the withdrawn start stops at once");
+        assert!(a.unwrap().unwrap_err().to_string().contains("cancelled or replaced"));
+        assert!(dropped.load(Ordering::Acquire), "the half-started process is dropped");
+        assert_eq!(reg.run_view("s-1").await.unwrap(), None);
+
+        let stopped_b = flag();
+        let b = ready(&reg, "s-1", "attempt-b1", Arc::clone(&stopped_b)).await;
+        reg.end_run("s-1", Some(b.run_id), "attempt-a1").await.unwrap();
+        reg.end_run("s-1", None, "attempt-a1").await.unwrap();
+        let stale = reg.start_with("s-1", "m1", "attempt-a1", sink().1, async { bail!("a stale Start must not spawn") }).await;
+        assert!(stale.unwrap_err().to_string().contains("cancelled or replaced"));
+        assert_eq!(reg.run_view("s-1").await.unwrap(), Some((b.run_id, RunPhase::Ready)));
+        assert!(!stopped_b.load(Ordering::Acquire), "B's meeting still runs");
+    }
+
+    /// A newer Start abandons an older request still starting (its End was
+    /// lost): the older one stops before creating or replacing anything.
+    #[tokio::test]
+    async fn a_newer_claim_abandons_an_older_start_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let dropped = flag();
+        reg.claim_start("s-1", "attempt-a1").unwrap();
+        let a = {
+            let (reg, dropped) = (Arc::clone(&reg), Arc::clone(&dropped));
+            tokio::spawn(async move { reg.start_with("s-1", "m1", "attempt-a1", sink().1, stuck(dropped)).await })
+        };
+        until_starting(&reg, "s-1").await;
+        let b = tokio::time::timeout(Duration::from_secs(5), ready(&reg, "s-1", "attempt-b1", flag())).await
+            .expect("the newer Start does not wait for the abandoned one's process");
+        assert!(a.await.unwrap().is_err());
+        assert!(dropped.load(Ordering::Acquire));
+        assert_eq!(reg.run_view("s-1").await.unwrap(), Some((b.run_id, RunPhase::Ready)));
+    }
+
+    /// A replacement Start retires the earlier request's run — stopped, its
+    /// pump flushed — before its own process is started.
+    #[tokio::test]
+    async fn a_replacement_start_waits_for_the_earlier_run_to_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let stopped_a = flag();
+        let a = ready(&reg, "s-1", "attempt-a1", Arc::clone(&stopped_a)).await;
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        let seen_at_spawn = flag();
+        let spawn_b = {
+            let (stopped_a, seen_at_spawn) = (Arc::clone(&stopped_a), Arc::clone(&seen_at_spawn));
+            async move {
+                seen_at_spawn.store(stopped_a.load(Ordering::Acquire), Ordering::Release);
+                Ok(fake_spawned(flag()))
+            }
+        };
+        let b = reg.start_with("s-1", "m1", "attempt-b1", sink().1, spawn_b).await.unwrap();
+        assert!(seen_at_spawn.load(Ordering::Acquire), "A was stopped before B's process started");
+        assert!(b.run_id > a.run_id);
+        reg.end_run("s-1", Some(a.run_id), "attempt-a1").await.unwrap();
+        assert_eq!(reg.run_view("s-1").await.unwrap(), Some((b.run_id, RunPhase::Ready)));
+    }
+
+    /// Only the owning request connects, types to or ends a run; a request
+    /// withdrawn before it reached the gate creates nothing.
+    #[tokio::test]
+    async fn only_the_owning_request_uses_its_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let stopped = flag();
+        let a = ready(&reg, "s-1", "attempt-a1", Arc::clone(&stopped)).await;
+        let err = reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0", facts()).await.unwrap_err();
+        assert!(err.to_string().contains("no longer running"), "{err:#}");
+        assert!(reg.send_text("s-1", a.run_id, "attempt-b1", "hello", &sink().1).await.is_err());
+        reg.end_run("s-1", Some(a.run_id), "attempt-b1").await.unwrap();
+        assert_eq!(reg.run_view("s-1").await.unwrap(), Some((a.run_id, RunPhase::Ready)));
+        reg.end_run("s-1", Some(a.run_id), "attempt-a1").await.unwrap();
+        assert_eq!(reg.run_view("s-1").await.unwrap(), None);
+        assert!(stopped.load(Ordering::Acquire));
+
+        reg.claim_start("s-2", "attempt-c1").unwrap();
+        reg.end_run("s-2", None, "attempt-c1").await.unwrap();
+        let late = reg.start_with("s-2", "m1", "attempt-c1", sink().1, async { bail!("must not spawn") }).await;
+        assert!(late.unwrap_err().to_string().contains("cancelled or replaced"));
+        assert_eq!(reg.run_view("s-2").await.unwrap(), None);
+        assert!(reg.claim_start("s-2", "short").is_err(), "request ids are checked");
+    }
+
+    /// Run numbers repeat across sessions; ownership is per session and
+    /// request, so one session's End never reaches the other's run.
+    #[tokio::test]
+    async fn equal_run_numbers_in_two_sessions_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let one = ready(&reg, "s-1", "attempt-a1", flag()).await;
+        let two = ready(&reg, "s-2", "attempt-b1", flag()).await;
+        assert_eq!(one.run_id, two.run_id);
+        reg.end_run("s-1", Some(one.run_id), "attempt-b1").await.unwrap();
+        reg.end_run("s-2", Some(two.run_id), "attempt-a1").await.unwrap();
+        assert_eq!(reg.run_view("s-1").await.unwrap(), Some((one.run_id, RunPhase::Ready)));
+        assert_eq!(reg.run_view("s-2").await.unwrap(), Some((two.run_id, RunPhase::Ready)));
+        reg.end_session("s-1").await;
+        assert_eq!(reg.run_view("s-1").await.unwrap(), None);
+        assert_eq!(reg.run_view("s-2").await.unwrap(), Some((two.run_id, RunPhase::Ready)));
     }
 
     #[test]

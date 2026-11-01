@@ -166,8 +166,10 @@ fn event_sink(app: tauri::AppHandle) -> crate::meeting::runtime::EventSink {
     })
 }
 
-/// Start a meeting: hold the work first when asked (the user's default), then
-/// start the read-only researcher. The hold stays even if the start fails.
+/// Start a meeting for the dialog's request `attempt`: claim it as the
+/// session's newest request first (so requests start in the order they
+/// arrived), hold the work when asked (the user's default), then start the
+/// read-only researcher. The hold stays even if the start fails.
 #[tauri::command]
 #[specta::specta]
 pub async fn meeting_start(
@@ -176,7 +178,9 @@ pub async fn meeting_start(
     session_id: String,
     model_id: String,
     hold_work: bool,
+    attempt: String,
 ) -> Result<crate::meeting::runtime::StartedView, AppError> {
+    core.meetings.claim_start(&session_id, &attempt).map_err(|e| AppError::Validation(format!("{e:#}")))?;
     if hold_work {
         core.set_work_hold(&session_id, true).await
             .map_err(|e| AppError::Internal(format!("the work hold could not be saved: {e:#}")))?;
@@ -197,7 +201,7 @@ pub async fn meeting_start(
         codex_home: std::path::PathBuf::from(home),
         context_window: model.context_window,
     };
-    core.meetings.start_run(req, ctx, event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+    core.meetings.start_run(req, &attempt, ctx, event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
 
 /// The typed facts the voice's developer item carries — no stored text.
@@ -231,16 +235,18 @@ async fn machine_facts(core: &CoreAppState, session_id: &str) -> Result<crate::m
 }
 
 /// Connect the dialog's WebRTC offer; returns the voice service's answer SDP.
+/// Only the request that started the run may connect it.
 #[tauri::command]
 #[specta::specta]
 pub async fn meeting_connect(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
     run_id: u64,
+    attempt: String,
     offer_sdp: String,
 ) -> Result<String, AppError> {
     let facts = machine_facts(&core, &session_id).await?;
-    core.meetings.connect_run(&session_id, run_id, &offer_sdp, facts).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+    core.meetings.connect_run(&session_id, run_id, &attempt, &offer_sdp, facts).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
 
 #[tauri::command]
@@ -250,14 +256,23 @@ pub async fn meeting_send_text(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
     run_id: u64,
+    attempt: String,
     text: String,
 ) -> Result<(), AppError> {
-    core.meetings.send_text(&session_id, run_id, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+    core.meetings.send_text(&session_id, run_id, &attempt, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
 
-/// End the meeting (the dialog's End or close). The work hold is untouched.
+/// End the request's meeting (the dialog's End, close or session switch, or a
+/// cancelled Start's late reply). `run_id` is null while the Start has not
+/// answered: the request is then withdrawn and its start stops. Another
+/// request's run is never touched. The work hold is untouched.
 #[tauri::command]
 #[specta::specta]
-pub async fn meeting_end(core: tauri::State<'_, Arc<CoreAppState>>, session_id: String, run_id: u64) -> Result<(), AppError> {
-    core.meetings.end_run(&session_id, run_id).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+pub async fn meeting_end(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: Option<u64>,
+    attempt: String,
+) -> Result<(), AppError> {
+    core.meetings.end_run(&session_id, run_id, &attempt).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }

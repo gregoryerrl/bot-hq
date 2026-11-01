@@ -39,6 +39,14 @@ pub struct MeetingSlot {
     /// The run the dialog is showing (0 = none). Events are emitted only for
     /// it; End clears it after the pump has flushed.
     pub(crate) live_run: std::sync::atomic::AtomicU64,
+    /// Serializes the session's run creation and retirement (EYES-2
+    /// 2b389712): a replacement Start waits until an earlier run has fully
+    /// stopped and flushed. Taken before `inner`, never while holding it.
+    pub(crate) lifecycle: tokio::sync::Mutex<()>,
+    /// The newest Start request not yet ended (its attempt id). Only it may
+    /// start; a start in progress is abandoned the moment it stops being the
+    /// claim.
+    pub(crate) claim: tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// The in-memory source of truth for one session's meeting.
@@ -113,6 +121,8 @@ impl MeetingRegistry {
             inner: tokio::sync::Mutex::new(MeetingInner::load(&self.data_dir, session_id)),
             latest_run: std::sync::atomic::AtomicU64::new(0),
             live_run: std::sync::atomic::AtomicU64::new(0),
+            lifecycle: tokio::sync::Mutex::new(()),
+            claim: tokio::sync::watch::Sender::new(None),
         });
         slots.insert(session_id.to_string(), Arc::clone(&slot));
         Ok(slot)

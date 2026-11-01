@@ -40,6 +40,30 @@ interface MeetingEvent {
 
 type Status = "idle" | "starting" | "connecting" | "live" | "ending" | "error";
 
+/** One Start request of this dialog. The backend ties the run to `id`: only
+ *  this request may connect, type to or end it, a newer request stops it, and
+ *  a cancelled one stops before it creates or replaces anything (EYES-2
+ *  2b389712). `runId` is null until the Start answers. */
+interface Attempt {
+  sessionId: string;
+  id: string;
+  runId: number | null;
+}
+
+/** A fresh request id, unique across dialogs, sessions and reloads. */
+function newAttemptId(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  if (typeof c?.randomUUID === "function") return c.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** Tell the backend a request is over: its start stops and its run, if any,
+ *  ends. Settles every cleanup on the request's own path — repeated calls
+ *  are harmless, and another request's run is never touched. */
+function endAttempt(a: Attempt) {
+  void invoke("meeting_end", { sessionId: a.sessionId, runId: a.runId, attempt: a.id }).catch(() => {});
+}
+
 const ROLE_LABEL: Record<string, string> = {
   user: "You",
   assistant: "Meeting",
@@ -54,9 +78,11 @@ const ROLE_LABEL: Record<string, string> = {
  * work hold by default; closing or ending the meeting never releases it — the
  * banner's Resume work does. The transcript is saved and re-readable.
  *
- * Every await re-checks the run it started for (EYES-2 68a5d6bc): an End or a
- * new Start while the microphone prompt or the connect is pending abandons the
- * old attempt and stops its tracks.
+ * Every await re-checks the request it started for (EYES-2 68a5d6bc): an End,
+ * a close or a session switch while the Start, the microphone prompt or the
+ * connect is pending abandons that request and stops its tracks. Ownership of
+ * the run lives in the backend, keyed by session and request, so it survives
+ * this dialog's remounts (EYES-2 2b389712).
  */
 export function MeetingDialog({
   sessionId,
@@ -80,16 +106,10 @@ export function MeetingDialog({
   const [partial, setPartial] = useState<Record<string, string>>({});
   const [checking, setChecking] = useState(false);
   const [text, setText] = useState("");
-  const runRef = useRef<number | null>(null);
-  // Bumped by every Start and every teardown: an attempt that finds it changed
-  // after an await was cancelled (EYES-2 861090ff).
-  const attemptRef = useRef(0);
-  // Starts still awaiting their reply: a cancelled attempt must not end a run
-  // a newer, still-pending Start will adopt (EYES-2 3412696c).
-  const inflightRef = useRef(0);
-  // Cancelled runs a newer pending Start may still adopt, owned by their
-  // session: ended at the next teardown unless adopted (EYES-2 7d75c6f5).
-  const orphanRef = useRef<{ sessionId: string; runId: number }[]>([]);
+  // The request this view is showing, or null. Every continuation compares
+  // its own request object with it after each await — never a bare run
+  // number, which repeats across sessions.
+  const attemptRef = useRef<Attempt | null>(null);
   const linkRef = useRef<MeetingLink | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -111,7 +131,8 @@ export function MeetingDialog({
   useTauriEvent<MeetingEvent>(
     "meeting:event",
     (e) => {
-      if (e.session_id !== sessionId || e.run_id !== runRef.current) return;
+      const a = attemptRef.current;
+      if (!a || e.session_id !== a.sessionId || e.run_id !== a.runId) return;
       if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
         const role = e.role ?? "system";
         if (e.kind === "final") setPartial((p) => ({ ...p, [role]: "" }));
@@ -122,28 +143,23 @@ export function MeetingDialog({
           { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
         ]);
       } else if (e.kind === "closed") {
-        teardown(true);
+        teardown();
       }
     },
     [sessionId],
   );
 
-  const teardown = (callEnd: boolean) => {
-    attemptRef.current += 1;
-    const run = runRef.current;
-    runRef.current = null;
+  const teardown = () => {
+    const a = attemptRef.current;
+    attemptRef.current = null;
     closeLink(linkRef.current, audioRef.current);
     linkRef.current = null;
     setPartial({});
     setChecking(false);
     setStatus("idle");
-    if (callEnd && run !== null) {
-      void invoke("meeting_end", { sessionId, runId: run }).catch(() => {});
-    }
-    if (inflightRef.current === 0) {
-      for (const o of orphanRef.current) void invoke("meeting_end", o).catch(() => {});
-      orphanRef.current = [];
-    }
+    // Even before the Start answered: the backend withdraws the request, so
+    // a start still in progress stops and creates nothing.
+    if (a) endAttempt(a);
     void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
   };
 
@@ -151,14 +167,14 @@ export function MeetingDialog({
   useEffect(() => {
     // Unconditionally: a Start still pending has no run yet, and must be
     // cancelled too (EYES-2 b425dfff).
-    if (!open) teardown(true);
+    if (!open) teardown();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
   // Leaving the session (or the view) ends its meeting; the next session's
   // dialog starts clean (EYES-2 3412696c).
   useEffect(() => {
     setRows([]);
-    return () => teardown(true);
+    return () => teardown();
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = async () => {
@@ -170,36 +186,28 @@ export function MeetingDialog({
     void audio.play().catch(() => {});
     audioRef.current = audio;
     setStatus("starting");
-    const attempt = ++attemptRef.current;
-    inflightRef.current += 1;
-    let replied = false;
+    const a: Attempt = { sessionId, id: newAttemptId(), runId: null };
+    attemptRef.current = a;
+    const mine = () => attemptRef.current === a;
+    let link: MeetingLink | null = null;
     try {
       const started = await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
-        sessionId,
+        sessionId: a.sessionId,
         modelId,
         holdWork,
+        attempt: a.id,
       });
-      replied = true;
-      inflightRef.current -= 1;
-      if (attemptRef.current !== attempt) {
-        // Ended while starting: open nothing, and end THIS run unless a newer
-        // Start already adopted the same run (the backend returns a starting
-        // run to a second Start), which must not be stopped by this attempt.
-        if (runRef.current !== started.run_id) {
-          if (inflightRef.current === 0) {
-            void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
-          } else {
-            orphanRef.current.push({ sessionId, runId: started.run_id });
-          }
-        }
+      a.runId = started.run_id;
+      if (!mine()) {
+        // Cancelled while starting: end this request's own run. The backend
+        // never hands it to another request, so this cannot stop a newer
+        // meeting, in this view or a remounted one.
+        endAttempt(a);
         return;
       }
-      runRef.current = started.run_id;
-      orphanRef.current = orphanRef.current.filter((o) => !(o.sessionId === sessionId && o.runId === started.run_id));
-      void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
-      const link = await openLink(audio);
-      // The attempt, not the run number: numbers repeat across sessions.
-      if (attemptRef.current !== attempt) {
+      void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId: a.sessionId }] });
+      link = await openLink(audio);
+      if (!mine()) {
         closeLink(link, null);
         return;
       }
@@ -207,38 +215,39 @@ export function MeetingDialog({
       if (link.micError) setMicNote(`No microphone (${link.micError}). You can still listen and type.`);
       setStatus("connecting");
       const answer = await invoke<string>("meeting_connect", {
-        sessionId,
-        runId: started.run_id,
+        sessionId: a.sessionId,
+        runId: a.runId,
+        attempt: a.id,
         offerSdp: link.offerSdp,
       });
-      if (attemptRef.current !== attempt) return;
+      // Cancelled meanwhile: the teardown closed this link and ended the run.
+      if (!mine()) return;
       await link.pc.setRemoteDescription({ type: "answer", sdp: answer });
-      if (attemptRef.current !== attempt) {
-        closeLink(link, null);
-        return;
-      }
+      if (!mine()) return;
       setMicEnabled(link, !muted);
       setStatus("live");
     } catch (err) {
-      if (!replied) inflightRef.current -= 1;
-      // Only the current attempt may report or tear down: an old failure must
-      // not stop a newer meeting.
-      if (attemptRef.current !== attempt) return;
+      if (!mine()) {
+        // A cancelled request's failure releases only its own resources.
+        closeLink(link, null);
+        endAttempt(a);
+        return;
+      }
       setError(errorMessage(err));
-      if (runRef.current !== null) teardown(true);
+      teardown();
       setStatus("error");
     }
   };
 
   const send = async () => {
-    const run = runRef.current;
+    const a = attemptRef.current;
     const body = text.trim();
-    if (run === null || !body) return;
+    if (!a || a.runId === null || !body) return;
     setText("");
     try {
-      await invoke("meeting_send_text", { sessionId, runId: run, text: body });
+      await invoke("meeting_send_text", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, text: body });
     } catch (err) {
-      setError(errorMessage(err));
+      if (attemptRef.current === a) setError(errorMessage(err));
     }
   };
 
@@ -265,7 +274,7 @@ export function MeetingDialog({
               Start meeting
             </Button>
           ) : (
-            <Button variant="secondary" onClick={() => teardown(true)}>
+            <Button variant="secondary" onClick={() => teardown()}>
               End meeting
             </Button>
           )}
