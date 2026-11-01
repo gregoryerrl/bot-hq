@@ -200,6 +200,25 @@ describe("MeetingDialog", () => {
     expect(track.stopped).toBe(true);
   });
 
+  it("a session switch during a pending microphone request cannot take over the new call", async () => {
+    let grant: (v: unknown) => void = () => {};
+    const { rerender } = setup();
+    (navigator.mediaDevices.getUserMedia as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise((r) => (grant = r)),
+    );
+    await clickStart();
+    await waitFor(() => expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled());
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MeetingDialog sessionId="s2" open onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    const late = { enabled: true, stopped: false, stop() { this.stopped = true; } };
+    grant({ getAudioTracks: () => [late], getTracks: () => [late] });
+    await waitFor(() => expect(late.stopped).toBe(true));
+    expect(mockInvoke).not.toHaveBeenCalledWith("meeting_connect", expect.objectContaining({ sessionId: "s1" }));
+  });
+
   it("a setup failure after the microphone opened releases it", async () => {
     setup();
     FakePC.prototype.createOffer = async () => {

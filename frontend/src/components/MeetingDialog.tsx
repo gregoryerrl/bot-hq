@@ -87,6 +87,9 @@ export function MeetingDialog({
   // Starts still awaiting their reply: a cancelled attempt must not end a run
   // a newer, still-pending Start will adopt (EYES-2 3412696c).
   const inflightRef = useRef(0);
+  // Cancelled runs a newer pending Start may still adopt, owned by their
+  // session: ended at the next teardown unless adopted (EYES-2 7d75c6f5).
+  const orphanRef = useRef<{ sessionId: string; runId: number }[]>([]);
   const linkRef = useRef<MeetingLink | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -137,6 +140,10 @@ export function MeetingDialog({
     if (callEnd && run !== null) {
       void invoke("meeting_end", { sessionId, runId: run }).catch(() => {});
     }
+    if (inflightRef.current === 0) {
+      for (const o of orphanRef.current) void invoke("meeting_end", o).catch(() => {});
+      orphanRef.current = [];
+    }
     void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
   };
 
@@ -178,15 +185,21 @@ export function MeetingDialog({
         // Ended while starting: open nothing, and end THIS run unless a newer
         // Start already adopted the same run (the backend returns a starting
         // run to a second Start), which must not be stopped by this attempt.
-        if (runRef.current !== started.run_id && inflightRef.current === 0) {
-          void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
+        if (runRef.current !== started.run_id) {
+          if (inflightRef.current === 0) {
+            void invoke("meeting_end", { sessionId, runId: started.run_id }).catch(() => {});
+          } else {
+            orphanRef.current.push({ sessionId, runId: started.run_id });
+          }
         }
         return;
       }
       runRef.current = started.run_id;
+      orphanRef.current = orphanRef.current.filter((o) => !(o.sessionId === sessionId && o.runId === started.run_id));
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
       const link = await openLink(audio);
-      if (runRef.current !== started.run_id) {
+      // The attempt, not the run number: numbers repeat across sessions.
+      if (attemptRef.current !== attempt) {
         closeLink(link, null);
         return;
       }
@@ -198,7 +211,7 @@ export function MeetingDialog({
         runId: started.run_id,
         offerSdp: link.offerSdp,
       });
-      if (runRef.current !== started.run_id) return;
+      if (attemptRef.current !== attempt) return;
       await link.pc.setRemoteDescription({ type: "answer", sdp: answer });
       if (attemptRef.current !== attempt) {
         closeLink(link, null);
