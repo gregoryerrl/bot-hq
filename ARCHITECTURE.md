@@ -2522,6 +2522,36 @@ removal above.
 
 ---
 
+## Session meeting (voice) — branch `voice-agent`, slice 1
+
+One optional voice meeting per session, outside the turn ring (`src/meeting/`,
+`src/tauri_cmd/meeting.rs`, `frontend/src/components/MeetingDialog.tsx`).
+
+- **Voice path.** The dialog's WebRTC offer goes to the meeting's own `codex
+  app-server` (`thread/realtime/start`, V3, `gpt-live-1-codex`); the app-server
+  creates the call with the Codex home's ChatGPT login and returns the answer
+  SDP. Audio flows between the webview and the voice service; bot-hq keeps the
+  transcript from the app-server's events. The voice's rules ride ONE developer
+  `initialItems` entry built from typed values only (the `prompt` field alone
+  was ignored in the probe); `includeStartupContext` is always false (the
+  default sends a tree of the home folder and the home's recent threads).
+- **Researcher.** A fresh ephemeral thread per meeting, read-only, approval
+  never, no shell/patch/hooks/apps/plugins/memories/browser/images, `HOME` and
+  cwd in a scratch dir. Its tools are host-answered and scoped to the session;
+  every path read checks `secret_scan::secret_class_component` (and CL
+  `agent_visible = 0`) before opening, listing or searching.
+- **Work hold.** A latch like an open gate (`SequencerCommand::WorkHold`,
+  `ActivityTracker::set_work_hold`): a live turn finishes, nothing is dealt,
+  Sends/wakes/Driver resumes/gate answers/temporary-halt expiries wait, and only
+  `meeting_hold_set(on: false)` (Resume work) releases it, touching no other
+  stop. The tracker is authoritative; changes are serialized under the session's
+  meeting lock (file, then tracker, then ring) and the startup seed is ordered
+  against them. Unreadable or partial state holds.
+- **State.** `<data>/.local/meetings/<sid>/state.json` (atomic) and
+  `transcript.jsonl` (append-only) — files, because a branch migration on the
+  real data dir would stop main's binary booting. Runs are numbered; a stale
+  run's events are neither saved nor shown.
+
 ## Glossary
 
 - **Participant:** one claude-code subprocess in a session, playing a ROLE and

@@ -7,6 +7,25 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Session meeting (voice), slice 1 — on branch `voice-agent`, not released.** A
+**Meeting** button on a session opens a dialog where you talk with a read-only
+voice assistant about that session's work. It runs Codex's realtime voice
+(WebRTC, your ChatGPT login through a Codex model row's home) with a Codex
+researcher behind it that can only read this session's messages, documents,
+your own recorded words, earlier meetings, the project's Context Library and the
+repository. Credential files and pages hidden from agents are refused before
+anything is opened. Starting a meeting holds the session's work by default: the
+current turn finishes, then nothing new starts until you press **Resume work**
+in the banner above the composer — closing the meeting keeps the hold. The
+transcript is saved per session and shown again when you reopen the dialog.
+Meeting state is kept in files under `.local/meetings/`, not the database.
+
+Deferred (owed, not cancelled): sending a confirmed decision to the work
+session, a meeting draft document and the project CL recap, GitHub/Discord
+reads, a Claude researcher, on-Mac speech, Windows/Linux audio, and the
+`com.apple.security.device.audio-input` entitlement a signed, hardened dmg
+needs before its microphone works.
+
 A second connector is on its way in: OpenAI's Codex CLI beside claude-code,
 chosen per saved model, so one session can run a Claude model and a GPT
 model side by side. Migration 0102 applies on first launch.
