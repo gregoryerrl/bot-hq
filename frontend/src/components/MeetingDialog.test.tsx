@@ -88,7 +88,15 @@ interface PendingStart {
   reject: (e: unknown) => void;
 }
 
-function backend(opts: { connect?: () => Promise<unknown>; start?: (args: Args) => Promise<unknown> } = {}) {
+interface BackendOpts {
+  connect?: () => Promise<unknown>;
+  start?: (args: Args) => Promise<unknown>;
+  /** The run meeting_get reports (a paused meeting to resume). */
+  view?: { run_id: number; phase: string; epoch: number };
+  transcript?: unknown[];
+}
+
+function backend(opts: BackendOpts = {}) {
   mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
     switch (cmd) {
       case "meeting_models":
@@ -96,13 +104,17 @@ function backend(opts: { connect?: () => Promise<unknown>; start?: (args: Args) 
       case "meeting_get":
         return Promise.resolve({
           hold: { hold: { active: false, since: null, state_error: null }, busy: [], running_gate: false },
-          run_id: null, phase: null, model_id: null,
-          transcript: [{ meeting_no: 1, run_id: 1, role: "assistant", source: "speech", text: "earlier answer", at: "2026-11-01T00:00:00Z" }],
+          run_id: opts.view?.run_id ?? null, phase: opts.view?.phase ?? null, epoch: opts.view?.epoch ?? null, model_id: null,
+          transcript: opts.transcript ?? [
+            { meeting_no: 1, run_id: 1, role: "assistant", source: "speech", text: "earlier answer", at: "2026-11-01T00:00:00Z" },
+          ],
         });
       case "meeting_start":
         return opts.start ? opts.start(args as Args) : Promise.resolve({ run_id: 2, meeting_no: 2 });
+      case "meeting_resume":
+        return Promise.resolve({ run_id: opts.view?.run_id ?? 2, meeting_no: opts.view?.run_id ?? 2 });
       case "meeting_connect":
-        return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1 });
+        return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1, restored: 0, shortened: 0 });
       default:
         return Promise.resolve(null);
     }
@@ -176,7 +188,7 @@ describe("MeetingDialog", () => {
     fireEvent.click(await screen.findByRole("button", { name: "End meeting" }));
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 2, attempt }));
-    resolve({ sdp: "v=0 late answer", conn: 1 });
+    resolve({ sdp: "v=0 late answer", conn: 1, restored: 0, shortened: 0 });
     await waitFor(() => expect(track.stopped).toBe(true));
     expect(FakePC.last?.remote).toBeNull();
   });
@@ -285,13 +297,14 @@ describe("MeetingDialog", () => {
     );
   });
 
-  it("switching sessions ends the old session's meeting", async () => {
+  it("switching sessions pauses the old session's meeting", async () => {
     const { rerender } = setup();
     await clickStart();
     await screen.findByText("Live");
     rerender(dialog("s2"));
     const attempt = callsOf("meeting_start")[0].attempt;
-    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 2, attempt }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
+    expect(callsOf("meeting_end")).toHaveLength(0);
     expect(track.stopped).toBe(true);
   });
 
@@ -311,7 +324,7 @@ describe("MeetingDialog", () => {
     const oldAttempt = callsOf("meeting_start")[0].attempt;
 
     rerender(dialog("s2"));
-    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 1, attempt: oldAttempt }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 1, attempt: oldAttempt }));
     await clickStart();
     await screen.findByText("Live");
     const newAttempt = callsOf("meeting_start")[1].attempt;
@@ -327,6 +340,8 @@ describe("MeetingDialog", () => {
     expect(screen.getByText("Live")).toBeInTheDocument();
     expect(mockInvoke).not.toHaveBeenCalledWith("meeting_connect", expect.objectContaining({ sessionId: "s1" }));
     expect(callsOf("meeting_end").some((a) => a.attempt === newAttempt)).toBe(false);
+    // The old session's meeting stays paused: nothing ends it.
+    expect(callsOf("meeting_end").some((a) => a.attempt === oldAttempt)).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "End meeting" }));
     expect(newTrack.stopped).toBe(true);
@@ -362,7 +377,7 @@ describe("MeetingDialog", () => {
       expect(c).toMatchObject({ sessionId: "s1", runId: 2, attempt, conn: 1 });
       expect(JSON.stringify(c)).not.toContain("a private sentence");
       expect(Object.keys(c.sample as object).sort()).toEqual(
-        ["audio_energy_milli", "bytes_sent", "level_pct", "mic", "packets_sent", "samples_ms", "service", "source_muted", "usage_audio_ms"],
+        ["audio_energy_micro", "bytes_sent", "level_pct", "mic", "packets_sent", "samples_ms", "service", "source_muted", "usage_audio_ms"],
       );
     }
     const withTurn = sent.find((c) => (c.sample as { service: { user_turns: number } }).service.user_turns === 1)!;
@@ -370,7 +385,7 @@ describe("MeetingDialog", () => {
       mic: "meter_unavailable",
       bytes_sent: 4096,
       packets_sent: 50,
-      audio_energy_milli: 2,
+      audio_energy_micro: 2000,
       samples_ms: 2000,
       usage_audio_ms: 2800,
       service: { session_started: 1, user_turns: 1, assistant_turns: 1, other: 1 },
@@ -381,6 +396,91 @@ describe("MeetingDialog", () => {
     await new Promise((r) => setTimeout(r, 2300));
     expect(callsOf("meeting_diag").length).toBe(count);
   }, 10000);
+
+  // Slice 1b B: closing pauses, Resume continues, End ends; the voice's
+  // restored history is shown, meetings are divided.
+  it("closing the dialog pauses a live meeting instead of ending it", async () => {
+    const { rerender } = setup();
+    await clickStart();
+    await screen.findByText("Live");
+    const attempt = callsOf("meeting_start")[0].attempt;
+    rerender(dialog("s1", false));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
+    expect(callsOf("meeting_end")).toHaveLength(0);
+    expect(track.stopped).toBe(true);
+  });
+
+  it("a reopened dialog resumes the paused meeting with a new request and shows what the voice was given", async () => {
+    backend({
+      view: { run_id: 2, phase: "ready", epoch: 4 },
+      connect: () => Promise.resolve({ sdp: "v=0 answer", conn: 2, restored: 6, shortened: 1 }),
+    });
+    render(dialog("s1"));
+    const resume = await screen.findByRole("button", { name: "Resume meeting" });
+    expect(screen.queryByRole("button", { name: "Start meeting" })).toBeNull();
+    fireEvent.click(resume);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("meeting_resume", { sessionId: "s1", runId: 2, epoch: 4, holdWork: true, attempt: expect.any(String) }),
+    );
+    const attempt = callsOf("meeting_resume")[0].attempt;
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", { sessionId: "s1", runId: 2, attempt, offerSdp: "v=0 offer" }));
+    await screen.findByText("Live");
+    expect(screen.getByText(/given the last 6 lines of earlier conversation \(1 shortened/)).toBeInTheDocument();
+    expect(callsOf("meeting_start")).toHaveLength(0);
+  });
+
+  it("closing the dialog while a Resume is pending pauses that meeting and never ends it", async () => {
+    let answer: (v: unknown) => void = () => {};
+    backend({ view: { run_id: 2, phase: "ready", epoch: 4 } });
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_resume" ? new Promise((r) => (answer = r)) : base(cmd, args as never),
+    );
+    const { rerender } = render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await waitFor(() => expect(callsOf("meeting_resume")).toHaveLength(1));
+    const attempt = callsOf("meeting_resume")[0].attempt;
+    rerender(dialog("s1", false));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
+    answer({ run_id: 2, meeting_no: 2 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(callsOf("meeting_end")).toHaveLength(0);
+    expect(getUserMedia()).not.toHaveBeenCalled();
+  });
+
+  it("End meeting on a reopened dialog ends the paused meeting by the epoch it saw", async () => {
+    backend({ view: { run_id: 2, phase: "ready", epoch: 4 } });
+    render(dialog("s1"));
+    await screen.findByRole("button", { name: "Resume meeting" });
+    fireEvent.click(screen.getByRole("button", { name: "End meeting" }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end_paused", { sessionId: "s1", runId: 2, epoch: 4 }));
+    expect(callsOf("meeting_end")).toHaveLength(0);
+  });
+
+  it("a call that closes by itself leaves the meeting paused, not ended", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    const attempt = callsOf("meeting_start")[0].attempt;
+    act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: 1, kind: "closed", role: null, text: "transport_closed" } }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
+    expect(callsOf("meeting_end")).toHaveLength(0);
+  });
+
+  it("divides the transcript by meeting", async () => {
+    backend({
+      transcript: [
+        { meeting_no: 1, run_id: 1, role: "user", source: "typed", text: "first meeting line", at: "2026-11-02T00:52:33Z" },
+        { meeting_no: 2, run_id: 2, role: "user", source: "typed", text: "second meeting line", at: "2026-11-02T01:01:37Z" },
+      ],
+    });
+    render(dialog("s1"));
+    await screen.findByText("second meeting line");
+    const dividers = screen.getAllByRole("separator").map((d) => d.textContent ?? "");
+    expect(dividers).toHaveLength(2);
+    expect(dividers[0]).toMatch(/^Meeting 1/);
+    expect(dividers[1]).toMatch(/^Meeting 2/);
+  });
 
   it("a setup failure after the microphone opened releases it", async () => {
     setup();

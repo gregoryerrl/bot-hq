@@ -18,7 +18,14 @@ anything is opened. Starting a meeting holds the session's work by default: the
 current turn finishes, then nothing new starts until you press **Resume work**
 in the banner above the composer — closing the meeting keeps the hold. The
 transcript is saved per session and shown again when you reopen the dialog.
-The dialog shows what the meeting hears: the microphone in use, its live
+Closing the meeting dialog, or leaving the session, now pauses the meeting
+instead of ending it: the voice call stops, and reopening the dialog offers
+**Resume meeting**, which continues the same meeting. **End meeting** really
+ends it; so do closing the session, quitting the app, and 30 minutes paused.
+Every meeting start or resume gives the voice the session's earlier
+conversation from the saved transcript (your lines and its lines, nothing
+else), and the dialog says how much it was given; the transcript is divided by
+meeting. The dialog shows what the meeting hears: the microphone in use, its live
 level, how much audio was sent and how many input turns the voice service
 registered; the same figures (never any words) go to the bot-hq log, so a
 microphone problem can be traced. Leaving and reopening a session while a meeting is still starting cannot stop

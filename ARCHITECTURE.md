@@ -2557,6 +2557,19 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   allowlisted categories and counts, and the app-server's stderr is only
   counted (`src/meeting/diag.rs`). No transcript, provider message or stderr
   text reaches the log — completed text lives only in the redacted transcript.
+- **Pause and resume.** Closing the dialog, leaving the session or a call that
+  closes by itself pauses the meeting (`meeting_pause`): the voice connection is
+  stopped and its close OBSERVED, the app-server and thread stay, the hold is
+  untouched. A meeting and its voice connections differ: each connect takes a
+  number (`conn`), events carry it, and a new connection starts only after the
+  previous one's `thread/realtime/closed` was seen — Codex sends nothing of a
+  conversation after it — so no event is assigned by arrival time; a close not
+  seen within 3 s ends the meeting instead. `meeting_resume` (epoch-checked,
+  claimed like a Start) moves ownership to the reopened dialog's request;
+  `meeting_end_paused` ends a paused meeting by epoch; 30 minutes paused ends
+  it. Every connect seeds the saved user/assistant rows as role-true
+  `initialItems` between two fixed developer markers (≤ 7,500 estimated
+  tokens, complete rows first) — history, never instructions.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

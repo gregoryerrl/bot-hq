@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriEvent } from "../hooks/useTauriEvent";
@@ -35,6 +35,8 @@ interface MeetingView {
   hold: MeetingHoldView;
   run_id: number | null;
   phase: string | null;
+  /** The run's epoch: Resume and End-while-paused name the state they saw. */
+  epoch: number | null;
   model_id: string | null;
   transcript: TranscriptRow[];
 }
@@ -61,6 +63,15 @@ interface Attempt {
   runId: number | null;
   /** The voice connection this request opened (null until connected). */
   conn: number | null;
+  /** How the dialog left this request: a paused meeting must not be ended
+   *  by its own late failure. */
+  left: "paused" | "ended" | null;
+}
+
+/** A local clock time for a meeting divider ("" when unreadable). */
+function clock(at: string): string {
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 /** The dialog's microphone diagnostics (shown, and sampled to the log as
@@ -94,8 +105,14 @@ function newAttemptId(): string {
 /** Tell the backend a request is over: its start stops and its run, if any,
  *  ends. Settles every cleanup on the request's own path — repeated calls
  *  are harmless, and another request's run is never touched. */
-function endAttempt(a: Attempt) {
-  void invoke("meeting_end", { sessionId: a.sessionId, runId: a.runId, attempt: a.id }).catch(() => {});
+function endAttempt(a: Attempt): Promise<unknown> {
+  return invoke("meeting_end", { sessionId: a.sessionId, runId: a.runId, attempt: a.id }).catch(() => {});
+}
+
+/** Pause the request's meeting: its call stops, the meeting stays resumable
+ *  (slice 1b B1). */
+function pauseAttempt(a: Attempt): Promise<unknown> {
+  return invoke("meeting_pause", { sessionId: a.sessionId, runId: a.runId, attempt: a.id }).catch(() => {});
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -149,6 +166,8 @@ export function MeetingDialog({
   // The current request's meter and sampling timers; cleared by teardown.
   const timersRef = useRef<number[]>([]);
   const [diag, setDiag] = useState<Diag>(NO_DIAG);
+  // The boundary of what the voice was given (slice 1b C3).
+  const [restored, setRestored] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // The saved transcript and the remembered model, on open.
@@ -183,13 +202,18 @@ export function MeetingDialog({
           { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
         ]);
       } else if (e.kind === "closed") {
-        teardown();
+        // The call closed by itself (or the process ended): the meeting is
+        // paused, not ended — Resume reconnects it (slice 1b B2).
+        teardown("pause");
       }
     },
     [sessionId],
   );
 
-  const teardown = () => {
+  /** Leave the current request: "pause" (close, unmount, session switch, a
+   *  closed call) keeps the meeting resumable; "end" (End meeting, a setup
+   *  failure) ends it. A Start still pending is cancelled either way. */
+  const teardown = (mode: "pause" | "end") => {
     const a = attemptRef.current;
     attemptRef.current = null;
     for (const t of timersRef.current) window.clearInterval(t);
@@ -200,27 +224,45 @@ export function MeetingDialog({
     setPartial({});
     setChecking(false);
     setStatus("idle");
-    // Even before the Start answered: the backend withdraws the request, so
-    // a start still in progress stops and creates nothing.
-    if (a) endAttempt(a);
+    if (a) {
+      // Even before the Start answered: the backend withdraws the request,
+      // so a start still in progress stops and creates nothing.
+      const left = mode === "pause" && a.runId !== null ? pauseAttempt(a) : endAttempt(a);
+      a.left = mode === "pause" && a.runId !== null ? "paused" : "ended";
+      void left.finally(() => queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: a.sessionId }] }));
+    }
     void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId }] });
   };
 
-  // Closing the dialog ends the meeting (the hold stays).
+  // Closing the dialog pauses the meeting (the hold stays); Resume continues
+  // it (slice 1b B1).
   useEffect(() => {
     // Unconditionally: a Start still pending has no run yet, and must be
     // cancelled too (EYES-2 b425dfff).
-    if (!open) teardown();
+    if (!open) teardown("pause");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  // Leaving the session (or the view) ends its meeting; the next session's
+  // Leaving the session (or the view) pauses its meeting; the next session's
   // dialog starts clean (EYES-2 3412696c).
   useEffect(() => {
     setRows([]);
-    return () => teardown();
+    return () => teardown("pause");
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const start = async () => {
+  /** End a paused meeting from this (reopened) dialog, at the epoch it saw. */
+  const endPaused = async () => {
+    if (view?.run_id == null || view.epoch == null) return;
+    setError(null);
+    try {
+      await invoke("meeting_end_paused", { sessionId, runId: view.run_id, epoch: view.epoch });
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+    void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId }] });
+  };
+
+  /** Start a new meeting, or resume the paused one (`resume`). */
+  const begin = async (resume: { runId: number; epoch: number } | null) => {
     setError(null);
     setMicNote(null);
     // Started inside the click, so the remote voice may play.
@@ -231,24 +273,37 @@ export function MeetingDialog({
     // Also inside the click, so the level meter may run.
     const ctx = newAudioContext();
     setStatus("starting");
-    const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null };
+    setRestored(null);
+    const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null, left: null };
+    // A Resume knows its meeting already: closing the dialog while it is
+    // pending pauses (never ends) that meeting.
+    if (resume) a.runId = resume.runId;
     attemptRef.current = a;
     const mine = () => attemptRef.current === a;
     let link: MeetingLink | null = null;
     try {
-      const started = await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
-        sessionId: a.sessionId,
-        modelId,
-        holdWork,
-        attempt: a.id,
-      });
+      const started = resume
+        ? await invoke<{ run_id: number; meeting_no: number }>("meeting_resume", {
+            sessionId: a.sessionId,
+            runId: resume.runId,
+            epoch: resume.epoch,
+            holdWork,
+            attempt: a.id,
+          })
+        : await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
+            sessionId: a.sessionId,
+            modelId,
+            holdWork,
+            attempt: a.id,
+          });
       a.runId = started.run_id;
       if (!mine()) {
         // Cancelled while starting: end this request's own run. The backend
         // never hands it to another request, so this cannot stop a newer
-        // meeting, in this view or a remounted one.
+        // meeting, in this view or a remounted one. (A resumed meeting the
+        // dialog paused on the way out stays paused.)
         closeContext(ctx);
-        endAttempt(a);
+        if (a.left !== "paused") void endAttempt(a);
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId: a.sessionId }] });
@@ -260,7 +315,7 @@ export function MeetingDialog({
       linkRef.current = link;
       if (link.micError) setMicNote(`No microphone (${link.micError}). You can still listen and type.`);
       setStatus("connecting");
-      const answer = await invoke<{ sdp: string; conn: number }>("meeting_connect", {
+      const answer = await invoke<{ sdp: string; conn: number; restored: number; shortened: number }>("meeting_connect", {
         sessionId: a.sessionId,
         runId: a.runId,
         attempt: a.id,
@@ -269,6 +324,12 @@ export function MeetingDialog({
       // Cancelled meanwhile: the teardown closed this link and ended the run.
       if (!mine()) return;
       a.conn = answer.conn;
+      if (answer.restored > 0) {
+        setRestored(
+          `The voice was given the last ${answer.restored} lines of earlier conversation` +
+            (answer.shortened > 0 ? ` (${answer.shortened} shortened; the full lines stay in the transcript).` : "."),
+        );
+      }
       await link.pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       if (!mine()) return;
       setMicEnabled(link, !muted);
@@ -276,15 +337,16 @@ export function MeetingDialog({
       startDiagnostics(a, link);
     } catch (err) {
       if (!mine()) {
-        // A cancelled request's failure releases only its own resources.
+        // A cancelled request's failure releases only its own resources; a
+        // meeting the dialog paused on the way out stays paused.
         if (link) closeLink(link, null);
         else closeContext(ctx);
-        endAttempt(a);
+        if (a.left !== "paused") void endAttempt(a);
         return;
       }
       if (!link) closeContext(ctx);
       setError(errorMessage(err));
-      teardown();
+      teardown("end");
       setStatus("error");
     }
   };
@@ -314,7 +376,8 @@ export function MeetingDialog({
       level_pct: level,
       packets_sent: whole(stats.packetsSent),
       bytes_sent: whole(stats.bytesSent),
-      audio_energy_milli: stats.audioEnergy === null ? null : Math.round(stats.audioEnergy * 1000),
+      // Micro units: quiet speech must not round to 0 (EYES-2 e9e17312).
+      audio_energy_micro: stats.audioEnergy === null ? null : Math.round(stats.audioEnergy * 1_000_000),
       samples_ms: stats.samplesDuration === null ? null : Math.round(stats.samplesDuration * 1000),
       service: link.service.take(),
       usage_audio_ms: link.service.usageAudioMs,
@@ -354,6 +417,9 @@ export function MeetingDialog({
   };
 
   const live = status === "live";
+  // A meeting this session still has (paused, or its call closed) can be
+  // resumed instead of starting a new one (slice 1b B3).
+  const resumable = view?.run_id != null && view.epoch != null && view.phase != null && view.phase !== "starting";
   const busy = status === "starting" || status === "connecting";
   const noModels = models !== undefined && models.length === 0;
 
@@ -366,11 +432,20 @@ export function MeetingDialog({
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {status === "idle" || status === "error" ? (
-            <Button onClick={() => void start()} disabled={!modelId || noModels}>
-              Start meeting
-            </Button>
+            resumable ? (
+              <>
+                <Button onClick={() => void begin({ runId: view!.run_id!, epoch: view!.epoch! })}>Resume meeting</Button>
+                <Button variant="secondary" onClick={() => void endPaused()}>
+                  End meeting
+                </Button>
+              </>
+            ) : (
+              <Button onClick={() => void begin(null)} disabled={!modelId || noModels}>
+                Start meeting
+              </Button>
+            )
           ) : (
-            <Button variant="secondary" onClick={() => teardown()}>
+            <Button variant="secondary" onClick={() => teardown("end")}>
               End meeting
             </Button>
           )}
@@ -418,6 +493,7 @@ export function MeetingDialog({
           </p>
         )}
         {micNote && <p className="font-code-sm text-code-sm text-warning">{micNote}</p>}
+        {restored && <p className="font-code-sm text-code-sm text-muted">{restored}</p>}
         {live && (
           <p aria-label="Microphone diagnostics" className="break-words font-code-sm text-code-sm text-muted">
             {diag.mic === "none"
@@ -444,10 +520,19 @@ export function MeetingDialog({
             <p className="font-code-sm text-code-sm text-muted">No meeting yet in this session.</p>
           )}
           {rows.map((r, i) => (
-            <div key={`${r.at}-${i}`} className={cn("font-body-md text-body-md", r.role === "check" && "text-muted")}>
-              <span className="mr-2 font-label-caps text-label-caps text-primary">{ROLE_LABEL[r.role] ?? r.role}</span>
-              <span className="break-words">{r.text}</span>
-            </div>
+            <Fragment key={`${r.at}-${i}`}>
+              {/* One divider per meeting, so it is plain which meeting a line
+                  belongs to (slice 1b C3). */}
+              {(i === 0 || rows[i - 1].meeting_no !== r.meeting_no) && (
+                <div role="separator" className="pt-1 font-label-caps text-label-caps text-muted">
+                  {`Meeting ${r.meeting_no}${clock(r.at) ? ` · ${clock(r.at)}` : ""}`}
+                </div>
+              )}
+              <div className={cn("font-body-md text-body-md", r.role === "check" && "text-muted")}>
+                <span className="mr-2 font-label-caps text-label-caps text-primary">{ROLE_LABEL[r.role] ?? r.role}</span>
+                <span className="break-words">{r.text}</span>
+              </div>
+            </Fragment>
           ))}
           {Object.entries(partial)
             .filter(([, t]) => t)

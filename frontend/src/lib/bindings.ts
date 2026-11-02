@@ -520,6 +520,44 @@ async meetingDiag(sessionId: string, runId: number, attempt: string, conn: numbe
 }
 },
 /**
+ * Pause the request's meeting (the dialog closed, or the user left the
+ * session): its voice call stops, the meeting stays resumable; the work
+ * hold is untouched.
+ */
+async meetingPause(sessionId: string, runId: number, attempt: string) : Promise<Result<PauseView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_pause", { sessionId, runId, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Resume a paused meeting for a reopened dialog's request `attempt`, at the
+ * `epoch` the dialog saw: claim the request, hold the work when asked, then
+ * take the meeting over. The dialog connects next.
+ */
+async meetingResume(sessionId: string, runId: number, epoch: number, holdWork: boolean, attempt: string) : Promise<Result<StartedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_resume", { sessionId, runId, epoch, holdWork, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * End a paused meeting from a reopened dialog (which does not own it), only
+ * while it is still paused at the `epoch` the dialog saw.
+ */
+async meetingEndPaused(sessionId: string, runId: number, epoch: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_end_paused", { sessionId, runId, epoch }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * End the request's meeting (the dialog's End, close or session switch, or a
  * cancelled Start's late reply). `run_id` is null while the Start has not
  * answered: the request is then withdrawn and its start stops. Another
@@ -1971,7 +2009,12 @@ export type ComputeApplyDiffResult = { lines: DiffLine[]; note: string | null }
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.
  */
-export type ConnectView = { sdp: string; conn: number }
+export type ConnectView = { sdp: string; conn: number; 
+/**
+ * Rows of earlier conversation the voice was given, and how many of
+ * them were shortened (slice 1b C3: the dialog shows the boundary).
+ */
+restored: number; shortened: number }
 /**
  * One recorded reading, as the UI reads it. A view type rather than the
  * storage row because no storage struct carries UI traits here.
@@ -2181,9 +2224,10 @@ source_muted: boolean;
  */
 level_pct: number | null; packets_sent: number | null; bytes_sent: number | null; 
 /**
- * The outgoing `totalAudioEnergy` × 1000.
+ * The outgoing `totalAudioEnergy` × 1,000,000: quiet speech stays above
+ * zero (EYES-2 e9e17312 — at × 1000, 0.0002 rounded to 0).
  */
-audio_energy_milli: number | null; 
+audio_energy_micro: number | null; 
 /**
  * The outgoing `totalSamplesDuration` in ms.
  */
@@ -2219,7 +2263,11 @@ export type MeetingModelView = { id: string; display_name: string; model_name: s
 /**
  * What the dialog paints first: the hold, the live run and the transcript.
  */
-export type MeetingView = { hold: MeetingHoldView; run_id: number | null; phase: RunPhase | null; model_id: string | null; transcript: TranscriptRow[] }
+export type MeetingView = { hold: MeetingHoldView; run_id: number | null; phase: RunPhase | null; 
+/**
+ * The run's epoch: Resume and End-while-paused name the state they saw.
+ */
+epoch: number | null; model_id: string | null; transcript: TranscriptRow[] }
 /**
  * CLAUDE.md + auto-memory presence summary.
  */
@@ -2488,6 +2536,15 @@ account_dir_at_spawn: string | null;
  * participant or when the CLI could not say.
  */
 account_email_at_spawn: string | null }
+/**
+ * The answer to a pause.
+ */
+export type PauseView = { 
+/**
+ * False when the meeting had to be ended instead: its last call could
+ * not be closed cleanly (EYES-2 f3ac1677), or it was already gone.
+ */
+paused: boolean; epoch: number | null }
 /**
  * Permission posture summary (counts only; bot-hq overrides per agent anyway).
  */
@@ -3042,7 +3099,12 @@ role: string;
 /**
  * `speech` | `typed` | `tool` | `host`.
  */
-source: string; text: string; item_id?: string | null; at: string }
+source: string; text: string; item_id?: string | null; 
+/**
+ * The voice connection a spoken or typed row belongs to; null for the
+ * researcher's rows and rows saved before connections were numbered.
+ */
+conn?: number | null; at: string }
 /**
  * Update status reported to the frontend. snake_case fields (mirrors the
  * `SessionInfo` return-type convention) — the React side reads these names.

@@ -103,6 +103,8 @@ pub struct MeetingView {
     pub hold: MeetingHoldView,
     pub run_id: Option<u64>,
     pub phase: Option<crate::meeting::runtime::RunPhase>,
+    /// The run's epoch: Resume and End-while-paused name the state they saw.
+    pub epoch: Option<u64>,
     pub model_id: Option<String>,
     pub transcript: Vec<crate::meeting::store::TranscriptRow>,
 }
@@ -118,7 +120,7 @@ pub async fn meeting_get(core: tauri::State<'_, Arc<CoreAppState>>, session_id: 
     };
     let (transcript, _) = crate::meeting::store::read_transcript(core.meetings.data_dir(), &session_id, 400)
         .map_err(|e| AppError::Internal(format!("{e:#}")))?;
-    Ok(MeetingView { hold, run_id: run.map(|r| r.0), phase: run.map(|r| r.1), model_id, transcript })
+    Ok(MeetingView { hold, run_id: run.map(|r| r.0), phase: run.map(|r| r.1), epoch: run.map(|r| r.2), model_id, transcript })
 }
 
 /// The researcher's reach for this session: its repository and its project's
@@ -261,6 +263,54 @@ pub async fn meeting_send_text(
     text: String,
 ) -> Result<(), AppError> {
     core.meetings.send_text(&session_id, run_id, &attempt, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+/// Pause the request's meeting (the dialog closed, or the user left the
+/// session): its voice call stops, the meeting stays resumable; the work
+/// hold is untouched.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_pause(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+) -> Result<crate::meeting::runtime::PauseView, AppError> {
+    core.meetings.pause_run(&session_id, run_id, &attempt).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+/// Resume a paused meeting for a reopened dialog's request `attempt`, at the
+/// `epoch` the dialog saw: claim the request, hold the work when asked, then
+/// take the meeting over. The dialog connects next.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_resume(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    epoch: u64,
+    hold_work: bool,
+    attempt: String,
+) -> Result<crate::meeting::runtime::StartedView, AppError> {
+    core.meetings.claim_start(&session_id, &attempt).map_err(|e| AppError::Validation(format!("{e:#}")))?;
+    if hold_work {
+        core.set_work_hold(&session_id, true).await
+            .map_err(|e| AppError::Internal(format!("the work hold could not be saved: {e:#}")))?;
+    }
+    core.meetings.resume_run(&session_id, run_id, epoch, &attempt).await.map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
+/// End a paused meeting from a reopened dialog (which does not own it), only
+/// while it is still paused at the `epoch` the dialog saw.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_end_paused(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    epoch: u64,
+) -> Result<(), AppError> {
+    core.meetings.end_paused(&session_id, run_id, epoch).await.map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
 /// One diagnostics sample from the dialog (every 2 s while connected): typed

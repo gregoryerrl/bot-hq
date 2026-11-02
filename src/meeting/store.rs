@@ -172,6 +172,10 @@ pub struct TranscriptRow {
     pub text: String,
     #[serde(default)]
     pub item_id: Option<String>,
+    /// The voice connection a spoken or typed row belongs to; null for the
+    /// researcher's rows and rows saved before connections were numbered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn: Option<u64>,
     pub at: String,
 }
 
@@ -279,7 +283,7 @@ mod tests {
         assert_eq!(read_transcript(dir.path(), "s-3", 10).unwrap(), (Vec::new(), 0));
         for i in 0..5u64 {
             let row = TranscriptRow { meeting_no: 1, run_id: 1, role: "user".into(), source: "speech".into(),
-                text: format!("line {i}"), item_id: None, at: "2026-11-01T00:00:00Z".into() };
+                text: format!("line {i}"), item_id: None, conn: None, at: "2026-11-01T00:00:00Z".into() };
             append_transcript(dir.path(), "s-3", &row).unwrap();
         }
         std::fs::OpenOptions::new().append(true).open(transcript_path(dir.path(), "s-3").unwrap()).unwrap()

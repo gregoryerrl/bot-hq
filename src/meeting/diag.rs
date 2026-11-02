@@ -61,8 +61,9 @@ pub struct MeetingDiagSample {
     pub level_pct: Option<u8>,
     pub packets_sent: Option<u64>,
     pub bytes_sent: Option<u64>,
-    /// The outgoing `totalAudioEnergy` × 1000.
-    pub audio_energy_milli: Option<u64>,
+    /// The outgoing `totalAudioEnergy` × 1,000,000: quiet speech stays above
+    /// zero (EYES-2 e9e17312 — at × 1000, 0.0002 rounded to 0).
+    pub audio_energy_micro: Option<u64>,
     /// The outgoing `totalSamplesDuration` in ms.
     pub samples_ms: Option<u64>,
     pub service: ServiceCounts,
@@ -77,7 +78,7 @@ impl MeetingDiagSample {
     /// Bounds on every number: a sample outside them is refused, not clipped.
     pub fn validate(&self) -> Result<()> {
         ensure!(self.level_pct.is_none_or(|p| p <= 100), "level_pct must be 0–100");
-        for v in [self.packets_sent, self.bytes_sent, self.audio_energy_milli, self.samples_ms, self.usage_audio_ms]
+        for v in [self.packets_sent, self.bytes_sent, self.audio_energy_micro, self.samples_ms, self.usage_audio_ms]
             .into_iter()
             .flatten()
         {
@@ -97,7 +98,7 @@ pub fn log_sample(session_id: &str, run_id: u64, conn: u64, s: &MeetingDiagSampl
     let c = &s.service;
     info!(target: "meeting", session_id, run_id, conn, mic = ?s.mic, source_muted = s.source_muted,
         level_pct = ?s.level_pct, packets_sent = ?s.packets_sent, bytes_sent = ?s.bytes_sent,
-        audio_energy_milli = ?s.audio_energy_milli, samples_ms = ?s.samples_ms,
+        audio_energy_micro = ?s.audio_energy_micro, samples_ms = ?s.samples_ms,
         session_started = c.session_started, user_turns = c.user_turns, assistant_turns = c.assistant_turns,
         input_transcript = c.input_transcript, output_transcript = c.output_transcript,
         delegations = c.delegations, errors = c.errors, other = c.other, usage_audio_ms = ?s.usage_audio_ms,
@@ -284,7 +285,7 @@ pub(crate) mod tests {
     fn sample() -> MeetingDiagSample {
         MeetingDiagSample {
             mic: MicState::Live, source_muted: false, level_pct: Some(42), packets_sent: Some(10),
-            bytes_sent: Some(1200), audio_energy_milli: Some(3), samples_ms: Some(2000),
+            bytes_sent: Some(1200), audio_energy_micro: Some(200), samples_ms: Some(2000),
             service: ServiceCounts { user_turns: 1, ..Default::default() }, usage_audio_ms: Some(900),
         }
     }
@@ -292,7 +293,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sample_is_typed_bounded_and_refuses_unknown_fields() {
         let ok = json!({"mic":"live","source_muted":false,"level_pct":42,"packets_sent":10,"bytes_sent":1200,
-            "audio_energy_milli":3,"samples_ms":2000,"service":{"session_started":0,"user_turns":1,
+            "audio_energy_micro":200,"samples_ms":2000,"service":{"session_started":0,"user_turns":1,
             "assistant_turns":0,"input_transcript":0,"output_transcript":0,"delegations":0,"errors":0,"other":0},
             "usage_audio_ms":900});
         let parsed: MeetingDiagSample = serde_json::from_value(ok.clone()).unwrap();
