@@ -159,6 +159,9 @@ export function MeetingDialog({
   const [rows, setRows] = useState<TranscriptRow[]>([]);
   const [partial, setPartial] = useState<Record<string, string>>({});
   const [checking, setChecking] = useState(false);
+  // When the researcher's current turn started (slice 1b E2): shown while a
+  // lookup really runs, so a voice that only SAYS it is checking shows none.
+  const [researchSince, setResearchSince] = useState<number | null>(null);
   const [text, setText] = useState("");
   // The request this view is showing, or null. Every continuation compares
   // its own request object with it after each await — never a bare run
@@ -212,6 +215,8 @@ export function MeetingDialog({
           ...r,
           { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
         ]);
+      } else if (e.kind === "researching") {
+        setResearchSince(e.text === "started" ? Date.now() : null);
       } else if (e.kind === "closed") {
         // The call closed by itself (or the process ended): the meeting is
         // paused, not ended — Resume reconnects it (slice 1b B2).
@@ -236,6 +241,7 @@ export function MeetingDialog({
     linkRef.current = null;
     setPartial({});
     setChecking(false);
+    setResearchSince(null);
     setStatus("idle");
     if (a) {
       // Even before the Start answered: the backend withdraws the request,
@@ -542,9 +548,11 @@ export function MeetingDialog({
               : live
                 ? silenced
                   ? "Live · silenced until you speak or type"
-                  : checking
-                    ? "Live · checking…"
-                    : "Live"
+                  : researchSince !== null
+                    ? `Live · researching… ${Math.max(0, Math.round((Date.now() - researchSince) / 1000))} s`
+                    : checking
+                      ? "Live · checking…"
+                      : "Live"
                 : "Not in a meeting"}
           </span>
         </div>
@@ -558,7 +566,10 @@ export function MeetingDialog({
               <select
                 aria-label="Research model"
                 className="rounded border border-outline-variant bg-surface-container-lowest px-1.5 py-0.5"
-                value={modelId}
+                // A paused meeting keeps the researcher it started with: Resume
+                // cannot change it (advisory 1b34d654), so the picker says so.
+                value={resumable && view?.model_id ? view.model_id : modelId}
+                disabled={resumable}
                 onChange={(e) => setModelId(e.target.value)}
               >
                 {(models ?? []).map((m) => (
@@ -567,6 +578,7 @@ export function MeetingDialog({
                   </option>
                 ))}
               </select>
+              {resumable && <span className="text-muted">End the meeting to choose another model.</span>}
             </label>
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={holdWork} onChange={(e) => setHoldWork(e.target.checked)} />

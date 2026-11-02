@@ -36,7 +36,14 @@ transcript marks where you stopped it, and it stays silent until it answers what
 next. The voice service cannot be told to cancel a reply, so Stop silences rather than cancels,
 and later meetings are told which replies you stopped. The voice still notices your spoken
 interruptions on its own; the timing of both is logged as numbers, for tuning how quickly it
-yields. Leaving and reopening a session while a meeting is still starting cannot stop
+yields. **Typed questions now always reach the meeting's researcher**: on a real session the voice,
+given typed questions with the microphone muted, said "checking" for 27 minutes without ever
+looking anything up, then reported that nothing existed — so a typed question now goes straight to
+the researcher, whose cited answer appears in the transcript and is read out by the voice. The
+dialog shows "researching… N s" only while a lookup really runs; one that runs past two minutes is
+stopped, the voice is told to say it could not check, and the transcript says so. A document name
+that does not quite match is answered with the closest names. A paused meeting's research model is
+shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under
 `.local/meetings/`, not the database.

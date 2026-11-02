@@ -86,6 +86,10 @@ impl MeetingInner {
 /// A paused meeting idle this long is ended (its transcript stays).
 pub const PAUSED_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// How long one research turn may run before it is stopped and the voice is
+/// told it could not check (slice 1b E2, EYES-2 7dcc0029).
+pub const RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Every session's meeting owner.
 pub struct MeetingRegistry {
     data_dir: PathBuf,
@@ -95,6 +99,8 @@ pub struct MeetingRegistry {
     /// How long a paused meeting may stay idle before it is ended (tests
     /// shorten it).
     pub(crate) idle: std::time::Duration,
+    /// How long a research turn may run ([`RESEARCH_BOUND`]; tests shorten it).
+    pub(crate) research_bound: std::time::Duration,
 }
 
 impl MeetingRegistry {
@@ -104,6 +110,7 @@ impl MeetingRegistry {
             slots: std::sync::Mutex::new(HashMap::new()),
             delivery_timeout: crate::signaling::WORK_HOLD_DELIVERY_TIMEOUT,
             idle: PAUSED_IDLE_LIMIT,
+            research_bound: RESEARCH_BOUND,
         }
     }
 
@@ -116,6 +123,12 @@ impl MeetingRegistry {
     #[cfg(test)]
     pub(crate) fn with_idle(mut self, idle: std::time::Duration) -> Self {
         self.idle = idle;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_research_bound(mut self, bound: std::time::Duration) -> Self {
+        self.research_bound = bound;
         self
     }
 

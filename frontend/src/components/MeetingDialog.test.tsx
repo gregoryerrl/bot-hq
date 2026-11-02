@@ -92,7 +92,7 @@ interface BackendOpts {
   connect?: () => Promise<unknown>;
   start?: (args: Args) => Promise<unknown>;
   /** The run meeting_get reports (a paused meeting to resume). */
-  view?: { run_id: number; phase: string; epoch: number };
+  view?: { run_id: number; phase: string; epoch: number; model_id?: string };
   transcript?: unknown[];
 }
 
@@ -100,11 +100,15 @@ function backend(opts: BackendOpts = {}) {
   mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
     switch (cmd) {
       case "meeting_models":
-        return Promise.resolve([{ id: "m1", display_name: "Astra (OpenAI)", model_name: "gpt-6-astra" }]);
+        return Promise.resolve([
+          { id: "m1", display_name: "Astra (OpenAI)", model_name: "gpt-6-astra" },
+          { id: "m2", display_name: "Sol 6 (OpenAI)", model_name: "gpt-6-sol" },
+        ]);
       case "meeting_get":
         return Promise.resolve({
           hold: { hold: { active: false, since: null, state_error: null }, busy: [], running_gate: false },
-          run_id: opts.view?.run_id ?? null, phase: opts.view?.phase ?? null, epoch: opts.view?.epoch ?? null, model_id: null,
+          run_id: opts.view?.run_id ?? null, phase: opts.view?.phase ?? null, epoch: opts.view?.epoch ?? null,
+          model_id: opts.view?.model_id ?? null,
           transcript: opts.transcript ?? [
             { meeting_no: 1, run_id: 1, role: "assistant", source: "speech", text: "earlier answer", at: "2026-11-01T00:00:00Z" },
           ],
@@ -575,6 +579,32 @@ describe("MeetingDialog", () => {
     } finally {
       FakePC.prototype.createOffer = async () => ({ type: "offer", sdp: "v=0 offer" });
     }
+  });
+
+  // Slice 1b E2: the researcher's turn shows while it runs, from the
+  // backend's own turn events — not from what the voice says.
+  it("shows a lookup only while the researcher's turn runs", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    const emit = (text: string) =>
+      act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, kind: "researching", role: null, text } }));
+    emit("started");
+    expect(await screen.findByText(/^Live · researching… \d+ s$/)).toBeInTheDocument();
+    emit("finished");
+    expect(await screen.findByText("Live")).toBeInTheDocument();
+  });
+
+  // Advisory 1b34d654: Resume keeps the meeting's researcher, so the picker
+  // is fixed to it and says how to change it.
+  it("a paused meeting's research model is shown fixed", async () => {
+    backend({ view: { run_id: 2, phase: "ready", epoch: 4, model_id: "m2" } });
+    render(dialog("s1"));
+    await screen.findByRole("button", { name: "Resume meeting" });
+    const picker = screen.getByLabelText("Research model") as HTMLSelectElement;
+    await waitFor(() => expect(picker.value).toBe("m2"));
+    expect(picker).toBeDisabled();
+    expect(screen.getByText("End the meeting to choose another model.")).toBeInTheDocument();
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {

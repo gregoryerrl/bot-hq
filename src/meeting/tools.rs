@@ -92,6 +92,42 @@ fn arg_u64(args: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
     }
 }
 
+/// Up to five document slugs that share a word with `wanted` — words split on
+/// anything but letters and digits, case folded, leading zeros of a number
+/// dropped (`nov02` = `nov2`) — the most shared words first. Archived
+/// versions (`slug@n`) are left out.
+fn closest_slugs<'a>(wanted: &str, slugs: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    fn words(slug: &str) -> HashSet<String> {
+        slug.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut out = String::new();
+                let mut in_number = false;
+                for c in w.to_ascii_lowercase().chars() {
+                    if c.is_ascii_digit() {
+                        if c == '0' && !in_number {
+                            continue;
+                        }
+                        in_number = true;
+                    } else {
+                        in_number = false;
+                    }
+                    out.push(c);
+                }
+                out
+            })
+            .collect()
+    }
+    let wanted = words(wanted);
+    let mut scored: Vec<(usize, &str)> = slugs
+        .filter(|s| !s.contains('@'))
+        .map(|s| (words(s).intersection(&wanted).count(), s))
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    scored.into_iter().take(5).map(|(_, s)| s).collect()
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
 }
@@ -185,7 +221,15 @@ impl ToolContext {
         let start = arg_u64(args, "start_line", 1, 1_000_000)? as usize;
         let count = arg_u64(args, "max_lines", 120, 300)? as usize;
         let docs = self.handle.block_on(self.storage.session_documents_for(&self.session_id, None, None))?;
-        let doc = docs.iter().find(|d| d.slug == slug).with_context(|| format!("no document {slug:?} in this session"))?;
+        let Some(doc) = docs.iter().find(|d| d.slug == slug) else {
+            // A miss names what is close, so a near slug is found, not denied
+            // (slice 1b E4: `nov2-…` for `nov02-…` in the user's meeting).
+            let near = closest_slugs(slug, docs.iter().map(|d| d.slug.as_str()));
+            if near.is_empty() {
+                bail!("no document {slug:?} in this session; session_overview lists them all");
+            }
+            bail!("no document {slug:?} in this session; the closest names: {}", near.join(", "));
+        };
         let lines: Vec<&str> = doc.body.lines().collect();
         let mut out = Vec::new();
         let mut bytes = 0;
@@ -286,6 +330,30 @@ mod tests {
         }).await.unwrap();
         let specs = tool_specs(false, true).to_string();
         assert!(specs.contains("cl_read") && !specs.contains("repo_read"));
+    }
+
+    /// Slice 1b E4: a document that is not there is a grounded miss that
+    /// names the near slugs — the user typed `nov2-admanager-tasklist` for
+    /// `nov02-admanager-tasklist` — and one that is there is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_document_names_the_closest_slugs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(context(dir.path()).await);
+        ctx.storage.upsert_session_document("s1", "nov02-admanager-tasklist", "1. #1024\n2. #1049", None).await.unwrap();
+        ctx.storage.upsert_session_document("s1", "nov02-admanager-tasklist@1", "old", None).await.unwrap();
+        ctx.storage.upsert_session_document("s1", "apply", "applied", Some("apply")).await.unwrap();
+        let c = Arc::clone(&ctx);
+        tokio::task::spawn_blocking(move || {
+            let miss = c.call("session_doc_read", &json!({"slug": "nov2-admanager-tasklist"})).unwrap_err().to_string();
+            assert!(miss.contains("no document \"nov2-admanager-tasklist\"") && miss.contains("the closest names: nov02-admanager-tasklist"), "{miss}");
+            assert!(!miss.contains("@1") && !miss.contains("apply"), "{miss}");
+            let none = c.call("session_doc_read", &json!({"slug": "quarterly-plan"})).unwrap_err().to_string();
+            assert!(none.contains("session_overview lists them all"), "{none}");
+            let hit = c.call("session_doc_read", &json!({"slug": "nov02-admanager-tasklist"})).unwrap().to_string();
+            assert!(hit.contains("#1049"), "{hit}");
+        }).await.unwrap();
+        assert_eq!(closest_slugs("NOV2_TaskList", ["a-tasklist", "nov02-admanager-tasklist", "zzz"].into_iter()),
+                   vec!["nov02-admanager-tasklist", "a-tasklist"]);
     }
 
     /// Titles and other written text reach the meeting only inside a tool

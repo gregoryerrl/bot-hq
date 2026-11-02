@@ -127,7 +127,9 @@ pub struct MeetingEvent {
     /// meeting's own phases and the researcher's checks and results, which
     /// belong to the meeting, not to one call (EYES-2 f3ac1677).
     pub conn: Option<u64>,
-    /// `phase` | `delta` | `final` | `check` | `research` | `error` | `closed`.
+    /// `phase` | `delta` | `final` | `check` | `research` | `researching`
+    /// (a research turn `started` / `finished`, slice 1b E2) | `error` |
+    /// `closed`.
     pub kind: String,
     pub role: Option<String>,
     pub text: Option<String>,
@@ -177,8 +179,18 @@ pub struct ActiveRun {
     /// The pending answer of a connect, tagged with its connection: the pump
     /// hands an SDP or a close only to the connection it belongs to.
     sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>,
+    /// The research turn running on the thread (slice 1b E): set by the
+    /// pump from `turn/started` to `turn/completed`.
+    research: ResearchSlot,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// The research turn running on a meeting's thread, by its Codex turn id.
+type ResearchSlot = Arc<std::sync::Mutex<Option<String>>>;
+
+fn research_is(research: &ResearchSlot, turn_id: &str) -> bool {
+    research.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(turn_id)
 }
 
 impl ActiveRun {
@@ -186,7 +198,7 @@ impl ActiveRun {
         Self { run_id, meeting_no, owner: owner.to_string(), conn: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, sources: (false, false), phase: RunPhase::Starting,
             client: None, thread_id: None,
-            sdp: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
+            sdp: Arc::new(std::sync::Mutex::new(None)), research: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
     }
 }
 
@@ -364,7 +376,7 @@ fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &st
 #[allow(clippy::too_many_arguments)]
 async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, session_id: String, run_id: u64,
               meeting_no: u64, conn: Arc<AtomicU64>, closed: Arc<watch::Sender<u64>>,
-              sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>,
+              sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>, research: ResearchSlot,
               mut incoming: mpsc::UnboundedReceiver<Incoming>, sink: EventSink) {
     let mut partial: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut deltas: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -427,6 +439,31 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 record(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool",
                        p["item"]["text"].as_str().unwrap_or_default(), &sink, "research");
             }
+            // A research turn — a voice hand-off or a typed question (slice
+            // 1b E): shown while it runs, and bounded.
+            "turn/started" => {
+                if let Some(turn_id) = p["turn"]["id"].as_str() {
+                    *research.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn_id.to_string());
+                    if live {
+                        emit(&sink, &session_id, run_id, None, "researching", None, Some("started".into()));
+                    }
+                    tokio::spawn(research_deadline(Arc::clone(&registry), Arc::clone(&slot), session_id.clone(), run_id,
+                        turn_id.to_string(), Arc::clone(&research), Arc::clone(&sink)));
+                }
+            }
+            "turn/completed" => {
+                let ended = {
+                    let mut current = research.lock().unwrap_or_else(|e| e.into_inner());
+                    let ours = current.is_some() && current.as_deref() == p["turn"]["id"].as_str();
+                    if ours {
+                        *current = None;
+                    }
+                    ours
+                };
+                if ended && live {
+                    emit(&sink, &session_id, run_id, None, "researching", None, Some("finished".into()));
+                }
+            }
             "thread/realtime/error" => {
                 let message = p["message"].as_str().unwrap_or("realtime error").to_string();
                 record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, "system", "host",
@@ -469,6 +506,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
     }
     let voice = conn.load(Ordering::Acquire);
     flush(&mut partial, voice);
+    research.lock().unwrap_or_else(|e| e.into_inner()).take();
     // The process is gone: a dead run must not be handed to the next Start
     // (EYES-2 37561221).
     {
@@ -514,6 +552,43 @@ const STOP_NOTE_BOUND: Duration = Duration::from_secs(3);
 /// The transcript row a Stop saves (shown in the dialog; the replay reads
 /// only that the row exists, never this text).
 const STOP_ROW: &str = "You stopped the voice here; the rest of its reply was silenced.";
+
+/// The research turn a deadline was armed for, if it still runs when the
+/// bound passes, is stopped ([`MeetingRegistry::stop_research`]).
+async fn research_deadline(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, session_id: String,
+                           run_id: u64, turn_id: String, research: ResearchSlot, sink: EventSink) {
+    tokio::time::sleep(registry.research_bound).await;
+    if research_is(&research, &turn_id) {
+        registry.stop_research(&slot, &session_id, run_id, &turn_id, &sink).await;
+    }
+}
+
+/// What became of a fixed developer note to the live voice.
+enum NoteSent {
+    /// The app-server answered: the note was queued for the call that was
+    /// the thread's call then.
+    Taken,
+    /// The app-server refused it: nothing was queued.
+    Refused(anyhow::Error),
+    /// No answer within [`STOP_NOTE_BOUND`]: it might still reach a later
+    /// call, so the caller retires the meeting (EYES-2 a8622c92).
+    Unknown,
+}
+
+/// Send a FIXED developer note (never stored or provider text) to the voice.
+/// The caller holds the lifecycle gate and has checked the call is live.
+async fn send_developer_note(client: &CodexClient, thread_id: &str, text: &'static str) -> NoteSent {
+    let note = json!({"threadId": thread_id, "text": text, "role": "developer"});
+    match tokio::time::timeout(STOP_NOTE_BOUND, client.request("thread/realtime/appendText", note)).await {
+        Ok(Ok(_)) => NoteSent::Taken,
+        Ok(Err(e @ crate::agents::codex::client::RequestFailure::Rpc { .. })) => NoteSent::Refused(e.into()),
+        _ => NoteSent::Unknown,
+    }
+}
+
+/// The transcript row of a research turn stopped at its deadline.
+const RESEARCH_STOPPED_ROW: &str =
+    "The lookup did not finish within its time limit and was stopped; nothing was checked to the end.";
 
 /// Stop an open voice connection and wait for the pump to observe its close.
 /// False: the close was not observed within [`DRAIN_BOUND`], so the
@@ -645,7 +720,8 @@ impl MeetingRegistry {
                 run.stop = Some(s.stop);
                 run.phase = RunPhase::Ready;
                 run.pump = Some(tokio::spawn(pump(Arc::clone(self), Arc::clone(&slot), session_id.to_string(), run_id,
-                    run_id, Arc::clone(&run.conn), Arc::clone(&run.closed), Arc::clone(&run.sdp), s.incoming, Arc::clone(&sink))));
+                    run_id, Arc::clone(&run.conn), Arc::clone(&run.closed), Arc::clone(&run.sdp), Arc::clone(&run.research),
+                    s.incoming, Arc::clone(&sink))));
                 drop(inner);
                 emit(&sink, session_id, run_id, None, "phase", None, Some("ready".into()));
                 Ok(StartedView { run_id, meeting_no: run_id })
@@ -785,23 +861,79 @@ impl MeetingRegistry {
         }
     }
 
-    /// The user typed to the meeting: append it as realtime context (answered
-    /// while audio is flowing — probe §8) and keep it in the transcript.
+    /// The user typed to the meeting: the question goes straight to the
+    /// researcher as a turn on the meeting's thread (slice 1b E1, EYES-2
+    /// 7dcc0029). Codex mirrors the researcher's answer to the live voice,
+    /// which reads it out; the transcript keeps the typed row and the
+    /// answer. In the user's real meeting the voice, given typed text,
+    /// said it was checking and never handed it off — 0 hand-offs in 48
+    /// minutes. A turn already running is steered with the new text
+    /// instead; one that ended meanwhile refuses the steer, and a new turn
+    /// starts.
     pub async fn send_text(&self, session_id: &str, run_id: u64, attempt: &str, text: &str, sink: &EventSink) -> Result<()> {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
         let slot = self.slot(session_id)?;
-        let (client, thread_id, meeting_no, conn) = {
+        let (client, thread_id, meeting_no, conn, research) = {
             let inner = slot.inner.lock().await;
             let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
                 .context("that meeting is no longer running")?;
             ensure!(run.phase == RunPhase::Live, "the meeting is not connected");
             (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
-             run.meeting_no, run.conn.load(Ordering::Acquire))
+             run.meeting_no, run.conn.load(Ordering::Acquire), Arc::clone(&run.research))
         };
-        client.request("thread/realtime/appendText", json!({"threadId": thread_id, "text": text})).await?;
+        let input = json!([{"type": "text", "text": text}]);
+        let running = research.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let steered = match running {
+            Some(turn_id) => match client.request("turn/steer",
+                json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input})).await {
+                Ok(_) => true,
+                Err(crate::agents::codex::client::RequestFailure::Rpc { .. }) => false,
+                Err(e) => return Err(e.into()),
+            },
+            None => false,
+        };
+        if !steered {
+            client.request("turn/start", json!({"threadId": thread_id, "input": input})).await?;
+        }
+        tracing::info!(target: "meeting", session_id, run_id, steered, "typed question sent to the researcher");
         record(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final");
         Ok(())
+    }
+
+    /// A research turn ran past [`MeetingRegistry::research_bound`] (slice 1b
+    /// E2, EYES-2 7dcc0029): the transcript says so, the live voice is told
+    /// FIRST — the turn's completion would otherwise read to it as an empty
+    /// result — and then the turn is interrupted. Through the lifecycle gate,
+    /// like Stop: the note reaches only the call that is live, and a note
+    /// that is not taken ends the meeting rather than reach a later call.
+    async fn stop_research(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, sink: &EventSink) {
+        let _gate = slot.lifecycle.lock().await;
+        let (live, client, thread_id, meeting_no) = {
+            let inner = slot.inner.lock().await;
+            let Some(run) = inner.run.as_ref().filter(|r| r.run_id == run_id && research_is(&r.research, turn_id)) else {
+                return;
+            };
+            (run.phase == RunPhase::Live, run.client.clone(), run.thread_id.clone(), run.meeting_no)
+        };
+        let (Some(client), Some(thread_id)) = (client, thread_id) else { return };
+        tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; stopping it");
+        record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_STOPPED_ROW, sink, "error");
+        if live {
+            match send_developer_note(&client, &thread_id, prompts::RESEARCH_STOPPED_NOTE).await {
+                NoteSent::Taken => {}
+                NoteSent::Refused(e) => tracing::warn!(target: "meeting", session_id, run_id, error = %e,
+                    "the voice could not be told that its lookup was stopped"),
+                NoteSent::Unknown => {
+                    self.retire_now(slot, session_id, run_id, "a lookup-stopped note was not taken in time").await;
+                    return;
+                }
+            }
+        }
+        let interrupt = json!({"threadId": thread_id, "turnId": turn_id});
+        if !matches!(tokio::time::timeout(STOP_NOTE_BOUND, client.request("turn/interrupt", interrupt)).await, Ok(Ok(_))) {
+            tracing::warn!(target: "meeting", session_id, run_id, "the stopped lookup's interrupt was not confirmed");
+        }
     }
 
     /// The user pressed Stop (slice 1b D1): the dialog has already silenced
@@ -835,14 +967,11 @@ impl MeetingRegistry {
             return Ok(());
         }
         let (Some(client), Some(thread_id)) = (client, thread_id) else { bail!("the meeting process is missing") };
-        let note = json!({"threadId": thread_id, "text": prompts::STOP_NOTE, "role": "developer"});
-        match tokio::time::timeout(STOP_NOTE_BOUND, client.request("thread/realtime/appendText", note)).await {
-            Ok(Ok(_)) => Ok(()),
+        match send_developer_note(&client, &thread_id, prompts::STOP_NOTE).await {
+            NoteSent::Taken => Ok(()),
             // Refused: nothing was queued, so nothing can arrive later.
-            Ok(Err(e @ crate::agents::codex::client::RequestFailure::Rpc { .. })) => {
-                Err(anyhow::Error::from(e).context("the voice is silenced, but it could not be told that you stopped it"))
-            }
-            _ => {
+            NoteSent::Refused(e) => Err(e.context("the voice is silenced, but it could not be told that you stopped it")),
+            NoteSent::Unknown => {
                 self.retire_now(&slot, session_id, run_id, "a Stop note was not taken in time").await;
                 bail!("the voice is silenced, but the meeting did not take the Stop note in time, so the meeting was ended \
                        to keep that note from reaching a later call; start a new one (its transcript is kept)")
@@ -1107,7 +1236,7 @@ mod tests {
             (Arc::clone(&run.conn), Arc::clone(&run.closed))
         };
         let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, conn,
-            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), rx, sink));
+            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(None)), rx, sink));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(seen.lock().unwrap().iter().all(|e| e.kind != "partial" && !e.text.as_deref().unwrap_or("").contains("ghp_")),
             "no partial text leaves the backend: {:?}", seen.lock().unwrap());
@@ -1323,6 +1452,10 @@ mod tests {
         /// The call (1, 2, … by start; 0 = none) each appendText reached when
         /// it was taken, as Codex's `text_in` routes it.
         note_calls: Arc<std::sync::Mutex<Vec<u64>>>,
+        /// Every request in arrival order, with its params.
+        calls: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        /// How `turn/steer` is answered, as `start_reply`.
+        steer_reply: Arc<std::sync::atomic::AtomicU8>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1352,6 +1485,8 @@ mod tests {
         let append_release = Arc::new(tokio::sync::Notify::new());
         let note_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let current_call = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steer_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
         let answer_start = flag();
@@ -1368,6 +1503,7 @@ mod tests {
             let (append_reply, hold_append, append_release) =
                 (Arc::clone(&append_reply), Arc::clone(&hold_append), Arc::clone(&append_release));
             let (note_calls, current_call) = (Arc::clone(&note_calls), Arc::clone(&current_call));
+            let (calls, steer_reply) = (Arc::clone(&calls), Arc::clone(&steer_reply));
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1378,6 +1514,7 @@ mod tests {
                             let Ok(q) = serde_json::from_str::<Value>(&line) else { continue };
                             let method = q["method"].as_str().unwrap_or_default().to_string();
                             requests.lock().unwrap().push(method.clone());
+                            calls.lock().unwrap().push((method.clone(), q["params"].clone()));
                             if method == "thread/realtime/start" {
                                 *last_rules.lock().unwrap() = q["params"]["initialItems"][0]["text"].as_str().map(str::to_string);
                                 *last_items.lock().unwrap() = Some(q["params"]["initialItems"].clone());
@@ -1402,6 +1539,7 @@ mod tests {
                             let mode = match method.as_str() {
                                 "thread/realtime/start" => start_reply.load(Ordering::Acquire),
                                 "thread/realtime/appendText" => append_reply.load(Ordering::Acquire),
+                                "turn/steer" => steer_reply.load(Ordering::Acquire),
                                 _ => 0,
                             };
                             if let (Some(id), true) = (q.get("id"), mode != 2) {
@@ -1436,7 +1574,7 @@ mod tests {
         }
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
          FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, last_items, last_append,
-                      append_reply, hold_append, append_release, note_calls, stopped })
+                      append_reply, hold_append, append_release, note_calls, calls, steer_reply, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -1897,6 +2035,86 @@ mod tests {
         let items = opening_items(&restarted);
         assert_eq!(replayed_noted(&items, "Caching keeps answers nearby, so"), Some(true), "{items:?}");
         assert_eq!(replayed_noted(&items, "In memory, close to you."), Some(false), "{items:?}");
+    }
+
+    /// The params of every request of `method`, in arrival order.
+    fn calls_of(server: &FakeServer, method: &str) -> Vec<Value> {
+        server.calls.lock().unwrap().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
+    }
+
+    /// Slice 1b E1 (EYES-2 7dcc0029): a typed question is a research turn on
+    /// the thread — never a note to the voice — and a turn already running
+    /// is steered with it; a steer the app-server refuses (the turn just
+    /// ended) falls back to a new turn. The pump shows the turn while it runs.
+    #[tokio::test]
+    async fn a_typed_question_starts_a_research_turn_or_steers_the_running_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, view) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        reg.send_text("s-1", a.run_id, "attempt-a1", "What are the day tasks?", &sink).await.unwrap();
+        assert_eq!(server.requests("thread/realtime/appendText"), 0, "typed text never goes to the voice");
+        let starts = calls_of(&server, "turn/start");
+        assert_eq!(starts.len(), 1);
+        assert_eq!((starts[0]["threadId"].as_str(), starts[0]["input"][0]["text"].as_str()), (Some("t"), Some("What are the day tasks?")));
+
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-1"}}));
+        until("research shown", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.text.as_deref() == Some("started"))).await;
+        reg.send_text("s-1", a.run_id, "attempt-a1", "and the second one?", &sink).await.unwrap();
+        let steers = calls_of(&server, "turn/steer");
+        assert_eq!(steers.len(), 1);
+        assert_eq!((steers[0]["expectedTurnId"].as_str(), steers[0]["input"][0]["text"].as_str()), (Some("turn-1"), Some("and the second one?")));
+        assert_eq!(calls_of(&server, "turn/start").len(), 1, "a running turn is steered, not restarted");
+
+        server.steer_reply.store(1, Ordering::Release);
+        reg.send_text("s-1", a.run_id, "attempt-a1", "third", &sink).await.unwrap();
+        assert_eq!(calls_of(&server, "turn/start").len(), 2, "a refused steer starts a new turn");
+
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-1"}}));
+        until("research ended", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.text.as_deref() == Some("finished"))).await;
+        reg.send_text("s-1", a.run_id, "attempt-a1", "fourth", &sink).await.unwrap();
+        assert_eq!((calls_of(&server, "turn/steer").len(), calls_of(&server, "turn/start").len()), (2, 3), "no turn runs: a new one");
+        let typed: Vec<String> = store::read_transcript(dir.path(), "s-1", 20).unwrap().0.into_iter()
+            .filter(|r| r.source == "typed").map(|r| r.text).collect();
+        assert_eq!(typed, ["What are the day tasks?", "and the second one?", "third", "fourth"]);
+        assert!(seen.lock().unwrap().iter().all(|e| e.kind != "researching" || e.conn.is_none()), "research belongs to the meeting");
+        drop(view);
+    }
+
+    /// Slice 1b E2 (EYES-2 7dcc0029): a research turn still running at its
+    /// bound is stopped — the transcript says so, the live voice is told
+    /// BEFORE the interrupt, so the turn's completion cannot read to it as an
+    /// empty answer — and a turn that finished in time is left alone. With
+    /// no live call, there is no voice to tell.
+    #[tokio::test]
+    async fn a_research_turn_past_its_bound_is_stopped_after_the_voice_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_research_bound(Duration::from_millis(300)));
+        let (seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-quick"}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-quick"}}));
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-slow"}}));
+        until("the interrupt", || server.requests("turn/interrupt") == 1).await;
+        let order: Vec<String> = server.calls.lock().unwrap().iter().map(|(m, _)| m.clone())
+            .filter(|m| m == "thread/realtime/appendText" || m == "turn/interrupt").collect();
+        assert_eq!(order, ["thread/realtime/appendText", "turn/interrupt"], "the voice is told first");
+        let note = calls_of(&server, "thread/realtime/appendText").remove(0);
+        assert_eq!((note["role"].as_str(), note["text"].as_str()), (Some("developer"), Some(prompts::RESEARCH_STOPPED_NOTE)));
+        assert_eq!(calls_of(&server, "turn/interrupt")[0]["turnId"], "turn-slow");
+        let rows = store::read_transcript(dir.path(), "s-1", 20).unwrap().0;
+        assert!(rows.iter().any(|r| (r.role.as_str(), r.source.as_str(), r.text.as_str()) == ("system", "host", RESEARCH_STOPPED_ROW)), "{rows:?}");
+        assert!(seen.lock().unwrap().iter().any(|e| e.kind == "error" && e.text.as_deref() == Some(RESEARCH_STOPPED_ROW)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(server.requests("turn/interrupt"), 1, "the quick turn was never interrupted");
+
+        // Paused: no call to tell, the turn is still stopped.
+        let paused = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap();
+        assert!(paused.paused);
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-paused"}}));
+        until("the second interrupt", || server.requests("turn/interrupt") == 2).await;
+        assert_eq!(server.requests("thread/realtime/appendText"), 1, "no live call, no note");
+        assert_eq!(calls_of(&server, "turn/interrupt")[1]["turnId"], "turn-paused");
     }
 
     #[test]

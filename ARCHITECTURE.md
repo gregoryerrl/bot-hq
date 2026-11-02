@@ -2588,6 +2588,17 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   alone. The diagnostics sample carries timed marks (turn starts and ends, a
   local level onset that never mutes anything, the Stop) as allowlisted kinds
   and offsets.
+- **Typed questions and bounded research (slice 1b E).** On real typed input
+  with the microphone muted, the V3 voice never handed a question off (0
+  `handoff_request` items in 48 minutes) yet said it was checking, then that
+  nothing existed. So `meeting_send_text` starts a research turn on the thread
+  (`turn/start`, or `turn/steer` of the running one); Codex mirrors agent
+  messages of any turn to a live call (`maybe_mirror_event_text_to_realtime`
+  → standalone handoff), so the voice reads the answer. The pump tracks the
+  running turn (`turn/started`…`turn/completed`) and shows it; one past
+  `RESEARCH_BOUND` (120 s) is stopped through the lifecycle gate: a transcript
+  row, the fixed `RESEARCH_STOPPED_NOTE` to the live call first, then
+  `turn/interrupt`.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end
