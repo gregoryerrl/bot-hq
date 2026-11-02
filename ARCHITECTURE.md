@@ -2596,9 +2596,13 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   messages of any turn to a live call (`maybe_mirror_event_text_to_realtime`
   → standalone handoff), so the voice reads the answer. The pump tracks the
   running turn (`turn/started`…`turn/completed`) and shows it; one past
-  `RESEARCH_BOUND` (120 s) is stopped through the lifecycle gate: a transcript
-  row, the fixed `RESEARCH_STOPPED_NOTE` to the live call first, then
-  `turn/interrupt`.
+  `RESEARCH_BOUND` (120 s) is ended through the lifecycle gate (which typed
+  questions also pass): its later items are not used, the fixed
+  `RESEARCH_STOPPED_NOTE` (it names no lookup and claims no outcome) goes to the
+  live call first, then `turn/interrupt` — and only the turn's completion,
+  SEEN within `RESEARCH_STOP_WAIT`, counts; a refusal, silence or a bare
+  acknowledgement ends the meeting instead. The row is written once the
+  outcome is known.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

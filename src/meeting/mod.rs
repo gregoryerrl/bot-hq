@@ -90,6 +90,10 @@ pub const PAUSED_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 /// told it could not check (slice 1b E2, EYES-2 7dcc0029).
 pub const RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long a stopped research turn has to be SEEN completing after its
+/// interrupt before the meeting is ended instead (EYES-2 67b4d900).
+pub const RESEARCH_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Every session's meeting owner.
 pub struct MeetingRegistry {
     data_dir: PathBuf,
@@ -101,6 +105,8 @@ pub struct MeetingRegistry {
     pub(crate) idle: std::time::Duration,
     /// How long a research turn may run ([`RESEARCH_BOUND`]; tests shorten it).
     pub(crate) research_bound: std::time::Duration,
+    /// [`RESEARCH_STOP_WAIT`] (tests shorten it).
+    pub(crate) research_stop_wait: std::time::Duration,
 }
 
 impl MeetingRegistry {
@@ -111,6 +117,7 @@ impl MeetingRegistry {
             delivery_timeout: crate::signaling::WORK_HOLD_DELIVERY_TIMEOUT,
             idle: PAUSED_IDLE_LIMIT,
             research_bound: RESEARCH_BOUND,
+            research_stop_wait: RESEARCH_STOP_WAIT,
         }
     }
 
@@ -129,6 +136,12 @@ impl MeetingRegistry {
     #[cfg(test)]
     pub(crate) fn with_research_bound(mut self, bound: std::time::Duration) -> Self {
         self.research_bound = bound;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_research_stop_wait(mut self, wait: std::time::Duration) -> Self {
+        self.research_stop_wait = wait;
         self
     }
 

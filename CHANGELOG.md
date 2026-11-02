@@ -41,7 +41,9 @@ given typed questions with the microphone muted, said "checking" for 27 minutes 
 looking anything up, then reported that nothing existed — so a typed question now goes straight to
 the researcher, whose cited answer appears in the transcript and is read out by the voice. The
 dialog shows "researching… N s" only while a lookup really runs; one that runs past two minutes is
-stopped, the voice is told to say it could not check, and the transcript says so. A document name
+ended — the voice is told first to say it could not check, its late result is not used, and the
+transcript says so once the end is seen; a lookup that cannot be seen to end ends the meeting (the
+transcript and the work hold are kept). While a lookup is being ended, a typed question waits. A document name
 that does not quite match is answered with the closest names. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an

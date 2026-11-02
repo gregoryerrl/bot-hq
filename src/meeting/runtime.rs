@@ -179,18 +179,37 @@ pub struct ActiveRun {
     /// The pending answer of a connect, tagged with its connection: the pump
     /// hands an SDP or a close only to the connection it belongs to.
     sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>,
-    /// The research turn running on the thread (slice 1b E): set by the
-    /// pump from `turn/started` to `turn/completed`.
+    /// The research on the thread (slice 1b E): the turn running, set by the
+    /// pump from `turn/started` to `turn/completed`, and the one a deadline
+    /// is stopping.
     research: ResearchSlot,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// The research turn running on a meeting's thread, by its Codex turn id.
-type ResearchSlot = Arc<std::sync::Mutex<Option<String>>>;
+/// The research on a meeting's thread, by Codex turn id.
+#[derive(Debug, Default)]
+struct Research {
+    /// The turn running now.
+    active: Option<String>,
+    /// The turn a deadline is stopping (EYES-2 67b4d900): its late output is
+    /// not used.
+    stopping: Option<String>,
+}
+
+type ResearchSlot = Arc<std::sync::Mutex<Research>>;
+
+fn research_of(research: &ResearchSlot) -> std::sync::MutexGuard<'_, Research> {
+    research.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn research_is(research: &ResearchSlot, turn_id: &str) -> bool {
-    research.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(turn_id)
+    research_of(research).active.as_deref() == Some(turn_id)
+}
+
+/// Whether `turn_id` is a turn being stopped, whose output is not used.
+fn research_stopping(research: &ResearchSlot, turn_id: Option<&str>) -> bool {
+    turn_id.is_some() && research_of(research).stopping.as_deref() == turn_id
 }
 
 impl ActiveRun {
@@ -198,7 +217,7 @@ impl ActiveRun {
         Self { run_id, meeting_no, owner: owner.to_string(), conn: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, sources: (false, false), phase: RunPhase::Starting,
             client: None, thread_id: None,
-            sdp: Arc::new(std::sync::Mutex::new(None)), research: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
+            sdp: Arc::new(std::sync::Mutex::new(None)), research: Arc::new(std::sync::Mutex::new(Research::default())), stop: None, pump: None }
     }
 }
 
@@ -428,6 +447,11 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
                        p["text"].as_str().unwrap_or_default(), &sink, "final");
             }
+            // A turn being stopped past its deadline: its late output is not
+            // used (EYES-2 67b4d900). Logged as metadata only.
+            "item/started" | "item/completed" if research_stopping(&research, p["turnId"].as_str()) => {
+                tracing::info!(target: "meeting", session_id = %session_id, run_id, "a stopped lookup's late output was not used");
+            }
             "item/started" if p["item"]["type"] == "dynamicToolCall" => {
                 let tool = p["item"]["tool"].as_str().unwrap_or("a tool");
                 let args = p["item"]["arguments"].to_string();
@@ -443,7 +467,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             // 1b E): shown while it runs, and bounded.
             "turn/started" => {
                 if let Some(turn_id) = p["turn"]["id"].as_str() {
-                    *research.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn_id.to_string());
+                    research_of(&research).active = Some(turn_id.to_string());
                     if live {
                         emit(&sink, &session_id, run_id, None, "researching", None, Some("started".into()));
                     }
@@ -453,10 +477,10 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             }
             "turn/completed" => {
                 let ended = {
-                    let mut current = research.lock().unwrap_or_else(|e| e.into_inner());
-                    let ours = current.is_some() && current.as_deref() == p["turn"]["id"].as_str();
+                    let mut current = research_of(&research);
+                    let ours = current.active.is_some() && current.active.as_deref() == p["turn"]["id"].as_str();
                     if ours {
-                        *current = None;
+                        current.active = None;
                     }
                     ours
                 };
@@ -506,7 +530,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
     }
     let voice = conn.load(Ordering::Acquire);
     flush(&mut partial, voice);
-    research.lock().unwrap_or_else(|e| e.into_inner()).take();
+    research_of(&research).active = None;
     // The process is gone: a dead run must not be handed to the next Start
     // (EYES-2 37561221).
     {
@@ -549,6 +573,10 @@ const DRAIN_BOUND: Duration = Duration::from_secs(3);
 /// a8622c92) before the meeting is ended instead.
 const STOP_NOTE_BOUND: Duration = Duration::from_secs(3);
 
+/// How long a typed question may wait for the app-server to start (or steer)
+/// its research turn: it holds the lifecycle gate meanwhile.
+const TYPED_BOUND: Duration = Duration::from_secs(10);
+
 /// The transcript row a Stop saves (shown in the dialog; the replay reads
 /// only that the row exists, never this text).
 const STOP_ROW: &str = "You stopped the voice here; the rest of its reply was silenced.";
@@ -586,9 +614,14 @@ async fn send_developer_note(client: &CodexClient, thread_id: &str, text: &'stat
     }
 }
 
-/// The transcript row of a research turn stopped at its deadline.
-const RESEARCH_STOPPED_ROW: &str =
-    "The lookup did not finish within its time limit and was stopped; nothing was checked to the end.";
+/// The transcript row of a research turn ended at its deadline, written once
+/// the end was SEEN (EYES-2 67b4d900).
+const RESEARCH_STOPPED_ROW: &str = "A lookup ran past its time limit and was ended; its result, if any, was not used.";
+
+/// The transcript row when a research turn past its deadline could not be
+/// seen to end, so the meeting was ended instead.
+const RESEARCH_UNSTOPPED_ROW: &str = "A lookup ran past its time limit and could not be ended cleanly, so the \
+meeting was ended; its result, if any, was not used. The transcript and any work hold are kept.";
 
 /// Stop an open voice connection and wait for the pump to observe its close.
 /// False: the close was not observed within [`DRAIN_BOUND`], so the
@@ -874,6 +907,9 @@ impl MeetingRegistry {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
         let slot = self.slot(session_id)?;
+        // Through the lifecycle gate, like Stop (EYES-2 67b4d900): no typed
+        // question starts a turn while a deadline is stopping one.
+        let _gate = slot.lifecycle.lock().await;
         let (client, thread_id, meeting_no, conn, research) = {
             let inner = slot.inner.lock().await;
             let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
@@ -883,10 +919,16 @@ impl MeetingRegistry {
              run.meeting_no, run.conn.load(Ordering::Acquire), Arc::clone(&run.research))
         };
         let input = json!([{"type": "text", "text": text}]);
-        let running = research.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let running = research_of(&research).active.clone();
+        let bounded = |method: &'static str, params: Value| {
+            let client = Arc::clone(&client);
+            async move {
+                tokio::time::timeout(TYPED_BOUND, client.request(method, params)).await
+                    .map_err(|_| anyhow::anyhow!("the researcher did not take the question within {}s", TYPED_BOUND.as_secs()))
+            }
+        };
         let steered = match running {
-            Some(turn_id) => match client.request("turn/steer",
-                json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input})).await {
+            Some(turn_id) => match bounded("turn/steer", json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input})).await? {
                 Ok(_) => true,
                 Err(crate::agents::codex::client::RequestFailure::Rpc { .. }) => false,
                 Err(e) => return Err(e.into()),
@@ -894,7 +936,7 @@ impl MeetingRegistry {
             None => false,
         };
         if !steered {
-            client.request("turn/start", json!({"threadId": thread_id, "input": input})).await?;
+            bounded("turn/start", json!({"threadId": thread_id, "input": input})).await??;
         }
         tracing::info!(target: "meeting", session_id, run_id, steered, "typed question sent to the researcher");
         record(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final");
@@ -902,37 +944,60 @@ impl MeetingRegistry {
     }
 
     /// A research turn ran past [`MeetingRegistry::research_bound`] (slice 1b
-    /// E2, EYES-2 7dcc0029): the transcript says so, the live voice is told
-    /// FIRST — the turn's completion would otherwise read to it as an empty
-    /// result — and then the turn is interrupted. Through the lifecycle gate,
-    /// like Stop: the note reaches only the call that is live, and a note
-    /// that is not taken ends the meeting rather than reach a later call.
+    /// E2; EYES-2 7dcc0029, 67b4d900). Through the lifecycle gate, like Stop,
+    /// and so serialized with typed questions:
+    /// 1. its output stops being used (`stopping`);
+    /// 2. the live voice is told FIRST — the interrupted turn's completion
+    ///    would otherwise read to it as an empty result — with a note that
+    ///    names no lookup and claims no outcome; a note not taken ends the
+    ///    meeting rather than reach a later call;
+    /// 3. if the turn still runs, it is interrupted, and only its completion,
+    ///    SEEN within [`MeetingRegistry::research_stop_wait`], ends it — an
+    ///    acknowledgement, a refusal or silence does not: then the meeting is
+    ///    ended, which ends the turn with the process (transcript and hold
+    ///    kept);
+    /// 4. the transcript says which of the two happened, once it is known.
     async fn stop_research(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, sink: &EventSink) {
         let _gate = slot.lifecycle.lock().await;
-        let (live, client, thread_id, meeting_no) = {
+        let (live, client, thread_id, meeting_no, research) = {
             let inner = slot.inner.lock().await;
             let Some(run) = inner.run.as_ref().filter(|r| r.run_id == run_id && research_is(&r.research, turn_id)) else {
                 return;
             };
-            (run.phase == RunPhase::Live, run.client.clone(), run.thread_id.clone(), run.meeting_no)
+            (run.phase == RunPhase::Live, run.client.clone(), run.thread_id.clone(), run.meeting_no, Arc::clone(&run.research))
         };
         let (Some(client), Some(thread_id)) = (client, thread_id) else { return };
-        tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; stopping it");
-        record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_STOPPED_ROW, sink, "error");
+        research_of(&research).stopping = Some(turn_id.to_string());
+        tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; ending it");
+        let unstopped = |why: &'static str| async move {
+            record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_UNSTOPPED_ROW, sink, "error");
+            self.retire_now(slot, session_id, run_id, why).await;
+        };
         if live {
             match send_developer_note(&client, &thread_id, prompts::RESEARCH_STOPPED_NOTE).await {
                 NoteSent::Taken => {}
-                NoteSent::Refused(e) => tracing::warn!(target: "meeting", session_id, run_id, error = %e,
-                    "the voice could not be told that its lookup was stopped"),
-                NoteSent::Unknown => {
-                    self.retire_now(slot, session_id, run_id, "a lookup-stopped note was not taken in time").await;
-                    return;
-                }
+                // The refusal's text is the provider's: never logged (EYES-2 a8660fea).
+                NoteSent::Refused(_) => tracing::warn!(target: "meeting", session_id, run_id,
+                    "the app-server refused the note that a lookup was ended"),
+                NoteSent::Unknown => return unstopped("a lookup-ended note was not taken in time").await,
             }
         }
-        let interrupt = json!({"threadId": thread_id, "turnId": turn_id});
-        if !matches!(tokio::time::timeout(STOP_NOTE_BOUND, client.request("turn/interrupt", interrupt)).await, Ok(Ok(_))) {
-            tracing::warn!(target: "meeting", session_id, run_id, "the stopped lookup's interrupt was not confirmed");
+        // It may have finished on its own while the note went out.
+        if research_is(&research, turn_id) {
+            let interrupt = json!({"threadId": thread_id, "turnId": turn_id});
+            let _ = tokio::time::timeout(STOP_NOTE_BOUND, client.request("turn/interrupt", interrupt)).await;
+            let deadline = tokio::time::Instant::now() + self.research_stop_wait;
+            while research_is(&research, turn_id) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if research_is(&research, turn_id) {
+                return unstopped("a lookup past its time limit was not seen to end").await;
+            }
+        }
+        record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_STOPPED_ROW, sink, "error");
+        let mut r = research_of(&research);
+        if r.stopping.as_deref() == Some(turn_id) {
+            r.stopping = None;
         }
     }
 
@@ -1236,7 +1301,7 @@ mod tests {
             (Arc::clone(&run.conn), Arc::clone(&run.closed))
         };
         let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, conn,
-            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(None)), rx, sink));
+            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(Research::default())), rx, sink));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(seen.lock().unwrap().iter().all(|e| e.kind != "partial" && !e.text.as_deref().unwrap_or("").contains("ghp_")),
             "no partial text leaves the backend: {:?}", seen.lock().unwrap());
@@ -1456,6 +1521,10 @@ mod tests {
         calls: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
         /// How `turn/steer` is answered, as `start_reply`.
         steer_reply: Arc<std::sync::atomic::AtomicU8>,
+        /// How `turn/interrupt` is answered, as `start_reply`.
+        interrupt_reply: Arc<std::sync::atomic::AtomicU8>,
+        /// Whether an interrupt is followed by its turn's `turn/completed`.
+        complete_on_interrupt: Arc<std::sync::atomic::AtomicBool>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1487,6 +1556,8 @@ mod tests {
         let current_call = Arc::new(AtomicU64::new(0));
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let steer_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let interrupt_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let complete_on_interrupt = flag();
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
         let answer_start = flag();
@@ -1504,6 +1575,7 @@ mod tests {
                 (Arc::clone(&append_reply), Arc::clone(&hold_append), Arc::clone(&append_release));
             let (note_calls, current_call) = (Arc::clone(&note_calls), Arc::clone(&current_call));
             let (calls, steer_reply) = (Arc::clone(&calls), Arc::clone(&steer_reply));
+            let (interrupt_reply, complete_on_interrupt) = (Arc::clone(&interrupt_reply), Arc::clone(&complete_on_interrupt));
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1540,11 +1612,14 @@ mod tests {
                                 "thread/realtime/start" => start_reply.load(Ordering::Acquire),
                                 "thread/realtime/appendText" => append_reply.load(Ordering::Acquire),
                                 "turn/steer" => steer_reply.load(Ordering::Acquire),
+                                "turn/interrupt" => interrupt_reply.load(Ordering::Acquire),
                                 _ => 0,
                             };
                             if let (Some(id), true) = (q.get("id"), mode != 2) {
                                 let reply = if mode == 1 {
-                                    json!({"id": id, "error": {"code": -32000, "message": "refused"}})
+                                    // Provider text that must never reach the log (EYES-2 a8660fea).
+                                    json!({"id": id, "error": {"code": -32000, "message": format!("refused: {} {}",
+                                        super::super::diag::tests::SECRET, super::super::diag::tests::PRIVATE)}})
                                 } else {
                                     json!({"id": id, "result": {}})
                                 }.to_string() + "\n";
@@ -1556,6 +1631,10 @@ mod tests {
                             }
                             if method == "thread/realtime/stop" {
                                 current_call.store(0, Ordering::Release);
+                            }
+                            if method == "turn/interrupt" && complete_on_interrupt.load(Ordering::Acquire) {
+                                let _ = inject.send(json!({"method": "turn/completed", "params": {"threadId": "t",
+                                    "turn": {"id": q["params"]["turnId"].clone(), "items": [], "status": "interrupted"}}}).to_string());
                             }
                             if method == "thread/realtime/start" && mode == 0 && answer_start.load(Ordering::Acquire) {
                                 let _ = inject.send(json!({"method": "thread/realtime/sdp", "params": {"threadId": "t", "sdp": "v=0 answer"}}).to_string());
@@ -1574,7 +1653,8 @@ mod tests {
         }
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
          FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, last_items, last_append,
-                      append_reply, hold_append, append_release, note_calls, calls, steer_reply, stopped })
+                      append_reply, hold_append, append_release, note_calls, calls, steer_reply, interrupt_reply,
+                      complete_on_interrupt, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -2092,6 +2172,7 @@ mod tests {
         let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_research_bound(Duration::from_millis(300)));
         let (seen, sink) = sink();
         let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.complete_on_interrupt.store(true, Ordering::Release);
         server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-quick"}}));
         server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-quick"}}));
         server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-slow"}}));
@@ -2102,9 +2183,10 @@ mod tests {
         let note = calls_of(&server, "thread/realtime/appendText").remove(0);
         assert_eq!((note["role"].as_str(), note["text"].as_str()), (Some("developer"), Some(prompts::RESEARCH_STOPPED_NOTE)));
         assert_eq!(calls_of(&server, "turn/interrupt")[0]["turnId"], "turn-slow");
+        until("the stopped row", || seen.lock().unwrap().iter().any(|e| e.kind == "error" && e.text.as_deref() == Some(RESEARCH_STOPPED_ROW))).await;
         let rows = store::read_transcript(dir.path(), "s-1", 20).unwrap().0;
         assert!(rows.iter().any(|r| (r.role.as_str(), r.source.as_str(), r.text.as_str()) == ("system", "host", RESEARCH_STOPPED_ROW)), "{rows:?}");
-        assert!(seen.lock().unwrap().iter().any(|e| e.kind == "error" && e.text.as_deref() == Some(RESEARCH_STOPPED_ROW)));
+        assert!(reg.run_view("s-1").await.unwrap().is_some(), "a turn seen to end leaves the meeting running");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(server.requests("turn/interrupt"), 1, "the quick turn was never interrupted");
 
@@ -2115,6 +2197,110 @@ mod tests {
         until("the second interrupt", || server.requests("turn/interrupt") == 2).await;
         assert_eq!(server.requests("thread/realtime/appendText"), 1, "no live call, no note");
         assert_eq!(calls_of(&server, "turn/interrupt")[1]["turnId"], "turn-paused");
+    }
+
+    async fn row_texts(dir: &Path) -> Vec<String> {
+        store::read_transcript(dir, "s-1", 50).unwrap().0.into_iter().map(|r| r.text).collect()
+    }
+
+    /// EYES-2 67b4d900: an interrupt that is refused, never answered, or
+    /// acknowledged without the turn ending does not count as stopped — the
+    /// meeting is ended (the turn ends with the process), the transcript
+    /// says so, and never "was ended" for a turn not seen to end.
+    #[tokio::test]
+    async fn a_lookup_not_seen_to_end_ends_the_meeting() {
+        for (case, mode) in [("refused", 1u8), ("never answered", 2), ("acknowledged only", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf())
+                .with_research_bound(Duration::from_millis(200)).with_research_stop_wait(Duration::from_millis(300)));
+            let (_seen, sink) = sink();
+            let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+            server.interrupt_reply.store(mode, Ordering::Release);
+            server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-stuck"}}));
+            until(case, || server.stopped.load(Ordering::Acquire)).await;
+            assert_eq!(reg.run_view("s-1").await.unwrap(), None, "{case}: the meeting was ended");
+            let rows = row_texts(dir.path()).await;
+            assert!(rows.iter().any(|t| t == RESEARCH_UNSTOPPED_ROW), "{case}: {rows:?}");
+            assert!(!rows.iter().any(|t| t == RESEARCH_STOPPED_ROW), "{case}: never 'ended' unseen");
+            assert_eq!(server.requests("turn/interrupt"), 1, "{case}");
+        }
+    }
+
+    /// EYES-2 67b4d900: output the stopped turn produces after its deadline
+    /// is not used, and a lookup that ended — and a new one that began —
+    /// while the voice was being told is neither interrupted nor labelled:
+    /// the new turn keeps running.
+    #[tokio::test]
+    async fn a_stopped_lookups_late_output_is_not_used_and_a_new_lookup_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_research_bound(Duration::from_millis(200)));
+        let (seen, sink) = sink();
+        let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.hold_append.store(true, Ordering::Release);
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-old"}}));
+        until("the held note", || server.requests("thread/realtime/appendText") == 1).await;
+        // While the note is held: the old turn's late answer, its own end,
+        // and a new lookup.
+        server.notify("item/completed", json!({"threadId": "t", "turnId": "turn-old",
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": "late answer"}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-old"}}));
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-new"}}));
+        until("the new lookup", || seen.lock().unwrap().iter().filter(|e| e.kind == "researching" && e.text.as_deref() == Some("started")).count() == 2).await;
+        server.append_release.notify_one();
+        until("the stopped row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_STOPPED_ROW))).await;
+        assert_eq!(server.requests("turn/interrupt"), 0, "the old turn had ended; the new one is not touched");
+        let rows = row_texts(dir.path()).await;
+        assert!(!rows.iter().any(|t| t == "late answer"), "{rows:?}");
+        let slot = reg.slot("s-1").unwrap();
+        let research = Arc::clone(&slot.inner.lock().await.run.as_ref().unwrap().research);
+        assert!(research_is(&research, "turn-new"), "the new lookup runs on");
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-new"}}));
+    }
+
+    /// EYES-2 67b4d900: a typed question waits at the lifecycle gate while a
+    /// deadline is ending a lookup, so it cannot start a turn the stop's note
+    /// or interrupt would then be taken to be about.
+    #[tokio::test]
+    async fn a_typed_question_waits_while_a_lookup_is_being_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_research_bound(Duration::from_millis(200)));
+        let (seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.hold_append.store(true, Ordering::Release);
+        server.complete_on_interrupt.store(true, Ordering::Release);
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-old"}}));
+        until("the held note", || server.requests("thread/realtime/appendText") == 1).await;
+        let typed = {
+            let (reg, sink) = (Arc::clone(&reg), sink.clone());
+            tokio::spawn(async move { reg.send_text("s-1", a.run_id, "attempt-a1", "next question", &sink).await })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!typed.is_finished());
+        assert_eq!((server.requests("turn/start"), server.requests("turn/steer")), (0, 0), "nothing starts while a lookup is being ended");
+        server.append_release.notify_one();
+        typed.await.unwrap().unwrap();
+        until("the stopped row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_STOPPED_ROW))).await;
+        let order: Vec<String> = server.calls.lock().unwrap().iter().map(|(m, _)| m.clone())
+            .filter(|m| m.starts_with("turn/")).collect();
+        assert_eq!(order, ["turn/interrupt", "turn/start"], "the old turn is ended before the new one starts");
+    }
+
+    /// EYES-2 a8660fea: the app-server's refusal of the note carries provider
+    /// text; the log gets a fixed sentence and never that text.
+    #[tokio::test]
+    async fn a_refused_lookup_note_logs_no_provider_text() {
+        let (captured, _guard) = crate::meeting::diag::tests::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_research_bound(Duration::from_millis(200)));
+        let (seen, sink) = sink();
+        let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.append_reply.store(1, Ordering::Release);
+        server.complete_on_interrupt.store(true, Ordering::Release);
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-1"}}));
+        until("the stopped row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_STOPPED_ROW))).await;
+        let text = captured.text();
+        assert!(text.contains("the app-server refused the note that a lookup was ended"), "{text}");
+        assert!(!text.contains(crate::meeting::diag::tests::SECRET) && !text.contains(crate::meeting::diag::tests::PRIVATE), "{text}");
     }
 
     #[test]

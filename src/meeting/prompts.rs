@@ -58,12 +58,15 @@ briefly, as it is.";
 pub const STOP_NOTE: &str = "The user stopped your reply mid-sentence and did not hear the rest. Do not assume \
 they heard it; wait for what they say now.";
 
-/// What the voice is told when a lookup ran past its time limit and was
-/// stopped (slice 1b E2, EYES-2 7dcc0029): fixed text, sent as a developer
-/// item BEFORE the turn is interrupted, so the interrupted turn's completion
-/// is not taken for an empty answer.
-pub const RESEARCH_STOPPED_NOTE: &str = "Your last lookup did not finish and was stopped. Tell the user plainly that \
-you could not check; do not say that you checked or that anything is missing.";
+/// What the voice is told when a lookup ran past its time limit (slice 1b E2,
+/// EYES-2 7dcc0029, 67b4d900): fixed text, sent as a developer item BEFORE
+/// the turn is interrupted, so the interrupted turn's completion is not taken
+/// for an empty answer. It names no particular lookup and claims nothing
+/// about how it ended, so it stays true if that turn finished meanwhile or
+/// another began.
+pub const RESEARCH_STOPPED_NOTE: &str = "One of your lookups ran past its time limit and was ended. If its answer \
+has not reached you, tell the user plainly that you could not check that; do not say that you checked or that \
+anything is missing.";
 
 /// The researcher's thread instructions (`developerInstructions`).
 pub const BACKEND_INSTRUCTIONS: &str = "\
