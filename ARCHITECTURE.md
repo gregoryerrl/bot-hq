@@ -2563,8 +2563,11 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   untouched. A meeting and its voice connections differ: each connect takes a
   number (`conn`), events carry it, and a new connection starts only after the
   previous one's `thread/realtime/closed` was seen — Codex sends nothing of a
-  conversation after it — so no event is assigned by arrival time; a close not
-  seen within 3 s ends the meeting instead. `meeting_resume` (epoch-checked,
+  conversation after it — so no event is assigned by arrival time; the pump
+  publishes that boundary only after its own fenced cleanup (phase, pending
+  answer), and a failed connect is settled through the gate for its own
+  connection only, a start without an answer counting as possibly open; a
+  close not seen within 3 s ends the meeting instead. `meeting_resume` (epoch-checked,
   claimed like a Start) moves ownership to the reopened dialog's request;
   `meeting_end_paused` ends a paused meeting by epoch; 30 minutes paused ends
   it. Every connect seeds the saved user/assistant rows as role-true

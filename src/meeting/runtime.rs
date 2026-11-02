@@ -171,7 +171,9 @@ pub struct ActiveRun {
     pub phase: RunPhase,
     pub client: Option<Arc<CodexClient>>,
     pub thread_id: Option<String>,
-    sdp: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
+    /// The pending answer of a connect, tagged with its connection: the pump
+    /// hands an SDP or a close only to the connection it belongs to.
+    sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
@@ -359,7 +361,7 @@ fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &st
 #[allow(clippy::too_many_arguments)]
 async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, session_id: String, run_id: u64,
               meeting_no: u64, conn: Arc<AtomicU64>, closed: Arc<watch::Sender<u64>>,
-              sdp: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
+              sdp: Arc<std::sync::Mutex<Option<(u64, oneshot::Sender<String>)>>>,
               mut incoming: mpsc::UnboundedReceiver<Incoming>, sink: EventSink) {
     let mut partial: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut deltas: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -387,7 +389,11 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
         super::diag::log_notification(&session_id, run_id, voice, &n.method, p, role_deltas);
         match n.method.as_str() {
             "thread/realtime/sdp" => {
-                if let (Some(answer), Some(tx)) = (p["sdp"].as_str(), sdp.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+                let waiter = {
+                    let mut pending = sdp.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.as_ref().is_some_and(|(c, _)| *c == voice) { pending.take() } else { None }
+                };
+                if let (Some(answer), Some((_, tx))) = (p["sdp"].as_str(), waiter) {
                     let _ = tx.send(answer.to_string());
                 }
             }
@@ -424,30 +430,42 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                        &format!("Voice error: {message}"), &sink, "error");
             }
             "thread/realtime/closed" => {
+                // The connection boundary (EYES-2 f3ac1677): everything read
+                // before this belonged to `voice`. Its cleanup is fenced to
+                // `voice` and finished BEFORE the boundary is published, so a
+                // waiter woken by it can never meet this connection's late
+                // effects on the next one (EYES-2 a418be64).
                 flush(&mut partial, voice);
                 deltas.clear();
-                // The connection boundary (EYES-2 f3ac1677): everything read
-                // before this belonged to `voice`; a connect still waiting
-                // for its answer gives up.
-                closed.send_if_modified(|c| if *c < voice { *c = voice; true } else { false });
-                drop(sdp.lock().unwrap_or_else(|e| e.into_inner()).take());
-                // The call ended (remotely or by stop): the run can connect
-                // again with a fresh offer (EYES-2 37561221).
-                if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == run_id) {
-                    if matches!(run.phase, RunPhase::Live | RunPhase::Connecting) {
-                        run.phase = RunPhase::Ready;
+                {
+                    // The call ended (remotely or by stop): the run can
+                    // connect again with a fresh offer (EYES-2 37561221).
+                    let mut inner = slot.inner.lock().await;
+                    if let Some(run) = inner.run.as_mut()
+                        .filter(|r| r.run_id == run_id && r.conn.load(Ordering::Acquire) == voice)
+                    {
+                        if matches!(run.phase, RunPhase::Live | RunPhase::Connecting) {
+                            run.phase = RunPhase::Ready;
+                        }
+                    }
+                }
+                {
+                    // A connect of `voice` still waiting for its answer gives up.
+                    let mut pending = sdp.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.as_ref().is_some_and(|(c, _)| *c == voice) {
+                        pending.take();
                     }
                 }
                 if live {
                     emit(&sink, &session_id, run_id, Some(voice), "closed", None, p["reason"].as_str().map(Into::into));
                 }
+                closed.send_if_modified(|c| if *c < voice { *c = voice; true } else { false });
             }
             _ => {}
         }
     }
     let voice = conn.load(Ordering::Acquire);
     flush(&mut partial, voice);
-    closed.send_if_modified(|c| if *c < voice { *c = voice; true } else { false });
     // The process is gone: a dead run must not be handed to the next Start
     // (EYES-2 37561221).
     {
@@ -456,6 +474,8 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             inner.run = None;
         }
     }
+    // Published last, as for a close (EYES-2 a418be64).
+    closed.send_if_modified(|c| if *c < voice { *c = voice; true } else { false });
     tracing::info!(target: "meeting", session_id = %session_id, run_id, "the meeting app-server stream closed");
     // The process ending ends the meeting, whichever connection (if any) was
     // open: a meeting-level event, so it reaches a dialog not yet connected.
@@ -661,9 +681,9 @@ impl MeetingRegistry {
             let thread_id = run.thread_id.clone().context("meeting thread missing")?;
             let params = realtime_start_params(&thread_id, &facts, offer_sdp, &history)?;
             let (tx, rx) = oneshot::channel();
-            *run.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-            run.phase = RunPhase::Connecting;
             let conn = run.conn.fetch_add(1, Ordering::AcqRel) + 1;
+            *run.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn, tx));
+            run.phase = RunPhase::Connecting;
             (client, thread_id, params, rx, conn, Arc::clone(&run.closed))
         };
         let items = params["initialItems"].as_array().map(Vec::len).unwrap_or(0);
@@ -671,9 +691,12 @@ impl MeetingRegistry {
             .map(|i| i["text"].as_str().map(str::len).unwrap_or(0) / 3).sum();
         tracing::info!(target: "meeting", session_id, run_id, conn, items, est_tokens, restored = history.restored,
             shortened = history.shortened, "realtime start requested");
-        // Err((why, the call may be open)).
+        // Err((why, whether the call may be open)). Only the app-server's own
+        // refusal proves no call was opened: a start that timed out or lost
+        // its stream may have opened one (EYES-2 bc76b5b1).
         let answer = match client.request("thread/realtime/start", params).await {
-            Err(e) => Err((anyhow::Error::from(e), false)),
+            Err(e @ crate::agents::codex::client::RequestFailure::Rpc { .. }) => Err((anyhow::Error::from(e), false)),
+            Err(e) => Err((anyhow::Error::from(e), true)),
             Ok(_) => match tokio::time::timeout(SDP_WAIT, rx).await {
                 Ok(Ok(sdp)) => Ok(sdp),
                 Ok(Err(_)) => Err((anyhow::anyhow!("the meeting ended while connecting"), true)),
@@ -693,28 +716,48 @@ impl MeetingRegistry {
             }
             Err(failed) => failed,
         };
-        if !maybe_open {
-            // No conversation was created: this connection is closed as far
-            // as the boundary is concerned.
-            closed.send_if_modified(|c| if *c < conn { *c = conn; true } else { false });
-        } else if !drain(&client, &thread_id, conn, &closed).await {
-            let _gate = slot.lifecycle.lock().await;
-            let run = {
-                let mut inner = slot.inner.lock().await;
-                if inner.run.as_ref().is_some_and(|r| r.run_id == run_id && r.conn.load(Ordering::Acquire) == conn) { inner.run.take() } else { None }
-            };
-            if let Some(run) = run {
-                tracing::warn!(target: "meeting", session_id, run_id, conn, "a failed connect's call did not close in time; the meeting was ended");
-                retire(&slot, run).await;
-            }
-            return Err(e);
-        }
-        if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == run_id) {
-            if run.phase == RunPhase::Connecting {
-                run.phase = RunPhase::Ready;
-            }
-        }
+        self.settle_failed_connect(&slot, session_id, run_id, attempt, conn, maybe_open, &client, &thread_id, &closed).await;
         Err(e)
+    }
+
+    /// Settle a connect that failed. The cleanup passes the lifecycle gate
+    /// and touches only its own connection — this request, this `conn`,
+    /// still connecting: a Pause, Resume or End that took over meanwhile has
+    /// already settled it, and a newer connection is left alone (EYES-2
+    /// bc76b5b1). A call that may exist (`maybe_open`) is drained, or the run
+    /// retired when its close is not observed; only a refused start counts
+    /// as closed without one.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_failed_connect(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, attempt: &str, conn: u64,
+                                   maybe_open: bool, client: &CodexClient, thread_id: &str, closed: &watch::Sender<u64>) {
+        let _gate = slot.lifecycle.lock().await;
+        let ours = |r: &ActiveRun| r.run_id == run_id && r.owner == attempt && r.conn.load(Ordering::Acquire) == conn;
+        let still_connecting = slot.inner.lock().await.run.as_ref().is_some_and(|r| ours(r) && r.phase == RunPhase::Connecting);
+        if !still_connecting {
+            return;
+        }
+        if maybe_open && !drain(client, thread_id, conn, closed).await {
+            self.retire_now(slot, session_id, run_id, "a failed connect's call did not close in time").await;
+            return;
+        }
+        {
+            let mut inner = slot.inner.lock().await;
+            if let Some(run) = inner.run.as_mut().filter(|r| ours(r)) {
+                if run.phase == RunPhase::Connecting {
+                    run.phase = RunPhase::Ready;
+                }
+                let mut pending = run.sdp.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.as_ref().is_some_and(|(c, _)| *c == conn) {
+                    pending.take();
+                }
+            }
+        }
+        if !maybe_open {
+            // The app-server refused the start: no call exists, so this
+            // connection is closed as far as the boundary is concerned —
+            // published last, after its cleanup (EYES-2 a418be64).
+            closed.send_if_modified(|c| if *c < conn { *c = conn; true } else { false });
+        }
     }
 
     /// The user typed to the meeting: append it as realtime context (answered
@@ -759,6 +802,17 @@ impl MeetingRegistry {
     /// the meeting instead (EYES-2 f3ac1677); its transcript stays.
     pub async fn pause_run(self: &Arc<Self>, session_id: &str, run_id: u64, attempt: &str) -> Result<PauseView> {
         let slot = self.slot(session_id)?;
+        // Withdraw the request first, as End does: a Resume of it that has
+        // not yet taken the meeting over then stops at the gate and leaves
+        // the meeting paused as it was; one that already took it over is
+        // paused here, after it (EYES-2, the pending-Resume case).
+        slot.claim.send_if_modified(|c| {
+            let mine = c.as_deref() == Some(attempt);
+            if mine {
+                *c = None;
+            }
+            mine
+        });
         let _gate = slot.lifecycle.lock().await;
         let open = {
             let inner = slot.inner.lock().await;
@@ -963,6 +1017,7 @@ mod tests {
             let mut inner = slot.inner.lock().await;
             let mut run = ActiveRun::starting(1, 1, "attempt-a1");
             run.phase = RunPhase::Live;
+            run.conn.store(1, Ordering::Release);
             inner.run = Some(run);
         }
         slot.latest_run.store(1, Ordering::Release);
@@ -974,8 +1029,13 @@ mod tests {
         tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": format!("my token {}", &token[..10])}))).unwrap();
         tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": &token[10..]}))).unwrap();
         tx.send(note("thread/realtime/closed", json!({"reason": "remote"}))).unwrap();
-        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, Arc::new(AtomicU64::new(1)),
-            Arc::new(watch::Sender::new(0)), Arc::new(std::sync::Mutex::new(None)), rx, sink));
+        let (conn, closed) = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().unwrap();
+            (Arc::clone(&run.conn), Arc::clone(&run.closed))
+        };
+        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, conn,
+            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), rx, sink));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(seen.lock().unwrap().iter().all(|e| e.kind != "partial" && !e.text.as_deref().unwrap_or("").contains("ghp_")),
             "no partial text leaves the backend: {:?}", seen.lock().unwrap());
@@ -1172,6 +1232,9 @@ mod tests {
         requests: Arc<std::sync::Mutex<Vec<String>>>,
         close_on_stop: Arc<std::sync::atomic::AtomicBool>,
         answer_start: Arc<std::sync::atomic::AtomicBool>,
+        /// How `thread/realtime/start` is answered: 0 = `{}`, 1 = an RPC
+        /// error (a refusal), 2 = never (a lost acknowledgement).
+        start_reply: Arc<std::sync::atomic::AtomicU8>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1188,9 +1251,11 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (near, far) = tokio::io::duplex(1 << 16);
         let (reader, writer) = tokio::io::split(near);
-        let (client, incoming) = CodexClient::start(reader, writer);
+        let (mut client, incoming) = CodexClient::start(reader, writer);
+        client.timeout = Duration::from_millis(400);
         let (inject, mut injected) = mpsc::unbounded_channel::<String>();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
         let answer_start = flag();
@@ -1200,6 +1265,7 @@ mod tests {
         {
             let (requests, close_on_stop, answer_start, stopped, inject) = (Arc::clone(&requests), Arc::clone(&close_on_stop),
                 Arc::clone(&answer_start), Arc::clone(&stopped), inject.clone());
+            let start_reply = Arc::clone(&start_reply);
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1210,11 +1276,16 @@ mod tests {
                             let Ok(q) = serde_json::from_str::<Value>(&line) else { continue };
                             let method = q["method"].as_str().unwrap_or_default().to_string();
                             requests.lock().unwrap().push(method.clone());
-                            if let Some(id) = q.get("id") {
-                                let reply = json!({"id": id, "result": {}}).to_string() + "\n";
+                            let mode = if method == "thread/realtime/start" { start_reply.load(Ordering::Acquire) } else { 0 };
+                            if let (Some(id), true) = (q.get("id"), mode != 2) {
+                                let reply = if mode == 1 {
+                                    json!({"id": id, "error": {"code": -32000, "message": "refused"}})
+                                } else {
+                                    json!({"id": id, "result": {}})
+                                }.to_string() + "\n";
                                 if far_write.write_all(reply.as_bytes()).await.is_err() { break; }
                             }
-                            if method == "thread/realtime/start" && answer_start.load(Ordering::Acquire) {
+                            if method == "thread/realtime/start" && mode == 0 && answer_start.load(Ordering::Acquire) {
                                 let _ = inject.send(json!({"method": "thread/realtime/sdp", "params": {"threadId": "t", "sdp": "v=0 answer"}}).to_string());
                             }
                             if method == "thread/realtime/stop" && close_on_stop.load(Ordering::Acquire) {
@@ -1230,7 +1301,7 @@ mod tests {
             });
         }
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
-         FakeServer { inject, requests, close_on_stop, answer_start, stopped })
+         FakeServer { inject, requests, close_on_stop, answer_start, start_reply, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -1383,6 +1454,136 @@ mod tests {
         let (_, server, view) = live(&reg, "s-1", "attempt-a1", sink).await;
         assert_eq!((view.restored, view.shortened), (2, 0));
         assert_eq!(server.requests("thread/realtime/start"), 1);
+    }
+
+    /// EYES-2 a418be64: a close is published as the connection boundary only
+    /// after its own cleanup has run. While that cleanup cannot proceed
+    /// (the meeting lock is held), the boundary stays where it was; once it
+    /// runs, a resumed second connection keeps its answer and its phase.
+    #[tokio::test]
+    async fn the_close_boundary_is_published_only_after_its_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink).await;
+        let slot = reg.slot("s-1").unwrap();
+        let closed = Arc::clone(&slot.inner.lock().await.run.as_ref().unwrap().closed);
+        let observed = closed.subscribe();
+        {
+            let _held = slot.inner.lock().await;
+            server.notify("thread/realtime/closed", json!({"threadId": "t", "reason": "transport_closed"}));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(*observed.borrow(), 0, "not reusable before its cleanup ran");
+        }
+        until("the published boundary", || *observed.borrow() >= 1).await;
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Ready));
+        let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await.unwrap();
+        let second = reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
+        assert_eq!((second.conn, second.sdp.as_str()), (2, "v=0 answer"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Live), "no late effect of connection 1");
+    }
+
+    /// EYES-2 bc76b5b1, the stale failure: connection 1's failed connect,
+    /// settled only after connection 2 has started (still waiting for its
+    /// answer), touches nothing — no stop, no close, no phase change —
+    /// whether it names the old owner or the new one; connection 2 then
+    /// completes normally.
+    #[tokio::test]
+    async fn a_stale_connect_failure_leaves_the_newer_connection_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink).await;
+        let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await.unwrap();
+        server.answer_start.store(false, Ordering::Release);
+        let second = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move { reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await })
+        };
+        until("connection 2 connecting", || server.requests("thread/realtime/start") == 2).await;
+        let stops = server.requests("thread/realtime/stop");
+        let slot = reg.slot("s-1").unwrap();
+        let (client, closed) = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().unwrap();
+            assert_eq!(run.phase, RunPhase::Connecting);
+            (Arc::clone(run.client.as_ref().unwrap()), Arc::clone(&run.closed))
+        };
+        for owner in ["attempt-a1", "attempt-b1"] {
+            reg.settle_failed_connect(&slot, "s-1", a.run_id, owner, 1, true, &client, "t", &closed).await;
+            reg.settle_failed_connect(&slot, "s-1", a.run_id, owner, 1, false, &client, "t", &closed).await;
+        }
+        assert_eq!(server.requests("thread/realtime/stop"), stops, "no stop for a connection that is gone");
+        assert_eq!(*closed.borrow(), 1, "connection 2 is not marked closed");
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Connecting), "connection 2 still connecting");
+        server.notify("thread/realtime/sdp", json!({"threadId": "t", "sdp": "v=0 late answer"}));
+        let second = second.await.unwrap().unwrap();
+        assert_eq!((second.conn, second.sdp.as_str()), (2, "v=0 late answer"));
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Live));
+    }
+
+    /// EYES-2 bc76b5b1, the unknown result: a start whose acknowledgement
+    /// never arrives may have opened a call, so it is drained — and when its
+    /// close is never observed, the meeting is retired rather than reused. A
+    /// start the app-server refused opened nothing and can be retried.
+    #[tokio::test]
+    async fn a_start_without_an_answer_is_drained_and_a_refused_one_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (spawned, server) = fake_server();
+        reg.claim_start("s-1", "attempt-a1").unwrap();
+        let a = reg.start_with("s-1", "m1", "attempt-a1", sink.clone(), async move { Ok(spawned) }).await.unwrap();
+
+        server.start_reply.store(1, Ordering::Release);
+        assert!(reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0", facts()).await.is_err());
+        assert_eq!(server.requests("thread/realtime/stop"), 0, "a refusal opened nothing to stop");
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Ready));
+        server.start_reply.store(0, Ordering::Release);
+        let retried = reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0 offer", facts()).await.unwrap();
+        assert_eq!(retried.conn, 2, "the refused connection counted as closed");
+        reg.end_run("s-1", Some(a.run_id), "attempt-a1").await.unwrap();
+
+        let (spawned, server) = fake_server();
+        reg.claim_start("s-2", "attempt-b1").unwrap();
+        let b = reg.start_with("s-2", "m1", "attempt-b1", sink, async move { Ok(spawned) }).await.unwrap();
+        server.start_reply.store(2, Ordering::Release);
+        server.close_on_stop.store(false, Ordering::Release);
+        assert!(reg.connect_run("s-2", b.run_id, "attempt-b1", "v=0", facts()).await.is_err());
+        // The drain's stop, then the retirement's own clean stop.
+        assert!(server.requests("thread/realtime/stop") >= 1, "a start without an answer is stopped");
+        assert_eq!(reg.run_view("s-2").await.unwrap(), None, "an unobserved close retires the meeting");
+        until("the process stopped", || server.stopped.load(Ordering::Acquire)).await;
+    }
+
+    /// EYES-2, the pending Resume: a Pause of the Resume's own request that
+    /// lands before the Resume took the meeting over cancels the Resume — the
+    /// meeting stays paused as it was; one that lands after pauses it again.
+    #[tokio::test]
+    async fn a_pause_cancels_or_follows_a_pending_resume_of_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (a, _server, _) = live(&reg, "s-1", "attempt-a1", sink).await;
+        let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
+
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        assert!(!reg.pause_run("s-1", a.run_id, "attempt-b1").await.unwrap().paused, "not the owner yet");
+        let late = reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await;
+        assert!(late.unwrap_err().to_string().contains("cancelled or replaced"));
+        let (_, phase, now) = reg.run_view("s-1").await.unwrap().unwrap();
+        assert_eq!((phase, now), (RunPhase::Ready, epoch), "still paused as it was");
+
+        reg.claim_start("s-1", "attempt-c1").unwrap();
+        reg.resume_run("s-1", a.run_id, epoch, "attempt-c1").await.unwrap();
+        let again = reg.pause_run("s-1", a.run_id, "attempt-c1").await.unwrap();
+        assert!(again.paused);
+        assert_eq!(again.epoch, Some(epoch + 2));
     }
 
     #[test]
