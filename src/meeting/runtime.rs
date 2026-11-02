@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use specta::Type;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -122,6 +122,10 @@ pub fn realtime_start_params(thread_id: &str, facts: &prompts::MachineFacts, off
 pub struct MeetingEvent {
     pub session_id: String,
     pub run_id: u64,
+    /// The voice connection a realtime event belongs to; null for the
+    /// meeting's own phases and the researcher's checks and results, which
+    /// belong to the meeting, not to one call (EYES-2 f3ac1677).
+    pub conn: Option<u64>,
     /// `phase` | `delta` | `final` | `check` | `research` | `error` | `closed`.
     pub kind: String,
     pub role: Option<String>,
@@ -149,6 +153,10 @@ pub struct ActiveRun {
     /// The Start request that created the run: only it may connect, type to
     /// or end it.
     pub owner: String,
+    /// The current voice connection's number (0 = never connected); each
+    /// connect takes the next. Shared with the pump, which tags realtime
+    /// events with it.
+    pub conn: Arc<AtomicU64>,
     pub phase: RunPhase,
     pub client: Option<Arc<CodexClient>>,
     pub thread_id: Option<String>,
@@ -159,7 +167,8 @@ pub struct ActiveRun {
 
 impl ActiveRun {
     fn starting(run_id: u64, meeting_no: u64, owner: &str) -> Self {
-        Self { run_id, meeting_no, owner: owner.to_string(), phase: RunPhase::Starting, client: None, thread_id: None,
+        Self { run_id, meeting_no, owner: owner.to_string(), conn: Arc::new(AtomicU64::new(0)), phase: RunPhase::Starting,
+            client: None, thread_id: None,
             sdp: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
     }
 }
@@ -182,6 +191,14 @@ pub(crate) struct Spawned {
     stop: oneshot::Sender<()>,
 }
 
+/// The answer to a connect: the voice service's SDP and the connection's
+/// number, which the dialog matches realtime events against.
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct ConnectView {
+    pub sdp: String,
+    pub conn: u64,
+}
+
 /// The answer to a Start.
 #[derive(Debug, Clone, Serialize, Type)]
 pub struct StartedView {
@@ -189,8 +206,8 @@ pub struct StartedView {
     pub meeting_no: u64,
 }
 
-fn emit(sink: &EventSink, session_id: &str, run_id: u64, kind: &str, role: Option<&str>, text: Option<String>) {
-    sink(MeetingEvent { session_id: session_id.into(), run_id, kind: kind.into(), role: role.map(Into::into), text });
+fn emit(sink: &EventSink, session_id: &str, run_id: u64, conn: Option<u64>, kind: &str, role: Option<&str>, text: Option<String>) {
+    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text });
 }
 
 fn handler(ctx: Arc<tools::ToolContext>) -> ServerRequestHandler {
@@ -234,7 +251,8 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
     let stdin = child.stdin.take().context("meeting stdin missing")?;
     let stdout = child.stdout.take().context("meeting stdout missing")?;
     let stderr = child.stderr.take().context("meeting stderr missing")?;
-    tokio::spawn(crate::agents::events::pump_stderr(stderr, format!("meeting:{}", req.session_id)));
+    // Counted by level, never logged line by line (EYES-2 db1c0d8c).
+    tokio::spawn(super::diag::count_stderr(stderr, req.session_id.clone()));
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     // The process task owns the child and its private catalog until it ends.
     tokio::spawn(async move {
@@ -291,7 +309,8 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
 
 /// Persist (when the run is still the session's latest) and show (when it is
 /// live) one transcript row.
-fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &str, run_id: u64, meeting_no: u64,
+#[allow(clippy::too_many_arguments)]
+fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &str, run_id: u64, conn: Option<u64>, meeting_no: u64,
           role: &str, source: &str, text: &str, sink: &EventSink, kind: &str) {
     let latest = slot.latest_run.load(Ordering::Acquire) == run_id;
     if !latest || text.trim().is_empty() {
@@ -304,18 +323,23 @@ fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &st
         tracing::warn!(session_id, error = %e, "meeting transcript row not saved");
     }
     if slot.live_run.load(Ordering::Acquire) == run_id {
-        emit(sink, session_id, run_id, kind, Some(role), Some(redacted));
+        emit(sink, session_id, run_id, conn, kind, Some(role), Some(redacted));
     }
 }
 
-/// Read one run's app-server stream until it closes.
+/// Read one run's app-server stream until it closes. Realtime (voice) events
+/// are tagged with the voice connection current when they arrive; the
+/// researcher's checks and results belong to the meeting (`conn` null). Each
+/// notification is logged as metadata only ([`super::diag`]).
+#[allow(clippy::too_many_arguments)]
 async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, session_id: String, run_id: u64,
-              meeting_no: u64, sdp: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
+              meeting_no: u64, conn: Arc<AtomicU64>, sdp: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
               mut incoming: mpsc::UnboundedReceiver<Incoming>, sink: EventSink) {
     let mut partial: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let flush = |partial: &mut std::collections::HashMap<String, String>| {
+    let mut deltas: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let flush = |partial: &mut std::collections::HashMap<String, String>, voice: u64| {
         for (role, text) in partial.drain() {
-            record(&registry, &slot, &session_id, run_id, meeting_no, &role, "speech",
+            record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
                    &format!("{} [cut off]", text.trim()), &sink, "final");
         }
     };
@@ -327,7 +351,14 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             continue;
         };
         let p = &n.params;
+        let voice = conn.load(Ordering::Acquire);
         let live = slot.live_run.load(Ordering::Acquire) == run_id;
+        let role_deltas = if n.method == "thread/realtime/transcript/done" {
+            deltas.remove(p["role"].as_str().unwrap_or("assistant")).unwrap_or(0)
+        } else {
+            0
+        };
+        super::diag::log_notification(&session_id, run_id, voice, &n.method, p, role_deltas);
         match n.method.as_str() {
             "thread/realtime/sdp" => {
                 if let (Some(answer), Some(tx)) = (p["sdp"].as_str(), sdp.lock().unwrap_or_else(|e| e.into_inner()).take()) {
@@ -337,37 +368,38 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             "thread/realtime/transcript/delta" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 let delta = p["delta"].as_str().unwrap_or_default();
+                *deltas.entry(role.clone()).or_default() += 1;
                 // Kept for the flush at close, and NEVER shown: a partial line
                 // can carry the first characters of a secret before the
                 // scanner can recognize it, so the dialog shows completed,
                 // redacted rows only (EYES-2 42cf6c37, d06ef04e).
                 partial.entry(role).or_default().push_str(delta);
-                let _ = live;
             }
             "thread/realtime/transcript/done" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 partial.remove(&role);
-                record(&registry, &slot, &session_id, run_id, meeting_no, &role, "speech",
+                record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
                        p["text"].as_str().unwrap_or_default(), &sink, "final");
             }
             "item/started" if p["item"]["type"] == "dynamicToolCall" => {
                 let tool = p["item"]["tool"].as_str().unwrap_or("a tool");
                 let args = p["item"]["arguments"].to_string();
                 let args: String = args.chars().take(160).collect();
-                record(&registry, &slot, &session_id, run_id, meeting_no, "check", "tool",
+                record(&registry, &slot, &session_id, run_id, None, meeting_no, "check", "tool",
                        &format!("Checking: {tool} {args}"), &sink, "check");
             }
             "item/completed" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "final_answer" => {
-                record(&registry, &slot, &session_id, run_id, meeting_no, "research", "tool",
+                record(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool",
                        p["item"]["text"].as_str().unwrap_or_default(), &sink, "research");
             }
             "thread/realtime/error" => {
                 let message = p["message"].as_str().unwrap_or("realtime error").to_string();
-                record(&registry, &slot, &session_id, run_id, meeting_no, "system", "host",
+                record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, "system", "host",
                        &format!("Voice error: {message}"), &sink, "error");
             }
             "thread/realtime/closed" => {
-                flush(&mut partial);
+                flush(&mut partial, voice);
+                deltas.clear();
                 // The call ended (remotely or by stop): the run can connect
                 // again with a fresh offer (EYES-2 37561221).
                 if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == run_id) {
@@ -376,13 +408,14 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     }
                 }
                 if live {
-                    emit(&sink, &session_id, run_id, "closed", None, p["reason"].as_str().map(Into::into));
+                    emit(&sink, &session_id, run_id, Some(voice), "closed", None, p["reason"].as_str().map(Into::into));
                 }
             }
             _ => {}
         }
     }
-    flush(&mut partial);
+    let voice = conn.load(Ordering::Acquire);
+    flush(&mut partial, voice);
     // The process is gone: a dead run must not be handed to the next Start
     // (EYES-2 37561221).
     {
@@ -391,8 +424,11 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             inner.run = None;
         }
     }
+    tracing::info!(target: "meeting", session_id = %session_id, run_id, "the meeting app-server stream closed");
+    // The process ending ends the meeting, whichever connection (if any) was
+    // open: a meeting-level event, so it reaches a dialog not yet connected.
     if slot.live_run.compare_exchange(run_id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        emit(&sink, &session_id, run_id, "closed", None, Some("the meeting process ended".into()));
+        emit(&sink, &session_id, run_id, None, "closed", None, Some("the meeting process ended".into()));
     }
 }
 
@@ -497,7 +533,7 @@ impl MeetingRegistry {
             slot.live_run.store(run_id, Ordering::Release);
             run_id
         };
-        emit(&sink, session_id, run_id, "phase", None, Some("starting".into()));
+        emit(&sink, session_id, run_id, None, "phase", None, Some("starting".into()));
         let spawned = tokio::select! {
             spawned = tokio::time::timeout(START_TIMEOUT, spawn) => spawned
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the meeting did not start within {}s", START_TIMEOUT.as_secs()))),
@@ -513,9 +549,9 @@ impl MeetingRegistry {
                 run.stop = Some(s.stop);
                 run.phase = RunPhase::Ready;
                 run.pump = Some(tokio::spawn(pump(Arc::clone(self), Arc::clone(&slot), session_id.to_string(), run_id,
-                    run_id, Arc::clone(&run.sdp), s.incoming, Arc::clone(&sink))));
+                    run_id, Arc::clone(&run.conn), Arc::clone(&run.sdp), s.incoming, Arc::clone(&sink))));
                 drop(inner);
-                emit(&sink, session_id, run_id, "phase", None, Some("ready".into()));
+                emit(&sink, session_id, run_id, None, "phase", None, Some("ready".into()));
                 Ok(StartedView { run_id, meeting_no: run_id })
             }
             outcome => {
@@ -531,7 +567,7 @@ impl MeetingRegistry {
                     }
                     Err(e) => {
                         if is_claim(&claim, attempt) {
-                            emit(&sink, session_id, run_id, "error", None, Some(format!("{e:#}")));
+                            emit(&sink, session_id, run_id, None, "error", None, Some(format!("{e:#}")));
                         }
                         Err(e)
                     }
@@ -540,12 +576,13 @@ impl MeetingRegistry {
         }
     }
 
-    /// Connect the dialog's WebRTC offer to the request's run and return the
-    /// answer SDP. The lock is released while the voice service answers; if
-    /// the run changed meanwhile (End, a new Start) the answer is discarded.
-    pub async fn connect_run(&self, session_id: &str, run_id: u64, attempt: &str, offer_sdp: &str, facts: prompts::MachineFacts) -> Result<String> {
+    /// Connect the dialog's WebRTC offer to the request's run as a new voice
+    /// connection and return the answer SDP with the connection's number.
+    /// The lock is released while the voice service answers; if the run
+    /// changed meanwhile (End, a new Start) the answer is discarded.
+    pub async fn connect_run(&self, session_id: &str, run_id: u64, attempt: &str, offer_sdp: &str, facts: prompts::MachineFacts) -> Result<ConnectView> {
         let slot = self.slot(session_id)?;
-        let (client, params, rx) = {
+        let (client, params, rx, conn) = {
             let mut inner = slot.inner.lock().await;
             let run = inner.run.as_mut().filter(|r| r.run_id == run_id && r.owner == attempt)
                 .context("that meeting is no longer running")?;
@@ -556,8 +593,13 @@ impl MeetingRegistry {
             let (tx, rx) = oneshot::channel();
             *run.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
             run.phase = RunPhase::Connecting;
-            (client, params, rx)
+            let conn = run.conn.fetch_add(1, Ordering::AcqRel) + 1;
+            (client, params, rx, conn)
         };
+        let items = params["initialItems"].as_array().map(Vec::len).unwrap_or(0);
+        let est_tokens: usize = params["initialItems"].as_array().into_iter().flatten()
+            .map(|i| i["text"].as_str().map(str::len).unwrap_or(0) / 3).sum();
+        tracing::info!(target: "meeting", session_id, run_id, conn, items, est_tokens, "realtime start requested");
         let answer = async {
             client.request("thread/realtime/start", params).await.map_err(anyhow::Error::from)?;
             tokio::time::timeout(SDP_WAIT, rx).await
@@ -569,9 +611,9 @@ impl MeetingRegistry {
             bail!("the meeting ended while connecting");
         };
         match answer {
-            Ok(sdp) if run.phase == RunPhase::Connecting => {
+            Ok(sdp) if run.phase == RunPhase::Connecting && run.conn.load(Ordering::Acquire) == conn => {
                 run.phase = RunPhase::Live;
-                Ok(sdp)
+                Ok(ConnectView { sdp, conn })
             }
             Ok(_) => bail!("the meeting is {:?}; the answer was discarded", run.phase),
             Err(e) => {
@@ -589,15 +631,32 @@ impl MeetingRegistry {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
         let slot = self.slot(session_id)?;
-        let (client, thread_id, meeting_no) = {
+        let (client, thread_id, meeting_no, conn) = {
             let inner = slot.inner.lock().await;
             let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
                 .context("that meeting is no longer running")?;
             ensure!(run.phase == RunPhase::Live, "the meeting is not connected");
-            (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?, run.meeting_no)
+            (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
+             run.meeting_no, run.conn.load(Ordering::Acquire))
         };
         client.request("thread/realtime/appendText", json!({"threadId": thread_id, "text": text})).await?;
-        record(self, &slot, session_id, run_id, meeting_no, "user", "typed", text, sink, "final");
+        record(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final");
+        Ok(())
+    }
+
+    /// One diagnostics sample from the dialog: accepted only from the run's
+    /// owner, for its current voice connection, within bounds; logged as
+    /// metadata ([`super::diag`]).
+    pub async fn diag(&self, session_id: &str, run_id: u64, attempt: &str, conn: u64, sample: &super::diag::MeetingDiagSample) -> Result<()> {
+        sample.validate()?;
+        let slot = self.slot(session_id)?;
+        {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
+            ensure!(run.conn.load(Ordering::Acquire) == conn, "that voice connection has ended");
+        }
+        super::diag::log_sample(session_id, run_id, conn, sample);
         Ok(())
     }
 
@@ -689,7 +748,7 @@ mod tests {
         tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": format!("my token {}", &token[..10])}))).unwrap();
         tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": &token[10..]}))).unwrap();
         tx.send(note("thread/realtime/closed", json!({"reason": "remote"}))).unwrap();
-        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1,
+        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, Arc::new(AtomicU64::new(1)),
             Arc::new(std::sync::Mutex::new(None)), rx, sink));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(seen.lock().unwrap().iter().all(|e| e.kind != "partial" && !e.text.as_deref().unwrap_or("").contains("ghp_")),

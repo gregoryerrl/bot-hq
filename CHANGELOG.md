@@ -18,7 +18,10 @@ anything is opened. Starting a meeting holds the session's work by default: the
 current turn finishes, then nothing new starts until you press **Resume work**
 in the banner above the composer — closing the meeting keeps the hold. The
 transcript is saved per session and shown again when you reopen the dialog.
-Leaving and reopening a session while a meeting is still starting cannot stop
+The dialog shows what the meeting hears: the microphone in use, its live
+level, how much audio was sent and how many input turns the voice service
+registered; the same figures (never any words) go to the bot-hq log, so a
+microphone problem can be traced. Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under
 `.local/meetings/`, not the database.

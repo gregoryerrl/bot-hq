@@ -234,8 +234,9 @@ async fn machine_facts(core: &CoreAppState, session_id: &str) -> Result<crate::m
     })
 }
 
-/// Connect the dialog's WebRTC offer; returns the voice service's answer SDP.
-/// Only the request that started the run may connect it.
+/// Connect the dialog's WebRTC offer as a new voice connection; returns the
+/// voice service's answer SDP and the connection's number. Only the request
+/// that started the run may connect it.
 #[tauri::command]
 #[specta::specta]
 pub async fn meeting_connect(
@@ -244,7 +245,7 @@ pub async fn meeting_connect(
     run_id: u64,
     attempt: String,
     offer_sdp: String,
-) -> Result<String, AppError> {
+) -> Result<crate::meeting::runtime::ConnectView, AppError> {
     let facts = machine_facts(&core, &session_id).await?;
     core.meetings.connect_run(&session_id, run_id, &attempt, &offer_sdp, facts).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
@@ -260,6 +261,23 @@ pub async fn meeting_send_text(
     text: String,
 ) -> Result<(), AppError> {
     core.meetings.send_text(&session_id, run_id, &attempt, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
+/// One diagnostics sample from the dialog (every 2 s while connected): typed
+/// metadata only, owner- and connection-checked, logged to the bot-hq log
+/// under the `meeting` target. A sample with an unknown field never reaches
+/// this function — deserialization refuses it.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_diag(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+    conn: u64,
+    sample: crate::meeting::diag::MeetingDiagSample,
+) -> Result<(), AppError> {
+    core.meetings.diag(&session_id, run_id, &attempt, conn, &sample).await.map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
 /// End the request's meeting (the dialog's End, close or session switch, or a

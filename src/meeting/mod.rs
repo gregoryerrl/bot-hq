@@ -7,6 +7,7 @@
 //! reported (EYES-2 68a5d6bc): an atomic rename protects the file's bytes, not
 //! a read-modify-write raced by two callbacks.
 
+pub mod diag;
 pub mod prompts;
 pub mod runtime;
 pub mod store;

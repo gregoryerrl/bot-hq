@@ -17,6 +17,175 @@ export interface MeetingLink {
   /** Why the microphone is unavailable, when it is. */
   micError: string | null;
   offerSdp: string;
+  /** The `oai-events` channel; its messages are counted, never kept. */
+  dc: RTCDataChannel;
+  /** The microphone's level meter, when an AudioContext could run one. */
+  meter: Meter | null;
+  /** The service's events by category (EYES-2 db1c0d8c: metadata only). */
+  service: ServiceTally;
+  /** Owned by the link from here on: `closeLink` closes it. */
+  ctx: AudioContext | null;
+}
+
+/** The service's event categories counted between two diagnostics samples
+ *  (field names match the backend's `ServiceCounts`). */
+export interface ServiceCounts {
+  session_started: number;
+  user_turns: number;
+  assistant_turns: number;
+  input_transcript: number;
+  output_transcript: number;
+  delegations: number;
+  errors: number;
+  other: number;
+}
+
+function emptyCounts(): ServiceCounts {
+  return {
+    session_started: 0,
+    user_turns: 0,
+    assistant_turns: 0,
+    input_transcript: 0,
+    output_transcript: 0,
+    delegations: 0,
+    errors: 0,
+    other: 0,
+  };
+}
+
+/**
+ * What the dialog reads from the service's event channel: counts by
+ * category and the latest usage figure, never text. `userTurns` counts
+ * `turn.created` with role `user` — a provider-side user turn, not proof
+ * that it came from the microphone (EYES-2).
+ */
+export class ServiceTally {
+  private pending = emptyCounts();
+  userTurns = 0;
+  usageAudioMs: number | null = null;
+
+  add(raw: unknown) {
+    let event: { type?: unknown; turn?: { role?: unknown }; usage?: { audio_duration_ms?: unknown } };
+    try {
+      event = JSON.parse(String(raw));
+    } catch {
+      this.pending.other += 1;
+      return;
+    }
+    const type = typeof event?.type === "string" ? event.type : "";
+    if (type === "session.started") this.pending.session_started += 1;
+    else if (type === "turn.created") {
+      const role = event.turn?.role;
+      if (role === "user") {
+        this.pending.user_turns += 1;
+        this.userTurns += 1;
+      } else if (role === "assistant") this.pending.assistant_turns += 1;
+      else this.pending.other += 1;
+    } else if (type === "input_transcript.added") this.pending.input_transcript += 1;
+    else if (type === "output_transcript.added") this.pending.output_transcript += 1;
+    else if (type === "delegation.created") this.pending.delegations += 1;
+    else if (type === "session.usage.updated") {
+      const ms = event.usage?.audio_duration_ms;
+      if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) this.usageAudioMs = Math.round(ms);
+    } else if (type.includes("error")) this.pending.errors += 1;
+    else this.pending.other += 1;
+  }
+
+  /** The counts since the previous take; resets them. */
+  take(): ServiceCounts {
+    const counts = this.pending;
+    this.pending = emptyCounts();
+    return counts;
+  }
+}
+
+/** A microphone level meter. */
+export interface Meter {
+  /** 0–100 (−60 dBFS and below is 0), or null while the context is not running. */
+  level(): number | null;
+  close(): void;
+}
+
+function startMeter(ctx: AudioContext | null, mic: MediaStream | null): Meter | null {
+  if (!ctx || !mic) return null;
+  try {
+    const source = ctx.createMediaStreamSource(mic);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    return {
+      level() {
+        if (ctx.state !== "running") return null;
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+        const rms = Math.sqrt(sum / buf.length);
+        if (!(rms > 0)) return 0;
+        return Math.max(0, Math.min(100, Math.round(((20 * Math.log10(rms) + 60) / 60) * 100)));
+      },
+      close() {
+        try {
+          source.disconnect();
+        } catch {
+          // already disconnected
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** An AudioContext for the meter, created inside the user's click so it may
+ *  run; null where the webview has none. */
+export function newAudioContext(): AudioContext | null {
+  try {
+    const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    const ctx = new Ctor();
+    void ctx.resume().catch(() => {});
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/** Close a context no link took over. */
+export function closeContext(ctx: AudioContext | null) {
+  if (ctx) void ctx.close().catch(() => {});
+}
+
+/** The outgoing audio's counters, as far as the webview reports them. */
+export interface OutboundStats {
+  packetsSent: number | null;
+  bytesSent: number | null;
+  /** `totalAudioEnergy` of the microphone source. */
+  audioEnergy: number | null;
+  /** `totalSamplesDuration` in seconds. */
+  samplesDuration: number | null;
+}
+
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+
+export async function outboundStats(link: MeetingLink): Promise<OutboundStats> {
+  const out: OutboundStats = { packetsSent: null, bytesSent: null, audioEnergy: null, samplesDuration: null };
+  try {
+    const report = await link.pc.getStats();
+    report.forEach((stat) => {
+      const s = stat as Record<string, unknown>;
+      if (s.type === "outbound-rtp" && s.kind === "audio") {
+        out.packetsSent = num(s.packetsSent);
+        out.bytesSent = num(s.bytesSent);
+      } else if (s.type === "media-source" && s.kind === "audio") {
+        out.audioEnergy = num(s.totalAudioEnergy);
+        out.samplesDuration = num(s.totalSamplesDuration);
+      }
+    });
+  } catch {
+    // The webview reports no statistics.
+  }
+  return out;
 }
 
 /** Wait until ICE gathering completes, or `ms` passes (the voice service
@@ -38,10 +207,12 @@ function gathered(pc: RTCPeerConnection, ms: number): Promise<void> {
 }
 
 /**
- * Open the microphone and build the offer. `audio` must already exist and
- * have been started inside the user's click, so the remote voice may play.
+ * Open the microphone and build the offer. `audio` and `ctx` must already
+ * exist and have been started inside the user's click, so the remote voice
+ * may play and the meter may run. The returned link owns `ctx`; when this
+ * throws, the caller still owns it.
  */
-export async function openLink(audio: HTMLAudioElement): Promise<MeetingLink> {
+export async function openLink(audio: HTMLAudioElement, ctx: AudioContext | null = null): Promise<MeetingLink> {
   let mic: MediaStream | null = null;
   let micError: string | null = null;
   try {
@@ -52,7 +223,8 @@ export async function openLink(audio: HTMLAudioElement): Promise<MeetingLink> {
   let pc: RTCPeerConnection | null = null;
   try {
     pc = new RTCPeerConnection();
-    return await offer(pc, mic, micError, audio);
+    const link = await offer(pc, mic, micError, audio);
+    return { ...link, meter: startMeter(ctx, mic), ctx };
   } catch (err) {
     // Setup failed after the microphone opened — the connection's own
     // constructor included: release it (EYES-1 e09530bc, EYES-2).
@@ -62,13 +234,20 @@ export async function openLink(audio: HTMLAudioElement): Promise<MeetingLink> {
   }
 }
 
-async function offer(pc: RTCPeerConnection, mic: MediaStream | null, micError: string | null, audio: HTMLAudioElement): Promise<MeetingLink> {
+async function offer(
+  pc: RTCPeerConnection,
+  mic: MediaStream | null,
+  micError: string | null,
+  audio: HTMLAudioElement,
+): Promise<Omit<MeetingLink, "meter" | "ctx">> {
   if (mic) {
     for (const track of mic.getAudioTracks()) pc.addTrack(track, mic);
   } else {
     pc.addTransceiver("audio", { direction: "recvonly" });
   }
-  pc.createDataChannel("oai-events");
+  const dc = pc.createDataChannel("oai-events");
+  const service = new ServiceTally();
+  dc.onmessage = (e) => service.add(e.data);
   pc.ontrack = (e) => {
     audio.srcObject = e.streams[0] ?? new MediaStream([e.track]);
     void audio.play().catch(() => {});
@@ -76,7 +255,7 @@ async function offer(pc: RTCPeerConnection, mic: MediaStream | null, micError: s
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   await gathered(pc, 2000);
-  return { pc, mic, micError, offerSdp: pc.localDescription?.sdp ?? offer.sdp ?? "" };
+  return { pc, mic, micError, offerSdp: pc.localDescription?.sdp ?? offer.sdp ?? "", dc, service };
 }
 
 /** Mute or unmute the microphone (also push-to-talk). */
@@ -84,10 +263,14 @@ export function setMicEnabled(link: MeetingLink | null, enabled: boolean) {
   for (const track of link?.mic?.getAudioTracks() ?? []) track.enabled = enabled;
 }
 
-/** Stop the microphone, close the connection, silence the voice. */
+/** Stop the microphone, the meter and the event counting, close the
+ *  connection, silence the voice. */
 export function closeLink(link: MeetingLink | null, audio: HTMLAudioElement | null) {
   for (const track of link?.mic?.getTracks() ?? []) track.stop();
+  link?.meter?.close();
+  if (link) link.dc.onmessage = null;
   link?.pc.close();
+  closeContext(link?.ctx ?? null);
   if (audio) {
     audio.pause();
     audio.srcObject = null;

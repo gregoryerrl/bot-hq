@@ -3,7 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
-import { closeLink, openLink, setMicEnabled, type MeetingLink } from "../lib/meetingRtc";
+import {
+  closeContext,
+  closeLink,
+  newAudioContext,
+  openLink,
+  outboundStats,
+  setMicEnabled,
+  type MeetingLink,
+} from "../lib/meetingRtc";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
@@ -33,6 +41,9 @@ interface MeetingView {
 interface MeetingEvent {
   session_id: string;
   run_id: number;
+  /** The voice connection of a realtime event; null for the meeting's own
+   *  phases and the researcher's checks and results. */
+  conn: number | null;
   kind: string;
   role: string | null;
   text: string | null;
@@ -48,6 +59,29 @@ interface Attempt {
   sessionId: string;
   id: string;
   runId: number | null;
+  /** The voice connection this request opened (null until connected). */
+  conn: number | null;
+}
+
+/** The dialog's microphone diagnostics (shown, and sampled to the log as
+ *  metadata only). The device label is shown here and never logged. */
+type MicState = "none" | "live" | "muted" | "ended" | "meter_unavailable";
+interface Diag {
+  mic: MicState;
+  label: string | null;
+  sourceMuted: boolean;
+  level: number | null;
+  bytesSent: number | null;
+  userTurns: number;
+}
+const NO_DIAG: Diag = { mic: "none", label: null, sourceMuted: false, level: null, bytesSent: null, userTurns: 0 };
+
+const whole = (v: number | null): number | null => (v === null ? null : Math.round(v));
+
+/** Ten blocks for a 0–100 level. */
+function levelBar(level: number): string {
+  const filled = Math.round(level / 10);
+  return "▮".repeat(filled) + "▯".repeat(10 - filled);
 }
 
 /** A fresh request id, unique across dialogs, sessions and reloads. */
@@ -112,6 +146,9 @@ export function MeetingDialog({
   const attemptRef = useRef<Attempt | null>(null);
   const linkRef = useRef<MeetingLink | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  // The current request's meter and sampling timers; cleared by teardown.
+  const timersRef = useRef<number[]>([]);
+  const [diag, setDiag] = useState<Diag>(NO_DIAG);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // The saved transcript and the remembered model, on open.
@@ -133,6 +170,9 @@ export function MeetingDialog({
     (e) => {
       const a = attemptRef.current;
       if (!a || e.session_id !== a.sessionId || e.run_id !== a.runId) return;
+      // A realtime event belongs to one voice connection; the researcher's
+      // checks and results belong to the meeting (EYES-2 f3ac1677).
+      if (e.conn !== null && e.conn !== a.conn) return;
       if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
         const role = e.role ?? "system";
         if (e.kind === "final") setPartial((p) => ({ ...p, [role]: "" }));
@@ -152,6 +192,9 @@ export function MeetingDialog({
   const teardown = () => {
     const a = attemptRef.current;
     attemptRef.current = null;
+    for (const t of timersRef.current) window.clearInterval(t);
+    timersRef.current = [];
+    setDiag(NO_DIAG);
     closeLink(linkRef.current, audioRef.current);
     linkRef.current = null;
     setPartial({});
@@ -185,8 +228,10 @@ export function MeetingDialog({
     audio.autoplay = true;
     void audio.play().catch(() => {});
     audioRef.current = audio;
+    // Also inside the click, so the level meter may run.
+    const ctx = newAudioContext();
     setStatus("starting");
-    const a: Attempt = { sessionId, id: newAttemptId(), runId: null };
+    const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null };
     attemptRef.current = a;
     const mine = () => attemptRef.current === a;
     let link: MeetingLink | null = null;
@@ -202,11 +247,12 @@ export function MeetingDialog({
         // Cancelled while starting: end this request's own run. The backend
         // never hands it to another request, so this cannot stop a newer
         // meeting, in this view or a remounted one.
+        closeContext(ctx);
         endAttempt(a);
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId: a.sessionId }] });
-      link = await openLink(audio);
+      link = await openLink(audio, ctx);
       if (!mine()) {
         closeLink(link, null);
         return;
@@ -214,7 +260,7 @@ export function MeetingDialog({
       linkRef.current = link;
       if (link.micError) setMicNote(`No microphone (${link.micError}). You can still listen and type.`);
       setStatus("connecting");
-      const answer = await invoke<string>("meeting_connect", {
+      const answer = await invoke<{ sdp: string; conn: number }>("meeting_connect", {
         sessionId: a.sessionId,
         runId: a.runId,
         attempt: a.id,
@@ -222,21 +268,71 @@ export function MeetingDialog({
       });
       // Cancelled meanwhile: the teardown closed this link and ended the run.
       if (!mine()) return;
-      await link.pc.setRemoteDescription({ type: "answer", sdp: answer });
+      a.conn = answer.conn;
+      await link.pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       if (!mine()) return;
       setMicEnabled(link, !muted);
       setStatus("live");
+      startDiagnostics(a, link);
     } catch (err) {
       if (!mine()) {
         // A cancelled request's failure releases only its own resources.
-        closeLink(link, null);
+        if (link) closeLink(link, null);
+        else closeContext(ctx);
         endAttempt(a);
         return;
       }
+      if (!link) closeContext(ctx);
       setError(errorMessage(err));
       teardown();
       setStatus("error");
     }
+  };
+
+  /** One sample: shown in the dialog, and sent to the log as typed metadata
+   *  (EYES-2 db1c0d8c) for the request's own connection. */
+  const sampleOnce = async (a: Attempt, link: MeetingLink) => {
+    if (attemptRef.current !== a || a.runId === null || a.conn === null) return;
+    const stats = await outboundStats(link);
+    if (attemptRef.current !== a) return;
+    const track = link.mic?.getAudioTracks()[0] ?? null;
+    const level = link.meter?.level() ?? null;
+    const mic: MicState = !track
+      ? "none"
+      : track.readyState === "ended"
+        ? "ended"
+        : !track.enabled
+          ? "muted"
+          : level === null
+            ? "meter_unavailable"
+            : "live";
+    const sourceMuted = track?.muted ?? false;
+    setDiag({ mic, label: track?.label || null, sourceMuted, level, bytesSent: whole(stats.bytesSent), userTurns: link.service.userTurns });
+    const sample = {
+      mic,
+      source_muted: sourceMuted,
+      level_pct: level,
+      packets_sent: whole(stats.packetsSent),
+      bytes_sent: whole(stats.bytesSent),
+      audio_energy_milli: stats.audioEnergy === null ? null : Math.round(stats.audioEnergy * 1000),
+      samples_ms: stats.samplesDuration === null ? null : Math.round(stats.samplesDuration * 1000),
+      service: link.service.take(),
+      usage_audio_ms: link.service.usageAudioMs,
+    };
+    void invoke("meeting_diag", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, conn: a.conn, sample }).catch(() => {});
+  };
+
+  /** The meter (every 150 ms) and the samples (every 2 s), owned by this
+   *  request: teardown clears them, and a tick of an older request stops. */
+  const startDiagnostics = (a: Attempt, link: MeetingLink) => {
+    const meter = window.setInterval(() => {
+      if (attemptRef.current !== a) return;
+      const level = link.meter?.level() ?? null;
+      setDiag((d) => ({ ...d, level, userTurns: link.service.userTurns }));
+    }, 150);
+    const sampler = window.setInterval(() => void sampleOnce(a, link), 2000);
+    timersRef.current.push(meter, sampler);
+    void sampleOnce(a, link);
   };
 
   const send = async () => {
@@ -322,6 +418,18 @@ export function MeetingDialog({
           </p>
         )}
         {micNote && <p className="font-code-sm text-code-sm text-warning">{micNote}</p>}
+        {live && (
+          <p aria-label="Microphone diagnostics" className="break-words font-code-sm text-code-sm text-muted">
+            {diag.mic === "none"
+              ? "Microphone: none — listening and typing only"
+              : `Microphone: ${diag.label ?? "default"}${diag.mic === "muted" ? " (muted)" : ""}${diag.mic === "ended" ? " (ended)" : ""}${diag.sourceMuted ? " · the device sends no audio" : ""}`}
+            {" · level "}
+            {diag.level === null ? "meter unavailable" : `${levelBar(diag.level)} ${diag.level}%`}
+            {" · sent "}
+            {diag.bytesSent === null ? "–" : `${Math.round(diag.bytesSent / 1024)} kB`}
+            {` · Service input turns: ${diag.userTurns}`}
+          </p>
+        )}
         {error && (
           <p role="alert" className="break-words font-code-sm text-code-sm text-error">
             {error}

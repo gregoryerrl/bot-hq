@@ -21,6 +21,7 @@ class FakePC {
   localDescription: { sdp: string } | null = null;
   remote: unknown = null;
   closed = false;
+  dc: { onmessage: ((e: { data: unknown }) => void) | null } | null = null;
   ontrack: ((e: unknown) => void) | null = null;
   constructor() {
     FakePC.last = this;
@@ -29,7 +30,14 @@ class FakePC {
   addTrack() {}
   addTransceiver() {}
   createDataChannel() {
-    return {};
+    this.dc = { onmessage: null };
+    return this.dc;
+  }
+  async getStats() {
+    return new Map<string, Record<string, unknown>>([
+      ["out", { type: "outbound-rtp", kind: "audio", packetsSent: 50, bytesSent: 4096 }],
+      ["src", { type: "media-source", kind: "audio", totalAudioEnergy: 0.002, totalSamplesDuration: 2 }],
+    ]);
   }
   async createOffer() {
     return { type: "offer", sdp: "v=0 offer" };
@@ -80,7 +88,7 @@ interface PendingStart {
   reject: (e: unknown) => void;
 }
 
-function backend(opts: { connect?: () => Promise<string>; start?: (args: Args) => Promise<unknown> } = {}) {
+function backend(opts: { connect?: () => Promise<unknown>; start?: (args: Args) => Promise<unknown> } = {}) {
   mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
     switch (cmd) {
       case "meeting_models":
@@ -94,7 +102,7 @@ function backend(opts: { connect?: () => Promise<string>; start?: (args: Args) =
       case "meeting_start":
         return opts.start ? opts.start(args as Args) : Promise.resolve({ run_id: 2, meeting_no: 2 });
       case "meeting_connect":
-        return opts.connect ? opts.connect() : Promise.resolve("v=0 answer");
+        return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1 });
       default:
         return Promise.resolve(null);
     }
@@ -116,7 +124,7 @@ function dialog(sessionId: string, open = true) {
   );
 }
 
-function setup(connect?: () => Promise<string>) {
+function setup(connect?: () => Promise<unknown>) {
   backend({ connect });
   return render(dialog("s1"));
 }
@@ -149,24 +157,26 @@ describe("MeetingDialog", () => {
     await clickStart();
     await screen.findByText("Live");
     const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
-    emit({ session_id: "s1", run_id: 2, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
-    emit({ session_id: "s1", run_id: 2, kind: "check", role: "check", text: "Checking: session_doc_read" });
-    emit({ session_id: "s1", run_id: 1, kind: "final", role: "assistant", text: "a stale run's line" });
-    emit({ session_id: "s2", run_id: 2, kind: "final", role: "assistant", text: "another session's line" });
+    emit({ session_id: "s1", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
+    emit({ session_id: "s1", run_id: 2, conn: null, kind: "check", role: "check", text: "Checking: session_doc_read" });
+    emit({ session_id: "s1", run_id: 1, conn: 1, kind: "final", role: "assistant", text: "a stale run's line" });
+    emit({ session_id: "s2", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "another session's line" });
+    emit({ session_id: "s1", run_id: 2, conn: 7, kind: "final", role: "assistant", text: "another connection's line" });
     expect(await screen.findByText("DNS turns names into addresses.")).toBeInTheDocument();
     expect(screen.getByText("Checking: session_doc_read")).toBeInTheDocument();
     expect(screen.queryByText("a stale run's line")).toBeNull();
     expect(screen.queryByText("another session's line")).toBeNull();
+    expect(screen.queryByText("another connection's line")).toBeNull();
   });
 
   it("an End while connecting abandons the attempt: no answer is applied and the microphone stops", async () => {
-    let resolve: (s: string) => void = () => {};
+    let resolve: (v: unknown) => void = () => {};
     setup(() => new Promise((r) => (resolve = r)));
     await clickStart();
     fireEvent.click(await screen.findByRole("button", { name: "End meeting" }));
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 2, attempt }));
-    resolve("v=0 late answer");
+    resolve({ sdp: "v=0 late answer", conn: 1 });
     await waitFor(() => expect(track.stopped).toBe(true));
     expect(FakePC.last?.remote).toBeNull();
   });
@@ -323,6 +333,54 @@ describe("MeetingDialog", () => {
     expect(newPc.closed).toBe(true);
     expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s2", runId: 1, attempt: newAttempt });
   });
+
+  it("shows the microphone diagnostics and samples them as typed metadata for its own connection", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    const attempt = callsOf("meeting_start")[0].attempt;
+    const line = await screen.findByLabelText("Microphone diagnostics");
+    // jsdom runs no AudioContext: the meter is reported unavailable, not as silence.
+    expect(line).toHaveTextContent("meter unavailable");
+    await waitFor(() => expect(line).toHaveTextContent("sent 4 kB"));
+    const dc = FakePC.last!.dc!;
+    act(() => {
+      dc.onmessage?.({ data: JSON.stringify({ type: "session.started", session: { id: "rtc_1" } }) });
+      dc.onmessage?.({ data: JSON.stringify({ type: "turn.created", turn: { role: "user", transcript: "a private sentence" } }) });
+      dc.onmessage?.({ data: JSON.stringify({ type: "turn.created", turn: { role: "assistant" } }) });
+      dc.onmessage?.({ data: JSON.stringify({ type: "session.usage.updated", usage: { audio_duration_ms: 2800 } }) });
+      dc.onmessage?.({ data: "not json" });
+    });
+    await waitFor(() => expect(line).toHaveTextContent("Service input turns: 1"), { timeout: 3000 });
+    await waitFor(
+      () =>
+        expect(callsOf("meeting_diag").some((c) => (c.sample as { service: { user_turns: number } }).service.user_turns === 1)).toBe(true),
+      { timeout: 3500 },
+    );
+    const sent = callsOf("meeting_diag");
+    for (const c of sent) {
+      expect(c).toMatchObject({ sessionId: "s1", runId: 2, attempt, conn: 1 });
+      expect(JSON.stringify(c)).not.toContain("a private sentence");
+      expect(Object.keys(c.sample as object).sort()).toEqual(
+        ["audio_energy_milli", "bytes_sent", "level_pct", "mic", "packets_sent", "samples_ms", "service", "source_muted", "usage_audio_ms"],
+      );
+    }
+    const withTurn = sent.find((c) => (c.sample as { service: { user_turns: number } }).service.user_turns === 1)!;
+    expect(withTurn.sample).toMatchObject({
+      mic: "meter_unavailable",
+      bytes_sent: 4096,
+      packets_sent: 50,
+      audio_energy_milli: 2,
+      samples_ms: 2000,
+      usage_audio_ms: 2800,
+      service: { session_started: 1, user_turns: 1, assistant_turns: 1, other: 1 },
+    });
+    // Its timers stop with the meeting: no sample after End.
+    fireEvent.click(screen.getByRole("button", { name: "End meeting" }));
+    const count = callsOf("meeting_diag").length;
+    await new Promise((r) => setTimeout(r, 2300));
+    expect(callsOf("meeting_diag").length).toBe(count);
+  }, 10000);
 
   it("a setup failure after the microphone opened releases it", async () => {
     setup();

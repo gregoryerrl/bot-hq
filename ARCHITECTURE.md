@@ -2551,6 +2551,12 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   `transcript.jsonl` (append-only) — files, because a branch migration on the
   real data dir would stop main's binary booting. Runs are numbered; a stale
   run's events are neither saved nor shown.
+- **Diagnostics (metadata only).** The dialog shows the microphone, its level,
+  the outgoing audio and the service's input turns, and sends a typed 2-second
+  sample (`meeting_diag`); the pump logs app-server notifications as
+  allowlisted categories and counts, and the app-server's stderr is only
+  counted (`src/meeting/diag.rs`). No transcript, provider message or stderr
+  text reaches the log — completed text lives only in the redacted transcript.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

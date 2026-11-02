@@ -429,6 +429,111 @@ async terminalOpen(sessionId: string) : Promise<Result<TerminalOpenView, AppErro
 }
 },
 /**
+ * The session's work hold, with what is still in flight.
+ */
+async meetingHoldGet(sessionId: string) : Promise<Result<MeetingHoldView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_hold_get", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Hold or resume the session's work. `on = false` is the ONLY release: the
+ * Resume work button calls it, and nothing else does.
+ */
+async meetingHoldSet(sessionId: string, on: boolean) : Promise<Result<MeetingHoldView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_hold_set", { sessionId, on }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Codex rows with a home, favorites first then by name.
+ */
+async meetingModels() : Promise<Result<MeetingModelView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_models") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async meetingGet(sessionId: string) : Promise<Result<MeetingView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_get", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Start a meeting for the dialog's request `attempt`: claim it as the
+ * session's newest request first (so requests start in the order they
+ * arrived), hold the work when asked (the user's default), then start the
+ * read-only researcher. The hold stays even if the start fails.
+ */
+async meetingStart(sessionId: string, modelId: string, holdWork: boolean, attempt: string) : Promise<Result<StartedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_start", { sessionId, modelId, holdWork, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Connect the dialog's WebRTC offer as a new voice connection; returns the
+ * voice service's answer SDP and the connection's number. Only the request
+ * that started the run may connect it.
+ */
+async meetingConnect(sessionId: string, runId: number, attempt: string, offerSdp: string) : Promise<Result<ConnectView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_connect", { sessionId, runId, attempt, offerSdp }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async meetingSendText(sessionId: string, runId: number, attempt: string, text: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_send_text", { sessionId, runId, attempt, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One diagnostics sample from the dialog (every 2 s while connected): typed
+ * metadata only, owner- and connection-checked, logged to the bot-hq log
+ * under the `meeting` target. A sample with an unknown field never reaches
+ * this function — deserialization refuses it.
+ */
+async meetingDiag(sessionId: string, runId: number, attempt: string, conn: number, sample: MeetingDiagSample) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_diag", { sessionId, runId, attempt, conn, sample }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * End the request's meeting (the dialog's End, close or session switch, or a
+ * cancelled Start's late reply). `run_id` is null while the Start has not
+ * answered: the request is then withdrawn and its start stops. Another
+ * request's run is never touched. The work hold is untouched.
+ */
+async meetingEnd(sessionId: string, runId: number | null, attempt: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_end", { sessionId, runId, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Forward user keystrokes (xterm `onData` — UTF-8 text incl. escape
  * sequences) into the PTY. No-op error if the shell isn't running.
  */
@@ -1863,6 +1968,11 @@ per_role?: Partial<{ [key in string]: AgentOverride }> }
  */
 export type ComputeApplyDiffResult = { lines: DiffLine[]; note: string | null }
 /**
+ * The answer to a connect: the voice service's SDP and the connection's
+ * number, which the dialog matches realtime events against.
+ */
+export type ConnectView = { sdp: string; conn: number }
+/**
  * One recorded reading, as the UI reads it. A view type rather than the
  * storage row because no storage struct carries UI traits here.
  */
@@ -1974,6 +2084,15 @@ export type GatedKeyword = {
  */
 keyword: string; mode: GateMode }
 /**
+ * The hold as the UI and the Driver see it.
+ */
+export type HoldView = { active: boolean; since: string | null; 
+/**
+ * Why the stored state could not be read. While set, work stays held
+ * until Resume work writes a fresh state.
+ */
+state_error: string | null }
+/**
  * Which agents pick up a given config surface from `~/.claude` at spawn, and
  * which don't. Drives the per-surface inheritance badges in the UI. This is
  * the canonical mapping derived from `spawn.rs::build_command` behavior: every
@@ -2048,6 +2167,60 @@ forwarded_to_agents: string[];
  */
 reserved_filtered: boolean }
 /**
+ * One diagnostics sample from the dialog, sent every 2 s while connected.
+ * Every field is a category or a number; an unknown field refuses the whole
+ * sample.
+ */
+export type MeetingDiagSample = { mic: MicState; 
+/**
+ * The track's own `muted` flag: the device delivers no audio.
+ */
+source_muted: boolean; 
+/**
+ * The microphone's level, 0–100 (null with no meter).
+ */
+level_pct: number | null; packets_sent: number | null; bytes_sent: number | null; 
+/**
+ * The outgoing `totalAudioEnergy` × 1000.
+ */
+audio_energy_milli: number | null; 
+/**
+ * The outgoing `totalSamplesDuration` in ms.
+ */
+samples_ms: number | null; service: ServiceCounts; 
+/**
+ * The latest `session.usage.updated` `audio_duration_ms`.
+ */
+usage_audio_ms: number | null }
+/**
+ * What the session view needs to draw the hold banner.
+ */
+export type MeetingHoldView = { hold: HoldView; 
+/**
+ * Participants still finishing a turn: a hold is "requested" until this
+ * empties, then "held".
+ */
+busy: string[]; 
+/**
+ * An approved gated command is still running (a hold cannot stop it).
+ */
+running_gate: boolean; 
+/**
+ * Set on a change the live session did not acknowledge in time: the
+ * hold state applies regardless (the tracker is authoritative), but a
+ * release's wake may not have arrived.
+ */
+warning: string | null }
+/**
+ * A Codex model row the meeting's researcher can run on (it needs a signed-in
+ * Codex home: realtime voice uses that home's ChatGPT login).
+ */
+export type MeetingModelView = { id: string; display_name: string; model_name: string }
+/**
+ * What the dialog paints first: the hold, the live run and the transcript.
+ */
+export type MeetingView = { hold: MeetingHoldView; run_id: number | null; phase: RunPhase | null; model_id: string | null; transcript: TranscriptRow[] }
+/**
  * CLAUDE.md + auto-memory presence summary.
  */
 export type MemoryView = { 
@@ -2063,6 +2236,26 @@ home_claude_md: FileStat;
  * Number of `projects/<slug>/memory/` dirs with a MEMORY.md.
  */
 projects_with_memory: number; inheritance: Inheritance }
+/**
+ * The dialog's microphone, as one word.
+ */
+export type MicState = 
+/**
+ * No microphone: the meeting listens and the user types.
+ */
+"none" | "live" | 
+/**
+ * The dialog's Mute is on.
+ */
+"muted" | 
+/**
+ * The track ended (device unplugged, permission revoked).
+ */
+"ended" | 
+/**
+ * A microphone track exists but no level meter could run.
+ */
+"meter_unavailable"
 /**
  * Frontend-facing shape of a saved model. `auth_token` is exposed (the desktop
  * UI is local + trusted, like the AgentCard token field).
@@ -2577,6 +2770,19 @@ default_model_id: string | null;
  */
 builtin: boolean; archived: boolean }
 /**
+ * Where a meeting is in its life.
+ */
+export type RunPhase = "starting" | "ready" | "connecting" | "live" | "ending"
+/**
+ * The service's data-channel events since the previous sample, by category.
+ */
+export type ServiceCounts = { session_started: number; 
+/**
+ * `turn.created` with `role: "user"` — a provider-side user turn, not
+ * proof that it came from the microphone.
+ */
+user_turns: number; assistant_turns: number; input_transcript: number; output_transcript: number; delegations: number; errors: number; other: number }
+/**
  * Per-session create-dialog picks beyond the positional args. Bundled into
  * one struct because `create_session` sits at tauri-specta's 10-arg command
  * limit; every field is `None` = inherit the configured default.
@@ -2814,6 +3020,10 @@ export type StagedPick = { choice_id: string; picked: string }
  * The staged response, as the frontend rehydrates it after a reload.
  */
 export type StagedResponseView = { text: string; picks: StagedPick[] }
+/**
+ * The answer to a Start.
+ */
+export type StartedView = { run_id: number; meeting_no: number }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**
@@ -2821,6 +3031,18 @@ export type TerminalOpenView = {
  * re-opened tab (or re-opened session view) shows recent history.
  */
 snapshot_b64: string; cols: number; rows: number }
+/**
+ * One line of a meeting transcript.
+ */
+export type TranscriptRow = { meeting_no: number; run_id: number; 
+/**
+ * `user` | `assistant` | `check` | `system`.
+ */
+role: string; 
+/**
+ * `speech` | `typed` | `tool` | `host`.
+ */
+source: string; text: string; item_id?: string | null; at: string }
 /**
  * Update status reported to the frontend. snake_case fields (mirrors the
  * `SessionInfo` return-type convention) — the React side reads these names.
