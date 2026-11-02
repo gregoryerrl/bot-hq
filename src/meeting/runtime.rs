@@ -168,6 +168,9 @@ pub struct ActiveRun {
     /// Paused by its dialog (closed or left): no open connection, and only
     /// an explicit Resume (which transfers ownership) may connect it again.
     pub paused: bool,
+    /// Whether the researcher was given the repository and the project
+    /// Context Library tools: the voice is told its real reach (689f7195).
+    pub sources: (bool, bool),
     pub phase: RunPhase,
     pub client: Option<Arc<CodexClient>>,
     pub thread_id: Option<String>,
@@ -181,7 +184,7 @@ pub struct ActiveRun {
 impl ActiveRun {
     fn starting(run_id: u64, meeting_no: u64, owner: &str) -> Self {
         Self { run_id, meeting_no, owner: owner.to_string(), conn: Arc::new(AtomicU64::new(0)),
-            closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, phase: RunPhase::Starting,
+            closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, sources: (false, false), phase: RunPhase::Starting,
             client: None, thread_id: None,
             sdp: Arc::new(std::sync::Mutex::new(None)), stop: None, pump: None }
     }
@@ -572,8 +575,14 @@ impl MeetingRegistry {
     /// starts.
     pub async fn start_run(self: &Arc<Self>, req: StartRequest, attempt: &str, tool_ctx: tools::ToolContext, sink: EventSink) -> Result<StartedView> {
         let scratch = store::meeting_dir(self.data_dir(), &req.session_id)?.join("run");
+        let sources = (tool_ctx.repo.is_some(), tool_ctx.cl.is_some());
         let spawn = spawn_process(&req, &scratch, Arc::new(tool_ctx));
-        self.start_with(&req.session_id, &req.model_id, attempt, sink, spawn).await
+        let started = self.start_with(&req.session_id, &req.model_id, attempt, sink, spawn).await?;
+        let slot = self.slot(&req.session_id)?;
+        if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == started.run_id && r.owner == attempt) {
+            run.sources = sources;
+        }
+        Ok(started)
     }
 
     async fn start_with(self: &Arc<Self>, session_id: &str, model_id: &str, attempt: &str, sink: EventSink,
@@ -679,6 +688,9 @@ impl MeetingRegistry {
             ensure!(*run.closed.borrow() >= run.conn.load(Ordering::Acquire), "the previous voice connection has not closed yet");
             let client = Arc::clone(run.client.as_ref().context("meeting process missing")?);
             let thread_id = run.thread_id.clone().context("meeting thread missing")?;
+            // The voice states the researcher's real reach (689f7195).
+            let mut facts = facts.clone();
+            (facts.repo_readable, facts.cl_readable) = run.sources;
             let params = realtime_start_params(&thread_id, &facts, offer_sdp, &history)?;
             let (tx, rx) = oneshot::channel();
             let conn = run.conn.fetch_add(1, Ordering::AcqRel) + 1;
@@ -996,6 +1008,7 @@ mod tests {
         prompts::MachineFacts {
             phase: None, work_held: false, hold_since: None, now: "2026-11-01T00:00:00Z".parse().unwrap(),
             participants: 2, documents: 0, earlier_meetings: 0, latest_meeting_at: None,
+            repo_readable: false, cl_readable: false,
         }
     }
 
@@ -1235,6 +1248,8 @@ mod tests {
         /// How `thread/realtime/start` is answered: 0 = `{}`, 1 = an RPC
         /// error (a refusal), 2 = never (a lost acknowledgement).
         start_reply: Arc<std::sync::atomic::AtomicU8>,
+        /// The developer item of the latest `thread/realtime/start`.
+        last_rules: Arc<std::sync::Mutex<Option<String>>>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1256,6 +1271,7 @@ mod tests {
         let (inject, mut injected) = mpsc::unbounded_channel::<String>();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let start_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let last_rules = Arc::new(std::sync::Mutex::new(None));
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
         let answer_start = flag();
@@ -1266,6 +1282,7 @@ mod tests {
             let (requests, close_on_stop, answer_start, stopped, inject) = (Arc::clone(&requests), Arc::clone(&close_on_stop),
                 Arc::clone(&answer_start), Arc::clone(&stopped), inject.clone());
             let start_reply = Arc::clone(&start_reply);
+            let last_rules = Arc::clone(&last_rules);
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1276,6 +1293,9 @@ mod tests {
                             let Ok(q) = serde_json::from_str::<Value>(&line) else { continue };
                             let method = q["method"].as_str().unwrap_or_default().to_string();
                             requests.lock().unwrap().push(method.clone());
+                            if method == "thread/realtime/start" {
+                                *last_rules.lock().unwrap() = q["params"]["initialItems"][0]["text"].as_str().map(str::to_string);
+                            }
                             let mode = if method == "thread/realtime/start" { start_reply.load(Ordering::Acquire) } else { 0 };
                             if let (Some(id), true) = (q.get("id"), mode != 2) {
                                 let reply = if mode == 1 {
@@ -1301,7 +1321,7 @@ mod tests {
             });
         }
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
-         FakeServer { inject, requests, close_on_stop, answer_start, start_reply, stopped })
+         FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -1584,6 +1604,27 @@ mod tests {
         let again = reg.pause_run("s-1", a.run_id, "attempt-c1").await.unwrap();
         assert!(again.paused);
         assert_eq!(again.epoch, Some(epoch + 2));
+    }
+
+    /// EYES-1 689f7195: the voice is told the researcher's real reach — the
+    /// sources the run was started with, not a guess — on every connect.
+    #[tokio::test]
+    async fn the_voice_is_told_which_project_sources_its_researcher_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink).await;
+        let rules = server.last_rules.lock().unwrap().clone().unwrap();
+        assert!(rules.contains("project repository not attached; project Context Library not attached"), "{rules}");
+        assert!(rules.contains("You cannot edit files"), "{rules}");
+        let slot = reg.slot("s-1").unwrap();
+        slot.inner.lock().await.run.as_mut().unwrap().sources = (true, true);
+        let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await.unwrap();
+        reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
+        let rules = server.last_rules.lock().unwrap().clone().unwrap();
+        assert!(rules.contains("project repository readable; project Context Library readable"), "{rules}");
     }
 
     #[test]

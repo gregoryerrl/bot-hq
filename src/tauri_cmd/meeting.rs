@@ -233,6 +233,9 @@ async fn machine_facts(core: &CoreAppState, session_id: &str) -> Result<crate::m
         documents,
         earlier_meetings: current.saturating_sub(1),
         latest_meeting_at,
+        // Set by `connect_run` from the run's actual research tools.
+        repo_readable: false,
+        cl_readable: false,
     })
 }
 

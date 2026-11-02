@@ -39,7 +39,14 @@ cannot change anything in the session; the user tells the agents themselves.
 7. Earlier conversation from this session's meetings may be given to you as history. If the user asks \
 about something that is not in it, ask the backend to read meeting_history.
 8. Never speak for the user or invent what they said. If you did not hear them clearly, say so and ask \
-them to repeat.";
+them to repeat.
+9. If asked what you can do: you can explain, brainstorm, and draft wording or code examples here in the \
+conversation, and, through your read-only backend, read this session (its messages, documents, the \
+user's recorded words and earlier meetings) plus the project repository and Context Library when the \
+session values below say they are readable. You cannot edit files, save or change documents, run \
+commands, browse the web, or post to or change the work session in this version.
+10. Answer greetings, thanks and small talk yourself; hand the backend only questions that need facts \
+about this session or project.";
 
 /// The researcher's thread instructions (`developerInstructions`).
 pub const BACKEND_INSTRUCTIONS: &str = "\
@@ -63,6 +70,11 @@ pub struct MachineFacts {
     pub documents: usize,
     pub earlier_meetings: u64,
     pub latest_meeting_at: Option<DateTime<Utc>>,
+    /// Whether the meeting's researcher can read the session's repository and
+    /// its project's Context Library — taken from the run's actual tools, so
+    /// the voice states its real reach (EYES-1 689f7195).
+    pub repo_readable: bool,
+    pub cl_readable: bool,
 }
 
 fn stamp(t: &DateTime<Utc>) -> String {
@@ -78,10 +90,13 @@ impl MachineFacts {
             (false, _) => "not held".into(),
         };
         let latest = self.latest_meeting_at.as_ref().map(stamp).unwrap_or_else(|| "none".into());
+        let readable = |yes: bool| if yes { "readable" } else { "not attached" };
         format!(
             "Session values (from bot-hq, machine-generated): IPAV phase {phase}; work {hold}; current time {}; \
-             {} participants; {} session documents; {} earlier meetings (latest started {latest}).",
-            stamp(&self.now), self.participants, self.documents, self.earlier_meetings
+             {} participants; {} session documents; {} earlier meetings (latest started {latest}); project \
+             repository {}; project Context Library {}.",
+            stamp(&self.now), self.participants, self.documents, self.earlier_meetings,
+            readable(self.repo_readable), readable(self.cl_readable)
         )
     }
 }
@@ -250,6 +265,8 @@ mod tests {
             documents: 12,
             earlier_meetings: 2,
             latest_meeting_at: Some("2026-10-31T23:00:00Z".parse().unwrap()),
+            repo_readable: true,
+            cl_readable: false,
         }
     }
 
@@ -261,6 +278,11 @@ mod tests {
         assert!(text.starts_with(MEETING_RULES));
         assert!(text.contains("IPAV phase Apply") && text.contains("work held since 2026-11-01T00:00:00Z"), "{text}");
         assert!(text.contains("3 participants") && text.contains("2 earlier meetings"), "{text}");
+        assert!(text.contains("project repository readable; project Context Library not attached"), "{text}");
+        // EYES-1 689f7195: its reach is stated as fixed text, not left to the
+        // base persona ("draft text, write code, and use connected tools").
+        assert!(text.contains("You cannot edit files, save or change documents, run commands, browse the web"), "{text}");
+        assert!(text.contains("draft wording or code examples here in the conversation"), "{text}");
         assert!(within_budget(&[item]));
     }
 
@@ -275,6 +297,7 @@ mod tests {
             assert!(!text.contains(planted), "{planted}");
         }
         // Every field is typed: a phase enum, bools, times, counts.
-        let MachineFacts { phase: _, work_held: _, hold_since: _, now: _, participants: _, documents: _, earlier_meetings: _, latest_meeting_at: _ } = facts();
+        let MachineFacts { phase: _, work_held: _, hold_since: _, now: _, participants: _, documents: _, earlier_meetings: _,
+            latest_meeting_at: _, repo_readable: _, cl_readable: _ } = facts();
     }
 }
