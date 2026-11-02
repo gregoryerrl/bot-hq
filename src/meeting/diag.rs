@@ -48,6 +48,42 @@ pub struct ServiceCounts {
     pub other: u32,
 }
 
+/// A timed event inside one sample window (slice 1b D2): service turn
+/// transitions, the local speech onset (measured, never used to mute) and
+/// the user's Stop. Kinds are an allowlist; the time is the offset into the
+/// window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagMarkKind {
+    UserTurnStarted,
+    UserTurnDone,
+    AssistantTurnStarted,
+    AssistantTurnDone,
+    LocalSpeechStarted,
+    StopPressed,
+}
+
+impl DiagMarkKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::UserTurnStarted => "user_turn_started",
+            Self::UserTurnDone => "user_turn_done",
+            Self::AssistantTurnStarted => "assistant_turn_started",
+            Self::AssistantTurnDone => "assistant_turn_done",
+            Self::LocalSpeechStarted => "local_speech_started",
+            Self::StopPressed => "stop_pressed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(deny_unknown_fields)]
+pub struct DiagMark {
+    pub kind: DiagMarkKind,
+    /// Milliseconds after the sample window opened.
+    pub at_ms: u32,
+}
+
 /// One diagnostics sample from the dialog, sent every 2 s while connected.
 /// Every field is a category or a number; an unknown field refuses the whole
 /// sample.
@@ -69,10 +105,16 @@ pub struct MeetingDiagSample {
     pub service: ServiceCounts,
     /// The latest `session.usage.updated` `audio_duration_ms`.
     pub usage_audio_ms: Option<u64>,
+    /// Timed events in this window, at most [`MAX_MARKS`].
+    pub marks: Vec<DiagMark>,
 }
 
 const MAX_TOTAL: u64 = 1_000_000_000_000;
 const MAX_COUNT: u32 = 10_000;
+/// Marks per sample, and how far into a window one may fall (a 2 s window
+/// plus timer slack).
+pub const MAX_MARKS: usize = 32;
+const MAX_MARK_MS: u32 = 10_000;
 
 impl MeetingDiagSample {
     /// Bounds on every number: a sample outside them is refused, not clipped.
@@ -89,6 +131,8 @@ impl MeetingDiagSample {
                   s.delegations, s.errors, s.other] {
             ensure!(c <= MAX_COUNT, "a service count is out of range");
         }
+        ensure!(self.marks.len() <= MAX_MARKS, "too many marks in one sample");
+        ensure!(self.marks.iter().all(|m| m.at_ms <= MAX_MARK_MS), "a mark falls outside its sample window");
         Ok(())
     }
 }
@@ -96,13 +140,15 @@ impl MeetingDiagSample {
 /// One accepted sample into the log.
 pub fn log_sample(session_id: &str, run_id: u64, conn: u64, s: &MeetingDiagSample) {
     let c = &s.service;
+    // Built from the allowlisted kind names and numbers only.
+    let marks = s.marks.iter().map(|m| format!("{}@{}", m.kind.name(), m.at_ms)).collect::<Vec<_>>().join(",");
     info!(target: "meeting", session_id, run_id, conn, mic = ?s.mic, source_muted = s.source_muted,
         level_pct = ?s.level_pct, packets_sent = ?s.packets_sent, bytes_sent = ?s.bytes_sent,
         audio_energy_micro = ?s.audio_energy_micro, samples_ms = ?s.samples_ms,
         session_started = c.session_started, user_turns = c.user_turns, assistant_turns = c.assistant_turns,
         input_transcript = c.input_transcript, output_transcript = c.output_transcript,
         delegations = c.delegations, errors = c.errors, other = c.other, usage_audio_ms = ?s.usage_audio_ms,
-        "meeting diag");
+        marks = %marks, "meeting diag");
 }
 
 fn role(role: Option<&str>) -> &'static str {
@@ -287,6 +333,8 @@ pub(crate) mod tests {
             mic: MicState::Live, source_muted: false, level_pct: Some(42), packets_sent: Some(10),
             bytes_sent: Some(1200), audio_energy_micro: Some(200), samples_ms: Some(2000),
             service: ServiceCounts { user_turns: 1, ..Default::default() }, usage_audio_ms: Some(900),
+            marks: vec![DiagMark { kind: DiagMarkKind::LocalSpeechStarted, at_ms: 120 },
+                        DiagMark { kind: DiagMarkKind::UserTurnStarted, at_ms: 900 }],
         }
     }
 
@@ -295,7 +343,7 @@ pub(crate) mod tests {
         let ok = json!({"mic":"live","source_muted":false,"level_pct":42,"packets_sent":10,"bytes_sent":1200,
             "audio_energy_micro":200,"samples_ms":2000,"service":{"session_started":0,"user_turns":1,
             "assistant_turns":0,"input_transcript":0,"output_transcript":0,"delegations":0,"errors":0,"other":0},
-            "usage_audio_ms":900});
+            "usage_audio_ms":900,"marks":[{"kind":"local_speech_started","at_ms":120},{"kind":"user_turn_started","at_ms":900}]});
         let parsed: MeetingDiagSample = serde_json::from_value(ok.clone()).unwrap();
         assert_eq!(parsed, sample());
         parsed.validate().unwrap();
@@ -305,9 +353,21 @@ pub(crate) mod tests {
         let mut nested = ok.clone();
         nested["service"]["label"] = json!(PRIVATE);
         assert!(serde_json::from_value::<MeetingDiagSample>(nested).is_err());
-        let mut bad_mic = ok;
+        let mut bad_mic = ok.clone();
         bad_mic["mic"] = json!("hello");
         assert!(serde_json::from_value::<MeetingDiagSample>(bad_mic).is_err(), "the mic state is an allowlist");
+        let mut bad_mark = ok.clone();
+        bad_mark["marks"][0]["kind"] = json!(SECRET);
+        assert!(serde_json::from_value::<MeetingDiagSample>(bad_mark).is_err(), "mark kinds are an allowlist");
+        let mut extra_mark_field = ok;
+        extra_mark_field["marks"][0]["note"] = json!(PRIVATE);
+        assert!(serde_json::from_value::<MeetingDiagSample>(extra_mark_field).is_err());
+        let mut many_marks = sample();
+        many_marks.marks = vec![DiagMark { kind: DiagMarkKind::StopPressed, at_ms: 1 }; MAX_MARKS + 1];
+        assert!(many_marks.validate().is_err());
+        let mut late_mark = sample();
+        late_mark.marks[0].at_ms = MAX_MARK_MS + 1;
+        assert!(late_mark.validate().is_err());
         let mut loud = sample();
         loud.level_pct = Some(101);
         assert!(loud.validate().is_err());
@@ -342,5 +402,6 @@ pub(crate) mod tests {
         assert!(text.contains("reason=\"other\"") || text.contains("reason=other"), "{text}");
         assert!(text.contains("errors=1") && text.contains("warnings=1") && text.contains("other=1"), "{text}");
         assert!(text.contains("meeting diag") && text.contains("user_turns=1"), "{text}");
+        assert!(text.contains("local_speech_started@120,user_turn_started@900"), "{text}");
     }
 }

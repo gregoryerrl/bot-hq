@@ -10,6 +10,7 @@ import {
   openLink,
   outboundStats,
   setMicEnabled,
+  SpeechOnset,
   type MeetingLink,
 } from "../lib/meetingRtc";
 import { cn } from "../lib/cn";
@@ -66,6 +67,8 @@ interface Attempt {
   /** How the dialog left this request: a paused meeting must not be ended
    *  by its own late failure. */
   left: "paused" | "ended" | null;
+  /** Where the current diagnostics window opened (monotonic ms). */
+  windowStart: number | null;
 }
 
 /** A local clock time for a meeting divider ("" when unreadable). */
@@ -168,6 +171,14 @@ export function MeetingDialog({
   const [diag, setDiag] = useState<Diag>(NO_DIAG);
   // The boundary of what the voice was given (slice 1b C3).
   const [restored, setRestored] = useState<string | null>(null);
+  // Stop pressed: the voice is silenced locally (D1).
+  const [silenced, setSilenced] = useState(false);
+  // The request a Stop silenced, and whether the user has spoken or typed
+  // since. Read synchronously by the button, the S key and the turn hook:
+  // a repeated Stop is one Stop (EYES-1 36924a66), and only the voice's reply
+  // to fresh input is heard again — never what it went on to say, nor a reply
+  // to the note (EYES-1 c780f25d).
+  const silenceRef = useRef<{ attempt: Attempt; fresh: boolean } | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // The saved transcript and the remembered model, on open.
@@ -219,6 +230,8 @@ export function MeetingDialog({
     for (const t of timersRef.current) window.clearInterval(t);
     timersRef.current = [];
     setDiag(NO_DIAG);
+    silenceRef.current = null;
+    setSilenced(false);
     closeLink(linkRef.current, audioRef.current);
     linkRef.current = null;
     setPartial({});
@@ -274,7 +287,7 @@ export function MeetingDialog({
     const ctx = newAudioContext();
     setStatus("starting");
     setRestored(null);
-    const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null, left: null };
+    const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null, left: null, windowStart: null };
     // A Resume knows its meeting already: closing the dialog while it is
     // pending pauses (never ends) that meeting.
     if (resume) a.runId = resume.runId;
@@ -313,6 +326,7 @@ export function MeetingDialog({
         return;
       }
       linkRef.current = link;
+      link.service.onTurn = (role) => voiceTurn(a, role);
       if (link.micError) setMicNote(`No microphone (${link.micError}). You can still listen and type.`);
       setStatus("connecting");
       const answer = await invoke<{ sdp: string; conn: number; restored: number; shortened: number }>("meeting_connect", {
@@ -355,6 +369,9 @@ export function MeetingDialog({
    *  (EYES-2 db1c0d8c) for the request's own connection. */
   const sampleOnce = async (a: Attempt, link: MeetingLink) => {
     if (attemptRef.current !== a || a.runId === null || a.conn === null) return;
+    const windowEnd = performance.now();
+    const marks = link.service.takeMarks(a.windowStart ?? windowEnd);
+    a.windowStart = windowEnd;
     const stats = await outboundStats(link);
     if (attemptRef.current !== a) return;
     const track = link.mic?.getAudioTracks()[0] ?? null;
@@ -381,6 +398,7 @@ export function MeetingDialog({
       samples_ms: stats.samplesDuration === null ? null : Math.round(stats.samplesDuration * 1000),
       service: link.service.take(),
       usage_audio_ms: link.service.usageAudioMs,
+      marks,
     };
     void invoke("meeting_diag", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, conn: a.conn, sample }).catch(() => {});
   };
@@ -388,9 +406,13 @@ export function MeetingDialog({
   /** The meter (every 150 ms) and the samples (every 2 s), owned by this
    *  request: teardown clears them, and a tick of an older request stops. */
   const startDiagnostics = (a: Attempt, link: MeetingLink) => {
+    a.windowStart = performance.now();
+    const onset = new SpeechOnset();
     const meter = window.setInterval(() => {
       if (attemptRef.current !== a) return;
       const level = link.meter?.level() ?? null;
+      // Measured for the interruption retest, never used to mute (D2/D3).
+      if (onset.feed(level)) link.service.mark("local_speech_started");
       setDiag((d) => ({ ...d, level, userTurns: link.service.userTurns }));
     }, 150);
     const sampler = window.setInterval(() => void sampleOnce(a, link), 2000);
@@ -398,14 +420,66 @@ export function MeetingDialog({
     void sampleOnce(a, link);
   };
 
+  /** A service turn started. After a Stop, the user's turn is fresh input,
+   *  and the voice's next turn after it — its answer — is heard again. */
+  const voiceTurn = (a: Attempt, role: "user" | "assistant") => {
+    const s = silenceRef.current;
+    if (attemptRef.current !== a || !s || s.attempt !== a) return;
+    if (role === "user") s.fresh = true;
+    else if (s.fresh) {
+      silenceRef.current = null;
+      if (audioRef.current) audioRef.current.muted = false;
+      setSilenced(false);
+    }
+  };
+
+  /** Stop (D1): silence the voice now, tell it the user did not hear the
+   *  rest, mark the transcript. Generation is not cancelled at the provider;
+   *  the voice stays silent until it answers what the user says or types
+   *  next. Pressed again while silenced, it does nothing. */
+  const stopTalking = () => {
+    const a = attemptRef.current;
+    const link = linkRef.current;
+    if (!a || !link || a.runId === null || a.conn === null) return;
+    if (silenceRef.current?.attempt === a) return;
+    silenceRef.current = { attempt: a, fresh: false };
+    if (audioRef.current) audioRef.current.muted = true;
+    setSilenced(true);
+    link.service.mark("stop_pressed");
+    void invoke("meeting_stop_talking", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, conn: a.conn }).catch((err) => {
+      if (attemptRef.current === a) setError(errorMessage(err));
+    });
+  };
+
+  // The S key stops the voice, unless the user is typing.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "s" && e.key !== "S") return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (!attemptRef.current || attemptRef.current.conn === null) return;
+      e.preventDefault();
+      stopTalking();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const send = async () => {
     const a = attemptRef.current;
     const body = text.trim();
     if (!a || a.runId === null || !body) return;
     setText("");
+    // Typing is fresh input: after a Stop, its answer is heard.
+    const s = silenceRef.current?.attempt === a ? silenceRef.current : null;
+    const wasFresh = s?.fresh ?? false;
+    if (s) s.fresh = true;
     try {
       await invoke("meeting_send_text", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, text: body });
     } catch (err) {
+      if (s && silenceRef.current === s) s.fresh = wasFresh;
       if (attemptRef.current === a) setError(errorMessage(err));
     }
   };
@@ -452,8 +526,26 @@ export function MeetingDialog({
           <Button variant="ghost" onClick={toggleMute} disabled={!live || !linkRef.current?.mic}>
             {muted ? "Unmute" : "Mute"}
           </Button>
+          <Button
+            variant="ghost"
+            onClick={stopTalking}
+            disabled={!live || silenced}
+            title="Silence the voice now (S). It is told you did not hear the rest, and is heard again when it answers what you say or type next."
+          >
+            Stop talking
+          </Button>
           <span className="ml-auto font-code-sm text-code-sm text-muted">
-            {busy ? (status === "starting" ? "Starting…" : "Connecting…") : live ? (checking ? "Live · checking…" : "Live") : "Not in a meeting"}
+            {busy
+              ? status === "starting"
+                ? "Starting…"
+                : "Connecting…"
+              : live
+                ? silenced
+                  ? "Live · silenced until you speak or type"
+                  : checking
+                    ? "Live · checking…"
+                    : "Live"
+                : "Not in a meeting"}
           </span>
         </div>
       }

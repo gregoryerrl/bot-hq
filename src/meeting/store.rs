@@ -160,6 +160,12 @@ pub fn save(data_dir: &Path, session_id: &str, state: &MeetingState) -> Result<(
     Ok(())
 }
 
+/// The `source` of the row that records the user's Stop (slice 1b D1). Only
+/// `MeetingRegistry::stop_talking` writes it — the pump writes `speech`,
+/// `tool` and `host` rows — and the replay uses its presence, never its text
+/// (EYES-2 5825c0f7).
+pub const STOP_SOURCE: &str = "stop";
+
 /// One line of a meeting transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct TranscriptRow {
@@ -167,7 +173,7 @@ pub struct TranscriptRow {
     pub run_id: u64,
     /// `user` | `assistant` | `check` | `system`.
     pub role: String,
-    /// `speech` | `typed` | `tool` | `host`.
+    /// `speech` | `typed` | `tool` | `host` | `stop`.
     pub source: String,
     pub text: String,
     #[serde(default)]
@@ -177,6 +183,13 @@ pub struct TranscriptRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn: Option<u64>,
     pub at: String,
+}
+
+impl TranscriptRow {
+    /// The host's record of a Stop on this row's voice connection.
+    pub fn is_stop(&self) -> bool {
+        self.role == "system" && self.source == STOP_SOURCE
+    }
 }
 
 /// Append one row (the caller has already redacted `text`). `O_APPEND` keeps

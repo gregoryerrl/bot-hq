@@ -316,6 +316,23 @@ pub async fn meeting_end_paused(
     core.meetings.end_paused(&session_id, run_id, epoch).await.map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
+/// The user pressed Stop: the dialog silenced the voice. The Stop is saved in
+/// the transcript, then a live call's voice is told it was cut off; a note
+/// the meeting does not take in time ends the meeting instead.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_stop_talking(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+    conn: u64,
+) -> Result<(), AppError> {
+    core.meetings.stop_talking(&session_id, run_id, &attempt, conn, &event_sink(app)).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
 /// One diagnostics sample from the dialog (every 2 s while connected): typed
 /// metadata only, owner- and connection-checked, logged to the bot-hq log
 /// under the `meeting` target. A sample with an unknown field never reaches

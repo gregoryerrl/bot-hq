@@ -78,6 +78,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         meeting::meeting_pause,
         meeting::meeting_resume,
         meeting::meeting_end_paused,
+        meeting::meeting_stop_talking,
         meeting::meeting_end,
         terminal::terminal_input,
         terminal::terminal_resize,

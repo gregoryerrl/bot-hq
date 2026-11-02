@@ -59,10 +59,39 @@ function emptyCounts(): ServiceCounts {
  * `turn.created` with role `user` — a provider-side user turn, not proof
  * that it came from the microphone (EYES-2).
  */
+/** A timed event kind (slice 1b D2; matches the backend's `DiagMarkKind`). */
+export type MarkKind =
+  | "user_turn_started"
+  | "user_turn_done"
+  | "assistant_turn_started"
+  | "assistant_turn_done"
+  | "local_speech_started"
+  | "stop_pressed";
+
+/** Marks per sample (the backend refuses more). */
+export const MAX_MARKS = 32;
+
 export class ServiceTally {
   private pending = emptyCounts();
+  private marks: { kind: MarkKind; at: number }[] = [];
   userTurns = 0;
   usageAudioMs: number | null = null;
+  /** Called as each service turn starts (the dialog's Stop recovery). */
+  onTurn: ((role: "user" | "assistant") => void) | null = null;
+
+  /** Record a timed event (monotonic clock); only the newest are kept. */
+  mark(kind: MarkKind, at: number = performance.now()) {
+    this.marks.push({ kind, at });
+    if (this.marks.length > MAX_MARKS) this.marks.splice(0, this.marks.length - MAX_MARKS);
+  }
+
+  /** The marks since the previous take, as offsets into the window that
+   *  opened at `windowStart`; resets them. */
+  takeMarks(windowStart: number): { kind: MarkKind; at_ms: number }[] {
+    const out = this.marks.map((m) => ({ kind: m.kind, at_ms: Math.max(0, Math.min(10_000, Math.round(m.at - windowStart))) }));
+    this.marks = [];
+    return out;
+  }
 
   add(raw: unknown) {
     let event: { type?: unknown; turn?: { role?: unknown }; usage?: { audio_duration_ms?: unknown } };
@@ -79,7 +108,17 @@ export class ServiceTally {
       if (role === "user") {
         this.pending.user_turns += 1;
         this.userTurns += 1;
-      } else if (role === "assistant") this.pending.assistant_turns += 1;
+        this.mark("user_turn_started");
+        this.onTurn?.("user");
+      } else if (role === "assistant") {
+        this.pending.assistant_turns += 1;
+        this.mark("assistant_turn_started");
+        this.onTurn?.("assistant");
+      } else this.pending.other += 1;
+    } else if (type === "turn.done") {
+      const role = event.turn?.role;
+      if (role === "user") this.mark("user_turn_done");
+      else if (role === "assistant") this.mark("assistant_turn_done");
       else this.pending.other += 1;
     } else if (type === "input_transcript.added") this.pending.input_transcript += 1;
     else if (type === "output_transcript.added") this.pending.output_transcript += 1;
@@ -96,6 +135,35 @@ export class ServiceTally {
     const counts = this.pending;
     this.pending = emptyCounts();
     return counts;
+  }
+}
+
+/**
+ * The local speech onset (slice 1b D2): the level rising to `threshold` after
+ * at least `quietMs` below it. A measurement for the interruption retest —
+ * never used to mute anything (EYES-2: volume cannot tell the user from echo
+ * or noise).
+ */
+export class SpeechOnset {
+  private quietSince: number | null = null;
+  private speaking = false;
+  constructor(
+    private threshold = 30,
+    private quietMs = 300,
+  ) {}
+
+  /** Feed one level (0–100, or null with no meter); true at an onset. */
+  feed(level: number | null, now: number = performance.now()): boolean {
+    if (level === null) return false;
+    if (level < this.threshold) {
+      if (this.quietSince === null) this.quietSince = now;
+      if (now - this.quietSince >= this.quietMs) this.speaking = false;
+      return false;
+    }
+    this.quietSince = null;
+    if (this.speaking) return false;
+    this.speaking = true;
+    return true;
   }
 }
 

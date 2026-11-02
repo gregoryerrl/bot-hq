@@ -558,6 +558,19 @@ async meetingEndPaused(sessionId: string, runId: number, epoch: number) : Promis
 }
 },
 /**
+ * The user pressed Stop: the dialog silenced the voice. The Stop is saved in
+ * the transcript, then a live call's voice is told it was cut off; a note
+ * the meeting does not take in time ends the meeting instead.
+ */
+async meetingStopTalking(sessionId: string, runId: number, attempt: string, conn: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_stop_talking", { sessionId, runId, attempt, conn }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * End the request's meeting (the dialog's End, close or session switch, or a
  * cancelled Start's late reply). `run_id` is null while the Start has not
  * answered: the request is then withdrawn and its start stops. Another
@@ -2045,6 +2058,18 @@ verdict: string; created_at: string }
  * preview/install by [`validate_csp_extra_origins`].
  */
 export type CspExtraOrigins = { "script-src": string[]; "style-src": string[]; "font-src": string[]; "img-src": string[] }
+export type DiagMark = { kind: DiagMarkKind; 
+/**
+ * Milliseconds after the sample window opened.
+ */
+at_ms: number }
+/**
+ * A timed event inside one sample window (slice 1b D2): service turn
+ * transitions, the local speech onset (measured, never used to mute) and
+ * the user's Stop. Kinds are an allowlist; the time is the offset into the
+ * window.
+ */
+export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
 /**
  * One classified line of a unified `git diff`. `kind` is one of
  * `"add" | "remove" | "hunk" | "file" | "context"` — order-sensitive
@@ -2235,7 +2260,11 @@ samples_ms: number | null; service: ServiceCounts;
 /**
  * The latest `session.usage.updated` `audio_duration_ms`.
  */
-usage_audio_ms: number | null }
+usage_audio_ms: number | null; 
+/**
+ * Timed events in this window, at most [`MAX_MARKS`].
+ */
+marks: DiagMark[] }
 /**
  * What the session view needs to draw the hold banner.
  */
@@ -3097,7 +3126,7 @@ export type TranscriptRow = { meeting_no: number; run_id: number;
  */
 role: string; 
 /**
- * `speech` | `typed` | `tool` | `host`.
+ * `speech` | `typed` | `tool` | `host` | `stop`.
  */
 source: string; text: string; item_id?: string | null; 
 /**

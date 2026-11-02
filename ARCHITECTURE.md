@@ -2573,6 +2573,21 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   it. Every connect seeds the saved user/assistant rows as role-true
   `initialItems` between two fixed developer markers (≤ 7,500 estimated
   tokens, complete rows first) — history, never instructions.
+- **Stop.** Codex 0.163.0 offers no realtime cancel, so Stop is local: the
+  dialog mutes its playback element, and stays muted until an assistant turn
+  that follows fresh input (a service user turn, or a typed question) — what
+  the voice goes on to say, or a reply to the note, stays silent.
+  `meeting_stop_talking` passes the lifecycle gate: owner and connection are
+  checked, a `stop` row is saved, and only then the fixed developer note goes
+  to the live call (`thread/realtime/appendText` routes to the thread's call
+  of the moment, so no Pause, Resume or connect may run until the app-server
+  answers; no answer within 3 s ends the meeting rather than let the note
+  reach a later call). The replay marks the stopped reply — the connection's
+  latest assistant row before the stop, and its assistant rows after it until
+  the user's next line — with a fixed developer note, from the row's presence
+  alone. The diagnostics sample carries timed marks (turn starts and ends, a
+  local level onset that never mutes anything, the Stop) as allowlisted kinds
+  and offsets.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

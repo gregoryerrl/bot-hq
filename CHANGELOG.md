@@ -30,7 +30,13 @@ level, how much audio was sent and how many input turns the voice service
 registered; the same figures (never any words) go to the bot-hq log, so a
 microphone problem can be traced. Asked what it can do, the voice says plainly that it can talk,
 draft wording and read this session (and the project's repository and Context Library when they
-are attached), but cannot edit, save, run or post anything. Leaving and reopening a session while a meeting is still starting cannot stop
+are attached), but cannot edit, save, run or post anything. **Stop talking** (or the `S` key
+outside a text field) silences the voice at once: it is told you did not hear the rest, the
+transcript marks where you stopped it, and it stays silent until it answers what you say or type
+next. The voice service cannot be told to cancel a reply, so Stop silences rather than cancels,
+and later meetings are told which replies you stopped. The voice still notices your spoken
+interruptions on its own; the timing of both is logged as numbers, for tuning how quickly it
+yields. Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under
 `.local/meetings/`, not the database.

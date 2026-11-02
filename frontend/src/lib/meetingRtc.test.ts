@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { ServiceTally, closeLink, openLink, outboundStats, type MeetingLink } from "./meetingRtc";
+import { ServiceTally, SpeechOnset, closeLink, openLink, outboundStats, type MeetingLink } from "./meetingRtc";
 
 class FakePC {
   iceGatheringState = "complete";
@@ -108,6 +108,47 @@ describe("meeting audio link diagnostics", () => {
     expect(JSON.stringify(tally)).not.toContain("hunter2");
     expect(tally.take().user_turns).toBe(0);
     expect(tally.userTurns).toBe(1);
+  });
+
+  it("records timed turn marks, calls back on each turn and keeps only the newest marks", () => {
+    const tally = new ServiceTally();
+    const turns: string[] = [];
+    tally.onTurn = (role) => turns.push(role);
+    tally.mark("local_speech_started", 1000);
+    tally.add(JSON.stringify({ type: "turn.created", turn: { role: "user" } }));
+    tally.add(JSON.stringify({ type: "turn.done", turn: { role: "user" } }));
+    tally.add(JSON.stringify({ type: "turn.created", turn: { role: "assistant" } }));
+    tally.add(JSON.stringify({ type: "turn.done", turn: { role: "assistant", transcript: "secret words" } }));
+    tally.mark("stop_pressed", 1500);
+    expect(turns).toEqual(["user", "assistant"]);
+    const marks = tally.takeMarks(900);
+    expect(marks.map((m) => m.kind)).toEqual([
+      "local_speech_started",
+      "user_turn_started",
+      "user_turn_done",
+      "assistant_turn_started",
+      "assistant_turn_done",
+      "stop_pressed",
+    ]);
+    expect(marks[0].at_ms).toBe(100);
+    expect(marks[5].at_ms).toBe(600);
+    expect(JSON.stringify(marks)).not.toContain("secret");
+    expect(tally.takeMarks(0)).toEqual([]);
+    for (let i = 0; i < 40; i += 1) tally.mark("stop_pressed", i);
+    expect(tally.takeMarks(0)).toHaveLength(32);
+  });
+
+  it("finds the local speech onset only after a quiet spell", () => {
+    const onset = new SpeechOnset(30, 300);
+    expect(onset.feed(null, 0)).toBe(false);
+    expect(onset.feed(10, 0)).toBe(false);
+    expect(onset.feed(50, 100)).toBe(true);
+    expect(onset.feed(60, 150)).toBe(false);
+    expect(onset.feed(5, 200)).toBe(false);
+    expect(onset.feed(55, 350)).toBe(false); // a gap shorter than 300 ms is one utterance
+    expect(onset.feed(5, 400)).toBe(false);
+    expect(onset.feed(5, 750)).toBe(false);
+    expect(onset.feed(55, 800)).toBe(true);
   });
 
   it("reads the outgoing audio counters, and nothing when the webview reports none", async () => {

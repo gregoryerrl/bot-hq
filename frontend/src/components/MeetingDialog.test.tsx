@@ -377,10 +377,12 @@ describe("MeetingDialog", () => {
       expect(c).toMatchObject({ sessionId: "s1", runId: 2, attempt, conn: 1 });
       expect(JSON.stringify(c)).not.toContain("a private sentence");
       expect(Object.keys(c.sample as object).sort()).toEqual(
-        ["audio_energy_micro", "bytes_sent", "level_pct", "mic", "packets_sent", "samples_ms", "service", "source_muted", "usage_audio_ms"],
+        ["audio_energy_micro", "bytes_sent", "level_pct", "marks", "mic", "packets_sent", "samples_ms", "service", "source_muted", "usage_audio_ms"],
       );
     }
     const withTurn = sent.find((c) => (c.sample as { service: { user_turns: number } }).service.user_turns === 1)!;
+    const kinds = (withTurn.sample as { marks: { kind: string; at_ms: number }[] }).marks.map((m) => m.kind);
+    expect(kinds).toEqual(["user_turn_started", "assistant_turn_started"]);
     expect(withTurn.sample).toMatchObject({
       mic: "meter_unavailable",
       bytes_sent: 4096,
@@ -480,6 +482,85 @@ describe("MeetingDialog", () => {
     expect(dividers).toHaveLength(2);
     expect(dividers[0]).toMatch(/^Meeting 1/);
     expect(dividers[1]).toMatch(/^Meeting 2/);
+  });
+
+  /** The playback elements the dialog creates (in Start's click). */
+  function ownAudio(): HTMLAudioElement[] {
+    const created: HTMLAudioElement[] = [];
+    const RealAudio = globalThis.Audio;
+    vi.stubGlobal("Audio", function (src?: string) {
+      const el = new RealAudio(src);
+      created.push(el);
+      return el;
+    });
+    return created;
+  }
+  const turn = (role: string) =>
+    act(() => FakePC.last!.dc!.onmessage?.({ data: JSON.stringify({ type: "turn.created", turn: { role } }) }));
+
+  // Slice 1b D1: Stop silences the dialog's own playback element and tells
+  // the backend; only the voice's answer to fresh input is heard again — not
+  // what it went on to say, nor a reply to the note (EYES-1 c780f25d,
+  // 177c2250).
+  it("Stop silences the voice's own audio until it answers fresh input", async () => {
+    const created = ownAudio();
+    try {
+      setup();
+      await clickStart();
+      await screen.findByText("Live");
+      expect(created).toHaveLength(1);
+      const audio = created[0];
+      const attempt = callsOf("meeting_start")[0].attempt;
+      expect(audio.muted).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Stop talking" }));
+      expect(audio.muted).toBe(true);
+      expect(callsOf("meeting_stop_talking")).toEqual([{ sessionId: "s1", runId: 2, attempt, conn: 1 }]);
+      expect(await screen.findByText("Live · silenced until you speak or type")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Stop talking" })).toBeDisabled();
+      turn("assistant");
+      expect(audio.muted).toBe(true);
+      turn("user");
+      expect(audio.muted).toBe(true);
+      turn("assistant");
+      expect(audio.muted).toBe(false);
+      expect(await screen.findByText("Live")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Stop talking" })).toBeEnabled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("after a Stop, the answer to a typed question is heard", async () => {
+    const created = ownAudio();
+    try {
+      setup();
+      await clickStart();
+      await screen.findByText("Live");
+      fireEvent.click(screen.getByRole("button", { name: "Stop talking" }));
+      expect(created[0].muted).toBe(true);
+      fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "What is DNS?" } });
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+      await waitFor(() => expect(callsOf("meeting_send_text")).toHaveLength(1));
+      turn("assistant");
+      expect(created[0].muted).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // EYES-1 36924a66: S again while silenced is no second Stop (one note, one
+  // row); never while typing, never with a modifier.
+  it("the S key stops the voice once, and not while typing a question", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    fireEvent.keyDown(screen.getByLabelText("Ask the meeting"), { key: "s" });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(callsOf("meeting_stop_talking")).toHaveLength(0);
+    fireEvent.keyDown(window, { key: "s" });
+    fireEvent.keyDown(window, { key: "S" });
+    fireEvent.keyDown(window, { key: "s" });
+    expect(callsOf("meeting_stop_talking")).toHaveLength(1);
   });
 
   it("a setup failure after the microphone opened releases it", async () => {

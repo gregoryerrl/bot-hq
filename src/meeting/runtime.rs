@@ -507,6 +507,14 @@ fn is_claim(claim: &watch::Receiver<Option<String>>, attempt: &str) -> bool {
 /// unobserved (EYES-2 f3ac1677).
 const DRAIN_BOUND: Duration = Duration::from_secs(3);
 
+/// How long a Stop waits for the app-server to take its note (EYES-2
+/// a8622c92) before the meeting is ended instead.
+const STOP_NOTE_BOUND: Duration = Duration::from_secs(3);
+
+/// The transcript row a Stop saves (shown in the dialog; the replay reads
+/// only that the row exists, never this text).
+const STOP_ROW: &str = "You stopped the voice here; the rest of its reply was silenced.";
+
 /// Stop an open voice connection and wait for the pump to observe its close.
 /// False: the close was not observed within [`DRAIN_BOUND`], so the
 /// connection boundary is uncertain and the caller retires the run.
@@ -676,6 +684,10 @@ impl MeetingRegistry {
     /// be observed, the run is retired.
     pub async fn connect_run(&self, session_id: &str, run_id: u64, attempt: &str, offer_sdp: &str, facts: prompts::MachineFacts) -> Result<ConnectView> {
         let slot = self.slot(session_id)?;
+        // Through the lifecycle gate, briefly (EYES-2 a8622c92): a call never
+        // opens on the thread while a Stop's note for the previous call may
+        // still be on its way, and its history holds every row saved before.
+        let gate = slot.lifecycle.lock().await;
         let (rows, _) = store::read_transcript(self.data_dir(), session_id, 400)?;
         let rules_chars = prompts::developer_item(&facts)["text"].as_str().map_or(0, str::len);
         let history = prompts::history(&rows, rules_chars);
@@ -698,6 +710,7 @@ impl MeetingRegistry {
             run.phase = RunPhase::Connecting;
             (client, thread_id, params, rx, conn, Arc::clone(&run.closed))
         };
+        drop(gate);
         let items = params["initialItems"].as_array().map(Vec::len).unwrap_or(0);
         let est_tokens: usize = params["initialItems"].as_array().into_iter().flatten()
             .map(|i| i["text"].as_str().map(str::len).unwrap_or(0) / 3).sum();
@@ -789,6 +802,52 @@ impl MeetingRegistry {
         client.request("thread/realtime/appendText", json!({"threadId": thread_id, "text": text})).await?;
         record(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final");
         Ok(())
+    }
+
+    /// The user pressed Stop (slice 1b D1): the dialog has already silenced
+    /// the voice locally. The Stop is saved first, whatever happens to the
+    /// note (EYES-2 5825c0f7): from that row the next voice's history marks the
+    /// stopped reply as possibly not heard in full. Then, while the call is still live, the
+    /// voice is told with the fixed developer note. The provider's generation
+    /// is not cancelled — Codex offers no such method — so this is honest
+    /// about what it stops. Only the run's owner, for its current connection.
+    ///
+    /// The whole Stop passes the lifecycle gate (EYES-2 a8622c92): no Pause,
+    /// Resume or new connection can move the thread to another call between
+    /// the check and the note. The app-server's answer means the note was
+    /// queued while this call was the thread's call; without an answer within
+    /// [`STOP_NOTE_BOUND`] it might still reach a later call, so the meeting
+    /// is ended instead (its transcript stays).
+    pub async fn stop_talking(&self, session_id: &str, run_id: u64, attempt: &str, conn: u64, sink: &EventSink) -> Result<()> {
+        let slot = self.slot(session_id)?;
+        let _gate = slot.lifecycle.lock().await;
+        let (live, client, thread_id, meeting_no) = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
+            ensure!(conn > 0 && run.conn.load(Ordering::Acquire) == conn, "that voice connection has ended");
+            (run.phase == RunPhase::Live, run.client.clone(), run.thread_id.clone(), run.meeting_no)
+        };
+        tracing::info!(target: "meeting", session_id, run_id, conn, live, "the user stopped the voice");
+        record(self, &slot, session_id, run_id, Some(conn), meeting_no, "system", store::STOP_SOURCE, STOP_ROW, sink, "final");
+        if !live {
+            // The call has already closed: there is no voice left to tell.
+            return Ok(());
+        }
+        let (Some(client), Some(thread_id)) = (client, thread_id) else { bail!("the meeting process is missing") };
+        let note = json!({"threadId": thread_id, "text": prompts::STOP_NOTE, "role": "developer"});
+        match tokio::time::timeout(STOP_NOTE_BOUND, client.request("thread/realtime/appendText", note)).await {
+            Ok(Ok(_)) => Ok(()),
+            // Refused: nothing was queued, so nothing can arrive later.
+            Ok(Err(e @ crate::agents::codex::client::RequestFailure::Rpc { .. })) => {
+                Err(anyhow::Error::from(e).context("the voice is silenced, but it could not be told that you stopped it"))
+            }
+            _ => {
+                self.retire_now(&slot, session_id, run_id, "a Stop note was not taken in time").await;
+                bail!("the voice is silenced, but the meeting did not take the Stop note in time, so the meeting was ended \
+                       to keep that note from reaching a later call; start a new one (its transcript is kept)")
+            }
+        }
     }
 
     /// One diagnostics sample from the dialog: accepted only from the run's
@@ -1250,6 +1309,20 @@ mod tests {
         start_reply: Arc<std::sync::atomic::AtomicU8>,
         /// The developer item of the latest `thread/realtime/start`.
         last_rules: Arc<std::sync::Mutex<Option<String>>>,
+        /// Every initial item of the latest `thread/realtime/start`.
+        last_items: Arc<std::sync::Mutex<Option<Value>>>,
+        /// The params of the latest `thread/realtime/appendText`.
+        last_append: Arc<std::sync::Mutex<Option<Value>>>,
+        /// How `thread/realtime/appendText` is answered, as `start_reply`.
+        append_reply: Arc<std::sync::atomic::AtomicU8>,
+        /// While set, an appendText is taken — routed to the thread's call of
+        /// that moment and answered — only at `append_release`; the server
+        /// reads and answers everything else meanwhile, the stricter model.
+        hold_append: Arc<std::sync::atomic::AtomicBool>,
+        append_release: Arc<tokio::sync::Notify>,
+        /// The call (1, 2, … by start; 0 = none) each appendText reached when
+        /// it was taken, as Codex's `text_in` routes it.
+        note_calls: Arc<std::sync::Mutex<Vec<u64>>>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1272,6 +1345,13 @@ mod tests {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let start_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let last_rules = Arc::new(std::sync::Mutex::new(None));
+        let last_items = Arc::new(std::sync::Mutex::new(None));
+        let last_append = Arc::new(std::sync::Mutex::new(None));
+        let append_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let hold_append = flag();
+        let append_release = Arc::new(tokio::sync::Notify::new());
+        let note_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let current_call = Arc::new(AtomicU64::new(0));
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
         let answer_start = flag();
@@ -1283,6 +1363,11 @@ mod tests {
                 Arc::clone(&answer_start), Arc::clone(&stopped), inject.clone());
             let start_reply = Arc::clone(&start_reply);
             let last_rules = Arc::clone(&last_rules);
+            let last_items = Arc::clone(&last_items);
+            let last_append = Arc::clone(&last_append);
+            let (append_reply, hold_append, append_release) =
+                (Arc::clone(&append_reply), Arc::clone(&hold_append), Arc::clone(&append_release));
+            let (note_calls, current_call) = (Arc::clone(&note_calls), Arc::clone(&current_call));
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1295,8 +1380,30 @@ mod tests {
                             requests.lock().unwrap().push(method.clone());
                             if method == "thread/realtime/start" {
                                 *last_rules.lock().unwrap() = q["params"]["initialItems"][0]["text"].as_str().map(str::to_string);
+                                *last_items.lock().unwrap() = Some(q["params"]["initialItems"].clone());
                             }
-                            let mode = if method == "thread/realtime/start" { start_reply.load(Ordering::Acquire) } else { 0 };
+                            if method == "thread/realtime/appendText" {
+                                *last_append.lock().unwrap() = Some(q["params"].clone());
+                                if hold_append.load(Ordering::Acquire) {
+                                    let (release, inject, note_calls, current_call) = (Arc::clone(&append_release),
+                                        inject.clone(), Arc::clone(&note_calls), Arc::clone(&current_call));
+                                    let reply = q.get("id").map(|id| json!({"id": id, "result": {}}).to_string());
+                                    tokio::spawn(async move {
+                                        release.notified().await;
+                                        note_calls.lock().unwrap().push(current_call.load(Ordering::Acquire));
+                                        if let Some(reply) = reply {
+                                            let _ = inject.send(reply);
+                                        }
+                                    });
+                                    continue;
+                                }
+                                note_calls.lock().unwrap().push(current_call.load(Ordering::Acquire));
+                            }
+                            let mode = match method.as_str() {
+                                "thread/realtime/start" => start_reply.load(Ordering::Acquire),
+                                "thread/realtime/appendText" => append_reply.load(Ordering::Acquire),
+                                _ => 0,
+                            };
                             if let (Some(id), true) = (q.get("id"), mode != 2) {
                                 let reply = if mode == 1 {
                                     json!({"id": id, "error": {"code": -32000, "message": "refused"}})
@@ -1304,6 +1411,13 @@ mod tests {
                                     json!({"id": id, "result": {}})
                                 }.to_string() + "\n";
                                 if far_write.write_all(reply.as_bytes()).await.is_err() { break; }
+                            }
+                            if method == "thread/realtime/start" && mode == 0 {
+                                let calls = requests.lock().unwrap().iter().filter(|m| *m == "thread/realtime/start").count();
+                                current_call.store(calls as u64, Ordering::Release);
+                            }
+                            if method == "thread/realtime/stop" {
+                                current_call.store(0, Ordering::Release);
                             }
                             if method == "thread/realtime/start" && mode == 0 && answer_start.load(Ordering::Acquire) {
                                 let _ = inject.send(json!({"method": "thread/realtime/sdp", "params": {"threadId": "t", "sdp": "v=0 answer"}}).to_string());
@@ -1321,7 +1435,8 @@ mod tests {
             });
         }
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
-         FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, stopped })
+         FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, last_items, last_append,
+                      append_reply, hold_append, append_release, note_calls, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -1625,6 +1740,163 @@ mod tests {
         reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
         let rules = server.last_rules.lock().unwrap().clone().unwrap();
         assert!(rules.contains("project repository readable; project Context Library readable"), "{rules}");
+    }
+
+    /// The voice's (or the user's) completed line on the current call,
+    /// waited for until the pump has saved it, so rows land in a known order.
+    async fn said(server: &FakeServer, seen: &Arc<std::sync::Mutex<Vec<MeetingEvent>>>, role: &str, text: &str) {
+        server.notify("thread/realtime/transcript/done", json!({"threadId": "t", "role": role, "text": text}));
+        until(text, || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(text))).await;
+    }
+
+    /// The (role, text) of every initial item of the latest realtime start.
+    fn opening_items(server: &FakeServer) -> Vec<(String, String)> {
+        let items = server.last_items.lock().unwrap().clone().unwrap_or_default();
+        items.as_array().into_iter().flatten()
+            .map(|i| (i["role"].as_str().unwrap_or_default().to_string(), i["text"].as_str().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    /// Whether `text` was replayed as an assistant item followed by the stop
+    /// note (`Some(true)`), without it (`Some(false)`), or not at all.
+    fn replayed_noted(items: &[(String, String)], text: &str) -> Option<bool> {
+        let at = items.iter().position(|(role, t)| role == "assistant" && t == text)?;
+        Some(items.get(at + 1).is_some_and(|(role, t)| role == "developer" && t == prompts::HISTORY_STOPPED))
+    }
+
+    fn stop_rows(dir: &Path) -> Vec<store::TranscriptRow> {
+        store::read_transcript(dir, "s-1", 100).unwrap().0.into_iter().filter(store::TranscriptRow::is_stop).collect()
+    }
+
+    /// Slice 1b D1: Stop is saved, then the voice is told with the fixed
+    /// developer note; only the owner, for its current connection. A Stop
+    /// that arrives after its call closed is still saved, and tells no one.
+    #[tokio::test]
+    async fn stop_is_saved_and_told_to_its_own_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, view) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-b1", view.conn, &sink).await.is_err(), "not the owner");
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn + 1, &sink).await.is_err(), "not its connection");
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-a1", 0, &sink).await.is_err(), "no connection");
+        assert!(server.last_append.lock().unwrap().is_none());
+        assert!(stop_rows(dir.path()).is_empty(), "a refused Stop saves nothing");
+        reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await.unwrap();
+        let sent = server.last_append.lock().unwrap().clone().unwrap();
+        assert_eq!((sent["role"].as_str(), sent["text"].as_str()), (Some("developer"), Some(prompts::STOP_NOTE)));
+        let stops = stop_rows(dir.path());
+        assert_eq!(stops.len(), 1);
+        assert_eq!((stops[0].role.as_str(), stops[0].conn, stops[0].text.as_str()), ("system", Some(view.conn), STOP_ROW));
+        assert!(seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(STOP_ROW) && e.conn == Some(view.conn)));
+
+        server.notify("thread/realtime/closed", json!({"threadId": "t", "reason": "remote"}));
+        until("the remote close", || seen.lock().unwrap().iter().any(|e| e.kind == "closed")).await;
+        reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await.unwrap();
+        assert_eq!(server.requests("thread/realtime/appendText"), 1, "a closed call is not told");
+        assert_eq!(stop_rows(dir.path()).len(), 2, "but the Stop is saved");
+    }
+
+    /// EYES-2 a8622c92: a Stop whose note the app-server has not yet taken
+    /// holds back the Pause behind it, so the note is queued while ITS call
+    /// is the thread's call; the resumed call never receives it, and the old
+    /// request's late Stops reach nothing. EYES-2 5825c0f7: the resumed voice
+    /// is told which reply the user stopped.
+    #[tokio::test]
+    async fn a_stop_note_reaches_its_own_call_and_never_the_resumed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, view) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        said(&server, &seen, "user", "Tell me about DNS.").await;
+        said(&server, &seen, "assistant", "DNS turns names into addresses, and").await;
+        server.hold_append.store(true, Ordering::Release);
+        let stop = {
+            let (reg, sink) = (Arc::clone(&reg), sink.clone());
+            tokio::spawn(async move { reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await })
+        };
+        until("the note", || server.requests("thread/realtime/appendText") == 1).await;
+        let pause = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move { reg.pause_run("s-1", a.run_id, "attempt-a1").await })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(server.requests("thread/realtime/stop"), 0, "the Pause waits for the Stop");
+        assert!(!pause.is_finished());
+        server.append_release.notify_one();
+        stop.await.unwrap().unwrap();
+        let paused = pause.await.unwrap().unwrap();
+        assert!(paused.paused);
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, paused.epoch.unwrap(), "attempt-b1").await.unwrap();
+        // The old request's Stops — its own number, or the new call's — are refused.
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await.is_err());
+        let second = reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
+        assert_eq!(second.conn, 2);
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-a1", second.conn, &sink).await.is_err());
+        assert!(reg.stop_talking("s-1", a.run_id, "attempt-b1", view.conn, &sink).await.is_err(), "the new owner, the old call");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests, ["thread/realtime/start", "thread/realtime/appendText", "thread/realtime/stop", "thread/realtime/start"],
+            "the note went to the first call, before it was stopped, and nothing after");
+        assert_eq!(*server.note_calls.lock().unwrap(), [1], "the note reached call 1 only");
+        assert_eq!(stop_rows(dir.path()).len(), 1, "stale Stops save nothing");
+        let items = opening_items(&server);
+        assert_eq!(replayed_noted(&items, "DNS turns names into addresses, and"), Some(true), "{items:?}");
+    }
+
+    /// EYES-2 a8622c92: a note the app-server never answers might still reach
+    /// a later call on the thread, so the meeting is ended; the Stop itself
+    /// was saved first (EYES-2 5825c0f7).
+    #[tokio::test]
+    async fn a_stop_note_without_an_answer_ends_the_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_seen, sink) = sink();
+        let (a, server, view) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.append_reply.store(2, Ordering::Release);
+        let err = reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await.unwrap_err();
+        assert!(err.to_string().contains("the meeting was ended"), "{err:#}");
+        assert_eq!(stop_rows(dir.path()).len(), 1);
+        assert_eq!(reg.run_view("s-1").await.unwrap(), None);
+        until("the process stop", || server.stopped.load(Ordering::Acquire)).await;
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        assert!(reg.resume_run("s-1", a.run_id, 0, "attempt-b1").await.is_err(), "nothing is left to resume");
+        assert_eq!(server.requests("thread/realtime/start"), 1);
+    }
+
+    /// EYES-2 5825c0f7: a note the app-server refuses leaves the meeting
+    /// running and the Stop saved; what the voice went on to say is replayed
+    /// with the stop note after a Resume and after a restart, and the reply
+    /// to the user's next line without it.
+    #[tokio::test]
+    async fn a_refused_stop_note_still_marks_the_reply_for_later_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, view) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        said(&server, &seen, "user", "Explain caching.").await;
+        server.append_reply.store(1, Ordering::Release);
+        let err = reg.stop_talking("s-1", a.run_id, "attempt-a1", view.conn, &sink).await.unwrap_err();
+        assert!(format!("{err:#}").contains("could not be told"), "{err:#}");
+        assert_eq!(reg.run_view("s-1").await.unwrap().map(|v| v.1), Some(RunPhase::Live), "a refusal ends nothing");
+        said(&server, &seen, "assistant", "Caching keeps answers nearby, so").await;
+        said(&server, &seen, "user", "Wait, nearby where?").await;
+        said(&server, &seen, "assistant", "In memory, close to you.").await;
+        let paused = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, paused.epoch.unwrap(), "attempt-b1").await.unwrap();
+        reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
+        let resumed = opening_items(&server);
+        assert_eq!(replayed_noted(&resumed, "Caching keeps answers nearby, so"), Some(true), "{resumed:?}");
+        assert_eq!(replayed_noted(&resumed, "In memory, close to you."), Some(false), "{resumed:?}");
+        reg.end_run("s-1", Some(a.run_id), "attempt-b1").await.unwrap();
+
+        // A restart: a new registry over the same files.
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (_, restarted, _) = live(&reg, "s-1", "attempt-c1", sink).await;
+        let items = opening_items(&restarted);
+        assert_eq!(replayed_noted(&items, "Caching keeps answers nearby, so"), Some(true), "{items:?}");
+        assert_eq!(replayed_noted(&items, "In memory, close to you."), Some(false), "{items:?}");
     }
 
     #[test]
