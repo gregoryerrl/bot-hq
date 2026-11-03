@@ -571,6 +571,40 @@ async meetingOrient(sessionId: string, runId: number, attempt: string) : Promise
 }
 },
 /**
+ * The dialog's Prepare notes button (slice 1b G).
+ */
+async meetingPrepareNotes(sessionId: string, runId: number, attempt: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_prepare_notes", { sessionId, runId, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user's Save of a meeting-notes draft (slice 1b G): exactly `body`,
+ * to this session's `meeting-<n>-notes`, only over the version the draft saw.
+ */
+async meetingNotesSave(sessionId: string, draftId: string, body: string) : Promise<Result<SaveOutcome, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_notes_save", { sessionId, draftId, body }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user's Discard of a meeting-notes draft (nothing is written).
+ */
+async meetingNotesDiscard(sessionId: string, draftId: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_notes_discard", { sessionId, draftId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The user pressed Stop: the dialog silenced the voice. The Stop is saved in
  * the transcript, then a live call's voice is told it was cut off; a note
  * the meeting does not take in time ends the meeting instead.
@@ -2111,6 +2145,10 @@ export type ExeState =
  */
 "missing"
 /**
+ * The notes document as a draft found it.
+ */
+export type ExpectedDoc = { updated_at: string; body: string; last_writer: string | null }
+/**
  * Stat for a single config file (present / path / size).
  */
 export type FileStat = { present: boolean; path: string; bytes: number }
@@ -2309,7 +2347,11 @@ export type MeetingView = { hold: MeetingHoldView; run_id: number | null; phase:
 /**
  * The run's epoch: Resume and End-while-paused name the state they saw.
  */
-epoch: number | null; model_id: string | null; transcript: TranscriptRow[] }
+epoch: number | null; model_id: string | null; transcript: TranscriptRow[]; 
+/**
+ * The meeting-notes draft waiting for the user's Save (slice 1b G).
+ */
+notes_draft: NotesDraft | null }
 /**
  * CLAUDE.md + auto-memory presence summary.
  */
@@ -2388,6 +2430,32 @@ claude_config_dir: string | null;
  */
 runtime: string; favorite?: boolean }
 /**
+ * One draft of a meeting's notes, waiting for the user's Save.
+ */
+export type NotesDraft = { draft_id: string; meeting_no: number; 
+/**
+ * Where a Save writes: always [`notes_slug`] of `meeting_no`.
+ */
+slug: string; 
+/**
+ * The researcher's text, redacted.
+ */
+body: string; created_at: string; 
+/**
+ * The meeting's transcript lines when the draft was made, and the last
+ * one's time: what the draft could cover.
+ */
+lines_covered: number; covers_to: string | null; 
+/**
+ * The notes document when the draft was made (`None`: not there yet).
+ * A Save writes only over exactly this.
+ */
+expected: ExpectedDoc | null; 
+/**
+ * Set by the Save that wrote it: a draft saves once.
+ */
+saved_at: string | null }
+/**
  * One open session's halt, for the cross-session surfaces — the dashboard
  * cards and the header bell (the user, 2026-09-25: a halted session showed
  * "your move" on neither).
@@ -2404,7 +2472,11 @@ export type OrientView = { status: Orientation;
 /**
  * How many sources the researcher read while orienting.
  */
-checks: number; briefing_chars: number }
+checks: number; briefing_chars: number; 
+/**
+ * What kept it from being complete, in fixed words (empty when complete).
+ */
+gaps: string[] }
 /**
  * Where a meeting's orientation stands (slice 1b F1): it runs once per
  * meeting, at Start, before the voice connects.
@@ -2893,6 +2965,15 @@ builtin: boolean; archived: boolean }
  * Where a meeting is in its life.
  */
 export type RunPhase = "starting" | "ready" | "connecting" | "live" | "ending"
+/**
+ * What a Save did.
+ */
+export type SaveOutcome = { slug: string; saved_at: string; 
+/**
+ * The same draft had already been saved (a repeated click): nothing new
+ * was written.
+ */
+already: boolean }
 /**
  * The service's data-channel events since the previous sample, by category.
  */

@@ -107,6 +107,8 @@ pub struct MeetingView {
     pub epoch: Option<u64>,
     pub model_id: Option<String>,
     pub transcript: Vec<crate::meeting::store::TranscriptRow>,
+    /// The meeting-notes draft waiting for the user's Save (slice 1b G).
+    pub notes_draft: Option<crate::meeting::notes::NotesDraft>,
 }
 
 #[tauri::command]
@@ -120,7 +122,9 @@ pub async fn meeting_get(core: tauri::State<'_, Arc<CoreAppState>>, session_id: 
     };
     let (transcript, _) = crate::meeting::store::read_transcript(core.meetings.data_dir(), &session_id, 400)
         .map_err(|e| AppError::Internal(format!("{e:#}")))?;
-    Ok(MeetingView { hold, run_id: run.map(|r| r.0), phase: run.map(|r| r.1), epoch: run.map(|r| r.2), model_id, transcript })
+    let notes_draft = crate::meeting::notes::load_draft(core.meetings.data_dir(), &session_id)
+        .map_err(|e| AppError::Internal(format!("{e:#}")))?;
+    Ok(MeetingView { hold, run_id: run.map(|r| r.0), phase: run.map(|r| r.1), epoch: run.map(|r| r.2), model_id, transcript, notes_draft })
 }
 
 /// The researcher's reach for this session: its repository and its project's
@@ -160,6 +164,7 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         repo,
         cl,
         project,
+        notes_lock: core.meetings.notes_lock(session_id).map_err(|e| AppError::Validation(format!("{e:#}")))?,
     })
 }
 
@@ -316,6 +321,47 @@ pub async fn meeting_end_paused(
     epoch: u64,
 ) -> Result<(), AppError> {
     core.meetings.end_paused(&session_id, run_id, epoch).await.map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
+/// The dialog's Prepare notes button (slice 1b G).
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_prepare_notes(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+) -> Result<(), AppError> {
+    core.meetings.prepare_notes(&session_id, run_id, &attempt, &event_sink(app)).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
+/// The user's Save of a meeting-notes draft (slice 1b G): exactly `body`,
+/// to this session's `meeting-<n>-notes`, only over the version the draft saw.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_notes_save(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    draft_id: String,
+    body: String,
+) -> Result<crate::meeting::notes::SaveOutcome, AppError> {
+    let saved = core.meetings.save_notes(&core.storage, &session_id, &draft_id, &body).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))?;
+    core.bridge.notify_doc_changed(&session_id);
+    Ok(saved)
+}
+
+/// The user's Discard of a meeting-notes draft (nothing is written).
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_notes_discard(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    draft_id: String,
+) -> Result<(), AppError> {
+    core.meetings.discard_notes(&session_id, &draft_id).await.map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
 /// Orient the meeting's researcher before the voice connects (slice 1b F1):

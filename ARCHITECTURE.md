@@ -2614,7 +2614,15 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   history. `session_overview` maps the project's Context Library (top-level
   files with index descriptions, folders with counts). `RepoReads` streams
   files line by line (8 MiB per call), so text past any prefix is readable by
-  `start_line` and searchable.
+  `start_line` and searchable. An orientation is complete only with a completed
+  turn, a briefing and successful reads of the session and every attached source.
+- **Meeting notes (slice 1b G).** The researcher's `draft_meeting_notes` tool only
+  stores a draft (`notes-draft.json`). The user's Save (`meeting_notes_save`)
+  writes exactly the shown text to `meeting-<n>-notes`, untagged, with a fixed
+  provenance line and writer `meeting`, through `write_session_document_if` — one
+  statement that writes only over the version the draft saw — then archives the
+  replaced body and notifies the doc pane. The first write path from a meeting
+  into its session; nothing else is writable.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

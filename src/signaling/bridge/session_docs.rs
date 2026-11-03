@@ -397,6 +397,29 @@ impl SignalingBridge {
         if existing.body == new_body {
             return None;
         }
+        Self::archive_doc_body(storage, session_id, slug, &existing.body, cap).await
+    }
+
+    /// [`Self::archive_doc_body`] at an untagged document's cap.
+    pub(crate) async fn archive_untagged_doc_body(
+        storage: &crate::storage::Storage,
+        session_id: &str,
+        slug: &str,
+        old_body: &str,
+    ) -> Option<String> {
+        Self::archive_doc_body(storage, session_id, slug, old_body, MAX_UNTAGGED_DOC_ARCHIVES).await
+    }
+
+    /// Keep `old_body` as the next `<slug>@<n>` archive of `slug` (the cap
+    /// rotates the oldest out): the body a write replaced, when the writer
+    /// already knows it — the meeting's notes save, slice 1b G.
+    pub(crate) async fn archive_doc_body(
+        storage: &crate::storage::Storage,
+        session_id: &str,
+        slug: &str,
+        old_body: &str,
+        cap: u32,
+    ) -> Option<String> {
         // One read of the occupied slots (round 10) — this used to probe
         // `{slug}@1`, `{slug}@2`, … with a SELECT each until it found a free
         // one, up to fifty round-trips per phase-doc rewrite. Slot rule: the
@@ -419,7 +442,7 @@ impl SignalingBridge {
         };
         let candidate = format!("{slug}@{n}");
         storage
-            .upsert_session_document(session_id, &candidate, &existing.body, None)
+            .upsert_session_document(session_id, &candidate, old_body, None)
             .await
             .ok()?;
         Some(candidate)

@@ -50,7 +50,14 @@ project's Context Library and code — the sources it reads appear in the transc
 briefing the voice is given on every connection, Resume included (a Resume does not prepare again).
 The researcher answers briefly by default and explains in depth when asked (purpose, how it works, an
 example, what went wrong, the decision), and looks in the Context Library and code for how things
-work. Long Context Library and repository files are now readable and searchable to the end. A document name
+work. Long Context Library and repository files are now readable and searchable to the end (a match far
+along a very long line too). Preparation counts as complete only when it finished, wrote a briefing and
+actually read the session and every attached source; otherwise the dialog names what is missing.
+**Meeting notes**: say or type "save the meeting notes", or press **Prepare notes** — the researcher
+drafts them from this meeting's transcript (decisions, ideas, open questions), the dialog shows the
+draft editable with where it will go, and only your **Save to this session** writes it, exactly as
+shown, as the session document `meeting-<n>-notes`. A save never buries someone else's later edit of
+that document: it is refused until a fresh draft is made over it. A document name
 that does not quite match is answered with the closest names. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an

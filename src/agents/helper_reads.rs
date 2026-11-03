@@ -110,8 +110,7 @@ impl RepoReads {
             number += 1;
             let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
             let text = text.strip_suffix('\r').unwrap_or(&text);
-            let clipped: String = if text.len() > MAX_LINE { text.chars().take(MAX_LINE).collect() } else { text.to_string() };
-            if !visit(number, &clipped) {
+            if !visit(number, text) {
                 return Ok((read, false));
             }
         }
@@ -173,7 +172,7 @@ impl RepoReads {
             let (_, cut) = self.lines(&path, MAX_SCAN, |number, line| {
                 if number < start { return true; }
                 if out.len() >= count { truncated = true; return false; }
-                let row = json!({"path":path,"line":number,"text":line});
+                let row = line_row(&path, number, line);
                 let size = row.to_string().len();
                 if bytes+size > MAX_REPLY { truncated=true; return false; }
                 bytes += size; out.push(row);
@@ -207,7 +206,7 @@ impl RepoReads {
                 let rows = if let Some(pattern) = pattern {
                     let mut hits = Vec::new();
                     let found = self.lines(&path, MAX_SCAN - scanned, |number, line| {
-                        if line.contains(pattern) { hits.push(json!({"path":path,"line":number,"text":line})); }
+                        if line.contains(pattern) { hits.push(line_row(&path, number, line)); }
                         hits.len() <= MAX_REPLY/16
                     });
                     let Ok((read, cut)) = found else { continue };
@@ -222,6 +221,16 @@ impl RepoReads {
             }
         }
         Ok(json!({"results":out,"truncated":truncated}))
+    }
+}
+
+/// One returned line: cut at [`MAX_LINE`] characters for display, and marked
+/// `clipped` when it was (EYES-2 06a66466) — search matched the whole line.
+fn line_row(path: &Path, number: usize, line: &str) -> Value {
+    if line.chars().count() > MAX_LINE {
+        json!({"path":path,"line":number,"text":line.chars().take(MAX_LINE).collect::<String>(),"clipped":true})
+    } else {
+        json!({"path":path,"line":number,"text":line})
     }
 }
 
@@ -315,6 +324,11 @@ mod tests {
         std::fs::write(t.path().join("long"), format!("{long}\n")).unwrap();
         let cut = r.call("repo_read",&json!({"path":"long"})).unwrap();
         assert_eq!(cut["results"][0]["text"].as_str().unwrap().len(), MAX_LINE, "a long line is cut where it is returned");
+        assert_eq!(cut["results"][0]["clipped"], true);
+        // EYES-2 06a66466: a match past the display cut is still found.
+        std::fs::write(t.path().join("wide"), format!("{}needle-far-right\n", "z".repeat(MAX_LINE * 2))).unwrap();
+        let far = r.call("repo_search",&json!({"path":"wide","pattern":"needle-far-right"})).unwrap();
+        assert_eq!((far["results"][0]["line"].clone(), far["results"][0]["clipped"].clone()), (json!(1), json!(true)), "{far}");
         std::fs::write(t.path().join("bin"), b"text\n\0binary\n").unwrap();
         assert!(r.call("repo_read",&json!({"path":"bin"})).is_err());
     }

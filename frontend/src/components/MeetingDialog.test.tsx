@@ -94,6 +94,7 @@ interface BackendOpts {
   start?: (args: Args) => Promise<unknown>;
   /** The run meeting_get reports (a paused meeting to resume). */
   view?: { run_id: number; phase: string; epoch: number; model_id?: string };
+  notesDraft?: unknown;
   transcript?: unknown[];
 }
 
@@ -110,6 +111,7 @@ function backend(opts: BackendOpts = {}) {
           hold: { hold: { active: false, since: null, state_error: null }, busy: [], running_gate: false },
           run_id: opts.view?.run_id ?? null, phase: opts.view?.phase ?? null, epoch: opts.view?.epoch ?? null,
           model_id: opts.view?.model_id ?? null,
+          notes_draft: opts.notesDraft ?? null,
           transcript: opts.transcript ?? [
             { meeting_no: 1, run_id: 1, role: "assistant", source: "speech", text: "earlier answer", at: "2026-11-01T00:00:00Z" },
           ],
@@ -121,7 +123,9 @@ function backend(opts: BackendOpts = {}) {
       case "meeting_connect":
         return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1, restored: 0, shortened: 0 });
       case "meeting_orient":
-        return opts.orient ? opts.orient() : Promise.resolve({ status: "complete", checks: 4, briefing_chars: 900 });
+        return opts.orient ? opts.orient() : Promise.resolve({ status: "complete", checks: 4, briefing_chars: 900, gaps: [] });
+      case "meeting_notes_save":
+        return Promise.resolve({ slug: "meeting-2-notes", saved_at: "2026-11-03T06:40:00Z", already: false });
       default:
         return Promise.resolve(null);
     }
@@ -597,10 +601,39 @@ describe("MeetingDialog", () => {
     await waitFor(() => expect(callsOf("meeting_orient")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
     expect(getUserMedia()).not.toHaveBeenCalled();
     expect(callsOf("meeting_connect")).toHaveLength(0);
-    await act(async () => finish({ status: "partial", checks: 2, briefing_chars: 0 }));
+    await act(async () => finish({ status: "partial", checks: 2, briefing_chars: 0, gaps: ["no code was read"] }));
     expect(await screen.findByText("Live")).toBeInTheDocument();
     expect(getUserMedia()).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/preparation is incomplete/)).toBeInTheDocument();
+    expect(screen.getByText(/preparation is incomplete \(no code was read\)/)).toBeInTheDocument();
+  });
+
+  // Slice 1b G (the user, 06:11Z): a draft shows editable with its
+  // destination; only Save writes, and it sends exactly the shown text.
+  it("shows a notes draft and saves exactly the text the user confirms", async () => {
+    backend({
+      notesDraft: { draft_id: "d1", meeting_no: 2, slug: "meeting-2-notes", body: "Decided: ship Friday.", lines_covered: 25,
+        expected: { updated_at: "2026-11-03T06:00:00Z", last_writer: "hands" }, saved_at: null },
+    });
+    render(dialog("s1"));
+    const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
+    expect(box.value).toBe("Decided: ship Friday.");
+    expect(screen.getByText(/Saves to this session as meeting-2-notes, replacing the version last changed by hands/)).toBeInTheDocument();
+    expect(callsOf("meeting_notes_save")).toHaveLength(0);
+    fireEvent.change(box, { target: { value: "Decided: ship Friday.\nOpen: who tells QA?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() =>
+      expect(callsOf("meeting_notes_save")).toEqual([{ sessionId: "s1", draftId: "d1", body: "Decided: ship Friday.\nOpen: who tells QA?" }]),
+    );
+    expect(await screen.findByText("Saved to this session as meeting-2-notes.")).toBeInTheDocument();
+  });
+
+  it("Prepare notes asks the live meeting's researcher", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live");
+    fireEvent.click(screen.getByRole("button", { name: "Prepare notes" }));
+    const attempt = callsOf("meeting_start")[0].attempt;
+    await waitFor(() => expect(callsOf("meeting_prepare_notes")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
   });
 
   it("an End while it orients opens no microphone and connects nothing", async () => {

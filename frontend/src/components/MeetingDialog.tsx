@@ -32,8 +32,19 @@ interface TranscriptRow {
   text: string;
   at: string;
 }
+/** A meeting-notes draft waiting for the user's Save (slice 1b G). */
+interface NotesDraft {
+  draft_id: string;
+  meeting_no: number;
+  slug: string;
+  body: string;
+  lines_covered: number;
+  expected: { updated_at: string; last_writer: string | null } | null;
+  saved_at: string | null;
+}
 interface MeetingView {
   hold: MeetingHoldView;
+  notes_draft?: NotesDraft | null;
   run_id: number | null;
   phase: string | null;
   /** The run's epoch: Resume and End-while-paused name the state they saw. */
@@ -59,6 +70,7 @@ interface OrientView {
   status: "not_started" | "running" | "complete" | "partial";
   checks: number;
   briefing_chars: number;
+  gaps: string[];
 }
 
 /** One Start request of this dialog. The backend ties the run to `id`: only
@@ -233,6 +245,8 @@ export function MeetingDialog({
           ...r,
           { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
         ]);
+      } else if (e.kind === "notes_draft") {
+        void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: e.session_id }] });
       } else if (e.kind === "researching") {
         setResearchSince(e.text === "started" ? Date.now() : null);
       } else if (e.kind === "closed") {
@@ -358,7 +372,7 @@ export function MeetingDialog({
       setOrientSince(null);
       if (oriented.status !== "complete") {
         setOrientNote(
-          "The meeting's preparation is incomplete, so it continues with only what it found. End the meeting and start again to retry.",
+          `The meeting's preparation is incomplete (${(oriented.gaps ?? []).join("; ") || "it did not finish"}), so it continues with only what it found. End the meeting and start again to retry.`,
         );
       }
       link = await openLink(audio, ctx);
@@ -525,6 +539,51 @@ export function MeetingDialog({
     }
   };
 
+  // The notes draft (slice 1b G): the user's edits, and the Save's state.
+  const draft = view?.notes_draft && !view.notes_draft.saved_at ? view.notes_draft : null;
+  const [notesText, setNotesText] = useState<string>("");
+  const [notesFor, setNotesFor] = useState<string | null>(null);
+  const [notesBusy, setNotesBusy] = useState(false);
+  const [notesNote, setNotesNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (draft && draft.draft_id !== notesFor) {
+      setNotesFor(draft.draft_id);
+      setNotesText(draft.body);
+      setNotesNote(null);
+    }
+  }, [draft, notesFor]);
+
+  const prepareNotes = async () => {
+    const a = attemptRef.current;
+    if (!a || a.runId === null) return;
+    try {
+      await invoke("meeting_prepare_notes", { sessionId: a.sessionId, runId: a.runId, attempt: a.id });
+    } catch (err) {
+      if (attemptRef.current === a) setError(errorMessage(err));
+    }
+  };
+
+  /** Save exactly the text shown — the user's click is the only commit. */
+  const saveNotes = async () => {
+    if (!draft || notesBusy) return;
+    setNotesBusy(true);
+    try {
+      const saved = await invoke<{ slug: string }>("meeting_notes_save", { sessionId, draftId: draft.draft_id, body: notesText });
+      setNotesNote(`Saved to this session as ${saved.slug}.`);
+    } catch (err) {
+      setNotesNote(errorMessage(err));
+    } finally {
+      setNotesBusy(false);
+      void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId }] });
+    }
+  };
+
+  const discardNotes = async () => {
+    if (!draft) return;
+    await invoke("meeting_notes_discard", { sessionId, draftId: draft.draft_id }).catch(() => {});
+    void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId }] });
+  };
+
   const toggleMute = () => {
     const next = !muted;
     setMuted(next);
@@ -566,6 +625,9 @@ export function MeetingDialog({
           )}
           <Button variant="ghost" onClick={toggleMute} disabled={!live || !linkRef.current?.mic}>
             {muted ? "Unmute" : "Mute"}
+          </Button>
+          <Button variant="ghost" onClick={() => void prepareNotes()} disabled={!live}>
+            Prepare notes
           </Button>
           <Button
             variant="ghost"
@@ -691,6 +753,32 @@ export function MeetingDialog({
               </div>
             ))}
         </div>
+        {draft && (
+          <section aria-label="Meeting notes draft" className="space-y-1.5 rounded border border-outline-variant p-2">
+            <p className="font-code-sm text-code-sm text-muted">
+              {`Notes for meeting ${draft.meeting_no}, drafted from ${draft.lines_covered} transcript lines. Saves to this session as ${draft.slug}`}
+              {draft.expected
+                ? `, replacing the version last changed by ${draft.expected.last_writer ?? "someone"} at ${draft.expected.updated_at}.`
+                : "."}{" "}
+              Edit it if you like; only Save writes it.
+            </p>
+            <textarea
+              aria-label="Meeting notes"
+              className="h-40 w-full rounded border border-outline-variant bg-surface p-2 font-body-md text-body-md"
+              value={notesText}
+              onChange={(e) => setNotesText(e.target.value)}
+            />
+            <div className="flex gap-2">
+              <Button onClick={() => void saveNotes()} disabled={notesBusy || !notesText.trim()}>
+                Save to this session
+              </Button>
+              <Button variant="ghost" onClick={() => void discardNotes()} disabled={notesBusy}>
+                Discard
+              </Button>
+            </div>
+          </section>
+        )}
+        {notesNote && <p className="font-code-sm text-code-sm text-muted">{notesNote}</p>}
         <form
           className="flex gap-2"
           onSubmit={(e) => {

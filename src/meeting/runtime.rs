@@ -220,7 +220,32 @@ struct Research {
     briefing: Option<String>,
     /// Sources it read (its tool calls).
     orient_checks: u32,
+    /// Its tool calls that SUCCEEDED, by source (EYES-2 ef4d088a): the
+    /// session's records, the Context Library, the code.
+    orient_read: SourceReads,
+    /// How its turn ended (`completed`, `interrupted`, `failed`).
+    orient_turn_status: Option<String>,
     orient: Orientation,
+}
+
+/// Successful reads by source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SourceReads {
+    session: u32,
+    cl: u32,
+    repo: u32,
+}
+
+impl SourceReads {
+    fn count(&mut self, tool: &str) {
+        if tool.starts_with("cl_") {
+            self.cl += 1;
+        } else if tool.starts_with("repo_") {
+            self.repo += 1;
+        } else if tool.starts_with("session_") || tool == "user_words" || tool == "meeting_history" {
+            self.session += 1;
+        }
+    }
 }
 
 /// The answer to `meeting_orient`.
@@ -230,6 +255,38 @@ pub struct OrientView {
     /// How many sources the researcher read while orienting.
     pub checks: u32,
     pub briefing_chars: u32,
+    /// What kept it from being complete, in fixed words (empty when complete).
+    pub gaps: Vec<String>,
+}
+
+/// The orientation as the dialog is told it (EYES-2 ef4d088a): complete only
+/// when its turn COMPLETED, it wrote a briefing, and it read — successfully —
+/// the session's records and every attached source (the Context Library,
+/// the code). Anything less is partial, with its gaps named.
+fn orient_view(r: &Research, sources: (bool, bool)) -> OrientView {
+    let mut gaps = Vec::new();
+    let briefing_chars = r.briefing.as_deref().map_or(0, |b| b.trim().chars().count()) as u32;
+    if r.orient_turn_status.as_deref() != Some("completed") {
+        gaps.push("the preparation did not finish".to_string());
+    }
+    if briefing_chars == 0 {
+        gaps.push("no briefing was written".to_string());
+    }
+    if r.orient_read.session == 0 {
+        gaps.push("nothing of this session was read".to_string());
+    }
+    if sources.1 && r.orient_read.cl == 0 {
+        gaps.push("no Context Library file was read".to_string());
+    }
+    if sources.0 && r.orient_read.repo == 0 {
+        gaps.push("no code was read".to_string());
+    }
+    let status = match r.orient {
+        Orientation::Complete | Orientation::Partial if gaps.is_empty() => Orientation::Complete,
+        Orientation::Complete | Orientation::Partial => Orientation::Partial,
+        other => other,
+    };
+    OrientView { status, checks: r.orient_checks, briefing_chars, gaps }
 }
 
 type ResearchSlot = Arc<std::sync::Mutex<Research>>;
@@ -482,6 +539,23 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
                        p["text"].as_str().unwrap_or_default(), &sink, "final");
             }
+            // A tool call that finished: an orientation read that succeeded
+            // counts toward its coverage (EYES-2 ef4d088a), and a drafted
+            // meeting-notes tells the dialog to show the draft (slice 1b G).
+            "item/completed" if p["item"]["type"] == "dynamicToolCall"
+                && !research_stopping(&research, p["turnId"].as_str()) => {
+                let ok = p["item"]["success"].as_bool() == Some(true) && p["item"]["status"].as_str() != Some("failed");
+                let tool = p["item"]["tool"].as_str().unwrap_or_default();
+                {
+                    let mut r = research_of(&research);
+                    if ok && r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str() {
+                        r.orient_read.count(tool);
+                    }
+                }
+                if ok && tool == "draft_meeting_notes" && live {
+                    emit(&sink, &session_id, run_id, None, "notes_draft", None, None);
+                }
+            }
             // A turn being stopped past its deadline: its late output is not
             // used (EYES-2 67b4d900). Logged as metadata only.
             "item/started" | "item/completed" if research_stopping(&research, p["turnId"].as_str()) => {
@@ -551,6 +625,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     // partial without one (it was stopped, or failed).
                     let briefing = if r.orientation_turn.is_some() && r.orientation_turn.as_deref() == turn_id {
                         r.orientation_turn = None;
+                        r.orient_turn_status = p["turn"]["status"].as_str().map(str::to_string);
                         let briefing = r.briefing.clone();
                         r.orient = if briefing.as_deref().is_some_and(|b| !b.trim().is_empty()) {
                             Orientation::Complete
@@ -1060,14 +1135,14 @@ impl MeetingRegistry {
         let slot = self.slot(session_id)?;
         let research = {
             let _gate = slot.lifecycle.lock().await;
-            let (client, thread_id, research, meeting_no) = {
+            let (client, thread_id, research, meeting_no, sources) = {
                 let inner = slot.inner.lock().await;
                 let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
                     .context("that meeting is no longer running")?;
                 ensure!(!run.paused, "the meeting is paused; resume it first");
                 ensure!(matches!(run.phase, RunPhase::Ready | RunPhase::Live), "the meeting is {:?}, not ready to orient", run.phase);
                 (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
-                 Arc::clone(&run.research), run.meeting_no)
+                 Arc::clone(&run.research), run.meeting_no, run.sources)
             };
             let start = {
                 let mut r = research_of(&research);
@@ -1093,25 +1168,57 @@ impl MeetingRegistry {
                     record(self, &slot, session_id, run_id, None, meeting_no, "system", "host", ORIENT_FAILED_ROW, sink, "error");
                 }
             }
-            research
+            (research, sources)
         };
+        let (research, sources) = research;
         let limit = tokio::time::Instant::now() + self.orient_bound + self.research_stop_wait + STOP_NOTE_BOUND * 2;
         loop {
             {
                 let r = research_of(&research);
                 if matches!(r.orient, Orientation::Complete | Orientation::Partial) {
-                    return Ok(OrientView { status: r.orient, checks: r.orient_checks,
-                        briefing_chars: r.briefing.as_deref().map_or(0, |b| b.chars().count()) as u32 });
+                    return Ok(orient_view(&r, sources));
                 }
             }
             let alive = slot.inner.lock().await.run.as_ref().is_some_and(|r| r.run_id == run_id);
             ensure!(alive, "the meeting ended while it was orienting");
             if tokio::time::Instant::now() >= limit {
                 let r = research_of(&research);
-                return Ok(OrientView { status: Orientation::Partial, checks: r.orient_checks, briefing_chars: 0 });
+                let mut view = orient_view(&r, sources);
+                view.status = Orientation::Partial;
+                return Ok(view);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The dialog's Prepare notes button (slice 1b G): the fixed
+    /// [`prompts::NOTES_PROMPT`] goes to the researcher as a typed question
+    /// does, and the transcript says the user asked. The draft it makes waits
+    /// for the user's Save.
+    pub async fn prepare_notes(&self, session_id: &str, run_id: u64, attempt: &str, sink: &EventSink) -> Result<()> {
+        let slot = self.slot(session_id)?;
+        let _gate = slot.lifecycle.lock().await;
+        let (client, thread_id, meeting_no, research) = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
+            ensure!(!run.paused, "the meeting is paused; resume it first");
+            (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
+             run.meeting_no, Arc::clone(&run.research))
+        };
+        let input = json!([{"type": "text", "text": prompts::NOTES_PROMPT}]);
+        let running = research_of(&research).active.clone();
+        let steered = match running {
+            Some(turn_id) => matches!(tokio::time::timeout(TYPED_BOUND, client.request("turn/steer",
+                json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input}))).await, Ok(Ok(_))),
+            None => false,
+        };
+        if !steered {
+            tokio::time::timeout(TYPED_BOUND, client.request("turn/start", json!({"threadId": thread_id, "input": input}))).await
+                .map_err(|_| anyhow::anyhow!("the researcher did not take the request within {}s", TYPED_BOUND.as_secs()))??;
+        }
+        record(self, &slot, session_id, run_id, None, meeting_no, "system", "notes", "You asked for this meeting's notes.", sink, "final");
+        Ok(())
     }
 
     /// A research turn ran past [`MeetingRegistry::research_bound`] (slice 1b
@@ -2517,11 +2624,15 @@ mod tests {
         assert_eq!(server.requests("turn/interrupt"), 0, "the lookup bound does not cut an orientation");
         server.notify("item/started", json!({"threadId": "t", "turnId": "orient-1",
             "item": {"type": "dynamicToolCall", "tool": "cl_read", "arguments": {"path": "map.md"}}}));
+        for tool in ["session_overview", "cl_read"] {
+            server.notify("item/completed", json!({"threadId": "t", "turnId": "orient-1",
+                "item": {"type": "dynamicToolCall", "tool": tool, "status": "completed", "success": true}}));
+        }
         server.notify("item/completed", json!({"threadId": "t", "turnId": "orient-1",
             "item": {"type": "agentMessage", "phase": "final_answer", "text": "The project is demo; today it fixes the guard scan."}}));
-        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "orient-1"}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "orient-1", "status": "completed"}}));
         let view = orient.await.unwrap().unwrap();
-        assert_eq!((view.status, view.checks), (Orientation::Complete, 1));
+        assert_eq!((view.status, view.checks, view.gaps.len()), (Orientation::Complete, 1, 0), "{:?}", view.gaps);
         let rows = store::read_transcript(dir.path(), "s-1", 50).unwrap().0;
         let briefing: Vec<_> = rows.iter().filter(|r| r.role == "briefing").collect();
         assert_eq!(briefing.len(), 1);
@@ -2545,6 +2656,65 @@ mod tests {
         reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
         let resumed = opening_items(&server);
         assert!(resumed.iter().any(|(role, t)| role == "user" && t.starts_with(prompts::BRIEFING_PREFIX)), "{resumed:?}");
+    }
+
+    /// EYES-2 ef4d088a: "complete" means the turn COMPLETED, wrote a
+    /// briefing, and successfully read the session and every attached source.
+    /// A briefing alone — with no reads, only refused reads, a failed turn,
+    /// or a missing attached source — is partial, with its gaps named.
+    #[tokio::test]
+    async fn an_orientation_is_complete_only_with_successful_reads_of_every_source() {
+        async fn orient_with(reads: &[(&str, bool)], status: &str, sources: (bool, bool)) -> OrientView {
+            let dir = tempfile::tempdir().unwrap();
+            let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+            let (_seen, sink) = sink();
+            let (a, server) = started(&reg, "attempt-a1", sink.clone()).await;
+            if let Some(run) = reg.slot("s-1").unwrap().inner.lock().await.run.as_mut() {
+                run.sources = sources;
+            }
+            let orient = {
+                let (reg, sink) = (Arc::clone(&reg), sink.clone());
+                tokio::spawn(async move { reg.orient_run("s-1", a.run_id, "attempt-a1", &sink).await })
+            };
+            until("the orientation turn", || server.requests("turn/start") == 1).await;
+            server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "o"}}));
+            for (tool, ok) in reads {
+                server.notify("item/completed", json!({"threadId": "t", "turnId": "o",
+                    "item": {"type": "dynamicToolCall", "tool": tool, "status": if *ok { "completed" } else { "failed" }, "success": ok}}));
+            }
+            server.notify("item/completed", json!({"threadId": "t", "turnId": "o",
+                "item": {"type": "agentMessage", "phase": "final_answer", "text": "A briefing."}}));
+            server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "o", "status": status}}));
+            orient.await.unwrap().unwrap()
+        }
+        let full = orient_with(&[("session_messages", true), ("cl_search", true), ("repo_read", true)], "completed", (true, true)).await;
+        assert_eq!((full.status, full.gaps.clone()), (Orientation::Complete, Vec::<String>::new()));
+        let none = orient_with(&[], "completed", (false, false)).await;
+        assert_eq!(none.status, Orientation::Partial);
+        assert!(none.gaps.iter().any(|g| g == "nothing of this session was read"), "{:?}", none.gaps);
+        let refused = orient_with(&[("session_overview", false), ("cl_read", false)], "completed", (false, true)).await;
+        assert_eq!(refused.status, Orientation::Partial);
+        assert!(refused.gaps.iter().any(|g| g == "no Context Library file was read"), "{:?}", refused.gaps);
+        let failed = orient_with(&[("session_overview", true)], "failed", (false, false)).await;
+        assert_eq!(failed.status, Orientation::Partial);
+        assert!(failed.gaps.iter().any(|g| g == "the preparation did not finish"), "{:?}", failed.gaps);
+        let no_code = orient_with(&[("session_overview", true), ("cl_read", true)], "completed", (true, true)).await;
+        assert_eq!((no_code.status, no_code.gaps.clone()), (Orientation::Partial, vec!["no code was read".to_string()]));
+    }
+
+    /// Slice 1b G: a drafted meeting-notes tells the dialog to show the draft.
+    #[tokio::test]
+    async fn a_drafted_set_of_notes_is_announced_to_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.notify("item/completed", json!({"threadId": "t", "turnId": "x",
+            "item": {"type": "dynamicToolCall", "tool": "draft_meeting_notes", "status": "failed", "success": false}}));
+        server.notify("item/completed", json!({"threadId": "t", "turnId": "x",
+            "item": {"type": "dynamicToolCall", "tool": "draft_meeting_notes", "status": "completed", "success": true}}));
+        until("the draft event", || seen.lock().unwrap().iter().any(|e| e.kind == "notes_draft")).await;
+        assert_eq!(seen.lock().unwrap().iter().filter(|e| e.kind == "notes_draft").count(), 1, "a failed draft announces nothing");
     }
 
     /// Slice 1b F1: an orientation past its own bound is ended like any

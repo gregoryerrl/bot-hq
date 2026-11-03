@@ -86,6 +86,44 @@ impl Storage {
         Ok(row.0)
     }
 
+    /// Write an UNTAGGED document only if it is still what the caller last saw
+    /// (the meeting's notes, slice 1b G, EYES-2): `expected` `None` means it
+    /// must not exist yet; `Some((updated_at, body))` means it must still have
+    /// exactly that body and update time. One statement, so nothing can slip
+    /// between the check and the write. True when written — `writer` stamped
+    /// in the same statement — and false when the document changed or
+    /// appeared meanwhile (nothing written).
+    pub async fn write_session_document_if(
+        &self,
+        session_id: &str,
+        slug: &str,
+        expected: Option<(&str, &str)>,
+        body: &str,
+        writer: &str,
+    ) -> Result<bool> {
+        let now = now_utc();
+        let written = match expected {
+            None => sqlx::query(
+                "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase, last_writer) \
+                 VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(session_id, slug) DO NOTHING",
+            )
+            .bind(session_id).bind(slug).bind(body).bind(&now).bind(&now).bind(writer)
+            .execute(&self.pool).await,
+            Some((updated_at, previous)) => sqlx::query(
+                "UPDATE session_documents SET body = ?, updated_at = ?, last_writer = ? \
+                 WHERE session_id = ? AND slug = ? AND updated_at = ? AND body = ? AND phase IS NULL",
+            )
+            .bind(body).bind(&now).bind(writer).bind(session_id).bind(slug).bind(updated_at).bind(previous)
+            .execute(&self.pool).await,
+        }
+        .with_context(|| format!("conditional write of session_documents session={session_id} slug={slug}"))?
+        .rows_affected() == 1;
+        if written {
+            self.sync_handoff_file(session_id, slug).await;
+        }
+        Ok(written)
+    }
+
     /// Record who last changed a document (0094, feedback #102): a participant's
     /// slug, or `user`. Set right after the write that changed it; the replace
     /// guard reads it against the writer's last whole read.

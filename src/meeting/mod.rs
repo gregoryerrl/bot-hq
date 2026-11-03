@@ -8,6 +8,7 @@
 //! a read-modify-write raced by two callbacks.
 
 pub mod diag;
+pub mod notes;
 pub mod prompts;
 pub mod runtime;
 pub mod store;
@@ -48,6 +49,10 @@ pub struct MeetingSlot {
     /// start; a start in progress is abandoned the moment it stops being the
     /// claim.
     pub(crate) claim: tokio::sync::watch::Sender<Option<String>>,
+    /// Serializes the meeting-notes draft file and its save (slice 1b G): a
+    /// new draft, a save and a discard never interleave, so a double click
+    /// saves once and a save never buries a newer draft.
+    pub(crate) notes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The in-memory source of truth for one session's meeting.
@@ -177,6 +182,7 @@ impl MeetingRegistry {
             live_run: std::sync::atomic::AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             claim: tokio::sync::watch::Sender::new(None),
+            notes: Arc::new(tokio::sync::Mutex::new(())),
         });
         slots.insert(session_id.to_string(), Arc::clone(&slot));
         Ok(slot)

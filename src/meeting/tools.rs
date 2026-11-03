@@ -41,6 +41,9 @@ pub struct ToolContext {
     pub cl: Option<RepoReads>,
     /// The session's project, by name (reference data in session_overview).
     pub project: Option<String>,
+    /// The session's meeting-notes lock (slice 1b G): a draft never
+    /// interleaves with a Save.
+    pub notes_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Every path component checked against the shared credential rule.
@@ -149,6 +152,7 @@ impl ToolContext {
             "user_words" => { only_keys(args, &["limit"])?; self.user_words(args)? }
             "session_doc_read" => { only_keys(args, &["slug", "start_line", "max_lines"])?; self.doc_read(args)? }
             "meeting_history" => { only_keys(args, &["meeting_no", "query", "limit"])?; self.history(args)? }
+            "draft_meeting_notes" => { only_keys(args, &["notes"])?; self.draft_notes(args)? }
             "cl_list" | "cl_read" | "cl_search" => {
                 let cl = self.cl.as_ref().context("this session's project has no Context Library folder")?;
                 redact_value(cl.call(&name.replacen("cl_", "repo_", 1), args)?)
@@ -187,6 +191,29 @@ impl ToolContext {
                 "slug": clip(&d.slug), "phase": d.phase, "updated_at": d.updated_at, "last_writer": d.last_writer,
             })).collect::<Vec<_>>(),
             "project": self.project_overview()?,
+        }))
+    }
+
+    /// Draft this meeting's notes for the user's review (slice 1b G). It
+    /// writes only the draft; the user's Save in the dialog writes the
+    /// document, and nothing the model sends can confirm it.
+    fn draft_notes(&self, args: &Value) -> Result<Value> {
+        let notes = arg_str(args, "notes").context("notes are required")?;
+        let _guard = self.notes_lock.blocking_lock();
+        let meeting_no = match super::store::load(&self.data_dir, &self.session_id) {
+            super::store::Loaded::Valid(state) if state.meeting_no >= 1 => state.meeting_no,
+            _ => bail!("this session has no meeting to take notes of"),
+        };
+        let slug = super::notes::notes_slug(meeting_no);
+        let current = self.handle.block_on(self.storage.session_document_by_slug(&self.session_id, &slug))?
+            .map(|d| super::notes::ExpectedDoc { updated_at: d.updated_at, body: d.body, last_writer: d.last_writer });
+        let replaces = current.as_ref().map(|d| d.last_writer.clone().unwrap_or_else(|| "someone".into()));
+        let draft = super::notes::make_draft(&self.data_dir, &self.session_id, notes, current)?;
+        Ok(json!({
+            "drafted": true,
+            "document": draft.slug,
+            "replaces_a_document_last_changed_by": replaces,
+            "note": "The draft is in the meeting dialog for the user to review, edit and save. Nothing has been saved.",
         }))
     }
 
@@ -306,6 +333,7 @@ pub fn tool_specs(has_repo: bool, has_cl: bool) -> Value {
         json!({"type":"function","name":"session_messages","description":"Recent channel messages of this session (conversation and system notices only, no tool output), newest last, with id, time and author.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":40},"before_id":{"type":"integer"},"query":{"type":"string"}},"additionalProperties":false}}),
         json!({"type":"function","name":"user_words","description":"The user's own recorded words in this session: typed messages and tray picks, newest last.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}}),
         json!({"type":"function","name":"session_doc_read","description":"Read lines of one of this session's documents by slug (see session_overview for the list).","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"start_line":lines,"max_lines":{"type":"integer","minimum":1,"maximum":300}},"required":["slug"],"additionalProperties":false}}),
+        json!({"type":"function","name":"draft_meeting_notes","description":"Prepare notes or a summary of THIS meeting for the user to review and save to the session. It saves nothing: the user reviews the draft in the meeting dialog, may edit it, and saves it. Write it from this meeting's transcript (meeting_history).","inputSchema":{"type":"object","properties":{"notes":{"type":"string","maxLength":50000}},"required":["notes"],"additionalProperties":false}}),
         json!({"type":"function","name":"meeting_history","description":"This session's saved meeting transcript from earlier meetings and this one, newest last; filter by meeting number or text.","inputSchema":{"type":"object","properties":{"meeting_no":{"type":"integer","minimum":1},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":40}},"additionalProperties":false}}),
     ];
     if has_cl {
@@ -342,6 +370,7 @@ mod tests {
         ToolContext {
             session_id: "s1".into(), storage, handle: tokio::runtime::Handle::current(),
             data_dir: dir.to_path_buf(), repo: None, cl: Some(cl), project: Some("demo".into()),
+            notes_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -389,6 +418,32 @@ mod tests {
         }).await.unwrap();
         assert_eq!(closest_slugs("NOV2_TaskList", ["a-tasklist", "nov02-admanager-tasklist", "zzz"].into_iter()),
                    vec!["nov02-admanager-tasklist", "a-tasklist"]);
+    }
+
+    /// Slice 1b G: the researcher's draft tool writes a draft for the newest
+    /// meeting's own document and never the document; with no meeting, it
+    /// refuses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_draft_tool_drafts_and_writes_no_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(context(dir.path()).await);
+        let c = Arc::clone(&ctx);
+        let none = tokio::task::spawn_blocking(move || c.call("draft_meeting_notes", &json!({"notes": "x"}))).await.unwrap();
+        assert!(none.is_err(), "no meeting yet");
+        let mut state = super::super::store::MeetingState::fresh();
+        state.meeting_no = 3;
+        super::super::store::save(dir.path(), "s1", &state).unwrap();
+        let c = Arc::clone(&ctx);
+        let out = tokio::task::spawn_blocking(move || c.call("draft_meeting_notes", &json!({"notes": "Decided: ship Friday."})).unwrap())
+            .await.unwrap();
+        assert_eq!((out["drafted"].as_bool(), out["document"].as_str()), (Some(true), Some("meeting-3-notes")));
+        assert!(out["note"].as_str().unwrap().contains("Nothing has been saved"));
+        assert!(ctx.storage.session_document_by_slug("s1", "meeting-3-notes").await.unwrap().is_none());
+        let draft = super::super::notes::load_draft(dir.path(), "s1").unwrap().unwrap();
+        assert_eq!((draft.meeting_no, draft.body.as_str()), (3, "Decided: ship Friday."));
+        let c = Arc::clone(&ctx);
+        assert!(tokio::task::spawn_blocking(move || c.call("draft_meeting_notes", &json!({"notes": "x", "slug": "apply"}))).await.unwrap().is_err(),
+            "the model cannot choose the document");
     }
 
     /// Titles and other written text reach the meeting only inside a tool
