@@ -44,6 +44,10 @@ pub struct ToolContext {
     /// The session's meeting-notes lock (slice 1b G): a draft never
     /// interleaves with a Save.
     pub notes_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The meeting this researcher belongs to (0 until its run exists): a
+    /// draft is that meeting's, and a late call from an ended meeting is
+    /// refused (EYES-2 4f12edda).
+    pub meeting_no: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Every path component checked against the shared credential rule.
@@ -200,15 +204,13 @@ impl ToolContext {
     fn draft_notes(&self, args: &Value) -> Result<Value> {
         let notes = arg_str(args, "notes").context("notes are required")?;
         let _guard = self.notes_lock.blocking_lock();
-        let meeting_no = match super::store::load(&self.data_dir, &self.session_id) {
-            super::store::Loaded::Valid(state) if state.meeting_no >= 1 => state.meeting_no,
-            _ => bail!("this session has no meeting to take notes of"),
-        };
+        let meeting_no = self.meeting_no.load(std::sync::atomic::Ordering::Acquire);
+        ensure!(meeting_no >= 1, "this meeting has not started; there is nothing to take notes of");
         let slug = super::notes::notes_slug(meeting_no);
         let current = self.handle.block_on(self.storage.session_document_by_slug(&self.session_id, &slug))?
             .map(|d| super::notes::ExpectedDoc { updated_at: d.updated_at, body: d.body, last_writer: d.last_writer });
         let replaces = current.as_ref().map(|d| d.last_writer.clone().unwrap_or_else(|| "someone".into()));
-        let draft = super::notes::make_draft(&self.data_dir, &self.session_id, notes, current)?;
+        let draft = super::notes::make_draft(&self.data_dir, &self.session_id, meeting_no, notes, current)?;
         Ok(json!({
             "drafted": true,
             "document": draft.slug,
@@ -371,6 +373,7 @@ mod tests {
             session_id: "s1".into(), storage, handle: tokio::runtime::Handle::current(),
             data_dir: dir.to_path_buf(), repo: None, cl: Some(cl), project: Some("demo".into()),
             notes_lock: Arc::new(tokio::sync::Mutex::new(())),
+            meeting_no: Arc::new(std::sync::atomic::AtomicU64::new(3)),
         }
     }
 
@@ -430,7 +433,15 @@ mod tests {
         let c = Arc::clone(&ctx);
         let none = tokio::task::spawn_blocking(move || c.call("draft_meeting_notes", &json!({"notes": "x"}))).await.unwrap();
         assert!(none.is_err(), "no meeting yet");
+        // EYES-2 4f12edda: a late call from meeting 3 after meeting 4 began is
+        // refused, never relabelled as meeting 4's.
         let mut state = super::super::store::MeetingState::fresh();
+        state.meeting_no = 4;
+        super::super::store::save(dir.path(), "s1", &state).unwrap();
+        let c = Arc::clone(&ctx);
+        let stale = tokio::task::spawn_blocking(move || c.call("draft_meeting_notes", &json!({"notes": "old meeting"}))).await.unwrap();
+        assert!(stale.unwrap_err().to_string().contains("meeting 3 has ended"));
+        assert_eq!(super::super::notes::load_draft(dir.path(), "s1").unwrap(), None);
         state.meeting_no = 3;
         super::super::store::save(dir.path(), "s1", &state).unwrap();
         let c = Arc::clone(&ctx);

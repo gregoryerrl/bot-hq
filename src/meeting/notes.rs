@@ -99,14 +99,17 @@ pub(crate) fn store_draft(data_dir: &Path, session_id: &str, draft: &NotesDraft)
 /// Make the newest meeting's draft from the researcher's text (the caller
 /// holds the slot's notes lock and passes the notes document as it is now).
 /// It replaces any earlier draft; it writes no document.
-pub fn make_draft(data_dir: &Path, session_id: &str, notes: &str, current: Option<ExpectedDoc>) -> Result<NotesDraft> {
+pub fn make_draft(data_dir: &Path, session_id: &str, meeting_no: u64, notes: &str, current: Option<ExpectedDoc>) -> Result<NotesDraft> {
     let notes = notes.trim();
     ensure!(!notes.is_empty(), "the notes are empty");
     ensure!(notes.chars().count() <= NOTES_MAX_CHARS, "the notes are longer than {NOTES_MAX_CHARS} characters");
-    let meeting_no = match store::load(data_dir, session_id) {
-        store::Loaded::Valid(state) if state.meeting_no >= 1 => state.meeting_no,
+    // The draft is its origin meeting's (EYES-2 4f12edda): an ended meeting's
+    // late request replaces no newer meeting's draft and borrows no label.
+    match store::load(data_dir, session_id) {
+        store::Loaded::Valid(state) if state.meeting_no == meeting_no && meeting_no >= 1 => {}
+        store::Loaded::Valid(_) => bail!("meeting {meeting_no} has ended; its notes can no longer be drafted"),
         _ => bail!("this session has no meeting to take notes of"),
-    };
+    }
     let (rows, _) = store::read_transcript(data_dir, session_id, 100_000)?;
     let lines: Vec<_> = rows.iter().filter(|r| r.meeting_no == meeting_no).collect();
     let draft = NotesDraft {
@@ -130,8 +133,8 @@ pub fn compose(draft: &NotesDraft, body: &str, saved_at: &str) -> String {
     let edited = if body.trim() != draft.body.trim() { "; the user edited it before saving" } else { "" };
     let to = draft.covers_to.as_deref().map(|t| format!(" up to {t}")).unwrap_or_default();
     format!(
-        "_Meeting {} notes. Drafted by the meeting's researcher from the meeting transcript ({} lines{to}) and saved \
-         by the user from the meeting dialog at {saved_at}{edited}._\n\n{}\n",
+        "_Meeting {} notes. Drafted by the meeting's researcher from the meeting transcript (it had {} lines{to} when \
+         drafted) and saved by the user from the meeting dialog at {saved_at}{edited}._\n\n{}\n",
         draft.meeting_no, draft.lines_covered, body.trim()
     )
 }
@@ -241,7 +244,7 @@ mod tests {
         let storage = storage_with_session(dir.path()).await;
         let reg = super::super::MeetingRegistry::new(dir.path().to_path_buf());
         with_meeting(dir.path(), 2);
-        let draft = make_draft(dir.path(), "s-1", "Decided: ship Friday.", None).unwrap();
+        let draft = make_draft(dir.path(), "s-1", 2, "Decided: ship Friday.", None).unwrap();
         assert!(reg.save_notes(&storage, "s-1", "not-the-draft", "x").await.is_err(), "another draft id");
         let saved = reg.save_notes(&storage, "s-1", &draft.draft_id, "Decided: ship Friday.\nOpen: who tells QA?").await.unwrap();
         assert_eq!((saved.slug.as_str(), saved.already), ("meeting-2-notes", false));
@@ -266,7 +269,7 @@ mod tests {
         let reg = super::super::MeetingRegistry::new(dir.path().to_path_buf());
         with_meeting(dir.path(), 2);
         // Appeared after the draft.
-        let draft = make_draft(dir.path(), "s-1", "Draft one.", None).unwrap();
+        let draft = make_draft(dir.path(), "s-1", 2, "Draft one.", None).unwrap();
         storage.upsert_session_document("s-1", "meeting-2-notes", "HANDS wrote this first.", None).await.unwrap();
         let err = reg.save_notes(&storage, "s-1", &draft.draft_id, "Draft one.").await.unwrap_err().to_string();
         assert!(err.contains("changed after this draft was made"), "{err}");
@@ -274,13 +277,13 @@ mod tests {
         // A fresh draft over it may replace it; the old text is archived.
         let current = storage.session_document_by_slug("s-1", "meeting-2-notes").await.unwrap().unwrap();
         let expected = ExpectedDoc { updated_at: current.updated_at.clone(), body: current.body.clone(), last_writer: current.last_writer.clone() };
-        let fresh = make_draft(dir.path(), "s-1", "Draft two.", Some(expected)).unwrap();
+        let fresh = make_draft(dir.path(), "s-1", 2, "Draft two.", Some(expected)).unwrap();
         reg.save_notes(&storage, "s-1", &fresh.draft_id, "Draft two.").await.unwrap();
         assert!(storage.session_document_by_slug("s-1", "meeting-2-notes@1").await.unwrap().unwrap().body.contains("HANDS wrote this first."));
         // Edited after that save: the next draft's save, made before the edit, is refused.
         let saved = storage.session_document_by_slug("s-1", "meeting-2-notes").await.unwrap().unwrap();
         let expected = ExpectedDoc { updated_at: saved.updated_at.clone(), body: saved.body.clone(), last_writer: saved.last_writer.clone() };
-        let third = make_draft(dir.path(), "s-1", "Draft three.", Some(expected)).unwrap();
+        let third = make_draft(dir.path(), "s-1", 2, "Draft three.", Some(expected)).unwrap();
         storage.upsert_session_document("s-1", "meeting-2-notes", "The user's own edit.", None).await.unwrap();
         assert!(reg.save_notes(&storage, "s-1", &third.draft_id, "Draft three.").await.is_err());
         assert_eq!(storage.session_document_by_slug("s-1", "meeting-2-notes").await.unwrap().unwrap().body, "The user's own edit.");
@@ -295,15 +298,15 @@ mod tests {
     #[test]
     fn a_draft_is_the_newest_meetings_and_names_its_own_document() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(make_draft(dir.path(), "s-1", "notes", None).is_err(), "no meeting yet");
+        assert!(make_draft(dir.path(), "s-1", 2, "notes", None).is_err(), "no meeting yet");
         with_meeting(dir.path(), 2);
         let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
-        let draft = make_draft(dir.path(), "s-1", &format!("Decided: ship Friday. Token {token}"), None).unwrap();
+        let draft = make_draft(dir.path(), "s-1", 2, &format!("Decided: ship Friday. Token {token}"), None).unwrap();
         assert_eq!((draft.meeting_no, draft.slug.as_str(), draft.lines_covered), (2, "meeting-2-notes", 1));
         assert!(!draft.body.contains(&token), "{}", draft.body);
         assert_eq!(load_draft(dir.path(), "s-1").unwrap(), Some(draft.clone()));
-        assert!(make_draft(dir.path(), "s-1", "   ", None).is_err());
-        assert!(make_draft(dir.path(), "s-1", &"x".repeat(NOTES_MAX_CHARS + 1), None).is_err());
+        assert!(make_draft(dir.path(), "s-1", 2, "   ", None).is_err());
+        assert!(make_draft(dir.path(), "s-1", 2, &"x".repeat(NOTES_MAX_CHARS + 1), None).is_err());
         let doc = compose(&draft, &draft.body, "2026-11-03T06:30:00Z");
         assert!(doc.starts_with("_Meeting 2 notes. Drafted by the meeting's researcher") && doc.contains("saved by the user"), "{doc}");
         assert!(!doc.contains("edited"));

@@ -865,8 +865,10 @@ impl MeetingRegistry {
     pub async fn start_run(self: &Arc<Self>, req: StartRequest, attempt: &str, tool_ctx: tools::ToolContext, sink: EventSink) -> Result<StartedView> {
         let scratch = store::meeting_dir(self.data_dir(), &req.session_id)?.join("run");
         let sources = (tool_ctx.repo.is_some(), tool_ctx.cl.is_some());
+        let origin = Arc::clone(&tool_ctx.meeting_no);
         let spawn = spawn_process(&req, &scratch, Arc::new(tool_ctx));
         let started = self.start_with(&req.session_id, &req.model_id, attempt, sink, spawn).await?;
+        origin.store(started.meeting_no, Ordering::Release);
         let slot = self.slot(&req.session_id)?;
         if let Some(run) = slot.inner.lock().await.run.as_mut().filter(|r| r.run_id == started.run_id && r.owner == attempt) {
             run.sources = sources;

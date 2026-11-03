@@ -165,6 +165,7 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         cl,
         project,
         notes_lock: core.meetings.notes_lock(session_id).map_err(|e| AppError::Validation(format!("{e:#}")))?,
+        meeting_no: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     })
 }
 

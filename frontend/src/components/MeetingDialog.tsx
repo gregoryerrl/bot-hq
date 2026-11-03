@@ -756,7 +756,7 @@ export function MeetingDialog({
         {draft && (
           <section aria-label="Meeting notes draft" className="space-y-1.5 rounded border border-outline-variant p-2">
             <p className="font-code-sm text-code-sm text-muted">
-              {`Notes for meeting ${draft.meeting_no}, drafted from ${draft.lines_covered} transcript lines. Saves to this session as ${draft.slug}`}
+              {`Notes for meeting ${draft.meeting_no}, drafted when its transcript had ${draft.lines_covered} lines. Saves to this session as ${draft.slug}`}
               {draft.expected
                 ? `, replacing the version last changed by ${draft.expected.last_writer ?? "someone"} at ${draft.expected.updated_at}.`
                 : "."}{" "}
