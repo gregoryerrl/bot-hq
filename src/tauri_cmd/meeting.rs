@@ -136,7 +136,8 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         .map(|p| RepoReads::new(std::path::Path::new(p)).map(|r| r.with_exclusion(tools::repo_exclusion())))
         .transpose()
         .map_err(|e| AppError::Internal(format!("the session repository cannot be read: {e:#}")))?;
-    let cl = match core.bridge.project_for_session(session_id).await {
+    let project = core.bridge.project_for_session(session_id).await;
+    let cl = match project.clone() {
         Some(project) => {
             let root = core.paths.cl_dir.join("projects").join(&project);
             if root.is_dir() {
@@ -158,6 +159,7 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         data_dir: core.meetings.data_dir().to_path_buf(),
         repo,
         cl,
+        project,
     })
 }
 
@@ -314,6 +316,22 @@ pub async fn meeting_end_paused(
     epoch: u64,
 ) -> Result<(), AppError> {
     core.meetings.end_paused(&session_id, run_id, epoch).await.map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
+/// Orient the meeting's researcher before the voice connects (slice 1b F1):
+/// a new meeting reads the session and its project first; a resumed one
+/// returns at once. The dialog shows "Orienting…" meanwhile.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_orient(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+) -> Result<crate::meeting::runtime::OrientView, AppError> {
+    core.meetings.orient_run(&session_id, run_id, &attempt, &event_sink(app)).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
 /// The user pressed Stop: the dialog silenced the voice. The Stop is saved in

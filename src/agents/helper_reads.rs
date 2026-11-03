@@ -3,12 +3,18 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(test)]
 const MAX_FILE: usize = 256 * 1024;
 const MAX_REPLY: usize = 24 * 1024;
+/// The most a single read or search call reads from disk. Files are streamed
+/// line by line under it, so text past any fixed prefix is reachable by
+/// `start_line` and by search (EYES-2 f0420c8d) while every call stays bounded.
 const MAX_SCAN: usize = 8 * 1024 * 1024;
+/// A line longer than this is cut where it is returned.
+const MAX_LINE: usize = 4 * 1024;
 const MAX_ENTRIES: usize = 2000;
 
 /// A path a reader must not open, list or search (repo-relative). The
@@ -81,15 +87,34 @@ impl RepoReads {
     #[cfg(not(unix))]
     fn open(&self, _: &Path) -> Result<File> { anyhow::bail!("descriptor-relative helper reads unavailable") }
 
-    fn text(&self, path: &Path) -> Result<(String, bool)> {
+    /// Stream a regular file's lines, reading at most `budget` bytes: `visit`
+    /// gets each 1-based line number and text and returns false to stop.
+    /// Returns the bytes read and whether the budget ended the walk before
+    /// the file did. A NUL byte refuses the file as binary.
+    fn lines(&self, path: &Path, budget: usize, mut visit: impl FnMut(usize, &str) -> bool) -> Result<(usize, bool)> {
         let file = self.open(path)?;
         ensure!(file.metadata()?.is_file(), "helper reads require a regular file");
-        let mut bytes = Vec::new();
-        file.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes)?;
-        let truncated = bytes.len() > MAX_FILE;
-        bytes.truncate(MAX_FILE);
-        ensure!(!bytes.contains(&0), "binary file is not supported");
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+        let mut reader = std::io::BufReader::new(file.take(budget as u64));
+        let mut line = Vec::new();
+        let (mut number, mut read) = (0usize, 0usize);
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                // Stopped by the budget only if the file itself goes on.
+                let more = read >= budget && reader.into_inner().into_inner().read(&mut [0u8; 1])? > 0;
+                return Ok((read, more));
+            }
+            read += n;
+            ensure!(!line.contains(&0), "binary file is not supported");
+            number += 1;
+            let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
+            let text = text.strip_suffix('\r').unwrap_or(&text);
+            let clipped: String = if text.len() > MAX_LINE { text.chars().take(MAX_LINE).collect() } else { text.to_string() };
+            if !visit(number, &clipped) {
+                return Ok((read, false));
+            }
+        }
     }
 
     fn entries(&self, path: &Path) -> Result<Vec<PathBuf>> {
@@ -144,14 +169,17 @@ impl RepoReads {
             let start = number("start_line",1)?;
             let count = number("max_lines",200)?;
             ensure!((1..=100_000).contains(&start) && (1..=300).contains(&count), "line bounds out of range");
-            let (text, cut) = self.text(&path)?;
-            truncated = cut;
-            for (i,line) in text.lines().enumerate().skip((start-1) as usize).take(count as usize) {
-                let row = json!({"path":path,"line":i+1,"text":line});
+            let (start, count) = (start as usize, count as usize);
+            let (_, cut) = self.lines(&path, MAX_SCAN, |number, line| {
+                if number < start { return true; }
+                if out.len() >= count { truncated = true; return false; }
+                let row = json!({"path":path,"line":number,"text":line});
                 let size = row.to_string().len();
-                if bytes+size > MAX_REPLY { truncated=true; break; }
+                if bytes+size > MAX_REPLY { truncated=true; return false; }
                 bytes += size; out.push(row);
-            }
+                true
+            })?;
+            truncated |= cut;
         } else {
             let initial=self.open(&path)?;
             ensure!(initial.metadata()?.is_file() || initial.metadata()?.is_dir(),"helper reads require regular files or directories");
@@ -177,9 +205,14 @@ impl RepoReads {
                 }
                 if !file.metadata()?.is_file() { continue; }
                 let rows = if let Some(pattern) = pattern {
-                    let (text, cut) = match self.text(&path) { Ok(t)=>t, Err(_)=>continue };
-                    scanned += text.len(); truncated |= cut;
-                    text.lines().enumerate().filter(|(_,l)|l.contains(pattern)).take(MAX_REPLY/16+1).map(|(i,l)|json!({"path":path,"line":i+1,"text":l})).collect::<Vec<_>>()
+                    let mut hits = Vec::new();
+                    let found = self.lines(&path, MAX_SCAN - scanned, |number, line| {
+                        if line.contains(pattern) { hits.push(json!({"path":path,"line":number,"text":line})); }
+                        hits.len() <= MAX_REPLY/16
+                    });
+                    let Ok((read, cut)) = found else { continue };
+                    scanned += read; truncated |= cut;
+                    hits
                 } else { vec![json!({"path":path})] };
                 for row in rows {
                     let size = row.to_string().len();
@@ -259,6 +292,31 @@ mod tests {
         let inside=r.call("repo_search",&json!({"path":"env","pattern":"needle"})).unwrap().to_string();
         assert!(!inside.contains("hunter2"), "a search started beside the file still never reads it: {inside}");
         assert!(r.call("repo_list",&json!({"path":"notes/.ssh"})).is_err());
+    }
+
+    /// EYES-2 f0420c8d: text past the first 256 KiB is reachable — found by
+    /// search with its real line number, and read by start_line — while each
+    /// reply stays bounded.
+    #[test]
+    fn text_past_the_first_quarter_megabyte_is_searchable_and_readable() {
+        let t=tempfile::tempdir().unwrap(); let r=RepoReads::new(t.path()).unwrap();
+        let filler = "a line of notes that says nothing in particular\n".repeat(8000);
+        assert!(filler.len() > MAX_FILE);
+        std::fs::write(t.path().join("notes.md"), format!("{filler}ScanGuardAccountJob runs every hour\nafter\n")).unwrap();
+        let hit = r.call("repo_search",&json!({"pattern":"ScanGuardAccountJob"})).unwrap();
+        assert_eq!(hit["results"][0]["line"], 8001, "{hit}");
+        let read = r.call("repo_read",&json!({"path":"notes.md","start_line":8001,"max_lines":2})).unwrap();
+        assert_eq!(read["results"][0]["text"], "ScanGuardAccountJob runs every hour");
+        assert_eq!(read["results"][1]["text"], "after");
+        assert_eq!(read["truncated"], false, "the end of the file was reached");
+        let head = r.call("repo_read",&json!({"path":"notes.md","max_lines":3})).unwrap();
+        assert_eq!((head["results"].as_array().unwrap().len(), head["truncated"].clone()), (3, json!(true)));
+        let long = "y".repeat(MAX_LINE * 3);
+        std::fs::write(t.path().join("long"), format!("{long}\n")).unwrap();
+        let cut = r.call("repo_read",&json!({"path":"long"})).unwrap();
+        assert_eq!(cut["results"][0]["text"].as_str().unwrap().len(), MAX_LINE, "a long line is cut where it is returned");
+        std::fs::write(t.path().join("bin"), b"text\n\0binary\n").unwrap();
+        assert!(r.call("repo_read",&json!({"path":"bin"})).is_err());
     }
 
     #[test]

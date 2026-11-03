@@ -102,8 +102,10 @@ pub fn command(codex_bin: &str, home: &Path, scratch: &Path, catalog: Option<&Pa
 }
 
 /// The `thread/realtime/start` parameters. Pure: the start contract is tested.
-pub fn realtime_start_params(thread_id: &str, facts: &prompts::MachineFacts, offer_sdp: &str, history: &prompts::History) -> Result<Value> {
+pub fn realtime_start_params(thread_id: &str, facts: &prompts::MachineFacts, offer_sdp: &str, briefing: &[Value],
+                             history: &prompts::History) -> Result<Value> {
     let mut items = vec![prompts::developer_item(facts)];
+    items.extend(briefing.iter().cloned());
     items.extend(history.items.iter().cloned());
     ensure!(prompts::within_budget(&items), "the meeting's opening items exceed the realtime budget");
     Ok(json!({
@@ -187,6 +189,20 @@ pub struct ActiveRun {
     pump: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Where a meeting's orientation stands (slice 1b F1): it runs once per
+/// meeting, at Start, before the voice connects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    #[default]
+    NotStarted,
+    Running,
+    /// The briefing was written.
+    Complete,
+    /// It ended without a briefing (stopped at its bound, or failed).
+    Partial,
+}
+
 /// The research on a meeting's thread, by Codex turn id.
 #[derive(Debug, Default)]
 struct Research {
@@ -195,6 +211,25 @@ struct Research {
     /// The turn a deadline is stopping (EYES-2 67b4d900): its late output is
     /// not used.
     stopping: Option<String>,
+    /// Set just before the orientation turn is started: the pump takes the
+    /// next `turn/started` as that turn.
+    orienting: bool,
+    /// The orientation turn, while it runs.
+    orientation_turn: Option<String>,
+    /// Its final answer, once the pump has seen it.
+    briefing: Option<String>,
+    /// Sources it read (its tool calls).
+    orient_checks: u32,
+    orient: Orientation,
+}
+
+/// The answer to `meeting_orient`.
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct OrientView {
+    pub status: Orientation,
+    /// How many sources the researcher read while orienting.
+    pub checks: u32,
+    pub briefing_chars: u32,
 }
 
 type ResearchSlot = Arc<std::sync::Mutex<Research>>;
@@ -453,6 +488,12 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 tracing::info!(target: "meeting", session_id = %session_id, run_id, "a stopped lookup's late output was not used");
             }
             "item/started" if p["item"]["type"] == "dynamicToolCall" => {
+                {
+                    let mut r = research_of(&research);
+                    if r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str() {
+                        r.orient_checks += 1;
+                    }
+                }
                 let tool = p["item"]["tool"].as_str().unwrap_or("a tool");
                 let args = p["item"]["arguments"].to_string();
                 let args: String = args.chars().take(160).collect();
@@ -460,32 +501,76 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                        &format!("Checking: {tool} {args}"), &sink, "check");
             }
             "item/completed" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "final_answer" => {
-                record(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool",
-                       p["item"]["text"].as_str().unwrap_or_default(), &sink, "research");
+                let text = p["item"]["text"].as_str().unwrap_or_default();
+                let briefing = {
+                    let mut r = research_of(&research);
+                    let ours = r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str();
+                    if ours {
+                        r.briefing = Some(text.to_string());
+                    }
+                    ours
+                };
+                // The orientation's answer is the briefing, saved when its
+                // turn completes; any other final answer is a research row.
+                if !briefing {
+                    record(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool", text, &sink, "research");
+                }
             }
             // A research turn — a voice hand-off or a typed question (slice
             // 1b E): shown while it runs, and bounded.
             "turn/started" => {
                 if let Some(turn_id) = p["turn"]["id"].as_str() {
-                    research_of(&research).active = Some(turn_id.to_string());
+                    let orienting = {
+                        let mut r = research_of(&research);
+                        r.active = Some(turn_id.to_string());
+                        let orienting = std::mem::take(&mut r.orienting);
+                        if orienting {
+                            r.orientation_turn = Some(turn_id.to_string());
+                        }
+                        orienting
+                    };
+                    let kind = if orienting { "orienting" } else { "researching" };
                     if live {
-                        emit(&sink, &session_id, run_id, None, "researching", None, Some("started".into()));
+                        emit(&sink, &session_id, run_id, None, kind, None, Some("started".into()));
                     }
+                    // The orientation has its own, longer bound (slice 1b F1).
+                    let bound = if orienting { registry.orient_bound } else { registry.research_bound };
                     tokio::spawn(research_deadline(Arc::clone(&registry), Arc::clone(&slot), session_id.clone(), run_id,
-                        turn_id.to_string(), Arc::clone(&research), Arc::clone(&sink)));
+                        turn_id.to_string(), bound, Arc::clone(&research), Arc::clone(&sink)));
                 }
             }
             "turn/completed" => {
-                let ended = {
-                    let mut current = research_of(&research);
-                    let ours = current.active.is_some() && current.active.as_deref() == p["turn"]["id"].as_str();
+                let turn_id = p["turn"]["id"].as_str();
+                let (ended, briefing) = {
+                    let mut r = research_of(&research);
+                    let ours = r.active.is_some() && r.active.as_deref() == turn_id;
                     if ours {
-                        current.active = None;
+                        r.active = None;
                     }
-                    ours
+                    // The orientation ended: complete with its briefing, or
+                    // partial without one (it was stopped, or failed).
+                    let briefing = if r.orientation_turn.is_some() && r.orientation_turn.as_deref() == turn_id {
+                        r.orientation_turn = None;
+                        let briefing = r.briefing.clone();
+                        r.orient = if briefing.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                            Orientation::Complete
+                        } else {
+                            Orientation::Partial
+                        };
+                        Some(briefing)
+                    } else {
+                        None
+                    };
+                    (ours, briefing)
                 };
+                if let Some(briefing) = &briefing {
+                    if let Some(text) = briefing.as_deref().filter(|b| !b.trim().is_empty()) {
+                        record(&registry, &slot, &session_id, run_id, None, meeting_no, "briefing", "orientation", text, &sink, "final");
+                    }
+                }
                 if ended && live {
-                    emit(&sink, &session_id, run_id, None, "researching", None, Some("finished".into()));
+                    let kind = if briefing.is_some() { "orienting" } else { "researching" };
+                    emit(&sink, &session_id, run_id, None, kind, None, Some("finished".into()));
                 }
             }
             "thread/realtime/error" => {
@@ -530,7 +615,13 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
     }
     let voice = conn.load(Ordering::Acquire);
     flush(&mut partial, voice);
-    research_of(&research).active = None;
+    {
+        let mut r = research_of(&research);
+        r.active = None;
+        if r.orient == Orientation::Running {
+            r.orient = Orientation::Partial;
+        }
+    }
     // The process is gone: a dead run must not be handed to the next Start
     // (EYES-2 37561221).
     {
@@ -584,8 +675,8 @@ const STOP_ROW: &str = "You stopped the voice here; the rest of its reply was si
 /// The research turn a deadline was armed for, if it still runs when the
 /// bound passes, is stopped ([`MeetingRegistry::stop_research`]).
 async fn research_deadline(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, session_id: String,
-                           run_id: u64, turn_id: String, research: ResearchSlot, sink: EventSink) {
-    tokio::time::sleep(registry.research_bound).await;
+                           run_id: u64, turn_id: String, bound: Duration, research: ResearchSlot, sink: EventSink) {
+    tokio::time::sleep(bound).await;
     if research_is(&research, &turn_id) {
         registry.stop_research(&slot, &session_id, run_id, &turn_id, &sink).await;
     }
@@ -617,6 +708,13 @@ async fn send_developer_note(client: &CodexClient, thread_id: &str, text: &'stat
 /// The transcript row of a research turn ended at its deadline, written once
 /// the end was SEEN (EYES-2 67b4d900).
 const RESEARCH_STOPPED_ROW: &str = "A lookup ran past its time limit and was ended; its result, if any, was not used.";
+
+/// The transcript row when the orientation could not even start.
+const ORIENT_FAILED_ROW: &str = "The meeting's orientation could not start; the meeting continues without a briefing.";
+
+/// The transcript row of an orientation ended at its bound.
+const ORIENT_STOPPED_ROW: &str = "The meeting's orientation ran past its time limit and was ended; the meeting \
+continues without a full briefing.";
 
 /// The transcript row when a research turn past its deadline could not be
 /// seen to end, so the meeting was ended instead.
@@ -798,8 +896,13 @@ impl MeetingRegistry {
         // still be on its way, and its history holds every row saved before.
         let gate = slot.lifecycle.lock().await;
         let (rows, _) = store::read_transcript(self.data_dir(), session_id, 400)?;
+        // This meeting's briefing (slice 1b F1), on every connection: a
+        // resumed call is a new voice and needs it again.
+        let briefing = prompts::briefing_items(rows.iter().rev()
+            .find(|r| r.role == "briefing" && r.meeting_no == run_id).map(|r| r.text.as_str()));
+        let briefing_chars: usize = briefing.iter().map(|i| i["text"].as_str().map_or(0, str::len)).sum();
         let rules_chars = prompts::developer_item(&facts)["text"].as_str().map_or(0, str::len);
-        let history = prompts::history(&rows, rules_chars);
+        let history = prompts::history(&rows, rules_chars + briefing_chars);
         let (client, thread_id, params, rx, conn, closed) = {
             let mut inner = slot.inner.lock().await;
             let run = inner.run.as_mut().filter(|r| r.run_id == run_id && r.owner == attempt)
@@ -812,7 +915,7 @@ impl MeetingRegistry {
             // The voice states the researcher's real reach (689f7195).
             let mut facts = facts.clone();
             (facts.repo_readable, facts.cl_readable) = run.sources;
-            let params = realtime_start_params(&thread_id, &facts, offer_sdp, &history)?;
+            let params = realtime_start_params(&thread_id, &facts, offer_sdp, &briefing, &history)?;
             let (tx, rx) = oneshot::channel();
             let conn = run.conn.fetch_add(1, Ordering::AcqRel) + 1;
             *run.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn, tx));
@@ -943,6 +1046,74 @@ impl MeetingRegistry {
         Ok(())
     }
 
+    /// Orient the meeting's researcher (slice 1b F1; the user, 2026-11-03
+    /// 00:45Z: "It should be oriented on meeting start"): once per meeting,
+    /// before the voice connects. A new meeting starts the fixed
+    /// [`prompts::ORIENT_PROMPT`] as the first turn on its thread — the
+    /// researcher keeps what it read for the rest of the meeting, and its
+    /// answer becomes the briefing every voice connection is given. A resumed
+    /// meeting returns at once, or waits for an orientation still running.
+    /// The wait is bounded by the orientation's own deadline (the pump stops
+    /// it at [`MeetingRegistry::orient_bound`] like any research turn, by an
+    /// observed end); an End or a dead process ends the wait with an error.
+    pub async fn orient_run(&self, session_id: &str, run_id: u64, attempt: &str, sink: &EventSink) -> Result<OrientView> {
+        let slot = self.slot(session_id)?;
+        let research = {
+            let _gate = slot.lifecycle.lock().await;
+            let (client, thread_id, research, meeting_no) = {
+                let inner = slot.inner.lock().await;
+                let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                    .context("that meeting is no longer running")?;
+                ensure!(!run.paused, "the meeting is paused; resume it first");
+                ensure!(matches!(run.phase, RunPhase::Ready | RunPhase::Live), "the meeting is {:?}, not ready to orient", run.phase);
+                (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
+                 Arc::clone(&run.research), run.meeting_no)
+            };
+            let start = {
+                let mut r = research_of(&research);
+                let start = r.orient == Orientation::NotStarted;
+                if start {
+                    r.orient = Orientation::Running;
+                    r.orienting = true;
+                }
+                start
+            };
+            if start {
+                let input = json!([{"type": "text", "text": prompts::ORIENT_PROMPT}]);
+                let sent = tokio::time::timeout(TYPED_BOUND, client.request("turn/start", json!({"threadId": thread_id, "input": input}))).await;
+                if matches!(sent, Ok(Ok(_))) {
+                    tracing::info!(target: "meeting", session_id, run_id, "orientation started");
+                } else {
+                    {
+                        let mut r = research_of(&research);
+                        r.orienting = false;
+                        r.orient = Orientation::Partial;
+                    }
+                    tracing::warn!(target: "meeting", session_id, run_id, "the orientation could not be started");
+                    record(self, &slot, session_id, run_id, None, meeting_no, "system", "host", ORIENT_FAILED_ROW, sink, "error");
+                }
+            }
+            research
+        };
+        let limit = tokio::time::Instant::now() + self.orient_bound + self.research_stop_wait + STOP_NOTE_BOUND * 2;
+        loop {
+            {
+                let r = research_of(&research);
+                if matches!(r.orient, Orientation::Complete | Orientation::Partial) {
+                    return Ok(OrientView { status: r.orient, checks: r.orient_checks,
+                        briefing_chars: r.briefing.as_deref().map_or(0, |b| b.chars().count()) as u32 });
+                }
+            }
+            let alive = slot.inner.lock().await.run.as_ref().is_some_and(|r| r.run_id == run_id);
+            ensure!(alive, "the meeting ended while it was orienting");
+            if tokio::time::Instant::now() >= limit {
+                let r = research_of(&research);
+                return Ok(OrientView { status: Orientation::Partial, checks: r.orient_checks, briefing_chars: 0 });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// A research turn ran past [`MeetingRegistry::research_bound`] (slice 1b
     /// E2; EYES-2 7dcc0029, 67b4d900). Through the lifecycle gate, like Stop,
     /// and so serialized with typed questions:
@@ -967,7 +1138,11 @@ impl MeetingRegistry {
             (run.phase == RunPhase::Live, run.client.clone(), run.thread_id.clone(), run.meeting_no, Arc::clone(&run.research))
         };
         let (Some(client), Some(thread_id)) = (client, thread_id) else { return };
-        research_of(&research).stopping = Some(turn_id.to_string());
+        let orientation = {
+            let mut r = research_of(&research);
+            r.stopping = Some(turn_id.to_string());
+            r.orientation_turn.as_deref() == Some(turn_id)
+        };
         tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; ending it");
         let unstopped = |why: &'static str| async move {
             record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_UNSTOPPED_ROW, sink, "error");
@@ -994,7 +1169,8 @@ impl MeetingRegistry {
                 return unstopped("a lookup past its time limit was not seen to end").await;
             }
         }
-        record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_STOPPED_ROW, sink, "error");
+        let row = if orientation { ORIENT_STOPPED_ROW } else { RESEARCH_STOPPED_ROW };
+        record(self, slot, session_id, run_id, None, meeting_no, "system", "host", row, sink, "error");
         let mut r = research_of(&research);
         if r.stopping.as_deref() == Some(turn_id) {
             r.stopping = None;
@@ -1523,6 +1699,8 @@ mod tests {
         steer_reply: Arc<std::sync::atomic::AtomicU8>,
         /// How `turn/interrupt` is answered, as `start_reply`.
         interrupt_reply: Arc<std::sync::atomic::AtomicU8>,
+        /// How `turn/start` is answered, as `start_reply`.
+        turn_start_reply: Arc<std::sync::atomic::AtomicU8>,
         /// Whether an interrupt is followed by its turn's `turn/completed`.
         complete_on_interrupt: Arc<std::sync::atomic::AtomicBool>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -1557,6 +1735,7 @@ mod tests {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let steer_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let interrupt_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let turn_start_reply = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let complete_on_interrupt = flag();
         let close_on_stop = flag();
         close_on_stop.store(true, Ordering::Release);
@@ -1576,6 +1755,7 @@ mod tests {
             let (note_calls, current_call) = (Arc::clone(&note_calls), Arc::clone(&current_call));
             let (calls, steer_reply) = (Arc::clone(&calls), Arc::clone(&steer_reply));
             let (interrupt_reply, complete_on_interrupt) = (Arc::clone(&interrupt_reply), Arc::clone(&complete_on_interrupt));
+            let turn_start_reply = Arc::clone(&turn_start_reply);
             tokio::spawn(async move {
                 let (far_read, mut far_write) = tokio::io::split(far);
                 let mut lines = BufReader::new(far_read).lines();
@@ -1613,6 +1793,7 @@ mod tests {
                                 "thread/realtime/appendText" => append_reply.load(Ordering::Acquire),
                                 "turn/steer" => steer_reply.load(Ordering::Acquire),
                                 "turn/interrupt" => interrupt_reply.load(Ordering::Acquire),
+                                "turn/start" => turn_start_reply.load(Ordering::Acquire),
                                 _ => 0,
                             };
                             if let (Some(id), true) = (q.get("id"), mode != 2) {
@@ -1654,7 +1835,7 @@ mod tests {
         (Spawned { client: Arc::new(client), incoming, thread_id: "t".into(), stop },
          FakeServer { inject, requests, close_on_stop, answer_start, start_reply, last_rules, last_items, last_append,
                       append_reply, hold_append, append_release, note_calls, calls, steer_reply, interrupt_reply,
-                      complete_on_interrupt, stopped })
+                      turn_start_reply, complete_on_interrupt, stopped })
     }
 
     async fn live(reg: &Arc<MeetingRegistry>, session: &str, attempt: &str, sink: EventSink) -> (StartedView, FakeServer, ConnectView) {
@@ -2303,6 +2484,118 @@ mod tests {
         assert!(!text.contains(crate::meeting::diag::tests::SECRET) && !text.contains(crate::meeting::diag::tests::PRIVATE), "{text}");
     }
 
+    /// A started (not yet connected) meeting on the scripted app-server.
+    async fn started(reg: &Arc<MeetingRegistry>, attempt: &str, sink: EventSink) -> (StartedView, FakeServer) {
+        let (spawned, server) = fake_server();
+        reg.claim_start("s-1", attempt).unwrap();
+        let started = reg.start_with("s-1", "m1", attempt, sink, async move { Ok(spawned) }).await.unwrap();
+        (started, server)
+    }
+
+    /// Slice 1b F1 (the user, 00:45Z: "It should be oriented on meeting
+    /// start"): a new meeting's first turn is the fixed orientation prompt;
+    /// its sources show as checks, its answer becomes the briefing — not a
+    /// research row — and its own bound is not the lookup bound. Every voice
+    /// connection, the first and a resumed one, is given the briefing as one
+    /// prefixed reference item; a second orient, and a Resume, start nothing.
+    #[tokio::test]
+    async fn a_new_meeting_orients_once_and_every_connection_gets_its_briefing() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf())
+            .with_research_bound(Duration::from_millis(150)).with_orient_bound(Duration::from_secs(10)));
+        let (seen, sink) = sink();
+        let (a, server) = started(&reg, "attempt-a1", sink.clone()).await;
+        let orient = {
+            let (reg, sink) = (Arc::clone(&reg), sink.clone());
+            tokio::spawn(async move { reg.orient_run("s-1", a.run_id, "attempt-a1", &sink).await })
+        };
+        until("the orientation turn", || server.requests("turn/start") == 1).await;
+        assert_eq!(calls_of(&server, "turn/start")[0]["input"][0]["text"], prompts::ORIENT_PROMPT);
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "orient-1"}}));
+        until("orienting shown", || seen.lock().unwrap().iter().any(|e| e.kind == "orienting" && e.text.as_deref() == Some("started"))).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(server.requests("turn/interrupt"), 0, "the lookup bound does not cut an orientation");
+        server.notify("item/started", json!({"threadId": "t", "turnId": "orient-1",
+            "item": {"type": "dynamicToolCall", "tool": "cl_read", "arguments": {"path": "map.md"}}}));
+        server.notify("item/completed", json!({"threadId": "t", "turnId": "orient-1",
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": "The project is demo; today it fixes the guard scan."}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "orient-1"}}));
+        let view = orient.await.unwrap().unwrap();
+        assert_eq!((view.status, view.checks), (Orientation::Complete, 1));
+        let rows = store::read_transcript(dir.path(), "s-1", 50).unwrap().0;
+        let briefing: Vec<_> = rows.iter().filter(|r| r.role == "briefing").collect();
+        assert_eq!(briefing.len(), 1);
+        assert_eq!((briefing[0].source.as_str(), briefing[0].text.as_str()), ("orientation", "The project is demo; today it fixes the guard scan."));
+        assert!(rows.iter().all(|r| r.role != "research"), "the briefing is not a research row");
+        assert!(rows.iter().any(|r| r.role == "check" && r.text.contains("cl_read")), "the sources it read show");
+
+        reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0 offer", facts()).await.unwrap();
+        let items = opening_items(&server);
+        assert_eq!(items[1], ("developer".to_string(), prompts::BRIEFING_OPENING.to_string()), "{items:?}");
+        assert_eq!(items[2], ("user".to_string(), "[BACKEND BRIEFING] The project is demo; today it fixes the guard scan.".to_string()));
+        assert!(items.iter().filter(|(role, _)| role == "developer").all(|(_, t)| !t.contains("guard scan")), "never developer text");
+        assert_eq!(reg.orient_run("s-1", a.run_id, "attempt-a1", &sink).await.unwrap().status, Orientation::Complete);
+        assert_eq!(server.requests("turn/start"), 1, "oriented once");
+
+        let paused = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        reg.resume_run("s-1", a.run_id, paused.epoch.unwrap(), "attempt-b1").await.unwrap();
+        assert_eq!(reg.orient_run("s-1", a.run_id, "attempt-b1", &sink).await.unwrap().status, Orientation::Complete);
+        assert_eq!(server.requests("turn/start"), 1, "a Resume does not re-orient");
+        reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
+        let resumed = opening_items(&server);
+        assert!(resumed.iter().any(|(role, t)| role == "user" && t.starts_with(prompts::BRIEFING_PREFIX)), "{resumed:?}");
+    }
+
+    /// Slice 1b F1: an orientation past its own bound is ended like any
+    /// lookup — only by its observed end — and the meeting goes on, partly
+    /// oriented, with a row that says so and no briefing; one that cannot
+    /// start is partial at once; an End while it runs ends the wait.
+    #[tokio::test]
+    async fn an_orientation_that_overruns_fails_or_is_ended_is_reported_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()).with_orient_bound(Duration::from_millis(300)));
+        let (_seen, sink) = sink();
+        let (a, server) = started(&reg, "attempt-a1", sink.clone()).await;
+        server.complete_on_interrupt.store(true, Ordering::Release);
+        let orient = {
+            let (reg, sink) = (Arc::clone(&reg), sink.clone());
+            tokio::spawn(async move { reg.orient_run("s-1", a.run_id, "attempt-a1", &sink).await })
+        };
+        until("the orientation turn", || server.requests("turn/start") == 1).await;
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "orient-1"}}));
+        let view = tokio::time::timeout(Duration::from_secs(5), orient).await.expect("bounded").unwrap().unwrap();
+        assert_eq!(view.status, Orientation::Partial);
+        assert_eq!(server.requests("turn/interrupt"), 1);
+        let rows = row_texts(dir.path()).await;
+        assert!(rows.iter().any(|t| t == ORIENT_STOPPED_ROW), "{rows:?}");
+        reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0 offer", facts()).await.unwrap();
+        assert!(opening_items(&server).iter().all(|(_, t)| t != prompts::BRIEFING_OPENING), "no briefing to give");
+
+        // One that cannot start.
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (b, server) = started(&reg, "attempt-b1", sink.clone()).await;
+        server.turn_start_reply.store(1, Ordering::Release);
+        assert_eq!(reg.orient_run("s-1", b.run_id, "attempt-b1", &sink).await.unwrap().status, Orientation::Partial);
+        assert!(row_texts(dir.path()).await.iter().any(|t| t == ORIENT_FAILED_ROW));
+
+        // An End while it runs.
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (c, server) = started(&reg, "attempt-c1", sink.clone()).await;
+        let orient = {
+            let (reg, sink) = (Arc::clone(&reg), sink.clone());
+            tokio::spawn(async move { reg.orient_run("s-1", c.run_id, "attempt-c1", &sink).await })
+        };
+        until("the orientation turn", || server.requests("turn/start") == 1).await;
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "orient-1"}}));
+        reg.end_run("s-1", Some(c.run_id), "attempt-c1").await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), orient).await.expect("the wait ends").unwrap();
+        assert!(ended.is_err() || ended.unwrap().status == Orientation::Partial);
+        assert!(server.stopped.load(Ordering::Acquire));
+    }
+
     #[test]
     fn the_command_keeps_realtime_and_removes_everything_that_executes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2326,7 +2619,7 @@ mod tests {
     /// EYES-2 1012df80 and the probe's §8 lesson, pinned on the request.
     #[test]
     fn the_realtime_start_sends_no_startup_context_and_carries_the_rules_as_a_developer_item() {
-        let p = realtime_start_params("t-1", &facts(), "v=0", &prompts::history(&[], 0)).unwrap();
+        let p = realtime_start_params("t-1", &facts(), "v=0", &[], &prompts::history(&[], 0)).unwrap();
         assert_eq!(p["includeStartupContext"], false);
         assert_eq!(p["version"], "v3");
         assert_eq!(p["model"], VOICE_MODEL);

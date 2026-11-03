@@ -43,7 +43,14 @@ the researcher, whose cited answer appears in the transcript and is read out by 
 dialog shows "researching… N s" only while a lookup really runs; one that runs past two minutes is
 ended — the voice is told first to say it could not check, its late result is not used, and the
 transcript says so once the end is seen; a lookup that cannot be seen to end ends the meeting (the
-transcript and the work hold are kept). While a lookup is being ended, a typed question waits. A document name
+transcript and the work hold are kept). While a lookup is being ended, a typed question waits. (Its late research items stay out of the
+transcript; speech Codex already handed to the voice is not mechanically suppressed.) **A meeting now
+prepares before it talks**: Start shows "Orienting… N s" while the researcher reads the session, its
+project's Context Library and code — the sources it reads appear in the transcript — and writes a
+briefing the voice is given on every connection, Resume included (a Resume does not prepare again).
+The researcher answers briefly by default and explains in depth when asked (purpose, how it works, an
+example, what went wrong, the decision), and looks in the Context Library and code for how things
+work. Long Context Library and repository files are now readable and searchable to the end. A document name
 that does not quite match is answered with the closest names. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an

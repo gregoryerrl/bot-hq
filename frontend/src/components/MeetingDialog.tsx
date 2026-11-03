@@ -52,7 +52,14 @@ interface MeetingEvent {
   text: string | null;
 }
 
-type Status = "idle" | "starting" | "connecting" | "live" | "ending" | "error";
+type Status = "idle" | "starting" | "orienting" | "connecting" | "live" | "ending" | "error";
+
+/** The answer of `meeting_orient` (slice 1b F1). */
+interface OrientView {
+  status: "not_started" | "running" | "complete" | "partial";
+  checks: number;
+  briefing_chars: number;
+}
 
 /** One Start request of this dialog. The backend ties the run to `id`: only
  *  this request may connect, type to or end it, a newer request stops it, and
@@ -123,6 +130,7 @@ const ROLE_LABEL: Record<string, string> = {
   assistant: "Meeting",
   check: "Checking",
   research: "Found",
+  briefing: "Briefing",
   system: "bot-hq",
 };
 
@@ -162,6 +170,16 @@ export function MeetingDialog({
   // When the researcher's current turn started (slice 1b E2): shown while a
   // lookup really runs, so a voice that only SAYS it is checking shows none.
   const [researchSince, setResearchSince] = useState<number | null>(null);
+  // When this request's orientation began, and what came of it (slice 1b F1).
+  const [orientSince, setOrientSince] = useState<number | null>(null);
+  const [orientNote, setOrientNote] = useState<string | null>(null);
+  // A second's tick while orienting, so its counter moves.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (status !== "orienting") return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [status]);
   const [text, setText] = useState("");
   // The request this view is showing, or null. Every continuation compares
   // its own request object with it after each await — never a bare run
@@ -242,6 +260,7 @@ export function MeetingDialog({
     setPartial({});
     setChecking(false);
     setResearchSince(null);
+    setOrientSince(null);
     setStatus("idle");
     if (a) {
       // Even before the Start answered: the backend withdraws the request,
@@ -293,6 +312,7 @@ export function MeetingDialog({
     const ctx = newAudioContext();
     setStatus("starting");
     setRestored(null);
+    setOrientNote(null);
     const a: Attempt = { sessionId, id: newAttemptId(), runId: null, conn: null, left: null, windowStart: null };
     // A Resume knows its meeting already: closing the dialog while it is
     // pending pauses (never ends) that meeting.
@@ -326,6 +346,21 @@ export function MeetingDialog({
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId: a.sessionId }] });
+      // Orient before any microphone (slice 1b F1): a new meeting reads the
+      // session and its project first; a resumed one returns at once.
+      setStatus("orienting");
+      setOrientSince(Date.now());
+      const oriented = await invoke<OrientView>("meeting_orient", { sessionId: a.sessionId, runId: a.runId, attempt: a.id });
+      if (!mine()) {
+        closeContext(ctx);
+        return;
+      }
+      setOrientSince(null);
+      if (oriented.status !== "complete") {
+        setOrientNote(
+          "The meeting's preparation is incomplete, so it continues with only what it found. End the meeting and start again to retry.",
+        );
+      }
       link = await openLink(audio, ctx);
       if (!mine()) {
         closeLink(link, null);
@@ -500,7 +535,7 @@ export function MeetingDialog({
   // A meeting this session still has (paused, or its call closed) can be
   // resumed instead of starting a new one (slice 1b B3).
   const resumable = view?.run_id != null && view.epoch != null && view.phase != null && view.phase !== "starting";
-  const busy = status === "starting" || status === "connecting";
+  const busy = status === "starting" || status === "orienting" || status === "connecting";
   const noModels = models !== undefined && models.length === 0;
 
   return (
@@ -544,7 +579,9 @@ export function MeetingDialog({
             {busy
               ? status === "starting"
                 ? "Starting…"
-                : "Connecting…"
+                : status === "orienting"
+                  ? `Orienting… ${orientSince === null ? 0 : Math.max(0, Math.round((Date.now() - orientSince) / 1000))} s`
+                  : "Connecting…"
               : live
                 ? silenced
                   ? "Live · silenced until you speak or type"
@@ -597,6 +634,13 @@ export function MeetingDialog({
           </p>
         )}
         {micNote && <p className="font-code-sm text-code-sm text-warning">{micNote}</p>}
+        {status === "orienting" && (
+          <p className="font-code-sm text-code-sm text-muted">
+            Preparing: the meeting reads this session and its project before it talks, as agents do at the start of a
+            session. What it reads shows below.
+          </p>
+        )}
+        {orientNote && <p className="font-code-sm text-code-sm text-warning">{orientNote}</p>}
         {restored && <p className="font-code-sm text-code-sm text-muted">{restored}</p>}
         {live && (
           <p aria-label="Microphone diagnostics" className="break-words font-code-sm text-code-sm text-muted">

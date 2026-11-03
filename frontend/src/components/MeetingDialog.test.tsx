@@ -90,6 +90,7 @@ interface PendingStart {
 
 interface BackendOpts {
   connect?: () => Promise<unknown>;
+  orient?: () => Promise<unknown>;
   start?: (args: Args) => Promise<unknown>;
   /** The run meeting_get reports (a paused meeting to resume). */
   view?: { run_id: number; phase: string; epoch: number; model_id?: string };
@@ -119,6 +120,8 @@ function backend(opts: BackendOpts = {}) {
         return Promise.resolve({ run_id: opts.view?.run_id ?? 2, meeting_no: opts.view?.run_id ?? 2 });
       case "meeting_connect":
         return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1, restored: 0, shortened: 0 });
+      case "meeting_orient":
+        return opts.orient ? opts.orient() : Promise.resolve({ status: "complete", checks: 4, briefing_chars: 900 });
       default:
         return Promise.resolve(null);
     }
@@ -579,6 +582,46 @@ describe("MeetingDialog", () => {
     } finally {
       FakePC.prototype.createOffer = async () => ({ type: "offer", sdp: "v=0 offer" });
     }
+  });
+
+  // Slice 1b F1 (the user, 00:45Z): a meeting orients before the microphone
+  // opens or the voice connects, visibly; a Resume orients too (the backend
+  // returns at once); an End while it orients opens nothing.
+  it("orients before it opens the microphone, and says when preparation is incomplete", async () => {
+    let finish: (v: unknown) => void = () => {};
+    backend({ orient: () => new Promise((r) => (finish = r)) });
+    render(dialog("s1"));
+    await clickStart();
+    expect(await screen.findByText(/^Orienting… \d+ s$/)).toBeInTheDocument();
+    const attempt = callsOf("meeting_start")[0].attempt;
+    await waitFor(() => expect(callsOf("meeting_orient")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
+    expect(getUserMedia()).not.toHaveBeenCalled();
+    expect(callsOf("meeting_connect")).toHaveLength(0);
+    await act(async () => finish({ status: "partial", checks: 2, briefing_chars: 0 }));
+    expect(await screen.findByText("Live")).toBeInTheDocument();
+    expect(getUserMedia()).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/preparation is incomplete/)).toBeInTheDocument();
+  });
+
+  it("an End while it orients opens no microphone and connects nothing", async () => {
+    let finish: (v: unknown) => void = () => {};
+    backend({ orient: () => new Promise((r) => (finish = r)) });
+    render(dialog("s1"));
+    await clickStart();
+    await screen.findByText(/^Orienting…/);
+    fireEvent.click(screen.getByRole("button", { name: "End meeting" }));
+    await act(async () => finish({ status: "complete", checks: 4, briefing_chars: 900 }));
+    expect(getUserMedia()).not.toHaveBeenCalled();
+    expect(callsOf("meeting_connect")).toHaveLength(0);
+  });
+
+  it("a resumed meeting asks for its orientation before it connects", async () => {
+    backend({ view: { run_id: 2, phase: "ready", epoch: 4 } });
+    render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await screen.findByText("Live");
+    const order = mockInvoke.mock.calls.map(([c]) => c).filter((c) => ["meeting_resume", "meeting_orient", "meeting_connect"].includes(c as string));
+    expect(order).toEqual(["meeting_resume", "meeting_orient", "meeting_connect"]);
   });
 
   // Slice 1b E2: the researcher's turn shows while it runs, from the

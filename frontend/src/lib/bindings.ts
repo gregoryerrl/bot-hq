@@ -558,6 +558,19 @@ async meetingEndPaused(sessionId: string, runId: number, epoch: number) : Promis
 }
 },
 /**
+ * Orient the meeting's researcher before the voice connects (slice 1b F1):
+ * a new meeting reads the session and its project first; a resumed one
+ * returns at once. The dialog shows "Orienting…" meanwhile.
+ */
+async meetingOrient(sessionId: string, runId: number, attempt: string) : Promise<Result<OrientView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_orient", { sessionId, runId, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The user pressed Stop: the dialog silenced the voice. The Stop is saved in
  * the transcript, then a live call's voice is told it was cut off; a note
  * the meeting does not take in time ends the meeting instead.
@@ -2384,6 +2397,27 @@ export type OpenSessionHalt = { session_id: string; declared_by: string; reason:
  * Set for a TEMPORARY halt: the instant the host wakes the declarer.
  */
 wake_at: string | null }
+/**
+ * The answer to `meeting_orient`.
+ */
+export type OrientView = { status: Orientation; 
+/**
+ * How many sources the researcher read while orienting.
+ */
+checks: number; briefing_chars: number }
+/**
+ * Where a meeting's orientation stands (slice 1b F1): it runs once per
+ * meeting, at Start, before the voice connects.
+ */
+export type Orientation = "not_started" | "running" | 
+/**
+ * The briefing was written.
+ */
+"complete" | 
+/**
+ * It ended without a briefing (stopped at its bound, or failed).
+ */
+"partial"
 /**
  * One row of the starvation-visibility chip (WS1c, 2026-08-27): how far
  * behind the ring's deliveries this participant is running. The session view

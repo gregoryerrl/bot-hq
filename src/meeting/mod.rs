@@ -88,7 +88,12 @@ pub const PAUSED_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 
 /// How long one research turn may run before it is stopped and the voice is
 /// told it could not check (slice 1b E2, EYES-2 7dcc0029).
-pub const RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+pub const RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long a meeting's orientation may run before it is stopped and the
+/// meeting continues with what it found (slice 1b F1; the user accepted 1–2
+/// minutes of preparation at Start).
+pub const ORIENT_BOUND: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// How long a stopped research turn has to be SEEN completing after its
 /// interrupt before the meeting is ended instead (EYES-2 67b4d900).
@@ -107,6 +112,8 @@ pub struct MeetingRegistry {
     pub(crate) research_bound: std::time::Duration,
     /// [`RESEARCH_STOP_WAIT`] (tests shorten it).
     pub(crate) research_stop_wait: std::time::Duration,
+    /// [`ORIENT_BOUND`] (tests shorten it).
+    pub(crate) orient_bound: std::time::Duration,
 }
 
 impl MeetingRegistry {
@@ -118,6 +125,7 @@ impl MeetingRegistry {
             idle: PAUSED_IDLE_LIMIT,
             research_bound: RESEARCH_BOUND,
             research_stop_wait: RESEARCH_STOP_WAIT,
+            orient_bound: ORIENT_BOUND,
         }
     }
 
@@ -136,6 +144,12 @@ impl MeetingRegistry {
     #[cfg(test)]
     pub(crate) fn with_research_bound(mut self, bound: std::time::Duration) -> Self {
         self.research_bound = bound;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_orient_bound(mut self, bound: std::time::Duration) -> Self {
+        self.orient_bound = bound;
         self
     }
 

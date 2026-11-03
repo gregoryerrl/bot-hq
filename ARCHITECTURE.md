@@ -2603,6 +2603,18 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   SEEN within `RESEARCH_STOP_WAIT`, counts; a refusal, silence or a bare
   acknowledgement ends the meeting instead. The row is written once the
   outcome is known.
+- **Orientation (slice 1b F).** `meeting_orient` (before any microphone or
+  connect) starts the fixed `ORIENT_PROMPT` as the meeting's first research
+  turn, once per meeting: the researcher keeps what it read on its thread,
+  the pump records its tool calls as Checking rows and its final answer as a
+  `briefing` row (not a research row), bounded by `ORIENT_BOUND` (240 s)
+  through the same observed-end stop. `connect_run` gives every voice
+  connection this meeting's briefing as ONE user-role `[BACKEND BRIEFING]`
+  item behind a fixed developer marker — never developer text — before the
+  history. `session_overview` maps the project's Context Library (top-level
+  files with index descriptions, folders with counts). `RepoReads` streams
+  files line by line (8 MiB per call), so text past any prefix is readable by
+  `start_line` and searchable.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end
