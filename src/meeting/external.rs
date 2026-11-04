@@ -184,6 +184,34 @@ pub fn line_window(text: &str, start: usize, count: usize, budget: usize) -> Val
     json!({"total_lines": lines.len(), "lines": out, "more_lines_after": last < lines.len()})
 }
 
+/// The widest part [`wrap_long_lines`] makes: under [`line_window`]'s clip,
+/// so prose wrapped by it is never cut.
+pub const WRAP_CHARS: usize = 800;
+
+/// Prose with every line longer than `width` characters split into parts of
+/// at most `width` — at the last space inside the part when there is one —
+/// so a paragraph that is one long line is readable to its end by
+/// `start_line` (EYES-2 0a20cd81). Code and diffs are not wrapped: their line
+/// numbers must stay the file's.
+pub fn wrap_long_lines(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / width.max(1));
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut rest = line;
+        while rest.chars().count() > width {
+            let cut = rest.char_indices().nth(width).map_or(rest.len(), |(b, _)| b);
+            let at = rest[..cut].rfind(' ').filter(|&k| k > 0).unwrap_or(cut);
+            out.push_str(rest[..at].trim_end());
+            out.push('\n');
+            rest = rest[at..].trim_start();
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 /// Clip a text field at `max` characters, saying so.
 pub fn clip_chars(text: &str, max: usize) -> String {
     let redacted = crate::policy::secret_scan::redact(text);
@@ -254,6 +282,24 @@ mod tests {
         }).await.unwrap_err();
         assert!(format!("{err:#}").contains("meeting ended"), "{err:#}");
         assert!(unless_ended(&ended, async { Ok(()) }).await.is_err(), "nothing starts after the end");
+    }
+
+    /// EYES-2 0a20cd81: a paragraph on one long line is wrapped, not cut —
+    /// every word is on some line a window can reach.
+    #[test]
+    fn a_long_paragraph_is_wrapped_to_its_end() {
+        let words: Vec<String> = (1..=600).map(|i| format!("w{i}")).collect();
+        let paragraph = words.join(" ");
+        let wrapped = wrap_long_lines(&format!("title\n{paragraph}\nend"), WRAP_CHARS);
+        assert!(wrapped.lines().all(|l| l.chars().count() <= WRAP_CHARS));
+        assert_eq!(wrapped.split_whitespace().collect::<Vec<_>>().len(), 602, "no word lost or split");
+        assert!(wrapped.ends_with("w600\nend"));
+        let w = line_window(&wrapped, 1, 400, 100_000);
+        assert!(!w.to_string().contains("[line cut]"));
+        let unbroken = "x".repeat(2000);
+        assert_eq!(wrap_long_lines(&unbroken, WRAP_CHARS).lines().map(str::len).collect::<Vec<_>>(), vec![800, 800, 400]);
+        let multibyte = "é".repeat(900);
+        assert_eq!(wrap_long_lines(&multibyte, WRAP_CHARS).lines().count(), 2);
     }
 
     #[test]
