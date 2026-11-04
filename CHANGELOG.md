@@ -58,15 +58,23 @@ drafts them from this meeting's transcript (decisions, ideas, open questions), t
 draft editable with where it will go, and only your **Save to this session** writes it, exactly as
 shown, as the session document `meeting-<n>-notes`. A save never buries someone else's later edit of
 that document: it is refused until a fresh draft is made over it. A document name
-that does not quite match is answered with the closest names. A paused meeting's research model is
+that does not quite match is answered with the closest names. **The meeting can now dig past the
+session**: ask about an issue or pull request and its researcher reads it on GitHub (the project
+repository's own, through your `gh` login) with its comments, reviews, inline review comments, the
+changes under review and CI checks; ask why code is the way it is and it reads the git history; ask
+about outside documentation and it searches the web and opens the page it relies on. Everything is
+read-only; changes to credential files are never shown, even in a diff or a commit; local and
+private network addresses are never opened; a partial list or comment thread is said to be partial;
+every answer carries its link and when it was read. Web searches and pages are not written to the
+bot-hq log. A search that is cut off part way now always closes its hidden window, and the next search
+never reads the previous one's page; no search writes its query to the bot-hq log. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under
 `.local/meetings/`, not the database.
 
 Deferred (owed, not cancelled): sending a confirmed decision to the work
-session, a meeting draft document and the project CL recap, GitHub/Discord
-reads, a Claude researcher, on-Mac speech, Windows/Linux audio, and the
+session, the project CL recap, Discord reads and CI job logs, a Claude researcher, on-Mac speech, Windows/Linux audio, and the
 `com.apple.security.device.audio-input` entitlement a signed, hardened dmg
 needs before its microphone works.
 

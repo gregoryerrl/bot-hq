@@ -130,9 +130,9 @@ pub async fn meeting_get(core: tauri::State<'_, Arc<CoreAppState>>, session_id: 
 /// The researcher's reach for this session: its repository and its project's
 /// Context Library, each refusing credential-class paths (and, for the CL,
 /// the files hidden from agents).
-async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::meeting::tools::ToolContext, AppError> {
+async fn tool_context(core: &CoreAppState, app: &tauri::AppHandle, session_id: &str) -> Result<crate::meeting::tools::ToolContext, AppError> {
     use crate::agents::helper_reads::RepoReads;
-    use crate::meeting::tools;
+    use crate::meeting::{github, history, tools, web};
     let session = core.storage.get_session(session_id).await.map_err(|e| AppError::DbError(format!("{e:#}")))?
         .ok_or_else(|| AppError::NotFound(format!("session {session_id}")))?;
     let repo = session.working_repo_path.as_deref()
@@ -156,6 +156,33 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         }
         None => None,
     };
+    // Slice 1b H: the repository's history and its GitHub repository (the
+    // host resolves which, from `origin`), and the web — the app's search and
+    // the public page reader.
+    let repo_dir = session.working_repo_path.as_deref().map(std::path::Path::new).filter(|p| p.is_dir());
+    let github = match repo_dir {
+        Some(dir) => github::resolve(dir).await,
+        None => None,
+    };
+    let history = match repo_dir {
+        Some(dir) if history::is_work_tree(dir).await => Some(history::History {
+            repo: dir.to_path_buf(),
+            web: github.as_ref().map(|g| format!("https://github.com/{}", g.slug())),
+        }),
+        _ => None,
+    };
+    let search_app = app.clone();
+    let search: web::SearchFn = Arc::new(move |query, limit| {
+        let app = search_app.clone();
+        Box::pin(async move { crate::signaling::web_search::run_search(app, &query, Some(limit), None).await })
+    });
+    let web = match web::Fetcher::public() {
+        Ok(fetcher) => Some(web::WebTools::new(Some(search), fetcher)),
+        Err(e) => {
+            tracing::warn!(target: "meeting", session_id, error = %e, "the meeting's web reader could not be built");
+            None
+        }
+    };
     Ok(tools::ToolContext {
         session_id: session_id.to_string(),
         storage: core.storage.clone(),
@@ -166,6 +193,10 @@ async fn tool_context(core: &CoreAppState, session_id: &str) -> Result<crate::me
         project,
         notes_lock: core.meetings.notes_lock(session_id).map_err(|e| AppError::Validation(format!("{e:#}")))?,
         meeting_no: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        history,
+        github,
+        web,
+        ended: tokio::sync::watch::Sender::new(false),
     })
 }
 
@@ -202,7 +233,7 @@ pub async fn meeting_start(
     }
     let home = model.claude_config_dir.clone().filter(|d| !d.trim().is_empty())
         .ok_or_else(|| AppError::Validation("that Codex model row has no Codex home".into()))?;
-    let ctx = tool_context(&core, &session_id).await?;
+    let ctx = tool_context(&core, &app, &session_id).await?;
     let req = crate::meeting::runtime::StartRequest {
         session_id: session_id.clone(),
         codex_bin: "codex".into(),
@@ -242,8 +273,7 @@ async fn machine_facts(core: &CoreAppState, session_id: &str) -> Result<crate::m
         earlier_meetings: current.saturating_sub(1),
         latest_meeting_at,
         // Set by `connect_run` from the run's actual research tools.
-        repo_readable: false,
-        cl_readable: false,
+        reach: crate::meeting::tools::Reach::default(),
     })
 }
 

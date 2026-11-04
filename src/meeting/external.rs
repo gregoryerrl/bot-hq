@@ -1,0 +1,215 @@
+//! What the meeting's external reads share (slice 1b H): a bounded child
+//! process, the meeting's end as a cancellation, a line window over long
+//! text, and metadata-only logging.
+//!
+//! **Logs carry no arguments.** A search query, a URL, an issue's text are
+//! meeting content; the general log gets the tool's name, how long it took,
+//! how many bytes came back and an outcome category — never what was asked
+//! or answered (EYES-2, the meeting's metadata-only boundary).
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
+
+/// A child's output, bounded.
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// The start of stderr (at most 4 KiB), for a refusal's reason.
+    pub stderr: String,
+    /// stdout passed the cap; the child was stopped there.
+    pub truncated: bool,
+}
+
+impl Output {
+    /// The first non-empty line of stderr, at most 300 characters, redacted.
+    pub fn reason(&self) -> String {
+        let line = self.stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no reason given");
+        let line: String = line.chars().take(300).collect();
+        crate::policy::secret_scan::redact(&line).into_owned()
+    }
+}
+
+/// Run `cmd` with no stdin, keeping at most `max_stdout` bytes of its stdout,
+/// within `limit`. The child is killed when it overruns the cap (after the
+/// cap is read), when the limit passes, and when this future is dropped.
+pub async fn run_bounded(mut cmd: tokio::process::Command, max_stdout: usize, limit: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = cmd.spawn().context("the command could not be started")?;
+    let mut stdout = child.stdout.take().context("no stdout")?;
+    let mut stderr = child.stderr.take().context("no stderr")?;
+    // stderr is drained to its end (a child blocked on a full pipe never
+    // exits); only its start is kept.
+    let errors = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let room = 4096usize.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+        kept
+    });
+    // The child and its stdout belong to this future: dropped with it at the
+    // limit (the child is killed), and closed before stderr is awaited.
+    let run = async move {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut truncated = false;
+        loop {
+            let n = stdout.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let room = max_stdout - out.len();
+            if n > room {
+                out.extend_from_slice(&buf[..room]);
+                truncated = true;
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        if truncated {
+            let _ = child.start_kill();
+        }
+        let status = child.wait().await?;
+        drop(stdout);
+        Ok::<_, anyhow::Error>((status, out, truncated))
+    };
+    match tokio::time::timeout(limit, run).await {
+        Ok(done) => {
+            let (status, stdout, truncated) = done?;
+            // A grandchild still holding stderr open cannot hold the answer.
+            let kept = tokio::time::timeout(Duration::from_secs(2), errors).await.ok().and_then(Result::ok).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&kept).into_owned();
+            Ok(Output { code: status.code(), stdout, stderr, truncated })
+        }
+        Err(_) => {
+            errors.abort();
+            bail!("it did not finish within {} seconds", limit.as_secs())
+        }
+    }
+}
+
+/// Run `fut` unless the meeting ends first (its process stopped): an
+/// external read then stops at once — a child killed on drop, a search window
+/// closed by its guard — and its answer can reach no later meeting.
+pub async fn unless_ended<T>(ended: &watch::Sender<bool>, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut rx = ended.subscribe();
+    if *rx.borrow() {
+        bail!("the meeting has ended");
+    }
+    tokio::select! {
+        out = fut => out,
+        _ = rx.wait_for(|ended| *ended) => bail!("the meeting ended before the read finished"),
+    }
+}
+
+/// Log one external read as metadata only.
+pub fn log_read(session_id: &str, tool: &str, started: Instant, bytes: usize, outcome: &'static str) {
+    tracing::info!(target: "meeting", session_id, tool, ms = started.elapsed().as_millis() as u64, bytes, outcome,
+        "external read");
+}
+
+/// The longest line a window returns.
+const MAX_LINE_CHARS: usize = 1000;
+
+/// A window of `text`'s lines: from `start` (1-based), at most `count` lines
+/// and `budget` bytes. Each line is clipped at [`MAX_LINE_CHARS`]. Says how
+/// many lines there are and whether more follow.
+pub fn line_window(text: &str, start: usize, count: usize, budget: usize) -> Value {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut used = 0;
+    let mut last = start.saturating_sub(1);
+    for (i, line) in lines.iter().enumerate().skip(start.saturating_sub(1)).take(count) {
+        let shown: String = if line.chars().count() > MAX_LINE_CHARS {
+            format!("{}… [line cut]", line.chars().take(MAX_LINE_CHARS).collect::<String>())
+        } else {
+            (*line).to_string()
+        };
+        used += shown.len() + 16;
+        if used > budget && !out.is_empty() {
+            break;
+        }
+        out.push(json!({"line": i + 1, "text": shown}));
+        last = i + 1;
+    }
+    json!({"total_lines": lines.len(), "lines": out, "more_lines_after": last < lines.len()})
+}
+
+/// Clip a text field at `max` characters, saying so.
+pub fn clip_chars(text: &str, max: usize) -> String {
+    let redacted = crate::policy::secret_scan::redact(text);
+    if redacted.chars().count() <= max {
+        return redacted.into_owned();
+    }
+    format!("{}… [cut at {max} characters]", redacted.chars().take(max).collect::<String>())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bounded_run_keeps_the_cap_and_stops_the_child() {
+        let mut cmd = crate::process::tokio_command("sh");
+        cmd.args(["-c", "yes abcdefgh | head -c 1000000; echo done >&2"]);
+        let out = run_bounded(cmd, 1000, Duration::from_secs(10)).await.unwrap();
+        assert!(out.truncated);
+        assert_eq!(out.stdout.len(), 1000);
+
+        let mut cmd = crate::process::tokio_command("sh");
+        cmd.args(["-c", "echo hello; echo 'oops: not found' >&2; exit 4"]);
+        let out = run_bounded(cmd, 1000, Duration::from_secs(10)).await.unwrap();
+        assert_eq!((out.code, out.truncated, out.stdout.as_slice()), (Some(4), false, b"hello\n".as_slice()));
+        assert_eq!(out.reason(), "oops: not found");
+    }
+
+    #[tokio::test]
+    async fn a_bounded_run_past_its_limit_is_refused() {
+        let mut cmd = crate::process::tokio_command("sleep");
+        cmd.arg("30");
+        let started = Instant::now();
+        let err = run_bounded(cmd, 1000, Duration::from_millis(300)).await.err().unwrap();
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_meetings_end_cancels_a_read() {
+        let (ended, _) = watch::channel(false);
+        let flag = ended.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.send_replace(true);
+        });
+        let err = unless_ended(&ended, async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        }).await.unwrap_err();
+        assert!(format!("{err:#}").contains("meeting ended"), "{err:#}");
+        assert!(unless_ended(&ended, async { Ok(()) }).await.is_err(), "nothing starts after the end");
+    }
+
+    #[test]
+    fn a_line_window_pages_and_says_what_follows() {
+        let text = (1..=10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let w = line_window(&text, 3, 4, 10_000);
+        assert_eq!(w["total_lines"], 10);
+        assert_eq!(w["lines"][0]["line"], 3);
+        assert_eq!(w["lines"].as_array().unwrap().len(), 4);
+        assert_eq!(w["more_lines_after"], true);
+        let w = line_window(&text, 9, 4, 10_000);
+        assert_eq!(w["more_lines_after"], false);
+        let long = "x".repeat(5000);
+        let w = line_window(&long, 1, 1, 10_000);
+        assert!(w["lines"][0]["text"].as_str().unwrap().ends_with("[line cut]"));
+    }
+}

@@ -152,6 +152,15 @@ pub fn answer_server_request(method: &str, params: &Value) -> ServerAnswer {
     }
 }
 
+/// The reply line to server request `id`.
+fn reply_line(id: &Value, answer: &ServerAnswer) -> String {
+    match answer {
+        ServerAnswer::Result(r) => json!({ "id": id, "result": r }),
+        ServerAnswer::Error { code, message } => json!({ "id": id, "error": { "code": code, "message": message } }),
+    }
+    .to_string()
+}
+
 impl CodexClient {
     /// Wire a client onto `reader` (the server's stdout) and `writer` (its
     /// stdin). Returns the client and the stream of everything the server
@@ -165,6 +174,29 @@ impl CodexClient {
     }
 
     pub fn start_with_handler<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start_inner(reader, writer, handler, false)
+    }
+
+    /// [`Self::start_with_handler`], but each server request the handler
+    /// takes is answered in its own task, so the reader keeps routing while
+    /// it runs (the meeting, slice 1b H). A tool that waits on the network
+    /// would otherwise hold back every response and notification behind it:
+    /// a typed question's `turn/steer`, the Stop note's `appendText`, the
+    /// observed end of a `turn/interrupt` — each bounded in seconds. Its
+    /// `Incoming::Answered` may then arrive after later notifications.
+    pub fn start_with_concurrent_handler<R, W>(reader: R, writer: W, handler: ServerRequestHandler) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start_inner(reader, writer, Some(handler), true)
+    }
+
+    fn start_inner<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>, concurrent: bool) -> (Self, mpsc::UnboundedReceiver<Incoming>)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -231,6 +263,19 @@ impl CodexClient {
                             let _ = tx.send(outcome);
                         }
                     }
+                    // A server request the handler answers in its own task.
+                    (Some(id), Some(method)) if concurrent && handler.is_some() => {
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        let handler = handler.clone().expect("checked");
+                        let (out, events) = (reader_out.clone(), in_tx.clone());
+                        tokio::spawn(async move {
+                            let (m, p) = (method.clone(), params.clone());
+                            let handled = tokio::task::spawn_blocking(move || handler(&m, &p)).await.ok().flatten();
+                            let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
+                            let _ = out.send(reply_line(&id, &answer)).await;
+                            let _ = events.send(Incoming::Answered(AnsweredRequest { method, params, answer }));
+                        });
+                    }
                     // A server request: answer it, then report it.
                     (Some(id), Some(method)) => {
                         let params = v.get("params").cloned().unwrap_or(Value::Null);
@@ -239,13 +284,7 @@ impl CodexClient {
                             tokio::task::spawn_blocking(move || handler(&method, &params)).await.ok().flatten()
                         } else { None };
                         let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
-                        let reply = match &answer {
-                            ServerAnswer::Result(r) => json!({ "id": id, "result": r }),
-                            ServerAnswer::Error { code, message } => {
-                                json!({ "id": id, "error": { "code": code, "message": message } })
-                            }
-                        };
-                        let _ = reader_out.send(reply.to_string()).await;
+                        let _ = reader_out.send(reply_line(&id, &answer)).await;
                         if in_tx.send(Incoming::Answered(AnsweredRequest { method, params, answer })).is_err() {
                             break;
                         }
@@ -430,6 +469,36 @@ mod tests {
         server.write(json!({"id": req["id"], "result": {"turnId": "t1"}})).await;
         let got = ask.await.unwrap().expect("answered despite 5000 undrained notifications");
         assert_eq!(got["turnId"], "t1");
+    }
+
+    /// Slice 1b H: with the concurrent handler, a tool call that takes its
+    /// time does not hold back the response to one of our own requests, nor
+    /// a notification; its own answer still goes out with its id.
+    #[tokio::test]
+    async fn a_slow_concurrent_handler_does_not_hold_back_a_response() {
+        let (client_side, server_side) = tokio::io::duplex(1 << 16);
+        let (c_read, c_write) = tokio::io::split(client_side);
+        let (s_read, s_write) = tokio::io::split(server_side);
+        let handler: ServerRequestHandler = Arc::new(|method, _| {
+            (method == "item/tool/call").then(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                ServerAnswer::Result(json!({"slow": true}))
+            })
+        });
+        let (mut client, mut incoming) = CodexClient::start_with_concurrent_handler(c_read, c_write, handler);
+        client.timeout = Duration::from_millis(800);
+        let mut server = FakeServer { lines: BufReader::new(s_read).lines(), writer: s_write };
+        server.write(json!({"id": 50, "method": "item/tool/call", "params": {"tool": "web_search"}})).await;
+        let ask = tokio::spawn(async move { client.request("turn/steer", json!({})).await });
+        let req = server.read().await;
+        assert_eq!(req["method"], "turn/steer");
+        server.write(json!({"method": "turn/started", "params": {"turn": {"id": "t2"}}})).await;
+        server.write(json!({"id": req["id"], "result": {"turnId": "t1"}})).await;
+        let got = ask.await.unwrap().expect("answered while the tool call was still running");
+        assert_eq!(got["turnId"], "t1");
+        assert!(matches!(incoming.recv().await.unwrap(), Incoming::Notification(n) if n.method == "turn/started"));
+        assert_eq!(server.read().await, json!({"id": 50, "result": {"slow": true}}));
+        assert!(matches!(incoming.recv().await.unwrap(), Incoming::Answered(a) if a.method == "item/tool/call"));
     }
 
     #[tokio::test]

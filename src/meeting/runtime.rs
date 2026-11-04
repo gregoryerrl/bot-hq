@@ -172,9 +172,10 @@ pub struct ActiveRun {
     /// Paused by its dialog (closed or left): no open connection, and only
     /// an explicit Resume (which transfers ownership) may connect it again.
     pub paused: bool,
-    /// Whether the researcher was given the repository and the project
-    /// Context Library tools: the voice is told its real reach (689f7195).
-    pub sources: (bool, bool),
+    /// What the researcher was given — the repository, its history, the
+    /// project Context Library, GitHub, the web: the voice is told its real
+    /// reach (689f7195).
+    pub sources: tools::Reach,
     pub phase: RunPhase,
     pub client: Option<Arc<CodexClient>>,
     pub thread_id: Option<String>,
@@ -263,7 +264,7 @@ pub struct OrientView {
 /// when its turn COMPLETED, it wrote a briefing, and it read — successfully —
 /// the session's records and every attached source (the Context Library,
 /// the code). Anything less is partial, with its gaps named.
-fn orient_view(r: &Research, sources: (bool, bool)) -> OrientView {
+fn orient_view(r: &Research, sources: tools::Reach) -> OrientView {
     let mut gaps = Vec::new();
     let briefing_chars = r.briefing.as_deref().map_or(0, |b| b.trim().chars().count()) as u32;
     if r.orient_turn_status.as_deref() != Some("completed") {
@@ -275,10 +276,10 @@ fn orient_view(r: &Research, sources: (bool, bool)) -> OrientView {
     if r.orient_read.session == 0 {
         gaps.push("nothing of this session was read".to_string());
     }
-    if sources.1 && r.orient_read.cl == 0 {
+    if sources.cl && r.orient_read.cl == 0 {
         gaps.push("no Context Library file was read".to_string());
     }
-    if sources.0 && r.orient_read.repo == 0 {
+    if sources.repo && r.orient_read.repo == 0 {
         gaps.push("no code was read".to_string());
     }
     let status = match r.orient {
@@ -307,7 +308,7 @@ fn research_stopping(research: &ResearchSlot, turn_id: Option<&str>) -> bool {
 impl ActiveRun {
     fn starting(run_id: u64, meeting_no: u64, owner: &str) -> Self {
         Self { run_id, meeting_no, owner: owner.to_string(), conn: Arc::new(AtomicU64::new(0)),
-            closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, sources: (false, false), phase: RunPhase::Starting,
+            closed: Arc::new(watch::Sender::new(0)), epoch: 0, paused: false, sources: tools::Reach::default(), phase: RunPhase::Starting,
             client: None, thread_id: None,
             sdp: Arc::new(std::sync::Mutex::new(None)), research: Arc::new(std::sync::Mutex::new(Research::default())), stop: None, pump: None }
     }
@@ -408,12 +409,15 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
     tokio::spawn(super::diag::count_stderr(stderr, req.session_id.clone()));
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     // The process task owns the child and its private catalog until it ends.
+    // Its end — stopped or exited — also stops the tools' external reads.
+    let tools_of_run = Arc::clone(&tool_ctx);
     tokio::spawn(async move {
         let _catalog = catalog;
         tokio::select! {
             _ = stop_rx => {}
             _ = child.wait() => {}
         }
+        tools_of_run.ended.send_replace(true);
         if let Some(pid) = pid {
             crate::process::kill_process_tree(pid);
             #[cfg(unix)]
@@ -425,7 +429,10 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
             crate::agents::spawn::CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
         }
     });
-    let (client, incoming) = CodexClient::start_with_handler(stdout, stdin, Some(handler(Arc::clone(&tool_ctx))));
+    // Tool calls are answered concurrently (slice 1b H): a lookup that waits
+    // on GitHub or the web must not hold back a typed question's steer, a
+    // Stop note's acknowledgment or an interrupted turn's end.
+    let (client, incoming) = CodexClient::start_with_concurrent_handler(stdout, stdin, handler(Arc::clone(&tool_ctx)));
     let client = Arc::new(client);
     let started = async {
         client.request("initialize", json!({
@@ -440,7 +447,7 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
         let thread = client.request("thread/start", json!({
             "model": req.model_name, "cwd": scratch, "approvalPolicy": "never", "sandbox": "read-only",
             "ephemeral": true, "developerInstructions": prompts::BACKEND_INSTRUCTIONS,
-            "dynamicTools": tools::tool_specs(tool_ctx.repo.is_some(), tool_ctx.cl.is_some()),
+            "dynamicTools": tools::tool_specs(tool_ctx.reach()),
             "config": {"mcp_servers": servers},
         })).await?;
         ensure!(thread["sandbox"]["type"] == "readOnly" && thread["approvalPolicy"] == "never",
@@ -864,7 +871,7 @@ impl MeetingRegistry {
     /// starts.
     pub async fn start_run(self: &Arc<Self>, req: StartRequest, attempt: &str, tool_ctx: tools::ToolContext, sink: EventSink) -> Result<StartedView> {
         let scratch = store::meeting_dir(self.data_dir(), &req.session_id)?.join("run");
-        let sources = (tool_ctx.repo.is_some(), tool_ctx.cl.is_some());
+        let sources = tool_ctx.reach();
         let origin = Arc::clone(&tool_ctx.meeting_no);
         let spawn = spawn_process(&req, &scratch, Arc::new(tool_ctx));
         let started = self.start_with(&req.session_id, &req.model_id, attempt, sink, spawn).await?;
@@ -991,7 +998,7 @@ impl MeetingRegistry {
             let thread_id = run.thread_id.clone().context("meeting thread missing")?;
             // The voice states the researcher's real reach (689f7195).
             let mut facts = facts.clone();
-            (facts.repo_readable, facts.cl_readable) = run.sources;
+            facts.reach = run.sources;
             let params = realtime_start_params(&thread_id, &facts, offer_sdp, &briefing, &history)?;
             let (tx, rx) = oneshot::channel();
             let conn = run.conn.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1546,7 +1553,7 @@ mod tests {
         prompts::MachineFacts {
             phase: None, work_held: false, hold_since: None, now: "2026-11-01T00:00:00Z".parse().unwrap(),
             participants: 2, documents: 0, earlier_meetings: 0, latest_meeting_at: None,
-            repo_readable: false, cl_readable: false,
+            reach: tools::Reach::default(),
         }
     }
 
@@ -2238,16 +2245,18 @@ mod tests {
         let (_seen, sink) = sink();
         let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink).await;
         let rules = server.last_rules.lock().unwrap().clone().unwrap();
-        assert!(rules.contains("project repository not attached; project Context Library not attached"), "{rules}");
+        assert!(rules.contains("project repository not attached; its git history not attached; project Context Library not attached; \
+the project's GitHub issues and pull requests not attached; the public web not available."), "{rules}");
         assert!(rules.contains("You cannot edit files"), "{rules}");
         let slot = reg.slot("s-1").unwrap();
-        slot.inner.lock().await.run.as_mut().unwrap().sources = (true, true);
+        slot.inner.lock().await.run.as_mut().unwrap().sources = tools::Reach { repo: true, cl: true, history: true, github: true, web: true };
         let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
         reg.claim_start("s-1", "attempt-b1").unwrap();
         reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await.unwrap();
         reg.connect_run("s-1", a.run_id, "attempt-b1", "v=0 offer", facts()).await.unwrap();
         let rules = server.last_rules.lock().unwrap().clone().unwrap();
-        assert!(rules.contains("project repository readable; project Context Library readable"), "{rules}");
+        assert!(rules.contains("project repository readable; its git history readable; project Context Library readable; \
+the project's GitHub issues and pull requests readable; the public web readable."), "{rules}");
     }
 
     /// The voice's (or the user's) completed line on the current call,
@@ -2666,7 +2675,8 @@ mod tests {
     /// or a missing attached source — is partial, with its gaps named.
     #[tokio::test]
     async fn an_orientation_is_complete_only_with_successful_reads_of_every_source() {
-        async fn orient_with(reads: &[(&str, bool)], status: &str, sources: (bool, bool)) -> OrientView {
+        async fn orient_with(reads: &[(&str, bool)], status: &str, (repo, cl): (bool, bool)) -> OrientView {
+            let sources = tools::Reach { repo, cl, ..Default::default() };
             let dir = tempfile::tempdir().unwrap();
             let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
             let (_seen, sink) = sink();
@@ -2739,8 +2749,11 @@ mod tests {
         let view = tokio::time::timeout(Duration::from_secs(5), orient).await.expect("bounded").unwrap().unwrap();
         assert_eq!(view.status, Orientation::Partial);
         assert_eq!(server.requests("turn/interrupt"), 1);
-        let rows = row_texts(dir.path()).await;
-        assert!(rows.iter().any(|t| t == ORIENT_STOPPED_ROW), "{rows:?}");
+        // The row follows the observed end, which the view may beat to it.
+        let path = dir.path().to_path_buf();
+        until("the stopped orientation's row", || {
+            store::read_transcript(&path, "s-1", 50).unwrap().0.iter().any(|r| r.text == ORIENT_STOPPED_ROW)
+        }).await;
         reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0 offer", facts()).await.unwrap();
         assert!(opening_items(&server).iter().all(|(_, t)| t != prompts::BRIEFING_OPENING), "no briefing to give");
 

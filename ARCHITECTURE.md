@@ -2623,6 +2623,26 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   statement that writes only over the version the draft saw — then archives the
   replaced body and notifies the doc pane. The first write path from a meeting
   into its session; nothing else is writable.
+- **Beyond the session (slice 1b H).** The researcher also reads the
+  repository's git history (`git_log`, `git_show` — hardened git, fixed
+  arguments, the revision after `--end-of-options`, the path after `--`), the
+  repository's own GitHub issues and pull requests (`github_*`, through the
+  user's `gh` login; owner/repo resolved by the host from `origin` and passed
+  as `--repo`; fixed `issue|pr view|list|diff` subcommands with `--json`
+  fields, plus one host-built GET of a PR's inline review comments; search
+  qualifiers that would leave the repository refused), and the public web
+  (`web_search` — the app's search — and `web_fetch`, a credential-free reader:
+  http/https on standard ports, no proxy/cookies/auth, every literal address,
+  every DNS answer (the client's own resolver) and every redirect checked
+  public; 20 s, 2 MiB; HTML → text). Diffs and commits lose each file section
+  that names a credential-class path on either side (`meeting::patch`).
+  Partial answers say so: comment windows with totals, `more_may_exist` on a
+  full page. Every result carries its URL or commit and `retrieved_at`; the
+  log gets the tool, duration, bytes and outcome only. The meeting's Codex
+  client answers tool calls concurrently (`start_with_concurrent_handler`), so
+  a slow lookup cannot hold back the replies the meeting waits on in seconds,
+  and the meeting process's end (`ToolContext::ended`) stops every external
+  read in flight. The voice is told this reach as five typed bools.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

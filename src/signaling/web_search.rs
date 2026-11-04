@@ -19,17 +19,31 @@
 //! break search. The caller may pass `engine` to try a preferred one first
 //! (still falling back to the rest). Bing is the proven anchor.
 //!
-//! Serialized one-at-a-time (a process-global permit) so the fixed webview
-//! label `search` never collides; each engine attempt ALWAYS destroys the
-//! webview before the next.
+//! Serialized one-at-a-time (a process-global permit). Each engine attempt
+//! has its OWN hidden window (`search-<n>`) and ALWAYS destroys it — also when
+//! the search is dropped mid-way (a caller's timeout): a guard closes it on
+//! drop. A window still closing can therefore never be built over, nor its
+//! page read by the next search (EYES-2, slice 1b H; until then one fixed
+//! `search` label was reused, and a search dropped mid-attempt left its page
+//! for the next one to read). The window is reached through
+//! [`SearchSurface`], which the tests fake.
+//!
+//! **No log line carries the query** (EYES-2): an engine URL embeds it, so
+//! only the engine's name is logged. The meeting's searches are meeting
+//! content, and its logs are metadata only.
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Semaphore};
 
-/// Fixed label for the hidden search webview (serialized, so it never collides).
-const SEARCH_WEBVIEW_LABEL: &str = "search";
+/// The hidden search windows' labels: this prefix and a number never reused.
+const SEARCH_WEBVIEW_PREFIX: &str = "search-";
+
+/// The next search window's number.
+static NEXT_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Per-engine wall-clock budget (page load + render + scrape) before falling
 /// through to the next engine.
@@ -41,9 +55,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(700);
 /// Per-eval callback wait (a single `eval_with_callback` round-trip).
 const EVAL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Settle time after destroying one engine's webview before building the next
-/// (the label is reused; avoids a duplicate-label build race).
-const TEARDOWN_SETTLE: Duration = Duration::from_millis(300);
 
 /// Serializes searches to one at a time (the webview label is fixed).
 static SEARCH_PERMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(1));
@@ -242,16 +253,63 @@ fn bing_extract() -> String {
     )
 }
 
-/// Run a single `eval_with_callback` round-trip on the search webview, awaiting
-/// the JSON result (or `None` on timeout / missing webview).
-async fn eval_once(app: &tauri::AppHandle, js: String) -> Option<String> {
+/// The hidden windows a search drives: the app's Tauri windows, or a fake in
+/// the tests. Every call names the window by its own label.
+pub(crate) trait SearchSurface: Send + Sync {
+    /// Schedule building the hidden window `label` at `url`.
+    fn open(&self, label: &str, url: tauri::Url) -> Result<(), String>;
+    /// One DOM read of window `label`: the script's JSON result, or `None`
+    /// (no window, an error, or no answer within [`EVAL_TIMEOUT`]).
+    fn eval(&self, label: &str, js: String) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+    /// Schedule destroying window `label`, if it exists. Called from `Drop`.
+    fn close(&self, label: &str);
+}
+
+/// The app's hidden search windows.
+struct TauriSurface(tauri::AppHandle);
+
+impl SearchSurface for TauriSurface {
+    fn open(&self, label: &str, url: tauri::Url) -> Result<(), String> {
+        let app = self.0.clone();
+        let label = label.to_string();
+        self.0
+            .run_on_main_thread(move || {
+                if let Err(e) = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+                    .visible(false)
+                    .build()
+                {
+                    tracing::warn!(error = %e, "web_search: webview build FAILED");
+                }
+            })
+            .map_err(|e| format!("failed to schedule webview: {e}"))
+    }
+
+    fn eval(&self, label: &str, js: String) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(eval_once(&self.0, label.to_string(), js))
+    }
+
+    fn close(&self, label: &str) {
+        use tauri::Manager;
+        let app = self.0.clone();
+        let label = label.to_string();
+        let _ = self.0.run_on_main_thread(move || {
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.destroy();
+            }
+        });
+    }
+}
+
+/// Run a single `eval_with_callback` round-trip on search window `label`,
+/// awaiting the JSON result (or `None` on timeout / missing webview).
+async fn eval_once(app: &tauri::AppHandle, label: String, js: String) -> Option<String> {
     use tauri::Manager;
     let (tx, rx) = oneshot::channel::<String>();
     let slot = Arc::new(Mutex::new(Some(tx)));
     let app_e = app.clone();
     let slot_cb = Arc::clone(&slot);
     let scheduled = app.run_on_main_thread(move || {
-        match app_e.get_webview_window(SEARCH_WEBVIEW_LABEL) {
+        match app_e.get_webview_window(&label) {
             Some(wv) => {
                 let slot_inner = Arc::clone(&slot_cb);
                 let r = wv.eval_with_callback(js, move |json| {
@@ -281,42 +339,37 @@ async fn eval_once(app: &tauri::AppHandle, js: String) -> Option<String> {
     }
 }
 
-/// Try one engine: build a hidden webview at its results URL, poll the DOM via
-/// `eval_with_callback` until results appear / CAPTCHA / deadline, then ALWAYS
-/// destroy the webview. `Ok(hits)` (possibly empty), or `Err` for CAPTCHA/timeout.
-async fn try_engine(app: &tauri::AppHandle, url: String, js: String) -> Result<Vec<Hit>, String> {
-    use tauri::Manager;
+/// Closes its window when dropped: at the end of an engine attempt, and when
+/// the search future is dropped mid-attempt.
+struct CloseOnDrop<'a> {
+    surface: &'a dyn SearchSurface,
+    label: String,
+}
 
-    let app_for_build = app.clone();
-    let url_for_log = url.clone();
-    let scheduled = app.run_on_main_thread(move || {
-        let parsed = match tauri::Url::parse(&url) {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(url = %url, error = %e, "web_search: bad engine URL");
-                return;
-            }
-        };
-        match tauri::WebviewWindowBuilder::new(
-            &app_for_build,
-            SEARCH_WEBVIEW_LABEL,
-            tauri::WebviewUrl::External(parsed),
-        )
-        .visible(false)
-        .build()
-        {
-            Ok(_) => tracing::info!(url = %url_for_log, "web_search: hidden webview built"),
-            Err(e) => tracing::warn!(error = %e, "web_search: webview build FAILED"),
-        }
-    });
-    if let Err(e) = scheduled {
-        return Err(format!("failed to schedule webview: {e}"));
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.surface.close(&self.label);
     }
+}
+
+/// Try one engine: build a hidden webview of its own at the results URL, poll
+/// the DOM via `eval_with_callback` until results appear / CAPTCHA / deadline,
+/// then ALWAYS destroy the webview. `Ok(hits)` (possibly empty), or `Err` for
+/// CAPTCHA/timeout. Nothing logged here names the URL (it carries the query).
+async fn try_engine(surface: &dyn SearchSurface, engine: &str, url: String, js: String) -> Result<Vec<Hit>, String> {
+    let parsed = tauri::Url::parse(&url).map_err(|_| {
+        tracing::warn!(engine, "web_search: bad engine URL");
+        "bad engine URL".to_string()
+    })?;
+    let label = format!("{SEARCH_WEBVIEW_PREFIX}{}", NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    surface.open(&label, parsed)?;
+    let window = CloseOnDrop { surface, label };
+    tracing::info!(engine, "web_search: hidden webview requested");
 
     let deadline = Instant::now() + PER_ENGINE_DEADLINE;
     let outcome: Result<Vec<Hit>, String> = loop {
         tokio::time::sleep(POLL_INTERVAL).await;
-        if let Some(json) = eval_once(app, js.clone()).await {
+        if let Some(json) = surface.eval(&window.label, js.clone()).await {
             if let Ok(parsed) = serde_json::from_str::<ExtractResult>(&json) {
                 if let Some(e) = parsed.error {
                     break Err(e);
@@ -332,16 +385,8 @@ async fn try_engine(app: &tauri::AppHandle, url: String, js: String) -> Result<V
             break Err("timeout".to_string());
         }
     };
-
-    // Always destroy the hidden webview, then let it settle before the next engine.
-    let app_for_close = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(w) = app_for_close.get_webview_window(SEARCH_WEBVIEW_LABEL) {
-            let _ = w.destroy();
-        }
-    });
-    tokio::time::sleep(TEARDOWN_SETTLE).await;
-
+    // Always destroy the hidden webview (the guard), now.
+    drop(window);
     outcome
 }
 
@@ -395,7 +440,17 @@ pub async fn run_search(
     num_results: Option<usize>,
     engine: Option<String>,
 ) -> Result<Vec<Hit>, String> {
-    // Serialize: one search (one "search" webview) at a time.
+    run_search_on(&TauriSurface(app), query, num_results, engine).await
+}
+
+/// [`run_search`] on any surface.
+pub(crate) async fn run_search_on(
+    surface: &dyn SearchSurface,
+    query: &str,
+    num_results: Option<usize>,
+    engine: Option<String>,
+) -> Result<Vec<Hit>, String> {
+    // Serialize: one search (one hidden webview) at a time.
     let _permit = SEARCH_PERMIT
         .acquire()
         .await
@@ -403,7 +458,7 @@ pub async fn run_search(
 
     let mut failures: Vec<String> = Vec::new();
     for engine in engine_order(engine.as_deref()) {
-        match try_engine(&app, (engine.url)(query), (engine.extract)()).await {
+        match try_engine(surface, engine.name, (engine.url)(query), (engine.extract)()).await {
             Ok(hits) => {
                 // Drop navigational junk (engine homepages etc.) before deciding
                 // whether this engine actually produced results.
@@ -489,6 +544,59 @@ mod tests {
 
     fn hit(title: &str, url: &str) -> Hit {
         Hit { title: title.into(), url: url.into(), snippet: String::new() }
+    }
+
+    /// A fake app: hidden windows by label, each showing the page it was
+    /// opened at. A page whose URL holds `hang` never answers a DOM read.
+    #[derive(Default)]
+    struct FakeSurface {
+        windows: Mutex<std::collections::HashMap<String, String>>,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl SearchSurface for FakeSurface {
+        fn open(&self, label: &str, url: tauri::Url) -> Result<(), String> {
+            let mut windows = self.windows.lock().unwrap();
+            if windows.contains_key(label) {
+                return Err("a window with that label exists".into());
+            }
+            windows.insert(label.into(), url.to_string());
+            self.opened.lock().unwrap().push(label.into());
+            Ok(())
+        }
+
+        fn eval(&self, label: &str, _js: String) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            let url = self.windows.lock().unwrap().get(label).cloned();
+            Box::pin(async move {
+                let url = url?;
+                if url.contains("hang") {
+                    std::future::pending::<()>().await;
+                }
+                let q = url.split("q=").nth(1)?.split('&').next()?.to_string();
+                Some(serde_json::json!({"results": [{"title": format!("About {q}"), "url": format!("https://example.com/{q}"), "snippet": ""}]}).to_string())
+            })
+        }
+
+        fn close(&self, label: &str) {
+            self.windows.lock().unwrap().remove(label);
+        }
+    }
+
+    /// EYES-2 (slice 1b H): a search its caller drops mid-way closes its
+    /// window, and the next search reads a window of its own — never the
+    /// dropped one's page.
+    #[tokio::test]
+    async fn a_search_dropped_midway_closes_its_window_and_the_next_reads_its_own() {
+        let surface = FakeSurface::default();
+        let dropped = tokio::time::timeout(Duration::from_secs(2), run_search_on(&surface, "hang", None, None)).await;
+        assert!(dropped.is_err(), "the first search was cut off by its caller");
+        assert!(surface.windows.lock().unwrap().is_empty(), "its window was closed when it was dropped");
+        let hits = run_search_on(&surface, "fresh", None, None).await.unwrap();
+        assert_eq!(hits[0].title, "About fresh");
+        assert!(surface.windows.lock().unwrap().is_empty(), "the finished search closed its window too");
+        let opened = surface.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert_ne!(opened[0], opened[1], "each attempt has a window of its own");
     }
 
     #[test]

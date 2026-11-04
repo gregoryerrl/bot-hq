@@ -8,11 +8,16 @@
 //! a read-modify-write raced by two callbacks.
 
 pub mod diag;
+pub mod external;
+pub mod github;
+pub mod history;
 pub mod notes;
+pub mod patch;
 pub mod prompts;
 pub mod runtime;
 pub mod store;
 pub mod tools;
+pub mod web;
 
 use anyhow::Result;
 use serde::Serialize;
