@@ -139,6 +139,9 @@ pub struct MeetingEvent {
     /// paints exactly what was saved — its time, source, research turn and
     /// duration. Null for the meeting's other events.
     pub row: Option<store::TranscriptRow>,
+    /// The research turn a `researching` / `orienting` event is about, so the
+    /// dialog marks exactly that card as running.
+    pub turn: Option<String>,
 }
 
 /// Where the runtime sends dialog events (the app emits `meeting:event`).
@@ -375,7 +378,13 @@ pub struct StartedView {
 }
 
 fn emit(sink: &EventSink, session_id: &str, run_id: u64, conn: Option<u64>, kind: &str, role: Option<&str>, text: Option<String>) {
-    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text, row: None });
+    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text, row: None, turn: None });
+}
+
+/// A research turn's start or end, naming the turn.
+fn emit_turn(sink: &EventSink, session_id: &str, run_id: u64, kind: &str, text: &str, turn: Option<&str>) {
+    sink(MeetingEvent { session_id: session_id.into(), run_id, conn: None, kind: kind.into(), role: None, text: Some(text.into()),
+        row: None, turn: turn.map(Into::into) });
 }
 
 fn handler(ctx: Arc<tools::ToolContext>) -> ServerRequestHandler {
@@ -507,7 +516,7 @@ fn record_research(registry: &MeetingRegistry, slot: &super::MeetingSlot, sessio
     }
     if slot.live_run.load(Ordering::Acquire) == run_id {
         sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: Some(role.into()),
-            text: Some(redacted), row: Some(row) });
+            text: Some(redacted), row: Some(row), turn: None });
     }
 }
 
@@ -593,16 +602,21 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 tracing::info!(target: "meeting", session_id = %session_id, run_id, "a stopped lookup's late output was not used");
             }
             "item/started" if p["item"]["type"] == "dynamicToolCall" => {
-                {
+                // The orientation's checks say so (slice 1b I): its card is
+                // the meeting's Preparation from its first check.
+                let orienting = {
                     let mut r = research_of(&research);
-                    if r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str() {
+                    let ours = r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str();
+                    if ours {
                         r.orient_checks += 1;
                     }
-                }
+                    ours
+                };
                 let tool = p["item"]["tool"].as_str().unwrap_or("a tool");
                 let args = p["item"]["arguments"].to_string();
                 let args: String = args.chars().take(160).collect();
-                record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "check", "tool",
+                record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "check",
+                       if orienting { "orientation" } else { "tool" },
                        &format!("Checking: {tool} {args}"), &sink, "check", p["turnId"].as_str(), None);
             }
             "item/completed" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "final_answer" => {
@@ -639,7 +653,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     };
                     let kind = if orienting { "orienting" } else { "researching" };
                     if live {
-                        emit(&sink, &session_id, run_id, None, kind, None, Some("started".into()));
+                        emit_turn(&sink, &session_id, run_id, kind, "started", Some(turn_id));
                     }
                     // The orientation has its own, longer bound (slice 1b F1).
                     let bound = if orienting { registry.orient_bound } else { registry.research_bound };
@@ -684,7 +698,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 }
                 if ended && live {
                     let kind = if briefing.is_some() { "orienting" } else { "researching" };
-                    emit(&sink, &session_id, run_id, None, kind, None, Some("finished".into()));
+                    emit_turn(&sink, &session_id, run_id, kind, "finished", turn_id);
                 }
             }
             "thread/realtime/error" => {
@@ -2685,6 +2699,8 @@ the project's GitHub issues and pull requests readable; the public web readable.
         // Slice 1b I: its checks and its briefing name their turn, and the
         // briefing how long the turn ran; the event carries the saved row.
         assert!(rows.iter().filter(|r| r.role == "check" || r.role == "briefing").all(|r| r.turn.as_deref() == Some("orient-1")), "{rows:?}");
+        assert!(rows.iter().filter(|r| r.role == "check").all(|r| r.source == "orientation"), "{rows:?}");
+        assert!(seen.lock().unwrap().iter().any(|e| e.kind == "orienting" && e.turn.as_deref() == Some("orient-1")));
         assert!(briefing[0].ms.is_some_and(|ms| ms >= 400), "{:?}", briefing[0].ms);
         let shown = seen.lock().unwrap().iter().find(|e| e.role.as_deref() == Some("briefing")).and_then(|e| e.row.clone()).unwrap();
         assert_eq!(&shown, briefing[0]);

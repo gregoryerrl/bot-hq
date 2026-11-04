@@ -785,6 +785,31 @@ describe("MeetingDialog", () => {
     fireEvent.click(jump);
     expect(log.scrollTop).toBe(1000);
     expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+    // Scrolled up again, then the content shrank until it all fits (a card
+    // folded shut): nothing is below the view, so no button claims there is.
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
+    emit("three");
+    expect(await screen.findByRole("button", { name: "Jump to latest (1 new)" })).toBeInTheDocument();
+    Object.defineProperty(log, "scrollHeight", { configurable: true, value: 200 });
+    emit("four");
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull());
+  });
+
+  it("marks exactly the research card whose turn is running", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
+    const check = (turn: string) => ({ session_id: "s1", run_id: 2, conn: null, kind: "check", role: "check", text: "Checking: x",
+      row: { meeting_no: 2, run_id: 2, role: "check", source: "tool", text: "Checking: x", at: "2026-11-04T14:30:00Z", turn } });
+    emit(check("t1"));
+    emit({ session_id: "s1", run_id: 2, conn: null, kind: "researching", role: null, text: "started", turn: "t2" });
+    emit(check("t2"));
+    expect(await screen.findByRole("button", { name: "Research · 1 check · running" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Research · 1 check · no recorded answer" })).toBeInTheDocument();
+    emit({ session_id: "s1", run_id: 2, conn: null, kind: "researching", role: null, text: "finished", turn: "t2" });
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Research · 1 check · no recorded answer" })).toHaveLength(2));
   });
 
   /** A dialog whose meeting_get answers with the CURRENT value of

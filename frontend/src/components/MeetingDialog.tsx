@@ -58,6 +58,8 @@ interface MeetingEvent {
   text: string | null;
   /** The saved row a row event shows (slice 1b I); absent from older builds. */
   row?: TranscriptRow | null;
+  /** The research turn a `researching` / `orienting` event is about. */
+  turn?: string | null;
 }
 
 type Status = "idle" | "starting" | "orienting" | "connecting" | "live" | "ending" | "error";
@@ -196,7 +198,7 @@ function ownerOf(sessionId: string, d: NotesDraft): NotesOwner {
 
 /** A research card: one line, opened on demand to the researcher's exact
  *  answer and the checks it made (slice 1b I). */
-function ResearchCard({ card, open, onToggle }: { card: ResearchItem; open: boolean; onToggle: () => void }) {
+function ResearchCard({ card, open, running, onToggle }: { card: ResearchItem; open: boolean; running: boolean; onToggle: () => void }) {
   const bodyId = `meeting-card-${card.key}`;
   // Its count and answer change as the lookup runs: not announced (EYES-2
   // 944473c8) — the log is for the conversation.
@@ -212,7 +214,7 @@ function ResearchCard({ card, open, onToggle }: { card: ResearchItem; open: bool
         <span aria-hidden className="w-3 shrink-0">
           {open ? <ChevronDownIcon className="mt-0.5 size-3" /> : <ChevronRightIcon className="mt-0.5 size-3" />}
         </span>
-        <span className="min-w-0 flex-1 break-words">{researchSummary(card)}</span>
+        <span className="min-w-0 flex-1 break-words">{researchSummary(card, running)}</span>
       </button>
       {open && (
         <div id={bodyId} className="mt-1 space-y-2 border-l border-outline-variant pl-3">
@@ -277,6 +279,8 @@ export function MeetingDialog({
   const [researchSince, setResearchSince] = useState<number | null>(null);
   // The voice service's own turn boundaries (slice 1b I).
   const [turns, setTurns] = useState<Turns>(NO_TURNS);
+  // The research turns the backend reports running, by Codex turn id.
+  const [runningTurns, setRunningTurns] = useState<ReadonlySet<string>>(new Set());
   // When this request's orientation began, and what came of it (slice 1b F1).
   const [orientSince, setOrientSince] = useState<number | null>(null);
   const [orientNote, setOrientNote] = useState<string | null>(null);
@@ -338,12 +342,25 @@ export function MeetingDialog({
   useEffect(() => {
     if (!modelId && models && models.length > 0) setModelId(models[0].id);
   }, [models, modelId]);
+  // Content that does not overflow is all in view: nothing is "new" below.
+  const fits = (el: HTMLElement) => el.scrollHeight - el.clientHeight < 48;
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
-    if (atBottomRef.current) el.scrollTop = el.scrollHeight;
-    else setUnseen((n) => n + 1);
+    if (atBottomRef.current || fits(el)) {
+      atBottomRef.current = true;
+      setUnseen(0);
+      el.scrollTop = el.scrollHeight;
+    } else setUnseen((n) => n + 1);
   }, [rows.length]);
+  // A card folded shut can leave nothing below the view.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el && fits(el)) {
+      atBottomRef.current = true;
+      setUnseen(0);
+    }
+  }, [openCards]);
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
@@ -386,8 +403,17 @@ export function MeetingDialog({
         setRows((r) => [...r, row]);
       } else if (e.kind === "notes_draft") {
         void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: e.session_id }] });
-      } else if (e.kind === "researching") {
-        setResearchSince(e.text === "started" ? Date.now() : null);
+      } else if (e.kind === "researching" || e.kind === "orienting") {
+        if (e.kind === "researching") setResearchSince(e.text === "started" ? Date.now() : null);
+        const turn = e.turn;
+        if (turn) {
+          setRunningTurns((t) => {
+            const next = new Set(t);
+            if (e.text === "started") next.add(turn);
+            else next.delete(turn);
+            return next;
+          });
+        }
       } else if (e.kind === "closed") {
         // The call closed by itself (or the process ended): the meeting is
         // paused, not ended — Resume reconnects it (slice 1b B2). Said once,
@@ -414,6 +440,7 @@ export function MeetingDialog({
     linkRef.current = null;
     setResearchSince(null);
     setTurns(NO_TURNS);
+    setRunningTurns(new Set());
     setOrientSince(null);
     setStatus("idle");
     if (a) {
@@ -1097,12 +1124,19 @@ export function MeetingDialog({
                   <span className="whitespace-pre-wrap break-words">{item.text}</span>
                 </div>
               ) : item.kind === "research" ? (
-                <ResearchCard key={item.key} card={item} open={openCards.has(item.key)} onToggle={() => toggleCard(item.key)} />
+                <ResearchCard
+                  key={item.key}
+                  card={item}
+                  open={openCards.has(item.key)}
+                  running={item.turn !== null && runningTurns.has(item.turn)}
+                  onToggle={() => toggleCard(item.key)}
+                />
               ) : item.kind === "checks" ? (
                 <ResearchCard
                   key={item.key}
-                  card={{ kind: "research", key: item.key, label: "Research", checks: item.checks, answers: [], ms: null, at: item.at }}
+                  card={{ kind: "research", key: item.key, turn: null, label: "Research", checks: item.checks, answers: [], ms: null, at: item.at }}
                   open={openCards.has(item.key)}
+                  running={false}
                   onToggle={() => toggleCard(item.key)}
                 />
               ) : (

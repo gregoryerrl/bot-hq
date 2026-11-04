@@ -30,6 +30,14 @@ describe("buildItems", () => {
     expect(researchSummary(items[4] as ResearchItem)).toBe("Research · 1 check · no recorded answer");
   });
 
+  it("names the orientation's card Preparation from its first check, and says when a card is running", () => {
+    const items = buildItems([row({ role: "check", source: "orientation", text: "Checking: session_overview {}", turn: "o" })]);
+    const card = items[1] as ResearchItem;
+    expect(card.turn).toBe("o");
+    expect(researchSummary(card, true)).toBe("Preparation · 1 check · running");
+    expect(researchSummary(card)).toBe("Preparation · 1 check · no recorded answer");
+  });
+
   it("names the orientation's card Preparation", () => {
     const items = buildItems([
       row({ role: "check", source: "tool", text: "Checking: session_overview {}", turn: "o" }),

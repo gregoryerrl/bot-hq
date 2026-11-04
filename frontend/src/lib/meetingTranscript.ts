@@ -29,6 +29,8 @@ export interface TranscriptRow {
 export interface ResearchItem {
   kind: "research";
   key: string;
+  /** The Codex research turn (null for rows saved before turn ids). */
+  turn: string | null;
   /** `Preparation` for the meeting's orientation, else `Research`. */
   label: "Research" | "Preparation";
   checks: string[];
@@ -71,10 +73,12 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
       const id = `${r.meeting_no}:${r.turn}`;
       let card = cards.get(id);
       if (!card) {
-        card = { kind: "research", key: `r-${id}`, label: "Research", checks: [], answers: [], ms: null, at: r.at };
+        card = { kind: "research", key: `r-${id}`, turn: r.turn, label: "Research", checks: [], answers: [], ms: null, at: r.at };
         cards.set(id, card);
         items.push(card);
       }
+      // The orientation's checks are marked from its first one.
+      if (r.source === "orientation") card.label = "Preparation";
       if (r.role === "check") {
         card.checks.push(checkText(r.text));
       } else {
@@ -100,6 +104,7 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
         items.push({
           kind: "research",
           key,
+          turn: null,
           label: r.role === "briefing" ? "Preparation" : "Research",
           checks: [],
           answers: [r.text],
@@ -114,12 +119,14 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
   return items;
 }
 
-/** A research card's one-line summary: `Research · 4 checks · 12 s`. */
-export function researchSummary(card: ResearchItem): string {
+/** A research card's one-line summary: `Research · 4 checks · 12 s`.
+ *  `running` is true only while the backend reports THIS card's turn as
+ *  running; otherwise an answerless card says so (a lookup that failed or
+ *  was stopped never gets one). */
+export function researchSummary(card: ResearchItem, running = false): string {
   const parts: string[] = [card.label];
   if (card.checks.length > 0) parts.push(`${card.checks.length} ${card.checks.length === 1 ? "check" : "checks"}`);
   if (card.ms !== null) parts.push(duration(card.ms));
-  // Not "yet": a lookup that failed or was stopped never gets one.
-  if (card.answers.length === 0) parts.push("no recorded answer");
+  if (card.answers.length === 0) parts.push(running ? "running" : "no recorded answer");
   return parts.join(" · ");
 }
