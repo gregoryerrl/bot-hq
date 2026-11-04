@@ -2656,6 +2656,13 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   a Stop. The voice's rules ask it to answer an open question and to relay the
   backend's numbers and identifiers exactly; nothing guarantees spoken
   fidelity, so the researcher's exact text stays one click away.
+- **Live captions (slice 1b J).** The voice's line is captioned while it is
+  spoken: on each assistant `transcript/delta` the pump emits a `caption`
+  event (connection, `seq` per line) with `caption::safe_caption` of the line
+  so far — whole words only (every secret shape but PEM is one unbroken run,
+  so the word still arriving is withheld), cut before an unclosed PEM block,
+  redacted as a whole. Captions are never saved or logged; the completed,
+  redacted row stays the record. The user's own speech is not captioned.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end

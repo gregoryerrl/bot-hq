@@ -1,8 +1,8 @@
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
+import { CAPTION_HOLD_MS, captionParts, MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
@@ -186,7 +186,8 @@ describe("MeetingDialog", () => {
     emit({ session_id: "s1", run_id: 1, conn: 1, kind: "final", role: "assistant", text: "a stale run's line" });
     emit({ session_id: "s2", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "another session's line" });
     emit({ session_id: "s1", run_id: 2, conn: 7, kind: "final", role: "assistant", text: "another connection's line" });
-    expect(await screen.findByText("DNS turns names into addresses.")).toBeInTheDocument();
+    // In the transcript (the caption shows the finished line too).
+    expect(await within(screen.getByRole("log", { name: "Meeting transcript" })).findByText("DNS turns names into addresses.")).toBeInTheDocument();
     // A check folds into a closed research line; opened, it lists the check.
     const fold = screen.getByRole("button", { name: "Research · 1 check · no recorded answer" });
     expect(fold).toHaveAttribute("aria-expanded", "false");
@@ -1038,6 +1039,72 @@ describe("MeetingDialog", () => {
     await act(async () => finish(null));
     expect(box.value).toBe("Same words");
     expect(screen.getByRole("button", { name: "Ask" })).toBeEnabled();
+  });
+
+  // Slice 1b J (the user, 15:26Z: "see the caption WHILE the voice agent is
+  // speaking"): the voice's line shows as it is spoken, the finished line
+  // stays a few seconds, an older line never replaces a newer one.
+  it("captions the voice's line while it speaks", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      setup();
+      await clickStart();
+      await screen.findByText("Live · Listening");
+      const caption = () => screen.getByTestId("live-caption");
+      const emit = (payload: Record<string, unknown>) =>
+        act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: 1, role: "assistant", ...payload } }));
+      emit({ kind: "caption", seq: 1, text: "Slide 18" });
+      expect(caption()).toHaveTextContent("Slide 18");
+      expect(screen.getByText("Assistant is saying")).toBeInTheDocument();
+      emit({ kind: "caption", seq: 1, text: "Slide 18 is about scaling. The columns" });
+      expect(caption()).toHaveTextContent("Slide 18 is about scaling. The columns");
+      expect(screen.getByText("The columns").className).toContain("text-on-surface");
+      emit({ kind: "caption", seq: 1, text: "stale" , conn: 7 });
+      expect(caption()).not.toHaveTextContent("stale");
+      emit({ kind: "final", text: "Slide 18 is about scaling. The columns share a scale.",
+        row: { meeting_no: 2, run_id: 2, role: "assistant", source: "speech", text: "Slide 18 is about scaling. The columns share a scale.", at: "x" } });
+      expect(await screen.findByText("Assistant said")).toBeInTheDocument();
+      expect(caption()).toHaveTextContent("The columns share a scale.");
+      emit({ kind: "caption", seq: 2, text: "Next" });
+      emit({ kind: "caption", seq: 1, text: "older line" });
+      expect(caption()).toHaveTextContent("Next");
+      emit({ kind: "final", text: "Next.", row: { meeting_no: 2, run_id: 2, role: "assistant", source: "speech", text: "Next.", at: "y" } });
+      await act(async () => {
+        vi.advanceTimersByTime(CAPTION_HOLD_MS + 100);
+      });
+      await waitFor(() => expect(caption()).toHaveTextContent(""));
+      expect(screen.getByText("Caption")).toBeInTheDocument();
+      // Stop hides what the voice goes on to say.
+      emit({ kind: "caption", seq: 3, text: "while silenced" });
+      fireEvent.click(screen.getByRole("button", { name: "Stop talking" }));
+      expect(caption()).not.toHaveTextContent("while silenced");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the caption size the user picked", async () => {
+    window.localStorage.removeItem("bot-hq.meeting.captionSize");
+    const first = setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    expect(screen.getByRole("button", { name: "Medium captions" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Large captions" }));
+    expect(screen.getByTestId("live-caption").style.fontSize).toBe("26px");
+    first.unmount();
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    expect(screen.getByRole("button", { name: "Large captions" })).toHaveAttribute("aria-pressed", "true");
+    window.localStorage.removeItem("bot-hq.meeting.captionSize");
+  });
+
+  it("shows a long caption's tail from a word start and splits the sentence being said", () => {
+    expect(captionParts("One. Two three", 100)).toEqual({ earlier: "One. ", current: "Two three" });
+    expect(captionParts("No end yet", 100)).toEqual({ earlier: "", current: "No end yet" });
+    const long = captionParts("alpha beta gamma delta epsilon", 14);
+    expect(long.current.startsWith("…")).toBe(true);
+    expect(long.current).toBe("…delta epsilon");
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {

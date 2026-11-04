@@ -77,7 +77,11 @@ Speaking, Listening — with the microphone figures behind Details. The transcri
 bottom while you read back, a dropped voice connection says so, a typed question is kept if it could
 not be sent, and a newer notes draft never overwrites the edits you are making. The voice is also told
 to answer a question you are still waiting on instead of replying "I'm here", and to repeat its
-backend's numbers and names exactly. A paused meeting's research model is
+backend's numbers and names exactly. **Live captions**: what the voice is saying appears above the
+question box while it speaks, in large type (three sizes), the sentence being said in full contrast and
+the earlier ones receding; the finished line stays a few seconds. A word is shown only once it is
+complete and the caption is redacted as a whole, so a secret can never flash up partly; captions are
+not saved — the transcript keeps the finished lines as before. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under

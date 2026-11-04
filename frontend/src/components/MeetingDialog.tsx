@@ -60,6 +60,8 @@ interface MeetingEvent {
   row?: TranscriptRow | null;
   /** The research turn a `researching` / `orienting` event is about. */
   turn?: string | null;
+  /** A `caption` event's segment: the voice's line it belongs to. */
+  seq?: number | null;
 }
 
 type Status = "idle" | "starting" | "orienting" | "connecting" | "live" | "ending" | "error";
@@ -149,6 +151,46 @@ const NO_TURNS: Turns = { userSince: null, assistantSince: null };
 
 /** Whole seconds since `t` (ms). */
 const since = (t: number): number => Math.max(0, Math.round((Date.now() - t) / 1000));
+
+/** The live caption (slice 1b J): the voice's line while it speaks — whole
+ *  words, already made safe by the backend — and, once it is done, the
+ *  completed line for a few seconds. */
+interface Caption {
+  seq: number;
+  text: string;
+  done: boolean;
+}
+/** How long a finished line stays readable. */
+export const CAPTION_HOLD_MS = 6000;
+type CaptionSize = "s" | "m" | "l";
+const CAPTION_PX: Record<CaptionSize, number> = { s: 17, m: 20, l: 26 };
+/** The most of a line shown at once, per size: about three lines. */
+const CAPTION_CHARS: Record<CaptionSize, number> = { s: 300, m: 240, l: 170 };
+const CAPTION_SIZE_KEY = "bot-hq.meeting.captionSize";
+function savedCaptionSize(): CaptionSize {
+  try {
+    const v = window.localStorage.getItem(CAPTION_SIZE_KEY);
+    return v === "s" || v === "l" ? v : "m";
+  } catch {
+    return "m";
+  }
+}
+
+/** The caption as shown: its tail (from a word start) when long, split into
+ *  the sentences already said and the one being said. */
+export function captionParts(text: string, max: number): { earlier: string; current: string } {
+  let shown = text;
+  if (shown.length > max) {
+    const tail = shown.slice(shown.length - max);
+    const space = tail.indexOf(" ");
+    shown = `…${space >= 0 ? tail.slice(space + 1) : tail}`;
+  }
+  const ends = [...shown.matchAll(/[.!?]["')\]]?\s+/g)];
+  const last = ends[ends.length - 1];
+  if (!last || last.index === undefined) return { earlier: "", current: shown };
+  const cut = last.index + last[0].length;
+  return { earlier: shown.slice(0, cut), current: shown.slice(cut) };
+}
 
 /** The notes text on screen and the draft it belongs to (EYES-2 3b8f8847):
  *  the caption, Save and Discard all use THIS identity — never the newest
@@ -281,6 +323,24 @@ export function MeetingDialog({
   const [turns, setTurns] = useState<Turns>(NO_TURNS);
   // The research turns the backend reports running, by Codex turn id.
   const [runningTurns, setRunningTurns] = useState<ReadonlySet<string>>(new Set());
+  // The live caption, and its size (slice 1b J).
+  const [caption, setCaption] = useState<Caption | null>(null);
+  const [captionSize, setCaptionSizeState] = useState<CaptionSize>(savedCaptionSize);
+  const setCaptionSize = (size: CaptionSize) => {
+    setCaptionSizeState(size);
+    try {
+      window.localStorage.setItem(CAPTION_SIZE_KEY, size);
+    } catch {
+      // A size that cannot be saved still applies now.
+    }
+  };
+  // A finished line stays readable for a few seconds, unless a new one starts.
+  useEffect(() => {
+    if (!caption?.done) return;
+    const shown = caption;
+    const t = window.setTimeout(() => setCaption((c) => (c === shown ? null : c)), CAPTION_HOLD_MS);
+    return () => window.clearTimeout(t);
+  }, [caption]);
   // When this request's orientation began, and what came of it (slice 1b F1).
   const [orientSince, setOrientSince] = useState<number | null>(null);
   const [orientNote, setOrientNote] = useState<string | null>(null);
@@ -401,6 +461,14 @@ export function MeetingDialog({
           at: new Date().toISOString(),
         };
         setRows((r) => [...r, row]);
+        // The voice's line is done: its completed text replaces the caption.
+        if (e.kind === "final" && row.role === "assistant") {
+          setCaption((c) => ({ seq: c?.seq ?? 0, text: row.text, done: true }));
+        }
+      } else if (e.kind === "caption") {
+        const seq = e.seq ?? 0;
+        const text = e.text ?? "";
+        setCaption((c) => (c && seq < c.seq ? c : { seq, text, done: false }));
       } else if (e.kind === "notes_draft") {
         void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: e.session_id }] });
       } else if (e.kind === "researching" || e.kind === "orienting") {
@@ -441,6 +509,7 @@ export function MeetingDialog({
     setResearchSince(null);
     setTurns(NO_TURNS);
     setRunningTurns(new Set());
+    setCaption(null);
     setOrientSince(null);
     setStatus("idle");
     if (a) {
@@ -1155,6 +1224,49 @@ export function MeetingDialog({
             </Button>
           )}
         </div>
+        {live && (
+          <section aria-label="Live caption" className="rounded border border-outline-variant bg-surface-container-low px-3 py-2">
+            <div className="flex items-center justify-between gap-2 font-label-caps text-label-caps text-muted">
+              <span>{caption && !silenced ? (caption.done ? "Assistant said" : "Assistant is saying") : "Caption"}</span>
+              <div role="group" aria-label="Caption size" className="flex items-center gap-1">
+                {(["s", "m", "l"] as const).map((size) => (
+                  <Button
+                    key={size}
+                    size="sm"
+                    variant="ghost"
+                    aria-pressed={captionSize === size}
+                    aria-label={size === "s" ? "Small captions" : size === "m" ? "Medium captions" : "Large captions"}
+                    onClick={() => setCaptionSize(size)}
+                    className={cn(captionSize === size && "text-on-surface")}
+                    style={{ fontSize: `${size === "s" ? 11 : size === "m" ? 13 : 15}px` }}
+                  >
+                    A
+                  </Button>
+                ))}
+              </div>
+            </div>
+            {/* Not a live region: the transcript announces the finished line
+                once; a caption re-read word by word would talk over it. */}
+            <p
+              aria-live="off"
+              data-testid="live-caption"
+              className="break-words font-body-md"
+              style={{ fontSize: `${CAPTION_PX[captionSize]}px`, lineHeight: 1.5, minHeight: `${CAPTION_PX[captionSize] * 1.5 * 3}px` }}
+            >
+              {caption && !silenced
+                ? (() => {
+                    const { earlier, current } = captionParts(caption.text, CAPTION_CHARS[captionSize]);
+                    return (
+                      <>
+                        {earlier && <span className="text-on-surface-variant">{earlier}</span>}
+                        <span className="text-on-surface">{current}</span>
+                      </>
+                    );
+                  })()
+                : null}
+            </p>
+          </section>
+        )}
         {owner && owner.sessionId === sessionId && (
           <section aria-label="Meeting notes draft" className="space-y-1.5 rounded border border-outline-variant p-2">
             <p className="font-code-sm text-code-sm text-muted">

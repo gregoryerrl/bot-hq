@@ -142,6 +142,10 @@ pub struct MeetingEvent {
     /// The research turn a `researching` / `orienting` event is about, so the
     /// dialog marks exactly that card as running.
     pub turn: Option<String>,
+    /// A `caption` event's segment — the voice's line it belongs to, counted
+    /// per run (slice 1b J): a caption of an older line never replaces a
+    /// newer one.
+    pub seq: Option<u64>,
 }
 
 /// Where the runtime sends dialog events (the app emits `meeting:event`).
@@ -378,13 +382,13 @@ pub struct StartedView {
 }
 
 fn emit(sink: &EventSink, session_id: &str, run_id: u64, conn: Option<u64>, kind: &str, role: Option<&str>, text: Option<String>) {
-    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text, row: None, turn: None });
+    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text, row: None, turn: None, seq: None });
 }
 
 /// A research turn's start or end, naming the turn.
 fn emit_turn(sink: &EventSink, session_id: &str, run_id: u64, kind: &str, text: &str, turn: Option<&str>) {
     sink(MeetingEvent { session_id: session_id.into(), run_id, conn: None, kind: kind.into(), role: None, text: Some(text.into()),
-        row: None, turn: turn.map(Into::into) });
+        row: None, turn: turn.map(Into::into), seq: None });
 }
 
 fn handler(ctx: Arc<tools::ToolContext>) -> ServerRequestHandler {
@@ -516,7 +520,7 @@ fn record_research(registry: &MeetingRegistry, slot: &super::MeetingSlot, sessio
     }
     if slot.live_run.load(Ordering::Acquire) == run_id {
         sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: Some(role.into()),
-            text: Some(redacted), row: Some(row), turn: None });
+            text: Some(redacted), row: Some(row), turn: None, seq: None });
     }
 }
 
@@ -531,6 +535,10 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
               mut incoming: mpsc::UnboundedReceiver<Incoming>, sink: EventSink) {
     let mut partial: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut deltas: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // The voice's line being spoken (slice 1b J): its segment, and the
+    // caption last shown of it.
+    let mut caption_seq: u64 = 1;
+    let mut caption_shown = String::new();
     let flush = |partial: &mut std::collections::HashMap<String, String>, voice: u64| {
         for (role, text) in partial.drain() {
             record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
@@ -567,15 +575,31 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 let delta = p["delta"].as_str().unwrap_or_default();
                 *deltas.entry(role.clone()).or_default() += 1;
-                // Kept for the flush at close, and NEVER shown: a partial line
-                // can carry the first characters of a secret before the
-                // scanner can recognize it, so the dialog shows completed,
-                // redacted rows only (EYES-2 42cf6c37, d06ef04e).
-                partial.entry(role).or_default().push_str(delta);
+                // Kept for the flush at close. The raw partial is NEVER shown:
+                // it can carry the first characters of a secret before the
+                // scanner can recognise it (EYES-2 42cf6c37, d06ef04e). The
+                // voice's own line is captioned through `caption::safe_caption`
+                // instead — whole words only, unfinished blocks withheld, the
+                // rest redacted — and the caption is neither saved nor logged
+                // (slice 1b J).
+                let line = partial.entry(role.clone()).or_default();
+                line.push_str(delta);
+                if role == "assistant" && live {
+                    let shown = super::caption::safe_caption(line);
+                    if shown != caption_shown {
+                        caption_shown = shown.clone();
+                        sink(MeetingEvent { session_id: session_id.clone(), run_id, conn: Some(voice), kind: "caption".into(),
+                            role: Some("assistant".into()), text: Some(shown), row: None, turn: None, seq: Some(caption_seq) });
+                    }
+                }
             }
             "thread/realtime/transcript/done" => {
                 let role = p["role"].as_str().unwrap_or("assistant").to_string();
                 partial.remove(&role);
+                if role == "assistant" {
+                    caption_seq += 1;
+                    caption_shown.clear();
+                }
                 record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
                        p["text"].as_str().unwrap_or_default(), &sink, "final");
             }
@@ -1649,6 +1673,55 @@ mod tests {
         assert!(slot.inner.lock().await.run.is_none(), "a dead run is not handed to the next Start");
         let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
         assert!(rows.iter().all(|r| !r.text.contains(&token)), "{rows:?}");
+    }
+
+    /// Slice 1b J: the voice's line is captioned while it is spoken — whole
+    /// words only, a split secret never shown, the caption never saved — and
+    /// each line has its own segment; the user's own speech is not captioned.
+    #[tokio::test]
+    async fn the_voices_line_is_captioned_safely_while_it_is_spoken() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let slot = reg.slot("s-1").unwrap();
+        {
+            let mut inner = slot.inner.lock().await;
+            let mut run = ActiveRun::starting(1, 1, "attempt-a1");
+            run.phase = RunPhase::Live;
+            run.conn.store(1, Ordering::Release);
+            inner.run = Some(run);
+        }
+        slot.latest_run.store(1, Ordering::Release);
+        slot.live_run.store(1, Ordering::Release);
+        let (seen, sink) = sink();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        for delta in ["Slide 18 ", "uses ", &format!("key {}", &token[..9]), &token[9..], " here.", " Done"] {
+            tx.send(note("thread/realtime/transcript/delta", json!({"role": "assistant", "delta": delta}))).unwrap();
+        }
+        tx.send(note("thread/realtime/transcript/delta", json!({"role": "user", "delta": "my own words "}))).unwrap();
+        tx.send(note("thread/realtime/transcript/done", json!({"role": "assistant", "text": format!("Slide 18 uses key {token} here. Done")}))).unwrap();
+        tx.send(note("thread/realtime/transcript/delta", json!({"role": "assistant", "delta": "Next line "}))).unwrap();
+        let (conn, closed) = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().unwrap();
+            (Arc::clone(&run.conn), Arc::clone(&run.closed))
+        };
+        let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, conn,
+            Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(Research::default())), rx, sink));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let captions: Vec<(u64, String)> = seen.lock().unwrap().iter().filter(|e| e.kind == "caption")
+            .map(|e| (e.seq.unwrap(), e.text.clone().unwrap())).collect();
+        assert!(captions.iter().all(|(_, t)| !t.contains("ghp_") && !t.contains("a1B2")), "{captions:?}");
+        assert_eq!(captions.first(), Some(&(1, "Slide 18".to_string())), "{captions:?}");
+        assert!(captions.iter().any(|(seq, t)| *seq == 1 && t.contains("[redacted:") && t.ends_with("here.")), "{captions:?}");
+        assert_eq!(captions.last(), Some(&(2, "Next line".to_string())), "a new line is a new segment: {captions:?}");
+        assert!(seen.lock().unwrap().iter().filter(|e| e.kind == "caption").all(|e| e.conn == Some(1) && e.role.as_deref() == Some("assistant")));
+        assert!(captions.iter().all(|(_, t)| !t.contains("my own words")), "the user is not captioned");
+        drop(tx);
+        pump.await.unwrap();
+        let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
+        assert!(rows.iter().all(|r| !r.text.contains(&token)), "{rows:?}");
+        assert!(rows.iter().all(|r| r.text != "Slide 18"), "no caption is saved: {rows:?}");
     }
 
     fn sink() -> (Arc<std::sync::Mutex<Vec<MeetingEvent>>>, EventSink) {
