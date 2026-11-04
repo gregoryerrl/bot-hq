@@ -220,7 +220,7 @@ impl ToolContext {
                 let history = self.history.as_ref().context("this session's repository has no git history")?;
                 self.external(name, history.call(name, args))?
             }
-            "github_issue" | "github_pr" | "github_pr_review_comments" | "github_pr_diff" | "github_list" => {
+            "github_issue" | "github_pr" | "github_pr_review_comments" | "github_pr_diff" | "github_list" | "github_text" => {
                 let github = self.github.as_ref()
                     .context("this session's repository is not on GitHub, or the GitHub command line (gh) is not installed")?;
                 self.external(name, github.call(name, args))?
@@ -437,6 +437,7 @@ pub fn tool_specs(reach: Reach) -> Value {
         specs.push(json!({"type":"function","name":"github_pr","description":"One pull request of this project's repository: its text, state, branches, head commit, review decision, reviews, conversation comments (in a window, like github_issue), changed files, recent commits and CI checks.","inputSchema":{"type":"object","properties":{"number":number,"comments_from":number},"required":["number"],"additionalProperties":false}}));
         specs.push(json!({"type":"function","name":"github_pr_review_comments","description":"Inline review comments on a pull request's code lines, 15 a page, each with its file, line and the last lines of code it is on.","inputSchema":{"type":"object","properties":{"number":number,"page":{"type":"integer","minimum":1,"maximum":100}},"required":["number"],"additionalProperties":false}}));
         specs.push(json!({"type":"function","name":"github_pr_diff","description":"A pull request's changes as a unified diff, in pages of lines; path narrows it to one file or folder. Changes to protected files (credentials) are never shown.","inputSchema":{"type":"object","properties":window(json!({"number":number,"path":path})),"required":["number"],"additionalProperties":false}}));
+        specs.push(json!({"type":"function","name":"github_text","description":"One text of an issue or pull request, whole, in pages of lines — for a body, comment or review the other GitHub tools cut short: part body; comment or review with the n they listed; review_comment with its id.","inputSchema":{"type":"object","properties":window(json!({"kind":{"type":"string","enum":["issue","pull_request"]},"number":number,"part":{"type":"string","enum":["body","comment","review","review_comment"]},"n":number,"id":number})),"required":["kind","number"],"additionalProperties":false}}));
         specs.push(json!({"type":"function","name":"github_list","description":"List this project's issues or pull requests, newest first, by state and an optional GitHub search text (it always searches this repository only). Says when more may exist.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["issues","pull_requests"]},"state":{"type":"string","enum":["open","closed","merged","all"]},"search":{"type":"string","maxLength":200},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}));
     }
     if reach.web {
@@ -499,7 +500,7 @@ mod tests {
         }
         let all = tool_specs(Reach { repo: true, cl: true, history: true, github: true, web: true }).to_string();
         for tool in ["git_log", "git_show", "github_issue", "github_pr", "github_pr_review_comments", "github_pr_diff",
-                     "github_list", "web_search", "web_fetch", "repo_read"] {
+                     "github_list", "github_text", "web_search", "web_fetch", "repo_read"] {
             assert!(all.contains(&format!("\"name\":\"{tool}\"")), "{tool}");
         }
     }

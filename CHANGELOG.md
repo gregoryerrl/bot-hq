@@ -61,7 +61,8 @@ that document: it is refused until a fresh draft is made over it. A document nam
 that does not quite match is answered with the closest names. **The meeting can now dig past the
 session**: ask about an issue or pull request and its researcher reads it on GitHub (the project
 repository's own, through your `gh` login) with its comments, reviews, inline review comments, the
-changes under review and CI checks; ask why code is the way it is and it reads the git history; ask
+changes under review and CI checks — a long comment or review it summarised can be read whole, and a
+diff read while the pull request moved is read again; ask why code is the way it is and it reads the git history; ask
 about outside documentation and it searches the web and opens the page it relies on. Everything is
 read-only; changes to credential files are never shown, even in a diff or a commit; local and
 private network addresses are never opened; a partial list or comment thread is said to be partial;

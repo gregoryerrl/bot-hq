@@ -86,7 +86,7 @@ project works, its scope, history, decisions and conventions are in the Context 
 session_overview lists its files) and in the code (repo_search, repo_read). Why the code is the way it is: its \
 history (git_log by path or message text, then git_show). Issues, pull requests, what reviewers and reporters \
 said, the changes under review and CI results: GitHub (github_list, github_issue, github_pr, \
-github_pr_review_comments, github_pr_diff). Outside documentation and public facts: web_search, then web_fetch \
+github_pr_review_comments, github_pr_diff; github_text reads one long text whole). Outside documentation and public facts: web_search, then web_fetch \
 the page you rely on — a search snippet is not a source. Search the web only for public terms: never put this \
 session's private details (task text, names, code, customer data) in a query. For a question about an issue, \
 a feature, a scope or a term, search those as well before you answer; large files, diffs and pages can be read \

@@ -34,17 +34,55 @@ impl Output {
     }
 }
 
+/// What a bounded run must not leave behind, however it ends (EYES-2
+/// adac948b): the child's process group — a grandchild that inherited a pipe
+/// — and the task draining stderr. Dropped last: on a timeout, a cut-off
+/// output or the caller's cancellation, the group is killed while the child
+/// is still unreaped (its id cannot have been reused), and the drainer is
+/// aborted.
+struct Running {
+    child: tokio::process::Child,
+    /// The child's process group (Unix), until the child is seen to exit.
+    group: Option<i32>,
+    drainer: Option<tokio::task::JoinHandle<Vec<u8>>>,
+}
+
+impl Running {
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.group {
+            // SAFETY: kill(2) of the group our own, not yet reaped, child leads.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill_group();
+        if let Some(drainer) = self.drainer.take() {
+            drainer.abort();
+        }
+    }
+}
+
 /// Run `cmd` with no stdin, keeping at most `max_stdout` bytes of its stdout,
-/// within `limit`. The child is killed when it overruns the cap (after the
-/// cap is read), when the limit passes, and when this future is dropped.
+/// within `limit`. The child's whole process group is killed when it overruns
+/// the cap (after the cap is read), when the limit passes, and when this
+/// future is dropped.
 pub async fn run_bounded(mut cmd: tokio::process::Command, max_stdout: usize, limit: Duration) -> Result<Output> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().context("the command could not be started")?;
     let mut stdout = child.stdout.take().context("no stdout")?;
     let mut stderr = child.stderr.take().context("no stderr")?;
+    let group = if cfg!(unix) { child.id().map(|pid| pid as i32) } else { None };
     // stderr is drained to its end (a child blocked on a full pipe never
     // exits); only its start is kept.
-    let errors = tokio::spawn(async move {
+    let drainer = tokio::spawn(async move {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
         while let Ok(n) = stderr.read(&mut buf).await {
@@ -56,9 +94,8 @@ pub async fn run_bounded(mut cmd: tokio::process::Command, max_stdout: usize, li
         }
         kept
     });
-    // The child and its stdout belong to this future: dropped with it at the
-    // limit (the child is killed), and closed before stderr is awaited.
-    let run = async move {
+    let mut running = Running { child, group, drainer: Some(drainer) };
+    let run = async {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut truncated = false;
@@ -75,26 +112,29 @@ pub async fn run_bounded(mut cmd: tokio::process::Command, max_stdout: usize, li
             }
             out.extend_from_slice(&buf[..n]);
         }
-        if truncated {
-            let _ = child.start_kill();
-        }
-        let status = child.wait().await?;
         drop(stdout);
+        if truncated {
+            running.kill_group();
+            let _ = running.child.start_kill();
+        }
+        let status = running.child.wait().await?;
+        // Reaped: its id may be reused, so its group is never signalled now.
+        running.group = None;
         Ok::<_, anyhow::Error>((status, out, truncated))
     };
-    match tokio::time::timeout(limit, run).await {
-        Ok(done) => {
-            let (status, stdout, truncated) = done?;
-            // A grandchild still holding stderr open cannot hold the answer.
-            let kept = tokio::time::timeout(Duration::from_secs(2), errors).await.ok().and_then(Result::ok).unwrap_or_default();
-            let stderr = String::from_utf8_lossy(&kept).into_owned();
-            Ok(Output { code: status.code(), stdout, stderr, truncated })
-        }
-        Err(_) => {
-            errors.abort();
-            bail!("it did not finish within {} seconds", limit.as_secs())
-        }
-    }
+    let done = match tokio::time::timeout(limit, run).await {
+        Ok(done) => done?,
+        Err(_) => bail!("it did not finish within {} seconds", limit.as_secs()),
+    };
+    let (status, stdout, truncated) = done;
+    // A grandchild still holding stderr open cannot hold the answer: two
+    // seconds, then the drainer is aborted with `running`.
+    let kept = match running.drainer.as_mut() {
+        Some(drainer) => tokio::time::timeout(Duration::from_secs(2), drainer).await.ok().and_then(Result::ok).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = String::from_utf8_lossy(&kept).into_owned();
+    Ok(Output { code: status.code(), stdout, stderr, truncated })
 }
 
 /// Run `fut` unless the meeting ends first (its process stopped): an
@@ -180,6 +220,24 @@ mod tests {
         let err = run_bounded(cmd, 1000, Duration::from_millis(300)).await.err().unwrap();
         assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// EYES-2 adac948b: a run its caller drops leaves neither its stderr
+    /// drainer nor a grandchild that inherited the pipe.
+    #[tokio::test]
+    async fn a_cancelled_run_leaves_no_drainer_and_no_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-lived");
+        let mut cmd = crate::process::tokio_command("sh");
+        cmd.args(["-c", &format!("(sleep 1; touch '{}') >&2 & sleep 30", marker.display())]);
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        let cut = tokio::time::timeout(Duration::from_millis(300), run_bounded(cmd, 1000, Duration::from_secs(60))).await;
+        assert!(cut.is_err(), "the caller cut the run off");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(metrics.num_alive_tasks(), before, "the stderr drainer was stopped with the run");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "the grandchild died with the group");
     }
 
     #[tokio::test]

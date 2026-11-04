@@ -2629,8 +2629,10 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   repository's own GitHub issues and pull requests (`github_*`, through the
   user's `gh` login; owner/repo resolved by the host from `origin` and passed
   as `--repo`; fixed `issue|pr view|list|diff` subcommands with `--json`
-  fields, plus one host-built GET of a PR's inline review comments; search
-  qualifiers that would leave the repository refused), and the public web
+  fields, plus host-built GETs of a PR's inline review comments; search
+  qualifiers that would leave the repository refused; a PR diff is pinned to
+  the head and base read before and after it; any text cut short is readable
+  whole with `github_text`), and the public web
   (`web_search` — the app's search — and `web_fetch`, a credential-free reader:
   http/https on standard ports, no proxy/cookies/auth, every literal address,
   every DNS answer (the client's own resolver) and every redirect checked
