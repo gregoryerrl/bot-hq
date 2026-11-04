@@ -27,7 +27,7 @@ describe("buildItems", () => {
     expect(first.checks).toEqual(['cl_read {"path":"talk.md"}', "session_doc_read {}"]);
     expect(first.answers).toEqual(["For slide 18, we scale the columns."]);
     expect(researchSummary(first)).toBe("Research · 2 checks · 9 s");
-    expect(researchSummary(items[4] as ResearchItem)).toBe("Research · 1 check · no answer yet");
+    expect(researchSummary(items[4] as ResearchItem)).toBe("Research · 1 check · no recorded answer");
   });
 
   it("names the orientation's card Preparation", () => {

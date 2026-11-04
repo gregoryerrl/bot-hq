@@ -187,7 +187,7 @@ describe("MeetingDialog", () => {
     emit({ session_id: "s1", run_id: 2, conn: 7, kind: "final", role: "assistant", text: "another connection's line" });
     expect(await screen.findByText("DNS turns names into addresses.")).toBeInTheDocument();
     // A check folds into a closed research line; opened, it lists the check.
-    const fold = screen.getByRole("button", { name: "Research · 1 check · no answer yet" });
+    const fold = screen.getByRole("button", { name: "Research · 1 check · no recorded answer" });
     expect(fold).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(fold);
     expect(screen.getByText("session_doc_read")).toBeInTheDocument();
@@ -544,7 +544,7 @@ describe("MeetingDialog", () => {
       turn("assistant");
       expect(audio.muted).toBe(false);
       // Its answer's turn is running: the status says so (slice 1b I).
-      expect(await screen.findByText("Live · Speaking")).toBeInTheDocument();
+      expect(await screen.findByText("Live · Speaking…")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Stop talking" })).toBeEnabled();
     } finally {
       vi.unstubAllGlobals();
@@ -606,7 +606,7 @@ describe("MeetingDialog", () => {
     backend({ orient: () => new Promise((r) => (finish = r)) });
     render(dialog("s1"));
     await clickStart();
-    expect(await screen.findByText(/^Preparing… \d+ s$/)).toBeInTheDocument();
+    expect(await screen.findByText("Preparing…")).toBeInTheDocument();
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(callsOf("meeting_orient")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
     expect(getUserMedia()).not.toHaveBeenCalled();
@@ -678,7 +678,7 @@ describe("MeetingDialog", () => {
     const emit = (text: string) =>
       act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, kind: "researching", role: null, text } }));
     emit("started");
-    expect(await screen.findByText(/^Live · Researching… \d+ s$/)).toBeInTheDocument();
+    expect(await screen.findByText("Live · Researching…")).toBeInTheDocument();
     emit("finished");
     expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
   });
@@ -737,11 +737,11 @@ describe("MeetingDialog", () => {
     const dc = (type: string, role?: string) =>
       act(() => FakePC.last!.dc!.onmessage?.({ data: JSON.stringify(role ? { type, turn: { role } } : { type }) }));
     dc("turn.created", "user");
-    expect(await screen.findByText(/^Live · Hearing you… \d+ s$/)).toBeInTheDocument();
+    expect(await screen.findByText("Live · Hearing you…")).toBeInTheDocument();
     dc("turn.done", "user");
     expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
     dc("turn.created", "assistant");
-    expect(await screen.findByText("Live · Speaking")).toBeInTheDocument();
+    expect(await screen.findByText("Live · Speaking…")).toBeInTheDocument();
     dc("turn.done", "assistant");
     expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
     expect(screen.getByText("Mic on")).toBeInTheDocument();
@@ -786,40 +786,126 @@ describe("MeetingDialog", () => {
     expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
   });
 
-  // EYES-2 72e12de1: a newer draft never overwrites what the user is typing.
-  it("keeps the user's notes edits when a newer draft arrives, until they choose", async () => {
-    let current: unknown = { draft_id: "d1", meeting_no: 2, slug: "meeting-2-notes", body: "First draft.", lines_covered: 10,
-      expected: null, saved_at: null };
+  /** A dialog whose meeting_get answers with the CURRENT value of
+   *  `drafts[sessionId]`, so a test can change a session's draft and refetch. */
+  function notesBackend(drafts: Record<string, unknown>) {
     backend();
     const base = mockInvoke.getMockImplementation()!;
     mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       const out = await base(cmd, args as Parameters<typeof invoke>[1]);
-      return cmd === "meeting_get" ? { ...(out as object), notes_draft: current } : out;
+      if (cmd !== "meeting_get") return out;
+      const sid = (args as { sessionId: string }).sessionId;
+      return { ...(out as object), notes_draft: drafts[sid] ?? null };
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
+    const ui = (sessionId: string) => (
       <QueryClientProvider client={client}>
-        <MeetingDialog sessionId="s1" open onClose={() => {}} />
-      </QueryClientProvider>,
+        <MeetingDialog sessionId={sessionId} open onClose={() => {}} />
+      </QueryClientProvider>
     );
+    const refetch = (sessionId: string) => act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId }] }));
+    return { ui, refetch };
+  }
+  const notesDraft = (id: string, meeting: number, body: string) => ({
+    draft_id: id, meeting_no: meeting, slug: `meeting-${meeting}-notes`, body, lines_covered: 10, expected: null, saved_at: null,
+  });
+
+  // EYES-2 72e12de1: a newer draft of the same meeting never overwrites what
+  // the user is typing; they choose, and Save waits for the choice.
+  it("keeps the user's notes edits when a newer draft of the same meeting arrives, until they choose", async () => {
+    const drafts: Record<string, unknown> = { s1: notesDraft("d1", 2, "First draft.") };
+    const { ui, refetch } = notesBackend(drafts);
+    render(ui("s1"));
     const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toBe("First draft."));
     fireEvent.change(box, { target: { value: "First draft, with my edit." } });
-    current = { draft_id: "d2", meeting_no: 2, slug: "meeting-2-notes", body: "Second draft.", lines_covered: 30, expected: null, saved_at: null };
-    await act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId: "s1" }] }));
-    expect(await screen.findByText(/A newer draft is ready/)).toBeInTheDocument();
+    drafts.s1 = notesDraft("d2", 2, "Second draft.");
+    await refetch("s1");
+    expect(await screen.findByText(/A newer draft of these notes is ready/)).toBeInTheDocument();
     expect(box.value).toBe("First draft, with my edit.");
+    expect(screen.getByRole("button", { name: "Save to this session" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Keep my edits" }));
     expect(box.value).toBe("First draft, with my edit.");
     fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
     await waitFor(() =>
       expect(callsOf("meeting_notes_save")).toEqual([{ sessionId: "s1", draftId: "d2", body: "First draft, with my edit." }]),
     );
+    expect(await screen.findByText("Saved to this session as meeting-2-notes.")).toBeInTheDocument();
 
-    current = { draft_id: "d3", meeting_no: 2, slug: "meeting-2-notes", body: "Third draft.", lines_covered: 40, expected: null, saved_at: null };
-    await act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId: "s1" }] }));
+    drafts.s1 = notesDraft("d3", 2, "Third draft.");
+    await refetch("s1");
+    const next = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
+    await waitFor(() => expect(next.value).toBe("Third draft."));
+    fireEvent.change(next, { target: { value: "Third, edited." } });
+    drafts.s1 = notesDraft("d4", 2, "Fourth draft.");
+    await refetch("s1");
     fireEvent.click(await screen.findByRole("button", { name: "Use the new draft" }));
-    expect(box.value).toBe("Third draft.");
+    expect(next.value).toBe("Fourth draft.");
+  });
+
+  // EYES-2 3b8f8847: a draft of ANOTHER meeting is not a revision of the
+  // edited one — its edits cannot be kept under it, and nothing saves.
+  it("never saves one meeting's edited notes as another meeting's", async () => {
+    const drafts: Record<string, unknown> = { s1: notesDraft("d1", 2, "Meeting 2 notes.") };
+    const { ui, refetch } = notesBackend(drafts);
+    render(ui("s1"));
+    const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("Meeting 2 notes."));
+    fireEvent.change(box, { target: { value: "Meeting 2 notes, edited." } });
+    drafts.s1 = notesDraft("d9", 3, "Meeting 3 notes.");
+    await refetch("s1");
+    expect(await screen.findByText(/Meeting 3's notes draft replaced this one/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Keep my edits" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Save to this session" })).toBeDisabled();
+    expect(screen.getByText("meeting-2-notes")).toBeInTheDocument();
+    expect(box.value).toBe("Meeting 2 notes, edited.");
+    fireEvent.click(screen.getByRole("button", { name: "Show meeting 3's draft" }));
+    expect(box.value).toBe("Meeting 3 notes.");
+    expect(screen.getByText("meeting-3-notes")).toBeInTheDocument();
+    expect(callsOf("meeting_notes_save")).toHaveLength(0);
+  });
+
+  // EYES-2 3b8f8847: switching sessions neither carries one session's notes
+  // into another's draft nor loses them — they come back with their session.
+  it("keeps each session's notes edits and question to that session", async () => {
+    const drafts: Record<string, unknown> = { s1: notesDraft("a1", 2, "A's draft."), s2: notesDraft("b1", 5, "B's draft.") };
+    const { ui } = notesBackend(drafts);
+    const view = render(ui("s1"));
+    const box = () => screen.getByLabelText("Meeting notes") as HTMLTextAreaElement;
+    await waitFor(() => expect(box().value).toBe("A's draft."));
+    fireEvent.change(box(), { target: { value: "A's draft, edited." } });
+    view.rerender(ui("s2"));
+    await waitFor(() => expect(box().value).toBe("B's draft."));
+    expect(screen.getByText("meeting-5-notes")).toBeInTheDocument();
+    expect(screen.queryByText(/newer draft/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() => expect(callsOf("meeting_notes_save")).toEqual([{ sessionId: "s2", draftId: "b1", body: "B's draft." }]));
+    view.rerender(ui("s1"));
+    await waitFor(() => expect(box().value).toBe("A's draft, edited."));
+    expect(screen.getByText("meeting-2-notes")).toBeInTheDocument();
+  });
+
+  it("a send that finishes after a session switch leaves the new session's question alone", async () => {
+    let finish: (v: unknown) => void = () => {};
+    backend();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_send_text" ? new Promise((r) => (finish = r)) : base(cmd, args as Parameters<typeof invoke>[1]),
+    );
+    const view = render(dialog("s1"));
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "Same words" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await waitFor(() => expect(callsOf("meeting_send_text")).toHaveLength(1));
+    view.rerender(dialog("s2"));
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const box = screen.getByLabelText("Ask the meeting") as HTMLInputElement;
+    fireEvent.change(box, { target: { value: "Same words" } });
+    await act(async () => finish(null));
+    expect(box.value).toBe("Same words");
+    expect(screen.getByRole("button", { name: "Ask" })).toBeEnabled();
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {

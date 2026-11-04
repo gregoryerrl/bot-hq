@@ -852,7 +852,9 @@ export function SessionView() {
         </div>
       </header>
 
-      <MeetingDialog sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
+      {/* One instance per session (EYES-2 3b8f8847): no form state can
+          outlive the session it belongs to. */}
+      <MeetingDialog key={sessionId} sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
 
       <ConfirmDialog
         open={showCloseConfirm}

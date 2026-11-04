@@ -119,6 +119,7 @@ export function researchSummary(card: ResearchItem): string {
   const parts: string[] = [card.label];
   if (card.checks.length > 0) parts.push(`${card.checks.length} ${card.checks.length === 1 ? "check" : "checks"}`);
   if (card.ms !== null) parts.push(duration(card.ms));
-  if (card.answers.length === 0) parts.push("no answer yet");
+  // Not "yet": a lookup that failed or was stopped never gets one.
+  if (card.answers.length === 0) parts.push("no recorded answer");
   return parts.join(" · ");
 }
