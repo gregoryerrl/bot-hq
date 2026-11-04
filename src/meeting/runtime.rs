@@ -539,10 +539,19 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
     // caption last shown of it.
     let mut caption_seq: u64 = 1;
     let mut caption_shown = String::new();
+    // A line cut off by a close or the stream's end (EYES-2 089348f6): its
+    // last word may be an unfinished secret no scanner can recognise yet, so
+    // it keeps only what a caption could show — whole words, no unclosed
+    // block — before it is saved or shown, for either speaker. A transport
+    // ending is no proof a token became safe.
     let flush = |partial: &mut std::collections::HashMap<String, String>, voice: u64| {
         for (role, text) in partial.drain() {
+            let kept = super::caption::safe_caption(&text);
+            if kept.is_empty() {
+                continue;
+            }
             record(&registry, &slot, &session_id, run_id, Some(voice), meeting_no, &role, "speech",
-                   &format!("{} [cut off]", text.trim()), &sink, "final");
+                   &format!("{kept} [cut off]"), &sink, "final");
         }
     };
     while let Some(event) = incoming.recv().await {
@@ -738,6 +747,10 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 // effects on the next one (EYES-2 a418be64).
                 flush(&mut partial, voice);
                 deltas.clear();
+                // The next connection's first line is a new caption segment,
+                // compared with nothing (EYES-2 7fb86ffe).
+                caption_seq += 1;
+                caption_shown.clear();
                 {
                     // The call ended (remotely or by stop): the run can
                     // connect again with a fresh offer (EYES-2 37561221).
@@ -1722,6 +1735,67 @@ mod tests {
         let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
         assert!(rows.iter().all(|r| !r.text.contains(&token)), "{rows:?}");
         assert!(rows.iter().all(|r| r.text != "Slide 18"), "no caption is saved: {rows:?}");
+    }
+
+    /// EYES-2 089348f6: a line cut off mid-secret — by a remote close or the
+    /// stream's end, for either speaker — keeps only its whole words; the
+    /// unfinished fragment is neither saved nor shown. EYES-2 7fb86ffe: the
+    /// next connection's first line is a new caption segment.
+    #[tokio::test]
+    async fn a_line_cut_off_mid_secret_keeps_only_its_whole_words() {
+        let jwt_head = format!("eyJ{}.eyJ{}", "Q".repeat(30), "R".repeat(30));
+        let pem = format!("-----BEGIN PRIVATE KEY-----\nMII{}", "S".repeat(40));
+        for (role, fragment) in [("assistant", format!("sk-{}", "T".repeat(31))), ("user", jwt_head.clone()), ("assistant", pem.clone())] {
+            for by_close in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+                let slot = reg.slot("s-1").unwrap();
+                {
+                    let mut inner = slot.inner.lock().await;
+                    let mut run = ActiveRun::starting(1, 1, "attempt-a1");
+                    run.phase = RunPhase::Live;
+                    run.conn.store(1, Ordering::Release);
+                    inner.run = Some(run);
+                }
+                slot.latest_run.store(1, Ordering::Release);
+                slot.live_run.store(1, Ordering::Release);
+                let (seen, sink) = sink();
+                let (tx, rx) = mpsc::unbounded_channel();
+                tx.send(note("thread/realtime/transcript/delta", json!({"role": role, "delta": format!("Hello there, the value is {fragment}")}))).unwrap();
+                if by_close {
+                    tx.send(note("thread/realtime/closed", json!({"reason": "transport_closed"}))).unwrap();
+                }
+                let (conn, closed) = {
+                    let inner = slot.inner.lock().await;
+                    let run = inner.run.as_ref().unwrap();
+                    (Arc::clone(&run.conn), Arc::clone(&run.closed))
+                };
+                let pump = tokio::spawn(pump(Arc::clone(&reg), Arc::clone(&slot), "s-1".into(), 1, 1, Arc::clone(&conn),
+                    Arc::clone(&closed), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(Research::default())), rx, sink));
+                if by_close {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // A resumed connection opening with the same words gets
+                    // its caption at once, as a new segment.
+                    conn.store(2, Ordering::Release);
+                    tx.send(note("thread/realtime/transcript/delta", json!({"role": "assistant", "delta": "Hello there, "}))).unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                drop(tx);
+                pump.await.unwrap();
+                let piece: String = fragment.chars().skip(3).take(12).collect();
+                let rows = store::read_transcript(dir.path(), "s-1", 10).unwrap().0;
+                let cut = rows.iter().find(|r| r.role == role).unwrap_or_else(|| panic!("{role}/{by_close}: {rows:?}"));
+                assert_eq!(cut.text, "Hello there, the value is [cut off]", "{role}/{by_close}");
+                let events = seen.lock().unwrap().clone();
+                assert!(events.iter().all(|e| !e.text.as_deref().unwrap_or("").contains(&piece)
+                    && !e.row.as_ref().is_some_and(|r| r.text.contains(&piece))), "{role}/{by_close}: {events:?}");
+                if by_close {
+                    let last = events.iter().rev().find(|e| e.kind == "caption").unwrap();
+                    assert_eq!((last.conn, last.text.as_deref()), (Some(2), Some("Hello there,")), "{events:?}");
+                    assert_eq!(last.seq, Some(2), "the close began a new segment: {events:?}");
+                }
+            }
+        }
     }
 
     fn sink() -> (Arc<std::sync::Mutex<Vec<MeetingEvent>>>, EventSink) {
