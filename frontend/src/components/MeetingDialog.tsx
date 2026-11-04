@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriEvent } from "../hooks/useTauriEvent";
@@ -14,6 +14,9 @@ import {
   type MeetingLink,
 } from "../lib/meetingRtc";
 import { cn } from "../lib/cn";
+import { buildItems, researchSummary, type ResearchItem, type TranscriptRow } from "../lib/meetingTranscript";
+import { ChevronDownIcon, ChevronRightIcon, MicIcon } from "./icons";
+import { Markdown } from "./Markdown";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import type { MeetingHoldView } from "./WorkHoldBanner";
@@ -23,14 +26,6 @@ interface MeetingModel {
   id: string;
   display_name: string;
   model_name: string;
-}
-interface TranscriptRow {
-  meeting_no: number;
-  run_id: number;
-  role: string;
-  source: string;
-  text: string;
-  at: string;
 }
 /** A meeting-notes draft waiting for the user's Save (slice 1b G). */
 interface NotesDraft {
@@ -61,6 +56,8 @@ interface MeetingEvent {
   kind: string;
   role: string | null;
   text: string | null;
+  /** The saved row a row event shows (slice 1b I); absent from older builds. */
+  row?: TranscriptRow | null;
 }
 
 type Status = "idle" | "starting" | "orienting" | "connecting" | "live" | "ending" | "error";
@@ -137,14 +134,58 @@ function pauseAttempt(a: Attempt): Promise<unknown> {
   return invoke("meeting_pause", { sessionId: a.sessionId, runId: a.runId, attempt: a.id }).catch(() => {});
 }
 
-const ROLE_LABEL: Record<string, string> = {
-  user: "You",
-  assistant: "Meeting",
-  check: "Checking",
-  research: "Found",
-  briefing: "Briefing",
-  system: "bot-hq",
-};
+/** What the status line follows of the voice service (slice 1b I): whether
+ *  it holds the user's turn open (and since when), and whether its own turn
+ *  is running. */
+interface Turns {
+  userSince: number | null;
+  assistant: boolean;
+}
+const NO_TURNS: Turns = { userSince: null, assistant: false };
+
+/** Whole seconds since `t` (ms). */
+const since = (t: number): number => Math.max(0, Math.round((Date.now() - t) / 1000));
+
+
+/** A research card: one line, opened on demand to the researcher's exact
+ *  answer and the checks it made (slice 1b I). */
+function ResearchCard({ card, open, onToggle }: { card: ResearchItem; open: boolean; onToggle: () => void }) {
+  const bodyId = `meeting-card-${card.key}`;
+  return (
+    <div className="my-1">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        aria-controls={bodyId}
+        className="flex w-full items-start gap-2 rounded border border-outline-variant bg-surface px-2 py-1 text-left font-code-sm text-code-sm text-on-surface-variant transition-colors hover:bg-surface-container-high"
+      >
+        <span aria-hidden className="w-3 shrink-0">
+          {open ? <ChevronDownIcon className="mt-0.5 size-3" /> : <ChevronRightIcon className="mt-0.5 size-3" />}
+        </span>
+        <span className="min-w-0 flex-1 break-words">{researchSummary(card)}</span>
+      </button>
+      {open && (
+        <div id={bodyId} className="mt-1 space-y-2 border-l border-outline-variant pl-3">
+          {card.answers.map((answer, i) => (
+            <Markdown key={i} className="font-body-md text-body-md">
+              {answer}
+            </Markdown>
+          ))}
+          {card.checks.length > 0 && (
+            <ol aria-label="Checks" className="space-y-0.5 font-code-sm text-code-sm text-muted">
+              {card.checks.map((c, i) => (
+                <li key={i} className="break-words">
+                  {c}
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * The session's voice meeting (plan of s-fcf14763, slice 1): a read-only Codex
@@ -157,6 +198,11 @@ const ROLE_LABEL: Record<string, string> = {
  * connect is pending abandons that request and stops its tracks. Ownership of
  * the run lives in the backend, keyed by session and request, so it survives
  * this dialog's remounts (EYES-2 2b389712).
+ *
+ * The window (slice 1b I) is one conversation — You and Assistant — with the
+ * researcher's work folded into one card per research turn, a status line
+ * that says what the voice service is doing (from its own turn events), and
+ * the microphone figures behind Details.
  */
 export function MeetingDialog({
   sessionId,
@@ -177,22 +223,25 @@ export function MeetingDialog({
   const [micNote, setMicNote] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [rows, setRows] = useState<TranscriptRow[]>([]);
-  const [partial, setPartial] = useState<Record<string, string>>({});
-  const [checking, setChecking] = useState(false);
   // When the researcher's current turn started (slice 1b E2): shown while a
   // lookup really runs, so a voice that only SAYS it is checking shows none.
   const [researchSince, setResearchSince] = useState<number | null>(null);
+  // The voice service's own turn boundaries (slice 1b I).
+  const [turns, setTurns] = useState<Turns>(NO_TURNS);
   // When this request's orientation began, and what came of it (slice 1b F1).
   const [orientSince, setOrientSince] = useState<number | null>(null);
   const [orientNote, setOrientNote] = useState<string | null>(null);
-  // A second's tick while orienting, so its counter moves.
+  // A call that closed by itself, said once (slice 1b I).
+  const [dropNote, setDropNote] = useState<string | null>(null);
+  // A second's tick while orienting or live, so the counters move.
   const [, setTick] = useState(0);
   useEffect(() => {
-    if (status !== "orienting") return;
+    if (status !== "orienting" && status !== "live") return;
     const t = window.setInterval(() => setTick((n) => n + 1), 1000);
     return () => window.clearInterval(t);
   }, [status]);
   const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
   // The request this view is showing, or null. Every continuation compares
   // its own request object with it after each await — never a bare run
   // number, which repeats across sessions.
@@ -202,6 +251,7 @@ export function MeetingDialog({
   // The current request's meter and sampling timers; cleared by teardown.
   const timersRef = useRef<number[]>([]);
   const [diag, setDiag] = useState<Diag>(NO_DIAG);
+  const [showDetails, setShowDetails] = useState(false);
   // The boundary of what the voice was given (slice 1b C3).
   const [restored, setRestored] = useState<string | null>(null);
   // Stop pressed: the voice is silenced locally (D1).
@@ -213,6 +263,11 @@ export function MeetingDialog({
   // to the note (EYES-1 c780f25d).
   const silenceRef = useRef<{ attempt: Attempt; fresh: boolean } | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  // Following the newest line only while the user is at the bottom (slice 1b I).
+  const atBottomRef = useRef(true);
+  const [unseen, setUnseen] = useState(0);
+  const [openCards, setOpenCards] = useState<ReadonlySet<string>>(new Set());
+  const items = useMemo(() => buildItems(rows), [rows]);
 
   // The saved transcript and the remembered model, on open.
   useEffect(() => {
@@ -225,8 +280,30 @@ export function MeetingDialog({
   }, [models, modelId]);
   useEffect(() => {
     const el = listRef.current;
+    if (!el) return;
+    if (atBottomRef.current) el.scrollTop = el.scrollHeight;
+    else setUnseen((n) => n + 1);
+  }, [rows.length]);
+  const onScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    atBottomRef.current = bottom;
+    if (bottom) setUnseen(0);
+  };
+  const jumpToLatest = () => {
+    const el = listRef.current;
+    atBottomRef.current = true;
+    setUnseen(0);
     if (el) el.scrollTop = el.scrollHeight;
-  }, [rows, partial]);
+  };
+  const toggleCard = (key: string) =>
+    setOpenCards((open) => {
+      const next = new Set(open);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
 
   useTauriEvent<MeetingEvent>(
     "meeting:event",
@@ -237,21 +314,25 @@ export function MeetingDialog({
       // checks and results belong to the meeting (EYES-2 f3ac1677).
       if (e.conn !== null && e.conn !== a.conn) return;
       if (e.kind === "final" || e.kind === "check" || e.kind === "research" || e.kind === "error") {
-        const role = e.role ?? "system";
-        if (e.kind === "final") setPartial((p) => ({ ...p, [role]: "" }));
-        if (e.kind === "check") setChecking(true);
-        if (e.kind === "research" || (e.kind === "final" && role === "assistant")) setChecking(false);
-        setRows((r) => [
-          ...r,
-          { meeting_no: e.run_id, run_id: e.run_id, role, source: e.kind, text: e.text ?? "", at: new Date().toISOString() },
-        ]);
+        // The saved row itself when the backend sends it (slice 1b I).
+        const row: TranscriptRow = e.row ?? {
+          meeting_no: e.run_id,
+          run_id: e.run_id,
+          role: e.role ?? "system",
+          source: e.kind,
+          text: e.text ?? "",
+          at: new Date().toISOString(),
+        };
+        setRows((r) => [...r, row]);
       } else if (e.kind === "notes_draft") {
         void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: e.session_id }] });
       } else if (e.kind === "researching") {
         setResearchSince(e.text === "started" ? Date.now() : null);
       } else if (e.kind === "closed") {
         // The call closed by itself (or the process ended): the meeting is
-        // paused, not ended — Resume reconnects it (slice 1b B2).
+        // paused, not ended — Resume reconnects it (slice 1b B2). Said once,
+        // with its reason and time (slice 1b I).
+        setDropNote(`The voice connection closed${e.text ? ` (${e.text})` : ""} at ${clock(new Date().toISOString())}.`);
         teardown("pause");
       }
     },
@@ -271,9 +352,8 @@ export function MeetingDialog({
     setSilenced(false);
     closeLink(linkRef.current, audioRef.current);
     linkRef.current = null;
-    setPartial({});
-    setChecking(false);
     setResearchSince(null);
+    setTurns(NO_TURNS);
     setOrientSince(null);
     setStatus("idle");
     if (a) {
@@ -298,6 +378,7 @@ export function MeetingDialog({
   // dialog starts clean (EYES-2 3412696c).
   useEffect(() => {
     setRows([]);
+    setDropNote(null);
     return () => teardown("pause");
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -305,6 +386,7 @@ export function MeetingDialog({
   const endPaused = async () => {
     if (view?.run_id == null || view.epoch == null) return;
     setError(null);
+    setDropNote(null);
     try {
       await invoke("meeting_end_paused", { sessionId, runId: view.run_id, epoch: view.epoch });
     } catch (err) {
@@ -317,6 +399,7 @@ export function MeetingDialog({
   const begin = async (resume: { runId: number; epoch: number } | null) => {
     setError(null);
     setMicNote(null);
+    setDropNote(null);
     // Started inside the click, so the remote voice may play.
     const audio = new Audio();
     audio.autoplay = true;
@@ -382,6 +465,20 @@ export function MeetingDialog({
       }
       linkRef.current = link;
       link.service.onTurn = (role) => voiceTurn(a, role);
+      link.service.onSignal = (signal) => {
+        if (attemptRef.current !== a) return;
+        setTurns((t) =>
+          signal === "user_started"
+            ? { ...t, userSince: Date.now() }
+            : signal === "user_done"
+              ? { ...t, userSince: null }
+              : signal === "assistant_started"
+                ? { ...t, assistant: true }
+                : signal === "assistant_done"
+                  ? { ...t, assistant: false }
+                  : t,
+        );
+      };
       if (link.micError) setMicNote(`No microphone (${link.micError}). You can still listen and type.`);
       setStatus("connecting");
       const answer = await invoke<{ sdp: string; conn: number; restored: number; shortened: number }>("meeting_connect", {
@@ -402,6 +499,7 @@ export function MeetingDialog({
       await link.pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       if (!mine()) return;
       setMicEnabled(link, !muted);
+      setTurns(NO_TURNS);
       setStatus("live");
       startDiagnostics(a, link);
     } catch (err) {
@@ -522,36 +620,64 @@ export function MeetingDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** Ask the researcher in writing. The text stays in the field until the
+   *  send succeeds: a failed send keeps the only copy (slice 1b I). */
   const send = async () => {
     const a = attemptRef.current;
     const body = text.trim();
-    if (!a || a.runId === null || !body) return;
-    setText("");
+    if (!a || a.runId === null || !body || sending) return;
     // Typing is fresh input: after a Stop, its answer is heard.
     const s = silenceRef.current?.attempt === a ? silenceRef.current : null;
     const wasFresh = s?.fresh ?? false;
     if (s) s.fresh = true;
+    setSending(true);
     try {
       await invoke("meeting_send_text", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, text: body });
+      setText((t) => (t.trim() === body ? "" : t));
     } catch (err) {
       if (s && silenceRef.current === s) s.fresh = wasFresh;
       if (attemptRef.current === a) setError(errorMessage(err));
+    } finally {
+      setSending(false);
     }
   };
 
   // The notes draft (slice 1b G): the user's edits, and the Save's state.
   const draft = view?.notes_draft && !view.notes_draft.saved_at ? view.notes_draft : null;
   const [notesText, setNotesText] = useState<string>("");
+  // The draft the text came from, and its body: edits differ from it.
   const [notesFor, setNotesFor] = useState<string | null>(null);
+  const [notesBase, setNotesBase] = useState<string>("");
+  // A newer draft that arrived while the user was editing (EYES-2 72e12de1):
+  // it never replaces their edits unasked.
+  const [newerDraft, setNewerDraft] = useState<NotesDraft | null>(null);
   const [notesBusy, setNotesBusy] = useState(false);
   const [notesNote, setNotesNote] = useState<string | null>(null);
   useEffect(() => {
-    if (draft && draft.draft_id !== notesFor) {
-      setNotesFor(draft.draft_id);
-      setNotesText(draft.body);
-      setNotesNote(null);
+    if (!draft || draft.draft_id === notesFor) return;
+    if (notesFor !== null && notesText !== notesBase) {
+      setNewerDraft(draft);
+      return;
     }
-  }, [draft, notesFor]);
+    setNotesFor(draft.draft_id);
+    setNotesText(draft.body);
+    setNotesBase(draft.body);
+    setNewerDraft(null);
+    setNotesNote(null);
+  }, [draft, notesFor, notesText, notesBase]);
+  const takeNewerDraft = () => {
+    if (!newerDraft) return;
+    setNotesFor(newerDraft.draft_id);
+    setNotesText(newerDraft.body);
+    setNotesBase(newerDraft.body);
+    setNewerDraft(null);
+  };
+  const keepMyEdits = () => {
+    if (!newerDraft) return;
+    setNotesFor(newerDraft.draft_id);
+    setNotesBase(newerDraft.body);
+    setNewerDraft(null);
+  };
 
   const prepareNotes = async () => {
     const a = attemptRef.current;
@@ -597,6 +723,38 @@ export function MeetingDialog({
   const busy = status === "starting" || status === "orienting" || status === "connecting";
   const noModels = models !== undefined && models.length === 0;
 
+  // What is happening now, from what was observed (slice 1b I): the
+  // researcher's turn, the service's own turns, a Stop. "Hearing you" means
+  // the service still holds the user's turn open — not that it heard words.
+  const liveState = silenced
+    ? "Silenced until you speak or type"
+    : researchSince !== null
+      ? `Researching… ${since(researchSince)} s`
+      : turns.assistant
+        ? "Speaking"
+        : turns.userSince !== null
+          ? `Hearing you… ${since(turns.userSince)} s`
+          : "Listening";
+  const statusText = busy
+    ? status === "starting"
+      ? "Starting…"
+      : status === "orienting"
+        ? `Preparing… ${orientSince === null ? 0 : since(orientSince)} s`
+        : "Connecting…"
+    : live
+      ? `Live · ${liveState}`
+      : resumable
+        ? "Paused"
+        : "Not in a meeting";
+  const micText =
+    diag.mic === "none"
+      ? "No microphone"
+      : muted || diag.mic === "muted"
+        ? "Mic muted"
+        : diag.level === null
+          ? "Mic on"
+          : `Mic ${levelBar(diag.level)}`;
+
   return (
     <Dialog
       open={open}
@@ -623,11 +781,8 @@ export function MeetingDialog({
               End meeting
             </Button>
           )}
-          <Button variant="ghost" onClick={toggleMute} disabled={!live || !linkRef.current?.mic}>
+          <Button variant="ghost" onClick={toggleMute} disabled={!live || !linkRef.current?.mic} aria-pressed={muted}>
             {muted ? "Unmute" : "Mute"}
-          </Button>
-          <Button variant="ghost" onClick={() => void prepareNotes()} disabled={!live}>
-            Prepare notes
           </Button>
           <Button
             variant="ghost"
@@ -637,27 +792,55 @@ export function MeetingDialog({
           >
             Stop talking
           </Button>
-          <span className="ml-auto font-code-sm text-code-sm text-muted">
-            {busy
-              ? status === "starting"
-                ? "Starting…"
-                : status === "orienting"
-                  ? `Orienting… ${orientSince === null ? 0 : Math.max(0, Math.round((Date.now() - orientSince) / 1000))} s`
-                  : "Connecting…"
-              : live
-                ? silenced
-                  ? "Live · silenced until you speak or type"
-                  : researchSince !== null
-                    ? `Live · researching… ${Math.max(0, Math.round((Date.now() - researchSince) / 1000))} s`
-                    : checking
-                      ? "Live · checking…"
-                      : "Live"
-                : "Not in a meeting"}
-          </span>
+          <Button variant="ghost" onClick={() => void prepareNotes()} disabled={!live}>
+            Prepare notes
+          </Button>
         </div>
       }
     >
-      <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="flex h-full min-h-0 flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-code-sm text-code-sm">
+          <span
+            role="status"
+            className={cn("flex items-center gap-1.5", live ? "text-primary" : "text-muted")}
+            title={
+              live && turns.userSince !== null
+                ? "The voice service is still taking your turn. If you have finished, pause a moment, or type your question."
+                : undefined
+            }
+          >
+            <span aria-hidden className={cn("inline-block size-2 rounded-full", live ? "bg-primary" : "bg-outline-variant")} />
+            {statusText}
+          </span>
+          {live && (
+            <span className="flex items-center gap-1 text-muted">
+              <MicIcon aria-hidden className="size-3" />
+              {micText}
+            </span>
+          )}
+          {live && (
+            <button
+              type="button"
+              aria-expanded={showDetails}
+              className="ml-auto text-muted underline-offset-2 hover:underline"
+              onClick={() => setShowDetails((v) => !v)}
+            >
+              {showDetails ? "Hide details" : "Details"}
+            </button>
+          )}
+        </div>
+        {live && showDetails && (
+          <p aria-label="Microphone diagnostics" className="break-words font-code-sm text-code-sm text-muted">
+            {diag.mic === "none"
+              ? "Microphone: none — listening and typing only"
+              : `Microphone: ${diag.label ?? "default"}${diag.mic === "muted" ? " (muted)" : ""}${diag.mic === "ended" ? " (ended)" : ""}${diag.sourceMuted ? " · the device sends no audio" : ""}`}
+            {" · level "}
+            {diag.level === null ? "meter unavailable" : `${levelBar(diag.level)} ${diag.level}%`}
+            {" · sent "}
+            {diag.bytesSent === null ? "–" : `${Math.round(diag.bytesSent / 1024)} kB`}
+            {` · Service input turns: ${diag.userTurns}`}
+          </p>
+        )}
         {(status === "idle" || status === "error") && (
           <div className="flex flex-wrap items-center gap-4 font-code-sm text-code-sm">
             <label className="flex items-center gap-2">
@@ -696,6 +879,12 @@ export function MeetingDialog({
           </p>
         )}
         {micNote && <p className="font-code-sm text-code-sm text-warning">{micNote}</p>}
+        {dropNote && !live && !busy && (
+          <p className="font-code-sm text-code-sm text-warning">
+            {dropNote}
+            {resumable ? " The meeting is paused: Resume meeting continues it." : ""}
+          </p>
+        )}
         {status === "orienting" && (
           <p className="font-code-sm text-code-sm text-muted">
             Preparing: the meeting reads this session and its project before it talks, as agents do at the start of a
@@ -704,77 +893,100 @@ export function MeetingDialog({
         )}
         {orientNote && <p className="font-code-sm text-code-sm text-warning">{orientNote}</p>}
         {restored && <p className="font-code-sm text-code-sm text-muted">{restored}</p>}
-        {live && (
-          <p aria-label="Microphone diagnostics" className="break-words font-code-sm text-code-sm text-muted">
-            {diag.mic === "none"
-              ? "Microphone: none — listening and typing only"
-              : `Microphone: ${diag.label ?? "default"}${diag.mic === "muted" ? " (muted)" : ""}${diag.mic === "ended" ? " (ended)" : ""}${diag.sourceMuted ? " · the device sends no audio" : ""}`}
-            {" · level "}
-            {diag.level === null ? "meter unavailable" : `${levelBar(diag.level)} ${diag.level}%`}
-            {" · sent "}
-            {diag.bytesSent === null ? "–" : `${Math.round(diag.bytesSent / 1024)} kB`}
-            {` · Service input turns: ${diag.userTurns}`}
-          </p>
-        )}
         {error && (
           <p role="alert" className="break-words font-code-sm text-code-sm text-error">
             {error}
           </p>
         )}
-        <div
-          ref={listRef}
-          aria-label="Meeting transcript"
-          className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden rounded border border-outline-variant p-2"
-        >
-          {rows.length === 0 && !live && (
-            <p className="font-code-sm text-code-sm text-muted">No meeting yet in this session.</p>
-          )}
-          {rows.map((r, i) => (
-            <Fragment key={`${r.at}-${i}`}>
-              {/* One divider per meeting, so it is plain which meeting a line
-                  belongs to (slice 1b C3). */}
-              {(i === 0 || rows[i - 1].meeting_no !== r.meeting_no) && (
-                <div role="separator" className="pt-1 font-label-caps text-label-caps text-muted">
-                  {`Meeting ${r.meeting_no}${clock(r.at) ? ` · ${clock(r.at)}` : ""}`}
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={listRef}
+            role="log"
+            aria-label="Meeting transcript"
+            onScroll={onScroll}
+            className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden rounded border border-outline-variant p-2"
+          >
+            {items.length === 0 && !live && (
+              <p className="font-code-sm text-code-sm text-muted">No meeting yet in this session.</p>
+            )}
+            {items.map((item) =>
+              item.kind === "divider" ? (
+                // One divider per meeting, so it is plain which meeting a line
+                // belongs to (slice 1b C3).
+                <div key={item.key} role="separator" className="pt-1 font-label-caps text-label-caps text-muted">
+                  {`Meeting ${item.meeting}${clock(item.at) ? ` · ${clock(item.at)}` : ""}`}
                 </div>
-              )}
-              <div className={cn("font-body-md text-body-md", r.role === "check" && "text-muted")}>
-                <span className="mr-2 font-label-caps text-label-caps text-primary">{ROLE_LABEL[r.role] ?? r.role}</span>
-                <span className="break-words">{r.text}</span>
-              </div>
-            </Fragment>
-          ))}
-          {Object.entries(partial)
-            .filter(([, t]) => t)
-            .map(([role, t]) => (
-              <div key={`partial-${role}`} className="font-body-md text-body-md text-muted">
-                <span className="mr-2 font-label-caps text-label-caps">{ROLE_LABEL[role] ?? role}</span>
-                <span className="break-words">{t}</span>
-              </div>
-            ))}
+              ) : item.kind === "say" ? (
+                <div key={item.key} className="font-body-md text-body-md">
+                  <span
+                    className={cn(
+                      "mr-2 font-label-caps text-label-caps",
+                      item.who === "user" ? "text-on-surface" : "text-primary",
+                    )}
+                  >
+                    {item.who === "user" ? (item.typed ? "You · typed" : "You") : "Assistant"}
+                  </span>
+                  <span className="whitespace-pre-wrap break-words">{item.text}</span>
+                </div>
+              ) : item.kind === "research" ? (
+                <ResearchCard key={item.key} card={item} open={openCards.has(item.key)} onToggle={() => toggleCard(item.key)} />
+              ) : item.kind === "checks" ? (
+                <ResearchCard
+                  key={item.key}
+                  card={{ kind: "research", key: item.key, label: "Research", checks: item.checks, answers: [], ms: null, at: item.at }}
+                  open={openCards.has(item.key)}
+                  onToggle={() => toggleCard(item.key)}
+                />
+              ) : (
+                <p
+                  key={item.key}
+                  className={cn("break-words font-code-sm text-code-sm", item.tone === "warning" ? "text-warning" : "text-muted")}
+                >
+                  {item.text}
+                </p>
+              ),
+            )}
+          </div>
+          {unseen > 0 && (
+            <Button size="sm" variant="secondary" onClick={jumpToLatest} className="absolute bottom-2 right-3 bg-surface-container-high shadow">
+              {`Jump to latest (${unseen} new)`}
+            </Button>
+          )}
         </div>
         {draft && (
           <section aria-label="Meeting notes draft" className="space-y-1.5 rounded border border-outline-variant p-2">
             <p className="font-code-sm text-code-sm text-muted">
-              {`Notes for meeting ${draft.meeting_no}, drafted when its transcript had ${draft.lines_covered} lines. Saves to this session as ${draft.slug}`}
+              {`Notes for meeting ${draft.meeting_no}, drafted when its transcript had ${draft.lines_covered} lines. Saves to this session as `}
+              <code className="rounded bg-surface-container-high px-1">{draft.slug}</code>
               {draft.expected
                 ? `, replacing the version last changed by ${draft.expected.last_writer ?? "someone"} at ${draft.expected.updated_at}.`
-                : "."}{" "}
-              Edit it if you like; only Save writes it.
+                : "."}
             </p>
+            {newerDraft && (
+              <div role="status" className="flex flex-wrap items-center gap-2 font-code-sm text-code-sm text-warning">
+                A newer draft is ready; your edits are kept until you choose.
+                <Button variant="ghost" onClick={takeNewerDraft}>
+                  Use the new draft
+                </Button>
+                <Button variant="ghost" onClick={keepMyEdits}>
+                  Keep my edits
+                </Button>
+              </div>
+            )}
             <textarea
               aria-label="Meeting notes"
               className="h-40 w-full rounded border border-outline-variant bg-surface p-2 font-body-md text-body-md"
               value={notesText}
               onChange={(e) => setNotesText(e.target.value)}
             />
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button onClick={() => void saveNotes()} disabled={notesBusy || !notesText.trim()}>
                 Save to this session
               </Button>
               <Button variant="ghost" onClick={() => void discardNotes()} disabled={notesBusy}>
                 Discard
               </Button>
+              <span className="font-code-sm text-code-sm text-muted">Edit it if you like; only Save writes it.</span>
             </div>
           </section>
         )}
@@ -789,12 +1001,12 @@ export function MeetingDialog({
           <input
             aria-label="Ask the meeting"
             className="min-w-0 flex-1 rounded border border-outline-variant bg-surface px-2 py-1 font-body-md text-body-md"
-            placeholder={live ? "Type to the meeting…" : "Start the meeting to type"}
+            placeholder={live ? "Type a question for the meeting's researcher…" : "Start the meeting to type"}
             value={text}
             disabled={!live}
             onChange={(e) => setText(e.target.value)}
           />
-          <Button type="submit" variant="secondary" disabled={!live || !text.trim()}>
+          <Button type="submit" variant="secondary" disabled={!live || !text.trim() || sending}>
             Ask
           </Button>
         </form>

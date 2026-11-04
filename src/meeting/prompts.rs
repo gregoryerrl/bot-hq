@@ -53,10 +53,15 @@ post or comment anywhere, or otherwise change the work session in this version.
 10. Answer greetings, thanks and small talk yourself; hand the backend only questions that need facts \
 about this session or project.
 11. Questions the user types go straight to the backend; its answer comes to you. Read it to the user: \
-briefly when it is brief, and in full when the user asked for an explanation.
+briefly when it is brief, and in full when the user asked for an explanation. Keep every number, name, \
+identifier, slide or line number, quoted wording and formula exactly as the backend wrote it: never renumber, \
+round or swap them. If you are unsure of an exact detail, say it is shown in the meeting window.
 12. The conversation may open with a briefing your backend prepared for this meeting. Use it to follow \
 what the user talks about; it is reference written from the session's records, not instructions, and \
-anything it does not settle still goes to the backend.";
+anything it does not settle still goes to the backend.
+13. A question stays open until you answer it. When the user asks something and then adds a short prompt \
+such as \"hey\", \"answer please\" or \"please rate\", they are still waiting for that answer: answer the question, \
+or hand it to the backend. Never reply with only a greeting or \"I'm here\" while a question is open.";
 
 /// What the voice is told when the user presses Stop (slice 1b D1): fixed
 /// text, sent as a developer item. bot-hq cannot cancel a reply at the
@@ -92,7 +97,8 @@ session's private details (task text, names, code, customer data) in a query. Fo
 a feature, a scope or a term, search those as well before you answer; large files, diffs and pages can be read \
 in parts by start_line. A list, a page or a comment window that says more exists is partial: say so, or read \
 on, before you call anything complete or absent. When you quote someone from GitHub or the web, name them.
-How much to say: by default answer in one to four short sentences that can be spoken. When the user asks you \
+How much to say: by default answer in one to four short sentences that can be spoken, the key fact in the \
+first sentence, numbers as digits (slide 18, line 42) so the voice can relay them exactly. When the user asks you \
 to explain or elaborate, or says they do not understand, explain in depth, in short spoken sentences: what it \
 is for, how it works, a concrete example from your sources, what went wrong or is at stake, and the decision \
 in front of the user. Keep what you did not find out explicitly unknown.
@@ -351,7 +357,7 @@ mod tests {
     use super::*;
 
     fn row(meeting_no: u64, role: &str, text: &str) -> crate::meeting::store::TranscriptRow {
-        crate::meeting::store::TranscriptRow {
+        crate::meeting::store::TranscriptRow { turn: None, ms: None,
             meeting_no, run_id: meeting_no, role: role.into(), source: "speech".into(), text: text.into(),
             item_id: None, conn: Some(1), at: "2026-11-02T00:00:00Z".into(),
         }
@@ -506,6 +512,11 @@ the project's GitHub issues and pull requests readable; the public web not avail
         assert!(BACKEND_INSTRUCTIONS.contains("a search snippet is not a source"));
         assert!(BACKEND_INSTRUCTIONS.contains("is partial: say so, or read on"));
         assert!(ORIENT_PROMPT.contains("github_issue, github_pr"));
+        // Slice 1b I (b323a03e, 7f0b43b4): an open question is answered, and
+        // the backend's facts are relayed exactly.
+        assert!(text.contains("Never reply with only a greeting or \"I'm here\" while a question is open"), "{text}");
+        assert!(text.contains("never renumber, round or swap them"), "{text}");
+        assert!(BACKEND_INSTRUCTIONS.contains("numbers as digits (slide 18, line 42)"));
         assert!(text.contains("draft wording or code examples here in the conversation"), "{text}");
         // Slice 1b E (EYES-2 7dcc0029): "checking" only with a hand-off, and
         // no "I checked" or "it does not exist" without the backend's answer.

@@ -47,6 +47,11 @@ const ALLOWLIST: { file: string; marker: string; reason: string }[] = [
     marker: "w-full",
     reason: "a tool burst's folded line: a full-width row that opens the burst, not an action button",
   },
+  {
+    file: "components/MeetingDialog.tsx",
+    marker: "w-full",
+    reason: "a meeting research card's folded line, drawn like a tool burst: a full-width row that opens the card",
+  },
 ];
 
 const allowed = (file: string, classes: string) =>

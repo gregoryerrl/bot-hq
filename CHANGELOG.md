@@ -68,7 +68,16 @@ read-only; changes to credential files are never shown, even in a diff or a comm
 private network addresses are never opened; a partial list or comment thread is said to be partial;
 every answer carries its link and when it was read. Web searches and pages are not written to the
 bot-hq log. A search that is cut off part way now always closes its hidden window, and the next search
-never reads the previous one's page; no search writes its query to the bot-hq log. A paused meeting's research model is
+never reads the previous one's page; no search writes its query to the bot-hq log. **The meeting window
+reads as one conversation**: You and Assistant, with each lookup folded into one Research card (how
+many checks it made and how long it took) that opens to the researcher's exact answer and its checks —
+no more separate "Found" and "Meeting" lines saying the same thing. A status line says what the voice is
+doing — Hearing you (with seconds, so you can see when it is still taking your turn), Researching,
+Speaking, Listening — with the microphone figures behind Details. The transcript stops jumping to the
+bottom while you read back, a dropped voice connection says so, a typed question is kept if it could
+not be sent, and a newer notes draft never overwrites the edits you are making. The voice is also told
+to answer a question you are still waiting on instead of replying "I'm here", and to repeat its
+backend's numbers and names exactly. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under

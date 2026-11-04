@@ -135,6 +135,10 @@ pub struct MeetingEvent {
     pub kind: String,
     pub role: Option<String>,
     pub text: Option<String>,
+    /// The saved transcript row a row event shows (slice 1b I): the dialog
+    /// paints exactly what was saved — its time, source, research turn and
+    /// duration. Null for the meeting's other events.
+    pub row: Option<store::TranscriptRow>,
 }
 
 /// Where the runtime sends dialog events (the app emits `meeting:event`).
@@ -227,6 +231,16 @@ struct Research {
     /// How its turn ended (`completed`, `interrupted`, `failed`).
     orient_turn_status: Option<String>,
     orient: Orientation,
+    /// When each running research turn started (slice 1b I): its answer row
+    /// says how long it took.
+    started: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl Research {
+    /// Milliseconds since `turn` started, when it is known.
+    fn ms_of(&self, turn: Option<&str>) -> Option<u64> {
+        turn.and_then(|t| self.started.get(t)).map(|at| at.elapsed().as_millis() as u64)
+    }
 }
 
 /// Successful reads by source.
@@ -361,7 +375,7 @@ pub struct StartedView {
 }
 
 fn emit(sink: &EventSink, session_id: &str, run_id: u64, conn: Option<u64>, kind: &str, role: Option<&str>, text: Option<String>) {
-    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text });
+    sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: role.map(Into::into), text, row: None });
 }
 
 fn handler(ctx: Arc<tools::ToolContext>) -> ServerRequestHandler {
@@ -472,18 +486,28 @@ async fn spawn_process(req: &StartRequest, scratch: &Path, tool_ctx: Arc<tools::
 #[allow(clippy::too_many_arguments)]
 fn record(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &str, run_id: u64, conn: Option<u64>, meeting_no: u64,
           role: &str, source: &str, text: &str, sink: &EventSink, kind: &str) {
+    record_research(registry, slot, session_id, run_id, conn, meeting_no, role, source, text, sink, kind, None, None);
+}
+
+/// [`record`] for the researcher's rows, with the Codex turn they belong to
+/// and how long it ran (slice 1b I).
+#[allow(clippy::too_many_arguments)]
+fn record_research(registry: &MeetingRegistry, slot: &super::MeetingSlot, session_id: &str, run_id: u64, conn: Option<u64>,
+                   meeting_no: u64, role: &str, source: &str, text: &str, sink: &EventSink, kind: &str,
+                   turn: Option<&str>, ms: Option<u64>) {
     let latest = slot.latest_run.load(Ordering::Acquire) == run_id;
     if !latest || text.trim().is_empty() {
         return;
     }
     let redacted = crate::policy::secret_scan::redact(text).into_owned();
     let row = store::TranscriptRow { meeting_no, run_id, role: role.into(), source: source.into(),
-        text: redacted.clone(), item_id: None, conn, at: crate::storage::now_utc() };
+        text: redacted.clone(), item_id: None, conn, at: crate::storage::now_utc(), turn: turn.map(Into::into), ms };
     if let Err(e) = store::append_transcript(registry.data_dir(), session_id, &row) {
         tracing::warn!(session_id, error = %e, "meeting transcript row not saved");
     }
     if slot.live_run.load(Ordering::Acquire) == run_id {
-        emit(sink, session_id, run_id, conn, kind, Some(role), Some(redacted));
+        sink(MeetingEvent { session_id: session_id.into(), run_id, conn, kind: kind.into(), role: Some(role.into()),
+            text: Some(redacted), row: Some(row) });
     }
 }
 
@@ -578,23 +602,25 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 let tool = p["item"]["tool"].as_str().unwrap_or("a tool");
                 let args = p["item"]["arguments"].to_string();
                 let args: String = args.chars().take(160).collect();
-                record(&registry, &slot, &session_id, run_id, None, meeting_no, "check", "tool",
-                       &format!("Checking: {tool} {args}"), &sink, "check");
+                record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "check", "tool",
+                       &format!("Checking: {tool} {args}"), &sink, "check", p["turnId"].as_str(), None);
             }
             "item/completed" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "final_answer" => {
                 let text = p["item"]["text"].as_str().unwrap_or_default();
-                let briefing = {
+                let turn = p["turnId"].as_str();
+                let (briefing, ms) = {
                     let mut r = research_of(&research);
-                    let ours = r.orientation_turn.is_some() && r.orientation_turn.as_deref() == p["turnId"].as_str();
+                    let ours = r.orientation_turn.is_some() && r.orientation_turn.as_deref() == turn;
                     if ours {
                         r.briefing = Some(text.to_string());
                     }
-                    ours
+                    (ours, r.ms_of(turn))
                 };
                 // The orientation's answer is the briefing, saved when its
                 // turn completes; any other final answer is a research row.
                 if !briefing {
-                    record(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool", text, &sink, "research");
+                    record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool", text, &sink,
+                        "research", turn, ms);
                 }
             }
             // A research turn — a voice hand-off or a typed question (slice
@@ -604,6 +630,7 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     let orienting = {
                         let mut r = research_of(&research);
                         r.active = Some(turn_id.to_string());
+                        r.started.insert(turn_id.to_string(), std::time::Instant::now());
                         let orienting = std::mem::take(&mut r.orienting);
                         if orienting {
                             r.orientation_turn = Some(turn_id.to_string());
@@ -622,11 +649,15 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             }
             "turn/completed" => {
                 let turn_id = p["turn"]["id"].as_str();
-                let (ended, briefing) = {
+                let (ended, briefing, ms) = {
                     let mut r = research_of(&research);
                     let ours = r.active.is_some() && r.active.as_deref() == turn_id;
                     if ours {
                         r.active = None;
+                    }
+                    let ms = r.ms_of(turn_id);
+                    if let Some(t) = turn_id {
+                        r.started.remove(t);
                     }
                     // The orientation ended: complete with its briefing, or
                     // partial without one (it was stopped, or failed).
@@ -643,11 +674,12 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     } else {
                         None
                     };
-                    (ours, briefing)
+                    (ours, briefing, ms)
                 };
                 if let Some(briefing) = &briefing {
                     if let Some(text) = briefing.as_deref().filter(|b| !b.trim().is_empty()) {
-                        record(&registry, &slot, &session_id, run_id, None, meeting_no, "briefing", "orientation", text, &sink, "final");
+                        record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "briefing", "orientation", text,
+                            &sink, "final", turn_id, ms);
                     }
                 }
                 if ended && live {
@@ -2094,7 +2126,7 @@ mod tests {
     async fn a_connect_restores_the_saved_conversation() {
         let dir = tempfile::tempdir().unwrap();
         for (role, text) in [("user", "The codename is Bluebird."), ("check", "Checking: x"), ("assistant", "Noted: Bluebird.")] {
-            store::append_transcript(dir.path(), "s-1", &store::TranscriptRow {
+            store::append_transcript(dir.path(), "s-1", &store::TranscriptRow { turn: None, ms: None,
                 meeting_no: 1, run_id: 1, role: role.into(), source: "speech".into(), text: text.into(),
                 item_id: None, conn: Some(1), at: "2026-11-02T00:00:00Z".into(),
             }).unwrap();
@@ -2650,6 +2682,12 @@ the project's GitHub issues and pull requests readable; the public web readable.
         assert_eq!((briefing[0].source.as_str(), briefing[0].text.as_str()), ("orientation", "The project is demo; today it fixes the guard scan."));
         assert!(rows.iter().all(|r| r.role != "research"), "the briefing is not a research row");
         assert!(rows.iter().any(|r| r.role == "check" && r.text.contains("cl_read")), "the sources it read show");
+        // Slice 1b I: its checks and its briefing name their turn, and the
+        // briefing how long the turn ran; the event carries the saved row.
+        assert!(rows.iter().filter(|r| r.role == "check" || r.role == "briefing").all(|r| r.turn.as_deref() == Some("orient-1")), "{rows:?}");
+        assert!(briefing[0].ms.is_some_and(|ms| ms >= 400), "{:?}", briefing[0].ms);
+        let shown = seen.lock().unwrap().iter().find(|e| e.role.as_deref() == Some("briefing")).and_then(|e| e.row.clone()).unwrap();
+        assert_eq!(&shown, briefing[0]);
 
         reg.connect_run("s-1", a.run_id, "attempt-a1", "v=0 offer", facts()).await.unwrap();
         let items = opening_items(&server);

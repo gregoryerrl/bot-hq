@@ -172,13 +172,13 @@ describe("MeetingDialog", () => {
       expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", { sessionId: "s1", runId: 2, attempt, offerSdp: "v=0 offer" }),
     );
     await waitFor(() => expect(FakePC.last?.remote).toEqual({ type: "answer", sdp: "v=0 answer" }));
-    expect(await screen.findByText("Live")).toBeInTheDocument();
+    expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
   });
 
-  it("shows events of its own run only: rows, checks and the live partial line", async () => {
+  it("shows events of its own run only: rows and checks", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
     emit({ session_id: "s1", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "DNS turns names into addresses." });
     emit({ session_id: "s1", run_id: 2, conn: null, kind: "check", role: "check", text: "Checking: session_doc_read" });
@@ -186,7 +186,11 @@ describe("MeetingDialog", () => {
     emit({ session_id: "s2", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "another session's line" });
     emit({ session_id: "s1", run_id: 2, conn: 7, kind: "final", role: "assistant", text: "another connection's line" });
     expect(await screen.findByText("DNS turns names into addresses.")).toBeInTheDocument();
-    expect(screen.getByText("Checking: session_doc_read")).toBeInTheDocument();
+    // A check folds into a closed research line; opened, it lists the check.
+    const fold = screen.getByRole("button", { name: "Research · 1 check · no answer yet" });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(fold);
+    expect(screen.getByText("session_doc_read")).toBeInTheDocument();
     expect(screen.queryByText("a stale run's line")).toBeNull();
     expect(screen.queryByText("another session's line")).toBeNull();
     expect(screen.queryByText("another connection's line")).toBeNull();
@@ -242,7 +246,7 @@ describe("MeetingDialog", () => {
     expect(first.args.attempt).not.toEqual(second.args.attempt);
     first.resolve({ run_id: 7, meeting_no: 7 });
     second.resolve({ run_id: 7, meeting_no: 7 });
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", expect.objectContaining({ runId: 7, attempt: second.args.attempt }));
     expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 7, attempt: first.args.attempt });
     expect(callsOf("meeting_end").every((a) => a.attempt === first.args.attempt)).toBe(true);
@@ -265,11 +269,11 @@ describe("MeetingDialog", () => {
     expect(a2).not.toEqual(a1);
     // Even if the backend handed out the same number, the requests differ.
     starts.pending[1].resolve({ run_id: 7, meeting_no: 7 });
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     starts.pending[0].resolve({ run_id: 7, meeting_no: 7 });
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_end", { sessionId: "s1", runId: 7, attempt: a1 }));
     expect(callsOf("meeting_end").some((a) => a.attempt === a2)).toBe(false);
-    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.getByText("Live · Listening")).toBeInTheDocument();
     expect(track.stopped).toBe(false);
     expect(getUserMedia()).toHaveBeenCalledTimes(1);
   });
@@ -311,7 +315,7 @@ describe("MeetingDialog", () => {
   it("switching sessions pauses the old session's meeting", async () => {
     const { rerender } = setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     rerender(dialog("s2"));
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
@@ -337,7 +341,7 @@ describe("MeetingDialog", () => {
     rerender(dialog("s2"));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 1, attempt: oldAttempt }));
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const newAttempt = callsOf("meeting_start")[1].attempt;
     expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", { sessionId: "s2", runId: 1, attempt: newAttempt, offerSdp: "v=0 offer" });
     const newPc = FakePC.all[0];
@@ -348,7 +352,7 @@ describe("MeetingDialog", () => {
     expect(oldPc.closed).toBe(true);
     expect(newTrack.stopped).toBe(false);
     expect(newPc.closed).toBe(false);
-    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.getByText("Live · Listening")).toBeInTheDocument();
     expect(mockInvoke).not.toHaveBeenCalledWith("meeting_connect", expect.objectContaining({ sessionId: "s1" }));
     expect(callsOf("meeting_end").some((a) => a.attempt === newAttempt)).toBe(false);
     // The old session's meeting stays paused: nothing ends it.
@@ -363,8 +367,11 @@ describe("MeetingDialog", () => {
   it("shows the microphone diagnostics and samples them as typed metadata for its own connection", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const attempt = callsOf("meeting_start")[0].attempt;
+    // The figures sit behind Details (slice 1b I).
+    expect(screen.queryByLabelText("Microphone diagnostics")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     const line = await screen.findByLabelText("Microphone diagnostics");
     // jsdom runs no AudioContext: the meter is reported unavailable, not as silence.
     expect(line).toHaveTextContent("meter unavailable");
@@ -415,7 +422,7 @@ describe("MeetingDialog", () => {
   it("closing the dialog pauses a live meeting instead of ending it", async () => {
     const { rerender } = setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const attempt = callsOf("meeting_start")[0].attempt;
     rerender(dialog("s1", false));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
@@ -437,7 +444,7 @@ describe("MeetingDialog", () => {
     );
     const attempt = callsOf("meeting_resume")[0].attempt;
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_connect", { sessionId: "s1", runId: 2, attempt, offerSdp: "v=0 offer" }));
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     expect(screen.getByText(/given the last 6 lines of earlier conversation \(1 shortened/)).toBeInTheDocument();
     expect(callsOf("meeting_start")).toHaveLength(0);
   });
@@ -473,11 +480,13 @@ describe("MeetingDialog", () => {
   it("a call that closes by itself leaves the meeting paused, not ended", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const attempt = callsOf("meeting_start")[0].attempt;
     act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: 1, kind: "closed", role: null, text: "transport_closed" } }));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
     expect(callsOf("meeting_end")).toHaveLength(0);
+    // Said once, with its reason (slice 1b I).
+    expect(screen.getByText(/^The voice connection closed \(transport_closed\) at/)).toBeInTheDocument();
   });
 
   it("divides the transcript by meeting", async () => {
@@ -518,7 +527,7 @@ describe("MeetingDialog", () => {
     try {
       setup();
       await clickStart();
-      await screen.findByText("Live");
+      await screen.findByText("Live · Listening");
       expect(created).toHaveLength(1);
       const audio = created[0];
       const attempt = callsOf("meeting_start")[0].attempt;
@@ -526,7 +535,7 @@ describe("MeetingDialog", () => {
       fireEvent.click(screen.getByRole("button", { name: "Stop talking" }));
       expect(audio.muted).toBe(true);
       expect(callsOf("meeting_stop_talking")).toEqual([{ sessionId: "s1", runId: 2, attempt, conn: 1 }]);
-      expect(await screen.findByText("Live · silenced until you speak or type")).toBeInTheDocument();
+      expect(await screen.findByText("Live · Silenced until you speak or type")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Stop talking" })).toBeDisabled();
       turn("assistant");
       expect(audio.muted).toBe(true);
@@ -534,7 +543,8 @@ describe("MeetingDialog", () => {
       expect(audio.muted).toBe(true);
       turn("assistant");
       expect(audio.muted).toBe(false);
-      expect(await screen.findByText("Live")).toBeInTheDocument();
+      // Its answer's turn is running: the status says so (slice 1b I).
+      expect(await screen.findByText("Live · Speaking")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Stop talking" })).toBeEnabled();
     } finally {
       vi.unstubAllGlobals();
@@ -546,7 +556,7 @@ describe("MeetingDialog", () => {
     try {
       setup();
       await clickStart();
-      await screen.findByText("Live");
+      await screen.findByText("Live · Listening");
       fireEvent.click(screen.getByRole("button", { name: "Stop talking" }));
       expect(created[0].muted).toBe(true);
       fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "What is DNS?" } });
@@ -564,7 +574,7 @@ describe("MeetingDialog", () => {
   it("the S key stops the voice once, and not while typing a question", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     fireEvent.keyDown(screen.getByLabelText("Ask the meeting"), { key: "s" });
     fireEvent.keyDown(window, { key: "s", metaKey: true });
     expect(callsOf("meeting_stop_talking")).toHaveLength(0);
@@ -596,13 +606,13 @@ describe("MeetingDialog", () => {
     backend({ orient: () => new Promise((r) => (finish = r)) });
     render(dialog("s1"));
     await clickStart();
-    expect(await screen.findByText(/^Orienting… \d+ s$/)).toBeInTheDocument();
+    expect(await screen.findByText(/^Preparing… \d+ s$/)).toBeInTheDocument();
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(callsOf("meeting_orient")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
     expect(getUserMedia()).not.toHaveBeenCalled();
     expect(callsOf("meeting_connect")).toHaveLength(0);
     await act(async () => finish({ status: "partial", checks: 2, briefing_chars: 0, gaps: ["no code was read"] }));
-    expect(await screen.findByText("Live")).toBeInTheDocument();
+    expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
     expect(getUserMedia()).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/preparation is incomplete \(no code was read\)/)).toBeInTheDocument();
   });
@@ -617,7 +627,9 @@ describe("MeetingDialog", () => {
     render(dialog("s1"));
     const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
     expect(box.value).toBe("Decided: ship Friday.");
-    expect(screen.getByText(/Saves to this session as meeting-2-notes, replacing the version last changed by hands/)).toBeInTheDocument();
+    expect(screen.getByText("meeting-2-notes").tagName).toBe("CODE");
+    expect(screen.getByText(/replacing the version last changed by hands/)).toBeInTheDocument();
+    expect(screen.getByText("Edit it if you like; only Save writes it.")).toBeInTheDocument();
     expect(callsOf("meeting_notes_save")).toHaveLength(0);
     fireEvent.change(box, { target: { value: "Decided: ship Friday.\nOpen: who tells QA?" } });
     fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
@@ -630,7 +642,7 @@ describe("MeetingDialog", () => {
   it("Prepare notes asks the live meeting's researcher", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     fireEvent.click(screen.getByRole("button", { name: "Prepare notes" }));
     const attempt = callsOf("meeting_start")[0].attempt;
     await waitFor(() => expect(callsOf("meeting_prepare_notes")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
@@ -641,7 +653,7 @@ describe("MeetingDialog", () => {
     backend({ orient: () => new Promise((r) => (finish = r)) });
     render(dialog("s1"));
     await clickStart();
-    await screen.findByText(/^Orienting…/);
+    await screen.findByText(/^Preparing…/);
     fireEvent.click(screen.getByRole("button", { name: "End meeting" }));
     await act(async () => finish({ status: "complete", checks: 4, briefing_chars: 900 }));
     expect(getUserMedia()).not.toHaveBeenCalled();
@@ -652,7 +664,7 @@ describe("MeetingDialog", () => {
     backend({ view: { run_id: 2, phase: "ready", epoch: 4 } });
     render(dialog("s1"));
     fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const order = mockInvoke.mock.calls.map(([c]) => c).filter((c) => ["meeting_resume", "meeting_orient", "meeting_connect"].includes(c as string));
     expect(order).toEqual(["meeting_resume", "meeting_orient", "meeting_connect"]);
   });
@@ -662,13 +674,13 @@ describe("MeetingDialog", () => {
   it("shows a lookup only while the researcher's turn runs", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     const emit = (text: string) =>
       act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, kind: "researching", role: null, text } }));
     emit("started");
-    expect(await screen.findByText(/^Live · researching… \d+ s$/)).toBeInTheDocument();
+    expect(await screen.findByText(/^Live · Researching… \d+ s$/)).toBeInTheDocument();
     emit("finished");
-    expect(await screen.findByText("Live")).toBeInTheDocument();
+    expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
   });
 
   // Advisory 1b34d654: Resume keeps the meeting's researcher, so the picker
@@ -683,10 +695,137 @@ describe("MeetingDialog", () => {
     expect(screen.getByText("End the meeting to choose another model.")).toBeInTheDocument();
   });
 
+  // Slice 1b I (the user, 09:39Z: "It's confusing to look at the 'Found'
+  // and 'Meeting' messages"): one conversation — You and Assistant — and the
+  // researcher's work as one closed card per research turn, grouped by the
+  // turn id the backend saved, with its exact answer and checks inside.
+  it("shows the researcher's turn as one card with its checks, answer and duration", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const emit = (payload: unknown) => act(() => listeners.get("meeting:event")?.({ payload }));
+    const row = (over: Record<string, unknown>) => ({ meeting_no: 2, run_id: 2, at: "2026-11-04T08:35:00Z", ...over });
+    emit({ session_id: "s1", run_id: 2, conn: 1, kind: "final", role: "user", text: "Rate slide 18",
+      row: row({ role: "user", source: "typed", text: "Rate slide 18" }) });
+    for (const t of ['Checking: cl_read {"path":"talk.md"}', "Checking: session_doc_read {}"]) {
+      emit({ session_id: "s1", run_id: 2, conn: null, kind: "check", role: "check", text: t,
+        row: row({ role: "check", source: "tool", text: t, turn: "t9" }) });
+    }
+    emit({ session_id: "s1", run_id: 2, conn: null, kind: "research", role: "research", text: "For slide **18**, scale the columns.",
+      row: row({ role: "research", source: "tool", text: "For slide **18**, scale the columns.", turn: "t9", ms: 9400 }) });
+    emit({ session_id: "s1", run_id: 2, conn: 1, kind: "final", role: "assistant", text: "For slide fifteen, scale the columns.",
+      row: row({ role: "assistant", source: "speech", text: "For slide fifteen, scale the columns." }) });
+    expect(await screen.findByText("You · typed")).toBeInTheDocument();
+    expect(screen.getAllByText("Assistant").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Found")).toBeNull();
+    expect(screen.queryByText("Meeting", { selector: "span" })).toBeNull();
+    const card = screen.getByRole("button", { name: "Research · 2 checks · 9 s" });
+    expect(card).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/scale the columns\.$/, { selector: "p" })).toBeNull();
+    fireEvent.click(card);
+    expect(card).toHaveAttribute("aria-expanded", "true");
+    // The researcher's exact words sit beside the voice's own.
+    expect(screen.getByText("18").tagName).toBe("STRONG");
+    expect(screen.getByText('cl_read {"path":"talk.md"}')).toBeInTheDocument();
+    expect(screen.getByRole("log", { name: "Meeting transcript" })).toBeInTheDocument();
+  });
+
+  it("says what the voice service is doing from its own turn events", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const dc = (type: string, role?: string) =>
+      act(() => FakePC.last!.dc!.onmessage?.({ data: JSON.stringify(role ? { type, turn: { role } } : { type }) }));
+    dc("turn.created", "user");
+    expect(await screen.findByText(/^Live · Hearing you… \d+ s$/)).toBeInTheDocument();
+    dc("turn.done", "user");
+    expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
+    dc("turn.created", "assistant");
+    expect(await screen.findByText("Live · Speaking")).toBeInTheDocument();
+    dc("turn.done", "assistant");
+    expect(await screen.findByText("Live · Listening")).toBeInTheDocument();
+    expect(screen.getByText("Mic on")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+    expect(screen.getByText("Mic muted")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unmute" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("keeps a typed question when its send fails", async () => {
+    backend();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_send_text" ? Promise.reject("the meeting is busy ending a lookup") : base(cmd, args as Parameters<typeof invoke>[1]),
+    );
+    render(dialog("s1"));
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const box = screen.getByLabelText("Ask the meeting") as HTMLInputElement;
+    fireEvent.change(box, { target: { value: "What did Tom ask?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("busy ending a lookup");
+    expect(box.value).toBe("What did Tom ask?");
+  });
+
+  it("follows the newest line only while you are at the bottom", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const log = screen.getByRole("log", { name: "Meeting transcript" });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
+    const emit = (text: string) =>
+      act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: 1, kind: "final", role: "assistant", text } }));
+    emit("one");
+    emit("two");
+    const jump = await screen.findByRole("button", { name: "Jump to latest (2 new)" });
+    expect(log.scrollTop).toBe(100);
+    fireEvent.click(jump);
+    expect(log.scrollTop).toBe(1000);
+    expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+  });
+
+  // EYES-2 72e12de1: a newer draft never overwrites what the user is typing.
+  it("keeps the user's notes edits when a newer draft arrives, until they choose", async () => {
+    let current: unknown = { draft_id: "d1", meeting_no: 2, slug: "meeting-2-notes", body: "First draft.", lines_covered: 10,
+      expected: null, saved_at: null };
+    backend();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      const out = await base(cmd, args as Parameters<typeof invoke>[1]);
+      return cmd === "meeting_get" ? { ...(out as object), notes_draft: current } : out;
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MeetingDialog sessionId="s1" open onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("First draft."));
+    fireEvent.change(box, { target: { value: "First draft, with my edit." } });
+    current = { draft_id: "d2", meeting_no: 2, slug: "meeting-2-notes", body: "Second draft.", lines_covered: 30, expected: null, saved_at: null };
+    await act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId: "s1" }] }));
+    expect(await screen.findByText(/A newer draft is ready/)).toBeInTheDocument();
+    expect(box.value).toBe("First draft, with my edit.");
+    fireEvent.click(screen.getByRole("button", { name: "Keep my edits" }));
+    expect(box.value).toBe("First draft, with my edit.");
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() =>
+      expect(callsOf("meeting_notes_save")).toEqual([{ sessionId: "s1", draftId: "d2", body: "First draft, with my edit." }]),
+    );
+
+    current = { draft_id: "d3", meeting_no: 2, slug: "meeting-2-notes", body: "Third draft.", lines_covered: 40, expected: null, saved_at: null };
+    await act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId: "s1" }] }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use the new draft" }));
+    expect(box.value).toBe("Third draft.");
+  });
+
   it("typing asks the meeting through meeting_send_text", async () => {
     setup();
     await clickStart();
-    await screen.findByText("Live");
+    await screen.findByText("Live · Listening");
     fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "What did Tom ask?" } });
     fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     const attempt = callsOf("meeting_start")[0].attempt;

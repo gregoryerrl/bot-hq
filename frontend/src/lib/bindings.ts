@@ -3248,7 +3248,18 @@ source: string; text: string; item_id?: string | null;
  * The voice connection a spoken or typed row belongs to; null for the
  * researcher's rows and rows saved before connections were numbered.
  */
-conn?: number | null; at: string }
+conn?: number | null; at: string; 
+/**
+ * The researcher's Codex turn a check, research or briefing row belongs
+ * to (slice 1b I): the dialog groups a turn's checks with its answer by
+ * this, never by adjacency. Absent on rows saved before it existed.
+ */
+turn?: string | null; 
+/**
+ * How long that research turn ran before its answer, in milliseconds
+ * (research and briefing rows).
+ */
+ms?: number | null }
 /**
  * Update status reported to the frontend. snake_case fields (mirrors the
  * `SessionInfo` return-type convention) — the React side reads these names.

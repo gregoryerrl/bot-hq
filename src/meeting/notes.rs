@@ -187,7 +187,7 @@ impl super::MeetingRegistry {
         }
         draft.saved_at = Some(saved_at.clone());
         store_draft(self.data_dir(), session_id, &draft)?;
-        let row = store::TranscriptRow {
+        let row = store::TranscriptRow { turn: None, ms: None,
             meeting_no: draft.meeting_no, run_id: draft.meeting_no, role: "system".into(), source: "notes".into(),
             text: format!("You saved meeting {}'s notes to this session as {}.", draft.meeting_no, draft.slug),
             item_id: None, conn: None, at: saved_at.clone(),
@@ -223,7 +223,7 @@ mod tests {
         state.meeting_no = meeting_no;
         store::save(dir, "s-1", &state).unwrap();
         for (n, text) in [(meeting_no - 1, "an earlier meeting's line"), (meeting_no, "we agreed to ship on Friday")] {
-            let row = store::TranscriptRow { meeting_no: n, run_id: n, role: "user".into(), source: "speech".into(),
+            let row = store::TranscriptRow { turn: None, ms: None, meeting_no: n, run_id: n, role: "user".into(), source: "speech".into(),
                 text: text.into(), item_id: None, conn: Some(1), at: "2026-11-03T06:00:00Z".into() };
             store::append_transcript(dir, "s-1", &row).unwrap();
         }

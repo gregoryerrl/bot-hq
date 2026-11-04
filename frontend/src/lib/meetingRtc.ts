@@ -71,6 +71,12 @@ export type MarkKind =
 /** Marks per sample (the backend refuses more). */
 export const MAX_MARKS = 32;
 
+/** What the dialog's status line follows (slice 1b I): the service's own turn
+ *  boundaries and hand-offs, as they arrive — an observation, never a guess
+ *  from silence. A `turn.created` is not proof that sound was heard or
+ *  played. */
+export type ServiceSignal = "user_started" | "user_done" | "assistant_started" | "assistant_done" | "delegated";
+
 export class ServiceTally {
   private pending = emptyCounts();
   private marks: { kind: MarkKind; at: number }[] = [];
@@ -78,6 +84,8 @@ export class ServiceTally {
   usageAudioMs: number | null = null;
   /** Called as each service turn starts (the dialog's Stop recovery). */
   onTurn: ((role: "user" | "assistant") => void) | null = null;
+  /** Called on each turn boundary and hand-off (the dialog's status line). */
+  onSignal: ((signal: ServiceSignal) => void) | null = null;
 
   /** Record a timed event (monotonic clock); only the newest are kept. */
   mark(kind: MarkKind, at: number = performance.now()) {
@@ -110,19 +118,28 @@ export class ServiceTally {
         this.userTurns += 1;
         this.mark("user_turn_started");
         this.onTurn?.("user");
+        this.onSignal?.("user_started");
       } else if (role === "assistant") {
         this.pending.assistant_turns += 1;
         this.mark("assistant_turn_started");
         this.onTurn?.("assistant");
+        this.onSignal?.("assistant_started");
       } else this.pending.other += 1;
     } else if (type === "turn.done") {
       const role = event.turn?.role;
-      if (role === "user") this.mark("user_turn_done");
-      else if (role === "assistant") this.mark("assistant_turn_done");
-      else this.pending.other += 1;
+      if (role === "user") {
+        this.mark("user_turn_done");
+        this.onSignal?.("user_done");
+      } else if (role === "assistant") {
+        this.mark("assistant_turn_done");
+        this.onSignal?.("assistant_done");
+      } else this.pending.other += 1;
     } else if (type === "input_transcript.added") this.pending.input_transcript += 1;
     else if (type === "output_transcript.added") this.pending.output_transcript += 1;
-    else if (type === "delegation.created") this.pending.delegations += 1;
+    else if (type === "delegation.created") {
+      this.pending.delegations += 1;
+      this.onSignal?.("delegated");
+    }
     else if (type === "session.usage.updated") {
       const ms = event.usage?.audio_duration_ms;
       if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) this.usageAudioMs = Math.round(ms);

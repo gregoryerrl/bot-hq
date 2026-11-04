@@ -1,0 +1,73 @@
+import { describe, expect, it } from "vitest";
+import { buildItems, duration, researchSummary, type ResearchItem, type TranscriptRow } from "./meetingTranscript";
+
+const row = (over: Partial<TranscriptRow>): TranscriptRow => ({
+  meeting_no: 1,
+  run_id: 1,
+  role: "user",
+  source: "speech",
+  text: "",
+  at: "2026-11-04T07:00:00Z",
+  ...over,
+});
+
+describe("buildItems", () => {
+  it("folds a research turn's checks and answer into one card, by turn id, even when rows interleave", () => {
+    const items = buildItems([
+      row({ role: "user", text: "What is slide 18 about?" }),
+      row({ role: "check", source: "tool", text: 'Checking: cl_read {"path":"talk.md"}', turn: "t1" }),
+      row({ role: "assistant", text: "I'll check that." }),
+      row({ role: "check", source: "tool", text: "Checking: session_doc_read {}", turn: "t1" }),
+      row({ role: "check", source: "tool", text: "Checking: web_search {}", turn: "t2" }),
+      row({ role: "research", source: "tool", text: "For slide 18, we scale the columns.", turn: "t1", ms: 9400 }),
+      row({ role: "assistant", text: "For slide 18, we scale the columns." }),
+    ]);
+    expect(items.map((i) => i.kind)).toEqual(["divider", "say", "research", "say", "research", "say"]);
+    const first = items[2] as ResearchItem;
+    expect(first.checks).toEqual(['cl_read {"path":"talk.md"}', "session_doc_read {}"]);
+    expect(first.answers).toEqual(["For slide 18, we scale the columns."]);
+    expect(researchSummary(first)).toBe("Research · 2 checks · 9 s");
+    expect(researchSummary(items[4] as ResearchItem)).toBe("Research · 1 check · no answer yet");
+  });
+
+  it("names the orientation's card Preparation", () => {
+    const items = buildItems([
+      row({ role: "check", source: "tool", text: "Checking: session_overview {}", turn: "o" }),
+      row({ role: "briefing", source: "orientation", text: "The project is demo.", turn: "o", ms: 61_000 }),
+    ]);
+    expect(researchSummary(items[1] as ResearchItem)).toBe("Preparation · 1 check · 1 min 1 s");
+  });
+
+  it("pairs nothing for rows saved before turn ids: consecutive checks fold, answers stand alone", () => {
+    const items = buildItems([
+      row({ role: "check", source: "tool", text: "Checking: a" }),
+      row({ role: "check", source: "tool", text: "Checking: b" }),
+      row({ role: "research", source: "tool", text: "An answer." }),
+      row({ role: "check", source: "tool", text: "Checking: c" }),
+    ]);
+    expect(items.map((i) => i.kind)).toEqual(["divider", "checks", "research", "checks"]);
+    expect(items[1]).toMatchObject({ checks: ["a", "b"] });
+    expect((items[2] as ResearchItem).checks).toEqual([]);
+  });
+
+  it("marks typed questions, keeps host rows as notices and divides meetings", () => {
+    const items = buildItems([
+      row({ role: "user", source: "typed", text: "typed one" }),
+      row({ role: "system", source: "host", text: "Voice error: x" }),
+      row({ role: "system", source: "stop", text: "You stopped the voice." }),
+      row({ meeting_no: 2, run_id: 2, role: "check", source: "tool", text: "Checking: x", turn: "t1" }),
+      row({ meeting_no: 1, role: "check", source: "tool", text: "Checking: y", turn: "t1" }),
+    ]);
+    expect(items[1]).toMatchObject({ kind: "say", who: "user", typed: true });
+    expect(items[2]).toMatchObject({ kind: "notice", tone: "warning" });
+    expect(items[3]).toMatchObject({ kind: "notice", tone: "muted" });
+    expect(items.filter((i) => i.kind === "divider")).toHaveLength(3);
+    expect(items.filter((i) => i.kind === "research")).toHaveLength(2);
+  });
+
+  it("formats durations", () => {
+    expect(duration(400)).toBe("0 s");
+    expect(duration(12_400)).toBe("12 s");
+    expect(duration(125_000)).toBe("2 min 5 s");
+  });
+});

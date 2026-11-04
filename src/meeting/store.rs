@@ -183,6 +183,15 @@ pub struct TranscriptRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn: Option<u64>,
     pub at: String,
+    /// The researcher's Codex turn a check, research or briefing row belongs
+    /// to (slice 1b I): the dialog groups a turn's checks with its answer by
+    /// this, never by adjacency. Absent on rows saved before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// How long that research turn ran before its answer, in milliseconds
+    /// (research and briefing rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
 impl TranscriptRow {
@@ -295,7 +304,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_transcript(dir.path(), "s-3", 10).unwrap(), (Vec::new(), 0));
         for i in 0..5u64 {
-            let row = TranscriptRow { meeting_no: 1, run_id: 1, role: "user".into(), source: "speech".into(),
+            let row = TranscriptRow { turn: None, ms: None, meeting_no: 1, run_id: 1, role: "user".into(), source: "speech".into(),
                 text: format!("line {i}"), item_id: None, conn: None, at: "2026-11-01T00:00:00Z".into() };
             append_transcript(dir.path(), "s-3", &row).unwrap();
         }

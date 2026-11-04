@@ -2645,6 +2645,17 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   a slow lookup cannot hold back the replies the meeting waits on in seconds,
   and the meeting process's end (`ToolContext::ended`) stops every external
   read in flight. The voice is told this reach as five typed bools.
+- **The window (slice 1b I).** One conversation — You and Assistant — with
+  the researcher's work as one closed card per research turn: the pump saves
+  the Codex turn id (`turn`) on its check, research and briefing rows and how
+  long the turn ran (`ms`), and a row event carries the saved row (`row`), so
+  the dialog groups by provenance, never by adjacency (older rows pair with
+  nothing). The status line reports only what was observed: the service's
+  `turn.created`/`turn.done` (a user turn still open reads "Hearing you… N s"
+  — GPT-Live offers no client event to end it), the backend's research turn,
+  a Stop. The voice's rules ask it to answer an open question and to relay the
+  backend's numbers and identifiers exactly; nothing guarantees spoken
+  fidelity, so the researcher's exact text stays one click away.
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end
