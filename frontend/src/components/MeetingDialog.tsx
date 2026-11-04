@@ -162,12 +162,32 @@ interface NotesOwner {
   base: string;
 }
 
-/** Unsaved notes edits by session and draft, and unsent questions by
- *  session, kept while the dialog shows another session (or is remounted),
- *  so switching sessions neither mixes nor loses them. In memory only. */
-const notesStash = new Map<string, string>();
+/** The notes editor of one session: the draft that owns the text, the text
+ *  (with a revision that moves on every edit), and a newer server draft the
+ *  user has not yet chosen about. */
+interface EditorState {
+  owner: NotesOwner;
+  text: string;
+  rev: number;
+  newer: NotesDraft | null;
+}
+
+/** Each session's whole notes editor and unsent question, kept while the
+ *  dialog shows another session or is remounted (EYES-2 3b8f8847, 96908478):
+ *  switching sessions neither mixes nor loses them, an unresolved choice
+ *  included. Drafts saved or discarded here are remembered too, so a stale
+ *  refetch cannot bring one back. In memory only. */
+const editorStash = new Map<string, EditorState>();
 const askStash = new Map<string, string>();
+const doneDrafts = new Set<string>();
 const stashKey = (o: { sessionId: string; draftId: string }) => `${o.sessionId}\u0000${o.draftId}`;
+
+/** Test seam: forget every stashed form (module state outlives one render). */
+export function resetMeetingFormStashes() {
+  editorStash.clear();
+  askStash.clear();
+  doneDrafts.clear();
+}
 
 function ownerOf(sessionId: string, d: NotesDraft): NotesOwner {
   return { sessionId, draftId: d.draft_id, meetingNo: d.meeting_no, slug: d.slug, linesCovered: d.lines_covered, expected: d.expected, base: d.body };
@@ -422,13 +442,15 @@ export function MeetingDialog({
     // The forms are the session's own (EYES-2 3b8f8847): another session's
     // notes text, draft identity or question never carries over; its own
     // come back from the stash.
-    setOwner(null);
-    setNotesTextState("");
-    setNewerDraft(null);
+    const restored = editorStash.get(sessionId) ?? null;
+    editorRef.current = restored;
+    setEditorState(restored);
     setNotesNote(null);
     setTextState(askStash.get(sessionId) ?? "");
     sendRef.current = null;
     setSending(false);
+    notesOpRef.current = null;
+    setNotesBusy(null);
     return () => teardown("pause");
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -703,71 +725,83 @@ export function MeetingDialog({
   // The text on screen has ONE owner — a session and a draft (EYES-2
   // 3b8f8847) — and the caption, Save and Discard use it. A newer draft of
   // the same meeting may take over the edits only when the user says so; a
-  // draft of another meeting never does.
+  // draft of another meeting never does. The whole editor is the session's
+  // and survives a remount (EYES-2 96908478); a pending Save or Discard owns
+  // its own busy flag and freezes the text it acts on (EYES-2 f494698c).
   const draft = view?.notes_draft && !view.notes_draft.saved_at ? view.notes_draft : null;
-  const [owner, setOwnerState] = useState<NotesOwner | null>(null);
-  const ownerRef = useRef<NotesOwner | null>(null);
-  const setOwner = (o: NotesOwner | null) => {
-    ownerRef.current = o;
-    setOwnerState(o);
+  const [editor, setEditorState] = useState<EditorState | null>(() => editorStash.get(sessionId) ?? null);
+  const editorRef = useRef<EditorState | null>(editor);
+  const setEditor = (next: EditorState | null) => {
+    editorRef.current = next;
+    if (next) editorStash.set(next.owner.sessionId, next);
+    else editorStash.delete(sessionId);
+    setEditorState(next);
   };
-  const [notesText, setNotesTextState] = useState<string>("");
+  const owner = editor?.owner ?? null;
+  const notesText = editor?.text ?? "";
+  const newerDraft = editor?.newer ?? null;
+  const dirty = editor !== null && editor.text !== editor.owner.base;
+  const fresh = (d: NotesDraft): EditorState => ({ owner: ownerOf(sessionId, d), text: d.body, rev: 0, newer: null });
   const setNotesText = (value: string) => {
-    const o = ownerRef.current;
-    if (o) {
-      if (value !== o.base) notesStash.set(stashKey(o), value);
-      else notesStash.delete(stashKey(o));
-    }
-    setNotesTextState(value);
+    const e = editorRef.current;
+    if (e) setEditor({ ...e, text: value, rev: e.rev + 1 });
   };
-  // A draft that arrived while the user was editing (EYES-2 72e12de1).
-  const [newerDraft, setNewerDraft] = useState<NotesDraft | null>(null);
-  // Drafts this dialog saved or discarded: a refetch that still shows one
-  // (it was answered before the save) does not bring it back.
-  const doneDrafts = useRef<Set<string>>(new Set());
-  const [notesBusy, setNotesBusy] = useState(false);
-  const [notesNote, setNotesNote] = useState<string | null>(null);
-  const adopt = (d: NotesDraft) => {
-    const o = ownerOf(sessionId, d);
-    setOwner(o);
-    setNotesTextState(notesStash.get(stashKey(o)) ?? d.body);
-    setNewerDraft(null);
-    setNotesNote(null);
-  };
+  const [notesBusy, setNotesBusy] = useState<"save" | "discard" | null>(null);
+  // The Save or Discard in flight: only it ends "busy".
+  const notesOpRef = useRef<symbol | null>(null);
+  const mountedRef = useRef(true);
   useEffect(() => {
-    const current = ownerRef.current;
-    if (!draft || doneDrafts.current.has(stashKey({ sessionId, draftId: draft.draft_id }))) {
-      // Gone from the server (saved or discarded elsewhere): an unedited
-      // copy goes with it; edits stay on screen.
-      if (!draft && current && current.sessionId === sessionId && notesText === current.base) setOwner(null);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const [notesNote, setNotesNote] = useState<string | null>(null);
+  // Reconcile the editor with the server's draft once it is known, and never
+  // while a Save or Discard is pending.
+  const draftId = draft?.draft_id ?? null;
+  useEffect(() => {
+    if (!view || notesBusy) return;
+    const e = editorRef.current?.owner.sessionId === sessionId ? editorRef.current : null;
+    const d = draft && !doneDrafts.has(stashKey({ sessionId, draftId: draft.draft_id })) ? draft : null;
+    if (!e) {
+      if (d) {
+        setEditor(fresh(d));
+        setNotesNote(null);
+      }
       return;
     }
-    if (current && current.sessionId === sessionId && current.draftId === draft.draft_id) return;
-    const dirty = current !== null && current.sessionId === sessionId && notesText !== current.base;
-    if (dirty) {
-      if (newerDraft?.draft_id !== draft.draft_id) setNewerDraft(draft);
+    if (d && d.draft_id === e.owner.draftId) {
+      if (e.newer) setEditor({ ...e, newer: null });
       return;
     }
-    adopt(draft);
+    if (e.text === e.owner.base) {
+      // Unedited: follow the server (a newer draft, or none).
+      setEditor(d ? fresh(d) : null);
+      return;
+    }
+    // Edited, and the server moved on or let it go: the edits stay; a newer
+    // draft waits for the user's choice.
+    if (d && e.newer?.draft_id !== d.draft_id) setEditor({ ...e, newer: d });
+    else if (!d && e.newer) setEditor({ ...e, newer: null });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, sessionId, notesText, newerDraft]);
+  }, [view, draftId, sessionId, notesBusy]);
+  // Edited notes whose draft is no longer waiting on the server (saved or
+  // discarded elsewhere): readable and copyable, not savable.
+  const orphan = editor !== null && dirty && view !== undefined && newerDraft === null &&
+    (draft === null || draft.draft_id !== editor.owner.draftId || doneDrafts.has(stashKey(editor.owner)));
   // The same meeting's newer draft: it may take over the edits.
   const sameMeeting = newerDraft !== null && owner !== null && newerDraft.meeting_no === owner.meetingNo && newerDraft.slug === owner.slug;
   const takeNewerDraft = () => {
-    if (!newerDraft) return;
-    if (owner) notesStash.delete(stashKey(owner));
-    adopt(newerDraft);
-    setNotesTextState(newerDraft.body);
+    const e = editorRef.current;
+    if (e?.newer) setEditor(fresh(e.newer));
   };
   const keepMyEdits = () => {
-    if (!newerDraft || !owner || !sameMeeting) return;
-    const text = notesText;
-    notesStash.delete(stashKey(owner));
-    const o = ownerOf(sessionId, newerDraft);
-    setOwner(o);
-    notesStash.set(stashKey(o), text);
-    setNewerDraft(null);
+    const e = editorRef.current;
+    if (!e?.newer || !sameMeeting) return;
+    setEditor({ owner: ownerOf(sessionId, e.newer), text: e.text, rev: e.rev + 1, newer: null });
   };
+  const closeOrphan = () => setEditor(null);
 
   const prepareNotes = async () => {
     const a = attemptRef.current;
@@ -779,49 +813,67 @@ export function MeetingDialog({
     }
   };
 
+  /** Clear the editor a finished Save or Discard acted on — only if it still
+   *  holds exactly that draft and revision, in this dialog or in the stash a
+   *  remounted dialog restored from. */
+  const settleEditor = (o: NotesOwner, rev: number) => {
+    const held = mountedRef.current ? editorRef.current : (editorStash.get(o.sessionId) ?? null);
+    if (!held || held.owner.draftId !== o.draftId || held.owner.sessionId !== o.sessionId || held.rev !== rev) return;
+    if (mountedRef.current && sessionId === o.sessionId) setEditor(null);
+    else editorStash.delete(o.sessionId);
+  };
+
   /** Save exactly the text shown, as its own draft — the user's click is the
-   *  only commit. Its outcome is shown only while that draft is on screen. */
+   *  only commit. The text is frozen while it saves. */
   const saveNotes = async () => {
-    const o = ownerRef.current;
-    if (!o || notesBusy || newerDraft) return;
-    const body = notesText;
-    setNotesBusy(true);
+    const e = editorRef.current;
+    if (!e || notesOpRef.current || e.newer || orphan) return;
+    const { owner: o, text: body, rev } = e;
+    const token = Symbol("save");
+    notesOpRef.current = token;
+    setNotesBusy("save");
     try {
-      const saved = await invoke<{ slug: string }>("meeting_notes_save", { sessionId: o.sessionId, draftId: o.draftId, body });
-      notesStash.delete(stashKey(o));
-      doneDrafts.current.add(stashKey(o));
-      if (ownerRef.current === o) {
-        setOwner(null);
-        setNotesTextState("");
-        setNotesNote(`Saved to this session as ${saved.slug}.`);
+      const saved = await invoke<{ slug: string; already?: boolean }>("meeting_notes_save", { sessionId: o.sessionId, draftId: o.draftId, body });
+      doneDrafts.add(stashKey(o));
+      if (saved.already) {
+        // Saved earlier (from another view of this session): THIS text was
+        // not written, so it stays on screen.
+        if (mountedRef.current) setNotesNote(`These notes were already saved as ${saved.slug}; the text shown was not written.`);
+      } else {
+        settleEditor(o, rev);
+        if (mountedRef.current) setNotesNote(`Saved to this session as ${saved.slug}.`);
       }
     } catch (err) {
-      if (ownerRef.current === o) setNotesNote(errorMessage(err));
+      if (mountedRef.current) setNotesNote(errorMessage(err));
     } finally {
-      if (ownerRef.current === o) setNotesBusy(false);
+      if (notesOpRef.current === token) {
+        notesOpRef.current = null;
+        setNotesBusy(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: o.sessionId }] });
     }
   };
 
   const discardNotes = async () => {
-    const o = ownerRef.current;
-    if (!o || newerDraft) return;
-    const done = await invoke("meeting_notes_discard", { sessionId: o.sessionId, draftId: o.draftId }).then(
-      () => true,
-      (err) => {
-        if (ownerRef.current === o) setNotesNote(errorMessage(err));
-        return false;
-      },
-    );
-    if (done) {
-      notesStash.delete(stashKey(o));
-      doneDrafts.current.add(stashKey(o));
-      if (ownerRef.current === o) {
-        setOwner(null);
-        setNotesTextState("");
+    const e = editorRef.current;
+    if (!e || notesOpRef.current || e.newer) return;
+    const { owner: o, rev } = e;
+    const token = Symbol("discard");
+    notesOpRef.current = token;
+    setNotesBusy("discard");
+    try {
+      await invoke("meeting_notes_discard", { sessionId: o.sessionId, draftId: o.draftId });
+      doneDrafts.add(stashKey(o));
+      settleEditor(o, rev);
+    } catch (err) {
+      if (mountedRef.current) setNotesNote(errorMessage(err));
+    } finally {
+      if (notesOpRef.current === token) {
+        notesOpRef.current = null;
+        setNotesBusy(null);
       }
+      void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: o.sessionId }] });
     }
-    void queryClient.invalidateQueries({ queryKey: ["meeting_get", { sessionId: o.sessionId }] });
   };
 
   const toggleMute = () => {
@@ -1078,6 +1130,15 @@ export function MeetingDialog({
                 ? `, replacing the version last changed by ${owner.expected.last_writer ?? "someone"} at ${owner.expected.updated_at}.`
                 : "."}
             </p>
+            {orphan && (
+              <div role="status" className="flex flex-wrap items-center gap-2 font-code-sm text-code-sm text-warning">
+                This draft is no longer waiting to be saved (it was saved or discarded), so these edits cannot be saved.
+                Copy what you want to keep first.
+                <Button variant="ghost" onClick={closeOrphan}>
+                  Close it
+                </Button>
+              </div>
+            )}
             {newerDraft &&
               (sameMeeting ? (
                 <div role="status" className="flex flex-wrap items-center gap-2 font-code-sm text-code-sm text-warning">
@@ -1101,14 +1162,14 @@ export function MeetingDialog({
               aria-label="Meeting notes"
               className="h-40 w-full rounded border border-outline-variant bg-surface p-2 font-body-md text-body-md"
               value={notesText}
-              readOnly={newerDraft !== null && !sameMeeting}
+              readOnly={notesBusy !== null || orphan || (newerDraft !== null && !sameMeeting)}
               onChange={(e) => setNotesText(e.target.value)}
             />
             <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={() => void saveNotes()} disabled={notesBusy || !notesText.trim() || newerDraft !== null}>
-                Save to this session
+              <Button onClick={() => void saveNotes()} disabled={notesBusy !== null || !notesText.trim() || newerDraft !== null || orphan}>
+                {notesBusy === "save" ? "Saving…" : "Save to this session"}
               </Button>
-              <Button variant="ghost" onClick={() => void discardNotes()} disabled={notesBusy || newerDraft !== null}>
+              <Button variant="ghost" onClick={() => void discardNotes()} disabled={notesBusy !== null || newerDraft !== null || orphan}>
                 Discard
               </Button>
               <span className="font-code-sm text-code-sm text-muted">Edit it if you like; only Save writes it.</span>

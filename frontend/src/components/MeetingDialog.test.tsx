@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { MeetingDialog } from "./MeetingDialog";
+import { MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
@@ -62,6 +62,7 @@ const stream = (t: ReturnType<typeof makeTrack>) => ({ getAudioTracks: () => [t]
 let track = makeTrack();
 
 beforeEach(() => {
+  resetMeetingFormStashes();
   mockInvoke.mockReset();
   listeners.clear();
   FakePC.last = null;
@@ -803,9 +804,115 @@ describe("MeetingDialog", () => {
         <MeetingDialog sessionId={sessionId} open onClose={() => {}} />
       </QueryClientProvider>
     );
+    // As SessionView mounts it: one instance per session.
+    const keyed = (sessionId: string) => (
+      <QueryClientProvider client={client}>
+        <MeetingDialog key={sessionId} sessionId={sessionId} open onClose={() => {}} />
+      </QueryClientProvider>
+    );
     const refetch = (sessionId: string) => act(() => client.invalidateQueries({ queryKey: ["meeting_get", { sessionId }] }));
-    return { ui, refetch };
+    return { ui, keyed, refetch };
   }
+
+  /** meeting_notes_save / meeting_notes_discard answered by hand, in order. */
+  function heldNotes() {
+    const held: { cmd: string; args: Args; resolve: (v: unknown) => void; reject: (e: unknown) => void }[] = [];
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_notes_save" || cmd === "meeting_notes_discard"
+        ? new Promise((resolve, reject) => held.push({ cmd, args: args as Args, resolve, reject }))
+        : base(cmd, args as Parameters<typeof invoke>[1]),
+    );
+    return held;
+  }
+
+  // EYES-2 f494698c: a Save owns its own busy flag and freezes what it saves;
+  // the next draft can be saved too, a failure can be retried, and Discard
+  // behaves the same.
+  it("saves draft after draft, freezes the text while it saves, and retries after a failure", async () => {
+    const drafts: Record<string, unknown> = { s1: notesDraft("d1", 2, "One.") };
+    const { ui, refetch } = notesBackend(drafts);
+    const held = heldNotes();
+    render(ui("s1"));
+    const box = () => screen.getByLabelText("Meeting notes") as HTMLTextAreaElement;
+    await waitFor(() => expect(box().value).toBe("One."));
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() => expect(held).toHaveLength(1));
+    expect(box()).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await act(async () => held[0].reject("the disk is full"));
+    expect(await screen.findByText("the disk is full")).toBeInTheDocument();
+    expect(box()).not.toHaveAttribute("readonly");
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => held[1].resolve({ slug: "meeting-2-notes", saved_at: "x", already: false }));
+    expect(await screen.findByText("Saved to this session as meeting-2-notes.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Meeting notes")).toBeNull();
+
+    drafts.s1 = notesDraft("d2", 3, "Two.");
+    await refetch("s1");
+    await waitFor(() => expect(box().value).toBe("Two."));
+    fireEvent.change(box(), { target: { value: "Two, edited." } });
+    const save = screen.getByRole("button", { name: "Save to this session" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(held).toHaveLength(3));
+    expect(held[2].args).toEqual({ sessionId: "s1", draftId: "d2", body: "Two, edited." });
+    await act(async () => held[2].resolve({ slug: "meeting-3-notes", saved_at: "y", already: false }));
+    expect(await screen.findByText("Saved to this session as meeting-3-notes.")).toBeInTheDocument();
+
+    drafts.s1 = notesDraft("d3", 4, "Three.");
+    await refetch("s1");
+    await waitFor(() => expect(box().value).toBe("Three."));
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(held).toHaveLength(4));
+    expect(box()).toHaveAttribute("readonly");
+    await act(async () => held[3].resolve(null));
+    await waitFor(() => expect(screen.queryByLabelText("Meeting notes")).toBeNull());
+  });
+
+  it("keeps the text shown when the draft turns out to be saved already", async () => {
+    const drafts: Record<string, unknown> = { s1: notesDraft("d1", 2, "One.") };
+    const { ui } = notesBackend(drafts);
+    const held = heldNotes();
+    render(ui("s1"));
+    const box = (await screen.findByLabelText("Meeting notes")) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("One."));
+    fireEvent.change(box, { target: { value: "One, edited." } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to this session" }));
+    await waitFor(() => expect(held).toHaveLength(1));
+    await act(async () => held[0].resolve({ slug: "meeting-2-notes", saved_at: "x", already: true }));
+    expect(await screen.findByText(/already saved as meeting-2-notes; the text shown was not written/)).toBeInTheDocument();
+    expect((screen.getByLabelText("Meeting notes") as HTMLTextAreaElement).value).toBe("One, edited.");
+    expect(screen.getByRole("button", { name: "Save to this session" })).toBeDisabled();
+  });
+
+  // EYES-2 96908478: an unresolved choice survives leaving the session and
+  // coming back — the dialog is remounted per session, as SessionView does.
+  it("brings back an unresolved notes choice after a session switch", async () => {
+    for (const [newer, label] of [
+      [notesDraft("d2", 2, "Second draft."), "Keep my edits"],
+      [notesDraft("d9", 3, "Meeting 3 notes."), "Show meeting 3's draft"],
+    ] as const) {
+      resetMeetingFormStashes();
+      const drafts: Record<string, unknown> = { s1: notesDraft("d1", 2, "First draft."), s2: notesDraft("b1", 5, "B.") };
+      const { keyed, refetch } = notesBackend(drafts);
+      const view = render(keyed("s1"));
+      const box = () => screen.getByLabelText("Meeting notes") as HTMLTextAreaElement;
+      await waitFor(() => expect(box().value).toBe("First draft."));
+      fireEvent.change(box(), { target: { value: "First draft, my edit." } });
+      drafts.s1 = newer;
+      await refetch("s1");
+      expect(await screen.findByRole("button", { name: label })).toBeInTheDocument();
+      view.rerender(keyed("s2"));
+      await waitFor(() => expect(box().value).toBe("B."));
+      view.rerender(keyed("s1"));
+      await waitFor(() => expect(box().value).toBe("First draft, my edit."));
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+      expect(screen.getByText("meeting-2-notes")).toBeInTheDocument();
+      view.unmount();
+    }
+  });
   const notesDraft = (id: string, meeting: number, body: string) => ({
     draft_id: id, meeting_no: meeting, slug: `meeting-${meeting}-notes`, body, lines_covered: 10, expected: null, saved_at: null,
   });
