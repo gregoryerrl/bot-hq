@@ -244,7 +244,13 @@ struct Research {
     /// The user chose Deep answers (build 1): a longer bound, and the host's
     /// fixed DEEP note on each question.
     deep: bool,
+    /// Research turns whose final answer was saved (build 1): a turn that
+    /// ends without one gets an `unanswered` row, so its questions stay open.
+    answered: std::collections::HashSet<String>,
 }
+
+/// The longest hand-off question saved, in characters.
+const QUESTION_MAX_CHARS: usize = 600;
 
 /// What a voice hand-off asked the researcher (build 1): Codex 0.163 wraps it
 /// as `<realtime_delegation>…<input>…</input>…</realtime_delegation>`,
@@ -256,7 +262,27 @@ fn delegation_question(item: &Value) -> Option<String> {
     let to = from + rest[from..].find("</input>")?;
     let question = rest[from..to].trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
         .replace("&apos;", "'").replace("&amp;", "&");
-    (!question.is_empty()).then(|| question.chars().take(600).collect())
+    // Redacted whole BEFORE it is shortened (EYES-2 069d6837): a cut inside a
+    // token would leave a fragment no scanner recognises.
+    let question = crate::policy::secret_scan::redact(&question).into_owned();
+    (!question.is_empty()).then(|| clip_question(&question))
+}
+
+/// At most [`QUESTION_MAX_CHARS`] of an already-redacted question, marked
+/// ` …` when shortened, and never cut inside a `[redacted: …]` marker (EYES-1).
+fn clip_question(question: &str) -> String {
+    let Some((cut, _)) = question.char_indices().nth(QUESTION_MAX_CHARS) else {
+        return question.to_string();
+    };
+    let mut kept = &question[..cut];
+    const MARKER: &str = "[redacted: ";
+    if let Some(open) = kept.rfind('[') {
+        let tail = &kept[open..];
+        if !tail.contains(']') && (tail.starts_with(MARKER) || MARKER.starts_with(tail)) {
+            kept = &kept[..open];
+        }
+    }
+    format!("{} …", kept.trim_end())
 }
 
 /// Why a research turn is being stopped.
@@ -399,11 +425,23 @@ pub struct PauseView {
     pub epoch: Option<u64>,
 }
 
-/// The answer to a Start.
+/// The answer to a Start or a Resume.
 #[derive(Debug, Clone, Serialize, Type)]
 pub struct StartedView {
     pub run_id: u64,
     pub meeting_no: u64,
+    /// Deep answers are on (build 1, EYES-2 9a32b716): the run keeps the
+    /// user's choice through a pause, and a resumed dialog shows it.
+    pub deep: bool,
+    /// The lookup still running when a meeting is resumed.
+    pub lookup: Option<LookupView>,
+}
+
+/// A research turn that is running, and for how long.
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct LookupView {
+    pub turn: String,
+    pub ms: u64,
 }
 
 fn emit(sink: &EventSink, session_id: &str, run_id: u64, conn: Option<u64>, kind: &str, role: Option<&str>, text: Option<String>) {
@@ -711,6 +749,9 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                 // The orientation's answer is the briefing, saved when its
                 // turn completes; any other final answer is a research row.
                 if !briefing {
+                    if let Some(t) = turn {
+                        research_of(&research).answered.insert(t.to_string());
+                    }
                     record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "research", "tool", text, &sink,
                         "research", turn, ms);
                 }
@@ -743,13 +784,14 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             }
             "turn/completed" => {
                 let turn_id = p["turn"]["id"].as_str();
-                let (ended, briefing, ms) = {
+                let (ended, briefing, ms, answered) = {
                     let mut r = research_of(&research);
                     let ours = r.active.is_some() && r.active.as_deref() == turn_id;
                     if ours {
                         r.active = None;
                     }
                     let ms = r.ms_of(turn_id);
+                    let answered = turn_id.is_some_and(|t| r.answered.remove(t));
                     if let Some(t) = turn_id {
                         r.started.remove(t);
                     }
@@ -768,8 +810,15 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     } else {
                         None
                     };
-                    (ours, briefing, ms)
+                    (ours, briefing, ms, answered)
                 };
+                // A lookup that ended without a saved answer (it failed, was
+                // cancelled or stopped, or wrote none): its questions stay
+                // open in the dialog, which offers to ask again (build 1).
+                if ended && briefing.is_none() && !answered {
+                    record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "unanswered", "host",
+                        UNANSWERED_ROW, &sink, "check", turn_id, ms);
+                }
                 if let Some(briefing) = &briefing {
                     if let Some(text) = briefing.as_deref().filter(|b| !b.trim().is_empty()) {
                         record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "briefing", "orientation", text,
@@ -922,6 +971,9 @@ async fn send_developer_note(client: &CodexClient, thread_id: &str, text: &'stat
 const RESEARCH_STOPPED_ROW: &str = "A lookup ran past its time limit and was ended; its result, if any, was not used.";
 /// The transcript row of a lookup the user cancelled (build 1).
 const RESEARCH_CANCELLED_ROW: &str = "You cancelled a lookup; its result, if any, was not used.";
+/// A research turn ended without a saved answer (build 1); the row names its
+/// turn, so the dialog keeps that lookup's questions open.
+const UNANSWERED_ROW: &str = "This lookup ended without an answer.";
 
 /// The transcript row when the orientation could not even start.
 const ORIENT_FAILED_ROW: &str = "The meeting's orientation could not start; the meeting continues without a briefing.";
@@ -1025,7 +1077,8 @@ impl MeetingRegistry {
         let earlier = {
             let mut inner = slot.inner.lock().await;
             match &inner.run {
-                Some(run) if run.owner == attempt => return Ok(StartedView { run_id: run.run_id, meeting_no: run.meeting_no }),
+                Some(run) if run.owner == attempt => return Ok(StartedView { run_id: run.run_id, meeting_no: run.meeting_no,
+                    deep: research_of(&run.research).deep, lookup: None }),
                 Some(_) => inner.run.take(),
                 None => None,
             }
@@ -1071,7 +1124,7 @@ impl MeetingRegistry {
                     s.incoming, Arc::clone(&sink))));
                 drop(inner);
                 emit(&sink, session_id, run_id, None, "phase", None, Some("ready".into()));
-                Ok(StartedView { run_id, meeting_no: run_id })
+                Ok(StartedView { run_id, meeting_no: run_id, deep: false, lookup: None })
             }
             outcome => {
                 if ours {
@@ -1213,15 +1266,6 @@ impl MeetingRegistry {
         }
     }
 
-    /// The user typed to the meeting: the question goes straight to the
-    /// researcher as a turn on the meeting's thread (slice 1b E1, EYES-2
-    /// 7dcc0029). Codex mirrors the researcher's answer to the live voice,
-    /// which reads it out; the transcript keeps the typed row and the
-    /// answer. In the user's real meeting the voice, given typed text,
-    /// said it was checking and never handed it off — 0 hand-offs in 48
-    /// minutes. A turn already running is steered with the new text
-    /// instead; one that ended meanwhile refuses the steer, and a new turn
-    /// starts.
     /// Quick or Deep answers for the rest of this meeting (build 1). Only the
     /// run's owner may set it.
     pub async fn set_depth(&self, session_id: &str, run_id: u64, attempt: &str, deep: bool) -> Result<()> {
@@ -1236,21 +1280,36 @@ impl MeetingRegistry {
     /// The user's Cancel of the lookup running now (build 1): the voice is told
     /// first, then the turn is interrupted and only its observed end counts,
     /// as for a deadline. The meeting's preparation is not cancelled here.
-    pub async fn cancel_research(&self, session_id: &str, run_id: u64, attempt: &str, sink: &EventSink) -> Result<()> {
+    ///
+    /// Only the lookup the user clicked (EYES-2 157a661b): the request names
+    /// its turn, and the owner, the run and that turn are checked behind the
+    /// lifecycle gate the stop itself holds, so a lookup that ended while the
+    /// click travelled is refused — no note, no interrupt — and a newer one is
+    /// never touched.
+    pub async fn cancel_research(&self, session_id: &str, run_id: u64, attempt: &str, turn: &str, sink: &EventSink) -> Result<()> {
         let slot = self.slot(session_id)?;
-        let turn = {
+        let _gate = slot.lifecycle.lock().await;
+        {
             let inner = slot.inner.lock().await;
             let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
                 .context("that meeting is no longer running")?;
             let r = research_of(&run.research);
-            let turn = r.active.clone().context("no lookup is running")?;
-            ensure!(r.orientation_turn.as_deref() != Some(turn.as_str()), "the meeting is still preparing; End it to stop that");
-            turn
-        };
-        self.stop_research(&slot, session_id, run_id, &turn, StopWhy::User, sink).await;
+            ensure!(r.active.as_deref() == Some(turn), "that lookup is no longer running");
+            ensure!(r.orientation_turn.as_deref() != Some(turn), "the meeting is still preparing; End it to stop that");
+        }
+        self.stop_research_gated(&slot, session_id, run_id, turn, StopWhy::User, sink).await;
         Ok(())
     }
 
+    /// The user typed to the meeting: the question goes straight to the
+    /// researcher as a turn on the meeting's thread (slice 1b E1, EYES-2
+    /// 7dcc0029). Codex mirrors the researcher's answer to the live voice,
+    /// which reads it out; the transcript keeps the typed row and the
+    /// answer. In the user's real meeting the voice, given typed text,
+    /// said it was checking and never handed it off — 0 hand-offs in 48
+    /// minutes. A turn already running is steered with the new text
+    /// instead; one that ended meanwhile refuses the steer, and a new turn
+    /// starts.
     pub async fn send_text(&self, session_id: &str, run_id: u64, attempt: &str, text: &str, sink: &EventSink) -> Result<()> {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
@@ -1417,6 +1476,13 @@ impl MeetingRegistry {
     /// 4. the transcript says which of the two happened, once it is known.
     async fn stop_research(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, why: StopWhy, sink: &EventSink) {
         let _gate = slot.lifecycle.lock().await;
+        self.stop_research_gated(slot, session_id, run_id, turn_id, why, sink).await;
+    }
+
+    /// [`stop_research`](Self::stop_research) for a caller already holding
+    /// the slot's lifecycle gate.
+    async fn stop_research_gated(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, why: StopWhy,
+                                 sink: &EventSink) {
         let (live, client, thread_id, meeting_no, research) = {
             let inner = slot.inner.lock().await;
             let Some(run) = inner.run.as_ref().filter(|r| r.run_id == run_id && research_is(&r.research, turn_id)) else {
@@ -1613,7 +1679,13 @@ impl MeetingRegistry {
         run.phase = RunPhase::Ready;
         slot.live_run.store(run_id, Ordering::Release);
         tracing::info!(target: "meeting", session_id, run_id, epoch = run.epoch, "meeting resumed");
-        Ok(StartedView { run_id, meeting_no: run.meeting_no })
+        let (deep, lookup) = {
+            let r = research_of(&run.research);
+            let lookup = r.active.as_ref().filter(|t| r.orientation_turn.as_ref() != Some(*t))
+                .map(|t| LookupView { turn: t.clone(), ms: r.ms_of(Some(t)).unwrap_or(0) });
+            (r.deep, lookup)
+        };
+        Ok(StartedView { run_id, meeting_no: run.meeting_no, deep, lookup })
     }
 
     /// End a paused meeting from a reopened dialog, which does not own it:
@@ -2895,6 +2967,11 @@ the project's GitHub issues and pull requests readable; the public web readable.
             "text": "<realtime_delegation>\n  <input>Rate slide 18 &amp; say why &lt;briefly&gt;</input>\n  <transcript_delta>user: x</transcript_delta>\n</realtime_delegation>"}]});
         assert_eq!(delegation_question(&item).as_deref(), Some("Rate slide 18 & say why <briefly>"));
         assert_eq!(delegation_question(&json!({"type": "userMessage", "content": [{"type": "text", "text": "a typed question"}]})), None);
+        // A token straddling the 600-character cut is redacted, not cut.
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let long = format!("<realtime_delegation><input>{}{token} rest</input></realtime_delegation>", "x".repeat(590));
+        let q = delegation_question(&json!({"content": [{"type": "text", "text": long}]})).unwrap();
+        assert!(!q.contains("ghp_a1B2"), "{q}");
     }
 
     /// Build 1: a hand-off's question is saved with its turn; with Deep on,
@@ -2919,11 +2996,13 @@ the project's GitHub issues and pull requests readable; the public web readable.
         assert_eq!((ask.text.as_str(), ask.turn.as_deref(), ask.source.as_str()), ("Rate slide 18", Some("h1"), "voice"));
         // A Cancel: note first, then the interrupt; the end, once seen, is the row.
         server.complete_on_interrupt.store(true, Ordering::Release);
-        reg.cancel_research("s-1", a.run_id, "attempt-a1", &sink).await.unwrap();
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "another-turn", &sink).await.is_err(), "only the clicked lookup");
+        assert_eq!(server.requests("turn/interrupt"), 0);
+        reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.unwrap();
         assert!(calls_of(&server, "thread/realtime/appendText").iter().any(|n| n["text"] == prompts::RESEARCH_CANCELLED_NOTE));
         assert_eq!(server.requests("turn/interrupt"), 1);
         until("the cancelled row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_CANCELLED_ROW))).await;
-        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", &sink).await.is_err(), "nothing left to cancel");
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.is_err(), "nothing left to cancel");
         // A typed question with Deep on: the note before it, the row is the user's words with its turn.
         reg.send_text("s-1", a.run_id, "attempt-a1", "Why 18?", &sink).await.unwrap();
         let start = calls_of(&server, "turn/start").last().cloned().unwrap();
@@ -2932,6 +3011,126 @@ the project's GitHub issues and pull requests readable; the public web readable.
         let typed = rows.iter().find(|r| r.source == "typed").unwrap();
         assert_eq!((typed.text.as_str(), typed.turn.as_deref()), ("Why 18?", Some("turn-typed")));
         assert!(reg.set_depth("s-1", a.run_id, "another", false).await.is_err(), "only the owner sets the depth");
+    }
+
+    /// Build 1 (EYES-2 069d6837, EYES-1): a long hand-off is redacted whole,
+    /// then shortened with a marker, never inside a `[redacted: …]`.
+    #[test]
+    fn a_long_question_is_redacted_whole_then_clipped_with_a_marker() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let straddling = clip_question(&crate::policy::secret_scan::redact(&format!("{}{token} rest", "x".repeat(590))));
+        assert_eq!(straddling, format!("{} …", "x".repeat(590)), "the cut fell in the marker: it goes before it");
+        let before = clip_question(&crate::policy::secret_scan::redact(&format!("{}{token} {}", "x".repeat(10), "y".repeat(700))));
+        assert!(before.starts_with(&format!("{}[redacted: ", "x".repeat(10))) && before.ends_with(" …"), "{before}");
+        assert_eq!(before.matches('[').count(), before.matches(']').count(), "{before}");
+        assert_eq!(clip_question("Rate slide 18"), "Rate slide 18");
+        let exact = "z".repeat(QUESTION_MAX_CHARS);
+        assert_eq!(clip_question(&exact), exact, "a question of exactly the limit is kept whole");
+        // A long JWT whose signature lies past the cut is redacted whole first.
+        let b = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let jwt = format!("eyJ{b}.eyJ{b}.{b}");
+        let q = clip_question(&crate::policy::secret_scan::redact(&format!("{}{jwt} tail", "w ".repeat(280))));
+        assert!(!q.contains("eyJ") && !q.contains("AbCdEf"), "{q}");
+    }
+
+    /// Build 1 (EYES-2 157a661b): Cancel names its lookup. A click on lookup
+    /// A that arrives after A ended and B started is refused with no note to
+    /// the voice and no interrupt, and B keeps running; a non-owner's Cancel
+    /// is refused too.
+    #[tokio::test]
+    async fn a_cancel_of_an_ended_lookup_never_touches_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-a"}}));
+        until("lookup A", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.turn.as_deref() == Some("turn-a"))).await;
+        // The user clicks A's Cancel; before it is processed, A ends and B starts.
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-a", "status": "completed"}}));
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-b"}}));
+        until("lookup B", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.turn.as_deref() == Some("turn-b")
+            && e.text.as_deref() == Some("started"))).await;
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "turn-a", &sink).await.is_err());
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-other", "turn-b", &sink).await.is_err(), "only the owner cancels");
+        assert_eq!(server.requests("turn/interrupt"), 0);
+        assert!(calls_of(&server, "thread/realtime/appendText").iter().all(|n| n["text"] != prompts::RESEARCH_CANCELLED_NOTE));
+        let slot = reg.slot("s-1").unwrap();
+        let research = Arc::clone(&slot.inner.lock().await.run.as_ref().unwrap().research);
+        assert!(research_is(&research, "turn-b"), "B still runs");
+    }
+
+    /// Build 1 (EYES-2 9a32b716): Deep survives a pause, and the Resume
+    /// answer says so — with the lookup still running and its age — so the
+    /// reopened dialog shows the backend's state; a new meeting starts Quick.
+    #[tokio::test]
+    async fn a_resume_reports_the_depth_and_the_running_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        assert!(!a.deep && a.lookup.is_none());
+        reg.set_depth("s-1", a.run_id, "attempt-a1", true).await.unwrap();
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-r"}}));
+        until("the lookup", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.turn.as_deref() == Some("turn-r"))).await;
+        let epoch = reg.pause_run("s-1", a.run_id, "attempt-a1").await.unwrap().epoch.unwrap();
+        reg.claim_start("s-1", "attempt-b1").unwrap();
+        let resumed = reg.resume_run("s-1", a.run_id, epoch, "attempt-b1").await.unwrap();
+        assert!(resumed.deep, "Deep is kept and reported");
+        assert_eq!(resumed.lookup.as_ref().map(|l| l.turn.as_str()), Some("turn-r"));
+        reg.set_depth("s-1", a.run_id, "attempt-b1", false).await.unwrap();
+        let slot = reg.slot("s-1").unwrap();
+        let research = Arc::clone(&slot.inner.lock().await.run.as_ref().unwrap().research);
+        assert!(!research_of(&research).deep, "the new owner's Quick reaches the backend");
+    }
+
+    /// Build 1: a lookup that ends without a saved answer leaves an
+    /// `unanswered` row naming its turn; one with an answer leaves none.
+    #[tokio::test]
+    async fn a_lookup_without_an_answer_leaves_an_unanswered_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-ok"}}));
+        server.notify("item/completed", json!({"threadId": "t", "turnId": "turn-ok",
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": "Slide 18 scales the columns."}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-ok", "status": "completed"}}));
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-none"}}));
+        server.notify("turn/completed", json!({"threadId": "t", "turn": {"id": "turn-none", "status": "failed"}}));
+        until("the unanswered row", || seen.lock().unwrap().iter().any(|e| e.row.as_ref().is_some_and(|r| r.role == "unanswered"))).await;
+        let rows = store::read_transcript(dir.path(), "s-1", 50).unwrap().0;
+        let open: Vec<_> = rows.iter().filter(|r| r.role == "unanswered").map(|r| r.turn.as_deref()).collect();
+        assert_eq!(open, vec![Some("turn-none")]);
+        assert_eq!(rows.iter().find(|r| r.role == "unanswered").unwrap().text, UNANSWERED_ROW);
+    }
+
+    /// Build 1 (EYES-2 069d6837): the saved and emitted ask row of a long
+    /// hand-off with a key across the cut shows no part of the key.
+    #[tokio::test]
+    async fn a_long_hand_off_is_saved_and_shown_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (_a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let b = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let jwt = format!("eyJ{b}.eyJ{b}.{b}");
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-long"}}));
+        for secret in [&token, &jwt] {
+            let text = format!("<realtime_delegation>\n  <input>{}{secret} rest</input>\n</realtime_delegation>", "q".repeat(580));
+            server.notify("item/started", json!({"threadId": "t", "turnId": "turn-long", "item": {"type": "userMessage",
+                "content": [{"type": "text", "text": text}]}}));
+        }
+        until("both ask rows", || seen.lock().unwrap().iter().filter(|e| e.row.as_ref().is_some_and(|r| r.role == "ask")).count() == 2).await;
+        let shown: Vec<_> = seen.lock().unwrap().iter().filter_map(|e| e.row.clone()).filter(|r| r.role == "ask").collect();
+        let saved: Vec<_> = store::read_transcript(dir.path(), "s-1", 50).unwrap().0.into_iter().filter(|r| r.role == "ask").collect();
+        assert_eq!(saved.len(), 2);
+        for row in shown.iter().chain(&saved) {
+            for fragment in ["ghp_", "a1B2c3", "eyJ", "AbCdEf"] {
+                assert!(!row.text.contains(fragment), "{fragment} in {}", row.text);
+            }
+            assert!(row.text.ends_with(" …"), "{}", row.text);
+        }
     }
 
     /// A started (not yet connected) meeting on the scripted app-server.

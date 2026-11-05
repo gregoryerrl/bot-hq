@@ -443,7 +443,8 @@ pub async fn meeting_set_depth(
         .map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
-/// The user's Cancel of the lookup running now (build 1).
+/// The user's Cancel of one lookup, named by its turn (build 1): refused,
+/// touching nothing, once that lookup is no longer the one running.
 #[tauri::command]
 #[specta::specta]
 pub async fn meeting_cancel_research(
@@ -452,8 +453,9 @@ pub async fn meeting_cancel_research(
     session_id: String,
     run_id: u64,
     attempt: String,
+    turn: String,
 ) -> Result<(), AppError> {
-    core.meetings.cancel_research(&session_id, run_id, &attempt, &event_sink(app)).await
+    core.meetings.cancel_research(&session_id, run_id, &attempt, &turn, &event_sink(app)).await
         .map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 

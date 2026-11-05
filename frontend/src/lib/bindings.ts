@@ -630,11 +630,12 @@ async meetingSetDepth(sessionId: string, runId: number, attempt: string, deep: b
 }
 },
 /**
- * The user's Cancel of the lookup running now (build 1).
+ * The user's Cancel of one lookup, named by its turn (build 1): refused,
+ * touching nothing, once that lookup is no longer the one running.
  */
-async meetingCancelResearch(sessionId: string, runId: number, attempt: string) : Promise<Result<null, AppError>> {
+async meetingCancelResearch(sessionId: string, runId: number, attempt: string, turn: string) : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("meeting_cancel_research", { sessionId, runId, attempt }) };
+    return { status: "ok", data: await TAURI_INVOKE("meeting_cancel_research", { sessionId, runId, attempt, turn }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2281,6 +2282,10 @@ source_path: string | null;
  */
 manifest_drifted: boolean; installed_at: string }
 /**
+ * A research turn that is running, and for how long.
+ */
+export type LookupView = { turn: string; ms: number }
+/**
  * One MCP server visible to the user's claude-code, with the trap flagged.
  */
 export type McpServerItem = { name: string; 
@@ -3245,9 +3250,18 @@ export type StagedPick = { choice_id: string; picked: string }
  */
 export type StagedResponseView = { text: string; picks: StagedPick[] }
 /**
- * The answer to a Start.
+ * The answer to a Start or a Resume.
  */
-export type StartedView = { run_id: number; meeting_no: number }
+export type StartedView = { run_id: number; meeting_no: number; 
+/**
+ * Deep answers are on (build 1, EYES-2 9a32b716): the run keeps the
+ * user's choice through a pause, and a resumed dialog shows it.
+ */
+deep: boolean; 
+/**
+ * The lookup still running when a meeting is resumed.
+ */
+lookup: LookupView | null }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**

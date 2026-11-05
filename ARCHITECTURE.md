@@ -2664,14 +2664,26 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   redacted as a whole. Captions are never saved or logged; the completed,
   redacted row stays the record. The user's own speech is not captioned.
 - **Questions and depth (build 1).** A voice hand-off reaches the researcher
-  as Codex's `<realtime_delegation><input>…</input>` user message; the pump
-  saves that input as an `ask` row with its turn, and a typed question's row
-  names its turn, so each Research card shows its question and the dialog
-  lists the lookups still running. `meeting_set_depth` turns Deep answers on:
-  the host's fixed `DEEP_NOTE` goes before typed questions and is steered into
-  hand-off turns, and such a turn may run `DEEP_RESEARCH_BOUND` (600 s).
-  `meeting_cancel_research` stops the running lookup the way a deadline does
-  (note to the voice first, then only the observed end counts).
+  as Codex's `<realtime_delegation><input>…</input>` user message — the
+  provider's wording of the request (its transcript, or a fallback that joins
+  transcript entries), not necessarily the user's words. The pump saves that
+  input, redacted whole and then shortened to 600 characters with a ` …`
+  (never inside a `[redacted: …]`), as an `ask` row with its turn, and a typed
+  question's row names its turn, so each Research card lists its questions.
+  A research turn that ends without a saved final answer leaves an
+  `unanswered` row naming it; the dialog's Open questions strip lists the
+  running lookups and those, until the user asks again (the question box is
+  filled; the user sends) or dismisses them. Questions the voice answers
+  itself are not tracked. `meeting_set_depth` turns Deep answers on: the
+  host's fixed `DEEP_NOTE` goes before typed questions and is steered into
+  hand-off turns, and such a turn may run `DEEP_RESEARCH_BOUND` (600 s); the
+  run keeps it through a pause, and the Start/Resume answer (`StartedView`)
+  carries it with the lookup still running. `meeting_cancel_research` names
+  the lookup's turn and is checked — owner, run, that turn still running —
+  behind the lifecycle gate the stop holds, so a click on a lookup that ended
+  meanwhile is refused with no note and no interrupt; a valid one stops it
+  the way a deadline does (note to the voice first, then only the observed
+  end counts).
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the
   run belongs to that request alone. `meeting_connect`, `meeting_send_text` and
   `meeting_end` must name it, so a cancelled request's late reply can only end
