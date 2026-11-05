@@ -428,6 +428,35 @@ pub async fn meeting_stop_talking(
         .map_err(|e| AppError::Validation(format!("{e:#}")))
 }
 
+/// Quick or Deep answers for the rest of this meeting (build 1): Deep gives
+/// each question the host's fixed DEEP note and a longer limit.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_set_depth(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+    deep: bool,
+) -> Result<(), AppError> {
+    core.meetings.set_depth(&session_id, run_id, &attempt, deep).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
+/// The user's Cancel of the lookup running now (build 1).
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_cancel_research(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+    run_id: u64,
+    attempt: String,
+) -> Result<(), AppError> {
+    core.meetings.cancel_research(&session_id, run_id, &attempt, &event_sink(app)).await
+        .map_err(|e| AppError::Validation(format!("{e:#}")))
+}
+
 /// One diagnostics sample from the dialog (every 2 s while connected): typed
 /// metadata only, owner- and connection-checked, logged to the bot-hq log
 /// under the `meeting` target. A sample with an unknown field never reaches

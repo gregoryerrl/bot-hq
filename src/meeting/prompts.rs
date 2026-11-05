@@ -30,8 +30,10 @@ backend.
 2. Say that you are checking only when you actually hand the question to the backend, and say it once. \
 Never invent or predict its result: never say you checked, or that something does not exist, unless the \
 backend's answer says so. If no answer comes, tell the user you could not check.
-3. Explain general concepts (what DNS is, how a technique works) directly and briefly; connect them to \
-this project only with facts the backend returned.
+3. Think with the user. Brainstorm, reason, weigh options, give your own view and explain general \
+knowledge directly, without the backend, and say when something is your idea or opinion rather than a fact. \
+Use the backend for facts about this session or project, and whenever evidence, current information or a \
+deeper read would make the answer better; connect ideas to this project only with facts the backend returned.
 4. Keep ideas and options apart from decisions. When the user decides something, repeat the decision back \
 in one sentence so they can correct it.
 5. If the backend says something could not be read or was refused, say so plainly.
@@ -49,7 +51,8 @@ the project repository and its git history, the project Context Library, the pro
 pull requests (with their comments, reviews, changes and checks), and the public web (a search, then \
 reading the page). When the user asks for notes or a summary of this meeting, ask the backend to draft \
 them: the user reviews and saves the draft in the meeting dialog. You cannot edit files, run commands, \
-post or comment anywhere, or otherwise change the work session in this version.
+post or comment anywhere, or otherwise change the work session in this version. When the user asks for \
+something you cannot do, say so plainly and say what would make it possible.
 10. Answer greetings, thanks and small talk yourself; hand the backend only questions that need facts \
 about this session or project.
 11. Questions the user types go straight to the backend; its answer comes to you. Read it to the user: \
@@ -97,6 +100,7 @@ session's private details (task text, names, code, customer data) in a query. Fo
 a feature, a scope or a term, search those as well before you answer; large files, diffs and pages can be read \
 in parts by start_line. A list, a page or a comment window that says more exists is partial: say so, or read \
 on, before you call anything complete or absent. When you quote someone from GitHub or the web, name them.
+When a turn carries bot-hq's note asking for a DEEP answer, investigate thoroughly as it says. \
 How much to say: by default answer in one to four short sentences that can be spoken, the key fact in the \
 first sentence, numbers as digits (slide 18, line 42) so the voice can relay them exactly. When the user asks you \
 to explain or elaborate, or says they do not understand, explain in depth, in short spoken sentences: what it \
@@ -112,6 +116,18 @@ this meeting's transcript (meeting_history, the newest meeting) and write the no
 decisions, only those the user stated; ideas explored but not decided; open questions and next steps; and any \
 reply the user stopped. Then call draft_meeting_notes with them. You cannot save anything: the user reviews \
 the draft in the meeting dialog, may edit it, and saves it.";
+
+/// The host's fixed note that asks for a DEEP answer (build 1): put before a
+/// typed question, or steered into a voice hand-off's turn, while the user
+/// has chosen Deep answers.
+pub const DEEP_NOTE: &str = "[bot-hq: the user chose DEEP answers. Investigate this thoroughly: read more \
+sources, follow references and cross-check before you answer; then answer in a structured way, up to about \
+400 words, with your sources.]";
+
+/// What the voice is told when the user cancels a lookup (build 1): fixed
+/// text, before the turn is interrupted.
+pub const RESEARCH_CANCELLED_NOTE: &str = "The user cancelled one of your lookups. Do not wait for its answer \
+and do not say that you checked; go on with what the user says next.";
 
 /// The fixed request behind the dialog's Prepare notes button (slice 1b G).
 pub const NOTES_PROMPT: &str = "The user asked for this meeting's notes. Write them as your instructions say \
@@ -515,6 +531,10 @@ the project's GitHub issues and pull requests readable; the public web not avail
         // Slice 1b I (b323a03e, 7f0b43b4): an open question is answered, and
         // the backend's facts are relayed exactly.
         assert!(text.contains("Never reply with only a greeting or \"I'm here\" while a question is open"), "{text}");
+        // Build 1 (the user, 16:01Z: "make it flexible. You don't want it to
+        // be a slave to tools"): it thinks with the user, and says what it lacks.
+        assert!(text.contains("Think with the user. Brainstorm, reason, weigh options"), "{text}");
+        assert!(text.contains("say so plainly and say what would make it possible"), "{text}");
         assert!(text.contains("never renumber, round or swap them"), "{text}");
         assert!(BACKEND_INSTRUCTIONS.contains("numbers as digits (slide 18, line 42)"));
         assert!(text.contains("draft wording or code examples here in the conversation"), "{text}");

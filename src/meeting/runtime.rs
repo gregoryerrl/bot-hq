@@ -241,6 +241,31 @@ struct Research {
     /// When each running research turn started (slice 1b I): its answer row
     /// says how long it took.
     started: std::collections::HashMap<String, std::time::Instant>,
+    /// The user chose Deep answers (build 1): a longer bound, and the host's
+    /// fixed DEEP note on each question.
+    deep: bool,
+}
+
+/// What a voice hand-off asked the researcher (build 1): Codex 0.163 wraps it
+/// as `<realtime_delegation>…<input>…</input>…</realtime_delegation>`,
+/// XML-escaped, in the turn's user message. None for any other input.
+fn delegation_question(item: &Value) -> Option<String> {
+    let text = item["content"].as_array()?.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+    let rest = &text[text.find("<realtime_delegation>")?..];
+    let from = rest.find("<input>")? + "<input>".len();
+    let to = from + rest[from..].find("</input>")?;
+    let question = rest[from..to].trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&apos;", "'").replace("&amp;", "&");
+    (!question.is_empty()).then(|| question.chars().take(600).collect())
+}
+
+/// Why a research turn is being stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopWhy {
+    /// It ran past its bound.
+    Deadline,
+    /// The user cancelled it (build 1).
+    User,
 }
 
 impl Research {
@@ -634,6 +659,26 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
             "item/started" | "item/completed" if research_stopping(&research, p["turnId"].as_str()) => {
                 tracing::info!(target: "meeting", session_id = %session_id, run_id, "a stopped lookup's late output was not used");
             }
+            // A voice hand-off's question (build 1): saved with its turn, so
+            // the dialog shows what each lookup is answering. While Deep is
+            // on, the host's fixed note is steered into the same turn.
+            "item/started" if p["item"]["type"] == "userMessage" => {
+                if let (Some(question), Some(turn)) = (delegation_question(&p["item"]), p["turnId"].as_str()) {
+                    record_research(&registry, &slot, &session_id, run_id, None, meeting_no, "ask", "voice", &question, &sink,
+                        "check", Some(turn), None);
+                    if research_of(&research).deep {
+                        let run = slot.inner.lock().await.run.as_ref().filter(|r| r.run_id == run_id)
+                            .and_then(|r| Some((Arc::clone(r.client.as_ref()?), r.thread_id.clone()?)));
+                        if let Some((client, thread_id)) = run {
+                            let params = json!({"threadId": thread_id, "expectedTurnId": turn,
+                                "input": [{"type": "text", "text": prompts::DEEP_NOTE}]});
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(TYPED_BOUND, client.request("turn/steer", params)).await;
+                            });
+                        }
+                    }
+                }
+            }
             "item/started" if p["item"]["type"] == "dynamicToolCall" => {
                 // The orientation's checks say so (slice 1b I): its card is
                 // the meeting's Preparation from its first check.
@@ -688,8 +733,10 @@ async fn pump(registry: Arc<MeetingRegistry>, slot: Arc<super::MeetingSlot>, ses
                     if live {
                         emit_turn(&sink, &session_id, run_id, kind, "started", Some(turn_id));
                     }
-                    // The orientation has its own, longer bound (slice 1b F1).
-                    let bound = if orienting { registry.orient_bound } else { registry.research_bound };
+                    // The orientation has its own, longer bound (slice 1b F1);
+                    // a Deep answer has one too (build 1).
+                    let deep = research_of(&research).deep;
+                    let bound = if orienting { registry.orient_bound } else if deep { registry.deep_bound } else { registry.research_bound };
                     tokio::spawn(research_deadline(Arc::clone(&registry), Arc::clone(&slot), session_id.clone(), run_id,
                         turn_id.to_string(), bound, Arc::clone(&research), Arc::clone(&sink)));
                 }
@@ -843,7 +890,7 @@ async fn research_deadline(registry: Arc<MeetingRegistry>, slot: Arc<super::Meet
                            run_id: u64, turn_id: String, bound: Duration, research: ResearchSlot, sink: EventSink) {
     tokio::time::sleep(bound).await;
     if research_is(&research, &turn_id) {
-        registry.stop_research(&slot, &session_id, run_id, &turn_id, &sink).await;
+        registry.stop_research(&slot, &session_id, run_id, &turn_id, StopWhy::Deadline, &sink).await;
     }
 }
 
@@ -873,6 +920,8 @@ async fn send_developer_note(client: &CodexClient, thread_id: &str, text: &'stat
 /// The transcript row of a research turn ended at its deadline, written once
 /// the end was SEEN (EYES-2 67b4d900).
 const RESEARCH_STOPPED_ROW: &str = "A lookup ran past its time limit and was ended; its result, if any, was not used.";
+/// The transcript row of a lookup the user cancelled (build 1).
+const RESEARCH_CANCELLED_ROW: &str = "You cancelled a lookup; its result, if any, was not used.";
 
 /// The transcript row when the orientation could not even start.
 const ORIENT_FAILED_ROW: &str = "The meeting's orientation could not start; the meeting continues without a briefing.";
@@ -1173,6 +1222,35 @@ impl MeetingRegistry {
     /// minutes. A turn already running is steered with the new text
     /// instead; one that ended meanwhile refuses the steer, and a new turn
     /// starts.
+    /// Quick or Deep answers for the rest of this meeting (build 1). Only the
+    /// run's owner may set it.
+    pub async fn set_depth(&self, session_id: &str, run_id: u64, attempt: &str, deep: bool) -> Result<()> {
+        let slot = self.slot(session_id)?;
+        let inner = slot.inner.lock().await;
+        let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+            .context("that meeting is no longer running")?;
+        research_of(&run.research).deep = deep;
+        Ok(())
+    }
+
+    /// The user's Cancel of the lookup running now (build 1): the voice is told
+    /// first, then the turn is interrupted and only its observed end counts,
+    /// as for a deadline. The meeting's preparation is not cancelled here.
+    pub async fn cancel_research(&self, session_id: &str, run_id: u64, attempt: &str, sink: &EventSink) -> Result<()> {
+        let slot = self.slot(session_id)?;
+        let turn = {
+            let inner = slot.inner.lock().await;
+            let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
+                .context("that meeting is no longer running")?;
+            let r = research_of(&run.research);
+            let turn = r.active.clone().context("no lookup is running")?;
+            ensure!(r.orientation_turn.as_deref() != Some(turn.as_str()), "the meeting is still preparing; End it to stop that");
+            turn
+        };
+        self.stop_research(&slot, session_id, run_id, &turn, StopWhy::User, sink).await;
+        Ok(())
+    }
+
     pub async fn send_text(&self, session_id: &str, run_id: u64, attempt: &str, text: &str, sink: &EventSink) -> Result<()> {
         let text = text.trim();
         ensure!(!text.is_empty() && text.len() <= 4000, "a typed message must be 1–4000 characters");
@@ -1188,7 +1266,10 @@ impl MeetingRegistry {
             (Arc::clone(run.client.as_ref().context("meeting process missing")?), run.thread_id.clone().context("meeting thread missing")?,
              run.meeting_no, run.conn.load(Ordering::Acquire), Arc::clone(&run.research))
         };
-        let input = json!([{"type": "text", "text": text}]);
+        // Deep answers (build 1): the host's fixed note goes before the
+        // question the researcher reads; the saved row is the user's words.
+        let asked = if research_of(&research).deep { format!("{}\n\n{text}", prompts::DEEP_NOTE) } else { text.to_string() };
+        let input = json!([{"type": "text", "text": asked}]);
         let running = research_of(&research).active.clone();
         let bounded = |method: &'static str, params: Value| {
             let client = Arc::clone(&client);
@@ -1197,19 +1278,26 @@ impl MeetingRegistry {
                     .map_err(|_| anyhow::anyhow!("the researcher did not take the question within {}s", TYPED_BOUND.as_secs()))
             }
         };
+        let mut turn: Option<String> = None;
         let steered = match running {
             Some(turn_id) => match bounded("turn/steer", json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input})).await? {
-                Ok(_) => true,
+                Ok(_) => {
+                    turn = Some(turn_id);
+                    true
+                }
                 Err(crate::agents::codex::client::RequestFailure::Rpc { .. }) => false,
                 Err(e) => return Err(e.into()),
             },
             None => false,
         };
         if !steered {
-            bounded("turn/start", json!({"threadId": thread_id, "input": input})).await??;
+            let started = bounded("turn/start", json!({"threadId": thread_id, "input": input})).await??;
+            turn = started["turn"]["id"].as_str().map(str::to_string);
         }
         tracing::info!(target: "meeting", session_id, run_id, steered, "typed question sent to the researcher");
-        record(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final");
+        // With its research turn (build 1): its card shows this question.
+        record_research(self, &slot, session_id, run_id, Some(conn), meeting_no, "user", "typed", text, sink, "final",
+            turn.as_deref(), None);
         Ok(())
     }
 
@@ -1327,7 +1415,7 @@ impl MeetingRegistry {
     ///    ended, which ends the turn with the process (transcript and hold
     ///    kept);
     /// 4. the transcript says which of the two happened, once it is known.
-    async fn stop_research(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, sink: &EventSink) {
+    async fn stop_research(&self, slot: &super::MeetingSlot, session_id: &str, run_id: u64, turn_id: &str, why: StopWhy, sink: &EventSink) {
         let _gate = slot.lifecycle.lock().await;
         let (live, client, thread_id, meeting_no, research) = {
             let inner = slot.inner.lock().await;
@@ -1342,13 +1430,17 @@ impl MeetingRegistry {
             r.stopping = Some(turn_id.to_string());
             r.orientation_turn.as_deref() == Some(turn_id)
         };
-        tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; ending it");
+        match why {
+            StopWhy::Deadline => tracing::warn!(target: "meeting", session_id, run_id, live, "a research turn ran past its time limit; ending it"),
+            StopWhy::User => tracing::info!(target: "meeting", session_id, run_id, live, "the user cancelled a research turn"),
+        }
         let unstopped = |why: &'static str| async move {
             record(self, slot, session_id, run_id, None, meeting_no, "system", "host", RESEARCH_UNSTOPPED_ROW, sink, "error");
             self.retire_now(slot, session_id, run_id, why).await;
         };
         if live {
-            match send_developer_note(&client, &thread_id, prompts::RESEARCH_STOPPED_NOTE).await {
+            let note = if why == StopWhy::User { prompts::RESEARCH_CANCELLED_NOTE } else { prompts::RESEARCH_STOPPED_NOTE };
+            match send_developer_note(&client, &thread_id, note).await {
                 NoteSent::Taken => {}
                 // The refusal's text is the provider's: never logged (EYES-2 a8660fea).
                 NoteSent::Refused(_) => tracing::warn!(target: "meeting", session_id, run_id,
@@ -1368,7 +1460,7 @@ impl MeetingRegistry {
                 return unstopped("a lookup past its time limit was not seen to end").await;
             }
         }
-        let row = if orientation { ORIENT_STOPPED_ROW } else { RESEARCH_STOPPED_ROW };
+        let row = if orientation { ORIENT_STOPPED_ROW } else if why == StopWhy::User { RESEARCH_CANCELLED_ROW } else { RESEARCH_STOPPED_ROW };
         record(self, slot, session_id, run_id, None, meeting_no, "system", "host", row, sink, "error");
         let mut r = research_of(&research);
         if r.stopping.as_deref() == Some(turn_id) {
@@ -2110,6 +2202,8 @@ mod tests {
                                     // Provider text that must never reach the log (EYES-2 a8660fea).
                                     json!({"id": id, "error": {"code": -32000, "message": format!("refused: {} {}",
                                         super::super::diag::tests::SECRET, super::super::diag::tests::PRIVATE)}})
+                                } else if method == "turn/start" {
+                                    json!({"id": id, "result": {"turn": {"id": "turn-typed"}}})
                                 } else {
                                     json!({"id": id, "result": {}})
                                 }.to_string() + "\n";
@@ -2793,6 +2887,51 @@ the project's GitHub issues and pull requests readable; the public web readable.
         let text = captured.text();
         assert!(text.contains("the app-server refused the note that a lookup was ended"), "{text}");
         assert!(!text.contains(crate::meeting::diag::tests::SECRET) && !text.contains(crate::meeting::diag::tests::PRIVATE), "{text}");
+    }
+
+    #[test]
+    fn a_hand_offs_question_is_read_from_its_delegation() {
+        let item = json!({"type": "userMessage", "content": [{"type": "text",
+            "text": "<realtime_delegation>\n  <input>Rate slide 18 &amp; say why &lt;briefly&gt;</input>\n  <transcript_delta>user: x</transcript_delta>\n</realtime_delegation>"}]});
+        assert_eq!(delegation_question(&item).as_deref(), Some("Rate slide 18 & say why <briefly>"));
+        assert_eq!(delegation_question(&json!({"type": "userMessage", "content": [{"type": "text", "text": "a typed question"}]})), None);
+    }
+
+    /// Build 1: a hand-off's question is saved with its turn; with Deep on,
+    /// the host's note is steered into that turn and a typed question carries
+    /// it; the typed row names its turn; a Cancel tells the voice first and
+    /// ends the lookup only when its end is seen.
+    #[tokio::test]
+    async fn questions_carry_their_turn_deep_adds_the_note_and_cancel_ends_a_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(MeetingRegistry::new(dir.path().to_path_buf()));
+        let (seen, sink) = sink();
+        let (a, server, _) = live(&reg, "s-1", "attempt-a1", sink.clone()).await;
+        reg.set_depth("s-1", a.run_id, "attempt-a1", true).await.unwrap();
+        server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "h1"}}));
+        server.notify("item/started", json!({"threadId": "t", "turnId": "h1", "item": {"type": "userMessage",
+            "content": [{"type": "text", "text": "<realtime_delegation>\n  <input>Rate slide 18</input>\n</realtime_delegation>"}]}}));
+        until("the ask row", || seen.lock().unwrap().iter().any(|e| e.row.as_ref().is_some_and(|r| r.role == "ask"))).await;
+        until("the deep steer", || server.requests("turn/steer") == 1).await;
+        assert_eq!(calls_of(&server, "turn/steer")[0]["input"][0]["text"], prompts::DEEP_NOTE);
+        let rows = store::read_transcript(dir.path(), "s-1", 50).unwrap().0;
+        let ask = rows.iter().find(|r| r.role == "ask").unwrap();
+        assert_eq!((ask.text.as_str(), ask.turn.as_deref(), ask.source.as_str()), ("Rate slide 18", Some("h1"), "voice"));
+        // A Cancel: note first, then the interrupt; the end, once seen, is the row.
+        server.complete_on_interrupt.store(true, Ordering::Release);
+        reg.cancel_research("s-1", a.run_id, "attempt-a1", &sink).await.unwrap();
+        assert!(calls_of(&server, "thread/realtime/appendText").iter().any(|n| n["text"] == prompts::RESEARCH_CANCELLED_NOTE));
+        assert_eq!(server.requests("turn/interrupt"), 1);
+        until("the cancelled row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_CANCELLED_ROW))).await;
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", &sink).await.is_err(), "nothing left to cancel");
+        // A typed question with Deep on: the note before it, the row is the user's words with its turn.
+        reg.send_text("s-1", a.run_id, "attempt-a1", "Why 18?", &sink).await.unwrap();
+        let start = calls_of(&server, "turn/start").last().cloned().unwrap();
+        assert_eq!(start["input"][0]["text"], format!("{}\n\nWhy 18?", prompts::DEEP_NOTE));
+        let rows = store::read_transcript(dir.path(), "s-1", 50).unwrap().0;
+        let typed = rows.iter().find(|r| r.source == "typed").unwrap();
+        assert_eq!((typed.text.as_str(), typed.turn.as_deref()), ("Why 18?", Some("turn-typed")));
+        assert!(reg.set_depth("s-1", a.run_id, "another", false).await.is_err(), "only the owner sets the depth");
     }
 
     /// A started (not yet connected) meeting on the scripted app-server.

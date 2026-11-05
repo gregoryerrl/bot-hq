@@ -83,6 +83,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         meeting::meeting_notes_save,
         meeting::meeting_notes_discard,
         meeting::meeting_stop_talking,
+        meeting::meeting_set_depth,
+        meeting::meeting_cancel_research,
         meeting::meeting_end,
         terminal::terminal_input,
         terminal::terminal_resize,

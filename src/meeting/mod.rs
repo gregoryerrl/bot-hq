@@ -100,6 +100,9 @@ pub const PAUSED_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 /// How long one research turn may run before it is stopped and the voice is
 /// told it could not check (slice 1b E2, EYES-2 7dcc0029).
 pub const RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(180);
+/// How long a DEEP research turn may run (build 1: the user picks Quick or
+/// Deep answers in the dialog).
+pub const DEEP_RESEARCH_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long a meeting's orientation may run before it is stopped and the
 /// meeting continues with what it found (slice 1b F1; the user accepted 1–2
@@ -121,6 +124,8 @@ pub struct MeetingRegistry {
     pub(crate) idle: std::time::Duration,
     /// How long a research turn may run ([`RESEARCH_BOUND`]; tests shorten it).
     pub(crate) research_bound: std::time::Duration,
+    /// How long a Deep research turn may run ([`DEEP_RESEARCH_BOUND`]).
+    pub(crate) deep_bound: std::time::Duration,
     /// [`RESEARCH_STOP_WAIT`] (tests shorten it).
     pub(crate) research_stop_wait: std::time::Duration,
     /// [`ORIENT_BOUND`] (tests shorten it).
@@ -135,6 +140,7 @@ impl MeetingRegistry {
             delivery_timeout: crate::signaling::WORK_HOLD_DELIVERY_TIMEOUT,
             idle: PAUSED_IDLE_LIMIT,
             research_bound: RESEARCH_BOUND,
+            deep_bound: DEEP_RESEARCH_BOUND,
             research_stop_wait: RESEARCH_STOP_WAIT,
             orient_bound: ORIENT_BOUND,
         }
