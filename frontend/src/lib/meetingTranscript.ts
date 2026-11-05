@@ -33,6 +33,9 @@ export interface ResearchItem {
   turn: string | null;
   /** `Preparation` for the meeting's orientation, else `Research`. */
   label: "Research" | "Preparation";
+  /** What it is answering (build 1): the voice's hand-off, or the typed
+   *  question, of the same turn. */
+  question: string | null;
   checks: string[];
   answers: string[];
   ms: number | null;
@@ -61,6 +64,8 @@ export function duration(ms: number): string {
 export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   const cards = new Map<string, ResearchItem>();
+  // A typed question saved before its turn's first check: its card takes it.
+  const asked = new Map<string, string>();
   let meeting: number | null = null;
   rows.forEach((r, i) => {
     const key = `${r.meeting_no}-${i}`;
@@ -68,14 +73,25 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
       items.push({ kind: "divider", key: `d-${key}`, meeting: r.meeting_no, at: r.at });
       meeting = r.meeting_no;
     }
-    const research = r.role === "check" || r.role === "research" || r.role === "briefing";
+    if (r.role === "user" && r.source === "typed" && r.turn) {
+      const id = `${r.meeting_no}:${r.turn}`;
+      const card = cards.get(id);
+      if (card) card.question ??= r.text;
+      else if (!asked.has(id)) asked.set(id, r.text);
+    }
+    const research = r.role === "check" || r.role === "research" || r.role === "briefing" || r.role === "ask";
     if (research && r.turn) {
       const id = `${r.meeting_no}:${r.turn}`;
       let card = cards.get(id);
       if (!card) {
-        card = { kind: "research", key: `r-${id}`, turn: r.turn, label: "Research", checks: [], answers: [], ms: null, at: r.at };
+        card = { kind: "research", key: `r-${id}`, turn: r.turn, label: "Research", question: asked.get(id) ?? null,
+          checks: [], answers: [], ms: null, at: r.at };
         cards.set(id, card);
         items.push(card);
+      }
+      if (r.role === "ask") {
+        card.question ??= r.text;
+        return;
       }
       // The orientation's checks are marked from its first one.
       if (r.source === "orientation") card.label = "Preparation";
@@ -105,12 +121,16 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
           kind: "research",
           key,
           turn: null,
+          question: null,
           label: r.role === "briefing" ? "Preparation" : "Research",
           checks: [],
           answers: [r.text],
           ms: r.ms ?? null,
           at: r.at,
         });
+        break;
+      case "ask":
+        // A question without its turn has no card to belong to.
         break;
       default:
         items.push({ kind: "notice", key, text: r.text, tone: r.source === "host" ? "warning" : "muted", at: r.at });
@@ -124,7 +144,8 @@ export function buildItems(rows: readonly TranscriptRow[]): TranscriptItem[] {
  *  running; otherwise an answerless card says so (a lookup that failed or
  *  was stopped never gets one). */
 export function researchSummary(card: ResearchItem, running = false): string {
-  const parts: string[] = [card.label];
+  const q = card.question?.trim();
+  const parts: string[] = [q ? `${card.label}: ${q.length > 80 ? `${q.slice(0, 79)}…` : q}` : card.label];
   if (card.checks.length > 0) parts.push(`${card.checks.length} ${card.checks.length === 1 ? "check" : "checks"}`);
   if (card.ms !== null) parts.push(duration(card.ms));
   if (card.answers.length === 0) parts.push(running ? "running" : "no recorded answer");

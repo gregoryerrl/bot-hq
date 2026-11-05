@@ -73,6 +73,20 @@ describe("buildItems", () => {
     expect(items.filter((i) => i.kind === "research")).toHaveLength(2);
   });
 
+  it("shows each lookup's question, from the voice's hand-off or the typed question of its turn", () => {
+    const items = buildItems([
+      row({ role: "ask", source: "voice", text: "Rate slide 18", turn: "h1" }),
+      row({ role: "check", source: "tool", text: "Checking: cl_read {}", turn: "h1" }),
+      row({ role: "user", source: "typed", text: "Why is the second chart so slow to load on the dashboard page?", turn: "t2" }),
+      row({ role: "check", source: "tool", text: "Checking: repo_search {}", turn: "t2" }),
+    ]);
+    const cards = items.filter((i): i is ResearchItem => i.kind === "research");
+    expect(researchSummary(cards[0], true)).toBe("Research: Rate slide 18 · 1 check · running");
+    expect(cards[1].question).toBe("Why is the second chart so slow to load on the dashboard page?");
+    expect(researchSummary(cards[1])).toContain("Research: Why is the second chart");
+    expect(items.filter((i) => i.kind === "say")).toHaveLength(1);
+  });
+
   it("formats durations", () => {
     expect(duration(400)).toBe("0 s");
     expect(duration(12_400)).toBe("12 s");

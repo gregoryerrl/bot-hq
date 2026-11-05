@@ -1107,6 +1107,30 @@ describe("MeetingDialog", () => {
     expect(long.current).toBe("…delta epsilon");
   });
 
+  // Build 1: each lookup shows its question; a running one can be cancelled;
+  // Quick or Deep is chosen for the meeting.
+  it("lists the question being researched with a Cancel, and switches Quick and Deep", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const attempt = callsOf("meeting_start")[0].attempt;
+    expect(screen.getByRole("button", { name: "Quick" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Deep" }));
+    await waitFor(() => expect(callsOf("meeting_set_depth")).toEqual([{ sessionId: "s1", runId: 2, attempt, deep: true }]));
+    expect(await screen.findByText("thorough, up to 10 minutes a question")).toBeInTheDocument();
+    const emit = (payload: Record<string, unknown>) =>
+      act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, ...payload } }));
+    emit({ kind: "researching", role: null, text: "started", turn: "h1" });
+    emit({ kind: "check", role: "ask", text: "Rate slide 18",
+      row: { meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "x", turn: "h1" } });
+    expect(await screen.findByText("Researching: Rate slide 18")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Research: Rate slide 18 · running" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(callsOf("meeting_cancel_research")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
+    emit({ kind: "researching", role: null, text: "finished", turn: "h1" });
+    await waitFor(() => expect(screen.queryByText("Researching: Rate slide 18")).toBeNull());
+  });
+
   it("typing asks the meeting through meeting_send_text", async () => {
     setup();
     await clickStart();

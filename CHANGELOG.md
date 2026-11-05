@@ -81,7 +81,13 @@ backend's numbers and names exactly. **Live captions**: what the voice is saying
 question box while it speaks, in large type (three sizes), the sentence being said in full contrast and
 the earlier ones receding; the finished line stays a few seconds. A word is shown only once it is
 complete and the caption is redacted as a whole, so a secret can never flash up partly; captions are
-not saved — the transcript keeps the finished lines as before. A paused meeting's research model is
+not saved — the transcript keeps the finished lines as before. **Each lookup shows its question**: a
+Research card reads "Research: <what you asked>", and a strip shows every question still being
+researched, with its seconds and a **Cancel**. **Quick or Deep answers**: choose Deep and every question
+is investigated thoroughly — more sources, cross-checked, a structured answer — with up to ten minutes
+each. The voice now thinks with you: it brainstorms, weighs options and gives its own view directly,
+saying when something is its idea, and goes to its researcher for facts about the project; asked for
+something it cannot do, it says so and what would make it possible. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop
 the new meeting: each Start owns its own run, and a newer Start waits until an
 older one has fully stopped. Meeting state is kept in files under

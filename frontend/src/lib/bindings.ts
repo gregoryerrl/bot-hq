@@ -618,6 +618,29 @@ async meetingStopTalking(sessionId: string, runId: number, attempt: string, conn
 }
 },
 /**
+ * Quick or Deep answers for the rest of this meeting (build 1): Deep gives
+ * each question the host's fixed DEEP note and a longer limit.
+ */
+async meetingSetDepth(sessionId: string, runId: number, attempt: string, deep: boolean) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_set_depth", { sessionId, runId, attempt, deep }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user's Cancel of the lookup running now (build 1).
+ */
+async meetingCancelResearch(sessionId: string, runId: number, attempt: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_cancel_research", { sessionId, runId, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * End the request's meeting (the dialog's End, close or session switch, or a
  * cancelled Start's late reply). `run_id` is null while the Start has not
  * answered: the request is then withdrawn and its start stops. Another
