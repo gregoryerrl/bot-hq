@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildItems, duration, researchSummary, type ResearchItem, type TranscriptRow } from "./meetingTranscript";
+import { buildItems, duration, openQuestions, researchSummary, type ResearchItem, type TranscriptRow } from "./meetingTranscript";
 
 const row = (over: Partial<TranscriptRow>): TranscriptRow => ({
   meeting_no: 1,
@@ -82,9 +82,46 @@ describe("buildItems", () => {
     ]);
     const cards = items.filter((i): i is ResearchItem => i.kind === "research");
     expect(researchSummary(cards[0], true)).toBe("Research: Rate slide 18 · 1 check · running");
-    expect(cards[1].question).toBe("Why is the second chart so slow to load on the dashboard page?");
+    expect(cards[1].questions.map((q) => [q.text, q.typed])).toEqual([
+      ["Why is the second chart so slow to load on the dashboard page?", true],
+    ]);
     expect(researchSummary(cards[1])).toContain("Research: Why is the second chart");
     expect(items.filter((i) => i.kind === "say")).toHaveLength(1);
+  });
+
+  it("gives each question of a lookup its own entry, follow-ups included", () => {
+    const items = buildItems([
+      row({ role: "user", source: "typed", text: "Why is it slow?", turn: "t1" }),
+      row({ role: "ask", source: "voice", text: "Rate slide 18", turn: "t1" }),
+      row({ role: "user", source: "typed", text: "Answer please", turn: "t1" }),
+    ]);
+    const card = items.find((i): i is ResearchItem => i.kind === "research")!;
+    expect(card.questions.map((q) => [q.text, q.typed])).toEqual([
+      ["Why is it slow?", true],
+      ["Rate slide 18", false],
+      ["Answer please", true],
+    ]);
+    expect(researchSummary(card, true)).toBe("Research: Why is it slow? (+2 more) · running");
+    expect(items.filter((i) => i.kind === "say")).toHaveLength(2);
+  });
+
+  it("lists the open questions of the current meeting: running, and ended without an answer", () => {
+    const items = buildItems([
+      row({ meeting_no: 1, role: "ask", source: "voice", text: "old", turn: "o1" }),
+      row({ meeting_no: 1, role: "unanswered", source: "host", text: "ended", turn: "o1" }),
+      row({ meeting_no: 2, role: "ask", source: "voice", text: "running one", turn: "r1" }),
+      row({ meeting_no: 2, role: "user", source: "typed", text: "typed, then failed", turn: "f1" }),
+      row({ meeting_no: 2, role: "unanswered", source: "host", text: "ended", turn: "f1", ms: 3000 }),
+      row({ meeting_no: 2, role: "ask", source: "voice", text: "answered", turn: "a1" }),
+      row({ meeting_no: 2, role: "research", source: "tool", text: "the answer", turn: "a1" }),
+    ]);
+    const running = new Map([["r1", 0], ["a1", 0]]);
+    const open = openQuestions(items, 2, running, new Set());
+    expect(open.running.map((c) => c.turn)).toEqual(["r1"]);
+    expect(open.notAnswered.map((c) => c.questions[0].text)).toEqual(["typed, then failed"]);
+    expect(researchSummary(open.notAnswered[0])).toBe("Research: typed, then failed · 3 s · not answered");
+    expect(openQuestions(items, 2, running, new Set([open.notAnswered[0].key])).notAnswered).toEqual([]);
+    expect(openQuestions(items, 1, new Map(), new Set()).notAnswered.map((c) => c.turn)).toEqual(["o1"]);
   });
 
   it("formats durations", () => {

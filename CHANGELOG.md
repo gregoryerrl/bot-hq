@@ -81,11 +81,14 @@ backend's numbers and names exactly. **Live captions**: what the voice is saying
 question box while it speaks, in large type (three sizes), the sentence being said in full contrast and
 the earlier ones receding; the finished line stays a few seconds. A word is shown only once it is
 complete and the caption is redacted as a whole, so a secret can never flash up partly; captions are
-not saved — the transcript keeps the finished lines as before. **Each lookup shows its question**: a
-Research card reads "Research: <what you asked>", and a strip shows every question still being
-researched, with its seconds and a **Cancel**. **Quick or Deep answers**: choose Deep and every question
-is investigated thoroughly — more sources, cross-checked, a structured answer — with up to ten minutes
-each. The voice now thinks with you: it brainstorms, weighs options and gives its own view directly,
+not saved — the transcript keeps the finished lines as before. **Open questions**: each lookup's card lists the questions it is answering — what
+you typed, and what the voice handed to its researcher (the voice's wording of your question) — and a
+strip shows every lookup still running, with its seconds and a **Cancel** that stops only that lookup.
+A lookup that ends without an answer stays in the strip as **Not answered**, with **Ask again** (it puts
+the question back in the box for you to send) and **Dismiss**. Questions the voice answers itself, without
+a lookup, are not tracked. **Quick or Deep answers**: choose Deep and every question is investigated
+thoroughly — more sources, cross-checked, a structured answer — with up to ten minutes each; the choice
+lasts through a pause and shows again on Resume. The voice now thinks with you: it brainstorms, weighs options and gives its own view directly,
 saying when something is its idea, and goes to its researcher for facts about the project; asked for
 something it cannot do, it says so and what would make it possible. A paused meeting's research model is
 shown fixed (End the meeting to choose another). Leaving and reopening a session while a meeting is still starting cannot stop

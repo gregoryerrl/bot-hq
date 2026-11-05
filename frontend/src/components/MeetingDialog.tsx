@@ -14,7 +14,14 @@ import {
   type MeetingLink,
 } from "../lib/meetingRtc";
 import { cn } from "../lib/cn";
-import { buildItems, researchSummary, type ResearchItem, type TranscriptRow } from "../lib/meetingTranscript";
+import {
+  buildItems,
+  clipQuestion,
+  openQuestions,
+  researchSummary,
+  type ResearchItem,
+  type TranscriptRow,
+} from "../lib/meetingTranscript";
 import { ChevronDownIcon, ChevronRightIcon, MicIcon } from "./icons";
 import { Markdown } from "./Markdown";
 import { Button } from "./ui/Button";
@@ -65,6 +72,21 @@ interface MeetingEvent {
 }
 
 type Status = "idle" | "starting" | "orienting" | "connecting" | "live" | "ending" | "error";
+
+/** The answer of `meeting_start` / `meeting_resume`: the run, its meeting, the
+ *  backend's answer depth and a lookup still running (build 1). */
+interface Started {
+  run_id: number;
+  meeting_no: number;
+  deep?: boolean;
+  lookup?: { turn: string; ms: number } | null;
+}
+
+/** A running lookup's first question, one line. */
+function firstQuestion(card: ResearchItem): string {
+  const q = card.questions[0]?.text;
+  return q ? clipQuestion(q, 120) : "a lookup";
+}
 
 /** The answer of `meeting_orient` (slice 1b F1). */
 interface OrientView {
@@ -260,6 +282,15 @@ function ResearchCard({ card, open, running, onToggle }: { card: ResearchItem; o
       </button>
       {open && (
         <div id={bodyId} className="mt-1 space-y-2 border-l border-outline-variant pl-3">
+          {card.questions.length > 0 && (
+            <ul aria-label="Questions" className="space-y-0.5 font-code-sm text-code-sm text-on-surface-variant">
+              {card.questions.map((q) => (
+                // A hand-off is the voice's wording of the request, not
+                // necessarily the user's words (EYES-2).
+                <li key={q.key} className="break-words">{`${q.typed ? "You typed" : "Handed off by the voice"}: ${q.text}`}</li>
+              ))}
+            </ul>
+          )}
           {card.answers.map((answer, i) => (
             <Markdown key={i} className="font-body-md text-body-md">
               {answer}
@@ -323,8 +354,17 @@ export function MeetingDialog({
   const [turns, setTurns] = useState<Turns>(NO_TURNS);
   // The research turns the backend reports running, by Codex turn id.
   const [runningTurns, setRunningTurns] = useState<ReadonlyMap<string, number>>(new Map());
-  // Quick or Deep answers for this meeting (build 1).
+  // Quick or Deep answers for this meeting (build 1): the backend's, from the
+  // Start or Resume answer (EYES-2 9a32b716), then the user's confirmed picks.
   const [deep, setDeep] = useState(false);
+  // A depth change in flight: the toggle waits for it, so a second pick can
+  // never be judged against a stale value (EYES-2 9a32b716).
+  const depthOpRef = useRef<symbol | null>(null);
+  const [depthBusy, setDepthBusy] = useState(false);
+  // The meeting the open-questions strip is about, and the not-answered
+  // lookups the user dismissed from it (build 1).
+  const [meetingNo, setMeetingNo] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   // The live caption, and its size (slice 1b J).
   const [caption, setCaption] = useState<Caption | null>(null);
   const [captionSize, setCaptionSizeState] = useState<CaptionSize>(savedCaptionSize);
@@ -356,6 +396,7 @@ export function MeetingDialog({
     return () => window.clearInterval(t);
   }, [status]);
   const [text, setTextState] = useState(() => askStash.get(sessionId) ?? "");
+  const askInputRef = useRef<HTMLInputElement>(null);
   // The question box belongs to the session on screen; a stash keeps it
   // across a switch (EYES-2 3b8f8847).
   const setText = (value: string | ((t: string) => string), owner = sessionId) =>
@@ -394,6 +435,10 @@ export function MeetingDialog({
   const [unseen, setUnseen] = useState(0);
   const [openCards, setOpenCards] = useState<ReadonlySet<string>>(new Set());
   const items = useMemo(() => buildItems(rows), [rows]);
+  const pending = useMemo(
+    () => openQuestions(items, meetingNo, runningTurns, dismissed),
+    [items, meetingNo, runningTurns, dismissed],
+  );
 
   // The saved transcript and the remembered model, on open.
   useEffect(() => {
@@ -569,6 +614,10 @@ export function MeetingDialog({
   const begin = async (resume: { runId: number; epoch: number } | null) => {
     setError(null);
     setDeep(false);
+    depthOpRef.current = null;
+    setDepthBusy(false);
+    setMeetingNo(null);
+    setDismissed(new Set());
     setMicNote(null);
     setDropNote(null);
     // Started inside the click, so the remote voice may play.
@@ -590,14 +639,14 @@ export function MeetingDialog({
     let link: MeetingLink | null = null;
     try {
       const started = resume
-        ? await invoke<{ run_id: number; meeting_no: number }>("meeting_resume", {
+        ? await invoke<Started>("meeting_resume", {
             sessionId: a.sessionId,
             runId: resume.runId,
             epoch: resume.epoch,
             holdWork,
             attempt: a.id,
           })
-        : await invoke<{ run_id: number; meeting_no: number }>("meeting_start", {
+        : await invoke<Started>("meeting_start", {
             sessionId: a.sessionId,
             modelId,
             holdWork,
@@ -614,6 +663,11 @@ export function MeetingDialog({
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["meeting_hold_get", { sessionId: a.sessionId }] });
+      // The backend's depth, and a lookup still running in a resumed meeting.
+      setDeep(started.deep ?? false);
+      setMeetingNo(started.meeting_no);
+      const lookup = started.lookup;
+      if (lookup) setRunningTurns(new Map([[lookup.turn, Date.now() - lookup.ms]]));
       // Orient before any microphone (slice 1b F1): a new meeting reads the
       // session and its project first; a resumed one returns at once.
       setStatus("orienting");
@@ -975,27 +1029,51 @@ export function MeetingDialog({
     }
   };
 
-  /** Quick or Deep answers (build 1): the backend notes it on every question. */
+  /** Quick or Deep answers (build 1): the backend notes it on every question.
+   *  One change at a time: the toggle is disabled until the backend answers. */
   const chooseDepth = async (next: boolean) => {
     const a = attemptRef.current;
-    if (!a || a.runId === null || next === deep) return;
+    if (!a || a.runId === null || next === deep || depthOpRef.current) return;
+    const token = Symbol("depth");
+    depthOpRef.current = token;
+    setDepthBusy(true);
     try {
       await invoke("meeting_set_depth", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, deep: next });
       if (attemptRef.current === a) setDeep(next);
     } catch (err) {
       if (attemptRef.current === a) setError(errorMessage(err));
+    } finally {
+      if (depthOpRef.current === token) {
+        depthOpRef.current = null;
+        setDepthBusy(false);
+      }
     }
   };
 
-  /** Cancel the lookup running now (build 1). */
-  const cancelLookup = async () => {
+  /** Cancel THIS lookup (build 1; EYES-2 157a661b): it names its turn. A
+   *  refusal means it is no longer running, so it leaves the strip. */
+  const cancelLookup = async (turn: string) => {
     const a = attemptRef.current;
     if (!a || a.runId === null) return;
     try {
-      await invoke("meeting_cancel_research", { sessionId: a.sessionId, runId: a.runId, attempt: a.id });
+      await invoke("meeting_cancel_research", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, turn });
     } catch (err) {
-      if (attemptRef.current === a) setError(errorMessage(err));
+      if (attemptRef.current !== a) return;
+      setError(errorMessage(err));
+      setRunningTurns((t) => {
+        const next = new Map(t);
+        next.delete(turn);
+        return next;
+      });
     }
+  };
+
+  /** Put a not-answered lookup's questions back in the question box, for
+   *  the user to check and send themselves (build 1): a voice hand-off is
+   *  the provider's wording, so it is never sent on the user's behalf. */
+  const askAgain = (card: ResearchItem) => {
+    setText(card.questions.map((q) => q.text.trim()).join(" "));
+    askInputRef.current?.focus();
   };
 
   const toggleMute = () => {
@@ -1192,28 +1270,66 @@ export function MeetingDialog({
           <div className="flex flex-wrap items-center gap-2 font-code-sm text-code-sm">
             <span className="text-muted">Answers</span>
             <div role="group" aria-label="Answer depth" className="flex gap-1">
-              <Button size="sm" variant={deep ? "ghost" : "secondary"} aria-pressed={!deep} onClick={() => void chooseDepth(false)}>
+              <Button
+                size="sm"
+                variant={deep ? "ghost" : "secondary"}
+                aria-pressed={!deep}
+                disabled={depthBusy}
+                onClick={() => void chooseDepth(false)}
+              >
                 Quick
               </Button>
-              <Button size="sm" variant={deep ? "secondary" : "ghost"} aria-pressed={deep} onClick={() => void chooseDepth(true)}>
+              <Button
+                size="sm"
+                variant={deep ? "secondary" : "ghost"}
+                aria-pressed={deep}
+                disabled={depthBusy}
+                onClick={() => void chooseDepth(true)}
+              >
                 Deep
               </Button>
             </div>
             {deep && <span className="text-muted">thorough, up to 10 minutes a question</span>}
           </div>
         )}
-        {live &&
-          items
-            .filter((i): i is ResearchItem => i.kind === "research" && i.turn !== null && runningTurns.has(i.turn) && i.label === "Research")
-            .map((card) => (
-              <div key={`open-${card.key}`} role="status" className="flex items-center gap-2 font-code-sm text-code-sm text-primary">
-                <span className="min-w-0 flex-1 truncate">{`Researching: ${card.question ?? "a lookup"}`}</span>
-                <span aria-hidden="true">{`${since(runningTurns.get(card.turn!) ?? Date.now())} s`}</span>
-                <Button size="sm" variant="ghost" onClick={() => void cancelLookup()}>
-                  Cancel
+        {live && (pending.running.length > 0 || pending.notAnswered.length > 0) && (
+          <section
+            aria-label="Open questions"
+            className="max-h-36 shrink-0 space-y-1 overflow-y-auto overflow-x-hidden rounded border border-outline-variant px-2 py-1 font-code-sm text-code-sm"
+          >
+            {pending.running.map((card) => (
+              <div key={`open-${card.key}`} role="status">
+                <div className="flex items-center gap-2 text-primary">
+                  <span className="min-w-0 flex-1 truncate">{`Researching: ${firstQuestion(card)}`}</span>
+                  <span aria-hidden="true">{`${since(runningTurns.get(card.turn!) ?? Date.now())} s`}</span>
+                  <Button size="sm" variant="ghost" onClick={() => void cancelLookup(card.turn!)}>
+                    Cancel
+                  </Button>
+                </div>
+                {card.questions.slice(1).map((q) => (
+                  <div key={q.key} className="truncate pl-4 text-muted">{`and: ${clipQuestion(q.text, 120)}`}</div>
+                ))}
+              </div>
+            ))}
+            {pending.notAnswered.map((card) => (
+              <div key={`unanswered-${card.key}`} className="flex items-center gap-2 text-warning">
+                <span className="min-w-0 flex-1 truncate">{`Not answered: ${card.questions.map((q) => q.text.trim()).join(" · ") || "a lookup"}`}</span>
+                {card.questions.length > 0 && (
+                  <Button size="sm" variant="ghost" onClick={() => askAgain(card)}>
+                    Ask again
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setDismissed((d) => new Set(d).add(card.key))}
+                >
+                  Dismiss
                 </Button>
               </div>
             ))}
+          </section>
+        )}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <div
             ref={listRef}
@@ -1255,7 +1371,19 @@ export function MeetingDialog({
               ) : item.kind === "checks" ? (
                 <ResearchCard
                   key={item.key}
-                  card={{ kind: "research", key: item.key, turn: null, label: "Research", question: null, checks: item.checks, answers: [], ms: null, at: item.at }}
+                  card={{
+                    kind: "research",
+                    key: item.key,
+                    turn: null,
+                    meeting: 0,
+                    label: "Research",
+                    questions: [],
+                    checks: item.checks,
+                    answers: [],
+                    unanswered: false,
+                    ms: null,
+                    at: item.at,
+                  }}
                   open={openCards.has(item.key)}
                   running={false}
                   onToggle={() => toggleCard(item.key)}
@@ -1383,6 +1511,7 @@ export function MeetingDialog({
           }}
         >
           <input
+            ref={askInputRef}
             aria-label="Ask the meeting"
             className="min-w-0 flex-1 rounded border border-outline-variant bg-surface px-2 py-1 font-body-md text-body-md"
             placeholder={live ? "Type a question for the meeting's researcher…" : "Start the meeting to type"}

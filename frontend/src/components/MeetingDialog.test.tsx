@@ -97,6 +97,8 @@ interface BackendOpts {
   view?: { run_id: number; phase: string; epoch: number; model_id?: string };
   notesDraft?: unknown;
   transcript?: unknown[];
+  /** Extra fields of the Resume answer (build 1: `deep`, `lookup`). */
+  resumeAnswer?: Args;
 }
 
 function backend(opts: BackendOpts = {}) {
@@ -120,7 +122,7 @@ function backend(opts: BackendOpts = {}) {
       case "meeting_start":
         return opts.start ? opts.start(args as Args) : Promise.resolve({ run_id: 2, meeting_no: 2 });
       case "meeting_resume":
-        return Promise.resolve({ run_id: opts.view?.run_id ?? 2, meeting_no: opts.view?.run_id ?? 2 });
+        return Promise.resolve({ run_id: opts.view?.run_id ?? 2, meeting_no: opts.view?.run_id ?? 2, ...opts.resumeAnswer });
       case "meeting_connect":
         return opts.connect ? opts.connect() : Promise.resolve({ sdp: "v=0 answer", conn: 1, restored: 0, shortened: 0 });
       case "meeting_orient":
@@ -1126,9 +1128,97 @@ describe("MeetingDialog", () => {
     expect(await screen.findByText("Researching: Rate slide 18")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Research: Rate slide 18 · running" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(callsOf("meeting_cancel_research")).toEqual([{ sessionId: "s1", runId: 2, attempt }]));
+    await waitFor(() => expect(callsOf("meeting_cancel_research")).toEqual([{ sessionId: "s1", runId: 2, attempt, turn: "h1" }]));
     emit({ kind: "researching", role: null, text: "finished", turn: "h1" });
     await waitFor(() => expect(screen.queryByText("Researching: Rate slide 18")).toBeNull());
+  });
+
+  // EYES-2 9a32b716: a resumed meeting shows the backend's depth and the
+  // lookup still running, so Quick reaches the backend.
+  it("a resumed meeting shows the backend's depth and the lookup still running", async () => {
+    backend({
+      view: { run_id: 2, phase: "ready", epoch: 4 },
+      resumeAnswer: { deep: true, lookup: { turn: "h1", ms: 5000 } },
+      transcript: [{ meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "2026-11-05T01:00:00Z", turn: "h1" }],
+    });
+    render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await screen.findByText("Live · Listening");
+    const attempt = callsOf("meeting_resume")[0].attempt;
+    expect(screen.getByRole("button", { name: "Deep" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Researching: Rate slide 18")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Quick" }));
+    await waitFor(() => expect(callsOf("meeting_set_depth")).toEqual([{ sessionId: "s1", runId: 2, attempt, deep: false }]));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Quick" })).toHaveAttribute("aria-pressed", "true"));
+  });
+
+  it("changes the depth one request at a time", async () => {
+    let answer: (v: unknown) => void = () => {};
+    backend();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_set_depth" ? new Promise((r) => (answer = r)) : base(cmd, args as never),
+    );
+    render(dialog("s1"));
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    fireEvent.click(screen.getByRole("button", { name: "Deep" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Quick" })).toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "Quick" }));
+    expect(callsOf("meeting_set_depth")).toHaveLength(1);
+    await act(async () => answer(null));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Deep" })).toHaveAttribute("aria-pressed", "true"));
+    expect(screen.getByRole("button", { name: "Quick" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Quick" }));
+    await waitFor(() => expect(callsOf("meeting_set_depth").map((c) => c.deep)).toEqual([true, false]));
+  });
+
+  // Build 1: every question of a lookup is listed; a lookup that ended with
+  // no answer stays open, to ask again (into the box, for the user to send)
+  // or dismiss.
+  it("keeps a lookup that ended without an answer open until asked again or dismissed", async () => {
+    setup();
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const emit = (payload: Record<string, unknown>) =>
+      act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, ...payload } }));
+    const row = (role: string, source: string, text: string) =>
+      emit({ kind: "check", role, text, row: { meeting_no: 2, run_id: 2, role, source, text, at: "x", turn: "h1" } });
+    emit({ kind: "researching", role: null, text: "started", turn: "h1" });
+    row("ask", "voice", "Rate slide 18");
+    row("ask", "voice", "Answer please");
+    expect(await screen.findByText("Researching: Rate slide 18")).toBeInTheDocument();
+    expect(screen.getByText("and: Answer please")).toBeInTheDocument();
+    row("unanswered", "host", "This lookup ended without an answer.");
+    emit({ kind: "researching", role: null, text: "finished", turn: "h1" });
+    expect(await screen.findByText("Not answered: Rate slide 18 · Answer please")).toBeInTheDocument();
+    expect(screen.queryByText("Researching: Rate slide 18")).toBeNull();
+    expect(screen.getByRole("button", { name: "Research: Rate slide 18 (+1 more) · not answered" })).toBeInTheDocument();
+    expect(screen.queryByText("This lookup ended without an answer.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Ask again" }));
+    expect(screen.getByLabelText("Ask the meeting")).toHaveValue("Rate slide 18 Answer please");
+    expect(callsOf("meeting_send_text")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText(/^Not answered:/)).toBeNull());
+  });
+
+  it("a Cancel the backend refuses takes the lookup off the strip", async () => {
+    backend();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "meeting_cancel_research" ? Promise.reject("that lookup is no longer running") : base(cmd, args as never),
+    );
+    render(dialog("s1"));
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const emit = (payload: Record<string, unknown>) =>
+      act(() => listeners.get("meeting:event")?.({ payload: { session_id: "s1", run_id: 2, conn: null, ...payload } }));
+    emit({ kind: "researching", role: null, text: "started", turn: "h1" });
+    emit({ kind: "check", role: "ask", text: "Rate slide 18",
+      row: { meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "x", turn: "h1" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("that lookup is no longer running")).toBeInTheDocument();
+    expect(screen.queryByText("Researching: Rate slide 18")).toBeNull();
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {
