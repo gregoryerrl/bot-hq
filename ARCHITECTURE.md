@@ -2681,7 +2681,7 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   carries it with the lookup still running. `meeting_cancel_research` names
   the lookup's turn and is checked — owner, run, that turn still running —
   behind the lifecycle gate the stop holds, so a click on a lookup that ended
-  meanwhile is refused with no note and no interrupt; a valid one stops it
+  meanwhile answers `false` with no note and no interrupt; a valid one stops it
   the way a deadline does (note to the voice first, then only the observed
   end counts).
 - **Run ownership.** Every Start carries the dialog's request id (`attempt`); the

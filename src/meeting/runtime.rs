@@ -1284,9 +1284,11 @@ impl MeetingRegistry {
     /// Only the lookup the user clicked (EYES-2 157a661b): the request names
     /// its turn, and the owner, the run and that turn are checked behind the
     /// lifecycle gate the stop itself holds, so a lookup that ended while the
-    /// click travelled is refused — no note, no interrupt — and a newer one is
-    /// never touched.
-    pub async fn cancel_research(&self, session_id: &str, run_id: u64, attempt: &str, turn: &str, sink: &EventSink) -> Result<()> {
+    /// click travelled is left alone — no note, no interrupt — and a newer one
+    /// is never touched. `Ok(false)` says exactly that: the lookup was no
+    /// longer running (EYES-2 5fab5f49 — the dialog drops it only then, and
+    /// keeps it, with its Cancel, after any other failure).
+    pub async fn cancel_research(&self, session_id: &str, run_id: u64, attempt: &str, turn: &str, sink: &EventSink) -> Result<bool> {
         let slot = self.slot(session_id)?;
         let _gate = slot.lifecycle.lock().await;
         {
@@ -1294,11 +1296,13 @@ impl MeetingRegistry {
             let run = inner.run.as_ref().filter(|r| r.run_id == run_id && r.owner == attempt)
                 .context("that meeting is no longer running")?;
             let r = research_of(&run.research);
-            ensure!(r.active.as_deref() == Some(turn), "that lookup is no longer running");
             ensure!(r.orientation_turn.as_deref() != Some(turn), "the meeting is still preparing; End it to stop that");
+            if r.active.as_deref() != Some(turn) {
+                return Ok(false);
+            }
         }
         self.stop_research_gated(&slot, session_id, run_id, turn, StopWhy::User, sink).await;
-        Ok(())
+        Ok(true)
     }
 
     /// The user typed to the meeting: the question goes straight to the
@@ -2996,13 +3000,13 @@ the project's GitHub issues and pull requests readable; the public web readable.
         assert_eq!((ask.text.as_str(), ask.turn.as_deref(), ask.source.as_str()), ("Rate slide 18", Some("h1"), "voice"));
         // A Cancel: note first, then the interrupt; the end, once seen, is the row.
         server.complete_on_interrupt.store(true, Ordering::Release);
-        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "another-turn", &sink).await.is_err(), "only the clicked lookup");
+        assert!(!reg.cancel_research("s-1", a.run_id, "attempt-a1", "another-turn", &sink).await.unwrap(), "only the clicked lookup");
         assert_eq!(server.requests("turn/interrupt"), 0);
-        reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.unwrap();
+        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.unwrap());
         assert!(calls_of(&server, "thread/realtime/appendText").iter().any(|n| n["text"] == prompts::RESEARCH_CANCELLED_NOTE));
         assert_eq!(server.requests("turn/interrupt"), 1);
         until("the cancelled row", || seen.lock().unwrap().iter().any(|e| e.text.as_deref() == Some(RESEARCH_CANCELLED_ROW))).await;
-        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.is_err(), "nothing left to cancel");
+        assert!(!reg.cancel_research("s-1", a.run_id, "attempt-a1", "h1", &sink).await.unwrap(), "nothing left to cancel");
         // A typed question with Deep on: the note before it, the row is the user's words with its turn.
         reg.send_text("s-1", a.run_id, "attempt-a1", "Why 18?", &sink).await.unwrap();
         let start = calls_of(&server, "turn/start").last().cloned().unwrap();
@@ -3050,7 +3054,7 @@ the project's GitHub issues and pull requests readable; the public web readable.
         server.notify("turn/started", json!({"threadId": "t", "turn": {"id": "turn-b"}}));
         until("lookup B", || seen.lock().unwrap().iter().any(|e| e.kind == "researching" && e.turn.as_deref() == Some("turn-b")
             && e.text.as_deref() == Some("started"))).await;
-        assert!(reg.cancel_research("s-1", a.run_id, "attempt-a1", "turn-a", &sink).await.is_err());
+        assert!(!reg.cancel_research("s-1", a.run_id, "attempt-a1", "turn-a", &sink).await.unwrap(), "A was no longer running");
         assert!(reg.cancel_research("s-1", a.run_id, "attempt-other", "turn-b", &sink).await.is_err(), "only the owner cancels");
         assert_eq!(server.requests("turn/interrupt"), 0);
         assert!(calls_of(&server, "thread/realtime/appendText").iter().all(|n| n["text"] != prompts::RESEARCH_CANCELLED_NOTE));

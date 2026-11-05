@@ -1202,11 +1202,17 @@ describe("MeetingDialog", () => {
     await waitFor(() => expect(screen.queryByText(/^Not answered:/)).toBeNull());
   });
 
-  it("a Cancel the backend refuses takes the lookup off the strip", async () => {
+  // EYES-2 5fab5f49: only the backend's "no longer running" takes a lookup
+  // off the strip; any other failure keeps it, with its Cancel.
+  it("a Cancel takes a lookup off the strip only when the backend says it had ended", async () => {
+    const answers: Array<() => Promise<unknown>> = [
+      () => Promise.reject("the app-server did not answer"),
+      () => Promise.resolve(false),
+    ];
     backend();
     const base = mockInvoke.getMockImplementation()!;
     mockInvoke.mockImplementation((cmd: string, args?: unknown) =>
-      cmd === "meeting_cancel_research" ? Promise.reject("that lookup is no longer running") : base(cmd, args as never),
+      cmd === "meeting_cancel_research" ? answers.shift()!() : base(cmd, args as never),
     );
     render(dialog("s1"));
     await clickStart();
@@ -1217,8 +1223,54 @@ describe("MeetingDialog", () => {
     emit({ kind: "check", role: "ask", text: "Rate slide 18",
       row: { meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "x", turn: "h1" } });
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    expect(await screen.findByText("that lookup is no longer running")).toBeInTheDocument();
+    expect(await screen.findByText("the app-server did not answer")).toBeInTheDocument();
+    expect(screen.getByText("Researching: Rate slide 18")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Researching: Rate slide 18")).toBeNull());
+    expect(callsOf("meeting_cancel_research")).toHaveLength(2);
+  });
+
+  // EYES-2 5fab5f49: a saved end wins over a running mark that came late.
+  it("a lookup whose end is saved shows as not answered even if the Resume still reports it running", async () => {
+    backend({
+      view: { run_id: 2, phase: "ready", epoch: 4 },
+      resumeAnswer: { lookup: { turn: "h1", ms: 9000 } },
+      transcript: [
+        { meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "2026-11-05T01:00:00Z", turn: "h1" },
+        { meeting_no: 2, run_id: 2, role: "unanswered", source: "host", text: "This lookup ended without an answer.", at: "2026-11-05T01:01:00Z", turn: "h1" },
+      ],
+    });
+    render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await screen.findByText("Live · Listening");
+    expect(screen.getByText("Not answered: Rate slide 18")).toBeInTheDocument();
     expect(screen.queryByText("Researching: Rate slide 18")).toBeNull();
+  });
+
+  it("Ask again never replaces an unsent question, and a dismissal outlasts a remount", async () => {
+    const opts = {
+      view: { run_id: 2, phase: "ready", epoch: 4 },
+      transcript: [
+        { meeting_no: 2, run_id: 2, role: "ask", source: "voice", text: "Rate slide 18", at: "2026-11-05T01:00:00Z", turn: "h1" },
+        { meeting_no: 2, run_id: 2, role: "unanswered", source: "host", text: "This lookup ended without an answer.", at: "2026-11-05T01:01:00Z", turn: "h1" },
+      ],
+    };
+    backend(opts);
+    const first = render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await screen.findByText("Live · Listening");
+    fireEvent.change(screen.getByLabelText("Ask the meeting"), { target: { value: "my own draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask again" }));
+    expect(screen.getByLabelText("Ask the meeting")).toHaveValue("my own draft");
+    expect(screen.getByText("Your unsent question is still in the box: send or clear it first.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText(/^Not answered:/)).toBeNull());
+    first.unmount();
+    backend(opts);
+    render(dialog("s1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume meeting" }));
+    await screen.findByText("Live · Listening");
+    expect(screen.queryByText(/^Not answered:/)).toBeNull();
   });
 
   it("typing asks the meeting through meeting_send_text", async () => {

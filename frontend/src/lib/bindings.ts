@@ -630,10 +630,11 @@ async meetingSetDepth(sessionId: string, runId: number, attempt: string, deep: b
 }
 },
 /**
- * The user's Cancel of one lookup, named by its turn (build 1): refused,
- * touching nothing, once that lookup is no longer the one running.
+ * The user's Cancel of one lookup, named by its turn (build 1): `true` when
+ * it was stopped, `false` — touching nothing — when that lookup is no longer
+ * the one running.
  */
-async meetingCancelResearch(sessionId: string, runId: number, attempt: string, turn: string) : Promise<Result<null, AppError>> {
+async meetingCancelResearch(sessionId: string, runId: number, attempt: string, turn: string) : Promise<Result<boolean, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("meeting_cancel_research", { sessionId, runId, attempt, turn }) };
 } catch (e) {

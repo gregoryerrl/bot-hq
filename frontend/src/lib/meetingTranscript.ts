@@ -200,6 +200,8 @@ export function openQuestions(
     // A turn with its answer or its end saved is not running, even if its
     // end event was missed.
     running: cards.filter((c) => running.has(c.turn!) && c.answers.length === 0 && !c.unanswered),
-    notAnswered: cards.filter((c) => !running.has(c.turn!) && c.unanswered && c.answers.length === 0 && !dismissed.has(c.key)),
+    // The saved end wins over a running mark that came late — a Resume's
+    // snapshot can re-add a turn that has ended (EYES-2 5fab5f49).
+    notAnswered: cards.filter((c) => c.unanswered && c.answers.length === 0 && !dismissed.has(c.key)),
   };
 }

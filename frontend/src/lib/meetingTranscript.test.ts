@@ -122,6 +122,10 @@ describe("buildItems", () => {
     expect(researchSummary(open.notAnswered[0])).toBe("Research: typed, then failed · 3 s · not answered");
     expect(openQuestions(items, 2, running, new Set([open.notAnswered[0].key])).notAnswered).toEqual([]);
     expect(openQuestions(items, 1, new Map(), new Set()).notAnswered.map((c) => c.turn)).toEqual(["o1"]);
+    // A saved end wins over a running mark that came late (EYES-2 5fab5f49).
+    const late = openQuestions(items, 2, new Map([["f1", 0]]), new Set());
+    expect(late.running).toEqual([]);
+    expect(late.notAnswered.map((c) => c.turn)).toEqual(["f1"]);
   });
 
   it("formats durations", () => {

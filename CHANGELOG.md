@@ -85,7 +85,7 @@ not saved — the transcript keeps the finished lines as before. **Open question
 you typed, and what the voice handed to its researcher (the voice's wording of your question) — and a
 strip shows every lookup still running, with its seconds and a **Cancel** that stops only that lookup.
 A lookup that ends without an answer stays in the strip as **Not answered**, with **Ask again** (it puts
-the question back in the box for you to send) and **Dismiss**. Questions the voice answers itself, without
+the question back in the box for you to send, never over a question you have not sent) and **Dismiss**. Questions the voice answers itself, without
 a lookup, are not tracked. **Quick or Deep answers**: choose Deep and every question is investigated
 thoroughly — more sources, cross-checked, a structured answer — with up to ten minutes each; the choice
 lasts through a pause and shows again on Resume. The voice now thinks with you: it brainstorms, weighs options and gives its own view directly,

@@ -246,6 +246,10 @@ interface EditorState {
 const editorStash = new Map<string, EditorState>();
 const askStash = new Map<string, string>();
 const doneDrafts = new Set<string>();
+/** The not-answered lookups each session's user dismissed (build 1): kept
+ *  through a pause, a Resume and a remount. A key names its meeting and
+ *  turn, so it never matches another lookup. In memory only. */
+const dismissStash = new Map<string, ReadonlySet<string>>();
 const stashKey = (o: { sessionId: string; draftId: string }) => `${o.sessionId}\u0000${o.draftId}`;
 
 /** Test seam: forget every stashed form (module state outlives one render). */
@@ -253,6 +257,7 @@ export function resetMeetingFormStashes() {
   editorStash.clear();
   askStash.clear();
   doneDrafts.clear();
+  dismissStash.clear();
 }
 
 function ownerOf(sessionId: string, d: NotesDraft): NotesOwner {
@@ -364,7 +369,15 @@ export function MeetingDialog({
   // The meeting the open-questions strip is about, and the not-answered
   // lookups the user dismissed from it (build 1).
   const [meetingNo, setMeetingNo] = useState<number | null>(null);
-  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
+  const [dismissed, setDismissedState] = useState<ReadonlySet<string>>(() => dismissStash.get(sessionId) ?? new Set());
+  const dismiss = (key: string) =>
+    setDismissedState((d) => {
+      const next = new Set(d).add(key);
+      dismissStash.set(sessionId, next);
+      return next;
+    });
+  // A note from the open-questions strip (Ask again with a draft in the box).
+  const [stripNote, setStripNote] = useState<string | null>(null);
   // The live caption, and its size (slice 1b J).
   const [caption, setCaption] = useState<Caption | null>(null);
   const [captionSize, setCaptionSizeState] = useState<CaptionSize>(savedCaptionSize);
@@ -590,6 +603,8 @@ export function MeetingDialog({
     setEditorState(restored);
     setNotesNote(null);
     setTextState(askStash.get(sessionId) ?? "");
+    setDismissedState(dismissStash.get(sessionId) ?? new Set());
+    setStripNote(null);
     sendRef.current = null;
     setSending(false);
     notesOpRef.current = null;
@@ -617,7 +632,7 @@ export function MeetingDialog({
     depthOpRef.current = null;
     setDepthBusy(false);
     setMeetingNo(null);
-    setDismissed(new Set());
+    setStripNote(null);
     setMicNote(null);
     setDropNote(null);
     // Started inside the click, so the remote voice may play.
@@ -1050,28 +1065,42 @@ export function MeetingDialog({
     }
   };
 
-  /** Cancel THIS lookup (build 1; EYES-2 157a661b): it names its turn. A
-   *  refusal means it is no longer running, so it leaves the strip. */
+  /** Cancel THIS lookup (build 1; EYES-2 157a661b): it names its turn. The
+   *  backend's `false` means it had already ended, so it leaves the strip;
+   *  any other failure proves nothing, so it stays, with its Cancel
+   *  (EYES-2 5fab5f49). */
   const cancelLookup = async (turn: string) => {
     const a = attemptRef.current;
     if (!a || a.runId === null) return;
     try {
-      await invoke("meeting_cancel_research", { sessionId: a.sessionId, runId: a.runId, attempt: a.id, turn });
-    } catch (err) {
-      if (attemptRef.current !== a) return;
-      setError(errorMessage(err));
+      const stopped = await invoke<boolean>("meeting_cancel_research", {
+        sessionId: a.sessionId,
+        runId: a.runId,
+        attempt: a.id,
+        turn,
+      });
+      if (attemptRef.current !== a || stopped !== false) return;
       setRunningTurns((t) => {
         const next = new Map(t);
         next.delete(turn);
         return next;
       });
+    } catch (err) {
+      if (attemptRef.current === a) setError(errorMessage(err));
     }
   };
 
   /** Put a not-answered lookup's questions back in the question box, for
    *  the user to check and send themselves (build 1): a voice hand-off is
-   *  the provider's wording, so it is never sent on the user's behalf. */
+   *  the provider's wording, so it is never sent on the user's behalf. An
+   *  unsent question already in the box is never replaced (EYES-2). */
   const askAgain = (card: ResearchItem) => {
+    if (text.trim()) {
+      setStripNote("Your unsent question is still in the box: send or clear it first.");
+      askInputRef.current?.focus();
+      return;
+    }
+    setStripNote(null);
     setText(card.questions.map((q) => q.text.trim()).join(" "));
     askInputRef.current?.focus();
   };
@@ -1319,15 +1348,12 @@ export function MeetingDialog({
                     Ask again
                   </Button>
                 )}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setDismissed((d) => new Set(d).add(card.key))}
-                >
+                <Button size="sm" variant="ghost" onClick={() => dismiss(card.key)}>
                   Dismiss
                 </Button>
               </div>
             ))}
+            {stripNote && <p className="text-muted">{stripNote}</p>}
           </section>
         )}
         <div className="relative flex min-h-0 flex-1 flex-col">
