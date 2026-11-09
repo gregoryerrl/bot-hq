@@ -2522,7 +2522,7 @@ removal above.
 
 ---
 
-## Session meeting (voice) — branch `voice-agent`, slice 1
+## Session meeting (voice), slice 1
 
 One optional voice meeting per session, outside the turn ring (`src/meeting/`,
 `src/tauri_cmd/meeting.rs`, `frontend/src/components/MeetingDialog.tsx`).
@@ -2548,9 +2548,10 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   meeting lock (file, then tracker, then ring) and the startup seed is ordered
   against them. Unreadable or partial state holds.
 - **State.** `<data>/.local/meetings/<sid>/state.json` (atomic) and
-  `transcript.jsonl` (append-only) — files, because a branch migration on the
-  real data dir would stop main's binary booting. Runs are numbered; a stale
-  run's events are neither saved nor shown.
+  `transcript.jsonl` (append-only) — files, not a table: the meeting began on a
+  branch, where a migration on the real data dir would have stopped main's
+  binary booting, and the merge kept the files. Runs are numbered; a stale run's
+  events are neither saved nor shown.
 - **Diagnostics (metadata only).** The dialog shows the microphone, its level,
   the outgoing audio and the service's input turns, and sends a typed 2-second
   sample (`meeting_diag`); the pump logs app-server notifications as

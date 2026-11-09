@@ -57,7 +57,7 @@ listed. `PINNED`/`UNPINNED` verdicts are as of HEAD `f8127b0` (2026-08-15); late
 | **K** FE — shell/dashboard/settings | app shell, Dashboard + New Session dialog, all Settings panels, shared atoms/libs | `frontend/src/app/`, `frontend/src/components/`, `frontend/src/lib/` | ARCHITECTURE §Tauri + React UI; `docs/design/industrial_terminal/DESIGN.md` |
 | **L** FE — Context Library UI | the 2-pane CL explorer/editor, ContextManager, FileViewerDialog | `frontend/src/app/ContextLibrary*` | ARCHITECTURE §Context Library |
 | **M** Docs + repo hygiene | canonical docs, `docs/`, examples, packaging, deps | repo root, `docs/`, `examples/`, `packaging/`, `site/` | `CLAUDE.md` read order |
-| **N** Session meeting | the per-session voice meeting (slice 1, branch `voice-agent`): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
+| **N** Session meeting | the per-session voice meeting (slice 1): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
 
 Cross-cutting traces (the paths a request actually takes) are in §13; the seams
 table is §14.

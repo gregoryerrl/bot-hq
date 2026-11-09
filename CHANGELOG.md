@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Session meeting (voice), slice 1 — on branch `voice-agent`, not released.** A
+**Session meeting (voice), slice 1.** A
 **Meeting** button on a session opens a dialog where you talk with a read-only
 voice assistant about that session's work. It runs Codex's realtime voice
 (WebRTC, your ChatGPT login through a Codex model row's home) with a Codex
