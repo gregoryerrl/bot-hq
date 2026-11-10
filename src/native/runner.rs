@@ -40,6 +40,13 @@
 //! checkout that could be brought to the remote's commit. The commit the
 //! checkout then has is what the run records.
 //!
+//! **A wake is an activation like a start.** Both happen one at a time in a
+//! project, both keep to the project's limit of running sessions, and
+//! neither puts a session into the checkout itself while another task's
+//! session is there. A session that stopped in a worktree of its own wakes
+//! there whatever the checkout holds; one that stopped in the checkout
+//! itself, or whose place is not known, waits until the checkout is free.
+//!
 //! **Only what is the run's own is acted on.** A session is the run's by its
 //! full id in Claude Code's list, with the short id the run recorded. A
 //! session that merely carries the run's name is never stopped or adopted,
@@ -168,6 +175,12 @@ struct Project {
     max_running: i64,
 }
 
+/// What else of a project holds a place: see [`Runner::others_in`].
+struct Others {
+    running: i64,
+    in_checkout: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 struct Run {
     id: i64,
@@ -273,9 +286,9 @@ impl Runner {
         lock.lock_owned().await
     }
 
-    /// Wait to be the one start in `project`, from the look at its checkout
-    /// to the new session's listing.
-    async fn one_start_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Wait to be the one start or wake in `project`, from the look at what
+    /// else runs there to the session's showing in the list.
+    async fn one_activation_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self.projects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(project.to_string()).or_default().clone();
         lock.lock_owned().await
     }
@@ -338,6 +351,31 @@ impl Runner {
     async fn live_runs_in(&self, project: &str) -> Result<Vec<Run>> {
         let sql = format!("{} WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.id", Self::RUNS);
         sqlx::query(&sql).bind(project).fetch_all(self.db.pool()).await?.iter().map(Self::run_of).collect()
+    }
+
+    /// What else of the project holds a place right now, as the list shows
+    /// it: how many sessions other than `except`'s are running, and the
+    /// task, if any, whose session is in the checkout itself. A session
+    /// with no process, or gone, holds no place. One whose state or place
+    /// cannot be told counts as running, and as in the checkout.
+    async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
+        let mut others = Others { running: 0, in_checkout: None };
+        for other in self.live_runs_in(name).await? {
+            if Some(other.id) == except {
+                continue;
+            }
+            let sight = other.session.as_deref().map_or(Sight::Unknown, |session| registry::sight(Some(listed), session));
+            if matches!(sight, Sight::NoProcess | Sight::Gone) {
+                continue;
+            }
+            others.running += 1;
+            // In a place of its own only when the list says where it is, and that is not the checkout.
+            let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
+            if !cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path)) {
+                others.in_checkout.get_or_insert(other.task_number);
+            }
+        }
+        Ok(others)
     }
 
     async fn end_run(&self, run: i64) -> Result<()> {
@@ -421,30 +459,18 @@ impl Runner {
             return self.finish(op, None, State::Failed, "no_project", format!("the project `{}` has no native checkout yet", task.project)).await;
         };
 
-        // From the look at the checkout to the new session's listing, one start in the project at a time.
-        let _launching = self.one_start_in(&task.project).await;
+        // From the look at the checkout to the new session's listing, one activation in the project at a time.
+        let _activating = self.one_activation_in(&task.project).await;
         let Some(listed) = self.listed().await else {
             let text = "Claude Code's list of sessions cannot be read, so what else runs in the project is not known";
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
         };
-        let (mut running, mut sits_in_checkout) = (0, None);
-        for other in self.live_runs_in(&task.project).await? {
-            let sight = other.session.as_deref().map_or(Sight::Unknown, |session| registry::sight(Some(&listed), session));
-            if matches!(sight, Sight::NoProcess | Sight::Gone) {
-                continue;
-            }
-            running += 1;
-            // In a place of its own only when the list says where it is, and that is not the checkout.
-            let cwd = other.session.as_deref().and_then(|session| registry::row_of(&listed, session)).and_then(|row| row.cwd.as_deref());
-            if !cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path)) {
-                sits_in_checkout.get_or_insert(other.task_number);
-            }
-        }
-        if running >= project.max_running {
-            let text = format!("{running} tasks of `{}` are running; its limit is {}", task.project, project.max_running);
+        let others = self.others_in(&task.project, &project, &listed, None).await?;
+        if others.running >= project.max_running {
+            let text = format!("{} tasks of `{}` are running; its limit is {}", others.running, task.project, project.max_running);
             return self.finish(op, None, State::Failed, "at_capacity", text).await;
         }
-        if let Some(number) = sits_in_checkout {
+        if let Some(number) = others.in_checkout {
             let text = format!("task {number} is still in the project's checkout itself, not in a worktree of its own; another task is started once it has moved, or stopped");
             return self.finish(op, None, State::Failed, "checkout_in_use", text).await;
         }
@@ -607,6 +633,9 @@ impl Runner {
             return Ok(Report::nothing("open_in_a_view", "the task's session is open in a task view"));
         }
         let project = self.project(&task.project).await?.with_context(|| format!("the project `{}` is not known", task.project))?;
+        // A wake is an activation in the project, like a start: one at a
+        // time, from this look at the list to the session's showing in it.
+        let _activating = self.one_activation_in(&task.project).await;
         // Exactly "no process", and nothing else, lets a session be woken.
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
@@ -614,6 +643,22 @@ impl Runner {
             Sight::Working | Sight::Idle | Sight::Waiting(_) => return Ok(Report::nothing("waits_for_the_turn_end", "the session is alive; the message goes at its next turn end")),
             Sight::Gone => return Ok(Report::nothing("session_gone", "Claude Code no longer lists the session")),
             Sight::Unknown => return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
+        }
+        if let Some(listed) = &listed {
+            let others = self.others_in(&task.project, &project, listed, Some(run.id)).await?;
+            if others.running >= project.max_running {
+                let text = format!("{} tasks of `{}` are running; its limit is {}. The message waits.", others.running, task.project, project.max_running);
+                return Ok(Report::nothing("at_capacity", text));
+            }
+            // Where the session would wake: where it stopped. In a worktree
+            // of its own it disturbs nobody. In the checkout itself, or
+            // somewhere the list does not say, only if nobody else is there.
+            let own = registry::row_of(listed, &session).and_then(|row| row.cwd.as_deref());
+            let in_its_own_place = own.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
+            if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
+                let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now. The message waits until the checkout is free.");
+                return Ok(Report::nothing("checkout_in_use", text));
+            }
         }
         // Claimed before anything leaves; the turn-end hook cannot take it now.
         let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
@@ -2154,6 +2199,57 @@ mod tests {
         assert_eq!(word(&in_time(one).await.expect("the first start never ended").unwrap()), (State::Succeeded, "started"));
         assert_eq!(word(&in_time(two).await.expect("the second start never ended").unwrap()), (State::Failed, "checkout_in_use"));
         assert_eq!(w.fake.commands().len(), 1, "two sessions were started in one checkout");
+    }
+
+    /// Finding 5454e6a0: a wake is an activation like a start. It keeps to
+    /// the project's limit and does not put a session into the checkout
+    /// another task is working in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wake_keeps_to_the_projects_limit_and_to_a_checkout_nobody_else_is_in() {
+        // A stops while still in the checkout itself; B is started there; a message for A waits.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "checkout_in_use"), "{report:?}");
+        assert!(report.text.contains("task 2"), "{}", report.text);
+        assert_eq!(w.states().await, ["queued 0"]);
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("resume")), "a session was woken into a checkout another task is working in");
+        // B has moved to a worktree of its own: A may wake where it was.
+        w.fake.show(SESSIONS[1], None, Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // A session in a worktree of its own wakes whoever is in the checkout.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.runner.start(second, "brief", Actor::User).await.unwrap();
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+
+        // Two stopped sessions, each in its own worktree, one place left in the project, a message for each.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.runner.start(second, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[1], None, Shown::NoProcess, &w.checkout().join(".claude/worktrees/b-task"));
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        w.queue.enqueue(1, "for the first", Sender::User).await.unwrap();
+        w.queue.enqueue(2, "for the second", Sender::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let (one, two) = (w.runner.clone(), w.runner.clone());
+        let (first_task, second_task) = (w.task, second);
+        let (a, b) = tokio::join!(tokio::spawn(async move { one.pump(first_task).await.unwrap() }), tokio::spawn(async move { two.pump(second_task).await.unwrap() }));
+        let mut words = [word(&a.unwrap()), word(&b.unwrap())];
+        words.sort_by_key(|(_, code)| *code);
+        assert_eq!(words, [(State::Nothing, "at_capacity"), (State::Succeeded, "woke")]);
+        assert_eq!(w.fake.commands().iter().filter(|call| call.starts_with("resume")).count(), 1, "two sessions were woken into one place");
+        let states: Vec<String> = sqlx::query_scalar("SELECT state FROM follow_ups ORDER BY state").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(states, ["claimed", "queued"]);
     }
 
     /// Advisory fa1fdd99: a run and its operation are written down together, or neither is.
