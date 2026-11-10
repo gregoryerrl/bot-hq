@@ -9,13 +9,21 @@
 //!
 //! **What counts as a receipt.** Not a tag somewhere in the text: a
 //! follow-up's text also sits in rows that only record a hook's output or a
-//! request to the model. A receipt is a row of type `user`, of the run's own
-//! session, in the session's main line, and:
+//! request to the model, and anybody can type the hook's words into a
+//! session. A receipt is told by the shape Claude Code gave the row. It is a
+//! row of type `user`, of the run's own session, in the session's main line,
+//! whose message is the user's side (`role`) with its text as a plain
+//! string, and:
 //! - for a message that went out at a turn's end, the row Claude Code writes
-//!   for a `Stop` hook's reason: it begins `Stop hook feedback:` and holds the
-//!   message's mark (`[follow-up <tag> from …`);
-//! - for a message that went out with a wake, the prompt's own row: it begins
-//!   with that mark.
+//!   for a `Stop` hook's reason: marked as Claude Code's own (`isMeta`), it
+//!   begins `Stop hook feedback:` and holds the message's mark
+//!   (`[follow-up <tag> from …`);
+//! - for a message that went out with a wake, the prompt's own row: not
+//!   marked as Claude Code's own, it begins with that mark. A prompt typed
+//!   into the session by hand has this same shape; the two cannot be told
+//!   apart, and either way the text entered the session as a prompt.
+//!
+//! A row that has the words and not the shape is not a receipt of any kind.
 //!
 //! It also has to be dated at or after the claim. A copy of a session carries
 //! the original's earlier rows under its own id, and an older row never
@@ -100,6 +108,10 @@ pub struct Facts {
     turn_ends: Vec<DateTime<Utc>>,
     last_said: Option<String>,
     asked: Vec<Question>,
+    /// Rows in the shape of a hook's reason, and of a prompt, whatever they
+    /// held: how many of each were seen.
+    hook_feedbacks: u64,
+    prompts: u64,
     rows: u64,
     unread: u64,
 }
@@ -115,6 +127,10 @@ struct Head<'a> {
     session_id: Option<Cow<'a, str>>,
     #[serde(rename = "isSidechain")]
     sidechain: Option<bool>,
+    /// Set on rows Claude Code writes into the conversation itself, a hook's
+    /// reason among them. Absent on a prompt.
+    #[serde(rename = "isMeta")]
+    meta: Option<bool>,
     #[serde(borrow)]
     timestamp: Option<Cow<'a, str>>,
 }
@@ -127,6 +143,7 @@ struct Body {
 
 #[derive(Deserialize)]
 struct Message {
+    role: Option<String>,
     content: Option<Content>,
 }
 
@@ -221,7 +238,7 @@ impl Facts {
         }
         let at = head.timestamp.as_deref().and_then(time);
         match (kind, head.subtype.as_deref()) {
-            ("user", _) => self.took_user(line, at),
+            ("user", _) => self.took_user(line, at, head.meta == Some(true)),
             ("assistant", _) => self.took_assistant(line, at),
             ("system", Some("turn_duration")) => {
                 self.turn_ends.extend(at);
@@ -233,37 +250,50 @@ impl Facts {
         }
     }
 
-    fn took_user(&mut self, line: &str, at: Option<DateTime<Utc>>) -> bool {
+    fn took_user(&mut self, line: &str, at: Option<DateTime<Utc>>, claude_codes_own: bool) -> bool {
         let Ok(body) = serde_json::from_str::<Body>(line) else {
             return false;
         };
-        match body.message.and_then(|message| message.content) {
-            Some(Content::Text(text)) => self.said_to_the_session(&text, at),
+        let Some(message) = body.message else {
+            return true;
+        };
+        let users_side = message.role.as_deref() == Some("user");
+        match message.content {
+            // The one shape both kinds of receipt were recorded in.
+            Some(Content::Text(text)) if users_side => self.said_to_the_session(&text, at, claude_codes_own),
             Some(Content::Blocks(blocks)) => {
-                if let Some(Block { kind: Some(kind), text: Some(text), .. }) = blocks.first() {
-                    if kind == "text" {
-                        self.said_to_the_session(text, at);
-                    }
-                }
                 for answered in blocks.iter().filter(|block| block.kind.as_deref() == Some("tool_result")) {
                     self.asked.retain(|question| Some(&question.id) != answered.tool_use_id.as_ref());
                 }
             }
-            None => {}
+            _ => {}
         }
         true
     }
 
-    /// A text that entered the session as the user's side of it.
-    fn said_to_the_session(&mut self, text: &str, at: Option<DateTime<Utc>>) {
+    /// A text that entered the session as the user's side of it, in a row
+    /// that Claude Code marked as its own or did not.
+    fn said_to_the_session(&mut self, text: &str, at: Option<DateTime<Utc>>, claude_codes_own: bool) {
         // A row with no time cannot be placed after a claim.
         let Some(at) = at else {
             return;
         };
-        if let Some(reasons) = text.strip_prefix(HOOK_FEEDBACK) {
-            self.receipts.extend(marks(reasons).map(|tag| Receipt { tag: tag.to_string(), how: How::HookFeedback, at }));
-        } else if let Some(tag) = mark_at(text.trim_start()) {
-            self.receipts.push(Receipt { tag: tag.to_string(), how: How::Prompt, at });
+        match (text.strip_prefix(HOOK_FEEDBACK), claude_codes_own) {
+            // A hook's reason, in the row Claude Code writes for one.
+            (Some(reasons), true) => {
+                self.hook_feedbacks += 1;
+                self.receipts.extend(marks(reasons).map(|tag| Receipt { tag: tag.to_string(), how: How::HookFeedback, at }));
+            }
+            // A prompt.
+            (None, false) => {
+                self.prompts += 1;
+                if let Some(tag) = mark_at(text.trim_start()) {
+                    self.receipts.push(Receipt { tag: tag.to_string(), how: How::Prompt, at });
+                }
+            }
+            // The hook's words in a prompt, or a prompt's mark in a row of
+            // Claude Code's own: the words without the shape.
+            (Some(_), false) | (None, true) => {}
         }
     }
 
@@ -332,6 +362,13 @@ impl Facts {
     /// Every receipt read so far, oldest first.
     pub fn receipts(&self) -> &[Receipt] {
         &self.receipts
+    }
+
+    /// How many rows in the shape of a hook's reason, and how many in the
+    /// shape of a prompt, have been read, whatever they held. With no row of
+    /// a shape at all, that shape may have changed since it was recorded.
+    pub fn shapes_seen(&self) -> (u64, u64) {
+        (self.hook_feedbacks, self.prompts)
     }
 
     /// How many rows have been read.
@@ -710,12 +747,55 @@ mod tests {
         // A prompt that only mentions the mark is somebody talking about it.
         let mention = format!("Did this arrive? {prompt}");
         assert!(read(&[prompt_row(SESSION, "2026-11-10T07:05:59.467Z", &mention)]).receipts().is_empty());
-        // A prompt whose content came as a list of one text is still that prompt.
-        let listed = with(
-            base(SESSION, "2026-11-10T07:05:59.467Z"),
-            json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}),
-        );
-        assert!(read(&[listed]).receipt(TAG, Route::Resume, "2026-11-10T07:05:58.000Z"));
+    }
+
+    /// Finding e6d35195: what a row says is not where it came from. A receipt
+    /// is told by the shape Claude Code gave the row, as recorded: its hook
+    /// feedback row is marked as its own (`isMeta`), a prompt is not.
+    #[test]
+    fn a_row_is_a_receipt_by_how_claude_code_marked_it_not_by_its_text() {
+        let reason = block_reason(&follow_up(TAG));
+        let feedback = format!("Stop hook feedback:\n{reason}");
+        let at = "2026-11-10T08:45:54.084Z";
+        let before = "2026-11-10T08:45:00.000Z";
+        let none = |line: String, why: &str| {
+            let facts = read(&[line]);
+            assert_eq!(facts.receipts(), [], "{why}");
+            assert!(!facts.receipt(TAG, Route::TurnEnd, before) && !facts.receipt(TAG, Route::Resume, before), "{why}");
+        };
+        let changed = |line: String, change: &dyn Fn(&mut serde_json::Value)| {
+            let mut row: serde_json::Value = serde_json::from_str(&line).unwrap();
+            change(&mut row);
+            row.to_string()
+        };
+
+        // Somebody typed, or pasted, the hook's words into the session.
+        none(prompt_row(SESSION, at, &feedback), "an ordinary prompt with the feedback's words");
+        // The feedback's words in a row not marked as Claude Code's own.
+        none(changed(feedback_row(SESSION, at, &reason), &|row| row["isMeta"] = json!(false)), "feedback not marked as Claude Code's own");
+        none(changed(feedback_row(SESSION, at, &reason), &|row| drop(row.as_object_mut().unwrap().remove("isMeta"))), "feedback with no such mark at all");
+        // A row of Claude Code's own that begins like a wake's prompt is not a prompt.
+        none(changed(prompt_row(SESSION, at, &reason), &|row| row["isMeta"] = json!(true)), "a row of Claude Code's own that begins with the mark");
+        // The user's side of the conversation is what both are; anything else is not the recorded shape.
+        for role in [json!("assistant"), json!("system"), json!(null)] {
+            none(changed(feedback_row(SESSION, at, &reason), &|row| row["message"]["role"] = role.clone()), "feedback in another role");
+            none(changed(prompt_row(SESSION, at, &reason), &|row| row["message"]["role"] = role.clone()), "a prompt in another role");
+        }
+        none(changed(prompt_row(SESSION, at, &reason), &|row| drop(row["message"].as_object_mut().unwrap().remove("role"))), "a prompt with no role");
+        // Both were recorded with their text as a plain string.
+        none(changed(feedback_row(SESSION, at, &reason), &|row| row["message"]["content"] = json!([{"type": "text", "text": feedback}])), "feedback as a list");
+        none(changed(prompt_row(SESSION, at, &reason), &|row| row["message"]["content"] = json!([{"type": "text", "text": reason}])), "a prompt as a list");
+
+        // The two recorded shapes themselves, each for its own route only.
+        let hooked = read(&[feedback_row(SESSION, at, &reason)]);
+        assert!(hooked.receipt(TAG, Route::TurnEnd, before) && !hooked.receipt(TAG, Route::Resume, before));
+        let woken = read(&[prompt_row(SESSION, at, &reason)]);
+        assert!(woken.receipt(TAG, Route::Resume, before) && !woken.receipt(TAG, Route::TurnEnd, before));
+        // Rows of each shape are counted whatever they hold, so that a shape
+        // that is never seen can be noticed.
+        assert_eq!((hooked.shapes_seen(), woken.shapes_seen()), ((1, 0), (0, 1)));
+        let other_hook = read(&[feedback_row(SESSION, at, "Run the linter before you stop."), prompt_row(SESSION, at, "Create the file one.txt.")]);
+        assert_eq!((other_hook.shapes_seen(), other_hook.receipts().len()), ((1, 1), 0));
     }
 
     #[test]
@@ -1118,10 +1198,11 @@ mod tests {
             let look = follow.look(&projects, Some(&file));
             let facts = follow.facts();
             println!(
-                "{} {look:?}: {} rows, {} unread, {} receipts, {} turn ends (last {:?}), last said {} bytes, asking: {:?}",
+                "{} {look:?}: {} rows, {} unread, {:?} hook feedbacks and prompts, {} receipts, {} turn ends (last {:?}), last said {} bytes, asking: {:?}",
                 &session[..session.len().min(8)],
                 facts.rows(),
                 facts.unread(),
+                facts.shapes_seen(),
                 facts.receipts().len(),
                 facts.turn_ends.len(),
                 facts.turn_ends.last().map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
