@@ -14,6 +14,8 @@
 pub mod checkout;
 pub mod claude_cli;
 pub mod db;
+pub mod hook;
+pub mod launch;
 pub mod library;
 pub mod registry;
 pub mod taskfile;

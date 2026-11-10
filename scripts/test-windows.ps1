@@ -71,6 +71,7 @@ try {
         --test helper_claude_live_test `
         --test helper_codex_live_test `
         --test native_border_test `
+        --test native_hook_test `
         --test native_library_test `
         --test no_raw_spawn_test `
         --test phase_vote_wiring_test `

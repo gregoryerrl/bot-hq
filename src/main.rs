@@ -69,6 +69,17 @@ fn main() -> Result<()> {
     if args.len() >= 2 && args[1] == "install-hooks" {
         return run_install_hooks_cli(&args[2..]);
     }
+    // A native task's turn-end hook: Claude Code runs it at the end of each
+    // turn, and it asks the running app whether a follow-up is waiting. With
+    // any arguments at all it answers and exits 0. It is never the GUI, and a
+    // fault inside it must not become an exit code: for a `Stop` hook, 2 means
+    // "do not stop".
+    if args.len() >= 2 && args[1] == "native-hook" {
+        let _ = std::panic::catch_unwind(|| {
+            bot_hq::native::hook::run(&args[2..], std::io::stdin().lock(), std::io::stdout().lock())
+        });
+        return Ok(());
+    }
     // Regenerate the frontend TypeScript bindings without launching the GUI
     // (dev/CI). The GUI also exports these on startup; this is the headless path.
     if args.len() >= 2 && args[1] == "export-bindings" {
