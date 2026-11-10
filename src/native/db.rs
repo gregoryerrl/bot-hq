@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS runs (
     last_line            TEXT,
     last_seen_at         TEXT,
     started_at           TEXT,
+    set_going_at         TEXT,
     ended_at             TEXT
 );
 
