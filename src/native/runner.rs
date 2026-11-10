@@ -30,7 +30,7 @@
 //! session's transcript says what happened.
 //!
 //! **Only the user stops a session, removes one, has a message delivered
-//! now, or gives an unsettled start up.** The Driver's requests for these
+//! now, or gives an unsettled start or wake up.** The Driver's requests for these
 //! are refused here, in code, and written down. Putting a task on hold and
 //! taking it off are the user's too; that refusal is an error to the caller
 //! and no operation, so whoever passes the Driver's requests on keeps it.
@@ -54,13 +54,22 @@
 //! there whatever the checkout holds; one that stopped in the checkout
 //! itself, or whose place is not known, waits until the checkout is free.
 //!
-//! **The list is given a moment to catch up.** After a session was started
-//! or woken, a list that shows it with no process is not believed until
-//! the list has shown it alive, or a set time has passed
+//! **A wake that was begun and is not settled is not made again.** Its
+//! operation is written down before the command is run. Until that
+//! operation is settled the command may still be on its way, whatever the
+//! list shows and however long ago it was begun: the session is not woken
+//! again and keeps its place in the project, also after a restart of the
+//! app. Time settles nothing here. What does: the list showing the session
+//! alive, the wake's message in the session's own record, or the user's
+//! word ([`Runner::release`]).
+//!
+//! **The list is given a moment to catch up.** After a start, or a wake
+//! that was run, a list that shows the session with no process is not
+//! believed until the list has shown it alive, or a set time has passed
 //! ([`Waits::settle`]): the session keeps its place in the project, and is
-//! not woken a second time. When that was is written on the run, so a
-//! restart of the app forgets nothing. How long Claude Code's list really
-//! lags is not measured, so the set time is a guess.
+//! not woken a second time. When that was is written on the run. How long
+//! Claude Code's list really lags is not measured, so the set time is a
+//! guess.
 //!
 //! The locks above are kept in memory by this runner: an app has one
 //! `Runner`, shared by all callers.
@@ -310,12 +319,54 @@ impl Runner {
     }
 
     /// The list has shown the run's session alive: it has caught up with
-    /// whatever set the session going, and is believed from here on.
+    /// whatever set the session going, and is believed from here on. A wake
+    /// that was begun and not settled is settled by that sight: the session
+    /// runs, and whether the wake's message arrived is for the session's own
+    /// record to say.
+    ///
+    /// Only the mark this look read with the run is taken off: one written
+    /// since belongs to a later wake.
     async fn caught_up(&self, run: &Run) -> Result<()> {
-        if run.set_going_at.is_some() {
-            sqlx::query("UPDATE runs SET set_going_at = NULL WHERE id = ?").bind(run.id).execute(self.db.pool()).await?;
+        if let Some(read) = &run.set_going_at {
+            sqlx::query("UPDATE runs SET set_going_at = NULL WHERE id = ? AND set_going_at = ?").bind(run.id).bind(read).execute(self.db.pool()).await?;
         }
+        sqlx::query("UPDATE ops SET state = 'succeeded', outcome = 'woke: the session was seen alive', finished_at = ? WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown')")
+            .bind(now())
+            .bind(run.id)
+            .execute(self.db.pool())
+            .await?;
         Ok(())
+    }
+
+    /// Whether the message a wake carried is in the session's own record:
+    /// whoever reads that record has accepted it.
+    async fn wake_arrived(&self, op: i64) -> Result<bool> {
+        let payload: Option<String> = sqlx::query_scalar("SELECT payload FROM ops WHERE id = ?").bind(op).fetch_optional(self.db.pool()).await?.flatten();
+        let tag = payload.as_deref().and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok()).and_then(|payload| payload["tag"].as_str().map(str::to_string));
+        let Some(tag) = tag else {
+            return Ok(false);
+        };
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(tag).fetch_optional(self.db.pool()).await?;
+        Ok(state.as_deref() == Some("accepted"))
+    }
+
+    /// Whether a wake of the run's session was begun and has not been
+    /// settled. Its command may still be on its way, whatever the list shows
+    /// meanwhile and however long ago it was begun: time settles nothing
+    /// here. What does: the list showing the session alive
+    /// ([`Self::caught_up`]), the wake's message in the session's own record
+    /// (settled here), or the user's word ([`Self::release`]).
+    async fn wake_unsettled(&self, run: i64) -> Result<bool> {
+        let open: Vec<i64> = sqlx::query_scalar("SELECT id FROM ops WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown') ORDER BY id").bind(run).fetch_all(self.db.pool()).await?;
+        let mut unsettled = false;
+        for op in open {
+            if self.wake_arrived(op).await? {
+                self.finish(op, Some(run), State::Succeeded, "woke", "its message is in the session's own record").await?;
+            } else {
+                unsettled = true;
+            }
+        }
+        Ok(unsettled)
     }
 
     /// Whether the run's session was set going so recently, and has not been
@@ -427,7 +478,7 @@ impl Runner {
             }
             let holds_no_place = match sight {
                 Sight::Gone => true,
-                Sight::NoProcess => !self.just_set_going(&other),
+                Sight::NoProcess => !(self.just_set_going(&other) || self.wake_unsettled(other.id).await?),
                 _ => false,
             };
             if holds_no_place {
@@ -710,6 +761,11 @@ impl Runner {
         let sight = registry::sight(listed.as_ref(), &session);
         if sight.is_alive() {
             self.caught_up(&run).await?;
+        }
+        if sight == Sight::NoProcess && self.wake_unsettled(run.id).await? {
+            let text = "an earlier wake of this session was begun and is not settled: it may still be on its way. The message waits until the session is seen running, \
+                        until its record shows that wake's message, or until you give that wake up";
+            return Ok(Report::nothing("wake_unsettled", text));
         }
         match sight {
             Sight::NoProcess if self.just_set_going(&run) => {
@@ -1019,11 +1075,19 @@ impl Runner {
         }
     }
 
-    /// The user's word that a start whose outcome is not known did not
-    /// happen: its run is ended, so that the task can be started again. Not
+    /// The user's word that a start, or a wake, whose outcome is not known
+    /// did not happen. The user's alone. It is their word and no proof: the
+    /// command that was given up may still arrive afterwards.
+    ///
+    /// A start: its run is ended, so that the task can be started again. Not
     /// while a session is listed under the run's name (looking again takes
-    /// that one), and not while the list cannot be read whole. The user's
-    /// alone.
+    /// that one), and not while the list cannot be read whole.
+    ///
+    /// A wake: it is given up, and its message becomes the user's to decide;
+    /// the run and its session stay the task's, and the next message may
+    /// wake the session. Not while the list cannot tell whether the session
+    /// is running; and if it is running there is nothing to give up, for
+    /// the wake has arrived.
     pub async fn release(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1031,9 +1095,12 @@ impl Runner {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
         };
-        let Some(run) = self.live_run(task_id).await?.filter(|run| run.session.is_none()) else {
-            return self.finish(op, None, State::Failed, "nothing_to_release", "the task has no run whose start is unsettled").await;
+        let Some(run) = self.live_run(task_id).await? else {
+            return self.finish(op, None, State::Failed, "nothing_to_release", "the task has no start or wake that is unsettled").await;
         };
+        if let Some(session) = run.session.clone() {
+            return self.release_wake(op, &run, &session).await;
+        }
         let Some(listed) = self.listed().await.filter(|listed| listed.unreadable() == 0) else {
             let text = "Claude Code's list of sessions cannot be read whole, so whether the run's session is there cannot be told";
             return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", text).await;
@@ -1050,6 +1117,40 @@ impl Runner {
             .execute(self.db.pool())
             .await?;
         self.finish(op, Some(run.id), State::Succeeded, "released", format!("the run {} was given up; the task can be started again", run.name)).await
+    }
+
+    /// The wake half of [`Self::release`].
+    async fn release_wake(&self, op: i64, run: &Run, session: &str) -> Result<Report> {
+        let listed = self.listed().await;
+        let sight = registry::sight(listed.as_ref(), session);
+        if sight.is_alive() {
+            self.caught_up(run).await?;
+            return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the session is running: a wake that was not settled has arrived").await;
+        }
+        if !self.wake_unsettled(run.id).await? {
+            return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the task has no start or wake that is unsettled").await;
+        }
+        if sight == Sight::Unknown {
+            let text = "what Claude Code's list shows of the session cannot be told, so whether the wake has arrived cannot be told either";
+            return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", text).await;
+        }
+        let given_up = sqlx::query(
+            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown') RETURNING payload",
+        )
+        .bind(now())
+        .bind(run.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        // What each of those wakes carried is the user's to decide now.
+        for row in given_up {
+            let payload: Option<String> = row.try_get("payload")?;
+            let payload = payload.as_deref().and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok());
+            if let Some((tag, offer)) = payload.as_ref().and_then(|payload| payload["tag"].as_str().zip(payload["offer"].as_i64())) {
+                self.follow_ups.mark_uncertain(tag, offer).await?;
+            }
+        }
+        let text = "the wake was given up, and what becomes of its message is yours to decide. If that wake arrives after all, the session runs with it all the same";
+        self.finish(op, Some(run.id), State::Succeeded, "released", text).await
     }
 
     /// Put the task on hold, or take it off: while it is on hold none of its
@@ -1107,9 +1208,13 @@ impl Runner {
                 ("resume", Some(run)) => {
                     let listed = self.listed().await;
                     if run.session.as_deref().is_some_and(|session| registry::sight(listed.as_ref(), session).is_alive()) {
+                        self.caught_up(&run).await?;
                         self.finish(op, Some(run.id), State::Succeeded, "woke", "the session is alive").await?
+                    } else if self.wake_arrived(op).await? {
+                        self.finish(op, Some(run.id), State::Succeeded, "woke", "its message is in the session's own record").await?
                     } else {
-                        self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", "whether the wake went out is not known; its message is not sent again on a guess").await?
+                        let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
+                        self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await?
                     }
                 }
                 (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
@@ -1169,6 +1274,10 @@ mod tests {
         Wakes,
         /// It wakes the session, and the list goes on showing it with no process.
         WakesAndTheListDoesNotShowItYet,
+        /// The command does not answer while anybody waits for it, and goes
+        /// on by itself: it wakes the session when the test says so
+        /// (`Fake::arrive`).
+        IsStillOnItsWayWhenItsCallerGoesAway,
         /// It says it woke a session that is not the run's.
         SaysItWokeAnotherSession,
         /// The session was alive after all: Claude Code starts a copy.
@@ -1246,6 +1355,8 @@ mod tests {
         list_after_wake: Kept<Option<Vec<Value>>>,
         /// At each stop: whether each task was on hold at that moment.
         held_at_stop: Kept<Vec<Vec<i64>>>,
+        /// Wakes that are still on their way: the session and its prompt.
+        on_its_way: Kept<Vec<(String, String)>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1282,6 +1393,7 @@ mod tests {
                 copy_of: Default::default(),
                 list_after_wake: Default::default(),
                 held_at_stop: Default::default(),
+                on_its_way: Default::default(),
             }
         }
 
@@ -1327,6 +1439,16 @@ mod tests {
                 }
             }
             rows.push(row);
+        }
+
+        /// The wakes that were still on their way arrive: each session takes its prompt and runs.
+        fn arrive(&self) {
+            let arriving: Vec<(String, String)> = self.on_its_way.lock().unwrap().drain(..).collect();
+            for (session, prompt) in arriving {
+                self.taken.lock().unwrap().push(prompt);
+                let at = self.cwd_of(&session);
+                self.show(&session, None, Shown::Working, &at);
+            }
         }
 
         fn cwd_of(&self, session: &str) -> PathBuf {
@@ -1395,6 +1517,10 @@ mod tests {
                     Wake::WakesAndTheListDoesNotShowItYet => {
                         self.taken.lock().unwrap().push(prompt.to_string());
                         ok(format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", short(session_id)))
+                    }
+                    Wake::IsStillOnItsWayWhenItsCallerGoesAway => {
+                        self.on_its_way.lock().unwrap().push((session_id.to_string(), prompt.to_string()));
+                        std::future::pending::<CliReply>().await
                     }
                     Wake::SaysItWokeAnotherSession => ok("note: woke session 0badc0de with its saved options (--settings /x/settings.json)\n".to_string()),
                     Wake::StartsACopy | Wake::SaysItStartedACopyAndNoneIsListed => {
@@ -2650,6 +2776,97 @@ mod tests {
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         w.queue.enqueue(1, "And the changelog.", Sender::User).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "just_set_going"), "a time ahead of the clock was taken for long ago");
+    }
+
+    /// Finding 4b13119a: a wake that was begun and has not been settled may
+    /// still be on its way, whatever the list shows meanwhile and however
+    /// long ago it was. Until it is settled the session is not woken again
+    /// and keeps its place; a restart of the app changes nothing about that.
+    #[tokio::test]
+    async fn a_wake_that_was_begun_and_is_not_settled_is_not_made_a_second_time() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.calls.lock().unwrap().clear();
+        // The wake is made, and whoever asked for it goes away before it answers. The command goes on by itself.
+        w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
+        assert!(cut.is_err(), "the wake answered");
+        assert_eq!(w.states().await, ["claimed 1"]);
+        // The app comes back: a new runner over the same database looks again. The list shows what it showed before.
+        let again = w.restarted(Duration::ZERO);
+        let settled = again.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        // A second message does not wake the session a second time,
+        let (_, report) = again.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "a session whose wake may still be on its way was woken again: {report:?}");
+        // and no other task is started into the checkout that wake may still reach.
+        let other = again.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a wake may still arrive: {other:?}");
+        let made = w.fake.commands().into_iter().filter(|call| call.starts_with("resume") || call.starts_with("launch")).count();
+        assert_eq!(made, 1, "a second session was set going while the first wake was not settled");
+
+        // The first wake arrives after all. The session takes its message, once, and the wake is settled by that sight.
+        w.fake.arrive();
+        let settled = again.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "woke")]);
+        assert_eq!(w.fake.taken.lock().unwrap().len(), 1);
+        // It does its turn and stops: now the second message wakes it.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(w.fake.taken.lock().unwrap().len(), 2);
+
+        // The same wake, never seen running: but the session's own record shows its message (whoever
+        // reads that record has accepted it). The wake arrived, the session did its turn and stopped.
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.accept(&first).await.unwrap());
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "a wake whose message had arrived still held the session back");
+        assert_eq!(w.ops().await[1], "resume user succeeded woke");
+
+        // The same wake, and nothing is ever seen of it. Only you can say that it did not arrive.
+        let (w, again) = a_wake_cut_short().await;
+        assert_eq!(word(&again.release(w.task, Actor::Driver).await.unwrap()), (State::Failed, "users_only"));
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "wake_unsettled"));
+        // Not while the list cannot be read: the session may be running.
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(word(&again.release(w.task, Actor::User).await.unwrap()), (State::Failed, "registry_unreadable"));
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        let report = again.release(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "released"), "{report:?}");
+        // The wake is given up; its message is yours to decide; the run and its session stay the task's.
+        assert_eq!(w.ops().await[1], "resume user failed released");
+        assert_eq!(w.states().await, ["uncertain 1", "queued 0"]);
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        // The next message wakes the session.
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(word(&again.release(w.task, Actor::User).await.unwrap()), (State::Failed, "nothing_to_release"));
+
+        // The same wake, and the session is running when you would give it up: it arrived. Nothing is given up.
+        let (w, again) = a_wake_cut_short().await;
+        w.fake.arrive();
+        let report = again.release(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "nothing_to_release"), "{report:?}");
+        assert_eq!((w.ops().await[1].as_str(), w.states().await), ("resume user succeeded woke", vec!["claimed 1".to_string(), "queued 0".to_string()]));
+    }
+
+    /// A session stopped in the checkout itself; a wake of it was made, and
+    /// whoever asked went away before it answered; the app came back (a new
+    /// runner that has looked again); and a second message waits.
+    async fn a_wake_cut_short() -> (World, Runner) {
+        let w = World::new().await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.calls.lock().unwrap().clear();
+        w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
+        assert!(cut.is_err(), "the wake answered");
+        let again = w.restarted(Duration::ZERO);
+        again.reconcile().await.unwrap();
+        let (_, report) = again.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "{report:?}");
+        (w, again)
     }
 
     /// Advisory fa1fdd99: a run and its operation are written down together, or neither is.
