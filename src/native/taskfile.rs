@@ -96,26 +96,34 @@ fn is_fence(line: &str) -> bool {
     line.trim_start_matches('\u{feff}').trim_end() == "---"
 }
 
-/// The character of a code fence this line opens or closes, if it is one.
-fn fence_mark(line: &str) -> Option<char> {
-    let line = line.trim_start();
-    if line.starts_with("```") {
-        Some('`')
-    } else if line.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
-    }
+/// An open code fence: its character and how many of it opened the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fence {
+    mark: char,
+    len: usize,
 }
 
-/// Follow a code fence across `line`.
-fn step_fence(fence: &mut Option<char>, line: &str) {
-    if let Some(mark) = fence_mark(line) {
-        *fence = match *fence {
-            None => Some(mark),
-            Some(open) if open == mark => None,
-            other => other,
-        };
+/// The run of three or more fence characters `line` starts with, and what
+/// follows the run.
+fn fence_run(line: &str) -> Option<(Fence, &str)> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = line.chars().take_while(|c| *c == mark).count();
+    // Both marks are one byte, so `len` is also where the rest starts.
+    (len >= 3).then(|| (Fence { mark, len }, &line[len..]))
+}
+
+/// Follow code fences across `line`. A run of three or more opens a block.
+/// Only a run of the same character, at least as long as the opener and with
+/// nothing after it, closes it: a longer block can show a shorter one.
+fn step_fence(fence: &mut Option<Fence>, line: &str) {
+    let Some((run, rest)) = fence_run(line) else {
+        return;
+    };
+    match *fence {
+        None => *fence = Some(run),
+        Some(open) if run.mark == open.mark && run.len >= open.len && rest.trim().is_empty() => *fence = None,
+        Some(_) => {}
     }
 }
 
@@ -327,8 +335,8 @@ impl TaskFile {
             step_fence(&mut fence, line);
             lines.push(if heading { format!("#{line}") } else { line.to_string() });
         }
-        if let Some(mark) = fence {
-            lines.push(mark.to_string().repeat(3));
+        if let Some(open) = fence {
+            lines.push(open.mark.to_string().repeat(open.len));
         }
         match (lines.is_empty(), last) {
             (true, true) => String::new(),
@@ -345,7 +353,7 @@ impl TaskFile {
         let mut fence = None;
         let before = self.preamble.lines().chain(self.sections[..at].iter().flat_map(|s| s.body.lines()));
         before.for_each(|line| step_fence(&mut fence, line));
-        let closing = fence.map(|mark| mark.to_string().repeat(3));
+        let closing = fence.map(|open| open.mark.to_string().repeat(open.len));
 
         let spaced = |piece: &str| {
             let mut content = piece.trim_end().to_string();
@@ -447,30 +455,37 @@ pub fn suggested_path(number: i64, title: &str) -> String {
 /// The files under `tasks/`, sorted out by the number each one carries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Indexed {
-    /// Task number → (the file's path, the parsed file).
+    /// Task number → (the file's path, the parsed file), for every number
+    /// exactly one file carries.
     pub tasks: BTreeMap<i64, (String, TaskFile)>,
+    /// Numbers more than one file carries, each with every such file in path
+    /// order. None of them is in `tasks`: which file is the task is for the
+    /// user to settle, and until then the task has no brief to run from.
+    pub claimed_twice: BTreeMap<i64, Vec<String>>,
     /// Files that are not usable task files, each with the reason.
     pub problems: Vec<(String, String)>,
 }
 
-/// Sort `(path, text)` pairs into tasks and problems. A number claimed by two
-/// files stays with the first path in order; the other is a problem.
+/// Sort `(path, text)` pairs by the task number each file carries.
 pub fn index(files: impl IntoIterator<Item = (String, String)>) -> Indexed {
     let mut files: Vec<(String, String)> = files.into_iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Indexed::default();
     for (path, text) in files {
-        match TaskFile::parse(&text) {
-            Err(why) => out.problems.push((path, format!("not a task file: {why}"))),
-            Ok(task) => match out.tasks.get(&task.number()) {
-                Some((holder, _)) => {
-                    let why = format!("claims task {}, which {holder} already holds", task.number());
-                    out.problems.push((path, why));
-                }
-                None => {
-                    out.tasks.insert(task.number(), (path, task));
-                }
-            },
+        let task = match TaskFile::parse(&text) {
+            Ok(task) => task,
+            Err(why) => {
+                out.problems.push((path, format!("not a task file: {why}")));
+                continue;
+            }
+        };
+        let number = task.number();
+        if let Some(claimants) = out.claimed_twice.get_mut(&number) {
+            claimants.push(path);
+        } else if let Some((holder, _)) = out.tasks.remove(&number) {
+            out.claimed_twice.insert(number, vec![holder, path]);
+        } else {
+            out.tasks.insert(number, (path, task));
         }
     }
     out
@@ -576,6 +591,46 @@ mod tests {
         // A deeper heading is part of its section too.
         let task = TaskFile::parse("---\ntask: 8\n---\n## Brief\n### Goal\ng\n").unwrap();
         assert_eq!(task.brief(), "### Goal\ng");
+    }
+
+    #[test]
+    fn a_longer_fence_is_closed_only_by_one_as_long() {
+        // A four-backtick block showing a three-backtick example with a
+        // `## Log` in it. None of that is the task's log. (Read with "any run
+        // of the same character closes", the inner fence ends the block and
+        // the example's `## Log` becomes the first log.)
+        let text = "---\ntask: 9\n---\n\n## Brief\n\n````md\n```md\n## Log\n- an example entry\n```\n````\n\n## Log\n\n- real\n\n## Notes\n\nkept\n";
+        let mut task = TaskFile::parse(text).unwrap();
+        assert_eq!(task.section_names(), ["Brief", "Log", "Notes"]);
+        assert_eq!(task.log(), "- real");
+        assert!(task.brief().contains("- an example entry"));
+
+        task.append_log("T", "you", "added");
+        assert_eq!(task.render(), text.replace("- real\n", "- real\n- T · you · added\n"));
+        let reread = TaskFile::parse(&task.render()).unwrap();
+        assert_eq!(reread.section_names(), ["Brief", "Log", "Notes"]);
+        assert_eq!(reread.section("Notes"), "kept");
+
+        // A fence line with text after it opens a block; it never closes one.
+        let text = "---\ntask: 9\n---\n\n## Brief\n\n```\n```python\n## still code\n```\n\n## Log\n";
+        assert_eq!(TaskFile::parse(text).unwrap().section_names(), ["Brief", "Log"]);
+        // Tildes do not close backticks, and the other way round.
+        let text = "---\ntask: 9\n---\n\n## Brief\n\n~~~\n```\n## still code\n~~~\n\n## Log\n";
+        assert_eq!(TaskFile::parse(text).unwrap().section_names(), ["Brief", "Log"]);
+
+        // An open four-backtick block in text given to a section is closed
+        // with four, so the sections after it stay sections.
+        let mut task = TaskFile::parse("---\ntask: 9\n---\n\n## Brief\n\nb\n\n## Log\n\n- a\n").unwrap();
+        task.set_section("Brief", "````\n```\ninner\n```\n## Log");
+        assert_eq!(task.brief(), "````\n```\ninner\n```\n## Log\n````");
+        let reread = TaskFile::parse(&task.render()).unwrap();
+        assert_eq!((reread.section_names(), reread.log()), (vec!["Brief".to_string(), "Log".to_string()], "- a"));
+
+        // And one the user left open in the file is closed the same way
+        // before a section is added after it.
+        let mut task = TaskFile::parse("---\ntask: 9\n---\n\n## Brief\n\n````\n```\nopen\n").unwrap();
+        task.append_log("T", "you", "first");
+        assert_eq!(task.render(), "---\ntask: 9\n---\n\n## Brief\n\n````\n```\nopen\n````\n\n## Log\n\n- T · you · first\n");
     }
 
     #[test]
@@ -732,15 +787,25 @@ mod tests {
         assert_eq!(after.tasks.keys().copied().collect::<Vec<_>>(), [1, 2]);
 
         // A copy claiming the same number, and a file that is not a task file.
+        // Neither claimant holds the number: which one is the task is the
+        // user's call, never the order of two file names.
         let mixed = index([
             ("tasks/b-copy.md".to_string(), one.clone()),
             ("tasks/a-original.md".to_string(), one),
+            ("tasks/002-two.md".to_string(), two),
             ("tasks/notes.md".to_string(), "just notes\n".to_string()),
         ]);
-        assert_eq!(mixed.tasks[&1].0, "tasks/a-original.md", "the first path in order holds the number");
-        assert_eq!(mixed.problems.len(), 2);
-        assert!(mixed.problems.iter().any(|(path, why)| path == "tasks/b-copy.md" && why.contains("task 1") && why.contains("tasks/a-original.md")));
+        assert!(!mixed.tasks.contains_key(&1), "a number two files claim was given to one of them");
+        assert_eq!(mixed.claimed_twice[&1], ["tasks/a-original.md", "tasks/b-copy.md"]);
+        assert_eq!(mixed.tasks.keys().copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(mixed.problems.len(), 1);
         assert!(mixed.problems.iter().any(|(path, why)| path == "tasks/notes.md" && why.contains("---")));
+
+        // Three claimants are still one entry.
+        let three = "---\ntask: 4\n---\n".to_string();
+        let found = index([("c.md".to_string(), three.clone()), ("a.md".to_string(), three.clone()), ("b.md".to_string(), three)]);
+        assert!(found.tasks.is_empty());
+        assert_eq!(found.claimed_twice[&4], ["a.md", "b.md", "c.md"]);
     }
 
     #[test]
