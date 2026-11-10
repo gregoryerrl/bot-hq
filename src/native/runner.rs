@@ -47,6 +47,14 @@
 //! there whatever the checkout holds; one that stopped in the checkout
 //! itself, or whose place is not known, waits until the checkout is free.
 //!
+//! **The list is given a moment to catch up.** For a short time after a
+//! session was started or woken ([`Waits::settle`]), a list that shows it
+//! with no process is not believed: the session keeps its place in the
+//! project, and is not woken a second time. A session that was seen to stop
+//! when it was told to is believed at once. How long Claude Code's list
+//! really lags is not measured. That time, like the locks above, is kept
+//! in memory by this runner: an app has one `Runner`, shared by all callers.
+//!
 //! **Only what is the run's own is acted on.** A session is the run's by its
 //! full id in Claude Code's list, with the short id the run recorded. A
 //! session that merely carries the run's name is never stopped or adopted,
@@ -119,11 +127,16 @@ pub struct Waits {
     pub listed: Duration,
     /// Between two looks at the list.
     pub poll: Duration,
+    /// For the list to show the process of a session that was just started
+    /// or woken. Until it has passed, a list that shows that session with
+    /// no process is not believed. How long Claude Code really takes is not
+    /// measured yet; this is a guess with room.
+    pub settle: Duration,
 }
 
 impl Default for Waits {
     fn default() -> Self {
-        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500) }
+        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500), settle: Duration::from_secs(15) }
     }
 }
 
@@ -268,11 +281,49 @@ pub struct Runner {
     waits: Waits,
     tasks: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     projects: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When each run's session was last started or woken by this runner:
+    /// see [`Waits::settle`].
+    activated: std::sync::Mutex<HashMap<i64, Instant>>,
 }
 
 impl Runner {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, checkouts: Checkouts, follow_ups: FollowUps, places: Places) -> Self {
-        Self { db, claude, checkouts, follow_ups, places, waits: Waits::default(), tasks: Default::default(), projects: Default::default() }
+        Self {
+            db,
+            claude,
+            checkouts,
+            follow_ups,
+            places,
+            waits: Waits::default(),
+            tasks: Default::default(),
+            projects: Default::default(),
+            activated: Default::default(),
+        }
+    }
+
+    /// The run's session was set going just now, or may have been.
+    fn set_going(&self, run: i64) {
+        self.activated.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(run, Instant::now());
+    }
+
+    /// The run's session was seen to stop after it was told to: what the
+    /// list shows of it is believed again at once.
+    fn seen_to_stop(&self, run: i64) {
+        self.activated.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&run);
+    }
+
+    /// Whether the run's session was set going so recently that the list may
+    /// not show its process yet.
+    fn just_set_going(&self, run: i64) -> bool {
+        let mut activated = self.activated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match activated.get(&run) {
+            Some(at) if at.elapsed() < self.waits.settle => true,
+            Some(_) => {
+                activated.remove(&run);
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn with_waits(mut self, waits: Waits) -> Self {
@@ -356,8 +407,10 @@ impl Runner {
     /// What else of the project holds a place right now, as the list shows
     /// it: how many sessions other than `except`'s are running, and the
     /// task, if any, whose session is in the checkout itself. A session
-    /// with no process, or gone, holds no place. One whose state or place
-    /// cannot be told counts as running, and as in the checkout.
+    /// with no process, or gone, holds no place; but one that was set going
+    /// a moment ago holds its place although the list shows no process yet.
+    /// One whose state or place cannot be told counts as running, and as in
+    /// the checkout.
     async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
         let mut others = Others { running: 0, in_checkout: None };
         for other in self.live_runs_in(name).await? {
@@ -365,7 +418,12 @@ impl Runner {
                 continue;
             }
             let sight = other.session.as_deref().map_or(Sight::Unknown, |session| registry::sight(Some(listed), session));
-            if matches!(sight, Sight::NoProcess | Sight::Gone) {
+            let holds_no_place = match sight {
+                Sight::Gone => true,
+                Sight::NoProcess => !self.just_set_going(other.id),
+                _ => false,
+            };
+            if holds_no_place {
                 continue;
             }
             others.running += 1;
@@ -568,6 +626,7 @@ impl Runner {
                     .await?;
                 let idle = matches!(read, Some(Reply::Backgrounded { waiting_for_prompt: true, .. }));
                 let text = if idle { format!("session {short} started with nothing to do: its brief did not reach it") } else { format!("session {short} started as {name}") };
+                self.set_going(run);
                 self.finish(op, Some(run), State::Succeeded, "started", text).await
             }
             [] => {
@@ -636,9 +695,16 @@ impl Runner {
         // A wake is an activation in the project, like a start: one at a
         // time, from this look at the list to the session's showing in it.
         let _activating = self.one_activation_in(&task.project).await;
-        // Exactly "no process", and nothing else, lets a session be woken.
+        // Exactly "no process", and nothing else, lets a session be woken;
+        // and not even that while the list may not have caught up with a
+        // start or a wake made a moment ago. Waking a session that is alive
+        // starts a copy of it.
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
+            Sight::NoProcess if self.just_set_going(run.id) => {
+                let text = "the session was started or woken a moment ago, and Claude Code's list may not show its process yet; the message waits";
+                return Ok(Report::nothing("just_set_going", text));
+            }
             Sight::NoProcess => {}
             Sight::Working | Sight::Idle | Sight::Waiting(_) => return Ok(Report::nothing("waits_for_the_turn_end", "the session is alive; the message goes at its next turn end")),
             Sight::Gone => return Ok(Report::nothing("session_gone", "Claude Code no longer lists the session")),
@@ -700,7 +766,14 @@ impl Runner {
             Some("uncertain") => "it was not sent twice; what becomes of it is yours to decide",
             _ => "its claim had changed meanwhile",
         };
-        match read_reply(reply) {
+        let read = read_reply(reply);
+        // A wake that was run may have set the session going, whatever it
+        // said afterwards. One that was never run, or that Claude Code
+        // refused before anything began, did not.
+        if reply.ran != Ran::NotStarted && !matches!(read, Reply::NotTrusted { .. }) {
+            self.set_going(run.id);
+        }
+        match read {
             Reply::Woke { short, .. } if run.short.as_deref() == Some(short.as_str()) => self.finish(op, Some(run.id), State::Succeeded, "woke", format!("session {short} was woken with {tag}")).await,
             Reply::Woke { short, .. } => {
                 sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(self.db.pool()).await?;
@@ -846,6 +919,7 @@ impl Runner {
                     let text = format!("session {short} was told to stop and still shows a process; nothing more was done");
                     return self.finish(op, Some(run.id), State::Failed, "still_running", text).await;
                 }
+                self.seen_to_stop(run.id);
             }
             Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
             Sight::Unknown => return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await,
@@ -879,6 +953,7 @@ impl Runner {
                 };
                 self.claude.stop(&short).await;
                 if self.shows_no_process(&session).await {
+                    self.seen_to_stop(run.id);
                     // Stopped by its user: it is not woken again for a waiting message until they say so.
                     self.set_hold(task_id, true).await?;
                     self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped; the task is on hold, so nothing is sent to it until you take the hold off")).await
@@ -1076,6 +1151,8 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Wake {
         Wakes,
+        /// It wakes the session, and the list goes on showing it with no process.
+        WakesAndTheListDoesNotShowItYet,
         /// It says it woke a session that is not the run's.
         SaysItWokeAnotherSession,
         /// The session was alive after all: Claude Code starts a copy.
@@ -1296,6 +1373,10 @@ mod tests {
                         self.show(session_id, None, Shown::Working, &at);
                         ok(format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", short(session_id)))
                     }
+                    Wake::WakesAndTheListDoesNotShowItYet => {
+                        self.taken.lock().unwrap().push(prompt.to_string());
+                        ok(format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", short(session_id)))
+                    }
                     Wake::SaysItWokeAnotherSession => ok("note: woke session 0badc0de with its saved options (--settings /x/settings.json)\n".to_string()),
                     Wake::StartsACopy | Wake::SaysItStartedACopyAndNoneIsListed => {
                         if how == Wake::StartsACopy {
@@ -1411,7 +1492,14 @@ mod tests {
     }
 
     impl World {
+        /// A world whose runner believes the list at once.
         async fn new() -> Self {
+            Self::settling(Duration::ZERO).await
+        }
+
+        /// A world whose runner gives the list `settle` to show the process
+        /// of a session that was just started or woken.
+        async fn settling(settle: Duration) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
             std::fs::create_dir_all(root.join("seed")).unwrap();
@@ -1433,7 +1521,7 @@ mod tests {
             let fake = Arc::new(Fake::new(db.clone()));
             let queue = FollowUps::new(db.clone());
             let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10) };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle };
             let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
             runner.register("pilot", &root.join("user")).await.unwrap();
             let mut world = Self { dir, db, fake, runner, queue, task: 0 };
@@ -2399,6 +2487,80 @@ mod tests {
         assert_eq!(w.fake.commands().iter().filter(|call| call.starts_with("resume")).count(), 1, "two sessions were woken into one place");
         let states: Vec<String> = sqlx::query_scalar("SELECT state FROM follow_ups ORDER BY state").fetch_all(w.db.pool()).await.unwrap();
         assert_eq!(states, ["claimed", "queued"]);
+    }
+
+    /// Advisory 74b2e5c5: Claude Code's list may go on showing a session that
+    /// was just started or woken with no process for a moment. For that
+    /// moment its "no process" is not believed: the session holds its place
+    /// in the project, and is not woken a second time.
+    #[tokio::test]
+    async fn a_session_just_set_going_holds_its_place_until_the_list_can_be_believed() {
+        let settle = Duration::from_millis(500);
+        let past = settle + Duration::from_millis(60);
+
+        // Started a moment ago, and the list shows it with no process, in the checkout itself.
+        let w = World::settling(settle).await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.calls.lock().unwrap().clear();
+        // It is not woken on that showing, and no other task is started into the checkout it may be in.
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "just_set_going"), "{report:?}");
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a session had just been started: {other:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+        // When the list has had its time, what it shows is believed: no process, so the session is woken.
+        tokio::time::sleep(past).await;
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "the list was still not believed when its moment had passed");
+
+        // Woken a moment ago, and the list still shows it with no process.
+        let w = World::settling(settle).await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.runner.activated.lock().unwrap().clear(); // as if the start were long ago
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.wakes.lock().unwrap().push_back(Wake::WakesAndTheListDoesNotShowItYet);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        // A second message does not wake it a second time: that would start a copy of a session that is alive.
+        let (_, report) = w.runner.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "just_set_going"), "{report:?}");
+        assert_eq!(w.fake.commands().iter().filter(|call| call.starts_with("resume")).count(), 1, "a session was woken twice");
+        // It keeps its place in the checkout, and in the project's count.
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a session had just been woken: {other:?}");
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "at_capacity"), "a session that had just been woken was not counted: {other:?}");
+        // Later the list is believed again: the session has stopped, and the other task is started.
+        tokio::time::sleep(past).await;
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // A wake that was never made, or that Claude Code refused, set nothing going: the next goes at once.
+        let w = World::settling(settle).await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.runner.activated.lock().unwrap().clear();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().extend([Wake::NeverRuns, Wake::NotTrusted]);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "wake_failed"), "{report:?}");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Failed, "needs_trust"), "a wake that was never made kept the next one back");
+        let (_, report) = w.runner.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "a wake Claude Code refused kept the next one back: {report:?}");
+
+        // A session that is seen to stop when it is told to is believed at once: deliver-now, a moment after the start.
+        let w = World::settling(settle).await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"), "a session that was seen to stop for a delivery was not woken at once");
+        // The same after a stop you asked for: once you take the hold off, a waiting message wakes the session at once.
+        let w = World::settling(settle).await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.runner.follow_up(w.task, "Read this when you are back.", Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "stopped"));
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "a session that was seen to stop at your word was not woken at once");
     }
 
     /// Advisory fa1fdd99: a run and its operation are written down together, or neither is.
