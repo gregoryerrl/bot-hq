@@ -683,8 +683,11 @@ impl Runner {
             Sender::Driver => "driver",
         };
         let op = self.begin(task_id, Some(run.id), "resume", by, json!({"tag": tag, "offer": claimed.offer})).await?;
-        // Every session listed before the wake: a copy is one that was not.
-        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone())).collect();
+        // Every session the list named before the wake, whether or not its
+        // entry could be read: a copy is one that was not there. (An entry
+        // that names no session cannot be beside this: no session is woken
+        // while the list holds one.)
+        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone()).chain(listed.garbled.iter().cloned())).collect();
         let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
         self.settle_wake(op, task_id, &run, &claimed, &reply, &before).await
     }
@@ -1146,6 +1149,8 @@ mod tests {
         copy_rows: Kept<Option<Vec<Value>>>,
         /// When set, the session the next such wake says its copy is of.
         copy_of: Kept<Option<&'static str>>,
+        /// When set, the whole list as it is once the next wake has been made.
+        list_after_wake: Kept<Option<Vec<Value>>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1180,6 +1185,7 @@ mod tests {
                 taken: Default::default(),
                 copy_rows: Default::default(),
                 copy_of: Default::default(),
+                list_after_wake: Default::default(),
             }
         }
 
@@ -1279,6 +1285,9 @@ mod tests {
         fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("resume {session_id} in {}: {prompt}", cwd.display()), true).await;
+                if let Some(rows) = self.list_after_wake.lock().unwrap().take() {
+                    *self.rows.lock().unwrap() = rows;
+                }
                 let how = self.wakes.lock().unwrap().pop_front().unwrap_or(Wake::Wakes);
                 match how {
                     Wake::Wakes => {
@@ -2018,6 +2027,21 @@ mod tests {
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
         assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session that was there before the wake was stopped as its copy");
+        assert_eq!(w.one::<Option<String>>("SELECT stopped_at FROM copies").await, None);
+
+        // Finding ae5a44d8: the same, when that earlier session's entry could not be read before the
+        // wake and can be read after it. The list named the session before the wake: it is not the copy.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.rows.lock().unwrap().push(json!({"sessionId": COPY, "pid": "not a number"}));
+        let mut after = w.fake.rows.lock().unwrap().clone();
+        after[1] = json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343, "cwd": w.path("user").display().to_string(),
+            "status": "busy", "state": "working", "startedAt": 1});
+        *w.fake.list_after_wake.lock().unwrap() = Some(after);
+        w.fake.wakes.lock().unwrap().push_back(Wake::SaysItStartedACopyAndNoneIsListed);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session the list named before the wake, in an entry that could not be read then, was stopped as the copy");
         assert_eq!(w.one::<Option<String>>("SELECT stopped_at FROM copies").await, None);
     }
 
