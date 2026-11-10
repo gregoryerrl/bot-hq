@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS runs (
     sight                TEXT NOT NULL DEFAULT 'unknown'
                          CHECK (sight IN ('working','idle','waiting','no_process','gone','unknown')),
     waiting_for          TEXT,
+    attached             INTEGER NOT NULL DEFAULT 0,
     last_line            TEXT,
     last_seen_at         TEXT,
     started_at           TEXT,
