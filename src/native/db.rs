@@ -150,6 +150,61 @@ pub(crate) fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How [`stamp_of`] reads an existing file.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The file alone: no lock is taken and nothing is created beside it.
+    FileOnly,
+    /// As a reader would see it, with what a journal beside it still holds.
+    /// The connection can write neither the database nor the journal; for a
+    /// write-ahead log SQLite may create its index file (`-shm`).
+    ThroughJournal,
+}
+
+/// The schema stamp of an existing file, read through a connection that
+/// cannot write to it.
+async fn stamp_of(path: &Path, look: Look) -> Result<i64> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(matches!(look, Look::FileOnly))
+        .connect()
+        .await
+        .with_context(|| format!("opening {} to read its schema version", path.display()))?;
+    let found = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut conn).await.with_context(|| {
+        let how = match look {
+            Look::FileOnly => "from the file alone",
+            Look::ThroughJournal => "through the journal beside it",
+        };
+        format!("reading the schema version of {} {how}", path.display())
+    });
+    conn.close().await.ok();
+    found
+}
+
+/// Whether a write-ahead log or a rollback journal sits beside `path`: changes
+/// a writer has not yet folded into the file itself.
+fn journal_beside(path: &Path) -> bool {
+    ["-wal", "-journal"].iter().any(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        Path::new(&name).exists()
+    })
+}
+
+/// A new file (0) and this build's schema pass; anything else was written by
+/// another build.
+fn refuse_unless_supported(found: i64) -> Result<()> {
+    if found == 0 || found == SCHEMA_VERSION {
+        return Ok(());
+    }
+    bail!(
+        "the native database is at schema {found}; this build reads schema {SCHEMA_VERSION}. \
+         It was written by another build and is left as it is."
+    )
+}
+
 #[derive(Clone)]
 pub struct NativeDb {
     pool: SqlitePool,
@@ -166,6 +221,16 @@ impl NativeDb {
     pub async fn open(path: &Path) -> Result<Self> {
         let dir = path.parent().context("the native database path has no directory")?;
         private_dir(dir)?;
+        // An existing file is judged through a connection that cannot write,
+        // before the one below can change its journal mode. With nothing
+        // beside it the file alone is the whole truth and is read untouched.
+        // With a journal beside it the file alone may be part way through a
+        // checkpoint, so it is read as a reader sees it.
+        let exists = path.try_exists().with_context(|| format!("looking for {}", path.display()))?;
+        if exists {
+            let look = if journal_beside(path) { Look::ThroughJournal } else { Look::FileOnly };
+            refuse_unless_supported(stamp_of(path, look).await?)?;
+        }
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -203,15 +268,15 @@ impl NativeDb {
         if found == SCHEMA_VERSION {
             return Ok(Self { pool });
         }
-        if found != 0 {
+        // `open` has already judged an existing file; this second look covers
+        // an in-memory database and a file that changed in between.
+        if let Err(refusal) = refuse_unless_supported(found) {
             pool.close().await;
-            bail!(
-                "the native database is at schema {found}; this build reads schema {SCHEMA_VERSION}. \
-                 It was written by another build and is left untouched."
-            );
+            return Err(refusal);
         }
-        // The stamp is written with the tables, so a stamped file is whole and
-        // an unstamped one (a crash part way) is simply finished here.
+        // The stamp is written with the tables, so a stamped file is whole. An
+        // unstamped file that already has some of them is not a state this
+        // code leaves behind; if one turns up it is simply finished here.
         let mut tx = pool.begin().await.context("starting the native schema")?;
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.context("creating the native schema")?;
         sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
@@ -226,8 +291,24 @@ impl NativeDb {
         &self.pool
     }
 
-    /// Close every connection, so the file can be reopened or removed.
+    /// Close every connection, one after the other, so the last one folds the
+    /// write-ahead log into the file and removes it.
+    ///
+    /// `Pool::close` alone does not do this (sqlx 0.8.6, measured here): a
+    /// connection on its way back to the pool when the close starts can be
+    /// left open in the idle queue. Taking every connection first leaves none
+    /// on its way.
     pub async fn close(&self) {
+        let mut held = Vec::new();
+        for _ in 0..self.pool.options().get_max_connections() {
+            match self.pool.acquire().await {
+                Ok(conn) => held.push(conn),
+                Err(_) => break,
+            }
+        }
+        for conn in held {
+            let _ = conn.close().await;
+        }
         self.pool.close().await;
     }
 }
@@ -312,7 +393,8 @@ mod tests {
         let path = NativeDb::file_under(dir.path());
         let db = NativeDb::open(&path).await.unwrap();
         let whole = schema_text(&db).await;
-        // As after a crash between the first table and the stamp.
+        // Not a state this code leaves (tables and stamp share one
+        // transaction); made by hand to prove the fallback.
         sqlx::query("DROP TABLE driver_requests").execute(db.pool()).await.unwrap();
         sqlx::query("PRAGMA user_version = 0").execute(db.pool()).await.unwrap();
         db.close().await;
@@ -345,6 +427,113 @@ mod tests {
         raw.close().await;
     }
 
+    /// A database some other build made: one table with a row, stamped `stamp`,
+    /// in the given journal mode, closed cleanly.
+    async fn foreign_file(path: &Path, mode: SqliteJournalMode, stamp: i64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(mode))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE theirs (x INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO theirs VALUES (1)").execute(&pool).await.unwrap();
+        sqlx::query(&format!("PRAGMA user_version = {stamp}")).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_is_left_byte_for_byte() {
+        // Header bytes 18 and 19 are the file format versions: 1 for a
+        // rollback journal, 2 for WAL. A refusal must not turn one into the other.
+        for (mode, format) in [(SqliteJournalMode::Delete, 1u8), (SqliteJournalMode::Wal, 2u8)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = NativeDb::file_under(dir.path());
+            foreign_file(&path, mode, 2).await;
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(&before[18..20], &[format, format], "{mode:?}: the fixture is not in that journal mode");
+            let beside = names_in(path.parent().unwrap());
+            assert_eq!(beside, ["native.db"], "{mode:?}: the fixture was not closed cleanly");
+
+            let refused = NativeDb::open(&path).await.err().expect("a file stamped 2 must be refused");
+            assert!(format!("{refused:#}").contains("schema 2"), "{mode:?}: {refused:#}");
+
+            assert!(std::fs::read(&path).unwrap() == before, "{mode:?}: the refused file's bytes changed");
+            assert_eq!(names_in(path.parent().unwrap()), beside, "{mode:?}: files appeared beside the refused file");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_with_a_log_beside_it_is_read_through_the_log_and_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Another build's database, still open: its table, its row and its
+        // stamp are in the write-ahead log and not yet in the file.
+        let theirs = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new().filename(&path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE theirs (x INTEGER)").execute(&theirs).await.unwrap();
+        sqlx::query("INSERT INTO theirs VALUES (1)").execute(&theirs).await.unwrap();
+        sqlx::query("PRAGMA user_version = 2").execute(&theirs).await.unwrap();
+
+        let log = path.with_file_name("native.db-wal");
+        let file_before = std::fs::read(&path).unwrap();
+        let log_before = std::fs::read(&log).unwrap();
+        assert!(!log_before.is_empty(), "the fixture has nothing in its log");
+        // Header bytes 60..64 are the stamp. The file alone still says 0: only
+        // a reader that honours the log sees 2.
+        assert_eq!(&file_before[60..64], &[0, 0, 0, 0]);
+
+        let refused = NativeDb::open(&path).await.err().expect("a file stamped 2 in its log must be refused");
+        assert!(format!("{refused:#}").contains("schema 2"), "{refused:#}");
+        assert!(std::fs::read(&path).unwrap() == file_before, "the refused file was written");
+        assert!(std::fs::read(&log).unwrap() == log_before, "the refused file's log was written");
+
+        // Its owner still finds what it wrote.
+        let row: i64 = sqlx::query_scalar("SELECT x FROM theirs").fetch_one(&theirs).await.unwrap();
+        let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&theirs).await.unwrap();
+        assert_eq!((row, stamp), (1, 2));
+        theirs.close().await;
+    }
+
+    #[tokio::test]
+    async fn close_leaves_one_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        let db = NativeDb::open(&path).await.unwrap();
+        task(&db, "pilot", 1, "idea").await.unwrap();
+        db.close().await;
+
+        assert_eq!(db.pool().size(), 0, "a connection outlived close");
+        assert_eq!(names_in(path.parent().unwrap()), ["native.db"], "the log was not folded into the file");
+        // The file alone now holds everything: read with the log ignored.
+        assert_eq!(stamp_of(&path, Look::FileOnly).await.unwrap(), SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_a_database_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let junk = b"this is not a database, and it is somebody's file".repeat(40);
+        std::fs::write(&path, &junk).unwrap();
+
+        assert!(NativeDb::open(&path).await.is_err(), "junk was opened as a database");
+        assert!(std::fs::read(&path).unwrap() == junk, "the file was rewritten");
+    }
+
     #[tokio::test]
     async fn the_stamp_is_undone_with_its_transaction() {
         // `prepare` relies on this: a stamped file has every table.
@@ -364,6 +553,16 @@ mod tests {
         let db = NativeDb::open(&path).await.unwrap();
         let mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        db.close().await;
+
+        // A directory that was already there, open to others, is closed too.
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        let native = path.parent().unwrap();
+        std::fs::create_dir_all(native).unwrap();
+        std::fs::set_permissions(native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = NativeDb::open(&path).await.unwrap();
+        assert_eq!(std::fs::metadata(native).unwrap().permissions().mode() & 0o777, 0o700);
         db.close().await;
     }
 
