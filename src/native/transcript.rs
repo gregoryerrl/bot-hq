@@ -37,6 +37,15 @@
 //! it again: the path the turn-end hook was last given first, then where it
 //! was last read, then a search by the session's id.
 //!
+//! **Reading on rests on evidence, not proof.** A look reads from where the
+//! last one stopped when the file found is, as far as can be told cheaply,
+//! the one that was being read: the same file (on Unix), beginning the same,
+//! and unchanged in the last stretch before the place the reading stopped.
+//! Otherwise it is read from its start. A change made
+//! in place, without changing the length, further back than that stretch is
+//! not noticed by a look. So nothing is concluded from a receipt's absence
+//! without [`receipt_in_whole_file`], which reads the file from its start.
+//!
 //! The row shapes are those recorded from Claude Code 2.1.322.
 
 use std::borrow::Cow;
@@ -67,6 +76,10 @@ const LOOK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How much of a file's beginning is kept to know the file again.
 const HEAD_BYTES: usize = 256;
+
+/// How much of what was read, just before the place the reading stopped, is
+/// checked again at the next look.
+const SEEN_BYTES: usize = 256 * 1024;
 
 /// How a follow-up entered the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,15 +465,55 @@ pub enum Look {
     Unreadable(String),
 }
 
-/// Where the reading stands.
+/// Which file it is, where the system can say: a file moved is still the
+/// same file, a new file put in its place is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileId {
+    fn of(found: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self { device: found.dev(), inode: found.ino() }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = found;
+            Self {}
+        }
+    }
+}
+
+/// Where the reading stands, and what the file looked like there.
 #[derive(Debug, Clone)]
 struct Place {
     path: PathBuf,
-    /// How the file began when it was last read. A file that begins the same
-    /// and is at least as long is the same transcript, moved or not.
+    file: FileId,
+    /// How the file began.
     head: Vec<u8>,
+    /// A digest of the last stretch read, up to `offset`.
+    seen: [u8; 32],
     /// The end of the last whole line read.
     offset: u64,
+}
+
+/// A digest of the up to [`SEEN_BYTES`] of `file` that end at `offset`.
+fn seen_before(mut file: &std::fs::File, offset: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::Digest;
+    let from = offset.saturating_sub(SEEN_BYTES as u64);
+    file.seek(SeekFrom::Start(from))?;
+    let mut stretch = Vec::with_capacity((offset - from) as usize);
+    file.take(offset - from).read_to_end(&mut stretch)?;
+    let mut digest = sha2::Sha256::new();
+    digest.update((stretch.len() as u64).to_le_bytes());
+    digest.update(&stretch);
+    Ok(digest.finalize().into())
 }
 
 /// The next line of a transcript.
@@ -496,7 +549,7 @@ fn next_line(reader: &mut impl BufRead, longest: usize) -> std::io::Result<Next>
 }
 
 /// The first bytes of `file`.
-fn head_of(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+fn head_of(mut file: &std::fs::File) -> std::io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0))?;
     let mut head = Vec::with_capacity(HEAD_BYTES);
     file.take(HEAD_BYTES as u64).read_to_end(&mut head)?;
@@ -509,11 +562,50 @@ pub struct Follow {
     session_id: String,
     place: Option<Place>,
     facts: Facts,
+    started_over: u64,
+}
+
+/// What a read of a whole transcript, from its start, says of one receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InWhole {
+    Found,
+    Absent,
+    /// No transcript of the session was found.
+    Missing,
+    /// It could not be read to its end. Why, without its contents.
+    Unreadable(String),
+}
+
+/// Read the transcript of `session_id` from its start to its end, now, and
+/// say whether it holds the receipt of `tag`.
+///
+/// A receipt's ABSENCE is concluded from this and not from a [`Follow`]: a
+/// look reads on from where it stood and takes the earlier part as read.
+pub fn receipt_in_whole_file(projects_dir: &Path, session_id: &str, hint: Option<&Path>, tag: &str, route: Route, claimed_at: &str) -> InWhole {
+    let mut whole = Follow::new(session_id);
+    // Each look takes a bounded part. A file that changes under the reading
+    // makes it begin again; one that never stops doing so is not read.
+    for _ in 0..10_000 {
+        match whole.look(projects_dir, hint) {
+            Look::Read { caught_up: false } => {}
+            Look::Read { caught_up: true } if whole.facts.receipt(tag, route, claimed_at) => return InWhole::Found,
+            Look::Read { caught_up: true } => return InWhole::Absent,
+            Look::Missing => return InWhole::Missing,
+            Look::Unreadable(why) => return InWhole::Unreadable(why),
+        }
+    }
+    InWhole::Unreadable("it kept changing while it was read".to_string())
 }
 
 impl Follow {
     pub fn new(session_id: &str) -> Self {
-        Self { session_id: session_id.to_string(), place: None, facts: Facts::default() }
+        Self { session_id: session_id.to_string(), place: None, facts: Facts::default(), started_over: 0 }
+    }
+
+    /// How many times the reading began again at the file's start because
+    /// the file was not, or could not be shown to be, the one being read.
+    pub fn started_over(&self) -> u64 {
+        self.started_over
     }
 
     /// What has been read so far.
@@ -550,21 +642,33 @@ impl Follow {
     }
 
     /// Read `path` on from where the reading stands, or from its start when
-    /// it is not the file that was being read. Returns whether the end of
-    /// what is written was reached.
+    /// it cannot be shown to be the file that was being read. Returns whether
+    /// the end of what is written was reached.
     fn read_on(&mut self, path: PathBuf, longest_row: usize, look_bytes: u64) -> std::io::Result<bool> {
-        let mut file = std::fs::File::open(&path)?;
-        let length = file.metadata()?.len();
-        let head = head_of(&mut file)?;
+        let file = std::fs::File::open(&path)?;
+        let found = file.metadata()?;
+        let (id, head) = (FileId::of(&found), head_of(&file)?);
+        let read_before = match &self.place {
+            // Each of these is cheap, and none alone says much. (A file
+            // shorter than the place fails the last: its stretch is shorter.)
+            Some(place) => place.file == id && head.starts_with(&place.head) && seen_before(&file, place.offset)? == place.seen,
+            None => false,
+        };
         let began = match &self.place {
-            Some(place) if head.starts_with(&place.head) && length >= place.offset => place.offset,
-            _ => {
+            Some(place) if read_before => place.offset,
+            Some(_) => {
+                self.started_over += 1;
+                self.facts = Facts::default();
+                0
+            }
+            // The first look, or the one after a look that could not keep its place.
+            None => {
                 self.facts = Facts::default();
                 0
             }
         };
-        file.seek(SeekFrom::Start(began))?;
-        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        (&file).seek(SeekFrom::Start(began))?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, &file);
         let mut offset = began;
         let read = loop {
             if offset - began >= look_bytes {
@@ -584,7 +688,9 @@ impl Follow {
             }
         };
         // Whatever was read stays read, also when the reading then failed.
-        self.place = Some(Place { path, head, offset });
+        // Without a digest of it, the next look cannot know it again, and
+        // begins anew.
+        self.place = seen_before(&file, offset).ok().map(|seen| Place { path, file: id, head, seen, offset });
         read
     }
 }
@@ -935,6 +1041,107 @@ mod tests {
         let facts = read(&lines);
         assert!(facts.receipt(TAG, Route::TurnEnd, "2026-11-10T08:45:54.000Z"), "a bad line hid the rows after it");
         assert_eq!((facts.rows(), facts.unread()), (1, 5));
+    }
+
+    /// Advisory be5d786c: a file that begins the same is not thereby the
+    /// same file, read on.
+    #[test]
+    fn a_transcript_rewritten_behind_the_reading_is_read_from_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let file = project(&projects, "-work-repo").join(format!("{SESSION}.jsonl"));
+        let reason = block_reason(&follow_up(TAG));
+        let claimed = "2026-11-10T08:45:00.000Z";
+        let first = said_row(SESSION, "2026-11-10T08:44:00.000Z", &"The plan, at length. ".repeat(40));
+        let second = said_row(SESSION, "2026-11-10T08:44:30.000Z", "Working on it.");
+        let last = said_row(SESSION, "2026-11-10T08:46:00.000Z", "All done.");
+        let receipt = feedback_row(SESSION, "2026-11-10T08:45:54.084Z", &reason);
+
+        // Longer, beginning the same, with a row put in before the place the reading had reached.
+        write(&file, &[first.clone(), second.clone(), last.clone()]);
+        let mut follow = Follow::new(SESSION);
+        follow.look(&projects, None);
+        assert_eq!((follow.facts().rows(), follow.started_over()), (3, 0));
+        write(&file, &[first.clone(), receipt.clone(), second.clone(), last.clone()]);
+        assert_eq!(follow.look(&projects, None), Look::Read { caught_up: true });
+        assert_eq!((follow.facts().rows(), follow.facts().unread(), follow.started_over()), (4, 0, 1));
+        assert!(follow.facts().receipt(TAG, Route::TurnEnd, claimed), "a row put in behind the reading was never read");
+
+        // The same length and the same beginning, with the last row changed in place.
+        let changed = said_row(SESSION, "2026-11-10T08:46:00.000Z", "All gone.");
+        assert_eq!(changed.len(), last.len());
+        write(&file, &[first.clone(), receipt.clone(), second.clone(), changed]);
+        follow.look(&projects, None);
+        assert_eq!((follow.facts().last_said(), follow.started_over()), (Some("All gone."), 2), "a change in place just behind the reading was not noticed");
+
+        // Adding to the file is not rewriting it: the reading goes on.
+        add(&file, &format!("{}\n", turn_end_row(SESSION, "2026-11-10T08:47:00.000Z")));
+        follow.look(&projects, None);
+        assert_eq!((follow.facts().rows(), follow.started_over()), (5, 2));
+        follow.look(&projects, None);
+        assert_eq!((follow.facts().rows(), follow.started_over()), (5, 2), "a look with nothing new began again");
+    }
+
+    /// The same advisory, and its limit: a look takes what it has read as
+    /// read. A change made in place, far behind the reading and without
+    /// changing the length, is not noticed by a look. A read of the whole
+    /// file is what says a receipt is absent.
+    #[test]
+    fn a_change_far_behind_the_reading_is_settled_by_reading_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let file = project(&projects, "-work-repo").join(format!("{SESSION}.jsonl"));
+        let reason = block_reason(&follow_up(TAG));
+        let claimed = "2026-11-10T08:45:00.000Z";
+        let first = said_row(SESSION, "2026-11-10T08:44:00.000Z", &"The plan, at length. ".repeat(40));
+        let receipt = feedback_row(SESSION, "2026-11-10T08:45:54.084Z", &reason);
+        // A row exactly as long as the receipt, to be replaced by it in place.
+        let empty = said_row(SESSION, "2026-11-10T08:44:30.000Z", "");
+        let plain = said_row(SESSION, "2026-11-10T08:44:30.000Z", &"x".repeat(receipt.len() - empty.len()));
+        assert_eq!(plain.len(), receipt.len());
+        // More after it than a look checks again.
+        let filler = said_row(SESSION, "2026-11-10T08:46:00.000Z", &"Step done. ".repeat(400));
+        let after: Vec<String> = std::iter::repeat_n(filler, SEEN_BYTES / 4000 + 8).collect();
+        assert!(after.iter().map(String::len).sum::<usize>() > SEEN_BYTES);
+        let before = [vec![first.clone(), plain], after.clone()].concat();
+        let rewritten = [vec![first, receipt], after].concat();
+
+        write(&file, &before);
+        let mut follow = Follow::new(SESSION);
+        assert_eq!(follow.look(&projects, None), Look::Read { caught_up: true });
+        assert_eq!(receipt_in_whole_file(&projects, SESSION, None, TAG, Route::TurnEnd, claimed), InWhole::Absent);
+
+        // Rewritten in place: same file, same length, same beginning, same end.
+        write(&file, &rewritten);
+        assert_eq!(receipt_in_whole_file(&projects, SESSION, None, TAG, Route::TurnEnd, claimed), InWhole::Found);
+        assert_eq!(receipt_in_whole_file(&projects, SESSION, None, "fu-ffffffffffff", Route::TurnEnd, claimed), InWhole::Absent);
+        assert_eq!(receipt_in_whole_file(&projects, SESSION, None, TAG, Route::Resume, claimed), InWhole::Absent);
+        assert_eq!(receipt_in_whole_file(&projects, OTHER, None, TAG, Route::TurnEnd, claimed), InWhole::Missing);
+        // The limit, said in a test: the look that reads on does not see it.
+        assert_eq!(follow.look(&projects, None), Look::Read { caught_up: true });
+        assert_eq!((follow.started_over(), follow.facts().receipt(TAG, Route::TurnEnd, claimed)), (0, false));
+        // A change to the file's beginning, as far back as can be, it does see.
+        let mut bytes = std::fs::read(&file).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"plan").unwrap();
+        bytes[at..at + 4].copy_from_slice(b"PLAN");
+        assert!(at < HEAD_BYTES && bytes.len() > SEEN_BYTES + HEAD_BYTES);
+        std::fs::write(&file, bytes).unwrap();
+        follow.look(&projects, None);
+        assert_eq!((follow.started_over(), follow.facts().receipt(TAG, Route::TurnEnd, claimed)), (1, true));
+
+        #[cfg(unix)]
+        {
+            // Rewritten as careful tools do it, a new file moved into place: that a look does see.
+            let beside = file.with_extension("writing");
+            write(&beside, &before);
+            std::fs::rename(&beside, &file).unwrap();
+            let mut follow = Follow::new(SESSION);
+            follow.look(&projects, None);
+            write(&beside, &rewritten);
+            std::fs::rename(&beside, &file).unwrap();
+            follow.look(&projects, None);
+            assert_eq!((follow.started_over(), follow.facts().receipt(TAG, Route::TurnEnd, claimed)), (1, true));
+        }
     }
 
     /// The folder Claude Code keeps a project's transcripts in.
