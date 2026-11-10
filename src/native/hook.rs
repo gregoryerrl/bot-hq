@@ -95,16 +95,21 @@ pub struct Report {
     pub outcome: Outcome,
 }
 
+/// How a follow-up's mark opens. The whole mark is this, the message's tag,
+/// ` from `, who it is from, and `]`. The transcript reader looks for it in
+/// Claude Code's own record, so a follow-up's text may not hold one.
+pub const MARK_OPENS: &str = "[follow-up ";
+
 /// The reason a task is given for carrying on: the follow-up, marked with its
 /// tag and with who it is from. Never worded as something the user typed into
-/// the task.
+/// the task. A wake's prompt is this same text.
 pub fn block_reason(follow_up: &FollowUp) -> String {
     // Read by the task, to whom "you" would be itself.
     let from = match follow_up.from {
         Sender::Driver => "the Driver",
         Sender::User => "the user, through bot-hq",
     };
-    format!("[follow-up {} from {from}] {}", follow_up.tag, follow_up.text)
+    format!("{MARK_OPENS}{} from {from}] {}", follow_up.tag, follow_up.text)
 }
 
 /// What `run` was asked to do.

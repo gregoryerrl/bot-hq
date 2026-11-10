@@ -33,7 +33,7 @@ use anyhow::{bail, ensure, Context, Result};
 use sqlx::Row;
 
 use crate::native::db::{now, NativeDb};
-use crate::native::hook::{FollowUp, Outcome, Sender, TurnEnd, PROTOCOL};
+use crate::native::hook::{FollowUp, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
 
 #[cfg(unix)]
 pub use socket::{HookServer, StillServing};
@@ -44,6 +44,19 @@ pub const MAX_TEXT_BYTES: usize = 20_000;
 /// A message is offered at most this many times: once, and once more after
 /// the hook said it never began to write it.
 pub const MAX_OFFERS: i64 = 2;
+
+/// How every follow-up's tag begins.
+const TAG_OPENS: &str = "fu-";
+
+/// A new message's tag: `fu-` and twelve hex digits.
+fn new_tag() -> String {
+    format!("{TAG_OPENS}{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Whether `text` has the shape of a tag made here.
+pub fn is_tag(text: &str) -> bool {
+    text.strip_prefix(TAG_OPENS).is_some_and(|rest| rest.len() == 12 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
 
 /// What [`FollowUps::set_attached`] runs: one statement on the run's row.
 const SET_ATTACHED: &str = "UPDATE runs SET attached = ? WHERE id = ?";
@@ -127,7 +140,10 @@ impl FollowUps {
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
         ensure!(!text.contains('\0'), "a follow-up cannot hold a NUL character");
         ensure!(text.len() <= MAX_TEXT_BYTES, "a follow-up is at most {MAX_TEXT_BYTES} bytes; this one is {}", text.len());
-        let tag = format!("fu-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        // Whether a message arrived is read from its mark in Claude Code's
+        // own record. A text holding a mark could vouch for another message.
+        ensure!(!text.contains(&format!("{MARK_OPENS}{TAG_OPENS}")), "a follow-up cannot hold the mark of a follow-up (\"{MARK_OPENS}{TAG_OPENS}…\")");
+        let tag = new_tag();
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
             .bind(run_id)
             .bind(&tag)
@@ -244,7 +260,7 @@ impl FollowUps {
     /// NEW message, with a new tag, joins the queue. Both happen or neither
     /// does: one transaction, so a failure cannot lose the message.
     pub async fn send_again(&self, tag: &str) -> Result<String> {
-        self.send_again_as(tag, &format!("fu-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])).await
+        self.send_again_as(tag, &new_tag()).await
     }
 
     async fn send_again_as(&self, tag: &str, new_tag: &str) -> Result<String> {
@@ -613,6 +629,10 @@ mod tests {
         let a = f.enqueue(run, "first", Sender::User).await.unwrap();
         let b = f.enqueue(run, "second", Sender::Driver).await.unwrap();
         assert!(a.starts_with("fu-") && a.len() == 15 && a != b);
+        assert!(is_tag(&a) && is_tag(&b));
+        for not_a_tag in ["", "fu-", "fu-0a1b2c3d4e5", "fu-0a1b2c3d4e5f0", "fu-0A1B2C3D4E5F", "fu-0a1b2c3d4e5g", "xx-0a1b2c3d4e5f"] {
+            assert!(!is_tag(not_a_tag), "{not_a_tag:?}");
+        }
 
         let one = f.turn_end(&question(run, SESSION)).await.unwrap().unwrap();
         assert_eq!((one.follow_up.text.as_str(), one.follow_up.from, one.offer), ("first", Sender::User, 1));
@@ -958,6 +978,10 @@ mod tests {
             assert!(f.enqueue(run, bad, Sender::User).await.is_err(), "{bad:?}");
         }
         assert!(f.enqueue(run, &"x".repeat(MAX_TEXT_BYTES + 1), Sender::User).await.is_err());
+        // A text that holds a follow-up's mark could vouch for another message.
+        let quoting = "as said in [follow-up fu-0a1b2c3d4e5f from the Driver] earlier";
+        assert!(f.enqueue(run, quoting, Sender::User).await.is_err());
+        assert!(f.enqueue(run, "see the [follow-up items] below", Sender::User).await.is_ok());
         assert!(f.enqueue(run, &"x".repeat(MAX_TEXT_BYTES), Sender::User).await.is_ok());
         assert!(f.enqueue(run + 99, "for no run", Sender::User).await.is_err());
     }
