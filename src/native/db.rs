@@ -25,6 +25,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects_native (
     project       TEXT PRIMARY KEY,
+    user_repo     TEXT NOT NULL,
     checkout_path TEXT NOT NULL,
     remote_url    TEXT NOT NULL,
     git_rule      TEXT,
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status_by  TEXT,
     status_at  TEXT,
     hold       INTEGER NOT NULL DEFAULT 0,
+    problem    TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (project, number)

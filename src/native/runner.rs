@@ -1,0 +1,1980 @@
+//! The runner: every `claude` command that starts, wakes, stops or removes a
+//! task's session goes through here.
+//!
+//! **One operation on a task at a time, each written down before it runs**
+//! (`ops`). A command whose outcome is not known is never repeated on a
+//! guess: the operation is recorded as unknown, and [`Runner::reconcile`]
+//! settles it later by looking at Claude Code's own list of sessions.
+//!
+//! **A session is woken only when that list shows exactly "no process".**
+//! Waking a session that is alive starts a copy of it. Anything else the
+//! list shows, or a list that cannot be read, leaves a follow-up waiting for
+//! the session's next turn end.
+//!
+//! **A follow-up is claimed before the wake that carries it**, and the wake's
+//! prompt is the same marked text the turn-end hook would have printed, so
+//! Claude Code's own record of the prompt is its receipt. A wake that
+//! provably did not begin sends the message back to the queue, once. One
+//! whose outcome is not known leaves the claim standing.
+//!
+//! **Only the user stops a session, removes one, or has a message delivered
+//! now.** The Driver's requests for these are refused here, in code, and
+//! written down.
+//!
+//! **A start waits for a checkout that is clean, current, and not sat in.**
+//! A new session begins in the project's native checkout and is expected to
+//! move to a worktree of its own. Until Claude Code's list shows that it
+//! has, no other task is started there; and a start is made only from a
+//! checkout that could be brought to the remote's commit. The commit the
+//! checkout then has is what the run records.
+//!
+//! **Only what is the run's own is acted on.** A session is the run's by its
+//! full id in Claude Code's list, with the short id the run recorded. A
+//! session that merely carries the run's name is never stopped or adopted,
+//! with one exception that has to exist: a start whose reply was lost is
+//! found again by the name bot-hq gave it, which no other session can have.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use serde_json::json;
+use sqlx::Row;
+
+use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
+use crate::native::claude_cli::{read_reply, ClaudeCli, CliReply, Ran, Reply};
+use crate::native::db::{now, NativeDb};
+use crate::native::followups::{Claimed, FollowUps, Route};
+use crate::native::hook::{block_reason, Sender};
+use crate::native::launch;
+use crate::native::registry::{self, Registry, Sight};
+
+/// Who asked for an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    User,
+    Driver,
+}
+
+impl Actor {
+    fn word(self) -> &'static str {
+        match self {
+            Actor::User => "user",
+            Actor::Driver => "driver",
+        }
+    }
+
+    fn sender(self) -> Sender {
+        match self {
+            Actor::User => Sender::User,
+            Actor::Driver => Sender::Driver,
+        }
+    }
+}
+
+/// Where the runner's files are.
+#[derive(Debug, Clone)]
+pub struct Places {
+    /// `<data>/.local/native`: checkouts and runs live under it.
+    pub native_dir: PathBuf,
+    /// The bot-hq program, for the turn-end hook's command.
+    pub exe: PathBuf,
+    /// The turn-end hook's socket.
+    pub socket: PathBuf,
+}
+
+impl Places {
+    fn runs_dir(&self) -> PathBuf {
+        self.native_dir.join("runs")
+    }
+}
+
+/// How long the runner waits for what it has to see for itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Waits {
+    /// For a session that was told to stop to show no process.
+    pub stopped: Duration,
+    /// For a session that was started to appear in the list.
+    pub listed: Duration,
+    /// Between two looks at the list.
+    pub poll: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500) }
+    }
+}
+
+/// How an operation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// It did what was asked.
+    Succeeded,
+    /// It did not, and left nothing half done. It can be asked for again.
+    Failed,
+    /// What became of it is not known. It is not repeated;
+    /// [`Runner::reconcile`] looks again.
+    Unknown,
+    /// There was nothing to do, and nothing was written down.
+    Nothing,
+}
+
+/// What an operation did, for whoever asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The operation's row, when one was written.
+    pub op: Option<i64>,
+    pub run: Option<i64>,
+    pub state: State,
+    /// One fixed word for the outcome.
+    pub code: &'static str,
+    /// The outcome in words, for the user.
+    pub text: String,
+}
+
+impl Report {
+    fn nothing(code: &'static str, text: impl Into<String>) -> Self {
+        Self { op: None, run: None, state: State::Nothing, code, text: text.into() }
+    }
+}
+
+struct Task {
+    id: i64,
+    project: String,
+    number: i64,
+    status: String,
+    hold: bool,
+    problem: Option<String>,
+}
+
+struct Project {
+    user_repo: PathBuf,
+    checkout_path: PathBuf,
+    max_running: i64,
+}
+
+#[derive(Debug, Clone)]
+struct Run {
+    id: i64,
+    name: String,
+    session: Option<String>,
+    short: Option<String>,
+    attached: bool,
+    task_number: i64,
+}
+
+/// The name bot-hq gives a run's session: which project, task and run it is,
+/// and four digits no other run has.
+fn name_for(project: &str, number: i64, nth: i64) -> String {
+    let mut slug = String::new();
+    for c in project.chars().map(|c| c.to_ascii_lowercase()) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(40);
+    let slug = slug.trim_end_matches('-');
+    let slug = if slug.is_empty() { "p" } else { slug };
+    format!("bhq-{slug}-t{number}-r{nth}-{}", &uuid::Uuid::new_v4().simple().to_string()[..4])
+}
+
+/// Whether two paths are one place.
+fn same_place(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// What a command said, short enough to show.
+fn said(reply: &CliReply) -> String {
+    let text = format!("{}\n{}", reply.stderr.trim(), reply.stdout.trim());
+    let text = text.trim();
+    let mut end = text.len().min(1000);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// The background sessions the list shows under `name`.
+fn background_named<'a>(listed: &'a Registry, name: &str) -> Vec<&'a registry::AgentRow> {
+    registry::named(listed, name).into_iter().filter(|row| row.kind.as_deref() == Some("background")).collect()
+}
+
+/// The short id to act on: the run's own session's, as the list shows it now
+/// and as the run recorded it.
+fn own_short(listed: &Registry, run: &Run) -> Option<String> {
+    let session = run.session.as_deref()?;
+    let short = registry::row_of(listed, session)?.id.as_deref()?;
+    (run.short.as_deref() == Some(short) && session.starts_with(short)).then(|| short.to_string())
+}
+
+pub struct Runner {
+    db: NativeDb,
+    claude: Arc<dyn ClaudeCli>,
+    checkouts: Checkouts,
+    follow_ups: FollowUps,
+    places: Places,
+    waits: Waits,
+    tasks: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    projects: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Runner {
+    pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, checkouts: Checkouts, follow_ups: FollowUps, places: Places) -> Self {
+        Self { db, claude, checkouts, follow_ups, places, waits: Waits::default(), tasks: Default::default(), projects: Default::default() }
+    }
+
+    pub fn with_waits(mut self, waits: Waits) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    /// Wait to be the one operation on `task_id`.
+    async fn one_at_a_time(&self, task_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(task_id).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Wait to be the one start in `project`, from the look at its checkout
+    /// to the new session's listing.
+    async fn one_start_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.projects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(project.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Claude Code's list of sessions, or `None` when it cannot be read.
+    async fn listed(&self) -> Option<Registry> {
+        registry::read(&self.claude.agents().await)
+    }
+
+    async fn task(&self, task_id: i64) -> Result<Task> {
+        let row = sqlx::query("SELECT id, project, number, status, hold, problem FROM tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .with_context(|| format!("there is no task {task_id}"))?;
+        Ok(Task {
+            id: row.try_get("id")?,
+            project: row.try_get("project")?,
+            number: row.try_get("number")?,
+            status: row.try_get("status")?,
+            hold: row.try_get::<i64, _>("hold")? != 0,
+            problem: row.try_get("problem")?,
+        })
+    }
+
+    async fn project(&self, project: &str) -> Result<Option<Project>> {
+        let row = sqlx::query("SELECT user_repo, checkout_path, max_running FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Project {
+            user_repo: PathBuf::from(row.try_get::<String, _>("user_repo")?),
+            checkout_path: PathBuf::from(row.try_get::<String, _>("checkout_path")?),
+            max_running: row.try_get("max_running")?,
+        }))
+    }
+
+    fn run_of(row: &sqlx::sqlite::SqliteRow) -> Result<Run> {
+        Ok(Run {
+            id: row.try_get("id")?,
+            name: row.try_get("name_tag")?,
+            session: row.try_get("claude_session_id")?,
+            short: row.try_get("short_id")?,
+            attached: row.try_get::<i64, _>("attached")? != 0,
+            task_number: row.try_get("number")?,
+        })
+    }
+
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, t.number FROM runs r JOIN tasks t ON t.id = r.task_id";
+
+    /// The task's run that has not ended, if it has one.
+    async fn live_run(&self, task_id: i64) -> Result<Option<Run>> {
+        let sql = format!("{} WHERE r.task_id = ? AND r.ended_at IS NULL ORDER BY r.id DESC LIMIT 1", Self::RUNS);
+        sqlx::query(&sql).bind(task_id).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()
+    }
+
+    /// Every run of the project that has not ended.
+    async fn live_runs_in(&self, project: &str) -> Result<Vec<Run>> {
+        let sql = format!("{} WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.id", Self::RUNS);
+        sqlx::query(&sql).bind(project).fetch_all(self.db.pool()).await?.iter().map(Self::run_of).collect()
+    }
+
+    async fn end_run(&self, run: i64) -> Result<()> {
+        sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(now()).bind(run).execute(self.db.pool()).await?;
+        Ok(())
+    }
+
+    /// Write an operation down as under way, before anything is run for it.
+    async fn begin(&self, task_id: i64, run: Option<i64>, kind: &str, by: &str, payload: serde_json::Value) -> Result<i64> {
+        let done = sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, ?, ?, ?, ?, 'running', ?)")
+            .bind(task_id)
+            .bind(run)
+            .bind(kind)
+            .bind(by)
+            .bind(payload.to_string())
+            .bind(now())
+            .execute(self.db.pool())
+            .await
+            .with_context(|| format!("writing down the {kind} of task {task_id}"))?;
+        Ok(done.last_insert_rowid())
+    }
+
+    /// Write down how an operation ended.
+    async fn finish(&self, op: i64, run: Option<i64>, state: State, code: &'static str, text: impl Into<String>) -> Result<Report> {
+        let text = text.into();
+        let word = match state {
+            State::Succeeded => "succeeded",
+            State::Failed => "failed",
+            State::Unknown | State::Nothing => "unknown",
+        };
+        sqlx::query("UPDATE ops SET state = ?, outcome = ?, finished_at = ?, run_id = COALESCE(?, run_id) WHERE id = ?")
+            .bind(word)
+            .bind(format!("{code}: {text}"))
+            .bind(now())
+            .bind(run)
+            .bind(op)
+            .execute(self.db.pool())
+            .await?;
+        Ok(Report { op: Some(op), run, state, code, text })
+    }
+
+    /// Make the project known: its native checkout is made if it is not
+    /// there, and where the user's own checkout is is kept.
+    pub async fn register(&self, project: &str, user_repo: &Path) -> Result<()> {
+        let dest = checkout::dest_under(&self.places.native_dir, project)?;
+        let made = self.checkouts.ensure(user_repo, &dest).await?;
+        sqlx::query(
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (project) DO UPDATE SET user_repo = excluded.user_repo, checkout_path = excluded.checkout_path, remote_url = excluded.remote_url",
+        )
+        .bind(project)
+        .bind(user_repo.to_string_lossy().as_ref())
+        .bind(made.path.to_string_lossy().as_ref())
+        .bind(&made.remote_url)
+        .bind(now())
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Start a session for the task, with `prompt` as its brief.
+    pub async fn start(&self, task_id: i64, prompt: &str, by: Actor) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        let task = self.task(task_id).await?;
+        let op = self.begin(task_id, None, "start", by.word(), json!({})).await?;
+        if let Some(problem) = &task.problem {
+            return self.finish(op, None, State::Failed, "task_problem", problem.clone()).await;
+        }
+        if !matches!(task.status.as_str(), "agreed" | "running") {
+            let text = format!("task {} is `{}`; a task is started once it is agreed", task.number, task.status);
+            return self.finish(op, None, State::Failed, "not_agreed", text).await;
+        }
+        if prompt.trim().is_empty() {
+            return self.finish(op, None, State::Failed, "no_brief", "a session cannot be started with nothing to do").await;
+        }
+        if let Some(run) = self.live_run(task_id).await? {
+            let text = format!("task {} already has a run that has not ended ({})", task.number, run.name);
+            return self.finish(op, Some(run.id), State::Failed, "already_started", text).await;
+        }
+        let Some(project) = self.project(&task.project).await? else {
+            return self.finish(op, None, State::Failed, "no_project", format!("the project `{}` has no native checkout yet", task.project)).await;
+        };
+
+        // From the look at the checkout to the new session's listing, one start in the project at a time.
+        let _launching = self.one_start_in(&task.project).await;
+        let Some(listed) = self.listed().await else {
+            let text = "Claude Code's list of sessions cannot be read, so what else runs in the project is not known";
+            return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
+        };
+        let (mut running, mut sits_in_checkout) = (0, None);
+        for other in self.live_runs_in(&task.project).await? {
+            let sight = other.session.as_deref().map_or(Sight::Unknown, |session| registry::sight(Some(&listed), session));
+            if matches!(sight, Sight::NoProcess | Sight::Gone) {
+                continue;
+            }
+            running += 1;
+            // In a place of its own only when the list says where it is, and that is not the checkout.
+            let cwd = other.session.as_deref().and_then(|session| registry::row_of(&listed, session)).and_then(|row| row.cwd.as_deref());
+            if !cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path)) {
+                sits_in_checkout.get_or_insert(other.task_number);
+            }
+        }
+        if running >= project.max_running {
+            let text = format!("{running} tasks of `{}` are running; its limit is {}", task.project, project.max_running);
+            return self.finish(op, None, State::Failed, "at_capacity", text).await;
+        }
+        if let Some(number) = sits_in_checkout {
+            let text = format!("task {number} is still in the project's checkout itself, not in a worktree of its own; another task is started once it has moved, or stopped");
+            return self.finish(op, None, State::Failed, "checkout_in_use", text).await;
+        }
+        let checkout = match self.checkouts.ensure(&project.user_repo, &project.checkout_path).await {
+            Ok(checkout) => checkout,
+            Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
+        };
+        let base = match self.checkouts.refresh(&checkout.path, None).await {
+            Ok(base) => base,
+            Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
+        };
+        // Any reason for the tree being left as it was is a reason not to start from it.
+        if let Tree::Left { why } = &base.tree {
+            return self.finish(op, None, State::Failed, "checkout_not_current", why.clone()).await;
+        }
+        let local = match checkout::local_settings(&project.user_repo) {
+            LocalSettings::None => None,
+            LocalSettings::Some(settings) => Some(settings),
+            LocalSettings::Broken(why) => return self.finish(op, None, State::Failed, "local_settings_broken", why).await,
+        };
+
+        // The run is written down before anything is started, so that a
+        // start whose reply is lost can be found again by its name.
+        let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(self.db.pool()).await?;
+        let name = name_for(&task.project, task.number, nth);
+        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at) VALUES (?, ?, ?, ?)")
+            .bind(task_id)
+            .bind(&name)
+            .bind(&base.head)
+            .bind(now())
+            .execute(self.db.pool())
+            .await?
+            .last_insert_rowid();
+        let settings = match launch::write_settings(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket) {
+            Ok(settings) => settings,
+            Err(failed) => {
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Failed, "settings_failed", format!("{failed:#}")).await;
+            }
+        };
+        sqlx::query("UPDATE runs SET launch_settings_path = ? WHERE id = ?").bind(settings.to_string_lossy().as_ref()).bind(run).execute(self.db.pool()).await?;
+        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name}).to_string()).bind(op).execute(self.db.pool()).await?;
+
+        let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
+        self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await
+    }
+
+    /// Say how a start ended, from its reply (when there is one) and from
+    /// Claude Code's list, where the session is looked for by the run's name.
+    async fn settle_start(&self, op: i64, task: &Task, run: i64, name: &str, by: &str, reply: Option<&CliReply>) -> Result<Report> {
+        let read = reply.map(read_reply);
+        if let Some(Reply::NotTrusted { dir }) = &read {
+            self.end_run(run).await?;
+            let text = format!("Claude Code does not trust {dir} yet. Run `claude` there once, then start the task again.");
+            return self.finish(op, Some(run), State::Failed, "needs_trust", text).await;
+        }
+        let never_ran = matches!(reply.map(|reply| &reply.ran), Some(Ran::NotStarted));
+        let deadline = Instant::now() + if never_ran || reply.is_none() { Duration::ZERO } else { self.waits.listed };
+        let listed = loop {
+            let listed = self.listed().await;
+            let found = listed.as_ref().is_some_and(|listed| !background_named(listed, name).is_empty());
+            if found || Instant::now() >= deadline {
+                break listed;
+            }
+            tokio::time::sleep(self.waits.poll).await;
+        };
+        let Some(listed) = listed else {
+            return self.finish(op, Some(run), State::Unknown, "outcome_unknown", "Claude Code's list of sessions cannot be read, so whether the session started is not known").await;
+        };
+        let rows = background_named(&listed, name);
+        match rows.as_slice() {
+            [row] => {
+                let ids = row.session_id.as_deref().zip(row.id.as_deref()).filter(|(session, short)| short.len() == 8 && session.starts_with(short));
+                let Some((session, short)) = ids else {
+                    return self.finish(op, Some(run), State::Unknown, "outcome_unknown", format!("a session named {name} is listed without ids that can be used")).await;
+                };
+                if let Some(Reply::Backgrounded { short: told, .. }) = &read {
+                    if told != short {
+                        let text = format!("the start said {told} and the list shows {short} under the name {name}");
+                        return self.finish(op, Some(run), State::Unknown, "outcome_unknown", text).await;
+                    }
+                }
+                sqlx::query("UPDATE runs SET claude_session_id = ?, short_id = ? WHERE id = ?").bind(session).bind(short).bind(run).execute(self.db.pool()).await?;
+                sqlx::query("UPDATE tasks SET status = 'running', status_by = ?, status_at = ?, updated_at = ? WHERE id = ?")
+                    .bind(by)
+                    .bind(now())
+                    .bind(now())
+                    .bind(task.id)
+                    .execute(self.db.pool())
+                    .await?;
+                let idle = matches!(read, Some(Reply::Backgrounded { waiting_for_prompt: true, .. }));
+                let text = if idle { format!("session {short} started with nothing to do: its brief did not reach it") } else { format!("session {short} started as {name}") };
+                self.finish(op, Some(run), State::Succeeded, "started", text).await
+            }
+            [] => {
+                // Nothing under the run's name. Whether that means it never
+                // started depends on what the command itself did.
+                let (state, code, text) = match reply.map(|reply| (&reply.ran, reply)) {
+                    Some((Ran::NotStarted, reply)) => (State::Failed, "not_started", said(reply)),
+                    Some((Ran::Finished { code }, reply)) if *code != Some(0) => (State::Failed, "not_started", said(reply)),
+                    Some((Ran::Finished { .. }, _)) => (State::Unknown, "outcome_unknown", format!("the start ended without an error and no session named {name} is listed")),
+                    Some((Ran::TimedOut, _)) => (State::Unknown, "outcome_unknown", format!("the start did not answer in time and no session named {name} is listed yet")),
+                    // Looked at later, with no reply to go by: by now it would be listed.
+                    None => (State::Failed, "not_started", format!("no session named {name} is listed")),
+                };
+                if state == State::Failed {
+                    self.end_run(run).await?;
+                }
+                self.finish(op, Some(run), state, code, text).await
+            }
+            _ => self.finish(op, Some(run), State::Unknown, "outcome_unknown", format!("more than one session is listed under the name {name}")).await,
+        }
+    }
+
+    /// Queue a message for the task's session, and wake the session with it
+    /// if it has no process. Returns the message's tag and what was done.
+    pub async fn follow_up(&self, task_id: i64, text: &str, from: Actor) -> Result<(String, Report)> {
+        let _one = self.one_at_a_time(task_id).await;
+        let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
+        let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
+        let tag = self.follow_ups.enqueue(run.id, text, from.sender()).await?;
+        Ok((tag, self.pump_one(task_id).await?))
+    }
+
+    /// Wake the task's session with its oldest waiting message, if it has one
+    /// and the session has no process. The watcher calls this when a session
+    /// is seen to have stopped.
+    pub async fn pump(&self, task_id: i64) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        self.pump_one(task_id).await
+    }
+
+    async fn pump_one(&self, task_id: i64) -> Result<Report> {
+        let task = self.task(task_id).await?;
+        let Some(run) = self.live_run(task_id).await? else {
+            return Ok(Report::nothing("no_session", "the task has no run"));
+        };
+        let Some(session) = run.session.clone() else {
+            return Ok(Report::nothing("no_session", "the task's run has no session yet"));
+        };
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
+        if waiting == 0 {
+            return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+        }
+        if task.hold {
+            return Ok(Report::nothing("held", "the task is on hold"));
+        }
+        if run.attached {
+            return Ok(Report::nothing("open_in_a_view", "the task's session is open in a task view"));
+        }
+        let project = self.project(&task.project).await?.with_context(|| format!("the project `{}` is not known", task.project))?;
+        // Exactly "no process", and nothing else, lets a session be woken.
+        let listed = self.listed().await;
+        match registry::sight(listed.as_ref(), &session) {
+            Sight::NoProcess => {}
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => return Ok(Report::nothing("waits_for_the_turn_end", "the session is alive; the message goes at its next turn end")),
+            Sight::Gone => return Ok(Report::nothing("session_gone", "Claude Code no longer lists the session")),
+            Sight::Unknown => return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
+        }
+        // Claimed before anything leaves; the turn-end hook cannot take it now.
+        let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
+            return Ok(Report::nothing("nothing_waiting", "no message could be taken"));
+        };
+        let tag = claimed.follow_up.tag.clone();
+        let by = match claimed.follow_up.from {
+            Sender::User => "user",
+            Sender::Driver => "driver",
+        };
+        let op = self.begin(task_id, Some(run.id), "resume", by, json!({"tag": tag, "offer": claimed.offer})).await?;
+        // The run's settings file is written again: a wake reads it anew, and
+        // the hook's program or its socket may have moved since the start. A
+        // local settings file that cannot be used now leaves the old one.
+        match checkout::local_settings(&project.user_repo) {
+            LocalSettings::Broken(_) => {}
+            LocalSettings::None => drop(launch::write_settings(&self.places.runs_dir(), run.id, None, &self.places.exe, &self.places.socket)),
+            LocalSettings::Some(local) => drop(launch::write_settings(&self.places.runs_dir(), run.id, Some(&local), &self.places.exe, &self.places.socket)),
+        }
+        // Every session listed before the wake: one that appears with it may be a copy.
+        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone())).collect();
+        let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
+        self.settle_wake(op, task_id, &run, &session, &claimed, &reply, &before).await
+    }
+
+    /// Say how a wake ended, and what that means for the message it carried.
+    async fn settle_wake(&self, op: i64, task_id: i64, run: &Run, session: &str, claimed: &Claimed, reply: &CliReply, before: &[String]) -> Result<Report> {
+        let tag = claimed.follow_up.tag.as_str();
+        let back = |state: Option<String>| match state.as_deref() {
+            Some("queued") => "it waits to be sent again",
+            Some("uncertain") => "it was not sent twice; what becomes of it is yours to decide",
+            _ => "its claim had changed meanwhile",
+        };
+        match read_reply(reply) {
+            Reply::Woke { short, .. } if run.short.as_deref() == Some(short.as_str()) => self.finish(op, Some(run.id), State::Succeeded, "woke", format!("session {short} was woken with {tag}")).await,
+            Reply::Woke { short, .. } => {
+                sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(self.db.pool()).await?;
+                let text = format!("the wake said it woke {short}, which is not the task's session; {tag} may have gone there. The task is on hold.");
+                self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
+            }
+            Reply::Copy { of, new } => self.copy_started(op, task_id, run, claimed, &of, &new).await,
+            Reply::NotTrusted { dir } => {
+                // Refused before anything began.
+                let state = self.follow_ups.not_delivered(tag, claimed.offer).await?;
+                let text = format!("Claude Code does not trust {dir} yet. Run `claude` there once. {tag}: {}.", back(state));
+                self.finish(op, Some(run.id), State::Failed, "needs_trust", text).await
+            }
+            Reply::Backgrounded { .. } | Reply::Other => {
+                let never_ran = reply.ran == Ran::NotStarted;
+                let exited_with_error = matches!(reply.ran, Ran::Finished { code } if code != Some(0));
+                // Nothing began: the session still has no process, and no
+                // session is listed that was not there before the wake (a
+                // copy carries no name to know it by).
+                let nothing_began = never_ran
+                    || self.listed().await.is_some_and(|after| {
+                        registry::sight(Some(&after), session) == Sight::NoProcess
+                            && after.rows.iter().all(|row| row.session_id.as_ref().is_some_and(|id| before.contains(id)))
+                            && after.unreadable() == 0
+                    });
+                if (never_ran || exited_with_error) && nothing_began {
+                    // The command ended with an error and nothing began: the
+                    // message did not go out.
+                    let state = self.follow_ups.not_delivered(tag, claimed.offer).await?;
+                    let text = format!("the wake failed: {}. {tag}: {}.", said(reply), back(state));
+                    return self.finish(op, Some(run.id), State::Failed, "wake_failed", text).await;
+                }
+                let text = format!("what became of the wake is not known; {tag} is not sent again until Claude Code's own record shows whether it arrived");
+                self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
+            }
+        }
+    }
+
+    /// The session was alive after all, and Claude Code started a copy of it
+    /// that got the message. The copy is stopped if the list shows it as the
+    /// reply named it; nothing of it is removed.
+    async fn copy_started(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, of: &str, new: &str) -> Result<Report> {
+        let tag = claimed.follow_up.tag.as_str();
+        let listed = self.listed().await;
+        let copy = listed.as_ref().and_then(|listed| registry::by_short_id(listed, new)).filter(|row| row.session_id.is_some() && row.session_id != run.session);
+        let ours = run.short.as_deref() == Some(of);
+        let (session, cwd) = match copy {
+            Some(row) => (row.session_id.clone().unwrap_or_default(), row.cwd.clone()),
+            None => (new.to_string(), None),
+        };
+        let stopped = if copy.is_some() && ours { self.claude.stop(new).await.succeeded() } else { false };
+        let note = if stopped {
+            format!("a wake of {of} started this copy; it got {tag} and was stopped")
+        } else {
+            format!("a wake of {of} started this copy; it got {tag}. It was not stopped: it could not be found in the list as the reply named it")
+        };
+        sqlx::query("INSERT INTO copies (run_id, claude_session_id, cwd, first_seen_at, stopped_at, note) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(run.id)
+            .bind(&session)
+            .bind(cwd)
+            .bind(now())
+            .bind(stopped.then(now))
+            .bind(&note)
+            .execute(self.db.pool())
+            .await?;
+        // The message went to the copy, not to the task's session.
+        self.follow_ups.mark_uncertain(tag, claimed.offer).await?;
+        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(self.db.pool()).await?;
+        let text = format!(
+            "the task's session was alive, so Claude Code started a copy ({new}) that got {tag}. {} The task is on hold; what becomes of {tag} is yours to decide.",
+            if stopped { "The copy was stopped and nothing of it was removed." } else { "The copy could not be confirmed in the list and was not stopped." }
+        );
+        self.finish(op, Some(run.id), State::Failed, "copy_started", text).await
+    }
+
+    /// Wait for the session to show no process, after it was told to stop.
+    async fn shows_no_process(&self, session: &str) -> bool {
+        let deadline = Instant::now() + self.waits.stopped;
+        loop {
+            if registry::sight(self.listed().await.as_ref(), session) == Sight::NoProcess {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(self.waits.poll).await;
+        }
+    }
+
+    /// What only the user may ask for: written down, and refused for anyone else.
+    async fn users_only(&self, task_id: i64, kind: &'static str, by: Actor) -> Result<Result<i64, Report>> {
+        let run = self.live_run(task_id).await?.map(|run| run.id);
+        let op = self.begin(task_id, run, kind, by.word(), json!({})).await?;
+        if by != Actor::User {
+            return Ok(Err(self.finish(op, run, State::Failed, "users_only", "only you can ask for this").await?));
+        }
+        Ok(Ok(op))
+    }
+
+    /// The task's run and its session, for an operation on the session itself.
+    async fn session_of(&self, task_id: i64) -> Result<(Run, String)> {
+        let run = self.live_run(task_id).await?.with_context(|| format!("task {task_id} has no run"))?;
+        let session = run.session.clone().with_context(|| format!("the run of task {task_id} has no session yet"))?;
+        Ok((run, session))
+    }
+
+    /// Stop the task's session at once, so that its waiting message can be
+    /// delivered now. The user's alone.
+    pub async fn deliver_now(&self, task_id: i64, by: Actor) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        self.task(task_id).await?;
+        let op = match self.users_only(task_id, "deliver_now", by).await? {
+            Ok(op) => op,
+            Err(refused) => return Ok(refused),
+        };
+        let (run, session) = match self.session_of(task_id).await {
+            Ok(found) => found,
+            Err(none) => {
+                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
+                return Err(none);
+            }
+        };
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
+        if waiting == 0 {
+            sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
+            return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+        }
+        let listed = self.listed().await;
+        match registry::sight(listed.as_ref(), &session) {
+            Sight::NoProcess => {}
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => {
+                let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
+                    return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
+                };
+                self.claude.stop(&short).await;
+                if !self.shows_no_process(&session).await {
+                    let text = format!("session {short} was told to stop and still shows a process; nothing more was done");
+                    return self.finish(op, Some(run.id), State::Failed, "still_running", text).await;
+                }
+            }
+            Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
+            Sight::Unknown => return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await,
+        }
+        let woke = self.pump_one(task_id).await?;
+        self.finish(op, Some(run.id), if woke.state == State::Nothing { State::Failed } else { woke.state }, woke.code, woke.text).await
+    }
+
+    /// Stop the task's session. It can be woken again. The user's alone.
+    pub async fn stop(&self, task_id: i64, by: Actor) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        self.task(task_id).await?;
+        let op = match self.users_only(task_id, "stop", by).await? {
+            Ok(op) => op,
+            Err(refused) => return Ok(refused),
+        };
+        let (run, session) = match self.session_of(task_id).await {
+            Ok(found) => found,
+            Err(none) => {
+                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
+                return Err(none);
+            }
+        };
+        let listed = self.listed().await;
+        match registry::sight(listed.as_ref(), &session) {
+            Sight::NoProcess => {
+                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
+                Ok(Report::nothing("no_process", "the session has no process"))
+            }
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => {
+                let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
+                    return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
+                };
+                self.claude.stop(&short).await;
+                if self.shows_no_process(&session).await {
+                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped")).await
+                } else {
+                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process")).await
+                }
+            }
+            Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
+            Sight::Unknown => self.unknown_row(op, &run, listed.as_ref()).await,
+        }
+    }
+
+    /// The list shows something of the session that cannot be read as its
+    /// state. If it is there under another short id than the run recorded,
+    /// that is said; either way nothing is done to it.
+    async fn unknown_row(&self, op: i64, run: &Run, listed: Option<&Registry>) -> Result<Report> {
+        let there = listed.zip(run.session.as_deref()).and_then(|(listed, session)| registry::row_of(listed, session)).is_some();
+        if there && listed.and_then(|listed| own_short(listed, run)).is_none() {
+            return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
+        }
+        self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await
+    }
+
+    /// Remove the task's session from Claude Code, with its worktree. Claude
+    /// Code's own refusal is passed on as it is; `discard` is the word it
+    /// asks for before it throws work away, given only by the user. The
+    /// user's alone.
+    pub async fn remove(&self, task_id: i64, by: Actor, discard: Option<&str>) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        self.task(task_id).await?;
+        let op = match self.users_only(task_id, "remove", by).await? {
+            Ok(op) => op,
+            Err(refused) => return Ok(refused),
+        };
+        let (run, session) = match self.session_of(task_id).await {
+            Ok(found) => found,
+            Err(none) => {
+                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
+                return Err(none);
+            }
+        };
+        let listed = self.listed().await;
+        if registry::sight(listed.as_ref(), &session) == Sight::Gone {
+            self.end_run(run.id).await?;
+            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", "Claude Code no longer lists the session").await;
+        }
+        let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
+            return self.unknown_row(op, &run, listed.as_ref()).await;
+        };
+        let reply = self.claude.remove(&short, discard).await;
+        if reply.succeeded() {
+            self.end_run(run.id).await?;
+            return self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed")).await;
+        }
+        match reply.ran {
+            Ran::TimedOut => self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", format!("removing session {short} did not answer in time")).await,
+            _ => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", said(&reply)).await,
+        }
+    }
+
+    /// Put the task on hold, or take it off: while it is on hold none of its
+    /// messages is delivered.
+    pub async fn hold(&self, task_id: i64, on: bool) -> Result<()> {
+        let done = sqlx::query("UPDATE tasks SET hold = ?, updated_at = ? WHERE id = ?").bind(on).bind(now()).bind(task_id).execute(self.db.pool()).await?;
+        ensure!(done.rows_affected() == 1, "there is no task {task_id}");
+        Ok(())
+    }
+
+    /// Settle every operation that is still written down as under way, or as
+    /// unknown, by looking at Claude Code's list. Nothing is run again.
+    pub async fn reconcile(&self) -> Result<Vec<Report>> {
+        let open = sqlx::query("SELECT id, task_id, run_id, kind, requested_by, state FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(self.db.pool()).await?;
+        let mut settled = Vec::new();
+        for row in open {
+            let (op, task_id, run_id): (i64, i64, Option<i64>) = (row.try_get("id")?, row.try_get("task_id")?, row.try_get("run_id")?);
+            let (kind, by): (String, String) = (row.try_get("kind")?, row.try_get("requested_by")?);
+            let _one = self.one_at_a_time(task_id).await;
+            // It may have been settled while this waited its turn.
+            let state: Option<String> = sqlx::query_scalar("SELECT state FROM ops WHERE id = ?").bind(op).fetch_optional(self.db.pool()).await?;
+            if !matches!(state.as_deref(), Some("running" | "unknown")) {
+                continue;
+            }
+            let run = match run_id {
+                Some(run_id) => {
+                    let sql = format!("{} WHERE r.id = ?", Self::RUNS);
+                    sqlx::query(&sql).bind(run_id).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()?
+                }
+                None => None,
+            };
+            let report = match (kind.as_str(), run) {
+                ("start", None) => self.finish(op, None, State::Failed, "not_started", "the start was written down and never made").await?,
+                ("start", Some(run)) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
+                ("start", Some(run)) => {
+                    let task = self.task(task_id).await?;
+                    let by = if by == "driver" { "driver" } else { "user" };
+                    self.settle_start(op, &task, run.id, &run.name, by, None).await?
+                }
+                ("resume", Some(run)) => {
+                    let listed = self.listed().await;
+                    if run.session.as_deref().is_some_and(|session| registry::sight(listed.as_ref(), session).is_alive()) {
+                        self.finish(op, Some(run.id), State::Succeeded, "woke", "the session is alive").await?
+                    } else {
+                        self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", "whether the wake went out is not known; its message is not sent again on a guess").await?
+                    }
+                }
+                (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
+            };
+            settled.push(report);
+        }
+        Ok(settled)
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::*;
+    use crate::native::followups::is_tag;
+    use futures::future::BoxFuture;
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex as Kept;
+
+    const SESSIONS: [&str; 4] = [
+        "2db186c2-7d3d-43d9-9ecd-d75125f27323",
+        "56898fcb-79be-4d7b-a1b3-0aa0273a2fab",
+        "9fd2128a-c57b-4bb8-8c7c-fa10421260d2",
+        "d71676b4-ebaf-429e-9f61-a718444ff370",
+    ];
+    const COPY: &str = "c93875f1-e91b-4476-a419-b57c595bd69a";
+
+    fn short(session: &str) -> &str {
+        &session[..8]
+    }
+
+    /// What a launch does in the stand-in.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Launch {
+        Runs,
+        /// The session starts, and the command is killed at its time limit before it says so.
+        RunsWithItsReplyLost,
+        /// The command is killed at its time limit and nothing was started.
+        IsLostAndNothingRuns,
+        NotTrusted,
+        ExitsWithAnError,
+        /// It says it started a session, and none is listed.
+        SaysItRanAndNothingIsListed,
+        /// It names one session, and the list shows another under the run's name.
+        NamesAnotherSessionThanTheList,
+        /// The session runs, and the list shows it only at the third look.
+        RunsAndIsListedAtTheThirdLook,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Wake {
+        Wakes,
+        /// It says it woke a session that is not the run's.
+        SaysItWokeAnotherSession,
+        /// The session was alive after all: Claude Code starts a copy.
+        StartsACopy,
+        /// It says it started a copy, and the list does not show one.
+        SaysItStartedACopyAndNoneIsListed,
+        ExitsWithAnError,
+        /// It exits with an error, and the session is alive afterwards.
+        ExitsWithAnErrorAndTheSessionIsAlive,
+        /// It exits with an error, and a session nobody listed before is there afterwards.
+        ExitsWithAnErrorAndSomethingNewIsListed,
+        /// It exits with an error, and the list then holds an entry that cannot be read.
+        ExitsWithAnErrorAndAnEntryCannotBeRead,
+        TimesOut,
+        NotTrusted,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stop {
+        Stops,
+        ChangesNothing,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Remove {
+        Removes,
+        Refuses(&'static str),
+    }
+
+    /// How the stand-in's list shows a session.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Shown {
+        Working,
+        Idle,
+        Waiting,
+        NoProcess,
+        Absent,
+    }
+
+    /// A stand-in for `claude`: it says what the test tells it to, keeps a
+    /// list of sessions like Claude Code's own, and notes what it was asked
+    /// and what the database held at that moment.
+    struct Fake {
+        db: NativeDb,
+        calls: Kept<Vec<String>>,
+        /// At each launch and wake: the operations (`kind state`), the
+        /// follow-ups (`state route`) and the runs' names as the database
+        /// had them.
+        seen: Kept<Vec<(Vec<String>, Vec<String>, Vec<String>)>>,
+        rows: Kept<Vec<Value>>,
+        unreadable: AtomicBool,
+        launches: Kept<VecDeque<Launch>>,
+        wakes: Kept<VecDeque<Wake>>,
+        stops: Kept<VecDeque<Stop>>,
+        removes: Kept<VecDeque<Remove>>,
+        started: Kept<usize>,
+        /// When set, a launch waits here until the test lets it go on.
+        gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, a read of the list waits here.
+        list_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// A row the list will show after so many more looks.
+        late: Kept<Option<(usize, Value)>>,
+    }
+
+    fn ok(stdout: String) -> CliReply {
+        CliReply { ran: Ran::Finished { code: Some(0) }, stdout, stderr: String::new() }
+    }
+
+    fn failed(stderr: &str) -> CliReply {
+        CliReply { ran: Ran::Finished { code: Some(1) }, stdout: String::new(), stderr: stderr.to_string() }
+    }
+
+    fn timed_out() -> CliReply {
+        CliReply { ran: Ran::TimedOut, stdout: String::new(), stderr: String::new() }
+    }
+
+    impl Fake {
+        fn new(db: NativeDb) -> Self {
+            Self {
+                db,
+                calls: Default::default(),
+                seen: Default::default(),
+                rows: Default::default(),
+                unreadable: AtomicBool::new(false),
+                launches: Default::default(),
+                wakes: Default::default(),
+                stops: Default::default(),
+                removes: Default::default(),
+                started: Default::default(),
+                gate: Default::default(),
+                list_gate: Default::default(),
+                late: Default::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// The calls that are not reads of the list.
+        fn commands(&self) -> Vec<String> {
+            self.calls().into_iter().filter(|call| call != "agents").collect()
+        }
+
+        async fn note(&self, call: String, with_database: bool) {
+            self.calls.lock().unwrap().push(call);
+            if with_database {
+                let ops: Vec<String> = sqlx::query_scalar("SELECT kind || ' ' || state FROM ops ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+                let follow_ups: Vec<String> =
+                    sqlx::query_scalar("SELECT state || ' ' || COALESCE(claim_route, '-') FROM follow_ups ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+                let runs: Vec<String> = sqlx::query_scalar("SELECT name_tag FROM runs ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+                self.seen.lock().unwrap().push((ops, follow_ups, runs));
+            }
+        }
+
+        /// Show a session in the list as `how`, in `cwd`.
+        fn show(&self, session: &str, name: Option<&str>, how: Shown, cwd: &Path) {
+            let mut rows = self.rows.lock().unwrap();
+            let name = name.map(str::to_string).or_else(|| {
+                rows.iter().find(|row| row["sessionId"] == session).and_then(|row| row["name"].as_str().map(str::to_string))
+            });
+            rows.retain(|row| row["sessionId"] != session);
+            let mut row = json!({"id": short(session), "sessionId": session, "kind": "background", "cwd": cwd.display().to_string(), "startedAt": 1});
+            if let Some(name) = name {
+                row["name"] = json!(name);
+            }
+            match how {
+                Shown::Absent => return,
+                Shown::NoProcess => row["state"] = json!("done"),
+                Shown::Working => (row["pid"], row["status"], row["state"]) = (json!(4242), json!("busy"), json!("working")),
+                Shown::Idle => (row["pid"], row["status"], row["state"]) = (json!(4242), json!("idle"), json!("done")),
+                Shown::Waiting => {
+                    (row["pid"], row["status"], row["state"]) = (json!(4242), json!("waiting"), json!("blocked"));
+                    row["waitingFor"] = json!("input needed");
+                }
+            }
+            rows.push(row);
+        }
+
+        fn cwd_of(&self, session: &str) -> PathBuf {
+            let rows = self.rows.lock().unwrap();
+            let row = rows.iter().find(|row| row["sessionId"] == session).expect("the session is listed");
+            PathBuf::from(row["cwd"].as_str().unwrap())
+        }
+    }
+
+    impl ClaudeCli for Fake {
+        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("launch {name} in {} with {}: {prompt}", cwd.display(), settings.display()), true).await;
+                let gate = self.gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                let how = self.launches.lock().unwrap().pop_front().unwrap_or(Launch::Runs);
+                let session = {
+                    let mut started = self.started.lock().unwrap();
+                    *started += 1;
+                    SESSIONS[*started - 1]
+                };
+                match how {
+                    Launch::Runs => {
+                        self.show(session, Some(name), Shown::Working, cwd);
+                        ok(format!("backgrounded · {} · {name}\n", short(session)))
+                    }
+                    Launch::RunsWithItsReplyLost => {
+                        self.show(session, Some(name), Shown::Working, cwd);
+                        timed_out()
+                    }
+                    Launch::IsLostAndNothingRuns => timed_out(),
+                    Launch::NotTrusted => failed(&format!("Workspace not trusted. Run `claude` in {} once to trust it, then retry.\n", cwd.display())),
+                    Launch::ExitsWithAnError => failed("error: the service could not be reached\n"),
+                    Launch::SaysItRanAndNothingIsListed => ok(format!("backgrounded · {} · {name}\n", short(session))),
+                    Launch::NamesAnotherSessionThanTheList => {
+                        self.show(session, Some(name), Shown::Working, cwd);
+                        ok(format!("backgrounded · 0badc0de · {name}\n"))
+                    }
+                    Launch::RunsAndIsListedAtTheThirdLook => {
+                        let row = json!({"id": short(session), "sessionId": session, "name": name, "kind": "background", "pid": 4242,
+                            "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1});
+                        *self.late.lock().unwrap() = Some((2, row));
+                        ok(format!("backgrounded · {} · {name}\n", short(session)))
+                    }
+                }
+            })
+        }
+
+        fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("resume {session_id} in {}: {prompt}", cwd.display()), true).await;
+                let how = self.wakes.lock().unwrap().pop_front().unwrap_or(Wake::Wakes);
+                match how {
+                    Wake::Wakes => {
+                        let at = self.cwd_of(session_id);
+                        self.show(session_id, None, Shown::Working, &at);
+                        ok(format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", short(session_id)))
+                    }
+                    Wake::SaysItWokeAnotherSession => ok("note: woke session 0badc0de with its saved options (--settings /x/settings.json)\n".to_string()),
+                    Wake::StartsACopy | Wake::SaysItStartedACopyAndNoneIsListed => {
+                        if how == Wake::StartsACopy {
+                            // A copy carries no name of its own.
+                            let at = self.cwd_of(session_id);
+                            self.rows.lock().unwrap().push(json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
+                                "cwd": at.display().to_string(), "status": "busy", "state": "working", "startedAt": 2}));
+                        }
+                        CliReply {
+                            ran: Ran::Finished { code: Some(0) },
+                            stdout: format!("backgrounded · {}\n", short(COPY)),
+                            stderr: format!("note: session {} is already running in the background, so this started a copy as {}.\n", short(session_id), short(COPY)),
+                        }
+                    }
+                    Wake::ExitsWithAnError => failed("error: the service could not be reached\n"),
+                    Wake::ExitsWithAnErrorAndTheSessionIsAlive => {
+                        let at = self.cwd_of(session_id);
+                        self.show(session_id, None, Shown::Working, &at);
+                        failed("error: the service could not be reached\n")
+                    }
+                    Wake::ExitsWithAnErrorAndSomethingNewIsListed => {
+                        let at = self.cwd_of(session_id);
+                        self.rows.lock().unwrap().push(json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
+                            "cwd": at.display().to_string(), "status": "busy", "state": "working", "startedAt": 2}));
+                        failed("error: the service could not be reached\n")
+                    }
+                    Wake::ExitsWithAnErrorAndAnEntryCannotBeRead => {
+                        self.rows.lock().unwrap().push(json!({"sessionId": COPY, "pid": "not a number"}));
+                        failed("error: the service could not be reached\n")
+                    }
+                    Wake::TimesOut => timed_out(),
+                    Wake::NotTrusted => failed(&format!("Workspace not trusted. Run `claude` in {} once to trust it, then retry.\n", cwd.display())),
+                }
+            })
+        }
+
+        fn agents(&self) -> BoxFuture<'_, CliReply> {
+            Box::pin(async move {
+                self.note("agents".to_string(), false).await;
+                let gate = self.list_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if self.unreadable.load(Ordering::SeqCst) {
+                    return ok("the list, in a form nobody recorded".to_string());
+                }
+                let mut late = self.late.lock().unwrap();
+                match late.take() {
+                    Some((0, row)) => self.rows.lock().unwrap().push(row),
+                    Some((looks, row)) => *late = Some((looks - 1, row)),
+                    None => {}
+                }
+                drop(late);
+                ok(Value::Array(self.rows.lock().unwrap().clone()).to_string())
+            })
+        }
+
+        fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("stop {short_id}"), false).await;
+                let how = self.stops.lock().unwrap().pop_front().unwrap_or(Stop::Stops);
+                if how == Stop::Stops {
+                    let session = self.rows.lock().unwrap().iter().find(|row| row["id"] == short_id).map(|row| row["sessionId"].as_str().unwrap().to_string());
+                    if let Some(session) = session {
+                        let at = self.cwd_of(&session);
+                        self.show(&session, None, Shown::NoProcess, &at);
+                    }
+                }
+                ok(format!("stopped {short_id}\n"))
+            })
+        }
+
+        fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("remove {short_id} {}", discard.unwrap_or("-")), false).await;
+                match self.removes.lock().unwrap().pop_front().unwrap_or(Remove::Removes) {
+                    Remove::Removes => {
+                        self.rows.lock().unwrap().retain(|row| row["id"] != short_id);
+                        ok(format!("removed {short_id}\n"))
+                    }
+                    Remove::Refuses(why) => failed(why),
+                }
+            })
+        }
+    }
+
+    /// git for the tests' own setup, apart from the user's configuration.
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?} in {}: {}", cwd.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A project with a remote, the user's own checkout, one agreed task, and
+    /// a runner whose `claude` is the stand-in.
+    struct World {
+        dir: tempfile::TempDir,
+        db: NativeDb,
+        fake: Arc<Fake>,
+        runner: Arc<Runner>,
+        queue: FollowUps,
+        task: i64,
+    }
+
+    impl World {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            std::fs::create_dir_all(root.join("seed")).unwrap();
+            git(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+            git(&root.join("seed"), &["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("seed/README.md"), "one\n").unwrap();
+            git(&root.join("seed"), &["add", "."]);
+            git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
+            git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
+            git(&root.join("seed"), &["push", "-q", "origin", "main"]);
+            git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+            std::fs::create_dir_all(root.join("home")).unwrap();
+            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .chain([(OsString::from("GIT_CONFIG_GLOBAL"), OsString::from("/dev/null")), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))]);
+
+            let db = NativeDb::open(&NativeDb::file_under(&root.join("data"))).await.unwrap();
+            let fake = Arc::new(Fake::new(db.clone()));
+            let queue = FollowUps::new(db.clone());
+            let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10) };
+            let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
+            runner.register("pilot", &root.join("user")).await.unwrap();
+            let mut world = Self { dir, db, fake, runner, queue, task: 0 };
+            world.task = world.new_task(1, "agreed").await;
+            world
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn checkout(&self) -> PathBuf {
+            self.path("data/native/checkouts/pilot")
+        }
+
+        async fn new_task(&self, number: i64, status: &str) -> i64 {
+            sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('pilot', ?, ?, ?, ?, 'now', 'now')")
+                .bind(number)
+                .bind(format!("tasks/{number:03}.md"))
+                .bind(format!("Task {number}"))
+                .bind(status)
+                .execute(self.db.pool())
+                .await
+                .unwrap()
+                .last_insert_rowid()
+        }
+
+        /// Every operation written down: `kind by state code`.
+        async fn ops(&self) -> Vec<String> {
+            let rows = sqlx::query("SELECT kind, requested_by, state, COALESCE(outcome, '') AS outcome FROM ops ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+            rows.iter()
+                .map(|row| {
+                    let outcome: String = row.get("outcome");
+                    format!("{} {} {} {}", row.get::<String, _>("kind"), row.get::<String, _>("requested_by"), row.get::<String, _>("state"), outcome.split(':').next().unwrap())
+                })
+                .collect()
+        }
+
+        async fn one<T: Send + Unpin + for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>>(&self, sql: &str) -> T {
+            sqlx::query_scalar(sql).fetch_one(self.db.pool()).await.unwrap()
+        }
+
+        /// The task's session is listed as `how`, in a worktree of its own.
+        fn show(&self, session: &str, how: Shown) {
+            let worktree = self.checkout().join(".claude/worktrees/a-task");
+            self.fake.show(session, None, how, &worktree);
+        }
+
+        async fn states(&self) -> Vec<String> {
+            let run: i64 = self.one("SELECT id FROM runs ORDER BY id LIMIT 1").await;
+            self.queue.for_run(run).await.unwrap().iter().map(|m| format!("{} {}", m.state, m.offers)).collect()
+        }
+    }
+
+    fn word(report: &Report) -> (State, &'static str) {
+        (report.state, report.code)
+    }
+
+    #[tokio::test]
+    async fn a_start_is_written_down_first_then_launched_in_the_checkout_and_its_session_recorded() {
+        let w = World::new().await;
+        let report = w.runner.start(w.task, "Fix the export button.\nReport when done.", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+
+        // One launch, in the native checkout, with the run's own settings file and the brief as given.
+        let commands = w.fake.commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        let settings = w.path("data/native/runs/1/settings.json");
+        assert_eq!(commands[0], format!("launch {name} in {} with {}: Fix the export button.\nReport when done.", w.checkout().display(), settings.display()));
+        // The name is one Claude Code takes, and says which run it is.
+        let (stem, tail) = name.split_at(name.len() - 4);
+        assert_eq!(stem, "bhq-pilot-t1-r1-");
+        assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()) && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')));
+        // The settings file holds the turn-end hook for this run.
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let hook = written["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(hook.starts_with("/Applications/bot-hq native-hook turn-end --socket ") && hook.ends_with(" --run 1"), "{hook}");
+
+        // When the launch was made, the operation and the run were already written down.
+        let seen = w.fake.seen.lock().unwrap().clone();
+        assert_eq!((&seen[0].0, &seen[0].2), (&vec!["start running".to_string()], &vec![name.clone()]));
+        // Afterwards: the session as Claude Code's list has it, the commit it branches from, the task running.
+        let run = sqlx::query("SELECT claude_session_id, short_id, base_commit, launch_settings_path, ended_at FROM runs").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(run.get::<Option<String>, _>("claude_session_id").as_deref(), Some(SESSIONS[0]));
+        assert_eq!(run.get::<Option<String>, _>("short_id").as_deref(), Some(short(SESSIONS[0])));
+        assert_eq!(run.get::<Option<String>, _>("base_commit"), Some(git(&w.path("user"), &["rev-parse", "HEAD"])));
+        assert_eq!(run.get::<Option<String>, _>("launch_settings_path"), Some(settings.display().to_string()));
+        assert_eq!(run.get::<Option<String>, _>("ended_at"), None);
+        assert_eq!(w.ops().await, ["start driver succeeded started"]);
+        let status: (String, Option<String>) = sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(w.task).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(status, ("running".to_string(), Some("driver".to_string())));
+        assert_eq!((report.run, report.op), (Some(1), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_reply_is_lost_is_settled_by_its_name_in_the_list_and_never_repeated() {
+        // The session runs; the command was killed before it said so. It is found by its name at once.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsWithItsReplyLost);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[0]));
+
+        // The list shows a new session a moment after the launch says it runs: it is looked for, for a while.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsAndIsListedAtTheThirdLook);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+
+        // Nothing runs and the command said nothing: unknown, and not tried again.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.ops().await, ["start user unknown outcome_unknown"]);
+        assert_eq!(w.fake.commands().len(), 1, "the launch was repeated");
+        // A run with no session yet takes no follow-up.
+        assert!(w.runner.follow_up(w.task, "too early", Actor::User).await.is_err());
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups").await, 0);
+        // A second start is refused while the first is unsettled: its run is still open.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "already_started"));
+        assert_eq!(w.fake.commands().len(), 1);
+
+        // Looked at again, with the session now in the list under the run's name: taken as the run's.
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let settled = w.runner.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "started")]);
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[3]));
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
+        assert_eq!(w.fake.commands().len(), 1, "settling it ran a command");
+
+        // Looked at again with nothing under that name: it did not start, and the task can be started anew.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        let settled = w.runner.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Failed, "not_started")]);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(w.one::<String>("SELECT name_tag FROM runs WHERE ended_at IS NULL").await.split('-').nth(3), Some("r2"));
+
+        // Two sessions under the run's name: neither is taken for the run's.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[2], Some(&name), Shown::Working, &w.checkout());
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let settled = w.runner.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await, None);
+
+        // While the list cannot be read, nothing is concluded.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert!(w.runner.reconcile().await.unwrap().iter().all(|report| report.state == State::Unknown));
+        assert_eq!(w.ops().await, ["start user unknown outcome_unknown"]);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_or_is_refused_by_claude_code_leaves_nothing_running() {
+        // A folder Claude Code does not trust yet: said so, and bot-hq does not trust it for the user.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::NotTrusted);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "needs_trust"), "{report:?}");
+        assert!(report.text.contains(&w.checkout().display().to_string()), "{}", report.text);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+
+        // The command exits with an error and nothing is listed: not started.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::ExitsWithAnError);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_started"), "{report:?}");
+        assert!(report.text.contains("the service could not be reached"), "{}", report.text);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+
+        // It names one session and the list shows another under the run's name: not taken on either's word.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::NamesAnotherSessionThanTheList);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await, None);
+
+        // It says it started a session and none is listed: unknown, not a success.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::SaysItRanAndNothingIsListed);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await, None);
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_when_the_task_or_the_project_is_not_ready_for_one() {
+        let w = World::new().await;
+        // A number two files carry: which file is the task is the user's call.
+        sqlx::query("UPDATE tasks SET problem = 'two files carry task 1: tasks/001-a.md and tasks/001-b.md'").execute(w.db.pool()).await.unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "task_problem"));
+        assert!(report.text.contains("tasks/001-b.md"));
+        sqlx::query("UPDATE tasks SET problem = NULL").execute(w.db.pool()).await.unwrap();
+
+        // Not agreed yet, done, or dropped.
+        for (number, status) in [(2, "idea"), (3, "done"), (4, "dropped")] {
+            let task = w.new_task(number, status).await;
+            assert_eq!(word(&w.runner.start(task, "brief", Actor::Driver).await.unwrap()), (State::Failed, "not_agreed"), "{status}");
+        }
+        // No brief.
+        assert_eq!(word(&w.runner.start(w.task, "  \n", Actor::User).await.unwrap()), (State::Failed, "no_brief"));
+        // A task nobody knows is an error, not an operation.
+        assert!(w.runner.start(999, "brief", Actor::User).await.is_err());
+        // The list cannot be read: what else runs in the project is not known.
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "registry_unreadable"));
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a refused start ran a command");
+
+        // Started once: not twice.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "already_started"));
+        assert_eq!(w.fake.commands().len(), 1);
+        // Every request was written down, refused or not.
+        assert_eq!(w.ops().await.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn no_more_tasks_run_in_a_project_than_its_limit() {
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap();
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[0], Shown::Working);
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[1], None, Shown::Idle, &w.checkout().join(".claude/worktrees/b-task"));
+        let report = w.runner.start(third, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "at_capacity"), "{report:?}");
+        // A session with no process holds no place.
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert_eq!(word(&w.runner.start(third, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_while_another_task_still_sits_in_the_checkout_itself() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        // The first session is alive and has not moved to a worktree of its own.
+        let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "checkout_in_use"), "{report:?}");
+        assert!(report.text.contains("task 1"), "{}", report.text);
+        assert_eq!(w.fake.commands().len(), 1);
+        // Moved to its own worktree: the checkout is free.
+        w.show(SESSIONS[0], Shown::Working);
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // A start whose outcome is unknown may be sitting there too.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_a_checkout_that_is_clean_and_current_and_records_what_it_branched_from() {
+        let w = World::new().await;
+        // Somebody's uncommitted change to a tracked file in the native checkout.
+        std::fs::write(w.checkout().join("README.md"), "changed here\n").unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "checkout_not_current"), "{report:?}");
+        assert!(report.text.contains("uncommitted"), "{}", report.text);
+        assert_eq!((w.fake.commands().len(), w.one::<i64>("SELECT COUNT(*) FROM runs").await), (0, 0));
+        assert_eq!(std::fs::read_to_string(w.checkout().join("README.md")).unwrap(), "changed here\n", "the change was thrown away");
+        git(&w.checkout(), &["checkout", "-q", "--", "README.md"]);
+
+        // The remote has moved on: the checkout is brought forward, and the run records the commit it has.
+        std::fs::write(w.path("seed/two.txt"), "two\n").unwrap();
+        git(&w.path("seed"), &["add", "."]);
+        git(&w.path("seed"), &["commit", "-q", "-m", "two"]);
+        git(&w.path("seed"), &["push", "-q", "origin", "main"]);
+        let newest = git(&w.path("seed"), &["rev-parse", "HEAD"]);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(w.one::<Option<String>>("SELECT base_commit FROM runs").await, Some(newest.clone()));
+        assert_eq!(git(&w.checkout(), &["rev-parse", "HEAD"]), newest);
+
+        // The user's local settings for the project come along; a broken file stops the start.
+        let w = World::new().await;
+        std::fs::create_dir_all(w.path("user/.claude")).unwrap();
+        std::fs::write(w.path("user/.claude/settings.local.json"), "{ not json").unwrap();
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "local_settings_broken"));
+        std::fs::write(w.path("user/.claude/settings.local.json"), r#"{"enabledPlugins": {"a@b": true}}"#).unwrap();
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(w.path("data/native/runs/1/settings.json")).unwrap()).unwrap();
+        assert_eq!(written["enabledPlugins"]["a@b"], true);
+    }
+
+    /// A world whose first task has been started, with its session in a worktree of its own.
+    async fn started() -> World {
+        let w = World::new().await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[0], Shown::Working);
+        w.fake.calls.lock().unwrap().clear();
+        w.fake.seen.lock().unwrap().clear();
+        w
+    }
+
+    #[tokio::test]
+    async fn only_the_user_stops_removes_or_delivers_now() {
+        let w = started().await;
+        for report in [
+            w.runner.stop(w.task, Actor::Driver).await.unwrap(),
+            w.runner.remove(w.task, Actor::Driver, None).await.unwrap(),
+            w.runner.remove(w.task, Actor::Driver, Some("abc1234@a-task")).await.unwrap(),
+            w.runner.deliver_now(w.task, Actor::Driver).await.unwrap(),
+        ] {
+            assert_eq!(word(&report), (State::Failed, "users_only"), "{report:?}");
+        }
+        assert_eq!(w.fake.calls(), [] as [String; 0], "a refused request reached Claude Code");
+        // What the Driver asked for is on record.
+        assert_eq!(w.ops().await[1..], ["stop driver failed users_only", "remove driver failed users_only", "remove driver failed users_only", "deliver_now driver failed users_only"]);
+        // The Driver may send a follow-up and may hold a task.
+        let (tag, _) = w.runner.follow_up(w.task, "Also update the README.", Actor::Driver).await.unwrap();
+        assert!(is_tag(&tag));
+        w.runner.hold(w.task, true).await.unwrap();
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_for_a_session_that_is_alive_waits_for_its_turn_end() {
+        let w = started().await;
+        for how in [Shown::Working, Shown::Idle, Shown::Waiting] {
+            w.show(SESSIONS[0], how);
+            let (tag, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+            assert!(is_tag(&tag));
+            assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{how:?}: {report:?}");
+        }
+        assert_eq!(w.states().await, ["queued 0", "queued 0", "queued 0"]);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session that is alive was woken");
+        assert_eq!(w.ops().await.len(), 1, "a follow-up that only waits is not an operation");
+        // A follow-up needs a session to go to.
+        let other = w.new_task(2, "agreed").await;
+        assert!(w.runner.follow_up(other, "too early", Actor::User).await.is_err());
+        assert!(w.runner.follow_up(w.task, "  ", Actor::User).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_for_a_session_with_no_process_wakes_it_with_the_claim_made_first() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let (tag, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+
+        // One wake, of the run's own session, in the checkout, and its prompt is the marked text the hook would have printed.
+        let commands = w.fake.commands();
+        assert_eq!(commands, [format!("resume {} in {}: [follow-up {tag} from the Driver] Also update the README.", SESSIONS[0], w.checkout().display())]);
+        // When the wake was made, the message was already claimed for that route and the operation written down.
+        let seen = w.fake.seen.lock().unwrap().clone();
+        assert_eq!((&seen[0].0, &seen[0].1), (&vec!["start succeeded".to_string(), "resume running".to_string()], &vec!["claimed resume".to_string()]));
+        // A wake is not a receipt: the message stays claimed until Claude Code's record shows it.
+        assert_eq!(w.states().await, ["claimed 1"]);
+        assert_eq!(w.ops().await[1], "resume driver succeeded woke");
+
+        // The run's settings file was written again for the wake, by the app as it is now: here, one
+        // whose program has moved since the start.
+        let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
+        let later = Runner::new(w.db.clone(), w.fake.clone(), Checkouts::new(), w.queue.clone(), moved);
+        w.show(SESSIONS[0], Shown::NoProcess);
+        later.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(w.path("data/native/runs/1/settings.json")).unwrap()).unwrap();
+        let hook = written["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(hook.starts_with("'/Applications/bot-hq 2/bot-hq' native-hook turn-end ") && hook.ends_with(" --run 1"), "{hook}");
+        assert_eq!(written["hooks"]["Stop"].as_array().unwrap().len(), 1, "the hook was added a second time");
+
+        // One message per wake: a second one waits for the turn's end, like any other.
+        let (_, report) = w.runner.follow_up(w.task, "And the tests.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"));
+        assert_eq!(w.fake.commands().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_woken_unless_the_list_shows_exactly_no_process() {
+        let w = started().await;
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(report.state, State::Nothing);
+
+        // Not listed at all.
+        w.show(SESSIONS[0], Shown::Absent);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "session_gone"));
+        // The list cannot be read.
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        // The stopped row beside an entry that could be about any session.
+        w.fake.rows.lock().unwrap().push(json!({}));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
+        w.fake.rows.lock().unwrap().retain(|row| row.get("sessionId").is_some());
+        // A row without a process that is not the stopped row as recorded (an interactive session's).
+        w.fake.rows.lock().unwrap()[0]["kind"] = json!("interactive");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]), "something was woken or claimed");
+
+        // On hold, or open in a task view: not even looked up.
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.calls.lock().unwrap().clear();
+        w.runner.hold(w.task, true).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
+        w.runner.hold(w.task, false).await.unwrap();
+        w.queue.set_attached(1, true).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "open_in_a_view"));
+        assert_eq!(w.fake.calls(), [] as [String; 0]);
+        // And with nothing waiting there is nothing to look up either.
+        w.queue.set_attached(1, false).await.unwrap();
+        let tag = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.cancel(&tag).await.unwrap());
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.fake.calls(), [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_starts_a_copy_stops_the_copy_and_holds_the_task() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::StartsACopy);
+        let (tag, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
+
+        // The copy, named by Claude Code's own reply and found in its list, is stopped. The run's own session is not touched.
+        let commands = w.fake.commands();
+        assert_eq!(commands[1..], [format!("stop {}", short(COPY))], "{commands:?}");
+        let copy = sqlx::query("SELECT run_id, claude_session_id, stopped_at, note FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((copy.get::<i64, _>("run_id"), copy.get::<String, _>("claude_session_id").as_str()), (1, COPY));
+        assert!(copy.get::<Option<String>, _>("stopped_at").is_some());
+        // Nothing is removed: the copy's work, if it did any, is still there.
+        assert!(commands.iter().all(|call| !call.starts_with("remove")));
+        // The message went to the copy, not to the task: the user decides what becomes of it.
+        assert_eq!(w.states().await, ["uncertain 1"]);
+        assert!(report.text.contains(&tag));
+        // The task is held, so nothing more is sent on its own.
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        assert_eq!(w.ops().await[1], "resume user failed copy_started");
+
+        // A copy the list does not show under the id the reply gave is recorded, and nothing is stopped.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::SaysItStartedACopyAndNoneIsListed);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "something was stopped that the list does not show");
+        let copy = sqlx::query("SELECT claude_session_id, stopped_at, note FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (short(COPY), None));
+        assert!(copy.get::<String, _>("note").contains("not stopped"));
+        assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["uncertain 1".to_string()], 1));
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_failed_before_it_began_sends_the_message_back_once_and_an_unknown_one_never() {
+        // It exits with an error and the list still shows no process: it did not go out.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().extend([Wake::ExitsWithAnError, Wake::ExitsWithAnError]);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "wake_failed"), "{report:?}");
+        assert!(report.text.contains("the service could not be reached"));
+        assert_eq!(w.states().await, ["queued 1"]);
+        // Offered once more; after that the user decides.
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Failed, "wake_failed"));
+        assert_eq!(w.states().await, ["uncertain 2"]);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.fake.commands().len(), 2);
+
+        // A folder Claude Code does not trust: the same, with its own word.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::NotTrusted);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "needs_trust"));
+        assert_eq!(w.states().await, ["queued 1"]);
+
+        // Killed at its time limit: whether it went out is not known. The claim stands and nothing is sent again.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::TimesOut);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.states().await, ["claimed 1"]);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.fake.commands().len(), 1, "an unknown wake was repeated");
+
+        // It exits with an error, and a session that was not listed before is there now. It may be a
+        // copy that got the message: nothing is sent again, and nothing is stopped on a suspicion.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndSomethingNewIsListed);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.states().await, ["claimed 1"]);
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session was stopped on a suspicion");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM copies").await, 0);
+        // The same when what is new in the list cannot even be read.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndAnEntryCannotBeRead);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!((word(&report), w.states().await), ((State::Unknown, "outcome_unknown"), vec!["claimed 1".to_string()]), "{report:?}");
+
+        // It says it woke a session that is not the task's: nothing is concluded, and the task is held.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::SaysItWokeAnotherSession);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["claimed 1".to_string()], 1));
+
+        // It exits with an error, but the session is alive afterwards: not proof that it did not go out.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndTheSessionIsAlive);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.states().await, ["claimed 1"]);
+    }
+
+    #[tokio::test]
+    async fn deliver_now_stops_the_session_waits_for_it_and_wakes_it() {
+        let w = started().await;
+        let (tag, _) = w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        assert_eq!(
+            w.fake.commands(),
+            [format!("stop {}", short(SESSIONS[0])), format!("resume {} in {}: [follow-up {tag} from the user, through bot-hq] Stop what you are doing and read this.", SESSIONS[0], w.checkout().display())]
+        );
+        assert_eq!(w.ops().await[1..], ["deliver_now user succeeded woke", "resume user succeeded woke"]);
+
+        // The session does not stop in time: nothing more is done, and the message still waits.
+        let w = started().await;
+        w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "still_running"), "{report:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![format!("stop {}", short(SESSIONS[0]))], vec!["queued 0".to_string()]));
+
+        // Nothing to deliver: the session is left alone.
+        let w = started().await;
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn stop_and_remove_act_on_the_runs_own_row_and_on_nothing_else() {
+        let w = started().await;
+        // A session that carries the run's name and is not the run's (a copy), and one whose short id begins the same.
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(COPY, Some(&name), Shown::Working, &w.checkout());
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "stopped"));
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "something other than the run's own session was stopped");
+        // Stopped is not ended: the run can be woken.
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Nothing, "no_process"));
+
+        // A session that was told to stop and still shows a process was not stopped.
+        let w = started().await;
+        w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Failed, "still_running"));
+
+        // The list shows the run's session under another short id than the run recorded: not acted on.
+        let w = started().await;
+        w.fake.rows.lock().unwrap()[0]["id"] = json!("0badc0de");
+        for report in [w.runner.stop(w.task, Actor::User).await.unwrap(), w.runner.remove(w.task, Actor::User, None).await.unwrap()] {
+            assert_eq!(word(&report), (State::Failed, "not_the_runs_own"), "{report:?}");
+        }
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // Remove: Claude Code's own refusal is passed on, word for word.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let refusal = "a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+        w.fake.removes.lock().unwrap().push_back(Remove::Refuses(refusal));
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "refused_by_claude"), "{report:?}");
+        assert!(report.text.contains(refusal.trim()), "{}", report.text);
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        // The discard word goes out only when the user gives it.
+        assert_eq!(w.fake.commands(), [format!("remove {} -", short(SESSIONS[0]))]);
+        let report = w.runner.remove(w.task, Actor::User, Some("abc1234@a-task")).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "removed"), "{report:?}");
+        assert_eq!(w.fake.commands()[1], format!("remove {} abc1234@a-task", short(SESSIONS[0])));
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+        // The run is over; the task's status is the user's word and stays.
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
+        assert!(w.runner.stop(w.task, Actor::User).await.is_err(), "a task with no run was stopped");
+
+        // A session Claude Code no longer lists is gone already.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::Absent);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_operations_on_one_task_never_overlap_and_two_tasks_do_not_wait_for_each_other() {
+        let w = World::new().await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.gate.lock().unwrap() = Some(gate.clone());
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        // The launch is under way and waits.
+        while w.fake.commands().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A second request for the same task waits for the first.
+        let second = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        // A request for another task is answered meanwhile.
+        let other = w.new_task(2, "idea").await;
+        let answered = tokio::time::timeout(Duration::from_secs(20), w.runner.start(other, "brief", Actor::User)).await;
+        assert_eq!(word(&answered.expect("a request for another task waited for the first task's").unwrap()), (State::Failed, "not_agreed"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!second.is_finished(), "a second operation on the task ran while the first was under way");
+        assert_eq!(w.ops().await.iter().filter(|op| op.starts_with("start user")).count(), 2, "the waiting request was written down early");
+
+        gate.add_permits(1);
+        let in_time = |handle| tokio::time::timeout(Duration::from_secs(20), handle);
+        assert_eq!(word(&in_time(starting).await.expect("the first start never ended").unwrap()), (State::Succeeded, "started"));
+        assert_eq!(word(&in_time(second).await.expect("the second start never ended").unwrap()), (State::Failed, "already_started"));
+        assert_eq!(w.fake.commands().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_starts_in_one_project_do_not_pass_each_other() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        // Both starts get as far as their look at Claude Code's list, if they can.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.list_gate.lock().unwrap() = Some(gate.clone());
+        let one = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        while w.fake.calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let two = tokio::spawn({
+            let runner = w.runner.clone();
+            async move { runner.start(second, "brief", Actor::User).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.fake.calls().len(), 1, "a second start in the project looked at the checkout while the first was under way");
+        *w.fake.list_gate.lock().unwrap() = None;
+        gate.add_permits(8);
+
+        // The first runs, in the checkout itself for now; the second finds it there.
+        let in_time = |handle| tokio::time::timeout(Duration::from_secs(20), handle);
+        assert_eq!(word(&in_time(one).await.expect("the first start never ended").unwrap()), (State::Succeeded, "started"));
+        assert_eq!(word(&in_time(two).await.expect("the second start never ended").unwrap()), (State::Failed, "checkout_in_use"));
+        assert_eq!(w.fake.commands().len(), 1, "two sessions were started in one checkout");
+    }
+
+    #[tokio::test]
+    async fn operations_left_open_when_the_app_went_away_are_settled_by_looking() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        // As a crash leaves them: a start with no run yet, and a wake under way.
+        let second = w.new_task(2, "agreed").await;
+        sqlx::query("INSERT INTO ops (task_id, kind, requested_by, state, started_at) VALUES (?, 'start', 'user', 'running', 'then')").bind(second).execute(w.db.pool()).await.unwrap();
+        let tag = w.queue.enqueue(1, "in flight", Sender::User).await.unwrap();
+        let out = w.queue.claim(1, Route::Resume).await.unwrap().unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, 1, 'resume', 'user', ?, 'running', 'then')")
+            .bind(w.task)
+            .bind(json!({"tag": tag, "offer": out.offer}).to_string())
+            .execute(w.db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, 1, 'stop', 'user', 'running', 'then')").bind(w.task).execute(w.db.pool()).await.unwrap();
+
+        let settled = w.runner.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Failed, "not_started"), (State::Unknown, "outcome_unknown"), (State::Unknown, "outcome_unknown")]);
+        // Nothing was run to find out, and the message that may have gone out is not sent again.
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        assert_eq!(w.states().await, ["claimed 1"]);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE state = 'running'").await, 0);
+        // The wake's session is alive when looked at again: it did wake.
+        w.show(SESSIONS[0], Shown::Working);
+        let again = w.runner.reconcile().await.unwrap();
+        assert!(again.iter().any(|report| word(report) == (State::Succeeded, "woke")), "{again:?}");
+        assert_eq!(w.states().await, ["claimed 1"]);
+    }
+
+    #[test]
+    fn a_runs_name_is_one_claude_code_takes_whatever_the_project_is_called() {
+        for (project, stem) in [("pilot", "bhq-pilot-t12-r3-"), ("My_App.Name", "bhq-my-app-name-t12-r3-"), ("--x--", "bhq-x-t12-r3-"), ("ÅÄÖ", "bhq-p-t12-r3-")] {
+            let name = name_for(project, 12, 3);
+            assert!(name.starts_with(stem) && name.len() == stem.len() + 4, "{project}: {name}");
+            assert!(name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')), "{name}");
+        }
+        assert!(name_for(&"x".repeat(300), 1, 1).len() <= 100);
+        assert_ne!(name_for("pilot", 1, 1), name_for("pilot", 1, 1), "two runs got one name");
+    }
+}
