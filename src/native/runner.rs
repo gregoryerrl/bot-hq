@@ -1997,6 +1997,15 @@ mod tests {
         // A session with no process holds no place.
         w.show(SESSIONS[0], Shown::NoProcess);
         assert_eq!(word(&w.runner.start(third, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // Nor does a session Claude Code no longer lists: neither in the project's count, nor in the checkout.
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[0], Shown::Absent);
+        let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "a session that is gone held a place: {report:?}");
     }
 
     #[tokio::test]
