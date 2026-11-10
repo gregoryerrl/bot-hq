@@ -660,6 +660,19 @@ impl Runner {
                 return Ok(Report::nothing("checkout_in_use", text));
             }
         }
+        // The run's settings file is written again: a wake reads it anew, and
+        // the hook's program or its socket may have moved since the start,
+        // or the user's local settings have changed. If it cannot be
+        // written as it should be now, the session is not woken with the
+        // old one; the message waits.
+        let local = match checkout::local_settings(&project.user_repo) {
+            LocalSettings::None => None,
+            LocalSettings::Some(local) => Some(local),
+            LocalSettings::Broken(why) => return Ok(Report::nothing("local_settings_broken", format!("{why}. The message waits."))),
+        };
+        if let Err(failed) = launch::write_settings(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket) {
+            return Ok(Report::nothing("settings_failed", format!("the run's settings file could not be written: {failed:#}. The message waits.")));
+        }
         // Claimed before anything leaves; the turn-end hook cannot take it now.
         let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
             return Ok(Report::nothing("nothing_waiting", "no message could be taken"));
@@ -670,14 +683,6 @@ impl Runner {
             Sender::Driver => "driver",
         };
         let op = self.begin(task_id, Some(run.id), "resume", by, json!({"tag": tag, "offer": claimed.offer})).await?;
-        // The run's settings file is written again: a wake reads it anew, and
-        // the hook's program or its socket may have moved since the start. A
-        // local settings file that cannot be used now leaves the old one.
-        match checkout::local_settings(&project.user_repo) {
-            LocalSettings::Broken(_) => {}
-            LocalSettings::None => drop(launch::write_settings(&self.places.runs_dir(), run.id, None, &self.places.exe, &self.places.socket)),
-            LocalSettings::Some(local) => drop(launch::write_settings(&self.places.runs_dir(), run.id, Some(&local), &self.places.exe, &self.places.socket)),
-        }
         // Every session listed before the wake: a copy is one that was not.
         let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone())).collect();
         let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
@@ -819,15 +824,11 @@ impl Runner {
         };
         let (run, session) = match self.session_of(task_id).await {
             Ok(found) => found,
-            Err(none) => {
-                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
-                return Err(none);
-            }
+            Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
-            sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
-            return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+            return self.finish(op, Some(run.id), State::Failed, "nothing_waiting", "no message is waiting to be delivered").await;
         }
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
@@ -860,16 +861,13 @@ impl Runner {
         };
         let (run, session) = match self.session_of(task_id).await {
             Ok(found) => found,
-            Err(none) => {
-                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
-                return Err(none);
-            }
+            Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
             Sight::NoProcess => {
-                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
-                Ok(Report::nothing("no_process", "the session has no process"))
+                self.set_hold(task_id, true).await?;
+                self.finish(op, Some(run.id), State::Succeeded, "no_process", "the session has no process; the task is on hold, so nothing is sent to it until you take the hold off").await
             }
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 let short = match own_short(listed.as_ref(), &run) {
@@ -878,7 +876,9 @@ impl Runner {
                 };
                 self.claude.stop(&short).await;
                 if self.shows_no_process(&session).await {
-                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped")).await
+                    // Stopped by its user: it is not woken again for a waiting message until they say so.
+                    self.set_hold(task_id, true).await?;
+                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped; the task is on hold, so nothing is sent to it until you take the hold off")).await
                 } else {
                     self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process")).await
                 }
@@ -904,10 +904,7 @@ impl Runner {
         };
         let (run, session) = match self.session_of(task_id).await {
             Ok(found) => found,
-            Err(none) => {
-                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(self.db.pool()).await?;
-                return Err(none);
-            }
+            Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
         let listed = self.listed().await;
         if registry::sight(listed.as_ref(), &session) == Sight::Gone {
@@ -963,8 +960,14 @@ impl Runner {
     }
 
     /// Put the task on hold, or take it off: while it is on hold none of its
-    /// messages is delivered.
-    pub async fn hold(&self, task_id: i64, on: bool) -> Result<()> {
+    /// messages is delivered. The user's alone: a hold is how a session its
+    /// user stopped stays stopped.
+    pub async fn hold(&self, task_id: i64, on: bool, by: Actor) -> Result<()> {
+        ensure!(by == Actor::User, "only you can put a task on hold or take it off");
+        self.set_hold(task_id, on).await
+    }
+
+    async fn set_hold(&self, task_id: i64, on: bool) -> Result<()> {
         let done = sqlx::query("UPDATE tasks SET hold = ?, updated_at = ? WHERE id = ?").bind(on).bind(now()).bind(task_id).execute(self.db.pool()).await?;
         ensure!(done.rows_affected() == 1, "there is no task {task_id}");
         Ok(())
@@ -1783,11 +1786,15 @@ mod tests {
         assert_eq!(w.fake.calls(), [] as [String; 0], "a refused request reached Claude Code");
         // What the Driver asked for is on record.
         assert_eq!(w.ops().await[1..], ["stop driver failed users_only", "remove driver failed users_only", "remove driver failed users_only", "deliver_now driver failed users_only"]);
-        // The Driver may send a follow-up and may hold a task.
+        // The Driver may send a follow-up. A hold is yours: it is how a session you stopped stays stopped.
         let (tag, _) = w.runner.follow_up(w.task, "Also update the README.", Actor::Driver).await.unwrap();
         assert!(is_tag(&tag));
-        w.runner.hold(w.task, true).await.unwrap();
+        assert!(w.runner.hold(w.task, true, Actor::Driver).await.is_err());
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0);
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
         assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        assert!(w.runner.hold(w.task, false, Actor::Driver).await.is_err());
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "the Driver took a hold off");
     }
 
     #[tokio::test]
@@ -1836,10 +1843,20 @@ mod tests {
         assert!(hook.starts_with("'/Applications/bot-hq 2/bot-hq' native-hook turn-end ") && hook.ends_with(" --run 1"), "{hook}");
         assert_eq!(written["hooks"]["Stop"].as_array().unwrap().len(), 1, "the hook was added a second time");
 
+        // The user's local settings file is broken now: the session is not woken with the old file.
+        w.show(SESSIONS[0], Shown::NoProcess);
+        std::fs::create_dir_all(w.path("user/.claude")).unwrap();
+        std::fs::write(w.path("user/.claude/settings.local.json"), "{ not json").unwrap();
+        let (_, report) = w.runner.follow_up(w.task, "And the licence.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "local_settings_broken"), "{report:?}");
+        assert_eq!((w.fake.commands().len(), w.states().await.last().cloned()), (2, Some("queued 0".to_string())));
+        std::fs::remove_file(w.path("user/.claude/settings.local.json")).unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
         // One message per wake: a second one waits for the turn's end, like any other.
         let (_, report) = w.runner.follow_up(w.task, "And the tests.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"));
-        assert_eq!(w.fake.commands().len(), 2);
+        assert_eq!(w.fake.commands().len(), 3);
     }
 
     #[tokio::test]
@@ -1868,9 +1885,9 @@ mod tests {
         // On hold, or open in a task view: not even looked up.
         w.show(SESSIONS[0], Shown::NoProcess);
         w.fake.calls.lock().unwrap().clear();
-        w.runner.hold(w.task, true).await.unwrap();
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
-        w.runner.hold(w.task, false).await.unwrap();
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
         w.queue.set_attached(1, true).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "open_in_a_view"));
         assert_eq!(w.fake.calls(), [] as [String; 0]);
@@ -2082,8 +2099,9 @@ mod tests {
 
         // Nothing to deliver: the session is left alone.
         let w = started().await;
-        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "nothing_waiting"));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
+        assert_eq!(w.ops().await[1], "deliver_now user failed nothing_waiting", "what you asked for is not on record");
     }
 
     #[tokio::test]
@@ -2096,7 +2114,14 @@ mod tests {
         assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "something other than the run's own session was stopped");
         // Stopped is not ended: the run can be woken.
         assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
-        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Nothing, "no_process"));
+        // A session you stopped stays stopped: a message that waits for it does not wake it again.
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        w.queue.enqueue(1, "for later", Sender::User).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "no_process"));
+        // Until you take the hold off.
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
 
         // A session that was told to stop and still shows a process was not stopped.
         let w = started().await;
@@ -2128,7 +2153,12 @@ mod tests {
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
         // The run is over; the task's status is the user's word and stays.
         assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
-        assert!(w.runner.stop(w.task, Actor::User).await.is_err(), "a task with no run was stopped");
+        // With no run left, a request finds nothing to act on, and stays on record.
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Failed, "no_session"));
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "no_session"));
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "no_session"));
+        let ops = w.ops().await;
+        assert_eq!(ops[ops.len() - 3..], ["stop user failed no_session", "remove user failed no_session", "deliver_now user failed no_session"]);
 
         // A session Claude Code no longer lists is gone already.
         let w = started().await;
