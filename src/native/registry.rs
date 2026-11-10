@@ -7,10 +7,15 @@
 //! - **What cannot be read is unknown.** A failed command, text that is not
 //!   the expected JSON, a row that does not say: none of these is "stopped"
 //!   or "idle". Nothing is resumed and nothing is concluded from them.
-//! - **"No process" needs the session's own row.** It is said only of a row
-//!   carrying the FULL session id, with no process id and no status: the
-//!   shape a stopped session had on 2.1.322. A short id, a name or a missing
-//!   row never amounts to it.
+//! - **"No process" is a row that says so, never one that says little.** It
+//!   lets a session be woken, and waking one that is alive starts a copy. So
+//!   it is said only of the stopped row as recorded on 2.1.322: the FULL
+//!   session id, its own short id, a background session, state `done`, and no
+//!   process id, status or wait. A row that merely lacks fields is unknown.
+//! - **An entry that might contradict a row takes its word away.** An entry
+//!   of the same session that cannot be read, or one that names no session at
+//!   all, may say the opposite. While there is one, the session is neither
+//!   "no process" nor "gone".
 //! - **The list is everyone's.** It holds the user's interactive sessions and
 //!   background sessions bot-hq never started. A row is a task's only by its
 //!   session id.
@@ -45,10 +50,22 @@ pub struct AgentRow {
 /// The registry as read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registry {
+    /// Every entry whose fields are of the expected kinds.
     pub rows: Vec<AgentRow>,
-    /// Entries of the list that could not be read as a row. While there are
-    /// any, a session that is not among `rows` may be one of them.
-    pub unreadable: usize,
+    /// The session ids of entries that name a session and could not be read
+    /// as a row. Such an entry says something about that session that this
+    /// reader cannot use.
+    pub garbled: Vec<String>,
+    /// How many entries name no session at all (they may be among `rows`).
+    /// Any of them might be about any session.
+    pub nameless: usize,
+}
+
+impl Registry {
+    /// Entries that could not be read as a session's row.
+    pub fn unreadable(&self) -> usize {
+        self.garbled.len() + self.nameless
+    }
 }
 
 /// Read the registry's JSON: a list of rows.
@@ -60,11 +77,23 @@ pub fn parse(json: &str) -> Result<Registry, String> {
     };
     let mut registry = Registry::default();
     for entry in entries {
-        // Only an object is a row; one whose fields have other types than
-        // expected is counted, not guessed at.
-        match entry.is_object().then(|| serde_json::from_value::<AgentRow>(entry)) {
-            Some(Ok(row)) => registry.rows.push(row),
-            _ => registry.unreadable += 1,
+        // Whose entry it is, read before anything else, so that an entry
+        // whose other fields are not as expected is still known to be that
+        // session's.
+        let session = entry
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let row = if entry.is_object() { serde_json::from_value::<AgentRow>(entry).ok() } else { None };
+        match (row, session) {
+            (Some(row), Some(_)) => registry.rows.push(row),
+            (Some(row), None) => {
+                registry.rows.push(row);
+                registry.nameless += 1;
+            }
+            (None, Some(session)) => registry.garbled.push(session),
+            (None, None) => registry.nameless += 1,
         }
     }
     Ok(registry)
@@ -132,24 +161,37 @@ pub fn sight(registry: Option<&Registry>, session_id: &str) -> Sight {
     let Some(registry) = registry else {
         return Sight::Unknown;
     };
+    if session_id.is_empty() || registry.garbled.iter().any(|id| id == session_id) {
+        return Sight::Unknown;
+    }
     let mut own = rows_of(registry, session_id);
     let row = match (own.next(), own.next()) {
         (Some(row), None) => row,
-        // Not among the rows that could be read. If every entry was read, it
-        // is not there; if not, it may be one of the others.
-        (None, _) if registry.unreadable == 0 && !session_id.is_empty() => return Sight::Gone,
+        // No row. It is gone only if no entry could be this session's.
+        (None, _) if registry.nameless == 0 => return Sight::Gone,
         _ => return Sight::Unknown,
     };
-    match (row.pid, row.status.as_deref()) {
-        (Some(pid), status) if pid > 0 => match status {
-            Some("busy") => Sight::Working,
-            Some("idle") => Sight::Idle,
-            Some("waiting") => Sight::Waiting(row.waiting_for.clone().unwrap_or_default()),
+    if let Some(pid) = row.pid {
+        // What is plainly seen is reported even beside entries that cannot be
+        // read. It grants nothing: only "no process" lets a session be woken.
+        return match (pid > 0, row.status.as_deref()) {
+            (true, Some("busy")) => Sight::Working,
+            (true, Some("idle")) => Sight::Idle,
+            (true, Some("waiting")) => Sight::Waiting(row.waiting_for.clone().unwrap_or_default()),
             _ => Sight::Unknown,
-        },
-        // The recorded shape of a stopped session: no process, no status.
-        (None, None) => Sight::NoProcess,
-        _ => Sight::Unknown,
+        };
+    }
+    // No process id. That alone says nothing: the row must be the stopped row
+    // as it was recorded, and no other entry may be about this session.
+    let stopped = row.kind.as_deref() == Some("background")
+        && row.state.as_deref() == Some("done")
+        && row.status.is_none()
+        && row.waiting_for.is_none()
+        && row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short));
+    if stopped && registry.nameless == 0 {
+        Sight::NoProcess
+    } else {
+        Sight::Unknown
     }
 }
 
@@ -163,8 +205,12 @@ fn only<'a>(mut rows: impl Iterator<Item = &'a AgentRow>) -> Option<&'a AgentRow
     rows.next().is_none().then_some(first)
 }
 
-/// The session's own row, when the registry has exactly one.
+/// The session's own row, when the registry has exactly one entry for it and
+/// could read it.
 pub fn row_of<'a>(registry: &'a Registry, session_id: &'a str) -> Option<&'a AgentRow> {
+    if registry.garbled.iter().any(|id| id == session_id) {
+        return None;
+    }
     only(rows_of(registry, session_id))
 }
 
@@ -207,7 +253,7 @@ mod tests {
 
     fn seen(ours: &str) -> Sight {
         let registry = parse(&recorded(ours)).expect("the recorded list parses");
-        assert_eq!(registry.unreadable, 0);
+        assert_eq!(registry.unreadable(), 0);
         assert_eq!(registry.rows.len(), 4);
         sight(Some(&registry), OURS)
     }
@@ -261,12 +307,16 @@ mod tests {
             let row = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done", "status": "{status}"}}"#);
             assert_eq!(seen(&row), Sight::Unknown, "no pid, status {status}");
         }
-        // A process id that is not one.
-        for pid in ["0", "-1", "null"] {
-            let row = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": {pid}, "state": "done"}}"#);
-            assert_ne!(seen(&row), Sight::Working, "pid {pid}");
-            assert!(!seen(&row).is_alive(), "pid {pid}");
+        // A process id that is not one: neither alive nor stopped.
+        for pid in ["0", "-1"] {
+            for status in ["", r#", "status": "busy""#] {
+                let row = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": {pid}, "state": "done"{status}}}"#);
+                assert_eq!(seen(&row), Sight::Unknown, "pid {pid}{status}");
+            }
         }
+        // A process id written as null is a process id that is not there.
+        let row = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": null, "state": "done"}}"#);
+        assert_eq!(seen(&row), Sight::NoProcess);
         // A live process whose status says nothing we know.
         for row in [
             format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296}}"#),
@@ -274,13 +324,85 @@ mod tests {
             format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296, "status": "waiting"}}"#),
         ] {
             let saw = seen(&row);
-            assert!(matches!(saw, Sight::Unknown | Sight::Waiting(_)), "{row} -> {saw:?}");
-            assert_ne!(saw, Sight::NoProcess, "{row}");
+            let expected = if row.contains("waiting") { Sight::Waiting(String::new()) } else { Sight::Unknown };
+            assert_eq!(saw, expected, "{row}");
         }
         // Waiting, with no word for what: the reason is left empty, not made up.
         let bare = seen(&format!(r#"{{"sessionId": "{OURS}", "pid": 38296, "status": "waiting"}}"#));
         assert_eq!(bare, Sight::Waiting(String::new()));
         assert_eq!(bare.waiting_for(), None);
+    }
+
+    /// Finding 8db39c8e: "no process" lets a session be woken, and waking one
+    /// that is alive starts a copy. So it is said of the recorded stopped row
+    /// and of nothing that merely lacks fields.
+    #[test]
+    fn a_row_that_only_lacks_fields_is_not_a_stopped_session() {
+        let stopped = format!(r#"{{"id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "sessionId": "{OURS}", "state": "done"}}"#);
+        assert_eq!(seen(&stopped), Sight::NoProcess, "the recorded stopped row itself");
+
+        let not_stopped = [
+            // The id and nothing else.
+            format!(r#"{{"sessionId": "{OURS}"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}"}}"#),
+            // No process id and no status, but a state that is not "done".
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "working"}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "blocked"}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "archived"}}"#),
+            // "done", but not a background session, or said to wait for something.
+            format!(r#"{{"id": "2db186c2", "kind": "interactive", "sessionId": "{OURS}", "state": "done"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "state": "done"}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done", "waitingFor": "input needed"}}"#),
+            // A short id that is not this session's.
+            format!(r#"{{"id": "ffffffff", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#),
+            format!(r#"{{"kind": "background", "sessionId": "{OURS}", "state": "done"}}"#),
+        ];
+        for row in not_stopped {
+            let registry = parse(&recorded(&row)).unwrap();
+            assert_eq!(sight(Some(&registry), OURS), Sight::Unknown, "{row}");
+        }
+    }
+
+    /// The second half of 8db39c8e: an entry that cannot be read as a row may
+    /// be this session's, and may say the opposite of the row that can.
+    #[test]
+    fn an_entry_that_might_contradict_a_row_takes_its_word_away() {
+        let stopped = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#);
+
+        // The session's own id on a second entry whose fields are not what
+        // they should be: the stopped row is no longer the whole story.
+        for second in [
+            format!(r#"{{"sessionId": "{OURS}", "pid": "38296", "status": "busy"}}"#),
+            format!(r#"{{"sessionId": "{OURS}", "pid": 38296, "status": 7}}"#),
+            format!(r#"{{"sessionId": "{OURS}", "state": ["working"]}}"#),
+        ] {
+            let registry = parse(&recorded(&format!("{stopped}, {second}"))).unwrap();
+            assert_eq!(sight(Some(&registry), OURS), Sight::Unknown, "{second}");
+            assert_eq!(row_of(&registry, OURS), None, "{second}");
+        }
+
+        // An entry that names no session could be anyone's, this one's included.
+        for nameless in ["{}", r#"{"pid": 38296, "status": "busy"}"#, r#"{"sessionId": null, "pid": 1}"#, r#"{"sessionId": 5}"#, r#""text""#, "[]", "null"] {
+            let registry = parse(&recorded(&format!("{stopped}, {nameless}"))).unwrap();
+            assert_eq!(sight(Some(&registry), OURS), Sight::Unknown, "stopped row beside {nameless}");
+            // And the session cannot be called gone while such an entry is there.
+            let registry = parse(&recorded(nameless)).unwrap();
+            assert_eq!(sight(Some(&registry), OURS), Sight::Unknown, "no row, beside {nameless}");
+        }
+
+        // A malformed entry that names ANOTHER session says nothing about this one.
+        let other = r#"{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x", "status": 3}"#;
+        let registry = parse(&recorded(&format!("{stopped}, {other}"))).unwrap();
+        assert_eq!(sight(Some(&registry), OURS), Sight::NoProcess);
+        assert_eq!(sight(Some(&registry), "aaaaaaaa-0000-0000-0000-000000000000"), Sight::Unknown);
+        let registry = parse(&recorded(other)).unwrap();
+        assert_eq!(sight(Some(&registry), OURS), Sight::Gone);
+
+        // What is plainly seen stays seen: a live row beside an entry that
+        // cannot be read is still shown as working. It grants nothing.
+        let live = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": 38296, "state": "working", "status": "busy"}}"#);
+        let registry = parse(&recorded(&format!("{live}, {{}}"))).unwrap();
+        assert_eq!(sight(Some(&registry), OURS), Sight::Working);
     }
 
     #[test]
@@ -306,14 +428,19 @@ mod tests {
         let others = parse(&recorded(r#"{"id": "aaaaaaaa", "sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": 1, "status": "busy"}"#)).unwrap();
         assert_eq!(sight(Some(&others), OURS), Sight::Gone);
 
-        // An entry that is not a readable row might be ours: unknown, not gone.
-        for odd in [r#""a string""#, r#"{"sessionId": 5}"#, r#"{"pid": "38296", "sessionId": "x"}"#, "[]"] {
+        // An entry that names no session might be ours: unknown, not gone.
+        for odd in [r#""a string""#, r#"{"sessionId": 5}"#, "[]"] {
             let registry = parse(&recorded(odd)).unwrap();
-            assert_eq!((registry.rows.len(), registry.unreadable), (3, 1), "{odd}");
+            assert_eq!((registry.rows.len(), registry.unreadable()), (3, 1), "{odd}");
             assert_eq!(sight(Some(&registry), OURS), Sight::Unknown, "{odd}");
             // A session that IS among the readable rows is still seen.
             assert_eq!(sight(Some(&registry), "05f075dc-48a8-42fa-b1fe-4c40d2ec2cca"), Sight::Waiting("input needed".into()));
         }
+        // One that names another session is that session's problem only.
+        let registry = parse(&recorded(r#"{"pid": "38296", "sessionId": "x"}"#)).unwrap();
+        assert_eq!((registry.rows.len(), registry.unreadable(), registry.garbled.as_slice()), (3, 1, ["x".to_string()].as_slice()));
+        assert_eq!(sight(Some(&registry), OURS), Sight::Gone);
+        assert_eq!(sight(Some(&registry), "x"), Sight::Unknown);
 
         // Two rows for one session id: which is it?
         let twice = format!(r#"{{"sessionId": "{OURS}", "pid": 1, "status": "busy"}}, {{"sessionId": "{OURS}", "state": "done"}}"#);
@@ -325,7 +452,7 @@ mod tests {
     #[test]
     fn fields_the_reader_does_not_know_are_ignored() {
         let registry = parse(r#"[{"id": "2db186c2", "sessionId": "2db186c2-7d3d-43d9-9ecd-d75125f27323", "pid": 7, "status": "busy", "state": "working", "somethingNew": {"nested": [1, 2]}, "model": "x"}]"#).unwrap();
-        assert_eq!((registry.rows.len(), registry.unreadable), (1, 0));
+        assert_eq!((registry.rows.len(), registry.unreadable()), (1, 0));
         assert_eq!(sight(Some(&registry), OURS), Sight::Working);
         let row = row_of(&registry, OURS).unwrap();
         assert_eq!((row.id.as_deref(), row.pid, row.started_at), (Some("2db186c2"), Some(7), None));
