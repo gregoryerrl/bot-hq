@@ -9,3 +9,5 @@
 //! and the participant connectors are off limits, and only `library.rs` may
 //! touch the signaling bridge (for the Context Library). The test fails the
 //! suite on any other `crate::` path named under `src/native/`.
+
+pub mod db;
