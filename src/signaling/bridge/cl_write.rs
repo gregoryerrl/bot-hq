@@ -31,6 +31,15 @@ pub(crate) enum WriteOp {
         new: String,
         expect: usize,
     },
+    /// Replace the whole body, but only over what the writer read: `expected`
+    /// is that body, or `None` for "there was no file" (then the file is
+    /// created). A file that changed, went away or appeared in between is
+    /// refused, in the same critical section as the write
+    /// ([`SignalingBridge::cl_write_file_if_unchanged`]).
+    ReplaceIf {
+        content: String,
+        expected: Option<String>,
+    },
 }
 
 /// What the write did, for the reply.
@@ -134,6 +143,46 @@ impl SignalingBridge {
         Ok(msg)
     }
 
+    /// How the refusal of [`Self::cl_write_file_if_unchanged`] starts when the
+    /// file is not as the writer read it. A caller tells that case (read
+    /// again, redo the change) from every other refusal by it.
+    pub const CL_WRITE_CONFLICT: &'static str = "write conflict";
+
+    /// [`Self::cl_write_file`] for a writer that edits a file it has read: the
+    /// replace lands only if the file is still exactly `expected` (the body
+    /// that was read), or, with `None`, only if there is still no file. The
+    /// comparison runs under the library lock, in the same critical section as
+    /// the write, so nothing can land in between.
+    ///
+    /// This is the guard for writers the session-keyed replace guard
+    /// ([`dropped_lines`]) cannot serve: one with no session row and no earlier
+    /// whole-file write of its own has no base there, and a writer's own
+    /// earlier lines are never protected from its own stale copy. A writer
+    /// that passes here has seen the whole current file, so that guard has
+    /// nothing to add and is not consulted. Every other guard applies as in
+    /// [`Self::cl_write_file`], and the snapshot names the writer the same way.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cl_write_file_if_unchanged(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: String,
+        project: String,
+        file_path: String,
+        content: String,
+        expected: Option<String>,
+        confirm_shrink: bool,
+    ) -> Result<String> {
+        // F10, as in `cl_write_file_with`: the new body is redacted; `expected`
+        // must match the file as it is.
+        let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
+        let op = WriteOp::ReplaceIf { content, expected };
+        let mut msg = self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, true).await?;
+        if redacted > 0 {
+            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
+        }
+        Ok(msg)
+    }
+
     /// Replace `expect_occurrences` occurrences of `old_string` with
     /// `new_string` in an EXISTING `file_path` under `project`'s CL root —
     /// the same contract as an ordinary file-edit tool, behind every guard
@@ -220,7 +269,7 @@ impl SignalingBridge {
         // an edit grows a file it never re-emits); this is the cheap early
         // refusal for a body that is over it on its own.
         let incoming = match &op {
-            WriteOp::Replace(c) | WriteOp::Append(c) => c.len(),
+            WriteOp::Replace(c) | WriteOp::Append(c) | WriteOp::ReplaceIf { content: c, .. } => c.len(),
             WriteOp::Edit { new, .. } => new.len(),
         };
         if incoming > MAX_WRITE_BYTES {
@@ -306,7 +355,10 @@ impl SignalingBridge {
             // edit NEEDS it and fails on an unreadable target; a replace does
             // not — it keeps writing with the advisories skipped, as it always
             // did (the shrink guard reads metadata, not the body).
-            let needs_body = matches!(op, WriteOp::Append(_) | WriteOp::Edit { .. });
+            let needs_body = matches!(
+                op,
+                WriteOp::Append(_) | WriteOp::Edit { .. } | WriteOp::ReplaceIf { expected: Some(_), .. }
+            );
             let old_body = match (exists, needs_body) {
                 (false, _) => None,
                 (true, true) => Some(
@@ -376,10 +428,38 @@ impl SignalingBridge {
                         edited,
                     )
                 }
+                // The conditional replace: each refusal starts with the marker
+                // its caller looks for, and nothing has been written.
+                (WriteOp::ReplaceIf { content, expected: None }, false, _) => (Done::Created, content),
+                (WriteOp::ReplaceIf { expected: None, .. }, true, _) => anyhow::bail!(
+                    "{}: '{fp}' already exists — it appeared since the writer looked, and nothing \
+                     was written. Read it before deciding what to do with it.",
+                    Self::CL_WRITE_CONFLICT
+                ),
+                (WriteOp::ReplaceIf { expected: Some(_), .. }, false, _) => anyhow::bail!(
+                    "{}: '{fp}' is no longer there — it was renamed or removed since it was read, \
+                     and nothing was written.",
+                    Self::CL_WRITE_CONFLICT
+                ),
+                (WriteOp::ReplaceIf { content, expected: Some(expected) }, true, Some(existing)) => {
+                    if existing != expected {
+                        anyhow::bail!(
+                            "{}: '{fp}' changed since it was read, and nothing was written. Read it \
+                             again and redo the change.",
+                            Self::CL_WRITE_CONFLICT
+                        );
+                    }
+                    if !confirm_shrink {
+                        assert_not_suspicious_shrink(&target, &fp, &content)?;
+                    }
+                    (Done::Replaced, content)
+                }
                 // An edit on a missing file was refused above, and an existing
-                // file's body was read with `?` for both ops that need it.
-                (WriteOp::Edit { .. }, _, _) | (WriteOp::Append(_), true, None) => {
-                    unreachable!("an edit or append reaches here only with a body")
+                // file's body was read with `?` for every op that needs it.
+                (WriteOp::Edit { .. }, _, _)
+                | (WriteOp::Append(_), true, None)
+                | (WriteOp::ReplaceIf { expected: Some(_), .. }, true, None) => {
+                    unreachable!("an edit, an append or a conditional replace reaches here only with a body")
                 }
             };
             // Both advisories compare against the pre-write body; neither ever
@@ -3445,5 +3525,67 @@ mod tests {
         assert_eq!(Writer::parse("cl: x.md (unversioned content found before a write)"), Writer::Outside);
         assert_eq!(Writer::parse("cl: 3 file(s) changed outside an agent write"), Writer::Outside);
         assert_eq!(Writer::parse("seed"), Writer::Other("seed".into()));
+    }
+
+    /// A writer that edits a file it has read (the native area's task files,
+    /// s-fcf14763 finding a67b0d9a): the write lands only over the very body
+    /// that was read, or only where there was no file. The session-keyed
+    /// replace guard cannot give that — it has no base for a writer that never
+    /// wrote the file whole, and it skips the writer's own earlier lines.
+    #[tokio::test]
+    async fn a_conditional_replace_lands_only_over_what_was_read() {
+        let (bridge, _storage, tmp) = bridge_with_data_dir().await;
+        let file = tmp.path().join("library/projects/bot-hq/tasks/001-a.md");
+        let write = |body: &'static str, expected: Option<&'static str>| {
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .cl_write_file_if_unchanged(
+                        "native-driver".into(),
+                        "driver".into(),
+                        "bot-hq".into(),
+                        "tasks/001-a.md".into(),
+                        body.into(),
+                        expected.map(str::to_string),
+                        false,
+                    )
+                    .await
+            }
+        };
+        let conflict = |outcome: Result<String>| {
+            let error = outcome.expect_err("the write went through");
+            assert!(error.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT), "{error}");
+            error.to_string()
+        };
+
+        // No file expected, none there: created.
+        assert!(write("one\n", None).await.unwrap().contains("created"));
+        // No file expected, but one is there now: refused, untouched.
+        assert!(conflict(write("other\n", None).await).contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+        // The body that was read is the body on disk: replaced.
+        assert!(write("one\ntwo\n", Some("one\n")).await.unwrap().contains("replaced"));
+        // A stale copy, from a writer with no earlier whole-file write of its
+        // own to serve as a base: refused, and the newer text stays.
+        assert!(conflict(write("one\nmine\n", Some("one\n")).await).contains("changed since it was read"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+        // An edit made outside any write tool counts the same.
+        std::fs::write(&file, "one\ntwo\nby hand\n").unwrap();
+        conflict(write("one\nthree\n", Some("one\ntwo\n")).await);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nby hand\n");
+
+        // Renamed or removed since it was read: refused, and not created anew.
+        std::fs::remove_file(&file).unwrap();
+        assert!(conflict(write("one\n", Some("one\ntwo\nby hand\n")).await).contains("no longer there"));
+        assert!(!file.exists(), "a file that had gone was written back");
+
+        // The other guards still apply: a replace that loses most of a file
+        // needs the shrink confirmation it was not given.
+        let long: &'static str = Box::leak("a long line of agreed text\n".repeat(40).into_boxed_str());
+        write(long, None).await.unwrap();
+        let shrunk = write("gone\n", Some(long)).await.expect_err("most of the file was dropped");
+        assert!(!shrunk.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT), "{shrunk}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), long);
     }
 }
