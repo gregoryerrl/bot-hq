@@ -70,8 +70,9 @@ const ASKED_BYTES: usize = 2 * 1024;
 /// A row longer than this is passed over without being held in memory.
 const LONGEST_ROW: usize = 16 * 1024 * 1024;
 
-/// One look reads about this much at most, so a first look at a long
-/// transcript does not hold its caller for long. The next look goes on.
+/// One look reads this much at most, and one row it can hold on top of it,
+/// so a look at a long transcript, or at one very long row, does not hold
+/// its caller for long. The next look goes on from there.
 const LOOK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How much of a file's beginning is kept to know the file again.
@@ -499,8 +500,11 @@ struct Place {
     head: Vec<u8>,
     /// A digest of the last stretch read, up to `offset`.
     seen: [u8; 32],
-    /// The end of the last whole line read.
+    /// How far the reading has got: the end of the last whole line read, or,
+    /// while `passing_over`, a place inside a row too long to hold.
     offset: u64,
+    /// Inside a row too long to hold, whose end has not been reached.
+    passing_over: bool,
 }
 
 /// A digest of the up to [`SEEN_BYTES`] of `file` that end at `offset`.
@@ -518,15 +522,18 @@ fn seen_before(mut file: &std::fs::File, offset: u64) -> std::io::Result<[u8; 32
 
 /// The next line of a transcript.
 enum Next {
-    /// A whole line of `bytes` bytes with its newline. `None` when it was
-    /// too long to hold.
-    Line { bytes: u64, text: Option<Vec<u8>> },
-    /// The file ends before the line does.
+    /// A whole line, of `bytes` bytes with its newline.
+    Line { bytes: u64, text: Vec<u8> },
+    /// `bytes` bytes into the line there is still no newline, and more would
+    /// not be held. The rest of it is to be passed over.
+    TooLong { bytes: u64 },
+    /// The file ends before the line does. Nothing of it counts as read.
     NotYet,
 }
 
+/// Read one line that can be held: at most `longest` bytes before its newline.
 fn next_line(reader: &mut impl BufRead, longest: usize) -> std::io::Result<Next> {
-    let (mut text, mut bytes, mut too_long) = (Vec::new(), 0u64, false);
+    let (mut text, mut bytes) = (Vec::new(), 0u64);
     loop {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
@@ -534,18 +541,39 @@ fn next_line(reader: &mut impl BufRead, longest: usize) -> std::io::Result<Next>
         }
         let end = chunk.iter().position(|byte| *byte == b'\n');
         let part = &chunk[..end.unwrap_or(chunk.len())];
-        if !too_long && text.len() + part.len() <= longest {
-            text.extend_from_slice(part);
-        } else {
-            (too_long, text) = (true, Vec::new());
+        if text.len() + part.len() > longest {
+            // What was taken so far is passed over; the rest is the caller's to pass over, within its bound.
+            return Ok(Next::TooLong { bytes });
         }
+        text.extend_from_slice(part);
         let taken = part.len() + usize::from(end.is_some());
         reader.consume(taken);
         bytes += taken as u64;
         if end.is_some() {
-            return Ok(Next::Line { bytes, text: (!too_long).then_some(text) });
+            return Ok(Next::Line { bytes, text });
         }
     }
+}
+
+/// Pass over at most `most` bytes of a row too long to hold. Returns how many
+/// were passed over, and whether the row's end was among them.
+fn pass_over(reader: &mut impl BufRead, most: u64) -> std::io::Result<(u64, bool)> {
+    let mut bytes = 0u64;
+    while bytes < most {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let within = &chunk[..chunk.len().min((most - bytes) as usize)];
+        let end = within.iter().position(|byte| *byte == b'\n');
+        let taken = end.map_or(within.len(), |at| at + 1);
+        reader.consume(taken);
+        bytes += taken as u64;
+        if end.is_some() {
+            return Ok((bytes, true));
+        }
+    }
+    Ok((bytes, false))
 }
 
 /// The first bytes of `file`.
@@ -618,6 +646,11 @@ impl Follow {
         self.place.as_ref().map(|place| place.path.as_path())
     }
 
+    /// How far into the file the reading has got, in bytes.
+    pub fn read_to(&self) -> u64 {
+        self.place.as_ref().map_or(0, |place| place.offset)
+    }
+
     /// Read what the session has written since the last look. `hint` is the
     /// path the turn-end hook was last given, when there is one. What was
     /// read before is kept when the file is gone or cannot be read.
@@ -654,34 +687,54 @@ impl Follow {
             Some(place) => place.file == id && head.starts_with(&place.head) && seen_before(&file, place.offset)? == place.seen,
             None => false,
         };
-        let began = match &self.place {
-            Some(place) if read_before => place.offset,
+        let (began, mut passing_over) = match &self.place {
+            Some(place) if read_before => (place.offset, place.passing_over),
             Some(_) => {
                 self.started_over += 1;
                 self.facts = Facts::default();
-                0
+                (0, false)
             }
             // The first look, or the one after a look that could not keep its place.
             None => {
                 self.facts = Facts::default();
-                0
+                (0, false)
             }
         };
         (&file).seek(SeekFrom::Start(began))?;
         let mut reader = std::io::BufReader::with_capacity(64 * 1024, &file);
         let mut offset = began;
         let read = loop {
-            if offset - began >= look_bytes {
+            let left = look_bytes.saturating_sub(offset - began);
+            if left == 0 {
                 // Enough for one look. Caught up only if nothing is left.
-                break reader.fill_buf().map(|left| left.is_empty());
+                break reader.fill_buf().map(|rest| rest.is_empty());
+            }
+            if passing_over {
+                match pass_over(&mut reader, left) {
+                    // The file ends inside the row: caught up with what is written.
+                    Ok((0, false)) => break Ok(true),
+                    Ok((bytes, ended)) => {
+                        offset += bytes;
+                        if ended {
+                            passing_over = false;
+                            self.facts.unread += 1;
+                        }
+                    }
+                    Err(failed) => break Err(failed),
+                }
+                continue;
             }
             match next_line(&mut reader, longest_row) {
                 Ok(Next::Line { bytes, text }) => {
                     offset += bytes;
-                    match text.as_deref().map(std::str::from_utf8) {
-                        Some(Ok(line)) => self.facts.take_line(line, &self.session_id),
-                        _ => self.facts.unread += 1,
+                    match std::str::from_utf8(&text) {
+                        Ok(line) => self.facts.take_line(line, &self.session_id),
+                        Err(_) => self.facts.unread += 1,
                     }
+                }
+                Ok(Next::TooLong { bytes }) => {
+                    offset += bytes;
+                    passing_over = true;
                 }
                 Ok(Next::NotYet) => break Ok(true),
                 Err(failed) => break Err(failed),
@@ -690,7 +743,7 @@ impl Follow {
         // Whatever was read stays read, also when the reading then failed.
         // Without a digest of it, the next look cannot know it again, and
         // begins anew.
-        self.place = seen_before(&file, offset).ok().map(|seen| Place { path, file: id, head, seen, offset });
+        self.place = seen_before(&file, offset).ok().map(|seen| Place { path, file: id, head, seen, offset, passing_over });
         read
     }
 }
@@ -1417,6 +1470,110 @@ mod tests {
                 facts.pending_question().map(|question| (question.asked.len(), question.asked.iter().map(|asked| asked.options.len()).collect::<Vec<_>>())),
             );
         }
+    }
+
+    /// Advisory e6b57cbf: what one look reads is bounded inside a row too.
+    #[test]
+    fn a_row_longer_than_a_look_takes_is_passed_over_a_part_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let file = project(&projects, "-work-repo").join(format!("{SESSION}.jsonl"));
+        let reason = block_reason(&follow_up(TAG));
+        let (longest_row, look_bytes) = (2000, 3000);
+        // One look reads at most its bound, and one row it can hold on top of that.
+        let most = look_bytes + longest_row as u64 + 1;
+        let big = said_row(SESSION, "2026-11-10T08:45:00.000Z", &"x".repeat(20_000));
+        write(&file, &[said_row(SESSION, "2026-11-10T08:44:00.000Z", "short"), big, feedback_row(SESSION, "2026-11-10T08:45:54.084Z", &reason)]);
+        let length = std::fs::metadata(&file).unwrap().len();
+
+        let mut follow = Follow::new(SESSION);
+        let mut looks = 0;
+        loop {
+            let before = follow.read_to();
+            let look = follow.look_with(&projects, None, longest_row, look_bytes);
+            looks += 1;
+            let read = follow.read_to() - before;
+            assert!(read <= most, "look {looks} read {read} bytes");
+            match look {
+                Look::Read { caught_up: true } => break,
+                Look::Read { caught_up: false } => assert!(read > 0 && looks < 50, "look {looks} made no way"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(looks >= 5, "{looks} looks for {length} bytes");
+        assert_eq!((follow.read_to(), follow.facts().rows(), follow.facts().unread(), follow.started_over()), (length, 2, 1, 0));
+        assert_eq!(follow.facts().last_said(), Some("short"));
+        assert!(follow.facts().receipt(TAG, Route::TurnEnd, "2026-11-10T08:45:54.000Z"), "the row after the long one was lost");
+    }
+
+    /// The same advisory: a look that stops inside a long row goes on inside
+    /// it at the next look. What is left of the row is never read as a row,
+    /// whatever it looks like.
+    #[test]
+    fn what_is_left_of_a_long_row_is_never_read_as_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let file = project(&projects, "-work-repo").join(format!("{SESSION}.jsonl"));
+        let reason = block_reason(&follow_up(TAG));
+        let (longest_row, look_bytes) = (2000, 3000);
+        let short = said_row(SESSION, "2026-11-10T08:44:00.000Z", "short");
+        let lookalike = feedback_row(SESSION, "2026-11-10T08:45:54.084Z", &reason);
+        assert!(lookalike.len() < longest_row);
+        // One long line that is not a row, made so that the first look stops
+        // exactly where a whole receipt, to the line's end, begins.
+        let padding = "x".repeat(look_bytes as usize - (short.len() + 1));
+        write(&file, &[short, format!("{padding}{lookalike}")]);
+
+        let mut follow = Follow::new(SESSION);
+        assert_eq!(follow.look_with(&projects, None, longest_row, look_bytes), Look::Read { caught_up: false });
+        assert_eq!(follow.read_to(), look_bytes);
+        assert_eq!(follow.look_with(&projects, None, longest_row, look_bytes), Look::Read { caught_up: true });
+        assert_eq!((follow.facts().rows(), follow.facts().unread()), (1, 1));
+        assert_eq!(follow.facts().receipts(), [], "the end of a long row was read as a row of its own");
+    }
+
+    /// The same advisory, for a row still being written: what has been
+    /// passed over is not read again at every look.
+    #[test]
+    fn a_long_row_still_being_written_is_not_read_again_at_every_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let file = project(&projects, "-work-repo").join(format!("{SESSION}.jsonl"));
+        let reason = block_reason(&follow_up(TAG));
+        let (longest_row, look_bytes) = (2000, 3000);
+        let most = look_bytes + longest_row as u64 + 1;
+        let big = said_row(SESSION, "2026-11-10T08:45:00.000Z", &"x".repeat(25_000));
+        let (written, to_come) = big.split_at(20_000);
+        write(&file, &[said_row(SESSION, "2026-11-10T08:44:00.000Z", "short")]);
+        add(&file, written);
+        let length = std::fs::metadata(&file).unwrap().len();
+
+        let mut follow = Follow::new(SESSION);
+        let mut until_caught_up = |follow: &mut Follow| {
+            for look in 1..50 {
+                let before = follow.read_to();
+                let seen = follow.look_with(&projects, None, longest_row, look_bytes);
+                assert!(follow.read_to() - before <= most, "look {look} read {} bytes", follow.read_to() - before);
+                if seen == (Look::Read { caught_up: true }) {
+                    return look;
+                }
+                assert_eq!(seen, Look::Read { caught_up: false });
+            }
+            panic!("never caught up");
+        };
+        // Passed over as far as it is written; the row is not counted yet.
+        assert!(until_caught_up(&mut follow) >= 5);
+        assert_eq!((follow.read_to(), follow.facts().rows(), follow.facts().unread()), (length, 1, 0));
+        // Nothing new: nothing is read, and the place stays.
+        assert_eq!(until_caught_up(&mut follow), 1);
+        assert_eq!(follow.read_to(), length);
+
+        // The rest of the row arrives, and a receipt after it.
+        add(&file, &format!("{to_come}\n{}\n", feedback_row(SESSION, "2026-11-10T08:45:54.084Z", &reason)));
+        until_caught_up(&mut follow);
+        assert_eq!((follow.facts().rows(), follow.facts().unread(), follow.started_over()), (2, 1, 0));
+        assert!(follow.facts().receipt(TAG, Route::TurnEnd, "2026-11-10T08:45:54.000Z"));
+        assert_eq!(follow.read_to(), std::fs::metadata(&file).unwrap().len());
     }
 
     /// C1, end to end with the queue: a claim is accepted from the record,
