@@ -29,15 +29,14 @@
 //! is under way is either before that claim or after it. A message claimed
 //! before has left and completes as usual.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-
 use anyhow::{bail, ensure, Context, Result};
 use sqlx::Row;
 
 use crate::native::db::{now, NativeDb};
-use crate::native::hook::{Answer, FollowUp, Outcome, Report, Sender, TurnEnd, PROTOCOL};
+use crate::native::hook::{FollowUp, Outcome, Sender, TurnEnd, PROTOCOL};
+
+#[cfg(unix)]
+pub use socket::HookServer;
 
 /// The longest follow-up taken.
 pub const MAX_TEXT_BYTES: usize = 20_000;
@@ -328,95 +327,172 @@ impl FollowUps {
 
 /// Whether what the hook said after an answer sends the message back to the
 /// queue. Only its own word that it never began to write does.
+#[cfg_attr(not(unix), allow(dead_code))] // asked by the socket server, which is built on Unix
 fn sends_back(report: Option<Outcome>) -> bool {
     report == Some(Outcome::NotPrinted)
 }
 
-/// The longest path a Unix socket can be bound to on macOS, with room to spare.
-const MAX_SOCKET_PATH_BYTES: usize = 100;
-
 /// The app's side of the turn-end hook: a Unix socket in the area's folder.
-pub struct HookServer {
-    path: PathBuf,
-    accepting: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for HookServer {
-    fn drop(&mut self) {
-        self.accepting.abort();
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-impl HookServer {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Listen at `path`. A socket file left by an earlier run is replaced; one
-    /// that something still answers on is not.
-    #[cfg(unix)]
-    pub async fn bind(path: &Path, follow_ups: FollowUps) -> Result<Self> {
-        let bytes = path.as_os_str().len();
-        ensure!(bytes <= MAX_SOCKET_PATH_BYTES, "the hook's socket path is {bytes} bytes; a socket path can be at most {MAX_SOCKET_PATH_BYTES}: {}", path.display());
-        if std::fs::symlink_metadata(path).is_ok() {
-            ensure!(tokio::net::UnixStream::connect(path).await.is_err(), "something already answers on {}", path.display());
-            std::fs::remove_file(path).with_context(|| format!("removing the old socket at {}", path.display()))?;
-        }
-        let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("listening at {}", path.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        let slots = Arc::new(tokio::sync::Semaphore::new(64));
-        let accepting = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                // With every slot taken the caller is hung up on: its hook prints nothing.
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let follow_ups = follow_ups.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups)).await;
-                });
-            }
-        });
-        Ok(Self { path: path.to_path_buf(), accepting })
-    }
-}
-
-/// One question, one answer, and the hook's last word.
 #[cfg(unix)]
-async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps) -> Option<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-    let (from_hook, mut to_hook) = stream.into_split();
-    let mut lines = tokio::io::BufReader::new(from_hook.take(64 * 1024)).lines();
-    let asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.ok()?.ok()??;
-    let asked: TurnEnd = serde_json::from_str(&asked).ok()?;
-    let claimed = follow_ups.turn_end(&asked).await.ok()?;
+mod socket {
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    let mut answer = serde_json::to_string(&Answer { follow_up: claimed.as_ref().map(|c| c.follow_up.clone()) }).ok()?;
-    answer.push('\n');
-    // Whether or not this write succeeds, the claim stands: a failed write
-    // does not prove the hook got nothing it could use.
-    let _ = to_hook.write_all(answer.as_bytes()).await;
-    let claimed = claimed?;
-    let report = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.ok().and_then(|line| line.ok().flatten());
-    let report = report.and_then(|line| serde_json::from_str::<Report>(&line).ok()).map(|report| report.outcome);
-    if sends_back(report) {
-        let _ = follow_ups.not_delivered(&claimed.follow_up.tag, claimed.offer).await;
+    use anyhow::{bail, ensure, Context, Result};
+
+    use super::{sends_back, FollowUps};
+    use crate::native::hook::{Answer, Report, TurnEnd};
+
+    /// The longest path a Unix socket can be bound to on macOS, with room to spare.
+    const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+    /// Which file a socket is, by device and file number: enough to tell the
+    /// one a server made from anything put in its place. Its limit: a file
+    /// system may give a removed file's number to a later file. That is not
+    /// expected while the server still listens, since its socket file is then
+    /// still in use; it has not been measured.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SocketFile {
+        device: u64,
+        inode: u64,
     }
-    Some(())
+
+    impl SocketFile {
+        fn of(found: &std::fs::Metadata) -> Option<Self> {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            found.file_type().is_socket().then(|| Self { device: found.dev(), inode: found.ino() })
+        }
+
+        /// The socket at `path`, when a socket is what is there. A link is
+        /// not followed: a link is not a socket.
+        fn at(path: &Path) -> Option<Self> {
+            Self::of(&std::fs::symlink_metadata(path).ok()?)
+        }
+    }
+
+    /// The listening socket and its accept loop. Dropping it stops the
+    /// accepting and removes the socket file, if that is still its own.
+    pub struct HookServer {
+        path: PathBuf,
+        /// The socket file this server made.
+        made: SocketFile,
+        accepting: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for HookServer {
+        fn drop(&mut self) {
+            // Only the socket this server made is its to remove. Whatever
+            // else is at the path by now, a newer server's socket or a file,
+            // is left alone. Looked at while this server still listens, and
+            // removed at once; between those two steps nothing is checked
+            // again.
+            if SocketFile::at(&self.path) == Some(self.made) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            self.accepting.abort();
+        }
+    }
+
+    impl HookServer {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Listen at `path`. A socket left there by an earlier run, one that
+        /// nothing answers on, is replaced. Anything else at the path stays
+        /// and the server is refused: a file, a folder, a link, a socket that
+        /// answers, a socket that cannot be asked.
+        ///
+        /// One app per data folder is what the app's own start-up lock
+        /// ensures; this check is the second line, not the first.
+        pub async fn bind(path: &Path, follow_ups: FollowUps) -> Result<Self> {
+            let bytes = path.as_os_str().len();
+            ensure!(bytes <= MAX_SOCKET_PATH_BYTES, "the hook's socket path is {bytes} bytes; a socket path can be at most {MAX_SOCKET_PATH_BYTES}: {}", path.display());
+            remove_dead_socket(path).await?;
+            let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("listening at {}", path.display()))?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            let made = SocketFile::at(path).with_context(|| format!("the socket made at {} is no longer there", path.display()))?;
+            let slots = Arc::new(tokio::sync::Semaphore::new(64));
+            let accepting = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    // With every slot taken the caller is hung up on: its hook prints nothing.
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let follow_ups = follow_ups.clone();
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups)).await;
+                    });
+                }
+            });
+            Ok(Self { path: path.to_path_buf(), made, accepting })
+        }
+    }
+
+    /// Make way for a new socket at `path` when what is there is a socket
+    /// that nothing answers on. Nothing there is fine too. Anything else is
+    /// an error, and it is not touched.
+    async fn remove_dead_socket(path: &Path) -> Result<()> {
+        let found = match std::fs::symlink_metadata(path) {
+            Err(none) if none.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(other) => return Err(other).with_context(|| format!("looking at {}", path.display())),
+            Ok(found) => found,
+        };
+        let Some(found) = SocketFile::of(&found) else {
+            bail!("{} is not a socket; it is left as it is, and the hook's socket cannot be made in its place", path.display());
+        };
+        let cannot_tell = || format!("cannot tell whether anything still answers on {}; it is left as it is", path.display());
+        match tokio::time::timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(path)).await {
+            Err(_) => bail!("{}", cannot_tell()),
+            Ok(Ok(_)) => bail!("something already answers on {}", path.display()),
+            // Nobody listens on it: an earlier run left it.
+            Ok(Err(refused)) if refused.kind() == ErrorKind::ConnectionRefused => {}
+            Ok(Err(gone)) if gone.kind() == ErrorKind::NotFound => return Ok(()),
+            Ok(Err(other)) => return Err(other).with_context(cannot_tell),
+        }
+        // Removed only if it is still the socket that was just asked.
+        ensure!(SocketFile::at(path) == Some(found), "{} changed while it was being looked at; it is left as it is", path.display());
+        std::fs::remove_file(path).with_context(|| format!("removing the dead socket at {}", path.display()))
+    }
+
+    /// One question, one answer, and the hook's last word.
+    async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps) -> Option<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let (from_hook, mut to_hook) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(from_hook.take(64 * 1024)).lines();
+        let asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.ok()?.ok()??;
+        let asked: TurnEnd = serde_json::from_str(&asked).ok()?;
+        let claimed = follow_ups.turn_end(&asked).await.ok()?;
+
+        let mut answer = serde_json::to_string(&Answer { follow_up: claimed.as_ref().map(|c| c.follow_up.clone()) }).ok()?;
+        answer.push('\n');
+        // Whether or not this write succeeds, the claim stands: a failed write
+        // does not prove the hook got nothing it could use.
+        let _ = to_hook.write_all(answer.as_bytes()).await;
+        let claimed = claimed?;
+        let report = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.ok().and_then(|line| line.ok().flatten());
+        let report = report.and_then(|line| serde_json::from_str::<Report>(&line).ok()).map(|report| report.outcome);
+        if sends_back(report) {
+            let _ = follow_ups.not_delivered(&claimed.follow_up.tag, claimed.offer).await;
+        }
+        Some(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     const SESSION: &str = "2db186c2-7d3d-43d9-9ecd-d75125f27323";
     /// A database with one task and one run of it, whose session is `SESSION`.
@@ -804,6 +880,7 @@ mod tests {
         use super::*;
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
+        use std::path::Path;
 
         async fn serving() -> (tempfile::TempDir, FollowUps, i64, HookServer) {
             let dir = tempfile::tempdir().unwrap();
@@ -954,6 +1031,81 @@ mod tests {
             let long = dir.path().join("x".repeat(120)).join("hook.sock");
             let refused = HookServer::bind(&long, f).await.err().expect("a path too long for a socket");
             assert!(format!("{refused:#}").contains("at most"), "{refused:#}");
+        }
+
+        /// Advisory a2bc1451: the only thing replaced is a socket that nothing
+        /// answers on. Anything else in the socket's place is refused and kept.
+        #[tokio::test]
+        async fn whatever_else_is_in_the_sockets_place_is_refused_and_kept() {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::memory().await.unwrap();
+            let (f, _run) = world(&db).await;
+
+            // A file.
+            let file = dir.path().join("file.sock");
+            std::fs::write(&file, "someone's file").unwrap();
+            let refused = HookServer::bind(&file, f.clone()).await.err().expect("a file is in the socket's place");
+            assert!(format!("{refused:#}").contains("not a socket"), "{refused:#}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "someone's file");
+
+            // A folder.
+            let folder = dir.path().join("folder.sock");
+            std::fs::create_dir(&folder).unwrap();
+            assert!(HookServer::bind(&folder, f.clone()).await.is_err());
+            assert!(folder.is_dir());
+
+            // A link, even to a socket nobody listens on: it is not followed,
+            // and neither the link nor what it names is removed.
+            let dead = dir.path().join("dead.sock");
+            drop(UnixListener::bind(&dead).unwrap());
+            let link = dir.path().join("link.sock");
+            std::os::unix::fs::symlink(&dead, &link).unwrap();
+            assert!(HookServer::bind(&link, f.clone()).await.is_err());
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(std::fs::symlink_metadata(&dead).is_ok(), "what the link names was removed");
+
+            // A socket that cannot be asked whether anything answers: it is
+            // not known to be dead, so it stays. (An administrator can ask any
+            // socket; then there is nothing to check here.)
+            let shut = dir.path().join("shut.sock");
+            drop(UnixListener::bind(&shut).unwrap());
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let asked = UnixStream::connect(&shut);
+            if asked.as_ref().err().map(|e| e.kind()) == Some(std::io::ErrorKind::PermissionDenied) {
+                let refused = HookServer::bind(&shut, f.clone()).await.err().expect("a socket that cannot be asked");
+                assert!(format!("{refused:#}").contains("cannot tell"), "{refused:#}");
+                assert!(std::fs::symlink_metadata(&shut).is_ok());
+            }
+        }
+
+        /// The same advisory: a server's end removes the socket it made, and
+        /// nothing that has taken its place since.
+        #[tokio::test]
+        async fn a_servers_end_removes_only_the_socket_it_made() {
+            use std::os::unix::net::UnixListener;
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::memory().await.unwrap();
+            let (f, _run) = world(&db).await;
+
+            // A newer socket in its place.
+            let path = dir.path().join("hook.sock");
+            let older = HookServer::bind(&path, f.clone()).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let newer = UnixListener::bind(&path).unwrap();
+            drop(older);
+            assert!(path.exists(), "an older server's end removed a newer socket");
+            assert!(UnixStream::connect(&path).is_ok(), "the newer socket no longer answers");
+            drop(newer);
+
+            // A file in its place.
+            let path = dir.path().join("other.sock");
+            let older = HookServer::bind(&path, f.clone()).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "someone's file").unwrap();
+            drop(older);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone's file");
         }
     }
 }
