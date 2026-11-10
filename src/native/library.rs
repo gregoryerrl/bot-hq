@@ -1,0 +1,373 @@
+//! The project's Context Library, as the native area uses it. This is the one
+//! file in the area that touches the signaling bridge.
+//!
+//! **Writes go through the bridge's own guarded path** (`cl_write_file`): its
+//! traversal guard, size cap, shrink and replace guards, the redaction of
+//! secret-shaped text, the atomic write, the library's git snapshot, the index
+//! rescan and the push. Nothing here writes a library file by hand.
+//!
+//! **Reads refuse what the meeting's reads refuse**: a credential-class name
+//! in any part of the path, and the files the user hid from agents
+//! (`meeting::tools::cl_exclusion`). They also refuse anything that is not a
+//! regular file inside the project's folder, and any path with a symlink on
+//! the way. What is read here can end up in front of the Driver or inside a
+//! task's brief, so every read takes the strict rule.
+//!
+//! **`driver-boundaries.md` is the user's.** It is read here and never
+//! written: not under that name in any letter case, and not through another
+//! name that leads to the same file.
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+
+use crate::meeting::tools::cl_exclusion;
+use crate::signaling::SignalingBridge;
+
+/// The file in a project's library folder that says what the Driver may
+/// answer on the user's behalf.
+pub const BOUNDARIES_FILE: &str = "driver-boundaries.md";
+
+/// The most a whole-file read returns; the library's own write cap.
+const MAX_READ_BYTES: u64 = 1_048_576;
+
+/// Who is writing. The library's history names it on every snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// The project's Driver, through one of its tools.
+    Driver,
+    /// The planner screen, on the user's click.
+    Planner,
+}
+
+impl Writer {
+    fn label(self) -> &'static str {
+        match self {
+            Writer::Driver => "driver",
+            Writer::Planner => "planner",
+        }
+    }
+
+    /// The writer's lasting id in the library's history. The bridge's replace
+    /// guard goes by it: a replace that would drop a line the OTHER writer (or
+    /// the user) added since this one last wrote the whole file is refused.
+    fn id(self) -> &'static str {
+        match self {
+            Writer::Driver => "native-driver",
+            Writer::Planner => "native-planner",
+        }
+    }
+}
+
+/// A library path as the area accepts it: relative, forward slashes, no `..`.
+fn clean_rel(rel: &str) -> Result<PathBuf> {
+    ensure!(!rel.contains('\\') && !rel.contains('\0'), "a library path uses forward slashes only: {rel:?}");
+    ensure!(!rel.starts_with('/'), "a library path is relative to the project's folder: {rel:?}");
+    let mut clean = PathBuf::new();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => bail!("a library path stays inside the project's folder: {rel:?}"),
+            name => clean.push(name),
+        }
+    }
+    ensure!(!rel.trim().is_empty() && clean.components().next().is_some(), "a library path names a file: {rel:?}");
+    Ok(clean)
+}
+
+/// A cleaned path with forward slashes, as the library's index keys it.
+fn as_key(rel: &Path) -> String {
+    rel.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// Where `rel` is under `root`, walking one part at a time and refusing a
+/// symlink at any of them. `None` when the root or a part does not exist.
+fn walk_inside(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
+    let mut at = match root.canonicalize() {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening the library folder {}", root.display())),
+    };
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            bail!("a library path stays inside the project's folder: {}", rel.display());
+        };
+        at.push(name);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("'{}' is refused: a symlink is on the way", rel.display())
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("looking at '{}'", rel.display())),
+        }
+    }
+    Ok(Some(at))
+}
+
+/// The whole text of the regular file `rel` under `root`; `None` when there is
+/// no such file. A symlink anywhere on the way is refused.
+fn read_inside(root: &Path, rel: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let Some(file) = walk_inside(root, rel)? else {
+        return Ok(None);
+    };
+    let meta = std::fs::symlink_metadata(&file).with_context(|| format!("looking at '{}'", rel.display()))?;
+    ensure!(meta.is_file(), "'{}' is not a regular file", rel.display());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // The walk above checked each part; this closes the gap between that
+        // check and the open for the file itself.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let opened = options.open(&file).with_context(|| format!("opening '{}'", rel.display()))?;
+    let mut bytes = Vec::new();
+    opened.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).with_context(|| format!("reading '{}'", rel.display()))?;
+    ensure!(bytes.len() as u64 <= MAX_READ_BYTES, "'{}' is over the library's 1 MiB cap", rel.display());
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => bail!("'{}' is not UTF-8 text", rel.display()),
+    }
+}
+
+/// The regular files directly in `dir` under `root`, as library paths.
+fn list_inside(root: &Path, dir: &Path) -> Result<Vec<String>> {
+    let Some(folder) = walk_inside(root, dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&folder).with_context(|| format!("listing '{}'", dir.display()))? {
+        let entry = entry.with_context(|| format!("listing '{}'", dir.display()))?;
+        // `file_type` does not follow a symlink: a link is not a regular file.
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            found.push(as_key(&dir.join(entry.file_name())));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether two existing paths are one file on disk.
+fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(a.canonicalize()? == b.canonicalize()?)
+    }
+}
+
+/// Whether writing `rel` under `root` would write the boundaries file: by its
+/// name in any letter case (in any folder, and whether or not it exists yet),
+/// or because the path leads to the same file. A path with a symlink on the
+/// way is an error, so the write is refused either way.
+fn leads_to_boundaries(root: &Path, rel: &Path) -> Result<bool> {
+    let named = rel.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(BOUNDARIES_FILE));
+    if named {
+        return Ok(true);
+    }
+    let Some(target) = walk_inside(root, rel)? else {
+        return Ok(false); // a new file, under a name of its own
+    };
+    let boundaries = root.join(BOUNDARIES_FILE);
+    match boundaries.try_exists() {
+        Ok(true) => same_file(&target, &boundaries).context("comparing the target with the boundaries file"),
+        Ok(false) => Ok(false),
+        Err(e) => Err(e).context("looking for the boundaries file"),
+    }
+}
+
+#[derive(Clone)]
+pub struct Library {
+    bridge: Arc<SignalingBridge>,
+}
+
+impl Library {
+    pub fn new(bridge: Arc<SignalingBridge>) -> Self {
+        Self { bridge }
+    }
+
+    /// The project's library folder.
+    async fn root(&self, project: &str) -> Result<PathBuf> {
+        ensure!(!project.trim().is_empty(), "a project is needed");
+        // `_globals` is the library's cross-project part: system files, not a project.
+        ensure!(project != "_globals", "the shared part of the library is not a project's");
+        self.bridge.cl_project_root(project).await.context("this bot-hq has no library folder configured")
+    }
+
+    /// The meeting's read rule for this project: credential-class names, and
+    /// the files the user hid from agents (as the index has them now).
+    async fn refusal(&self, project: &str) -> Result<impl Fn(&Path) -> bool> {
+        let rows = self.bridge.cl_index_search(Some(project), None).await.context("reading the library's index")?;
+        let hidden: HashSet<PathBuf> =
+            rows.into_iter().filter(|row| !row.agent_visible).map(|row| PathBuf::from(row.file_path)).collect();
+        let excluded = cl_exclusion(hidden);
+        Ok(move |path: &Path| excluded(path))
+    }
+
+    /// The whole text of a library file, or `None` when it does not exist.
+    pub async fn read(&self, project: &str, rel: &str) -> Result<Option<String>> {
+        let rel = clean_rel(rel)?;
+        let root = self.root(project).await?;
+        let refused = self.refusal(project).await?;
+        ensure!(
+            !refused(&rel),
+            "'{}' is not read: it is a credential-class file or one hidden from agents",
+            rel.display()
+        );
+        tokio::task::spawn_blocking(move || read_inside(&root, &rel)).await.context("the read did not finish")?
+    }
+
+    /// The readable files directly in a library folder (not its subfolders),
+    /// as library paths in order.
+    pub async fn list(&self, project: &str, dir: &str) -> Result<Vec<String>> {
+        let dir = clean_rel(dir)?;
+        let root = self.root(project).await?;
+        let refused = self.refusal(project).await?;
+        ensure!(!refused(&dir), "'{}' is not listed: it is a credential-class or hidden folder", dir.display());
+        let found =
+            tokio::task::spawn_blocking(move || list_inside(&root, &dir)).await.context("the listing did not finish")??;
+        Ok(found.into_iter().filter(|path| !refused(Path::new(path))).collect())
+    }
+
+    /// Create or replace a library file, or add to its end, through the
+    /// bridge's guarded write. Returns the bridge's account of the write.
+    ///
+    /// The planner writes on the user's own click, so it may shrink a file;
+    /// the Driver keeps the bridge's guard against a replace that loses more
+    /// than half of one.
+    pub async fn write(&self, project: &str, rel: &str, content: &str, append: bool, by: Writer) -> Result<String> {
+        let rel = clean_rel(rel)?;
+        let root = self.root(project).await?;
+        let target = rel.clone();
+        let protected = tokio::task::spawn_blocking(move || leads_to_boundaries(&root, &target))
+            .await
+            .context("the check before the write did not finish")??;
+        ensure!(!protected, "`{BOUNDARIES_FILE}` is the user's file: it is read here and never written");
+        self.bridge
+            .cl_write_file(
+                by.id().to_string(),
+                by.label().to_string(),
+                project.to_string(),
+                as_key(&rel),
+                content.to_string(),
+                append,
+                matches!(by, Writer::Planner),
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_library_path_is_relative_and_stays_inside() {
+        for (given, clean) in [
+            ("notes.md", "notes.md"),
+            ("tasks/001-a.md", "tasks/001-a.md"),
+            ("./tasks//001-a.md", "tasks/001-a.md"),
+            ("tasks/./a.md", "tasks/a.md"),
+        ] {
+            assert_eq!(clean_rel(given).unwrap(), PathBuf::from(clean), "{given}");
+        }
+        for bad in ["", "  ", ".", "./", "/etc/passwd", "../notes.md", "tasks/../../x", "tasks\\a.md", "a\0b", "C:\\x"] {
+            assert!(clean_rel(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_whole_file_is_read_only_from_inside_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("tasks")).unwrap();
+        fs::write(root.join("tasks/a.md"), "text\n").unwrap();
+        fs::write(dir.path().join("outside.md"), "private\n").unwrap();
+
+        assert_eq!(read_inside(&root, Path::new("tasks/a.md")).unwrap().as_deref(), Some("text\n"));
+        assert_eq!(read_inside(&root, Path::new("tasks/missing.md")).unwrap(), None);
+        assert_eq!(read_inside(&root, Path::new("nowhere/a.md")).unwrap(), None);
+        assert_eq!(read_inside(&dir.path().join("no-project"), Path::new("a.md")).unwrap(), None);
+        assert!(read_inside(&root, Path::new("tasks")).is_err(), "a folder is not a file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join("outside.md"), root.join("link.md")).unwrap();
+            symlink(root.join("tasks/a.md"), root.join("inner-link.md")).unwrap();
+            symlink(dir.path(), root.join("up")).unwrap();
+            for through in ["link.md", "inner-link.md", "up/outside.md"] {
+                let refused = read_inside(&root, Path::new(through)).unwrap_err();
+                assert!(format!("{refused:#}").contains("symlink"), "{through}: {refused:#}");
+            }
+        }
+
+        fs::write(root.join("big.md"), vec![b'a'; MAX_READ_BYTES as usize + 1]).unwrap();
+        assert!(read_inside(&root, Path::new("big.md")).is_err(), "a file over the cap");
+        fs::write(root.join("binary.md"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_inside(&root, Path::new("binary.md")).is_err(), "a file that is not text");
+    }
+
+    #[test]
+    fn a_folder_lists_its_own_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("tasks/sub")).unwrap();
+        for name in ["tasks/b.md", "tasks/a.md", "tasks/sub/deep.md", "top.md"] {
+            fs::write(root.join(name), "x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("top.md"), root.join("tasks/link.md")).unwrap();
+
+        assert_eq!(list_inside(&root, Path::new("tasks")).unwrap(), ["tasks/a.md", "tasks/b.md"]);
+        assert!(list_inside(&root, Path::new("missing")).unwrap().is_empty());
+        assert!(list_inside(&dir.path().join("no-project"), Path::new("tasks")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_boundaries_file_is_recognised_by_name_and_by_where_a_path_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("tasks")).unwrap();
+
+        // By name, whether or not the file exists yet, in any letter case and
+        // in any folder.
+        for name in [BOUNDARIES_FILE, "Driver-Boundaries.md", "DRIVER-BOUNDARIES.MD", "tasks/driver-boundaries.md"] {
+            assert!(leads_to_boundaries(&root, Path::new(name)).unwrap(), "{name}");
+        }
+        for other in ["notes.md", "tasks/001-a.md", "driver-boundaries.md.bak", "my-driver-boundaries.md"] {
+            assert!(!leads_to_boundaries(&root, Path::new(other)).unwrap(), "{other}");
+        }
+
+        // By where the path leads.
+        fs::write(root.join(BOUNDARIES_FILE), "mine\n").unwrap();
+        fs::write(root.join("notes.md"), "notes\n").unwrap();
+        assert!(!leads_to_boundaries(&root, Path::new("notes.md")).unwrap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(BOUNDARIES_FILE), root.join("alias.md")).unwrap();
+            fs::hard_link(root.join(BOUNDARIES_FILE), root.join("twin.md")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("tasks/loop")).unwrap();
+            for sneaky in ["alias.md", "twin.md", "tasks/loop/notes.md"] {
+                assert!(leads_to_boundaries(&root, Path::new(sneaky)).is_ok_and(|yes| yes) || leads_to_boundaries(&root, Path::new(sneaky)).is_err(), "{sneaky} was let through");
+            }
+        }
+    }
+
+    #[test]
+    fn each_writer_has_its_own_name_in_the_history() {
+        assert_eq!((Writer::Driver.label(), Writer::Driver.id()), ("driver", "native-driver"));
+        assert_eq!((Writer::Planner.label(), Writer::Planner.id()), ("planner", "native-planner"));
+    }
+}

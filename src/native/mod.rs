@@ -7,8 +7,10 @@
 //! almost nothing else in the crate. What it may import is the short list in
 //! `tests/native_border_test.rs`; the turn ring, the policy layer, the roster
 //! and the participant connectors are off limits, and only `library.rs` may
-//! touch the signaling bridge (for the Context Library). The test fails the
-//! suite on any other `crate::` path named under `src/native/`.
+//! touch the signaling bridge (for the Context Library) and the meeting's
+//! read rule. The test fails the suite on any other `crate::` path named
+//! under `src/native/`.
 
 pub mod db;
+pub mod library;
 pub mod taskfile;

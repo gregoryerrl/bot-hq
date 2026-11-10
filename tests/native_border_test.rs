@@ -6,8 +6,8 @@
 //! Each file is read as Rust tokens (`proc_macro2`), so a comment or the
 //! contents of a string are never code here, wherever they are placed.
 //! Checked:
-//! - every `crate::…` path must sit under an entry of `ALLOWED`
-//!   (`crate::signaling::bridge` in `library.rs` only);
+//! - every `crate::…` path must sit under an entry of `ALLOWED`, or, in
+//!   `library.rs` alone, under an entry of `LIBRARY_ONLY`;
 //! - `crate::` followed by a group, a glob or a macro variable is refused
 //!   outright: at the root each can hide a path;
 //! - a `super` chain that climbs above `crate::native`, `crate as …`,
@@ -40,7 +40,11 @@ const ALLOWED: &[&str] = &[
     "crate::meeting::patch",
     "crate::tauri_cmd::error",
 ];
-const LIBRARY_ONLY: &str = "crate::signaling::bridge";
+/// For `library.rs` and no other file: the bridge, for the library's guarded
+/// write and its index, and the rule the meeting's reads refuse by. Both are
+/// single items, not modules. (`crate::signaling::bridge` itself is a private
+/// module and cannot be named from here; the type is re-exported.)
+const LIBRARY_ONLY: &[&str] = &["crate::signaling::SignalingBridge", "crate::meeting::tools::cl_exclusion"];
 const LIBRARY_FILE: &str = "src/native/library.rs";
 
 #[derive(Debug, PartialEq)]
@@ -133,7 +137,7 @@ fn violations(file: &str, src: &str) -> Vec<String> {
                         out.push("`crate::` followed by a group, a glob or a macro variable (it can hide a path)".into());
                         continue;
                     }
-                    let allowed = if under(&path, LIBRARY_ONLY) {
+                    let allowed = if LIBRARY_ONLY.iter().any(|root| under(&path, root)) {
                         file == LIBRARY_FILE
                     } else {
                         ALLOWED.iter().any(|root| under(&path, root))
@@ -236,7 +240,9 @@ fn the_detector_catches_what_it_must() {
         "fn f() { let x = crate::agents::spawn::build_command(cfg); }",
         "use crate::agents::codex::spawn::CodexSpawn;",
         "use crate::storage::Storage;",
+        "use crate::signaling::SignalingBridge;",
         "use crate::signaling::bridge::SignalingBridge;",
+        "use crate::meeting::tools::cl_exclusion;",
         "use crate::meeting::runtime::command;",
         "use crate::meeting::webhooks::x;",
         "use crate::core;",
@@ -299,9 +305,20 @@ fn the_detector_catches_what_it_must() {
     assert!(!violations("src/native/driver/tools.rs", "use super::super::super::policy::hooks;").is_empty());
     assert!(!violations("src/native/driver/mod.rs", "use super::super::policy::hooks;").is_empty());
 
-    // The Context Library bridge is `library.rs`'s alone, and nothing else is.
-    let bridge = "use crate::signaling::bridge::SignalingBridge;";
-    assert!(violations(LIBRARY_FILE, bridge).is_empty(), "library.rs may use the bridge");
-    assert!(!violations(LIBRARY_FILE, "use crate::signaling::server::Server;").is_empty());
-    assert!(!violations(LIBRARY_FILE, "use crate::policy::hooks;").is_empty());
+    // The bridge and the meeting's read rule are `library.rs`'s alone: those
+    // two items, and nothing beside them in their modules.
+    for item in ["use crate::signaling::SignalingBridge;", "use crate::meeting::tools::cl_exclusion;"] {
+        assert!(violations(LIBRARY_FILE, item).is_empty(), "library.rs may use: {item}");
+    }
+    for beside in [
+        "use crate::signaling::start_signaling_server;",
+        "use crate::signaling::{SignalingBridge, SignalingEvent};",
+        "use crate::signaling::bridge::SignalingBridge;",
+        "use crate::meeting::tools::ToolContext;",
+        "use crate::meeting::tools::{cl_exclusion, ToolContext};",
+        "use crate::meeting::tools;",
+        "use crate::policy::hooks;",
+    ] {
+        assert!(!violations(LIBRARY_FILE, beside).is_empty(), "library.rs reached: {beside}");
+    }
 }
