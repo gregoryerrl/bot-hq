@@ -221,12 +221,29 @@ fn background_named<'a>(listed: &'a Registry, name: &str) -> Vec<&'a registry::A
     registry::named(listed, name).into_iter().filter(|row| row.kind.as_deref() == Some("background")).collect()
 }
 
-/// The short id to act on: the run's own session's, as the list shows it now
-/// and as the run recorded it.
-fn own_short(listed: &Registry, run: &Run) -> Option<String> {
-    let session = run.session.as_deref()?;
-    let short = registry::row_of(listed, session)?.id.as_deref()?;
-    (run.short.as_deref() == Some(short) && session.starts_with(short)).then(|| short.to_string())
+/// The short id to act on, or why there is none: the code and the words of
+/// the refusal. It is the run's own session's, as the list shows it now and
+/// as the run recorded it, and it can mean no other session: `claude stop`
+/// and `claude rm` take the short id alone.
+fn own_short(listed: Option<&Registry>, run: &Run) -> Result<String, (&'static str, &'static str)> {
+    let unreadable = ("registry_unreadable", "what Claude Code's list shows of the session cannot be told");
+    let not_own = ("not_the_runs_own", "the list does not show the session, and only that session, under the short id the run recorded");
+    let (Some(listed), Some(session)) = (listed, run.session.as_deref()) else {
+        return Err(unreadable);
+    };
+    // An entry that cannot be read could be a session with the same short id.
+    if listed.unreadable() > 0 {
+        return Err(unreadable);
+    }
+    let Some(short) = registry::row_of(listed, session).and_then(|row| row.id.as_deref()) else {
+        return Err(not_own);
+    };
+    let only_this_one = registry::by_short_id(listed, short).is_some_and(|row| row.session_id.as_deref() == Some(session));
+    if run.short.as_deref() == Some(short) && session.starts_with(short) && only_this_one {
+        Ok(short.to_string())
+    } else {
+        Err(not_own)
+    }
 }
 
 pub struct Runner {
@@ -616,12 +633,14 @@ impl Runner {
             LocalSettings::None => drop(launch::write_settings(&self.places.runs_dir(), run.id, None, &self.places.exe, &self.places.socket)),
             LocalSettings::Some(local) => drop(launch::write_settings(&self.places.runs_dir(), run.id, Some(&local), &self.places.exe, &self.places.socket)),
         }
+        // Every session listed before the wake: a copy is one that was not.
+        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone())).collect();
         let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
-        self.settle_wake(op, task_id, &run, &claimed, &reply).await
+        self.settle_wake(op, task_id, &run, &claimed, &reply, &before).await
     }
 
     /// Say how a wake ended, and what that means for the message it carried.
-    async fn settle_wake(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, reply: &CliReply) -> Result<Report> {
+    async fn settle_wake(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, reply: &CliReply, before: &[String]) -> Result<Report> {
         let tag = claimed.follow_up.tag.as_str();
         let back = |state: Option<String>| match state.as_deref() {
             Some("queued") => "it waits to be sent again",
@@ -635,7 +654,7 @@ impl Runner {
                 let text = format!("the wake said it woke {short}, which is not the task's session; {tag} may have gone there. The task is on hold.");
                 self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
             }
-            Reply::Copy { of, new } => self.copy_started(op, task_id, run, claimed, &of, &new).await,
+            Reply::Copy { of, new } => self.copy_started(op, task_id, run, claimed, &of, &new, before).await,
             Reply::NotTrusted { dir } => {
                 // Refused before anything began.
                 let state = self.follow_ups.not_delivered(tag, claimed.offer).await?;
@@ -660,39 +679,56 @@ impl Runner {
     }
 
     /// The session was alive after all, and Claude Code started a copy of it
-    /// that got the message. The copy is stopped if the list shows it as the
-    /// reply named it; nothing of it is removed.
-    async fn copy_started(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, of: &str, new: &str) -> Result<Report> {
+    /// that got the message.
+    ///
+    /// What protects the user is written first: the message is theirs to
+    /// decide, the task is held, and the copy is on record. Only then is the
+    /// copy told to stop, and only if the list shows it beyond doubt: under
+    /// the short id the reply gave, that id meaning one session only, a
+    /// background session that was not listed before the wake. "Stopped" is
+    /// what the list shows afterwards, not what the stop command said.
+    /// Nothing of a copy is ever removed.
+    async fn copy_started(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, of: &str, new: &str, before: &[String]) -> Result<Report> {
         let tag = claimed.follow_up.tag.as_str();
-        let listed = self.listed().await;
-        let copy = listed.as_ref().and_then(|listed| registry::by_short_id(listed, new)).filter(|row| row.session_id.is_some() && row.session_id != run.session);
-        let ours = run.short.as_deref() == Some(of);
-        let (session, cwd) = match copy {
-            Some(row) => (row.session_id.clone().unwrap_or_default(), row.cwd.clone()),
-            None => (new.to_string(), None),
-        };
-        let stopped = if copy.is_some() && ours { self.claude.stop(new).await.succeeded() } else { false };
-        let note = if stopped {
-            format!("a wake of {of} started this copy; it got {tag} and was stopped")
-        } else {
-            format!("a wake of {of} started this copy; it got {tag}. It was not stopped: it could not be found in the list as the reply named it")
-        };
-        sqlx::query("INSERT INTO copies (run_id, claude_session_id, cwd, first_seen_at, stopped_at, note) VALUES (?, ?, ?, ?, ?, ?)")
+        self.follow_ups.mark_uncertain(tag, claimed.offer).await?;
+        let mut recording = self.db.pool().begin().await?;
+        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(&mut *recording).await?;
+        let record = sqlx::query("INSERT INTO copies (run_id, claude_session_id, first_seen_at, note) VALUES (?, ?, ?, ?)")
             .bind(run.id)
-            .bind(&session)
-            .bind(cwd)
+            .bind(new)
             .bind(now())
+            .bind(format!("a wake of {of} said it started this copy, which got {tag}. It was not stopped."))
+            .execute(&mut *recording)
+            .await?
+            .last_insert_rowid();
+        recording.commit().await?;
+
+        let listed = self.listed().await;
+        let copy = listed
+            .as_ref()
+            .filter(|listed| listed.unreadable() == 0 && run.short.as_deref() == Some(of))
+            .and_then(|listed| registry::by_short_id(listed, new))
+            .filter(|row| row.kind.as_deref() == Some("background"))
+            .and_then(|row| Some((row.session_id.clone()?, row.cwd.clone())))
+            .filter(|(session, _)| session.starts_with(new) && Some(session) != run.session.as_ref() && !before.contains(session));
+        let (stopped, what) = match &copy {
+            None => (false, "It could not be found in Claude Code's list beyond doubt, and was not stopped."),
+            Some((session, cwd)) => {
+                sqlx::query("UPDATE copies SET claude_session_id = ?, cwd = ? WHERE id = ?").bind(session).bind(cwd).bind(record).execute(self.db.pool()).await?;
+                self.claude.stop(new).await;
+                match self.shows_no_process(session).await {
+                    true => (true, "It was stopped, and nothing of it was removed."),
+                    false => (false, "It was told to stop and still shows a process."),
+                }
+            }
+        };
+        sqlx::query("UPDATE copies SET stopped_at = ?, note = ? WHERE id = ?")
             .bind(stopped.then(now))
-            .bind(&note)
+            .bind(format!("a wake of {of} started this copy, which got {tag}. {what}"))
+            .bind(record)
             .execute(self.db.pool())
             .await?;
-        // The message went to the copy, not to the task's session.
-        self.follow_ups.mark_uncertain(tag, claimed.offer).await?;
-        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(self.db.pool()).await?;
-        let text = format!(
-            "the task's session was alive, so Claude Code started a copy ({new}) that got {tag}. {} The task is on hold; what becomes of {tag} is yours to decide.",
-            if stopped { "The copy was stopped and nothing of it was removed." } else { "The copy could not be confirmed in the list and was not stopped." }
-        );
+        let text = format!("the task's session was alive, so Claude Code started a copy ({new}) that got {tag}. {what} The task is on hold; what becomes of {tag} is yours to decide.");
         self.finish(op, Some(run.id), State::Failed, "copy_started", text).await
     }
 
@@ -752,8 +788,9 @@ impl Runner {
         match registry::sight(listed.as_ref(), &session) {
             Sight::NoProcess => {}
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
-                    return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
+                let short = match own_short(listed.as_ref(), &run) {
+                    Ok(short) => short,
+                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
                 };
                 self.claude.stop(&short).await;
                 if !self.shows_no_process(&session).await {
@@ -790,8 +827,9 @@ impl Runner {
                 Ok(Report::nothing("no_process", "the session has no process"))
             }
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
-                    return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
+                let short = match own_short(listed.as_ref(), &run) {
+                    Ok(short) => short,
+                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
                 };
                 self.claude.stop(&short).await;
                 if self.shows_no_process(&session).await {
@@ -801,19 +839,11 @@ impl Runner {
                 }
             }
             Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
-            Sight::Unknown => self.unknown_row(op, &run, listed.as_ref()).await,
+            Sight::Unknown => {
+                let (code, why) = own_short(listed.as_ref(), &run).err().unwrap_or(("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
+                self.finish(op, Some(run.id), State::Failed, code, why).await
+            }
         }
-    }
-
-    /// The list shows something of the session that cannot be read as its
-    /// state. If it is there under another short id than the run recorded,
-    /// that is said; either way nothing is done to it.
-    async fn unknown_row(&self, op: i64, run: &Run, listed: Option<&Registry>) -> Result<Report> {
-        let there = listed.zip(run.session.as_deref()).and_then(|(listed, session)| registry::row_of(listed, session)).is_some();
-        if there && listed.and_then(|listed| own_short(listed, run)).is_none() {
-            return self.finish(op, Some(run.id), State::Failed, "not_the_runs_own", "the list does not show the session under the id the run recorded").await;
-        }
-        self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await
     }
 
     /// Remove the task's session from Claude Code, with its worktree. Claude
@@ -839,8 +869,9 @@ impl Runner {
             self.end_run(run.id).await?;
             return self.finish(op, Some(run.id), State::Succeeded, "already_gone", "Claude Code no longer lists the session").await;
         }
-        let Some(short) = listed.as_ref().and_then(|listed| own_short(listed, &run)) else {
-            return self.unknown_row(op, &run, listed.as_ref()).await;
+        let short = match own_short(listed.as_ref(), &run) {
+            Ok(short) => short,
+            Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
         };
         let reply = self.claude.remove(&short, discard).await;
         if reply.succeeded() {
@@ -1053,6 +1084,8 @@ mod tests {
         gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// When set, a read of the list waits here.
         list_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, a stop waits here.
+        stop_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// A row the list will show after so many more looks.
         late: Kept<Option<(usize, Value)>>,
         /// Every prompt a session took.
@@ -1086,6 +1119,7 @@ mod tests {
                 started: Default::default(),
                 gate: Default::default(),
                 list_gate: Default::default(),
+                stop_gate: Default::default(),
                 late: Default::default(),
                 taken: Default::default(),
             }
@@ -1251,6 +1285,10 @@ mod tests {
         fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("stop {short_id}"), false).await;
+                let gate = self.stop_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
                 let how = self.stops.lock().unwrap().pop_front().unwrap_or(Stop::Stops);
                 if how == Stop::Stops {
                     let session = self.rows.lock().unwrap().iter().find(|row| row["id"] == short_id).map(|row| row["sessionId"].as_str().unwrap().to_string());
@@ -1833,6 +1871,79 @@ mod tests {
         assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (short(COPY), None));
         assert!(copy.get::<String, _>("note").contains("not stopped"));
         assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["uncertain 1".to_string()], 1));
+    }
+
+    /// Finding 24654add: a copy is written down, and the task protected,
+    /// before the copy is told to stop; and "stopped" is what the list shows
+    /// afterwards, not what the stop command said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_is_recorded_before_it_is_stopped_and_stopped_only_when_seen_to_be() {
+        // The stop says it worked, and the copy is still alive.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::StartsACopy);
+        w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
+        assert_eq!(w.fake.commands()[1..], [format!("stop {}", short(COPY))]);
+        let copy = sqlx::query("SELECT claude_session_id, stopped_at, note FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (COPY, None), "a copy that is still alive was recorded as stopped");
+        assert!(copy.get::<String, _>("note").contains("still shows a process"), "{}", copy.get::<String, _>("note"));
+        assert!(report.text.contains("still shows a process"), "{}", report.text);
+
+        // Whoever asked goes away while the copy is being stopped. What protects the user is already written.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::StartsACopy);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.stop_gate.lock().unwrap() = Some(gate.clone());
+        let cut = tokio::time::timeout(Duration::from_millis(400), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
+        assert!(cut.is_err(), "the stop did not wait at its gate");
+        assert_eq!(w.fake.commands()[1..], [format!("stop {}", short(COPY))]);
+        let copy = sqlx::query("SELECT claude_session_id, stopped_at FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (COPY, None));
+        assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["uncertain 1".to_string()], 1));
+        // The app comes back: the wake is unsettled, and nothing is sent or stopped again.
+        *w.fake.stop_gate.lock().unwrap() = None;
+        gate.add_permits(8);
+        let settled = w.runner.reconcile().await.unwrap();
+        assert!(settled.iter().all(|report| report.state != State::Failed || report.code != "not_started"), "{settled:?}");
+        assert_eq!((w.states().await, w.fake.commands().len()), (vec!["uncertain 1".to_string()], 2));
+    }
+
+    /// Advisory 9ce382c1: a short id is acted on only when it can mean one
+    /// session, and that one is the right one.
+    #[tokio::test]
+    async fn a_short_id_that_could_mean_two_sessions_is_not_acted_on() {
+        // Another session whose id begins like the run's.
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        let w = started().await;
+        w.fake.show(twin, None, Shown::Working, &w.checkout());
+        for report in [w.runner.stop(w.task, Actor::User).await.unwrap(), w.runner.remove(w.task, Actor::User, None).await.unwrap()] {
+            assert_eq!(word(&report), (State::Failed, "not_the_runs_own"), "{report:?}");
+        }
+        w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "not_the_runs_own"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // An entry of the list that cannot be read could be such a session.
+        let w = started().await;
+        w.fake.rows.lock().unwrap().push(json!({"sessionId": twin, "pid": "not a number"}));
+        for report in [w.runner.stop(w.task, Actor::User).await.unwrap(), w.runner.remove(w.task, Actor::User, None).await.unwrap()] {
+            assert_eq!(word(&report), (State::Failed, "registry_unreadable"), "{report:?}");
+        }
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // A wake's reply names a copy by a short id that a session listed BEFORE the wake carries,
+        // and the copy itself is not listed yet: that earlier session is not the copy.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.show(COPY, None, Shown::Working, &w.path("user"));
+        w.fake.wakes.lock().unwrap().push_back(Wake::SaysItStartedACopyAndNoneIsListed);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "copy_started"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session that was there before the wake was stopped as its copy");
+        assert_eq!(w.one::<Option<String>>("SELECT stopped_at FROM copies").await, None);
     }
 
     /// Finding cbac2dd4: a wake that ended with an error may still have
