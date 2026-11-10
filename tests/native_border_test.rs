@@ -3,21 +3,27 @@
 //! the border in the plan (`docs/plans/2026-11-10-native-tasks-and-driver.md`,
 //! T1) is held by the suite, not by habit.
 //!
-//! What is checked, on the text with comment lines dropped and the whitespace
-//! around `::` removed:
+//! Each file is read as Rust tokens (`proc_macro2`), so a comment or the
+//! contents of a string are never code here, wherever they are placed.
+//! Checked:
 //! - every `crate::…` path must sit under an entry of `ALLOWED`
 //!   (`crate::signaling::bridge` in `library.rs` only);
-//! - `crate::{…}` is refused outright: a group at the root can hide a path;
+//! - `crate::` followed by a group, a glob or a macro variable is refused
+//!   outright: at the root each can hide a path;
 //! - a `super` chain that climbs above `crate::native`, `crate as …`,
-//!   `extern crate`, the library's own name (`bot_hq::`), `#[path = …]` and
-//!   `include!` are refused: each is another way to name the rest of the crate.
+//!   `extern crate`, the library's own name (`bot_hq::`), `include!`, and a
+//!   `path = …` key in any attribute (`#[path]`, also inside `cfg_attr`) are
+//!   refused: each is another way to name the rest of the crate;
+//! - a file that does not lex is refused.
 //!
-//! It is a text scan, not a parser. It errs towards refusing (a forbidden path
-//! inside a string or a block comment is refused too), and it does not follow
-//! what an allowed module re-exports.
+//! What it cannot see: what an allowed module re-exports, a type that arrives
+//! by inference without being named, and a path a macro assembles from pieces.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 const AREA: &str = "src/native/";
 const ALLOWED: &[&str] = &[
@@ -37,36 +43,54 @@ const ALLOWED: &[&str] = &[
 const LIBRARY_ONLY: &str = "crate::signaling::bridge";
 const LIBRARY_FILE: &str = "src/native/library.rs";
 
-fn is_ident(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+#[derive(Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    /// `::`
+    Sep,
+    Punct(char),
+    Open(Delimiter),
+    Close(Delimiter),
+    Literal,
+}
+
+/// The file's tokens in reading order, groups opened out.
+fn flatten(stream: TokenStream, out: &mut Vec<Tok>) {
+    let mut joint_colon = false;
+    for tree in stream {
+        let was_joint_colon = std::mem::take(&mut joint_colon);
+        match tree {
+            TokenTree::Ident(name) => {
+                let name = name.to_string();
+                out.push(Tok::Ident(name.strip_prefix("r#").unwrap_or(&name).to_string()));
+            }
+            TokenTree::Punct(p) if p.as_char() == ':' && was_joint_colon => {
+                out.pop();
+                out.push(Tok::Sep);
+            }
+            TokenTree::Punct(p) => {
+                joint_colon = p.as_char() == ':' && p.spacing() == Spacing::Joint;
+                out.push(Tok::Punct(p.as_char()));
+            }
+            TokenTree::Literal(_) => out.push(Tok::Literal),
+            TokenTree::Group(group) => {
+                out.push(Tok::Open(group.delimiter()));
+                flatten(group.stream(), out);
+                out.push(Tok::Close(group.delimiter()));
+            }
+        }
+    }
+}
+
+fn ident(toks: &[Tok], at: usize) -> Option<&str> {
+    match toks.get(at) {
+        Some(Tok::Ident(name)) => Some(name),
+        _ => None,
+    }
 }
 
 fn under(path: &str, root: &str) -> bool {
     path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with("::"))
-}
-
-/// The source without its comment lines and without whitespace around `::`,
-/// so a path split across spaces or lines reads as one.
-fn normalized(src: &str) -> String {
-    let code: Vec<&str> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    code.join("\n").split("::").map(str::trim).collect::<Vec<_>>().join("::")
-}
-
-/// Where `word` stands as a whole identifier.
-fn word_starts(text: &str, word: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(i) = text[from..].find(word) {
-        let at = from + i;
-        let end = at + word.len();
-        let before = text[..at].chars().next_back().is_some_and(is_ident);
-        let after = text[end..].chars().next().is_some_and(is_ident);
-        if !before && !after {
-            out.push(at);
-        }
-        from = end;
-    }
-    out
 }
 
 /// How many modules below `crate::native` a file's own module sits.
@@ -82,70 +106,95 @@ fn depth_below_area(file: &str) -> usize {
 
 /// What `file` says that it may not, one entry per offence.
 fn violations(file: &str, src: &str) -> Vec<String> {
-    let text = normalized(src);
+    let stream = match TokenStream::from_str(src) {
+        Ok(stream) => stream,
+        Err(e) => return vec![format!("does not read as Rust tokens ({e}), so it cannot be checked")],
+    };
+    let mut toks = Vec::new();
+    flatten(stream, &mut toks);
+    let depth = depth_below_area(file);
     let mut out = Vec::new();
 
-    for at in word_starts(&text, "crate") {
-        let after = &text[at + "crate".len()..];
-        if let Some(tail) = after.strip_prefix("::") {
-            if tail.starts_with('{') {
-                out.push("crate::{…} (a group at the root can hide a path)".to_string());
-                continue;
+    for at in 0..toks.len() {
+        match &toks[at] {
+            Tok::Ident(name) if name == "crate" => {
+                if toks.get(at + 1) == Some(&Tok::Sep) {
+                    let mut path = String::from("crate");
+                    let mut next = at + 2;
+                    while let Some(segment) = ident(&toks, next) {
+                        path.push_str("::");
+                        path.push_str(segment);
+                        if toks.get(next + 1) != Some(&Tok::Sep) {
+                            break;
+                        }
+                        next += 2;
+                    }
+                    if path == "crate" {
+                        out.push("`crate::` followed by a group, a glob or a macro variable (it can hide a path)".into());
+                        continue;
+                    }
+                    let allowed = if under(&path, LIBRARY_ONLY) {
+                        file == LIBRARY_FILE
+                    } else {
+                        ALLOWED.iter().any(|root| under(&path, root))
+                    };
+                    if !allowed {
+                        out.push(path);
+                    }
+                } else if at > 0 && ident(&toks, at - 1) == Some("extern") {
+                    out.push("extern crate".into());
+                } else if ident(&toks, at + 1) == Some("as") {
+                    out.push("crate as … (renames the crate root)".into());
+                }
             }
-            let len = tail.find(|c: char| !(is_ident(c) || c == ':')).unwrap_or(tail.len());
-            let path = format!("crate::{}", &tail[..len]);
-            let path = path.trim_end_matches(':');
-            let allowed = if under(path, LIBRARY_ONLY) {
-                file == LIBRARY_FILE
-            } else {
-                ALLOWED.iter().any(|root| under(path, root))
-            };
-            if !allowed {
-                out.push(path.to_string());
+            Tok::Ident(name) if name == "super" => {
+                let continues = at >= 2 && toks[at - 1] == Tok::Sep && ident(&toks, at - 2) == Some("super");
+                if continues {
+                    continue; // counted from the chain's first `super`
+                }
+                let mut chain = 1;
+                let mut next = at + 1;
+                while toks.get(next) == Some(&Tok::Sep) && ident(&toks, next + 1) == Some("super") {
+                    chain += 1;
+                    next += 2;
+                }
+                if chain > depth {
+                    out.push(format!("`super` ×{chain} climbs above crate::native (this file sits {depth} below it)"));
+                }
             }
-        } else if text[..at].trim_end().ends_with("extern") {
-            out.push("extern crate".to_string());
-        } else if after
-            .trim_start()
-            .strip_prefix("as")
-            .is_some_and(|rest| !rest.chars().next().is_some_and(is_ident))
-        {
-            out.push("crate as … (renames the crate root)".to_string());
-        }
-    }
-
-    let depth = depth_below_area(file);
-    for at in word_starts(&text, "super") {
-        if text[..at].ends_with("super::") {
-            continue; // counted from the chain's first `super`
-        }
-        let mut chain = 1;
-        let mut tail = &text[at + "super".len()..];
-        while let Some(next) = tail.strip_prefix("::super") {
-            if next.chars().next().is_some_and(is_ident) {
-                break;
+            Tok::Ident(name) if name == "bot_hq" && toks.get(at + 1) == Some(&Tok::Sep) => {
+                out.push("bot_hq::… (the library named from inside itself)".into());
             }
-            chain += 1;
-            tail = next;
+            Tok::Ident(name) if name == "include" && toks.get(at + 1) == Some(&Tok::Punct('!')) => {
+                out.push("include! (can pull in a file from outside the area)".into());
+            }
+            Tok::Punct('#') => {
+                let mut open = at + 1;
+                if toks.get(open) == Some(&Tok::Punct('!')) {
+                    open += 1;
+                }
+                if toks.get(open) != Some(&Tok::Open(Delimiter::Bracket)) {
+                    continue;
+                }
+                let mut level = 0usize;
+                for i in open..toks.len() {
+                    match &toks[i] {
+                        Tok::Open(_) => level += 1,
+                        Tok::Close(_) => {
+                            level -= 1;
+                            if level == 0 {
+                                break;
+                            }
+                        }
+                        Tok::Ident(key) if key == "path" && toks.get(i + 1) == Some(&Tok::Punct('=')) => {
+                            out.push("a `path = …` attribute (can pull in a file from outside the area)".into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
-        if chain > depth {
-            out.push(format!("`super` ×{chain} climbs above crate::native (this file sits {depth} below it)"));
-        }
-    }
-
-    for at in word_starts(&text, "bot_hq") {
-        if text[at + "bot_hq".len()..].starts_with("::") {
-            out.push("bot_hq::… (the library named from inside itself)".to_string());
-        }
-    }
-    for at in word_starts(&text, "include") {
-        if text[at + "include".len()..].trim_start().starts_with('!') {
-            out.push("include! (can pull in a file from outside the area)".to_string());
-        }
-    }
-    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if squeezed.contains("#[path=") || squeezed.contains("#![path=") {
-        out.push("#[path = …] (can pull in a file from outside the area)".to_string());
     }
     out
 }
@@ -184,7 +233,7 @@ fn the_detector_catches_what_it_must() {
     for forbidden in [
         "use crate::core::sequencer::RingState;",
         "use crate::policy::hooks;",
-        "let x = crate::agents::spawn::build_command(cfg);",
+        "fn f() { let x = crate::agents::spawn::build_command(cfg); }",
         "use crate::agents::codex::spawn::CodexSpawn;",
         "use crate::storage::Storage;",
         "use crate::signaling::bridge::SignalingBridge;",
@@ -195,21 +244,35 @@ fn the_detector_catches_what_it_must() {
         "use crate::{paths, policy};",
         "use crate::meeting::{github, runtime};",
         "use crate::agents::codex::{client, spawn};",
+        "use crate::r#policy::hooks;",
+        // Spacing, line breaks and comments between tokens change nothing.
         "use crate ::policy::hooks;",
         "use crate\n    ::policy\n    ::hooks;",
+        "use crate /* note */ ::policy::hooks;",
+        "use crate // note\n    ::policy::hooks;",
+        "include /* note */ !(\"../policy/hooks.rs\");",
+        // A quote character and a `//` inside a string cannot hide what follows.
+        "fn f() { let a = '\"'; let u = \"//\"; let x = crate::policy::hooks::run(); }",
+        // The other ways to name the rest of the crate.
         "use crate as root;",
         "extern crate self as me;",
         "use super::super::policy::hooks;",
         "use bot_hq::policy::hooks;",
+        "fn f(y: T) { let x: ::bot_hq::policy::Thing = y; }",
         "#[path = \"../policy/hooks.rs\"]\nmod borrowed;",
+        "#[cfg_attr(all(), path = \"../policy/hooks.rs\")]\nmod borrowed;",
         "include!(\"../policy/hooks.rs\");",
         "macro_rules! m { () => { $crate::policy::hooks::run() } }",
+        "macro_rules! m { ($a:ident) => { crate::$a::run() } }",
+        // What cannot be read cannot be passed.
+        "fn broken( {",
     ] {
         assert!(!violations(file, forbidden).is_empty(), "not caught: {forbidden}");
     }
     for allowed in [
         "use crate::native::db::NativeDb;",
         "use crate::native::{db, registry};",
+        "use crate::native::*;",
         "use crate::process::command;",
         "use crate::core::terminal::TerminalRegistry;",
         "use crate::agents::codex::client::{CodexClient, ServerAnswer};",
@@ -217,9 +280,14 @@ fn the_detector_catches_what_it_must() {
         "pub(crate) fn f() {}",
         "use super::db::NativeDb;",
         "mod tests { use super::*; }",
-        "let s = include_str!(\"schema.sql\");",
-        "// use crate::policy::hooks; (a comment line is not an import)",
-        "    /// see crate::policy::hooks for the gate this area does not use",
+        "fn f() { let s = include_str!(\"schema.sql\"); }",
+        "#[derive(Debug)]\nstruct S { path: String }\nfn f(s: S) -> String { let path = s.path; path }",
+        // Comments and strings are not code.
+        "// use crate::policy::hooks;",
+        "/// see crate::policy::hooks for the gate this area does not use\nfn f() {}",
+        "/* use crate::policy::hooks; */ fn f() {}",
+        "fn f() {} // crate::policy::hooks",
+        "fn f() -> &'static str { \"use crate::policy::hooks;\" }",
     ] {
         let found = violations(file, allowed);
         assert!(found.is_empty(), "wrongly caught: {allowed} -> {found:?}");

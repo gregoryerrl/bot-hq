@@ -336,6 +336,7 @@ dependencies = [
  "libc",
  "notify-debouncer-mini",
  "portable-pty",
+ "proc-macro2",
  "reqwest 0.12.28",
  "semver",
  "serde",

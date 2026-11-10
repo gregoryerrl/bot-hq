@@ -73,6 +73,10 @@ tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+# tests/native_border_test.rs reads `src/native/` as Rust tokens, so a comment or
+# a string can neither hide an import nor fake one. Already in the lockfile:
+# every derive macro in the tree depends on it.
+proc-macro2 = "1"
 
 [profile.release]
 lto = "thin"

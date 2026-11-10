@@ -932,7 +932,7 @@ the short list in the border test.
 |---|---|---|
 | `src/native/mod.rs` | the area's description and its border rule | S |
 | `src/native/db.rs` | the area's own SQLite file, `<data>/.local/native/native.db`, apart from the main database (no migration there): schema 1 created in place and stamped with `PRAGMA user_version`; a file stamped by another build is refused and left untouched. Tables: `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, `driver_turns`, `driver_requests` | M |
-| `tests/native_border_test.rs` | every `crate::` path named under `src/native/` must be on the allowed list (the signaling bridge in `library.rs` only); root-level groups, `super` chains above the area, `crate as`, `extern crate`, `bot_hq::`, `#[path]` and `include!` are refused; a second test proves the detector on each form | S |
+| `tests/native_border_test.rs` | reads each file under `src/native/` as Rust tokens (so comments and strings are not code): every `crate::` path must be on the allowed list (the signaling bridge in `library.rs` only); a root-level group or glob, a `super` chain above the area, `crate as`, `extern crate`, `bot_hq::`, a `path = …` attribute key and `include!` are refused, as is a file that does not lex; a second test proves the detector on each form | S |
 
 ---
 
