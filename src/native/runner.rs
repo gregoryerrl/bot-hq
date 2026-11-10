@@ -1138,6 +1138,11 @@ mod tests {
         late: Kept<Option<(usize, Value)>>,
         /// Every prompt a session took.
         taken: Kept<Vec<String>>,
+        /// When set, what the list shows after the next wake that starts a
+        /// copy, instead of the copy's usual row.
+        copy_rows: Kept<Option<Vec<Value>>>,
+        /// When set, the session the next such wake says its copy is of.
+        copy_of: Kept<Option<&'static str>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1170,6 +1175,8 @@ mod tests {
                 stop_gate: Default::default(),
                 late: Default::default(),
                 taken: Default::default(),
+                copy_rows: Default::default(),
+                copy_of: Default::default(),
             }
         }
 
@@ -1282,13 +1289,16 @@ mod tests {
                         if how == Wake::StartsACopy {
                             // A copy carries no name of its own.
                             let at = self.cwd_of(session_id);
-                            self.rows.lock().unwrap().push(json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
-                                "cwd": at.display().to_string(), "status": "busy", "state": "working", "startedAt": 2}));
+                            let usual = json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
+                                "cwd": at.display().to_string(), "status": "busy", "state": "working", "startedAt": 2});
+                            let shown = self.copy_rows.lock().unwrap().take().unwrap_or_else(|| vec![usual]);
+                            self.rows.lock().unwrap().extend(shown);
                         }
+                        let of = self.copy_of.lock().unwrap().take().unwrap_or(short(session_id)).to_string();
                         CliReply {
                             ran: Ran::Finished { code: Some(0) },
                             stdout: format!("backgrounded · {}\n", short(COPY)),
-                            stderr: format!("note: session {} is already running in the background, so this started a copy as {}.\n", short(session_id), short(COPY)),
+                            stderr: format!("note: session {of} is already running in the background, so this started a copy as {}.\n", short(COPY)),
                         }
                     }
                     Wake::ExitsWithAnError => failed("error: the service could not be reached\n"),
@@ -2008,6 +2018,80 @@ mod tests {
         assert_eq!(w.one::<Option<String>>("SELECT stopped_at FROM copies").await, None);
     }
 
+    /// Finding 24654add: a copy is told to stop only when the list shows it
+    /// beyond doubt. Each doubt on its own: the copy is put on record, the
+    /// task is held, the message is the user's to decide, and no session is
+    /// told to stop.
+    #[tokio::test]
+    async fn a_copy_the_list_does_not_show_beyond_doubt_is_recorded_and_left_alone() {
+        type Doubt = (&'static str, fn(Value) -> Vec<Value>, Option<&'static str>);
+        let doubts: [Doubt; 4] = [
+            ("an entry of the list cannot be read, and could be a session under the same short id", |copy| vec![copy, json!({"sessionId": SESSIONS[3], "pid": "not a number"})], None),
+            ("the reply says the copy is of a session that is not the run's", |copy| vec![copy], Some("0badc0de")),
+            (
+                "the row under the copy's short id is not a background session",
+                |mut copy| {
+                    copy["kind"] = json!("interactive");
+                    vec![copy]
+                },
+                None,
+            ),
+            (
+                "the row under the copy's short id carries a session id that does not begin with it",
+                |mut copy| {
+                    copy["sessionId"] = json!(SESSIONS[3]);
+                    vec![copy]
+                },
+                None,
+            ),
+        ];
+        for (doubt, shown_as, of) in doubts {
+            let w = started().await;
+            w.show(SESSIONS[0], Shown::NoProcess);
+            w.fake.wakes.lock().unwrap().push_back(Wake::StartsACopy);
+            let usual = json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
+                "cwd": w.checkout().display().to_string(), "status": "busy", "state": "working", "startedAt": 2});
+            *w.fake.copy_rows.lock().unwrap() = Some(shown_as(usual));
+            *w.fake.copy_of.lock().unwrap() = of;
+            let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Failed, "copy_started"), "{doubt}: {report:?}");
+            assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "{doubt}: a session was told to stop as the copy");
+            let copy = sqlx::query("SELECT claude_session_id, stopped_at, note FROM copies").fetch_one(w.db.pool()).await.unwrap();
+            assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (short(COPY), None), "{doubt}");
+            assert!(copy.get::<String, _>("note").contains("not stopped"), "{doubt}: {}", copy.get::<String, _>("note"));
+            assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["uncertain 1".to_string()], 1), "{doubt}");
+        }
+    }
+
+    /// A run's settings file that cannot be written: a start is refused and
+    /// its run ended, and a session is not woken with the old file.
+    #[tokio::test]
+    async fn a_settings_file_that_cannot_be_written_refuses_the_start_or_the_wake() {
+        // A folder sits where the first run's settings file goes.
+        let w = World::new().await;
+        std::fs::create_dir_all(w.path("data/native/runs/1/settings.json/kept")).unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "settings_failed"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session was launched without its settings file");
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some(), "the run of a start that was never made kept its place");
+        assert_eq!(w.ops().await, ["start user failed settings_failed"]);
+        // The task is free again: the next start is a new run, with a file of its own.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // The same before a wake: the session is not woken, and its message is neither claimed nor lost.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let file = w.path("data/native/runs/1/settings.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("kept")).unwrap();
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "settings_failed"), "{report:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]), "a session was woken, or its message claimed, without its settings file");
+        // Once the file can be written, the message goes.
+        std::fs::remove_dir_all(&file).unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
     /// Finding cbac2dd4: a wake that ended with an error may still have
     /// delivered its message. Only one that never ran, or that Claude Code
     /// itself refused before it began, sends the message back.
@@ -2127,6 +2211,14 @@ mod tests {
         let w = started().await;
         w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
         assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Failed, "still_running"));
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0, "a task whose session was not stopped was put on hold");
+
+        // A session that had already stopped by itself, and that you then stop: nothing is sent to
+        // Claude Code, and the task is held all the same, so that a message does not wake it.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "no_process"));
+        assert_eq!((w.fake.commands(), w.one::<i64>("SELECT hold FROM tasks").await), (vec![], 1));
 
         // The list shows the run's session under another short id than the run recorded: not acted on.
         let w = started().await;
