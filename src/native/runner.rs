@@ -2815,6 +2815,12 @@ mod tests {
         assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "a time that could not be read gave a session's place away: {other:?}");
         w.long_ago().await;
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        // A look takes off only the mark it read with the run. One written since belongs to a later wake.
+        let read_earlier = w.runner.live_run(w.task).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        w.runner.set_going(read_earlier.id).await.unwrap();
+        w.runner.caught_up(&read_earlier).await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 1").await.is_some(), "a look made before a wake took that wake's mark off");
         // A time ahead of the clock (the clock was set back since) is as good as now.
         sqlx::query("UPDATE runs SET set_going_at = '2999-01-01T00:00:00.000Z'").execute(w.db.pool()).await.unwrap();
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
@@ -2893,6 +2899,19 @@ mod tests {
         let report = again.release(w.task, Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "nothing_to_release"), "{report:?}");
         assert_eq!((w.ops().await[1].as_str(), w.states().await), ("resume user succeeded woke", vec!["claimed 1".to_string(), "queued 0".to_string()]));
+
+        // No restart and no second look: whoever asked went away, the wake is still written down as under
+        // way, and that holds the session back just the same.
+        let w = World::new().await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
+        assert!(cut.is_err(), "the wake answered");
+        assert_eq!(w.ops().await[1], "resume user running ");
+        w.queue.enqueue(1, "And the changelog.", Sender::User).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "a wake still written down as under way did not hold the session back: {report:?}");
     }
 
     /// A session stopped in the checkout itself; a wake of it was made, and
