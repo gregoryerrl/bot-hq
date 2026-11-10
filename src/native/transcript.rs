@@ -1549,7 +1549,7 @@ mod tests {
         let length = std::fs::metadata(&file).unwrap().len();
 
         let mut follow = Follow::new(SESSION);
-        let mut until_caught_up = |follow: &mut Follow| {
+        let until_caught_up = |follow: &mut Follow| {
             for look in 1..50 {
                 let before = follow.read_to();
                 let seen = follow.look_with(&projects, None, longest_row, look_bytes);
