@@ -208,6 +208,8 @@ fn refuse_unless_supported(found: i64) -> Result<()> {
 #[derive(Clone)]
 pub struct NativeDb {
     pool: SqlitePool,
+    /// Held by whoever is closing the database, so there is one closer at a time.
+    closing: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl NativeDb {
@@ -266,7 +268,7 @@ impl NativeDb {
             .await
             .context("reading the native schema version")?;
         if found == SCHEMA_VERSION {
-            return Ok(Self { pool });
+            return Ok(Self { pool, closing: Default::default() });
         }
         // `open` has already judged an existing file; this second look covers
         // an in-memory database and a file that changed in between.
@@ -284,32 +286,47 @@ impl NativeDb {
             .await
             .context("stamping the native schema")?;
         tx.commit().await.context("saving the native schema")?;
-        Ok(Self { pool })
+        Ok(Self { pool, closing: Default::default() })
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
-    /// Close every connection, one after the other, so the last one folds the
-    /// write-ahead log into the file and removes it.
+    /// Close the database for every holder of it: each connection in turn, so
+    /// the last one folds the write-ahead log into the file and removes it.
     ///
-    /// `Pool::close` alone does not do this (sqlx 0.8.6, measured here): a
-    /// connection on its way back to the pool when the close starts can be
-    /// left open in the idle queue. Taking every connection first leaves none
-    /// on its way.
+    /// Safe to call from several places at once (one closes, the others wait
+    /// and find it done) and while the database is in use: work in flight is
+    /// waited for, and whoever asks for a connection after that is refused
+    /// with sqlx's `PoolClosed`. Callers should still stop their own work
+    /// first; a query refused mid-way is theirs to handle.
+    ///
+    /// `Pool::close` alone does not leave the file whole (sqlx 0.8.6, measured
+    /// here): a connection on its way back to the pool when the close starts
+    /// can be left open in the idle queue. So every connection is taken first,
+    /// and the pool is marked closed while all of them are held.
     pub async fn close(&self) {
+        let _one_closer = self.closing.lock().await;
+        if self.pool.is_closed() {
+            return;
+        }
         let mut held = Vec::new();
         for _ in 0..self.pool.options().get_max_connections() {
             match self.pool.acquire().await {
                 Ok(conn) => held.push(conn),
+                // Someone kept a connection past the pool's own wait. Close
+                // what there is; `Pool::close` below waits for the rest.
                 Err(_) => break,
             }
         }
+        // `Pool::close` marks the pool closed when called, before it is
+        // awaited: from here nobody else is given a connection.
+        let rest = self.pool.close();
         for conn in held {
             let _ = conn.close().await;
         }
-        self.pool.close().await;
+        rest.await;
     }
 }
 
@@ -520,6 +537,65 @@ mod tests {
         assert_eq!(names_in(path.parent().unwrap()), ["native.db"], "the log was not folded into the file");
         // The file alone now holds everything: read with the log ignored.
         assert_eq!(stamp_of(&path, Look::FileOnly).await.unwrap(), SCHEMA_VERSION);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_from_several_places_at_once_still_ends_with_one_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        let db = NativeDb::open(&path).await.unwrap();
+        task(&db, "pilot", 1, "idea").await.unwrap();
+
+        // Something still using the database while it is being closed.
+        let user = db.clone();
+        let busy = tokio::spawn(async move {
+            let mut refused = 0;
+            for _ in 0..300 {
+                if sqlx::query("SELECT COUNT(*) FROM tasks").fetch_one(user.pool()).await.is_err() {
+                    refused += 1;
+                }
+            }
+            refused
+        });
+        let (first, second, third) = (db.clone(), db.clone(), db.clone());
+        let closers = async { tokio::join!(first.close(), second.close(), third.close()) };
+        tokio::time::timeout(Duration::from_secs(10), closers)
+            .await
+            .expect("closers waited on each other for connections");
+        let refused = tokio::time::timeout(Duration::from_secs(10), busy).await.expect("the user hung").unwrap();
+
+        assert!(db.pool().is_closed());
+        assert_eq!(db.pool().size(), 0, "a connection outlived close");
+        assert_eq!(names_in(path.parent().unwrap()), ["native.db"], "the log was not folded into the file");
+        // Whoever arrives after the close began is told so, and is not left waiting.
+        assert!(refused > 0, "the user was never turned away, so the close was not exercised under use");
+        assert!(sqlx::query("SELECT 1").fetch_one(db.pool()).await.is_err(), "a closed database answered");
+    }
+
+    /// Why `NativeDb::close` does not simply call `Pool::close`. Kept so the
+    /// workaround can be re-measured when sqlx is upgraded.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check: run with --ignored --nocapture"]
+    async fn measure_what_pool_close_alone_leaves_open() {
+        let rounds = 200;
+        let (mut still_open, mut log_left) = (0, 0);
+        for _ in 0..rounds {
+            let dir = tempfile::tempdir().unwrap();
+            let path = NativeDb::file_under(dir.path());
+            let db = NativeDb::open(&path).await.unwrap();
+            task(&db, "pilot", 1, "idea").await.unwrap();
+            db.pool().close().await; // sqlx's close, not ours
+            if db.pool().size() > 0 || db.pool().num_idle() > 0 {
+                still_open += 1;
+            }
+            if names_in(path.parent().unwrap()).len() > 1 {
+                log_left += 1;
+            }
+        }
+        println!(
+            "Pool::close alone, {rounds} rounds of open, one insert, close: a connection still counted by the pool \
+             in {still_open}; the log still beside the file in {log_left}"
+        );
     }
 
     #[tokio::test]
