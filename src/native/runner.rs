@@ -208,6 +208,16 @@ struct Project {
     max_running: i64,
 }
 
+/// Whether a run's session was set going a moment ago: see [`Runner::going`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Going {
+    /// It was not, or long enough ago, or the list has shown it alive since.
+    No,
+    Just,
+    /// A time was written for it that could not be read; it now counts from this moment.
+    SinceNobodyKnowsWhen,
+}
+
 /// What else of a project holds a place: see [`Runner::others_in`].
 struct Others {
     running: i64,
@@ -370,14 +380,22 @@ impl Runner {
     }
 
     /// Whether the run's session was set going so recently, and has not been
-    /// seen alive since, that the list may not show its process yet. A time
-    /// that cannot be read is no time.
-    fn just_set_going(&self, run: &Run) -> bool {
-        let Some(at) = run.set_going_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) else {
-            return false;
+    /// seen alive since, that the list may not show its process yet.
+    ///
+    /// A time that is written and cannot be read is not "no time": when the
+    /// session was set going is then not known, so it is taken to be now,
+    /// and written down as now. The doubt lasts its full time, and ends.
+    async fn going(&self, run: &Run) -> Result<Going> {
+        let Some(at) = run.set_going_at.as_deref() else {
+            return Ok(Going::No);
+        };
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
+            self.set_going(run.id).await?;
+            return Ok(Going::SinceNobodyKnowsWhen);
         };
         // A time ahead of the clock (the clock was set back) is as good as now.
-        chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle)
+        let just = chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle);
+        Ok(if just { Going::Just } else { Going::No })
     }
 
     pub fn with_waits(mut self, waits: Waits) -> Self {
@@ -478,7 +496,7 @@ impl Runner {
             }
             let holds_no_place = match sight {
                 Sight::Gone => true,
-                Sight::NoProcess => !(self.just_set_going(&other) || self.wake_unsettled(other.id).await?),
+                Sight::NoProcess => !(self.going(&other).await? != Going::No || self.wake_unsettled(other.id).await?),
                 _ => false,
             };
             if holds_no_place {
@@ -767,9 +785,14 @@ impl Runner {
                         until its record shows that wake's message, or until you give that wake up";
             return Ok(Report::nothing("wake_unsettled", text));
         }
+        let going = if sight == Sight::NoProcess { self.going(&run).await? } else { Going::No };
         match sight {
-            Sight::NoProcess if self.just_set_going(&run) => {
+            Sight::NoProcess if going == Going::Just => {
                 let text = "the session was started or woken a moment ago, and Claude Code's list may not show its process yet; the message waits";
+                return Ok(Report::nothing("just_set_going", text));
+            }
+            Sight::NoProcess if going == Going::SinceNobodyKnowsWhen => {
+                let text = "when the session was last started or woken could not be read from its run, so it is taken to be now: Claude Code's list may not show its process yet, and the message waits";
                 return Ok(Report::nothing("just_set_going", text));
             }
             Sight::NoProcess => {}
@@ -2764,13 +2787,25 @@ mod tests {
         w.runner.hold(w.task, false, Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "a session that your stop had seen alive was not believed to have stopped");
 
-        // A time that cannot be read is no time: the list is believed.
+        // Advisory 2e892a2b: a time that cannot be read is not "no time". When the session was set going
+        // is then not known, so it is taken to be now and written down as now: the doubt lasts its full
+        // time, and ends like any other.
         let w = World::settling(long).await;
+        let second = w.new_task(2, "agreed").await;
         w.runner.start(w.task, "brief", Actor::User).await.unwrap();
         sqlx::query("UPDATE runs SET set_going_at = 'not a time'").execute(w.db.pool()).await.unwrap();
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "a time that could not be read kept a session back");
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "just_set_going"), "a time that could not be read let a session be woken: {report:?}");
+        assert!(report.text.contains("could not be read"), "{}", report.text);
+        let written: String = w.one("SELECT set_going_at FROM runs WHERE id = 1").await;
+        assert!(chrono::DateTime::parse_from_rfc3339(&written).is_ok(), "what was written in its place is no time either: {written}");
+        sqlx::query("UPDATE runs SET set_going_at = 'not a time'").execute(w.db.pool()).await.unwrap();
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "a time that could not be read gave a session's place away: {other:?}");
+        w.long_ago().await;
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
         // A time ahead of the clock (the clock was set back since) is as good as now.
         sqlx::query("UPDATE runs SET set_going_at = '2999-01-01T00:00:00.000Z'").execute(w.db.pool()).await.unwrap();
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
