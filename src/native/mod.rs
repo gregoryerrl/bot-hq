@@ -1,0 +1,11 @@
+//! Native tasks: the per-project planner that starts, follows and steers
+//! Claude Code's own background sessions, and (slice 2) the project Driver.
+//!
+//! Plan: `docs/plans/2026-11-10-native-tasks-and-driver.md`.
+//!
+//! **The border.** This area runs no coding agent of its own and leans on
+//! almost nothing else in the crate. What it may import is the short list in
+//! `tests/native_border_test.rs`; the turn ring, the policy layer, the roster
+//! and the participant connectors are off limits, and only `library.rs` may
+//! touch the signaling bridge (for the Context Library). The test fails the
+//! suite on any other `crate::` path named under `src/native/`.

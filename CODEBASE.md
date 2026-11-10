@@ -58,6 +58,7 @@ listed. `PINNED`/`UNPINNED` verdicts are as of HEAD `f8127b0` (2026-08-15); late
 | **L** FE — Context Library UI | the 2-pane CL explorer/editor, ContextManager, FileViewerDialog | `frontend/src/app/ContextLibrary*` | ARCHITECTURE §Context Library |
 | **M** Docs + repo hygiene | canonical docs, `docs/`, examples, packaging, deps | repo root, `docs/`, `examples/`, `packaging/`, `site/` | `CLAUDE.md` read order |
 | **N** Session meeting | the per-session voice meeting (slice 1): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
+| **O** Native tasks | the per-project planner over Claude Code's own background sessions, and the project Driver; behind an import border | `src/native/` | `docs/plans/2026-11-10-native-tasks-and-driver.md` |
 
 Cross-cutting traces (the paths a request actually takes) are in §13; the seams
 table is §14.
@@ -916,6 +917,21 @@ false).
 **Seams.** The ring: `work_hold` joins the D35 no-deal predicate, the watch-wake withheld reasons, `continue_after_gate`'s early return and the gated-restart branch; `resume_after_work_hold` serves what waited and touches no other stop (a standing halt, an open gate, a pause). The tracker: `holds_wakes` includes the hold, and clearing the pause latch never clears it. `fire_temporary_halt` defers under a hold; the idle watchdog's `held` input suppresses the chip and the nudge; the Driver's session view carries `work_held`.
 
 **Tests pin.** store round trip, fail-closed seed, id validation, transcript tail (`store.rs`); write-through, unreadable → held until a write, a failed write changes nothing, concurrent changes serialized (`mod.rs`); ring: parks and resumes, a Send waits, a gate answer does not release, seeded and fail-closed, a standing halt left alone, the idle notice (`sequencer.rs`); the pause release leaves the hold (`activity.rs`); watchdog suppression (`watchdog.rs`). Not pinned: the watch-wake withheld branch, the temporary-halt deferral (both read the same latch as the pinned paths).
+
+---
+
+## O. Native tasks — `src/native/`
+
+**What it does.** The area the project planner is built in (plan:
+`docs/plans/2026-11-10-native-tasks-and-driver.md`). It starts, follows and
+steers Claude Code's own background sessions and hosts the project Driver; it
+runs no coding agent of its own. It is fenced: the crate paths it may name are
+the short list in the border test.
+
+| path | role | size |
+|---|---|---|
+| `src/native/mod.rs` | the area's description and its border rule | S |
+| `tests/native_border_test.rs` | every `crate::` path named under `src/native/` must be on the allowed list (the signaling bridge in `library.rs` only); root-level groups, `super` chains above the area, `crate as`, `extern crate`, `bot_hq::`, `#[path]` and `include!` are refused; a second test proves the detector on each form | S |
 
 ---
 
