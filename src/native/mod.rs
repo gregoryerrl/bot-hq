@@ -11,3 +11,4 @@
 //! suite on any other `crate::` path named under `src/native/`.
 
 pub mod db;
+pub mod taskfile;
