@@ -1,0 +1,752 @@
+//! Follow-ups: messages for a running task, each delivered once.
+//!
+//! A follow-up waits here until one of two routes can carry it: the task's
+//! turn-end hook, or a wake of a session that has no process. Whichever route
+//! takes it CLAIMS it first, durably, in one statement, before anything
+//! leaves bot-hq. A claimed message is never offered again by either route.
+//!
+//! ```text
+//! queued ─claim─▶ claimed ─▶ accepted    Claude Code's transcript shows it
+//!    ▲               │
+//!    │               ├─▶ uncertain       no record in time: the user decides
+//!    └─ the hook said "not printed", once
+//! queued, uncertain ─▶ cancelled         by the user
+//! ```
+//!
+//! **Only one thing sends a claimed message back to the queue:** the hook's
+//! own report that it never began to write it, and only once per message. A
+//! reply that could not be written, a report that never came, a report of
+//! `printed` or `unknown`: none of these proves the task did not get it, so
+//! the claim stands and the transcript, or the user, settles it.
+//!
+//! **A late word about an earlier offer changes nothing.** Each claim has a
+//! number, and "not delivered" and "uncertain" act only on the offer they
+//! name.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use sqlx::Row;
+
+use crate::native::db::{now, NativeDb};
+use crate::native::hook::{Answer, FollowUp, Outcome, Report, Sender, TurnEnd, PROTOCOL};
+
+/// The longest follow-up taken.
+pub const MAX_TEXT_BYTES: usize = 20_000;
+
+/// A message is offered at most this many times: once, and once more after
+/// the hook said it never began to write it.
+pub const MAX_OFFERS: i64 = 2;
+
+/// Which way a claimed message goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    TurnEnd,
+    Resume,
+}
+
+impl Route {
+    fn as_str(self) -> &'static str {
+        match self {
+            Route::TurnEnd => "turn_end",
+            Route::Resume => "resume",
+        }
+    }
+}
+
+/// A message taken by a route: what to send, and which offer of it this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claimed {
+    pub follow_up: FollowUp,
+    pub offer: i64,
+}
+
+/// A follow-up as stored, for the planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub tag: String,
+    pub run_id: i64,
+    pub text: String,
+    pub from: Sender,
+    /// `queued`, `claimed`, `accepted`, `uncertain` or `cancelled`.
+    pub state: String,
+    pub route: Option<String>,
+    pub offers: i64,
+    pub claimed_at: Option<String>,
+}
+
+fn sender_word(from: Sender) -> &'static str {
+    match from {
+        Sender::Driver => "driver",
+        Sender::User => "user",
+    }
+}
+
+fn sender_of(word: &str) -> Result<Sender> {
+    match word {
+        "driver" => Ok(Sender::Driver),
+        "user" => Ok(Sender::User),
+        other => bail!("a follow-up from {other:?}"),
+    }
+}
+
+/// A turn of a run's own session has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnded {
+    pub run_id: i64,
+}
+
+#[derive(Clone)]
+pub struct FollowUps {
+    db: NativeDb,
+    turn_ends: tokio::sync::broadcast::Sender<TurnEnded>,
+}
+
+impl FollowUps {
+    pub fn new(db: NativeDb) -> Self {
+        Self { db, turn_ends: tokio::sync::broadcast::channel(64).0 }
+    }
+
+    /// Hear of each turn end the hook reports for a run's own session.
+    pub fn turn_ends(&self) -> tokio::sync::broadcast::Receiver<TurnEnded> {
+        self.turn_ends.subscribe()
+    }
+
+    /// Queue a message for a run. Returns its tag.
+    pub async fn enqueue(&self, run_id: i64, text: &str, from: Sender) -> Result<String> {
+        ensure!(!text.trim().is_empty(), "a follow-up needs some text");
+        ensure!(!text.contains('\0'), "a follow-up cannot hold a NUL character");
+        ensure!(text.len() <= MAX_TEXT_BYTES, "a follow-up is at most {MAX_TEXT_BYTES} bytes; this one is {}", text.len());
+        let tag = format!("fu-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
+            .bind(run_id)
+            .bind(&tag)
+            .bind(text)
+            .bind(sender_word(from))
+            .bind(now())
+            .execute(self.db.pool())
+            .await
+            .with_context(|| format!("queueing a follow-up for run {run_id}"))?;
+        Ok(tag)
+    }
+
+    /// Take the run's oldest waiting message for `route`. One statement: of
+    /// two routes asking at once, one gets it. Nothing is taken while the
+    /// task is on hold, or while `viewed` says its session is open in a task
+    /// view (asked at this moment, not earlier).
+    pub async fn claim(&self, run_id: i64, route: Route, viewed: &(dyn Fn() -> bool + Send + Sync)) -> Result<Option<Claimed>> {
+        if viewed() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "UPDATE follow_ups
+                SET state = 'claimed', claim_route = ?1, claimed_at = ?2, offers = offers + 1
+              WHERE id = (SELECT f.id FROM follow_ups f
+                            JOIN runs r ON r.id = f.run_id
+                            JOIN tasks t ON t.id = r.task_id
+                           WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0
+                           ORDER BY f.id LIMIT 1)
+                AND state = 'queued'
+          RETURNING tag, text, from_actor, offers",
+        )
+        .bind(route.as_str())
+        .bind(now())
+        .bind(run_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .context("claiming a follow-up")?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let from = sender_of(row.try_get::<String, _>("from_actor")?.as_str())?;
+        let follow_up = FollowUp { tag: row.try_get("tag")?, from, text: row.try_get("text")? };
+        Ok(Some(Claimed { follow_up, offer: row.try_get("offers")? }))
+    }
+
+    /// The route that claimed offer `offer` of `tag` proved it did not leave:
+    /// back to the queue the first time, uncertain after that. Returns the new
+    /// state, or `None` when that offer is no longer the open claim.
+    pub async fn not_delivered(&self, tag: &str, offer: i64) -> Result<Option<String>> {
+        let state: Option<String> = sqlx::query_scalar(
+            "UPDATE follow_ups
+                SET state = CASE WHEN offers < ?1 THEN 'queued' ELSE 'uncertain' END,
+                    claim_route = CASE WHEN offers < ?1 THEN NULL ELSE claim_route END,
+                    claimed_at = CASE WHEN offers < ?1 THEN NULL ELSE claimed_at END
+              WHERE tag = ?2 AND state = 'claimed' AND offers = ?3
+          RETURNING state",
+        )
+        .bind(MAX_OFFERS)
+        .bind(tag)
+        .bind(offer)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(state)
+    }
+
+    /// Claude Code's own transcript shows the message: it arrived.
+    pub async fn accept(&self, tag: &str) -> Result<bool> {
+        let done = sqlx::query("UPDATE follow_ups SET state = 'accepted', accepted_at = ? WHERE tag = ? AND state IN ('claimed', 'uncertain')")
+            .bind(now())
+            .bind(tag)
+            .execute(self.db.pool())
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Offer `offer` of `tag` has no record in the transcript in time, or
+    /// none that can be read: nothing more is done with it without the user.
+    pub async fn mark_uncertain(&self, tag: &str, offer: i64) -> Result<bool> {
+        let done = sqlx::query("UPDATE follow_ups SET state = 'uncertain' WHERE tag = ? AND state = 'claimed' AND offers = ?")
+            .bind(tag)
+            .bind(offer)
+            .execute(self.db.pool())
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The user drops a message that is waiting or uncertain. One that is
+    /// claimed has left and cannot be called back.
+    pub async fn cancel(&self, tag: &str) -> Result<bool> {
+        let done = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE tag = ? AND state IN ('queued', 'uncertain')")
+            .bind(tag)
+            .execute(self.db.pool())
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The user sends an uncertain message again: the old one is closed and a
+    /// NEW message, with a new tag, joins the queue.
+    pub async fn send_again(&self, tag: &str) -> Result<String> {
+        let row = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE tag = ? AND state = 'uncertain' RETURNING run_id, text, from_actor")
+            .bind(tag)
+            .fetch_optional(self.db.pool())
+            .await?
+            .with_context(|| format!("{tag} is not a message waiting for that decision"))?;
+        let from = sender_of(row.try_get::<String, _>("from_actor")?.as_str())?;
+        self.enqueue(row.try_get("run_id")?, row.try_get::<String, _>("text")?.as_str(), from).await
+    }
+
+    async fn stored(&self, filter: &str, id: Option<i64>) -> Result<Vec<Stored>> {
+        let sql = format!(
+            "SELECT tag, run_id, text, from_actor, state, claim_route, offers, claimed_at FROM follow_ups {filter} ORDER BY id"
+        );
+        let mut query = sqlx::query(&sql);
+        if let Some(id) = id {
+            query = query.bind(id);
+        }
+        let mut out = Vec::new();
+        for row in query.fetch_all(self.db.pool()).await? {
+            out.push(Stored {
+                tag: row.try_get("tag")?,
+                run_id: row.try_get("run_id")?,
+                text: row.try_get("text")?,
+                from: sender_of(row.try_get::<String, _>("from_actor")?.as_str())?,
+                state: row.try_get("state")?,
+                route: row.try_get("claim_route")?,
+                offers: row.try_get("offers")?,
+                claimed_at: row.try_get("claimed_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every follow-up of a run, oldest first.
+    pub async fn for_run(&self, run_id: i64) -> Result<Vec<Stored>> {
+        self.stored("WHERE run_id = ?", Some(run_id)).await
+    }
+
+    /// Every claim that is still open, across runs: after a restart, and for
+    /// the watcher that looks for each one's record.
+    pub async fn open_claims(&self) -> Result<Vec<Stored>> {
+        self.stored("WHERE state = 'claimed'", None).await
+    }
+
+    /// The hook's question at the end of a turn. A follow-up is handed over
+    /// only to the run's own session, speaking this version of the words.
+    pub async fn turn_end(&self, asked: &TurnEnd, viewed: &(dyn Fn() -> bool + Send + Sync)) -> Result<Option<Claimed>> {
+        if asked.v != PROTOCOL {
+            tracing::warn!(run = asked.run, v = asked.v, "a turn-end hook speaks another version; it is told nothing");
+            return Ok(None);
+        }
+        let own: Option<Option<String>> =
+            sqlx::query_scalar("SELECT claude_session_id FROM runs WHERE id = ?").bind(asked.run).fetch_optional(self.db.pool()).await?;
+        if own.flatten().as_deref() != Some(asked.session_id.as_str()) {
+            // Another session is running with this run's settings: a copy, or
+            // a file used by hand. It is told nothing, and nothing is claimed.
+            tracing::warn!(run = asked.run, "a turn-end hook asked from a session that is not the run's own");
+            return Ok(None);
+        }
+        if let Some(path) = &asked.transcript_path {
+            sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = ?").bind(path).bind(asked.run).execute(self.db.pool()).await?;
+        }
+        let _ = self.turn_ends.send(TurnEnded { run_id: asked.run });
+        self.claim(asked.run, Route::TurnEnd, viewed).await
+    }
+}
+
+/// Whether what the hook said after an answer sends the message back to the
+/// queue. Only its own word that it never began to write does.
+fn sends_back(report: Option<Outcome>) -> bool {
+    report == Some(Outcome::NotPrinted)
+}
+
+/// Says whether a run's session is open in a task view right now.
+pub type Viewed = Arc<dyn Fn(i64) -> bool + Send + Sync>;
+
+/// The longest path a Unix socket can be bound to on macOS, with room to spare.
+const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+/// The app's side of the turn-end hook: a Unix socket in the area's folder.
+pub struct HookServer {
+    path: PathBuf,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HookServer {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl HookServer {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Listen at `path`. A socket file left by an earlier run is replaced; one
+    /// that something still answers on is not.
+    #[cfg(unix)]
+    pub async fn bind(path: &Path, follow_ups: FollowUps, viewed: Viewed) -> Result<Self> {
+        let bytes = path.as_os_str().len();
+        ensure!(bytes <= MAX_SOCKET_PATH_BYTES, "the hook's socket path is {bytes} bytes; a socket path can be at most {MAX_SOCKET_PATH_BYTES}: {}", path.display());
+        if std::fs::symlink_metadata(path).is_ok() {
+            ensure!(tokio::net::UnixStream::connect(path).await.is_err(), "something already answers on {}", path.display());
+            std::fs::remove_file(path).with_context(|| format!("removing the old socket at {}", path.display()))?;
+        }
+        let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("listening at {}", path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let slots = Arc::new(tokio::sync::Semaphore::new(64));
+        let accepting = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                // With every slot taken the caller is hung up on: its hook prints nothing.
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let (follow_ups, viewed) = (follow_ups.clone(), viewed.clone());
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups, &viewed)).await;
+                });
+            }
+        });
+        Ok(Self { path: path.to_path_buf(), accepting })
+    }
+}
+
+/// One question, one answer, and the hook's last word.
+#[cfg(unix)]
+async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps, viewed: &Viewed) -> Option<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (from_hook, mut to_hook) = stream.into_split();
+    let mut lines = tokio::io::BufReader::new(from_hook.take(64 * 1024)).lines();
+    let asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.ok()?.ok()??;
+    let asked: TurnEnd = serde_json::from_str(&asked).ok()?;
+    let run = asked.run;
+    let claimed = follow_ups.turn_end(&asked, &|| viewed(run)).await.ok()?;
+
+    let mut answer = serde_json::to_string(&Answer { follow_up: claimed.as_ref().map(|c| c.follow_up.clone()) }).ok()?;
+    answer.push('\n');
+    // Whether or not this write succeeds, the claim stands: a failed write
+    // does not prove the hook got nothing it could use.
+    let _ = to_hook.write_all(answer.as_bytes()).await;
+    let claimed = claimed?;
+    let report = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.ok().and_then(|line| line.ok().flatten());
+    let report = report.and_then(|line| serde_json::from_str::<Report>(&line).ok()).map(|report| report.outcome);
+    if sends_back(report) {
+        let _ = follow_ups.not_delivered(&claimed.follow_up.tag, claimed.offer).await;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = "2db186c2-7d3d-43d9-9ecd-d75125f27323";
+    fn open() -> bool {
+        false
+    }
+
+    /// A database with one task and one run of it, whose session is `SESSION`.
+    async fn world(db: &NativeDb) -> (FollowUps, i64) {
+        sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('pilot', 1, 'tasks/001.md', 't', 'running', 'now', 'now')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id) VALUES (1, 'bhq-pilot-t1-r1-a1b2', ?)")
+            .bind(SESSION)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        (FollowUps::new(db.clone()), run)
+    }
+
+    async fn state(f: &FollowUps, tag: &str) -> String {
+        sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(tag).fetch_one(f.db.pool()).await.unwrap()
+    }
+
+    fn question(run: i64, session: &str) -> TurnEnd {
+        TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()) }
+    }
+
+    #[tokio::test]
+    async fn messages_go_out_in_order_one_per_turn_end_each_once() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let a = f.enqueue(run, "first", Sender::User).await.unwrap();
+        let b = f.enqueue(run, "second", Sender::Driver).await.unwrap();
+        assert!(a.starts_with("fu-") && a.len() == 15 && a != b);
+
+        let one = f.turn_end(&question(run, SESSION), &open).await.unwrap().unwrap();
+        assert_eq!((one.follow_up.text.as_str(), one.follow_up.from, one.offer), ("first", Sender::User, 1));
+        // The turn that carries the first one out ends: the second goes then.
+        let mut again = question(run, SESSION);
+        again.stop_hook_active = true;
+        let two = f.turn_end(&again, &open).await.unwrap().unwrap();
+        assert_eq!((two.follow_up.tag.as_str(), two.follow_up.from), (b.as_str(), Sender::Driver));
+        assert_eq!(f.turn_end(&question(run, SESSION), &open).await.unwrap(), None);
+
+        let all = f.for_run(run).await.unwrap();
+        assert_eq!(all.iter().map(|m| (m.state.as_str(), m.route.as_deref(), m.offers)).collect::<Vec<_>>(), [("claimed", Some("turn_end"), 1); 2]);
+        let path: Option<String> = sqlx::query_scalar("SELECT transcript_path FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(path.as_deref(), Some("/x/t.jsonl"), "the hook's transcript path is kept on the run");
+    }
+
+    #[tokio::test]
+    async fn only_the_runs_own_session_is_handed_anything() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let tag = f.enqueue(run, "for the task", Sender::User).await.unwrap();
+        let mut heard = f.turn_ends();
+        let mut old_words = question(run, SESSION);
+        old_words.v = PROTOCOL + 1;
+        for asked in [question(run, "c93875f1-e91b-4476-a419-b57c595bd69a"), question(run, ""), question(run + 99, SESSION), old_words] {
+            assert_eq!(f.turn_end(&asked, &open).await.unwrap(), None, "{asked:?}");
+        }
+        assert_eq!(state(&f, &tag).await, "queued");
+        assert!(heard.try_recv().is_err(), "a stranger's question was announced as the run's turn end");
+        assert!(f.turn_end(&question(run, SESSION), &open).await.unwrap().is_some());
+        assert_eq!(heard.try_recv().unwrap(), TurnEnded { run_id: run });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_routes_asking_at_once_one_gets_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+        let (f, run) = world(&db).await;
+        for round in 0..20 {
+            let tag = f.enqueue(run, &format!("message {round}"), Sender::Driver).await.unwrap();
+            let (hook, wake) = tokio::join!(f.claim(run, Route::TurnEnd, &open), f.claim(run, Route::Resume, &open));
+            let (hook, wake) = (hook.unwrap(), wake.unwrap());
+            assert!(hook.is_some() != wake.is_some(), "round {round}: {hook:?} / {wake:?}");
+            assert_eq!(hook.or(wake).unwrap().follow_up.tag, tag);
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_taken_while_the_task_is_held_or_open_in_a_view() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let first = f.enqueue(run, "first", Sender::User).await.unwrap();
+        f.enqueue(run, "second", Sender::User).await.unwrap();
+
+        sqlx::query("UPDATE tasks SET hold = 1").execute(db.pool()).await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd, &open).await.unwrap(), None);
+        assert_eq!(f.claim(run, Route::Resume, &open).await.unwrap(), None);
+        sqlx::query("UPDATE tasks SET hold = 0").execute(db.pool()).await.unwrap();
+
+        // Open in a task view: asked at the moment of the claim.
+        let viewing = std::sync::atomic::AtomicBool::new(true);
+        let viewed = || viewing.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.turn_end(&question(run, SESSION), &viewed).await.unwrap(), None);
+        assert_eq!(state(&f, &first).await, "queued");
+
+        // A message claimed before the view was opened has left: it still
+        // completes. The next one waits while the view is open.
+        viewing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let out = f.claim(run, Route::TurnEnd, &viewed).await.unwrap().unwrap();
+        viewing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(f.accept(&out.follow_up.tag).await.unwrap());
+        assert_eq!(f.claim(run, Route::TurnEnd, &viewed).await.unwrap(), None);
+        viewing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.claim(run, Route::TurnEnd, &viewed).await.unwrap().unwrap().follow_up.text, "second");
+    }
+
+    #[tokio::test]
+    async fn not_printed_sends_a_message_back_once_and_a_late_word_changes_nothing() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let tag = f.enqueue(run, "again?", Sender::Driver).await.unwrap();
+
+        let first = f.claim(run, Route::TurnEnd, &open).await.unwrap().unwrap();
+        assert_eq!(f.not_delivered(&tag, first.offer).await.unwrap().as_deref(), Some("queued"));
+        let second = f.claim(run, Route::TurnEnd, &open).await.unwrap().unwrap();
+        assert_eq!((second.follow_up.tag.as_str(), second.offer), (tag.as_str(), 2));
+
+        // A late word about the first offer does not undo the second claim.
+        assert_eq!(f.not_delivered(&tag, first.offer).await.unwrap(), None);
+        assert!(!f.mark_uncertain(&tag, first.offer).await.unwrap());
+        assert_eq!(state(&f, &tag).await, "claimed");
+
+        // The second offer was not printed either: no third offer. The user decides.
+        assert_eq!(f.not_delivered(&tag, second.offer).await.unwrap().as_deref(), Some("uncertain"));
+        assert_eq!(f.claim(run, Route::TurnEnd, &open).await.unwrap(), None);
+        assert_eq!(f.not_delivered(&tag, second.offer).await.unwrap(), None, "said twice");
+
+        // Only "not printed" sends back.
+        assert!(sends_back(Some(Outcome::NotPrinted)));
+        for other in [Some(Outcome::Printed), Some(Outcome::Unknown), None] {
+            assert!(!sends_back(other), "{other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transcript_accepts_the_user_cancels_and_sends_again() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let waiting = f.enqueue(run, "waiting", Sender::User).await.unwrap();
+        assert!(!f.accept(&waiting).await.unwrap(), "a message that never left was accepted");
+        assert!(f.cancel(&waiting).await.unwrap());
+        assert_eq!(f.claim(run, Route::TurnEnd, &open).await.unwrap(), None, "a cancelled message went out");
+        assert!(!f.cancel(&waiting).await.unwrap() && !f.cancel("fu-nonesuch000").await.unwrap());
+
+        let tag = f.enqueue(run, "the real one", Sender::Driver).await.unwrap();
+        let out = f.claim(run, Route::Resume, &open).await.unwrap().unwrap();
+        assert!(!f.cancel(&tag).await.unwrap(), "a message that has left was called back");
+        assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
+        assert!(f.send_again(&waiting).await.is_err(), "a cancelled message was sent again");
+
+        // Sent again: the old one is closed, a new one with a new tag waits.
+        let anew = f.send_again(&tag).await.unwrap();
+        assert_ne!(anew, tag);
+        assert_eq!((state(&f, &tag).await.as_str(), state(&f, &anew).await.as_str()), ("cancelled", "queued"));
+        let again = f.claim(run, Route::TurnEnd, &open).await.unwrap().unwrap();
+        assert_eq!((again.follow_up.text.as_str(), again.follow_up.from, again.offer), ("the real one", Sender::Driver, 1));
+
+        // The transcript shows it, even after it was called uncertain.
+        assert!(f.mark_uncertain(&anew, again.offer).await.unwrap());
+        assert!(f.accept(&anew).await.unwrap());
+        assert_eq!(state(&f, &anew).await, "accepted");
+        assert!(!f.accept(&anew).await.unwrap());
+        assert!(f.open_claims().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claim_outlives_the_app_and_is_never_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = NativeDb::file_under(dir.path());
+        let db = NativeDb::open(&file).await.unwrap();
+        let (f, run) = world(&db).await;
+        let tag = f.enqueue(run, "in flight", Sender::User).await.unwrap();
+        let out = f.claim(run, Route::TurnEnd, &open).await.unwrap().unwrap();
+        db.close().await; // the app goes away with the claim open
+
+        let db = NativeDb::open(&file).await.unwrap();
+        let f = FollowUps::new(db.clone());
+        let open_claims = f.open_claims().await.unwrap();
+        assert_eq!(open_claims.iter().map(|m| (m.tag.as_str(), m.offers)).collect::<Vec<_>>(), [(tag.as_str(), 1)]);
+        assert!(open_claims[0].claimed_at.is_some());
+        assert_eq!(f.claim(run, Route::TurnEnd, &open).await.unwrap(), None, "a claim open at restart was offered again");
+        assert_eq!(f.claim(run, Route::Resume, &open).await.unwrap(), None);
+        assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
+        assert_eq!(f.claim(run, Route::Resume, &open).await.unwrap(), None);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_needs_text_a_size_and_a_run() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        for bad in ["", "  \n", "a\0b"] {
+            assert!(f.enqueue(run, bad, Sender::User).await.is_err(), "{bad:?}");
+        }
+        assert!(f.enqueue(run, &"x".repeat(MAX_TEXT_BYTES + 1), Sender::User).await.is_err());
+        assert!(f.enqueue(run, &"x".repeat(MAX_TEXT_BYTES), Sender::User).await.is_ok());
+        assert!(f.enqueue(run + 99, "for no run", Sender::User).await.is_err());
+    }
+
+    /// The server against the real hook program logic and against raw clients.
+    #[cfg(unix)]
+    mod served {
+        use super::*;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        fn never(_: i64) -> bool {
+            false
+        }
+
+        async fn serving() -> (tempfile::TempDir, FollowUps, i64, HookServer) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone(), Arc::new(never)).await.unwrap();
+            (dir, f, run, server)
+        }
+
+        /// The hook itself, as Claude Code would run it. Returns what it printed.
+        async fn hook(socket: &Path, run: i64, session: &'static str) -> String {
+            let socket = socket.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let args = vec!["turn-end".to_string(), "--socket".into(), socket.display().to_string(), "--run".into(), run.to_string()];
+                let input = serde_json::json!({"session_id": session, "stop_hook_active": false, "transcript_path": "/x/t.jsonl"}).to_string();
+                let mut out = Vec::new();
+                assert_eq!(crate::native::hook::run(&args, input.as_bytes(), &mut out), 0);
+                String::from_utf8(out).unwrap()
+            })
+            .await
+            .unwrap()
+        }
+
+        /// A raw client: sends `lines` one by one, reading one line after the first.
+        async fn raw(socket: &Path, first: String, then: Option<&'static str>) -> String {
+            let socket = socket.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                writeln!(stream, "{first}").unwrap();
+                let mut answer = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut answer);
+                if let Some(then) = then {
+                    let _ = writeln!(stream, "{then}");
+                }
+                answer.trim().to_string()
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn settled(f: &FollowUps, tag: &str, want: &str) {
+            for _ in 0..200 {
+                if state(f, tag).await == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{tag} is {}, not {want}", state(f, tag).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_hook_is_handed_a_follow_up_and_its_report_is_heard() {
+            let (_dir, f, run, server) = serving().await;
+            let tag = f.enqueue(run, "Also update the README.", Sender::User).await.unwrap();
+
+            let printed = hook(server.path(), run, SESSION).await;
+            let said: serde_json::Value = serde_json::from_str(&printed).unwrap();
+            assert_eq!(said["reason"], format!("[follow-up {tag} from the user, through bot-hq] Also update the README."));
+            // Printed is not accepted: the transcript decides that.
+            settled(&f, &tag, "claimed").await;
+
+            // Nothing more waits; another session with the run's settings gets nothing.
+            assert_eq!(hook(server.path(), run, SESSION).await, "");
+            let other = f.enqueue(run, "next", Sender::Driver).await.unwrap();
+            assert_eq!(hook(server.path(), run, "c93875f1-e91b-4476-a419-b57c595bd69a").await, "");
+            assert_eq!(state(&f, &other).await, "queued");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn only_the_hooks_own_not_printed_sends_a_message_back() {
+            let (_dir, f, run, server) = serving().await;
+            let ask = || serde_json::to_string(&question(run, SESSION)).unwrap();
+
+            // It says it never began to write: back to the queue.
+            let tag = f.enqueue(run, "one", Sender::User).await.unwrap();
+            let answer = raw(server.path(), ask(), Some(r#"{"outcome":"not_printed"}"#)).await;
+            assert!(answer.contains(&tag), "{answer}");
+            settled(&f, &tag, "queued").await;
+            // Waiting again, so the user can drop it; the cases below start clean.
+            assert!(f.cancel(&tag).await.unwrap());
+
+            // It says nothing after a whole answer, says "unknown", says
+            // "printed", or says something else: the claim stands each time.
+            for last_word in [None, Some(r#"{"outcome":"unknown"}"#), Some(r#"{"outcome":"printed"}"#), Some("not json")] {
+                let tag = f.enqueue(run, "another", Sender::User).await.unwrap();
+                let answer = raw(server.path(), ask(), last_word).await;
+                assert!(answer.contains(&tag), "{last_word:?}: {answer}");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert_eq!(state(&f, &tag).await, "claimed", "after {last_word:?}");
+                assert!(f.accept(&tag).await.unwrap());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_caller_that_hangs_up_before_the_answer_does_not_get_it_offered_again() {
+            let (_dir, f, run, server) = serving().await;
+            let tag = f.enqueue(run, "in flight", Sender::Driver).await.unwrap();
+            // Asks, and is gone before any byte of the answer can reach it.
+            let socket = server.path().to_path_buf();
+            let asked = serde_json::to_string(&question(run, SESSION)).unwrap();
+            tokio::task::spawn_blocking(move || {
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                writeln!(stream, "{asked}").unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            })
+            .await
+            .unwrap();
+            settled(&f, &tag, "claimed").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(state(&f, &tag).await, "claimed", "a failed write was taken as proof of non-delivery");
+            assert_eq!(hook(server.path(), run, SESSION).await, "", "it was offered again");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_silent_or_garbled_caller_is_dropped_and_blocks_nobody() {
+            let (_dir, f, run, server) = serving().await;
+            let tag = f.enqueue(run, "for the task", Sender::User).await.unwrap();
+            // One caller connects and says nothing; another talks nonsense.
+            let silent = UnixStream::connect(server.path()).unwrap();
+            assert_eq!(raw(server.path(), "not json".into(), None).await, "");
+            assert_eq!(state(&f, &tag).await, "queued");
+            // The task's own hook is served meanwhile.
+            assert!(hook(server.path(), run, SESSION).await.contains(&tag));
+            drop(silent);
+        }
+
+        #[tokio::test]
+        async fn the_socket_is_private_replaces_a_dead_one_and_goes_with_the_server() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::memory().await.unwrap();
+            let (f, _run) = world(&db).await;
+            let path = dir.path().join("hook.sock");
+            // Left by an earlier run: a socket nobody listens on.
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+
+            let server = HookServer::bind(&path, f.clone(), Arc::new(never)).await.unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            // A second server on a live socket is refused, and the first keeps working.
+            assert!(HookServer::bind(&path, f.clone(), Arc::new(never)).await.is_err());
+            assert!(UnixStream::connect(&path).is_ok());
+            drop(server);
+            assert!(!path.exists(), "the socket file outlived the server");
+
+            let long = dir.path().join("x".repeat(120)).join("hook.sock");
+            let refused = HookServer::bind(&long, f, Arc::new(never)).await.err().expect("a path too long for a socket");
+            assert!(format!("{refused:#}").contains("at most"), "{refused:#}");
+        }
+    }
+}

@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     claim_route TEXT CHECK (claim_route IN ('turn_end','resume')),
     claimed_at  TEXT,
     accepted_at TEXT,
+    offers      INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL
 );
 
