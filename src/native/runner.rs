@@ -13,9 +13,12 @@
 //!
 //! **A follow-up is claimed before the wake that carries it**, and the wake's
 //! prompt is the same marked text the turn-end hook would have printed, so
-//! Claude Code's own record of the prompt is its receipt. A wake that
-//! provably did not begin sends the message back to the queue, once. One
-//! whose outcome is not known leaves the claim standing.
+//! Claude Code's own record of the prompt is its receipt. Only a wake that
+//! never began sends the message back to the queue, once: the command was
+//! never run, or Claude Code refused the folder before anything started. A
+//! wake that ran and ended with an error proves nothing of the kind, for the
+//! session may have taken the prompt first; the claim stands, and the
+//! session's transcript says what happened.
 //!
 //! **Only the user stops a session, removes one, or has a message delivered
 //! now.** The Driver's requests for these are refused here, in code, and
@@ -589,14 +592,12 @@ impl Runner {
             LocalSettings::None => drop(launch::write_settings(&self.places.runs_dir(), run.id, None, &self.places.exe, &self.places.socket)),
             LocalSettings::Some(local) => drop(launch::write_settings(&self.places.runs_dir(), run.id, Some(&local), &self.places.exe, &self.places.socket)),
         }
-        // Every session listed before the wake: one that appears with it may be a copy.
-        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone())).collect();
         let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
-        self.settle_wake(op, task_id, &run, &session, &claimed, &reply, &before).await
+        self.settle_wake(op, task_id, &run, &claimed, &reply).await
     }
 
     /// Say how a wake ended, and what that means for the message it carried.
-    async fn settle_wake(&self, op: i64, task_id: i64, run: &Run, session: &str, claimed: &Claimed, reply: &CliReply, before: &[String]) -> Result<Report> {
+    async fn settle_wake(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, reply: &CliReply) -> Result<Report> {
         let tag = claimed.follow_up.tag.as_str();
         let back = |state: Option<String>| match state.as_deref() {
             Some("queued") => "it waits to be sent again",
@@ -617,26 +618,18 @@ impl Runner {
                 let text = format!("Claude Code does not trust {dir} yet. Run `claude` there once. {tag}: {}.", back(state));
                 self.finish(op, Some(run.id), State::Failed, "needs_trust", text).await
             }
+            Reply::Backgrounded { .. } | Reply::Other if reply.ran == Ran::NotStarted => {
+                // The command was never run: nothing left bot-hq.
+                let state = self.follow_ups.not_delivered(tag, claimed.offer).await?;
+                let text = format!("the wake could not be made: {}. {tag}: {}.", said(reply), back(state));
+                self.finish(op, Some(run.id), State::Failed, "wake_failed", text).await
+            }
             Reply::Backgrounded { .. } | Reply::Other => {
-                let never_ran = reply.ran == Ran::NotStarted;
-                let exited_with_error = matches!(reply.ran, Ran::Finished { code } if code != Some(0));
-                // Nothing began: the session still has no process, and no
-                // session is listed that was not there before the wake (a
-                // copy carries no name to know it by).
-                let nothing_began = never_ran
-                    || self.listed().await.is_some_and(|after| {
-                        registry::sight(Some(&after), session) == Sight::NoProcess
-                            && after.rows.iter().all(|row| row.session_id.as_ref().is_some_and(|id| before.contains(id)))
-                            && after.unreadable() == 0
-                    });
-                if (never_ran || exited_with_error) && nothing_began {
-                    // The command ended with an error and nothing began: the
-                    // message did not go out.
-                    let state = self.follow_ups.not_delivered(tag, claimed.offer).await?;
-                    let text = format!("the wake failed: {}. {tag}: {}.", said(reply), back(state));
-                    return self.finish(op, Some(run.id), State::Failed, "wake_failed", text).await;
-                }
-                let text = format!("what became of the wake is not known; {tag} is not sent again until Claude Code's own record shows whether it arrived");
+                // It ran. That it ended with an error, or said nothing that
+                // can be read, does not say the session did not take the
+                // prompt first: a session can take it, act on it and be gone
+                // again before anybody looks.
+                let text = format!("what became of the wake is not known ({}); {tag} is not sent again until Claude Code's own record shows whether it arrived", said(reply).lines().next().unwrap_or("it said nothing"));
                 self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
             }
         }
@@ -940,13 +933,15 @@ mod tests {
         StartsACopy,
         /// It says it started a copy, and the list does not show one.
         SaysItStartedACopyAndNoneIsListed,
+        /// It exits with an error, and nothing else can be seen of it.
         ExitsWithAnError,
+        /// The session takes the prompt and acts on it, is gone again before
+        /// anybody looks, and the command exits with an error.
+        TakesTheMessageThenExitsWithAnError,
         /// It exits with an error, and the session is alive afterwards.
         ExitsWithAnErrorAndTheSessionIsAlive,
-        /// It exits with an error, and a session nobody listed before is there afterwards.
-        ExitsWithAnErrorAndSomethingNewIsListed,
-        /// It exits with an error, and the list then holds an entry that cannot be read.
-        ExitsWithAnErrorAndAnEntryCannotBeRead,
+        /// The command was never run: the program is not there.
+        NeverRuns,
         TimesOut,
         NotTrusted,
     }
@@ -996,6 +991,8 @@ mod tests {
         list_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// A row the list will show after so many more looks.
         late: Kept<Option<(usize, Value)>>,
+        /// Every prompt a session took.
+        taken: Kept<Vec<String>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1026,6 +1023,7 @@ mod tests {
                 gate: Default::default(),
                 list_gate: Default::default(),
                 late: Default::default(),
+                taken: Default::default(),
             }
         }
 
@@ -1127,6 +1125,7 @@ mod tests {
                 let how = self.wakes.lock().unwrap().pop_front().unwrap_or(Wake::Wakes);
                 match how {
                     Wake::Wakes => {
+                        self.taken.lock().unwrap().push(prompt.to_string());
                         let at = self.cwd_of(session_id);
                         self.show(session_id, None, Shown::Working, &at);
                         ok(format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", short(session_id)))
@@ -1146,21 +1145,17 @@ mod tests {
                         }
                     }
                     Wake::ExitsWithAnError => failed("error: the service could not be reached\n"),
+                    Wake::TakesTheMessageThenExitsWithAnError => {
+                        // The list shows what it showed before: the same row, with no process.
+                        self.taken.lock().unwrap().push(prompt.to_string());
+                        failed("error: the connection was lost\n")
+                    }
                     Wake::ExitsWithAnErrorAndTheSessionIsAlive => {
                         let at = self.cwd_of(session_id);
                         self.show(session_id, None, Shown::Working, &at);
                         failed("error: the service could not be reached\n")
                     }
-                    Wake::ExitsWithAnErrorAndSomethingNewIsListed => {
-                        let at = self.cwd_of(session_id);
-                        self.rows.lock().unwrap().push(json!({"id": short(COPY), "sessionId": COPY, "kind": "background", "pid": 4343,
-                            "cwd": at.display().to_string(), "status": "busy", "state": "working", "startedAt": 2}));
-                        failed("error: the service could not be reached\n")
-                    }
-                    Wake::ExitsWithAnErrorAndAnEntryCannotBeRead => {
-                        self.rows.lock().unwrap().push(json!({"sessionId": COPY, "pid": "not a number"}));
-                        failed("error: the service could not be reached\n")
-                    }
+                    Wake::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "`claude` was not found\n".to_string() },
                     Wake::TimesOut => timed_out(),
                     Wake::NotTrusted => failed(&format!("Workspace not trusted. Run `claude` in {} once to trust it, then retry.\n", cwd.display())),
                 }
@@ -1728,56 +1723,65 @@ mod tests {
         assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["uncertain 1".to_string()], 1));
     }
 
+    /// Finding cbac2dd4: a wake that ended with an error may still have
+    /// delivered its message. Only one that never ran, or that Claude Code
+    /// itself refused before it began, sends the message back.
     #[tokio::test]
-    async fn a_wake_that_failed_before_it_began_sends_the_message_back_once_and_an_unknown_one_never() {
-        // It exits with an error and the list still shows no process: it did not go out.
+    async fn only_a_wake_that_never_began_sends_its_message_back() {
+        // The session took the prompt and acted on it, was gone again before anybody looked, and the
+        // command exited with an error. The list shows exactly what it showed before.
         let w = started().await;
         w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.wakes.lock().unwrap().extend([Wake::ExitsWithAnError, Wake::ExitsWithAnError]);
+        w.fake.wakes.lock().unwrap().push_back(Wake::TakesTheMessageThenExitsWithAnError);
+        let (tag, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(w.states().await, ["claimed 1"]);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        let taken = w.fake.taken.lock().unwrap().clone();
+        assert_eq!(taken, [format!("[follow-up {tag} from the user, through bot-hq] Also update the README.")], "the message was delivered twice");
+        assert_eq!(w.fake.commands().len(), 1);
+
+        // The same error with nothing else to see: it cannot be told from the case above.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnError);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!((word(&report), w.states().await), ((State::Unknown, "outcome_unknown"), vec!["claimed 1".to_string()]), "{report:?}");
+        // And with the session alive afterwards.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndTheSessionIsAlive);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!((word(&report), w.states().await), ((State::Unknown, "outcome_unknown"), vec!["claimed 1".to_string()]), "{report:?}");
+        // Killed at its time limit: whether it went out is not known either.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().push_back(Wake::TimesOut);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!((word(&report), w.states().await), ((State::Unknown, "outcome_unknown"), vec!["claimed 1".to_string()]), "{report:?}");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.fake.commands().len(), 1, "an unknown wake was repeated");
+
+        // The command was never run: nothing left bot-hq. The message goes back, once.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.wakes.lock().unwrap().extend([Wake::NeverRuns, Wake::NeverRuns]);
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "wake_failed"), "{report:?}");
-        assert!(report.text.contains("the service could not be reached"));
+        assert!(report.text.contains("was not found"), "{}", report.text);
         assert_eq!(w.states().await, ["queued 1"]);
-        // Offered once more; after that the user decides.
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Failed, "wake_failed"));
         assert_eq!(w.states().await, ["uncertain 2"]);
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
         assert_eq!(w.fake.commands().len(), 2);
 
-        // A folder Claude Code does not trust: the same, with its own word.
+        // Claude Code refuses the folder before anything begins: the same, in its own words.
         let w = started().await;
         w.show(SESSIONS[0], Shown::NoProcess);
         w.fake.wakes.lock().unwrap().push_back(Wake::NotTrusted);
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "needs_trust"));
         assert_eq!(w.states().await, ["queued 1"]);
-
-        // Killed at its time limit: whether it went out is not known. The claim stands and nothing is sent again.
-        let w = started().await;
-        w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.wakes.lock().unwrap().push_back(Wake::TimesOut);
-        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
-        assert_eq!(w.states().await, ["claimed 1"]);
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
-        assert_eq!(w.fake.commands().len(), 1, "an unknown wake was repeated");
-
-        // It exits with an error, and a session that was not listed before is there now. It may be a
-        // copy that got the message: nothing is sent again, and nothing is stopped on a suspicion.
-        let w = started().await;
-        w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndSomethingNewIsListed);
-        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
-        assert_eq!(w.states().await, ["claimed 1"]);
-        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session was stopped on a suspicion");
-        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM copies").await, 0);
-        // The same when what is new in the list cannot even be read.
-        let w = started().await;
-        w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndAnEntryCannotBeRead);
-        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
-        assert_eq!((word(&report), w.states().await), ((State::Unknown, "outcome_unknown"), vec!["claimed 1".to_string()]), "{report:?}");
 
         // It says it woke a session that is not the task's: nothing is concluded, and the task is held.
         let w = started().await;
@@ -1786,14 +1790,6 @@ mod tests {
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
         assert_eq!((w.states().await, w.one::<i64>("SELECT hold FROM tasks").await), (vec!["claimed 1".to_string()], 1));
-
-        // It exits with an error, but the session is alive afterwards: not proof that it did not go out.
-        let w = started().await;
-        w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.wakes.lock().unwrap().push_back(Wake::ExitsWithAnErrorAndTheSessionIsAlive);
-        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
-        assert_eq!(w.states().await, ["claimed 1"]);
     }
 
     #[tokio::test]
