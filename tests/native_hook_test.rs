@@ -82,7 +82,7 @@ fn the_built_binary_hands_a_follow_up_to_claude_code() {
     let asked: serde_json::Value = serde_json::from_str(&asked).unwrap();
     assert_eq!((asked["v"].as_u64(), asked["run"].as_i64()), (Some(1), Some(7)));
     assert_eq!(asked["session_id"], "2db186c2-7d3d-43d9-9ecd-d75125f27323");
-    assert_eq!(after.trim(), r#"{"printed":true}"#);
+    assert_eq!(after.trim(), r#"{"outcome":"printed"}"#);
     assert!(untouched(&data), "the hook arm touched the data directory");
 }
 

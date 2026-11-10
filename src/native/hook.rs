@@ -13,10 +13,12 @@
 //! Claude Code is a hook that had no opinion. It never exits with another
 //! code: for a `Stop` hook, exit code 2 means "do not stop".
 //!
-//! **It says whether it printed.** A follow-up the app handed over is only
-//! known to have reached the task when Claude Code's own transcript shows it.
-//! But when this program could NOT print what it was given, it says so, and
-//! that is the one case in which the app may offer the follow-up again.
+//! **It says what became of what it was handed.** A follow-up is only known
+//! to have reached the task when Claude Code's own transcript shows it. But
+//! when this program never began to write what it was given, it says "not
+//! printed", and that is the one report on which the app may offer the
+//! follow-up again. Once writing has been tried, a failure is "unknown": part
+//! or all of it may have arrived.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -72,10 +74,25 @@ pub struct Answer {
     pub follow_up: Option<FollowUp>,
 }
 
-/// The hook's last word after an answer that carried a follow-up.
+/// What became of a follow-up the hook was handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Printed {
-    pub printed: bool,
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The whole answer was written to Claude Code and flushed.
+    Printed,
+    /// Nothing was written: the hook never began to. The one report on which
+    /// the app may offer the follow-up again.
+    NotPrinted,
+    /// Writing was tried and failed. Some, all or none of it may have reached
+    /// Claude Code; the transcript will say.
+    Unknown,
+}
+
+/// The hook's last word after an answer that carried a follow-up, or one it
+/// could not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub outcome: Outcome,
 }
 
 /// The reason a task is given for carrying on: the follow-up, marked with its
@@ -178,20 +195,27 @@ fn turn_end(args: &[String], stdin: impl Read, mut stdout: impl Write, wait: Dur
     writeln!(to_app, "{}", serde_json::to_string(&question).ok()?).ok()?;
     let line = answer_line(&stream, deadline)?;
 
-    let mut report = |printed: bool| {
-        if let Ok(word) = serde_json::to_string(&Printed { printed }) {
+    let mut report = |outcome: Outcome| {
+        if let Ok(word) = serde_json::to_string(&Report { outcome }) {
             let _ = writeln!(to_app, "{word}");
         }
     };
     let Ok(answer) = serde_json::from_str::<Answer>(&line) else {
-        // Whatever it was, none of it was printed.
-        report(false);
+        // Whatever it was, writing was never begun.
+        report(Outcome::NotPrinted);
         return None;
     };
     let follow_up = answer.follow_up?;
-    let said = serde_json::json!({"decision": "block", "reason": block_reason(&follow_up)});
-    let printed = writeln!(stdout, "{said}").and_then(|_| stdout.flush()).is_ok();
-    report(printed);
+    let mut said = serde_json::json!({"decision": "block", "reason": block_reason(&follow_up)}).to_string();
+    said.push('\n');
+    // From the first byte offered to Claude Code, a failure no longer proves
+    // that nothing arrived: a write can fail after part of it was taken, and
+    // a flush after all of it was. So a failure here is "unknown".
+    let outcome = match stdout.write_all(said.as_bytes()).and_then(|_| stdout.flush()) {
+        Ok(()) => Outcome::Printed,
+        Err(_) => Outcome::Unknown,
+    };
+    report(outcome);
     Some(())
 }
 
@@ -299,7 +323,7 @@ mod tests {
                 transcript_path: Some("/Users/someone/.claude/projects/-x/2db186c2-7d3d-43d9-9ecd-d75125f27323.jsonl".into()),
             }
         );
-        assert_eq!(heard[1..], [r#"{"printed":true}"#]);
+        assert_eq!(heard[1..], [r#"{"outcome":"printed"}"#]);
     }
 
     #[test]
@@ -386,11 +410,11 @@ mod tests {
             assert_eq!(run_with(&args(&socket, 7), input(false).as_bytes(), &mut out, Duration::from_secs(5)), 0);
             assert!(out.is_empty(), "{answer}: {:?}", String::from_utf8_lossy(&out));
             let heard = heard.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(heard[1..], [r#"{"printed":false}"#], "{answer}");
+            assert_eq!(heard[1..], [r#"{"outcome":"not_printed"}"#], "{answer}");
         }
     }
 
-    /// A writer that fails: Claude Code closed the hook's output.
+    /// Claude Code closed the hook's output: every write fails.
     struct Closed;
     impl Write for Closed {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -401,16 +425,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_follow_up_it_could_not_print_is_reported_as_not_printed() {
+    /// Takes every byte, then fails when asked to flush.
+    struct FailsOnFlush(Vec<u8>);
+    impl Write for FailsOnFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// Takes the first few bytes, then fails.
+    struct TakesAPrefix(usize);
+    impl Write for TakesAPrefix {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let taken = bytes.len().min(self.0);
+            self.0 -= taken;
+            Ok(taken)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the app hears after handing a follow-up to a hook whose output is `out`.
+    fn reported_after_writing_to(out: impl Write) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let (socket, heard) = app(dir.path(), |stream| {
             let answer = serde_json::to_string(&Answer { follow_up: Some(follow_up()) }).unwrap();
             writeln!(stream, "{answer}").unwrap();
         });
-        assert_eq!(run_with(&args(&socket, 7), input(false).as_bytes(), Closed, Duration::from_secs(5)), 0);
-        let heard = heard.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(heard[1..], [r#"{"printed":false}"#]);
+        assert_eq!(run_with(&args(&socket, 7), input(false).as_bytes(), out, Duration::from_secs(5)), 0);
+        heard.recv_timeout(Duration::from_secs(5)).unwrap()[1..].to_vec()
+    }
+
+    /// Finding 4dafd2a4: "not printed" lets the app offer the follow-up
+    /// again. Once writing has been tried, a failure does not prove that
+    /// nothing reached Claude Code, so it is never said then.
+    #[test]
+    fn a_failed_write_is_reported_as_unknown_never_as_not_printed() {
+        let unknown = [r#"{"outcome":"unknown"}"#.to_string()];
+        // Every byte was taken and the flush failed: it may well have arrived.
+        assert_eq!(reported_after_writing_to(FailsOnFlush(Vec::new())), unknown);
+        // Part of it was taken.
+        for prefix in [1, 10, 60] {
+            assert_eq!(reported_after_writing_to(TakesAPrefix(prefix)), unknown, "a prefix of {prefix} bytes");
+        }
+        // Nothing was taken at all. Still not claimed: the hook cannot tell
+        // "refused" from "taken, then failed" through every kind of output.
+        assert_eq!(reported_after_writing_to(Closed), unknown);
+        assert_eq!(reported_after_writing_to(TakesAPrefix(0)), unknown);
+    }
+
+    #[test]
+    fn the_three_reports_are_three_words_on_the_wire() {
+        for (outcome, word) in [(Outcome::Printed, "printed"), (Outcome::NotPrinted, "not_printed"), (Outcome::Unknown, "unknown")] {
+            let line = serde_json::to_string(&Report { outcome }).unwrap();
+            assert_eq!(line, format!(r#"{{"outcome":"{word}"}}"#));
+            assert_eq!(serde_json::from_str::<Report>(&line).unwrap().outcome, outcome);
+        }
+        assert!(serde_json::from_str::<Report>(r#"{"outcome":"maybe"}"#).is_err());
+        assert!(serde_json::from_str::<Report>(r#"{"printed":false}"#).is_err(), "the earlier yes-or-no is not read as a report");
     }
 
     #[test]
