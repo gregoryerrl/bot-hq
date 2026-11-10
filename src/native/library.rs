@@ -1,10 +1,17 @@
 //! The project's Context Library, as the native area uses it. This is the one
 //! file in the area that touches the signaling bridge.
 //!
-//! **Writes go through the bridge's own guarded path** (`cl_write_file`): its
-//! traversal guard, size cap, shrink and replace guards, the redaction of
-//! secret-shaped text, the atomic write, the library's git snapshot, the index
-//! rescan and the push. Nothing here writes a library file by hand.
+//! **Writes go through the bridge's own guarded path**: its traversal guard,
+//! size cap and shrink guard, the redaction of secret-shaped text, the atomic
+//! write, the library's git snapshot, the index rescan and the push. Nothing
+//! here writes a library file by hand.
+//!
+//! **A write says what its writer last saw** ([`Seen`]): the exact text it
+//! read, or that there was no file. The bridge compares that with the file
+//! under the same lock as the write, and refuses when they differ: a stale
+//! copy never replaces a newer file, whoever holds it, and a file that was
+//! renamed or removed is not written back. [`is_conflict`] tells that refusal
+//! from the others; the caller reads again and redoes its change.
 //!
 //! **Reads refuse what the meeting's reads refuse**: a credential-class name
 //! in any part of the path, and the files the user hid from agents
@@ -50,15 +57,29 @@ impl Writer {
         }
     }
 
-    /// The writer's lasting id in the library's history. The bridge's replace
-    /// guard goes by it: a replace that would drop a line the OTHER writer (or
-    /// the user) added since this one last wrote the whole file is refused.
+    /// The writer's lasting id in the library's history, beside its label.
     fn id(self) -> &'static str {
         match self {
             Writer::Driver => "native-driver",
             Writer::Planner => "native-planner",
         }
     }
+}
+
+/// What a writer last saw of the file it is about to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen<'a> {
+    /// No file. The write creates it, and is refused if one has appeared.
+    Nothing,
+    /// This text, exactly as [`Library::read`] returned it. The write replaces
+    /// it, and is refused if the file has changed, moved or gone since.
+    Text(&'a str),
+}
+
+/// Whether a write was refused because the file is not as its writer saw it.
+/// The file is untouched; read it again and redo the change.
+pub fn is_conflict(refusal: &anyhow::Error) -> bool {
+    refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT))
 }
 
 /// A library path as the area accepts it: relative, forward slashes, no `..`.
@@ -239,13 +260,10 @@ impl Library {
         Ok(found.into_iter().filter(|path| !refused(Path::new(path))).collect())
     }
 
-    /// Create or replace a library file, or add to its end, through the
-    /// bridge's guarded write. Returns the bridge's account of the write.
-    ///
-    /// The planner writes on the user's own click, so it may shrink a file;
-    /// the Driver keeps the bridge's guard against a replace that loses more
-    /// than half of one.
-    pub async fn write(&self, project: &str, rel: &str, content: &str, append: bool, by: Writer) -> Result<String> {
+    /// The checks every write passes before the bridge is asked: a clean path
+    /// inside a real project, and not the boundaries file. Returns the path as
+    /// the library keys it.
+    async fn writable(&self, project: &str, rel: &str) -> Result<String> {
         let rel = clean_rel(rel)?;
         let root = self.root(project).await?;
         let target = rel.clone();
@@ -253,15 +271,54 @@ impl Library {
             .await
             .context("the check before the write did not finish")??;
         ensure!(!protected, "`{BOUNDARIES_FILE}` is the user's file: it is read here and never written");
+        Ok(as_key(&rel))
+    }
+
+    /// Create a library file, or replace the one the writer read, through the
+    /// bridge's guarded write. Refused, with nothing written, when the file is
+    /// not as `seen` says ([`is_conflict`]). Returns the bridge's account of
+    /// the write.
+    ///
+    /// What lands can differ from `content`: secret-shaped text is redacted on
+    /// the way. Read the file again before writing it again.
+    ///
+    /// The planner writes on the user's own click, so it may shrink a file;
+    /// the Driver keeps the bridge's guard against a replace that loses more
+    /// than half of one.
+    pub async fn write(&self, project: &str, rel: &str, content: &str, seen: Seen<'_>, by: Writer) -> Result<String> {
+        let path = self.writable(project, rel).await?;
+        let expected = match seen {
+            Seen::Nothing => None,
+            Seen::Text(text) => Some(text.to_string()),
+        };
+        self.bridge
+            .cl_write_file_if_unchanged(
+                by.id().to_string(),
+                by.label().to_string(),
+                project.to_string(),
+                path,
+                content.to_string(),
+                expected,
+                matches!(by, Writer::Planner),
+            )
+            .await
+    }
+
+    /// Add `addition` to the end of a library file, after a blank line,
+    /// creating the file when it is missing. The bridge joins it to the file
+    /// as it is at that moment, so an addition never replaces anything and
+    /// needs no [`Seen`].
+    pub async fn append(&self, project: &str, rel: &str, addition: &str, by: Writer) -> Result<String> {
+        let path = self.writable(project, rel).await?;
         self.bridge
             .cl_write_file(
                 by.id().to_string(),
                 by.label().to_string(),
                 project.to_string(),
-                as_key(&rel),
-                content.to_string(),
-                append,
-                matches!(by, Writer::Planner),
+                path,
+                addition.to_string(),
+                true,
+                false,
             )
             .await
     }

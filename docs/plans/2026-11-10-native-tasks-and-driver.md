@@ -123,3 +123,14 @@ driver_requests(id INTEGER PRIMARY KEY, project TEXT NOT NULL, method TEXT NOT N
 - `src/agents/codex/client.rs` joins T0's list with ONE additive constructor, `start_with_concurrent_handler_and_failure(reader, writer, handler, on_failure)`, where `on_failure: Arc<dyn Fn(&str, &Value) -> ServerAnswer + Send + Sync>`. In it, a handler that returns `None`, panics, or whose worker task fails is answered by `on_failure`, never by `answer_server_request`. The three existing constructors and their behaviour are not edited; the shared reader code takes the fallback as a parameter whose default for those constructors is today's function.
 - The Driver's `on_failure` answers every method with a JSON-RPC error saying the request could not be handled by the host, and records it in `driver_requests` as `unsupported`. It never produces an approval decision, a permission grant, or user-input text.
 - Tests: a handler that panics on `item/tool/requestUserInput` → the server receives the error, and no byte of the legacy redirect text; the same for an approval request (no decision is sent); a handler whose task is cancelled → the same; the three existing constructors still give today's answers (the client's existing tests unchanged and green).
+
+**C6. Existing files touched beyond T0's list, found while building.** All additive; no existing entry point changes what it does.
+- `scripts/test-windows.ps1`: one `--test` line per new file under `tests/`. The repo's own guard (`the_windows_script_names_every_integration_target`) fails without it.
+- `Cargo.toml`, `Cargo.lock`: `proc-macro2` as a dev-dependency, so the border test reads source as tokens. It was already in the lockfile.
+- `src/signaling/bridge/cl_write.rs`: one new write operation and its entry point, `cl_write_file_if_unchanged`. A replace lands only over the body its writer read, or only where there was no file, compared under the library lock in the same critical section as the write. The native area's writers have no session row, so the session-keyed replace guard has no base for them. `cl_write_file`, `cl_edit_file` and their tests are unchanged.
+
+**C7. The border as built (replaces the list in T1).** Each file under `src/native/` is read as Rust tokens.
+- Everywhere in the area: `crate::native`, `crate::process`, `crate::paths`, `crate::text`, `crate::core::terminal`, `crate::agents::codex::client`, `crate::meeting::{github,web,external,history,patch}`, `crate::tauri_cmd::error`.
+- In `library.rs` alone, as single items: `crate::signaling::SignalingBridge` (the bridge module itself is private and cannot be named) and `crate::meeting::tools::cl_exclusion` (the rule the meeting's reads refuse by).
+
+**C8. A task number two files carry is held by neither** (adds to T3, T10, T13). `taskfile::index` reports both files; the task has no brief to run from until the user removes or renumbers one. T10 refuses to start such a task.
