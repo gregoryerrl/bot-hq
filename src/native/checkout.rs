@@ -10,8 +10,14 @@
 //! **What is never done to the native checkout.** No reset, no clean, no
 //! checkout of another branch, no stash. `refresh` fetches, and moves the
 //! default branch forward only when that is a plain fast-forward of a clean
-//! tree. Anything else is left exactly as it is and said: what is in the
+//! tree that writes over no file of the checkout's own, ignored ones
+//! included. Anything else is left exactly as it is and said: what is in the
 //! tree is a task's work, or the user's.
+//!
+//! **One caller at a time per checkout.** A clone, a fetch and a
+//! fast-forward of the same folder never overlap, and a clone is made in a
+//! folder of its own beside the target, removed again if it fails or is
+//! given up.
 //!
 //! **A checkout that would run a bot-hq hook is refused.** The hooks git
 //! would run there are read through git itself (so `core.hooksPath` and a
@@ -131,9 +137,37 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A folder a clone is being made in. It is removed again unless the clone
+/// was put in place: when the clone fails, and when the caller gives up
+/// waiting (the future is dropped, which also stops git).
+struct Staging {
+    path: PathBuf,
+    placed: bool,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if self.placed {
+            return;
+        }
+        // git has been told to stop by now, but may be part way through
+        // making a file: a first sweep can find the folder filled again.
+        for _ in 0..5 {
+            let _ = std::fs::remove_dir_all(&self.path);
+            if std::fs::symlink_metadata(&self.path).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// Runs git for the native checkouts.
 pub struct Checkouts {
     env: Vec<(OsString, OsString)>,
+    /// One owner at a time per checkout: a clone, a fetch and a fast-forward
+    /// of the same folder never overlap, whoever asks.
+    owners: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Default for Checkouts {
@@ -153,7 +187,16 @@ impl Checkouts {
     pub fn with_env(env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         let mut env: Vec<(OsString, OsString)> = env.into_iter().collect();
         env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
-        Self { env }
+        Self { env, owners: Default::default() }
+    }
+
+    /// Wait to be the one caller working on the checkout at `dest`.
+    async fn own(&self, dest: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let owner = {
+            let mut owners = self.owners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            owners.entry(dest.to_path_buf()).or_default().clone()
+        };
+        owner.lock_owned().await
     }
 
     /// Run git in `cwd`: its exit code, its trimmed output, and the first
@@ -190,21 +233,16 @@ impl Checkouts {
             bail!("{} cannot hold a checkout", dest.display());
         };
         crate::native::db::private_dir(parent)?;
+        // A folder no other attempt has, so this one removes only its own.
         let mut beside = name.to_os_string();
-        beside.push(format!(".cloning-{}", std::process::id()));
-        let beside = parent.join(beside);
-        // Only ever this function's own folder, from an attempt that did not end.
-        let _ = std::fs::remove_dir_all(&beside);
-        let args = [OsStr::new("clone"), OsStr::new("--quiet"), OsStr::new("--"), OsStr::new(remote_url), beside.as_os_str()];
-        let cloned = self.git(parent, args, CLONE).await;
-        let placed = match cloned {
-            Ok(_) => std::fs::rename(&beside, dest).with_context(|| format!("placing the clone at {}", dest.display())),
-            Err(e) => Err(e),
-        };
-        if placed.is_err() {
-            let _ = std::fs::remove_dir_all(&beside);
-        }
-        placed.with_context(|| format!("cloning {remote_url}"))
+        beside.push(format!(".cloning-{}", uuid::Uuid::new_v4().simple()));
+        let mut staging = Staging { path: parent.join(beside), placed: false };
+        let args =
+            [OsStr::new("clone"), OsStr::new("--quiet"), OsStr::new("--"), OsStr::new(remote_url), staging.path.as_os_str()];
+        self.git(parent, args, CLONE).await.with_context(|| format!("cloning {remote_url}"))?;
+        std::fs::rename(&staging.path, dest).with_context(|| format!("placing the clone of {remote_url} at {}", dest.display()))?;
+        staging.placed = true;
+        Ok(())
     }
 
     /// The remote's default branch, as the checkout has it.
@@ -236,6 +274,7 @@ impl Checkouts {
     /// is something else, when its remote is another one, or when git would
     /// run a bot-hq hook in it.
     pub async fn ensure(&self, user_repo: &Path, dest: &Path) -> Result<Checkout> {
+        let _owner = self.own(dest).await;
         let remote_url = self.git(user_repo, ["remote", "get-url", "origin"], LOCAL).await.with_context(|| {
             format!("the project's checkout at {} has no `origin` remote to clone from", user_repo.display())
         })?;
@@ -294,6 +333,7 @@ impl Checkouts {
     /// session at work in the checkout itself must not have its files change
     /// under it.
     pub async fn refresh(&self, checkout: &Path, keep: Option<&str>) -> Result<Base> {
+        let _owner = self.own(checkout).await;
         self.refuse_managed_hooks(checkout).await?;
         self.git(checkout, ["fetch", "--quiet", "origin"], FETCH).await.context("fetching the project's remote")?;
         // The remote may have renamed its default branch. When it does not
@@ -334,7 +374,10 @@ impl Checkouts {
             (Some(1), _, _) => return left(format!("`{branch}` here has commits the remote does not have")),
             (_, _, reason) => bail!("git: {reason}"),
         }
-        match self.git(checkout, ["merge", "--ff-only", "--quiet", remote], LOCAL).await {
+        // git's default lets a fast-forward write over a file the checkout
+        // ignores when the incoming commit tracks that path. Not here: such a
+        // file is somebody's, and the refusal is reported like any other.
+        match self.git(checkout, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", remote], LOCAL).await {
             Ok(_) => Ok(Tree::FastForwarded { from: head.to_string() }),
             Err(e) => left(format!("git would not fast-forward `{branch}`: {e:#}")),
         }
@@ -591,6 +634,88 @@ mod tests {
         assert!(why.contains("does not have"), "{why}");
         assert_eq!((base.commit.as_str(), base.head.as_str()), (second.as_str(), local.as_str()));
         assert_eq!(fs::read_to_string(dest.join("local.txt")).unwrap(), "local\n");
+    }
+
+    /// Finding 15efe86d: git's fast-forward overwrites a file the checkout
+    /// ignores when the incoming commit starts to track it, unless told not to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_file_git_ignores_is_not_overwritten_by_a_fast_forward() {
+        let w = World::new();
+        // The project ignores a local file.
+        let seed = w.path("seed");
+        fs::write(seed.join(".gitignore"), "local.cfg\nresults/\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-q", "-m", "ignore local files"]);
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(&w.path("user"), &["pull", "-q"]);
+        let dest = w.path("native/checkouts/pilot");
+        w.checkouts.ensure(&w.path("user"), &dest).await.unwrap();
+        let before = w.head("native/checkouts/pilot");
+
+        // A task leaves one in the checkout, and an untracked folder of its own.
+        fs::write(dest.join("local.cfg"), "the task's own values\n").unwrap();
+        fs::create_dir_all(dest.join(".claude/worktrees/a-task")).unwrap();
+        fs::write(dest.join(".claude/worktrees/a-task/file.txt"), "x\n").unwrap();
+
+        // The remote starts to track that very path.
+        fs::write(seed.join("local.cfg"), "the remote's values\n").unwrap();
+        git(&seed, &["add", "-f", "local.cfg"]);
+        git(&seed, &["commit", "-q", "-m", "track local.cfg"]);
+        git(&seed, &["push", "-q", "origin", "main"]);
+        let remote = w.head("seed");
+
+        let base = w.checkouts.refresh(&dest, None).await.unwrap();
+        assert_eq!(fs::read_to_string(dest.join("local.cfg")).unwrap(), "the task's own values\n", "an ignored local file was overwritten");
+        let Tree::Left { why } = &base.tree else { panic!("the tree was moved over an ignored local file: {base:?}") };
+        assert!(why.contains("fast-forward"), "{why}");
+        assert_eq!((base.commit.as_str(), base.head.as_str()), (remote.as_str(), before.as_str()));
+
+        // With the file out of the way the same refresh moves the tree, and
+        // the untracked folder is no obstacle.
+        fs::rename(dest.join("local.cfg"), w.path("local.cfg.kept")).unwrap();
+        let base = w.checkouts.refresh(&dest, None).await.unwrap();
+        assert_eq!(base.tree, Tree::FastForwarded { from: before });
+        assert_eq!(fs::read_to_string(dest.join("local.cfg")).unwrap(), "the remote's values\n");
+        assert!(dest.join(".claude/worktrees/a-task/file.txt").exists());
+    }
+
+    /// Advisory 3d0f2472: two first uses of one project's checkout at once,
+    /// and one that is given up part way.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_first_uses_at_once_make_one_checkout_and_leave_nothing_else() {
+        let w = World::new();
+        let dest = w.path("native/checkouts/pilot");
+        let user = w.path("user");
+        let (a, b, c) = tokio::join!(
+            w.checkouts.ensure(&user, &dest),
+            w.checkouts.ensure(&user, &dest),
+            w.checkouts.ensure(&user, &dest),
+        );
+        let made = a.expect("the first use");
+        assert_eq!(b.expect("a second use at the same time"), made);
+        assert_eq!(c.expect("a third use at the same time"), made);
+        assert_eq!(w.head("native/checkouts/pilot"), w.head("seed"));
+        let beside: Vec<String> =
+            fs::read_dir(dest.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(beside, ["pilot"], "something was left beside the checkout");
+
+        // A first use given up part way leaves nothing, and the next one works.
+        for give_up_after in [0, 1, 5, 20] {
+            let dest = w.path(&format!("native/checkouts/gave-up-{give_up_after}"));
+            let cut = tokio::time::timeout(Duration::from_millis(give_up_after), w.checkouts.ensure(&user, &dest)).await;
+            let beside: Vec<String> = fs::read_dir(dest.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("cloning"))
+                .collect();
+            assert!(beside.is_empty(), "given up after {give_up_after} ms: left {beside:?}");
+            if cut.is_err() {
+                assert!(!dest.exists() || dest.join(".git").exists(), "a half-made checkout is at the path");
+            }
+            w.checkouts.ensure(&user, &dest).await.expect("the next use after one that was given up");
+        }
     }
 
     #[cfg(unix)]
