@@ -6,6 +6,15 @@
 //! guess: the operation is recorded as unknown, and [`Runner::reconcile`]
 //! settles it later by looking at Claude Code's own list of sessions.
 //!
+//! **A start that was made keeps its run until it is seen.** That no session
+//! is listed under the run's name proves nothing: the command, or the
+//! service it talked to, may still be at work, and ending the run would let
+//! a second start make a duplicate. Only a start that provably never left
+//! (the command was never run, Claude Code refused the folder, or the app
+//! went away before the launch) frees the task by itself. Otherwise the run
+//! waits to be found by its name, or for the user's word that it did not
+//! start ([`Runner::release`]).
+//!
 //! **A session is woken only when that list shows exactly "no process".**
 //! Waking a session that is alive starts a copy of it. Anything else the
 //! list shows, or a list that cannot be read, leaves a follow-up waiting for
@@ -167,6 +176,8 @@ struct Run {
     short: Option<String>,
     attached: bool,
     task_number: i64,
+    /// Set just before the launch is made: a run without it never left.
+    settings: Option<String>,
 }
 
 /// The name bot-hq gives a run's session: which project, task and run it is,
@@ -293,10 +304,12 @@ impl Runner {
             short: row.try_get("short_id")?,
             attached: row.try_get::<i64, _>("attached")? != 0,
             task_number: row.try_get("number")?,
+            settings: row.try_get("launch_settings_path")?,
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, t.number FROM runs r JOIN tasks t ON t.id = r.task_id";
+    const RUNS: &'static str =
+        "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, t.number FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
     async fn live_run(&self, task_id: i64) -> Result<Option<Run>> {
@@ -437,17 +450,22 @@ impl Runner {
         };
 
         // The run is written down before anything is started, so that a
-        // start whose reply is lost can be found again by its name.
-        let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(self.db.pool()).await?;
+        // start whose reply is lost can be found again by its name. The run
+        // and its operation's link to it are one change: neither without
+        // the other.
+        let mut reserving = self.db.pool().begin().await?;
+        let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
         let name = name_for(&task.project, task.number, nth);
         let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at) VALUES (?, ?, ?, ?)")
             .bind(task_id)
             .bind(&name)
             .bind(&base.head)
             .bind(now())
-            .execute(self.db.pool())
+            .execute(&mut *reserving)
             .await?
             .last_insert_rowid();
+        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name}).to_string()).bind(op).execute(&mut *reserving).await?;
+        reserving.commit().await?;
         let settings = match launch::write_settings(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket) {
             Ok(settings) => settings,
             Err(failed) => {
@@ -455,8 +473,8 @@ impl Runner {
                 return self.finish(op, Some(run), State::Failed, "settings_failed", format!("{failed:#}")).await;
             }
         };
+        // The last thing written before the launch: a run that has it may have left.
         sqlx::query("UPDATE runs SET launch_settings_path = ? WHERE id = ?").bind(settings.to_string_lossy().as_ref()).bind(run).execute(self.db.pool()).await?;
-        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name}).to_string()).bind(op).execute(self.db.pool()).await?;
 
         let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
         self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await
@@ -510,20 +528,26 @@ impl Runner {
                 self.finish(op, Some(run), State::Succeeded, "started", text).await
             }
             [] => {
-                // Nothing under the run's name. Whether that means it never
-                // started depends on what the command itself did.
-                let (state, code, text) = match reply.map(|reply| (&reply.ran, reply)) {
-                    Some((Ran::NotStarted, reply)) => (State::Failed, "not_started", said(reply)),
-                    Some((Ran::Finished { code }, reply)) if *code != Some(0) => (State::Failed, "not_started", said(reply)),
-                    Some((Ran::Finished { .. }, _)) => (State::Unknown, "outcome_unknown", format!("the start ended without an error and no session named {name} is listed")),
-                    Some((Ran::TimedOut, _)) => (State::Unknown, "outcome_unknown", format!("the start did not answer in time and no session named {name} is listed yet")),
-                    // Looked at later, with no reply to go by: by now it would be listed.
-                    None => (State::Failed, "not_started", format!("no session named {name} is listed")),
-                };
-                if state == State::Failed {
-                    self.end_run(run).await?;
+                // Nothing is listed under the run's name. That frees the run
+                // only when the command was never run at all. A command that
+                // ran, however it ended, may have handed the start on.
+                let first_line = |reply: &CliReply| said(reply).lines().next().unwrap_or("it said nothing").to_string();
+                match reply.map(|reply| (&reply.ran, reply)) {
+                    Some((Ran::NotStarted, reply)) => {
+                        self.end_run(run).await?;
+                        self.finish(op, Some(run), State::Failed, "not_started", said(reply)).await
+                    }
+                    waited => {
+                        let how = match waited {
+                            Some((Ran::Finished { code }, reply)) if *code != Some(0) => format!("the start ended with an error ({})", first_line(reply)),
+                            Some((Ran::Finished { .. }, _)) => "the start ended without an error".to_string(),
+                            Some((Ran::TimedOut, _)) => "the start did not answer in time".to_string(),
+                            _ => "looked at again".to_string(),
+                        };
+                        let text = format!("{how}, and no session named {name} is listed. Whether one will appear is not known: the run keeps its place until it is seen, or until you say it did not start.");
+                        self.finish(op, Some(run), State::Unknown, "outcome_unknown", text).await
+                    }
                 }
-                self.finish(op, Some(run), state, code, text).await
             }
             _ => self.finish(op, Some(run), State::Unknown, "outcome_unknown", format!("more than one session is listed under the name {name}")).await,
         }
@@ -829,6 +853,39 @@ impl Runner {
         }
     }
 
+    /// The user's word that a start whose outcome is not known did not
+    /// happen: its run is ended, so that the task can be started again. Not
+    /// while a session is listed under the run's name (looking again takes
+    /// that one), and not while the list cannot be read whole. The user's
+    /// alone.
+    pub async fn release(&self, task_id: i64, by: Actor) -> Result<Report> {
+        let _one = self.one_at_a_time(task_id).await;
+        self.task(task_id).await?;
+        let op = match self.users_only(task_id, "release", by).await? {
+            Ok(op) => op,
+            Err(refused) => return Ok(refused),
+        };
+        let Some(run) = self.live_run(task_id).await?.filter(|run| run.session.is_none()) else {
+            return self.finish(op, None, State::Failed, "nothing_to_release", "the task has no run whose start is unsettled").await;
+        };
+        let Some(listed) = self.listed().await.filter(|listed| listed.unreadable() == 0) else {
+            let text = "Claude Code's list of sessions cannot be read whole, so whether the run's session is there cannot be told";
+            return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", text).await;
+        };
+        if !registry::named(&listed, &run.name).is_empty() {
+            let text = format!("a session named {} is listed; looking again takes it as the task's", run.name);
+            return self.finish(op, Some(run.id), State::Failed, "session_listed", text).await;
+        }
+        self.end_run(run.id).await?;
+        // The start it settles: it did not happen, on the user's word.
+        sqlx::query("UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind = 'start' AND state IN ('running', 'unknown')")
+            .bind(now())
+            .bind(run.id)
+            .execute(self.db.pool())
+            .await?;
+        self.finish(op, Some(run.id), State::Succeeded, "released", format!("the run {} was given up; the task can be started again", run.name)).await
+    }
+
     /// Put the task on hold, or take it off: while it is on hold none of its
     /// messages is delivered.
     pub async fn hold(&self, task_id: i64, on: bool) -> Result<()> {
@@ -861,6 +918,11 @@ impl Runner {
             let report = match (kind.as_str(), run) {
                 ("start", None) => self.finish(op, None, State::Failed, "not_started", "the start was written down and never made").await?,
                 ("start", Some(run)) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
+                ("start", Some(run)) if run.settings.is_none() => {
+                    // The app went away before the launch was made.
+                    self.end_run(run.id).await?;
+                    self.finish(op, Some(run.id), State::Failed, "not_started", "the run was written down and the launch never made").await?
+                }
                 ("start", Some(run)) => {
                     let task = self.task(task_id).await?;
                     let by = if by == "driver" { "driver" } else { "user" };
@@ -916,6 +978,8 @@ mod tests {
         IsLostAndNothingRuns,
         NotTrusted,
         ExitsWithAnError,
+        /// The command was never run: the program is not there.
+        NeverRuns,
         /// It says it started a session, and none is listed.
         SaysItRanAndNothingIsListed,
         /// It names one session, and the list shows another under the run's name.
@@ -1104,6 +1168,7 @@ mod tests {
                     Launch::IsLostAndNothingRuns => timed_out(),
                     Launch::NotTrusted => failed(&format!("Workspace not trusted. Run `claude` in {} once to trust it, then retry.\n", cwd.display())),
                     Launch::ExitsWithAnError => failed("error: the service could not be reached\n"),
+                    Launch::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "`claude` was not found\n".to_string() },
                     Launch::SaysItRanAndNothingIsListed => ok(format!("backgrounded · {} · {name}\n", short(session))),
                     Launch::NamesAnotherSessionThanTheList => {
                         self.show(session, Some(name), Shown::Working, cwd);
@@ -1394,16 +1459,32 @@ mod tests {
         assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
         assert_eq!(w.fake.commands().len(), 1, "settling it ran a command");
 
-        // Looked at again with nothing under that name: it did not start, and the task can be started anew.
+        // Finding 5bc9ce7f: looked at again with nothing under that name yet. That is not proof that it
+        // did not start: the command may still be at work. The run keeps its place.
         let w = World::new().await;
         w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
         w.runner.start(w.task, "brief", Actor::User).await.unwrap();
         let settled = w.runner.reconcile().await.unwrap();
-        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Failed, "not_started")]);
-        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
-        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
-        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
-        assert_eq!(w.one::<String>("SELECT name_tag FROM runs WHERE ended_at IS NULL").await.split('-').nth(3), Some("r2"));
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None, "a run whose start is not settled was ended");
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "already_started"));
+        // The session shows up after that first look: it is the run's, and nothing was launched twice.
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let settled = w.runner.reconcile().await.unwrap();
+        assert!(settled.iter().any(|report| word(report) == (State::Succeeded, "started")), "{settled:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[3]));
+        assert_eq!(w.fake.commands().len(), 1, "the task was launched twice");
+
+        // A list with an entry that cannot be read may be hiding the session: nothing is concluded,
+        // and the run cannot be given up either.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.rows.lock().unwrap().push(json!({"sessionId": SESSIONS[3], "pid": "not a number"}));
+        assert!(w.runner.reconcile().await.unwrap().iter().all(|report| report.state == State::Unknown));
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Failed, "registry_unreadable"));
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
 
         // Two sessions under the run's name: neither is taken for the run's.
         let w = World::new().await;
@@ -1436,13 +1517,44 @@ mod tests {
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
         assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
 
-        // The command exits with an error and nothing is listed: not started.
+        // The command was never run: nothing was started, and the task is free again.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::NeverRuns);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_started"), "{report:?}");
+        assert!(report.text.contains("was not found"), "{}", report.text);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // The command ran and exited with an error, and nothing is listed. The service it talks to may
+        // have taken the request all the same: unknown, and the run keeps its place.
         let w = World::new().await;
         w.fake.launches.lock().unwrap().push_back(Launch::ExitsWithAnError);
         let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Failed, "not_started"), "{report:?}");
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
         assert!(report.text.contains("the service could not be reached"), "{}", report.text);
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "already_started"));
+        // Only you can say that it did not start. Then the task can be started anew.
+        assert_eq!(word(&w.runner.release(w.task, Actor::Driver).await.unwrap()), (State::Failed, "users_only"));
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        let report = w.runner.release(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "released"), "{report:?}");
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE state IN ('running', 'unknown')").await, 0, "the start it settles was left open");
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(w.one::<String>("SELECT name_tag FROM runs WHERE ended_at IS NULL").await.split('-').nth(3), Some("r2"));
+        // A run whose session is known is not given up this way.
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Failed, "nothing_to_release"));
+
+        // A run is not given up while a session is listed under its name: that one is taken by looking again.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Failed, "session_listed"));
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
 
         // It names one session and the list shows another under the run's name: not taken on either's word.
         let w = World::new().await;
@@ -1933,6 +2045,20 @@ mod tests {
         assert_eq!(w.fake.commands().len(), 1, "two sessions were started in one checkout");
     }
 
+    /// Advisory fa1fdd99: a run and its operation are written down together, or neither is.
+    #[tokio::test]
+    async fn a_run_and_its_operation_are_written_down_together_or_not_at_all() {
+        let w = World::new().await;
+        sqlx::query("CREATE TRIGGER no_link BEFORE UPDATE OF run_id ON ops BEGIN SELECT RAISE(ABORT, 'the link could not be written'); END").execute(w.db.pool()).await.unwrap();
+        assert!(w.runner.start(w.task, "brief", Actor::User).await.is_err());
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs").await, 0, "a run was left behind without its operation");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        sqlx::query("DROP TRIGGER no_link").execute(w.db.pool()).await.unwrap();
+        // The operation that never got its run is known not to have started, and the task is free.
+        assert_eq!(w.runner.reconcile().await.unwrap().iter().map(word).collect::<Vec<_>>(), [(State::Failed, "not_started")]);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+    }
+
     #[tokio::test]
     async fn operations_left_open_when_the_app_went_away_are_settled_by_looking() {
         let w = started().await;
@@ -1950,8 +2076,17 @@ mod tests {
             .unwrap();
         sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, 1, 'stop', 'user', 'running', 'then')").bind(w.task).execute(w.db.pool()).await.unwrap();
 
+        // And a start that had written its run down and went away before the launch was made.
+        let third = w.new_task(3, "agreed").await;
+        sqlx::query("INSERT INTO runs (task_id, name_tag, started_at) VALUES (?, 'bhq-pilot-t3-r1-0000', 'then')").bind(third).execute(w.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, 2, 'start', 'user', 'running', 'then')").bind(third).execute(w.db.pool()).await.unwrap();
+
         let settled = w.runner.reconcile().await.unwrap();
-        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Failed, "not_started"), (State::Unknown, "outcome_unknown"), (State::Unknown, "outcome_unknown")]);
+        assert_eq!(
+            settled.iter().map(word).collect::<Vec<_>>(),
+            [(State::Failed, "not_started"), (State::Unknown, "outcome_unknown"), (State::Unknown, "outcome_unknown"), (State::Failed, "not_started")]
+        );
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 2").await.is_some(), "a run that was never launched kept its place");
         // Nothing was run to find out, and the message that may have gone out is not sent again.
         assert_eq!(w.fake.commands(), [] as [String; 0]);
         assert_eq!(w.states().await, ["claimed 1"]);
