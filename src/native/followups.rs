@@ -242,15 +242,30 @@ impl FollowUps {
     }
 
     /// The user sends an uncertain message again: the old one is closed and a
-    /// NEW message, with a new tag, joins the queue.
+    /// NEW message, with a new tag, joins the queue. Both happen or neither
+    /// does: one transaction, so a failure cannot lose the message.
     pub async fn send_again(&self, tag: &str) -> Result<String> {
+        self.send_again_as(tag, &format!("fu-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])).await
+    }
+
+    async fn send_again_as(&self, tag: &str, new_tag: &str) -> Result<String> {
+        let mut tx = self.db.pool().begin().await?;
         let row = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE tag = ? AND state = 'uncertain' RETURNING run_id, text, from_actor")
             .bind(tag)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *tx)
             .await?
             .with_context(|| format!("{tag} is not a message waiting for that decision"))?;
-        let from = sender_of(row.try_get::<String, _>("from_actor")?.as_str())?;
-        self.enqueue(row.try_get("run_id")?, row.try_get::<String, _>("text")?.as_str(), from).await
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
+            .bind(row.try_get::<i64, _>("run_id")?)
+            .bind(new_tag)
+            .bind(row.try_get::<String, _>("text")?)
+            .bind(row.try_get::<String, _>("from_actor")?)
+            .bind(now())
+            .execute(&mut *tx)
+            .await
+            .context("queueing the message again")?;
+        tx.commit().await?;
+        Ok(new_tag.to_string())
     }
 
     async fn stored(&self, filter: &str, id: Option<i64>) -> Result<Vec<Stored>> {
@@ -672,6 +687,81 @@ mod tests {
         assert_eq!(state(&f, &anew).await, "accepted");
         assert!(!f.accept(&anew).await.unwrap());
         assert!(f.open_claims().await.unwrap().is_empty());
+    }
+
+    /// Finding 34688f4d: closing the old message and queueing the new one are
+    /// one change.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_queued_again_stays_uncertain() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let taken = f.enqueue(run, "another message", Sender::User).await.unwrap();
+        let tag = f.enqueue(run, "the uncertain one", Sender::Driver).await.unwrap();
+        assert!(f.cancel(&taken).await.unwrap());
+        let out = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+        assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
+
+        // The new message's tag is already in use: it cannot be stored.
+        assert!(f.send_again_as(&tag, &taken).await.is_err());
+        assert_eq!(state(&f, &tag).await, "uncertain", "the old message was closed although its replacement was not stored");
+        // And it can still be sent again, or dropped: one message closed, one new one.
+        let before = f.for_run(run).await.unwrap().len();
+        let anew = f.send_again(&tag).await.unwrap();
+        assert_eq!((state(&f, &tag).await.as_str(), state(&f, &anew).await.as_str()), ("cancelled", "queued"));
+        let all = f.for_run(run).await.unwrap();
+        assert_eq!(all.len(), before + 1);
+        assert_eq!(all.iter().filter(|m| m.state == "queued").count(), 1);
+    }
+
+    /// The same finding, when whoever is sending it again goes away part way.
+    ///
+    /// On a database file, as in the app. (Not the one-connection memory
+    /// database: letting go of a query while the pool is still testing its
+    /// connection closes that connection, and with it a memory database.)
+    #[tokio::test]
+    async fn a_send_again_that_is_given_up_part_way_has_done_both_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+        let (f, run) = world(&db).await;
+        let (mut neither, mut both) = (0, 0);
+        for steps in 0..30 {
+            let tag = f.enqueue(run, "the uncertain one", Sender::Driver).await.unwrap();
+            let out = f.claim(run, Route::Resume).await.unwrap().unwrap();
+            assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
+            let anew = format!("fu-given-up-{steps:02}");
+            {
+                // Run it for so many steps, then let go of it, finished or not.
+                let mut sending = Box::pin(f.send_again_as(&tag, &anew));
+                for _ in 0..steps {
+                    if futures::poll!(sending.as_mut()).is_ready() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            // What it left on its connection has been undone or finished once
+            // every connection is back in the pool.
+            let began = std::time::Instant::now();
+            while db.pool().num_idle() < db.pool().size() as usize {
+                assert!(began.elapsed() < Duration::from_secs(10), "a connection never came back after {steps} steps");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let new: Option<String> =
+                sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(&anew).fetch_optional(db.pool()).await.unwrap();
+            match (state(&f, &tag).await.as_str(), new.as_deref()) {
+                ("uncertain", None) => {
+                    neither += 1;
+                    assert!(f.cancel(&tag).await.unwrap());
+                }
+                ("cancelled", Some("queued")) => {
+                    both += 1;
+                    assert!(f.cancel(&anew).await.unwrap());
+                }
+                (old, new) => panic!("given up after {steps} steps: the old message is {old:?} and the new one {new:?}"),
+            }
+        }
+        assert!(neither > 0 && both > 0, "the steps did not reach both ends: {neither} / {both}");
+        db.close().await;
     }
 
     #[tokio::test]
