@@ -36,7 +36,7 @@ use crate::native::db::{now, NativeDb};
 use crate::native::hook::{FollowUp, Outcome, Sender, TurnEnd, PROTOCOL};
 
 #[cfg(unix)]
-pub use socket::HookServer;
+pub use socket::{HookServer, StillServing};
 
 /// The longest follow-up taken.
 pub const MAX_TEXT_BYTES: usize = 20_000;
@@ -348,6 +348,26 @@ mod socket {
     /// The longest path a Unix socket can be bound to on macOS, with room to spare.
     const MAX_SOCKET_PATH_BYTES: usize = 100;
 
+    /// How many callers are served at once.
+    const SLOTS: u32 = 64;
+
+    /// How long an exchange still listens for the hook's report once the
+    /// server is stopping.
+    const LAST_WORD: Duration = Duration::from_secs(1);
+
+    /// A stop's wait ran out with this many exchanges still under way. They
+    /// go on, so the area's database has to stay open for them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StillServing(pub usize);
+
+    impl std::fmt::Display for StillServing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} exchange(s) with a turn-end hook are still under way", self.0)
+        }
+    }
+
+    impl std::error::Error for StillServing {}
+
     /// Which file a socket is, by device and file number: enough to tell the
     /// one a server made from anything put in its place. Its limit: a file
     /// system may give a removed file's number to a later file. That is not
@@ -376,28 +396,78 @@ mod socket {
     /// accepting and removes the socket file, if that is still its own.
     pub struct HookServer {
         path: PathBuf,
-        /// The socket file this server made.
-        made: SocketFile,
-        accepting: tokio::task::JoinHandle<()>,
+        /// The socket file this server made, until it has removed it.
+        made: Option<SocketFile>,
+        /// The accept loop, until a stop has ended it.
+        accepting: Option<tokio::task::JoinHandle<()>>,
+        /// One slot per exchange under way.
+        slots: Arc<tokio::sync::Semaphore>,
+        /// Tells the exchanges under way that the server is stopping. They
+        /// are told the same when the server is dropped.
+        stopping: tokio::sync::watch::Sender<bool>,
     }
 
     impl Drop for HookServer {
         fn drop(&mut self) {
-            // Only the socket this server made is its to remove. Whatever
-            // else is at the path by now, a newer server's socket or a file,
-            // is left alone. Looked at while this server still listens, and
-            // removed at once; between those two steps nothing is checked
-            // again.
-            if SocketFile::at(&self.path) == Some(self.made) {
-                let _ = std::fs::remove_file(&self.path);
+            self.remove_own_socket();
+            if let Some(accepting) = &self.accepting {
+                accepting.abort();
             }
-            self.accepting.abort();
         }
     }
 
     impl HookServer {
         pub fn path(&self) -> &Path {
             &self.path
+        }
+
+        /// How many exchanges are under way right now.
+        pub fn under_way(&self) -> usize {
+            (SLOTS as usize).saturating_sub(self.slots.available_permits())
+        }
+
+        /// Only the socket this server made is its to remove. Whatever else
+        /// is at the path by now, a newer server's socket or a file, is left
+        /// alone. Looked at while this server still listens, and removed at
+        /// once; between those two steps nothing is checked again.
+        fn remove_own_socket(&mut self) {
+            if let Some(made) = self.made.take() {
+                if SocketFile::at(&self.path) == Some(made) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
+        /// Stop: no new caller is taken, and the exchanges under way get
+        /// `wait` to end. `Ok` means none is under way and none can begin;
+        /// only then may the area's database be closed. After `Err` the stop
+        /// can be asked again; it then only waits.
+        ///
+        /// What a stop does to an exchange depends on where it is:
+        /// - waiting for the hook's question: it ends at once. Nothing was
+        ///   claimed, and the hook, unanswered, prints nothing;
+        /// - between the question and its answer: it is left to finish. A
+        ///   stop never comes between a claim and the sending of its answer;
+        /// - waiting for the hook's report: it listens one second more
+        ///   (`LAST_WORD`), then ends. The claim stands either way.
+        ///
+        /// A stop never sends a claimed message back to the queue. (Apart
+        /// from a stop, an exchange as a whole has 60 seconds; one that is
+        /// stuck that long is cut wherever it is, and a claim it made stands.)
+        pub async fn shut_down(&mut self, wait: Duration) -> Result<(), StillServing> {
+            self.remove_own_socket();
+            if let Some(accepting) = self.accepting.take() {
+                accepting.abort();
+                let _ = accepting.await;
+            }
+            self.stopping.send_replace(true);
+            if tokio::time::timeout(wait, self.slots.acquire_many(SLOTS)).await.is_ok() {
+                return Ok(());
+            }
+            match self.under_way() {
+                0 => Ok(()),
+                still => Err(StillServing(still)),
+            }
         }
 
         /// Listen at `path`. A socket left there by an earlier run, one that
@@ -417,7 +487,9 @@ mod socket {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             }
             let made = SocketFile::at(path).with_context(|| format!("the socket made at {} is no longer there", path.display()))?;
-            let slots = Arc::new(tokio::sync::Semaphore::new(64));
+            let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS as usize));
+            let free = slots.clone();
+            let (stopping, told) = tokio::sync::watch::channel(false);
             let accepting = tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -425,17 +497,17 @@ mod socket {
                         continue;
                     };
                     // With every slot taken the caller is hung up on: its hook prints nothing.
-                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    let Ok(slot) = free.clone().try_acquire_owned() else {
                         continue;
                     };
-                    let follow_ups = follow_ups.clone();
+                    let (follow_ups, told) = (follow_ups.clone(), told.clone());
                     tokio::spawn(async move {
                         let _slot = slot;
-                        let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups, told)).await;
                     });
                 }
             });
-            Ok(Self { path: path.to_path_buf(), made, accepting })
+            Ok(Self { path: path.to_path_buf(), made: Some(made), accepting: Some(accepting), slots, stopping })
         }
     }
 
@@ -465,13 +537,25 @@ mod socket {
         std::fs::remove_file(path).with_context(|| format!("removing the dead socket at {}", path.display()))
     }
 
+    /// Returns once the server is stopping, or is gone.
+    async fn stopping(told: &mut tokio::sync::watch::Receiver<bool>) {
+        let _ = told.wait_for(|stopping| *stopping).await;
+    }
+
     /// One question, one answer, and the hook's last word.
-    async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps) -> Option<()> {
+    async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps, mut told: tokio::sync::watch::Receiver<bool>) -> Option<()> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         let (from_hook, mut to_hook) = stream.into_split();
         let mut lines = tokio::io::BufReader::new(from_hook.take(64 * 1024)).lines();
-        let asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.ok()?.ok()??;
+        // Nothing is claimed before the question: a stop ends the wait for it.
+        let asked = tokio::select! {
+            biased;
+            _ = stopping(&mut told) => return None,
+            asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()) => asked.ok()?.ok()??,
+        };
         let asked: TurnEnd = serde_json::from_str(&asked).ok()?;
+        // From here to the written answer nothing cuts in, a stop included:
+        // a claim is made and its answer sent, or neither.
         let claimed = follow_ups.turn_end(&asked).await.ok()?;
 
         let mut answer = serde_json::to_string(&Answer { follow_up: claimed.as_ref().map(|c| c.follow_up.clone()) }).ok()?;
@@ -480,7 +564,11 @@ mod socket {
         // does not prove the hook got nothing it could use.
         let _ = to_hook.write_all(answer.as_bytes()).await;
         let claimed = claimed?;
-        let report = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.ok().and_then(|line| line.ok().flatten());
+        // The claim stands whatever comes now. A stop shortens the wait for the report.
+        let report = tokio::select! {
+            report = tokio::time::timeout(Duration::from_secs(10), lines.next_line()) => report.ok().and_then(|line| line.ok().flatten()),
+            _ = async { stopping(&mut told).await; tokio::time::sleep(LAST_WORD).await } => None,
+        };
         let report = report.and_then(|line| serde_json::from_str::<Report>(&line).ok()).map(|report| report.outcome);
         if sends_back(report) {
             let _ = follow_ups.not_delivered(&claimed.follow_up.tag, claimed.offer).await;
@@ -922,6 +1010,42 @@ mod tests {
             .unwrap()
         }
 
+        /// A caller driven step by step.
+        struct Caller {
+            to: tokio::net::unix::OwnedWriteHalf,
+            from: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+        }
+
+        impl Caller {
+            async fn connect(socket: &Path) -> Self {
+                use tokio::io::AsyncBufReadExt;
+                let (from, to) = tokio::net::UnixStream::connect(socket).await.unwrap().into_split();
+                Self { to, from: tokio::io::BufReader::new(from).lines() }
+            }
+
+            async fn say(&mut self, line: &str) {
+                use tokio::io::AsyncWriteExt;
+                let _ = self.to.write_all(format!("{line}\n").as_bytes()).await;
+            }
+
+            /// The server's next line; nothing when it has hung up, or says
+            /// nothing for five seconds.
+            async fn hear(&mut self) -> String {
+                let line = tokio::time::timeout(Duration::from_secs(5), self.from.next_line()).await;
+                line.ok().and_then(|line| line.ok().flatten()).unwrap_or_default()
+            }
+        }
+
+        async fn serving_some(server: &HookServer, want: usize) {
+            for _ in 0..300 {
+                if server.under_way() == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{} exchanges are under way, not {want}", server.under_way());
+        }
+
         async fn settled(f: &FollowUps, tag: &str, want: &str) {
             for _ in 0..200 {
                 if state(f, tag).await == want {
@@ -1106,6 +1230,119 @@ mod tests {
             std::fs::write(&path, "someone's file").unwrap();
             drop(older);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone's file");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_stop_with_nothing_under_way_is_quiet_at_once_and_can_be_asked_again() {
+            let (_dir, f, run, mut server) = serving().await;
+            let path = server.path().to_path_buf();
+            // An exchange that has ended holds nothing back.
+            assert_eq!(hook(&path, run, SESSION).await, "");
+            serving_some(&server, 0).await;
+
+            let began = std::time::Instant::now();
+            assert_eq!(server.shut_down(Duration::from_secs(5)).await, Ok(()));
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+            assert!(!path.exists(), "the socket file outlived the stop");
+            assert!(tokio::net::UnixStream::connect(&path).await.is_err());
+            assert_eq!(server.shut_down(Duration::from_millis(50)).await, Ok(()), "asked again");
+
+            // The task's hook now finds no app, and nothing is claimed.
+            let tag = f.enqueue(run, "after the stop", Sender::User).await.unwrap();
+            assert_eq!(hook(&path, run, SESSION).await, "");
+            assert_eq!(state(&f, &tag).await, "queued");
+        }
+
+        /// A caller that has connected and not asked holds nothing: a stop
+        /// ends it at once, and a question that comes after is not answered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_stop_ends_a_caller_that_has_not_asked_and_takes_no_late_question() {
+            let (_dir, f, run, mut server) = serving().await;
+            let path = server.path().to_path_buf();
+            let tag = f.enqueue(run, "for the task", Sender::User).await.unwrap();
+            let mut silent = Caller::connect(&path).await;
+            serving_some(&server, 1).await;
+
+            let began = std::time::Instant::now();
+            assert_eq!(server.shut_down(Duration::from_secs(4)).await, Ok(()));
+            assert!(began.elapsed() < Duration::from_secs(2), "the stop waited a silent caller out: {:?}", began.elapsed());
+            assert_eq!(server.under_way(), 0);
+
+            // Its question now, on the old connection or a new one: no answer, nothing claimed.
+            silent.say(&serde_json::to_string(&question(run, SESSION)).unwrap()).await;
+            assert_eq!(silent.hear().await, "");
+            assert!(tokio::net::UnixStream::connect(&path).await.is_err());
+            assert_eq!(state(&f, &tag).await, "queued");
+        }
+
+        /// Between a question and its answer nothing cuts in: the claim is
+        /// made and its answer is sent, or neither. A stop waits for that.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_stop_does_not_cut_in_between_a_question_and_its_answer() {
+            let (_dir, f, run, mut server) = serving().await;
+            let tag = f.enqueue(run, "in flight", Sender::User).await.unwrap();
+            let mut turn_ends = f.turn_ends();
+
+            // The database's write lock is taken, so the exchange waits inside its claim.
+            let mut holder = f.db.pool().acquire().await.unwrap();
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *holder).await.unwrap();
+            let mut caller = Caller::connect(server.path()).await;
+            let mut asked = question(run, SESSION);
+            asked.transcript_path = None; // nothing to store before the claim
+            caller.say(&serde_json::to_string(&asked).unwrap()).await;
+            // The turn end is announced just before the claim: the exchange is there now.
+            tokio::time::timeout(Duration::from_secs(5), turn_ends.recv()).await.expect("the exchange reached its claim").unwrap();
+
+            assert_eq!(server.shut_down(Duration::from_millis(300)).await, Err(StillServing(1)));
+            assert_eq!(state(&f, &tag).await, "queued");
+
+            // The database is free again: the exchange finishes what it began.
+            sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
+            drop(holder);
+            let answer = caller.hear().await;
+            assert!(answer.contains(&tag), "the claim was made and its answer never sent: {answer:?}");
+            caller.say(r#"{"outcome":"printed"}"#).await;
+            assert_eq!(server.shut_down(Duration::from_secs(5)).await, Ok(()));
+            assert_eq!(state(&f, &tag).await, "claimed");
+        }
+
+        /// After its answer an exchange waits for the hook's report. A stop
+        /// still hears a report that comes at once, and waits a second, not
+        /// ten, for one that does not come.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_stop_hears_the_hooks_last_word_for_a_moment_only() {
+            let ask = |run: i64| serde_json::to_string(&question(run, SESSION)).unwrap();
+
+            // The report comes just after the stop began: heard, so the message goes back.
+            let (_dir, f, run, mut server) = serving().await;
+            let path = server.path().to_path_buf();
+            let tag = f.enqueue(run, "one", Sender::User).await.unwrap();
+            let mut caller = Caller::connect(&path).await;
+            caller.say(&ask(run)).await;
+            assert!(caller.hear().await.contains(&tag));
+            let stopping = tokio::spawn(async move { server.shut_down(Duration::from_secs(5)).await });
+            // The stop's first step is to remove the socket file.
+            for _ in 0..500 {
+                if !path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            caller.say(r#"{"outcome":"not_printed"}"#).await;
+            assert_eq!(stopping.await.unwrap(), Ok(()));
+            assert_eq!(state(&f, &tag).await, "queued");
+
+            // No report at all: the stop is quiet after about a second, and the claim stands.
+            let (_dir, f, run, mut server) = serving().await;
+            let tag = f.enqueue(run, "two", Sender::User).await.unwrap();
+            let mut caller = Caller::connect(server.path()).await;
+            caller.say(&ask(run)).await;
+            assert!(caller.hear().await.contains(&tag));
+            let began = std::time::Instant::now();
+            assert_eq!(server.shut_down(Duration::from_secs(5)).await, Ok(()));
+            assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+            assert_eq!(state(&f, &tag).await, "claimed");
+            drop(caller);
         }
     }
 }
