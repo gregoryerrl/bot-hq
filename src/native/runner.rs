@@ -976,17 +976,20 @@ impl Runner {
     /// Settle every operation that is still written down as under way, or as
     /// unknown, by looking at Claude Code's list. Nothing is run again.
     pub async fn reconcile(&self) -> Result<Vec<Report>> {
-        let open = sqlx::query("SELECT id, task_id, run_id, kind, requested_by, state FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(self.db.pool()).await?;
+        // Only which operations to look at is taken from this first reading.
+        // An operation that is under way goes on while its turn is waited
+        // for: a start gets its run, and may end. So everything about an
+        // operation is read once the task is this look's own.
+        let open: Vec<(i64, i64)> = sqlx::query_as("SELECT id, task_id FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(self.db.pool()).await?;
         let mut settled = Vec::new();
-        for row in open {
-            let (op, task_id, run_id): (i64, i64, Option<i64>) = (row.try_get("id")?, row.try_get("task_id")?, row.try_get("run_id")?);
-            let (kind, by): (String, String) = (row.try_get("kind")?, row.try_get("requested_by")?);
+        for (op, task_id) in open {
             let _one = self.one_at_a_time(task_id).await;
-            // It may have been settled while this waited its turn.
-            let state: Option<String> = sqlx::query_scalar("SELECT state FROM ops WHERE id = ?").bind(op).fetch_optional(self.db.pool()).await?;
-            if !matches!(state.as_deref(), Some("running" | "unknown")) {
+            let now_open = sqlx::query("SELECT run_id, kind, requested_by FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
+            let Some(row) = now_open else {
+                // Settled while this waited its turn.
                 continue;
-            }
+            };
+            let (run_id, kind, by): (Option<i64>, String, String) = (row.try_get("run_id")?, row.try_get("kind")?, row.try_get("requested_by")?);
             let run = match run_id {
                 Some(run_id) => {
                     let sql = format!("{} WHERE r.id = ?", Self::RUNS);
@@ -2425,6 +2428,48 @@ mod tests {
         let again = w.runner.reconcile().await.unwrap();
         assert!(again.iter().any(|report| word(report) == (State::Succeeded, "woke")), "{again:?}");
         assert_eq!(w.states().await, ["claimed 1"]);
+    }
+
+    /// Finding c02cc2c1: looking again acts on an operation as it is once
+    /// its task's turn has come, not as it was when the open operations were
+    /// listed. A start that is under way gets its run while the look waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn looking_again_reads_an_operation_anew_once_its_turn_has_come() {
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        // A start is under way: written down, its run not yet. It waits at its look at the list.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.list_gate.lock().unwrap() = Some(gate.clone());
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        while w.fake.calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(w.one::<Option<i64>>("SELECT run_id FROM ops").await, None);
+        // Looking again begins now: it finds the operation without a run, and waits for the task.
+        let looking = tokio::spawn({
+            let runner = w.runner.clone();
+            async move { runner.reconcile().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!looking.is_finished(), "looking again did not wait for the start that was under way");
+        // The start goes on: it writes its run down, launches, and ends unknown with nothing listed.
+        *w.fake.list_gate.lock().unwrap() = None;
+        gate.add_permits(8);
+        let limit = Duration::from_secs(20);
+        assert_eq!(word(&tokio::time::timeout(limit, starting).await.expect("the start never ended").unwrap()), (State::Unknown, "outcome_unknown"));
+        let settled = tokio::time::timeout(limit, looking).await.expect("looking again never ended").unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")], "a start that was made was settled as one never made");
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        // Its session shows up later: it is taken as the run's, and nothing was launched twice.
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let settled = w.runner.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "started")], "the session of a start that was made could not be taken any more");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[3]));
+        assert_eq!(w.fake.commands().len(), 1, "the task was launched twice");
     }
 
     #[test]
