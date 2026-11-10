@@ -29,9 +29,16 @@
 //! session may have taken the prompt first; the claim stands, and the
 //! session's transcript says what happened.
 //!
-//! **Only the user stops a session, removes one, or has a message delivered
-//! now.** The Driver's requests for these are refused here, in code, and
-//! written down.
+//! **Only the user stops a session, removes one, has a message delivered
+//! now, or gives an unsettled start up.** The Driver's requests for these
+//! are refused here, in code, and written down. Putting a task on hold and
+//! taking it off are the user's too; that refusal is an error to the caller
+//! and no operation, so whoever passes the Driver's requests on keeps it.
+//!
+//! **A stop the user asks for holds the task first.** Nothing more is sent
+//! to the session by itself from that moment, whether the session then
+//! stops, does not stop, or could not be told to. Only the user takes the
+//! hold off.
 //!
 //! **A start waits for a checkout that is clean, current, and not sat in.**
 //! A new session begins in the project's native checkout and is expected to
@@ -929,6 +936,13 @@ impl Runner {
     }
 
     /// Stop the task's session. It can be woken again. The user's alone.
+    ///
+    /// Asking for a stop means that nothing more is to be sent to the
+    /// session by itself, whatever becomes of the stop. So the task is put
+    /// on hold first, before the session is told anything: a turn that ends
+    /// while the stop is on its way is given no waiting message, and a stop
+    /// that could not be made, or did not work, leaves the task held. Only
+    /// the user takes the hold off.
     pub async fn stop(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -940,31 +954,28 @@ impl Runner {
             Ok(found) => found,
             Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
+        self.set_hold(task_id, true).await?;
+        const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
-            Sight::NoProcess => {
-                self.set_hold(task_id, true).await?;
-                self.finish(op, Some(run.id), State::Succeeded, "no_process", "the session has no process; the task is on hold, so nothing is sent to it until you take the hold off").await
-            }
+            Sight::NoProcess => self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}")).await,
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 let short = match own_short(listed.as_ref(), &run) {
                     Ok(short) => short,
-                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
+                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await,
                 };
                 self.claude.stop(&short).await;
                 if self.shows_no_process(&session).await {
                     self.seen_to_stop(run.id);
-                    // Stopped by its user: it is not woken again for a waiting message until they say so.
-                    self.set_hold(task_id, true).await?;
-                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped; the task is on hold, so nothing is sent to it until you take the hold off")).await
+                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}")).await
                 } else {
-                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process")).await
+                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process. {HELD}")).await
                 }
             }
-            Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
+            Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", format!("Claude Code no longer lists the session. {HELD}")).await,
             Sight::Unknown => {
                 let (code, why) = own_short(listed.as_ref(), &run).err().unwrap_or(("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
-                self.finish(op, Some(run.id), State::Failed, code, why).await
+                self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await
             }
         }
     }
@@ -1039,7 +1050,8 @@ impl Runner {
 
     /// Put the task on hold, or take it off: while it is on hold none of its
     /// messages is delivered. The user's alone: a hold is how a session its
-    /// user stopped stays stopped.
+    /// user stopped stays stopped. Anyone else gets an error, and nothing is
+    /// written down here for it.
     pub async fn hold(&self, task_id: i64, on: bool, by: Actor) -> Result<()> {
         ensure!(by == Actor::User, "only you can put a task on hold or take it off");
         self.set_hold(task_id, on).await
@@ -1228,6 +1240,8 @@ mod tests {
         copy_of: Kept<Option<&'static str>>,
         /// When set, the whole list as it is once the next wake has been made.
         list_after_wake: Kept<Option<Vec<Value>>>,
+        /// At each stop: whether each task was on hold at that moment.
+        held_at_stop: Kept<Vec<Vec<i64>>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1263,6 +1277,7 @@ mod tests {
                 copy_rows: Default::default(),
                 copy_of: Default::default(),
                 list_after_wake: Default::default(),
+                held_at_stop: Default::default(),
             }
         }
 
@@ -1436,6 +1451,8 @@ mod tests {
         fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("stop {short_id}"), false).await;
+                let held: Vec<i64> = sqlx::query_scalar("SELECT hold FROM tasks ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+                self.held_at_stop.lock().unwrap().push(held);
                 let gate = self.stop_gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
@@ -2295,6 +2312,8 @@ mod tests {
         let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "still_running"), "{report:?}");
         assert_eq!((w.fake.commands(), w.states().await), (vec![format!("stop {}", short(SESSIONS[0]))], vec!["queued 0".to_string()]));
+        // Unlike a stop you ask for, this holds nothing: the message goes at the session's next turn end.
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0, "a delivery that could not be made at once put the task on hold");
 
         // Nothing to deliver: the session is left alone.
         let w = started().await;
@@ -2315,6 +2334,9 @@ mod tests {
         assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
         // A session you stopped stays stopped: a message that waits for it does not wake it again.
         assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        // The task was held before the session was told to stop: a turn that ends while the stop is
+        // on its way is given no waiting message.
+        assert_eq!(*w.fake.held_at_stop.lock().unwrap(), [vec![1]], "the session was told to stop while messages could still go to it");
         w.queue.enqueue(1, "for later", Sender::User).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
         assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "no_process"));
@@ -2322,11 +2344,14 @@ mod tests {
         w.runner.hold(w.task, false, Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
 
-        // A session that was told to stop and still shows a process was not stopped.
+        // A session that was told to stop and still shows a process was not stopped, and is said not
+        // to be. You asked for it to stop all the same: the task is held, and the report says so.
         let w = started().await;
         w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
-        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Failed, "still_running"));
-        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0, "a task whose session was not stopped was put on hold");
+        let report = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "still_running"), "{report:?}");
+        assert!(report.text.contains("on hold"), "{}", report.text);
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "a task you asked to stop could still be sent messages");
 
         // A session that had already stopped by itself, and that you then stop: nothing is sent to
         // Claude Code, and the task is held all the same, so that a message does not wake it.
@@ -2336,12 +2361,19 @@ mod tests {
         assert_eq!((w.fake.commands(), w.one::<i64>("SELECT hold FROM tasks").await), (vec![], 1));
 
         // The list shows the run's session under another short id than the run recorded: not acted on.
+        // The stop you asked for could not be made; the task is held all the same.
         let w = started().await;
         w.fake.rows.lock().unwrap()[0]["id"] = json!("0badc0de");
         for report in [w.runner.stop(w.task, Actor::User).await.unwrap(), w.runner.remove(w.task, Actor::User, None).await.unwrap()] {
             assert_eq!(word(&report), (State::Failed, "not_the_runs_own"), "{report:?}");
         }
         assert_eq!(w.fake.commands(), [] as [String; 0]);
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "a task you asked to stop could still be sent messages");
+        // A removal that is refused holds nothing.
+        let w = started().await;
+        w.fake.rows.lock().unwrap()[0]["id"] = json!("0badc0de");
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "not_the_runs_own"));
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0);
 
         // Remove: Claude Code's own refusal is passed on, word for word.
         let w = started().await;
