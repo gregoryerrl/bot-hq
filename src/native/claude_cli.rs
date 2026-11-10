@@ -24,7 +24,11 @@
 //! - when a command overruns its time limit, that one process is killed and
 //!   nothing else: never its group;
 //! - its output goes to files, not pipes, so a service that inherited them
-//!   can neither hold a call open nor be killed by a closed pipe.
+//!   can neither hold a call open nor be killed by a closed pipe. The command
+//!   writes through a handle that only appends; the reply is read through a
+//!   separate one, so what stays running can write at any moment without
+//!   writing over, or moving, what is read. What is read back is capped; what
+//!   a surviving service goes on writing to the (by then deleted) file is not.
 //!
 //! **What comes back is evidence, not truth.** A reply is the text a human
 //! would have seen. [`read_reply`] recognises the few shapes recorded on
@@ -330,10 +334,13 @@ impl RealClaude {
             Ok(args) => args,
             Err(why) => return CliReply::not_started(why),
         };
-        // Files, not pipes: see the module's notes.
-        let files = || -> std::io::Result<(std::fs::File, std::fs::File)> {
-            let file = tempfile::tempfile()?;
-            Ok((file.try_clone()?, file))
+        // Files, not pipes: see the module's notes. The command's handle is
+        // opened on its own and appends; a clone of the reader's handle would
+        // share one position with it.
+        let files = || -> std::io::Result<(std::fs::File, tempfile::NamedTempFile)> {
+            let kept = tempfile::NamedTempFile::new()?;
+            let for_command = std::fs::OpenOptions::new().append(true).open(kept.path())?;
+            Ok((for_command, kept))
         };
         let ((child_out, out), (child_err, err)) = match (files(), files()) {
             (Ok(out), Ok(err)) => (out, err),
@@ -369,15 +376,16 @@ impl RealClaude {
                 Ran::TimedOut
             }
         };
-        CliReply { ran, stdout: read_back(out, 4 * 1024 * 1024), stderr: read_back(err, 256 * 1024) }
+        CliReply { ran, stdout: read_back(out.path(), 4 * 1024 * 1024), stderr: read_back(err.path(), 256 * 1024) }
     }
 }
 
-/// What the command wrote to `file`, from its start, up to `cap` bytes.
-fn read_back(mut file: std::fs::File, cap: u64) -> String {
-    use std::io::{Read, Seek, SeekFrom};
+/// What has been written to the file at `path` so far, from its start, up to
+/// `cap` bytes, through a handle of its own.
+fn read_back(path: &Path, cap: u64) -> String {
+    use std::io::Read;
     let mut bytes = Vec::new();
-    if file.seek(SeekFrom::Start(0)).is_ok() {
+    if let Ok(file) = std::fs::File::open(path) {
         let _ = file.take(cap).read_to_end(&mut bytes);
     }
     String::from_utf8_lossy(&bytes).into_owned()
@@ -754,6 +762,40 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2""#,
             assert!(reply.stdout.starts_with("backgrounded"), "{reply:?}");
             assert!(alive(&service), "what the command left running was stopped");
             stop(&service);
+        }
+
+        /// Advisory 25861689: what the command leaves running may go on
+        /// writing to the command's output while the reply is read.
+        #[tokio::test]
+        async fn what_stays_running_cannot_write_over_the_reply() {
+            for round in 0..12 {
+                let s = StandIn::new(
+                    r#"echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"
+echo "Starting background service…" >&2
+( while :; do echo "service noise"; echo "service noise" >&2; done ) &
+echo $! > "$HERE/service""#,
+                    Duration::from_secs(20),
+                );
+                let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.").await;
+                let service = s.pid("service");
+                // Read a little later than the command's end, as a slower machine would.
+                assert!(alive(&service), "round {round}: the writer is gone");
+                stop(&service);
+
+                assert!(reply.succeeded(), "round {round}: {:?}", reply.ran);
+                for (stream, first) in [(&reply.stdout, "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"), (&reply.stderr, "Starting background service…")] {
+                    let mut lines: Vec<&str> = stream.lines().collect();
+                    assert_eq!(lines.first().copied(), Some(first), "round {round}: the command's own line was written over");
+                    // The last line may have been caught half written.
+                    let last = lines.pop().unwrap();
+                    assert!(lines.len() <= 1 || "service noise".starts_with(last), "round {round}: {last:?}");
+                    assert!(lines.iter().skip(1).all(|line| *line == "service noise"), "round {round}: lines ran into each other");
+                }
+                assert_eq!(
+                    read_reply(&reply),
+                    Reply::Backgrounded { short: "2db186c2".into(), name: Some("bhq-pilot-t1-r1-a1b2".into()), waiting_for_prompt: false }
+                );
+            }
         }
 
         #[tokio::test]
