@@ -1,0 +1,793 @@
+//! The one module that runs the `claude` command.
+//!
+//! bot-hq starts no coding agent of its own in this area. A task is a Claude
+//! Code background session, and everything bot-hq does to one is a `claude`
+//! command a person could type: `claude --bg …` to start or wake it,
+//! `claude agents --json --all` to see it, `claude stop` and `claude rm`.
+//! The feature is a research preview, so the commands and what they print can
+//! change; that is why they are all here and nowhere else.
+//!
+//! **What a command is given.**
+//! - The prompt goes after a `--` and is the last argument. Without the `--`
+//!   an option that takes several values swallowed it, and the session
+//!   started with nothing to do (measured).
+//! - Its environment is a short list of the app's own variables
+//!   ([`KEPT_VARIABLES`]). Nothing bot-hq sets for its own participants can
+//!   reach a native session.
+//!
+//! **What a command is never subjected to.** The first `claude --bg` starts
+//! Claude Code's background service, which owns every background session on
+//! the machine, the user's own included. So:
+//! - the command runs in a process group of its own, and a signal aimed at
+//!   bot-hq's group (Ctrl+C in the terminal that started the app) does not
+//!   reach it or what it starts;
+//! - when a command overruns its time limit, that one process is killed and
+//!   nothing else: never its group;
+//! - its output goes to files, not pipes, so a service that inherited them
+//!   can neither hold a call open nor be killed by a closed pipe.
+//!
+//! **What comes back is evidence, not truth.** A reply is the text a human
+//! would have seen. [`read_reply`] recognises the few shapes recorded on
+//! Claude Code 2.1.322; anything else, a timeout included, is `Other`, and
+//! the caller asks the registry what actually happened.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+
+/// The app's variables a `claude` command is started with. The first seven
+/// are the environment the commands were measured in. The rest cannot come
+/// from the user's shell files and change nothing about Claude Code itself:
+/// the SSH agent's socket (git over SSH), the per-user temporary directory
+/// (so the command computes the same paths as one typed in the user's own
+/// terminal), and the locale.
+pub const KEPT_VARIABLES: &[&str] =
+    &["HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LC_ALL", "LC_CTYPE"];
+
+/// How a run of the command ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ran {
+    /// It exited: with this code, or `None` when a signal ended it.
+    Finished { code: Option<i32> },
+    /// It was still running at its time limit and was killed. What it did
+    /// before that is not known.
+    TimedOut,
+    /// It was never started: the program is missing, or an argument was
+    /// refused here. `stderr` says which.
+    NotStarted,
+}
+
+/// What one run of the command gave back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliReply {
+    pub ran: Ran,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CliReply {
+    fn not_started(why: impl Into<String>) -> Self {
+        Self { ran: Ran::NotStarted, stdout: String::new(), stderr: why.into() }
+    }
+
+    /// The command ran to its end and exited with 0.
+    pub fn succeeded(&self) -> bool {
+        self.ran == Ran::Finished { code: Some(0) }
+    }
+}
+
+/// What a start or a wake said, as far as it is recognised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// `backgrounded · <short> · <name>`: a session runs under this short id.
+    /// `waiting_for_prompt` is the "idle — send a prompt to start" form: it
+    /// started with nothing to do.
+    Backgrounded { short: String, name: Option<String>, waiting_for_prompt: bool },
+    /// `note: woke session <short> with its saved options (…)`: the same
+    /// session, resumed with what it was started with.
+    Woke { short: String, saved_options: String },
+    /// `note: session <of> is already running in the background, so this
+    /// started a copy as <new>.` The original was alive; `new` is another
+    /// session.
+    Copy { of: String, new: String },
+    /// `Workspace not trusted. Run `claude` in <dir> once …`.
+    NotTrusted { dir: String },
+    /// Anything else. Not a failure and not a success: unknown.
+    Other,
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A short id as Claude Code prints it: eight lower-case hex digits.
+fn is_short_id(text: &str) -> bool {
+    is_hex(text, 8)
+}
+
+/// A full session id: lower-case hex in groups of 8-4-4-4-12.
+fn is_session_id(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.len() == 5 && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, len)| is_hex(group, len))
+}
+
+/// `<short> …`: the short id a piece of a reply starts with.
+fn leading_short_id(text: &str) -> Option<&str> {
+    let id = text.get(..8).filter(|id| is_short_id(id))?;
+    // Eight hex digits of something longer are not a short id.
+    let next = text[8..].chars().next();
+    (!next.is_some_and(|c| c.is_ascii_alphanumeric())).then_some(id)
+}
+
+/// Read a start's or a wake's reply.
+pub fn read_reply(reply: &CliReply) -> Reply {
+    let Ran::Finished { code } = reply.ran else {
+        return Reply::Other;
+    };
+    let lines = || reply.stdout.lines().chain(reply.stderr.lines()).map(str::trim);
+
+    if let Some(rest) = lines().find_map(|line| line.strip_prefix("Workspace not trusted.")) {
+        let dir = rest
+            .split_once("Run `claude` in ")
+            .and_then(|(_, after)| after.split_once(" once"))
+            .map(|(dir, _)| dir.trim().to_string())
+            .unwrap_or_default();
+        return Reply::NotTrusted { dir };
+    }
+    if code != Some(0) {
+        return Reply::Other;
+    }
+    // A note decides before the "backgrounded" line does: a copy prints both.
+    // A note that is there but does not read as recorded is unknown.
+    if let Some(note) = lines().find(|line| line.starts_with("note: session ") && line.contains("started a copy")) {
+        let of = note.strip_prefix("note: session ").and_then(leading_short_id);
+        let new = note.split_once("started a copy as ").and_then(|(_, after)| leading_short_id(after));
+        return match (of, new) {
+            (Some(of), Some(new)) => Reply::Copy { of: of.to_string(), new: new.to_string() },
+            _ => Reply::Other,
+        };
+    }
+    if let Some(note) = lines().find_map(|line| line.strip_prefix("note: woke session ")) {
+        let Some(short) = leading_short_id(note) else {
+            return Reply::Other;
+        };
+        let saved_options = note
+            .split_once('(')
+            .and_then(|(_, after)| after.split_once(')'))
+            .map(|(options, _)| options.trim().to_string())
+            .unwrap_or_default();
+        return Reply::Woke { short: short.to_string(), saved_options };
+    }
+    if let Some(rest) = lines().find_map(|line| line.strip_prefix("backgrounded")) {
+        let mut parts = rest.split('·').map(str::trim).filter(|part| !part.is_empty());
+        let (Some(first), second) = (parts.next(), parts.next()) else {
+            return Reply::Other;
+        };
+        let Some(short) = leading_short_id(first) else {
+            return Reply::Other;
+        };
+        let waiting_for_prompt = rest.contains("send a prompt to start");
+        let name = second
+            .map(|name| name.split_once(" (").map_or(name, |(name, _)| name).trim().to_string())
+            .filter(|name| !name.is_empty());
+        return Reply::Backgrounded { short: short.to_string(), name, waiting_for_prompt };
+    }
+    Reply::Other
+}
+
+/// The environment a `claude` command gets, from the app's own.
+pub fn task_env(app: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> =
+        app.into_iter().filter(|(name, _)| name.to_str().is_some_and(|name| KEPT_VARIABLES.contains(&name))).collect();
+    // A terminal program expects these two; the app may have been started
+    // without them.
+    for (name, value) in [("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")] {
+        if !env.iter().any(|(kept, _)| kept == name) {
+            env.push((name.into(), value.into()));
+        }
+    }
+    env
+}
+
+/// The longest prompt passed on a command line. Far under the system's limit
+/// for arguments, far over any brief.
+const MAX_PROMPT_BYTES: usize = 200_000;
+
+fn checked_prompt(prompt: &str) -> Result<&str, String> {
+    if prompt.trim().is_empty() {
+        return Err("the prompt is empty: the session would start with nothing to do".into());
+    }
+    if prompt.contains('\0') {
+        return Err("the prompt holds a NUL character".into());
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!("the prompt is {} bytes; the most passed on a command line is {MAX_PROMPT_BYTES}", prompt.len()));
+    }
+    Ok(prompt)
+}
+
+fn checked_short_id(short_id: &str) -> Result<&str, String> {
+    if is_short_id(short_id) {
+        Ok(short_id)
+    } else {
+        Err(format!("{short_id:?} is not a session's short id (eight hex digits)"))
+    }
+}
+
+/// `claude --bg -n <name> --settings <file> -- <prompt>`.
+pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsString>, String> {
+    let plain = !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('-')
+        && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+    if !plain {
+        return Err(format!("{name:?} is not a session name bot-hq gives (lower-case letters, digits and dashes)"));
+    }
+    if !settings.is_absolute() {
+        return Err(format!("the settings file's path is not absolute: {}", settings.display()));
+    }
+    let prompt = checked_prompt(prompt)?;
+    Ok(vec!["--bg".into(), "-n".into(), name.into(), "--settings".into(), settings.into(), "--".into(), prompt.into()])
+}
+
+/// `claude --bg --resume <session id> -- <prompt>`.
+pub fn argv_resume(session_id: &str, prompt: &str) -> Result<Vec<OsString>, String> {
+    if !is_session_id(session_id) {
+        return Err(format!("{session_id:?} is not a session id"));
+    }
+    let prompt = checked_prompt(prompt)?;
+    Ok(vec!["--bg".into(), "--resume".into(), session_id.into(), "--".into(), prompt.into()])
+}
+
+/// `claude agents --json --all`: every session, the finished ones included.
+pub fn argv_agents() -> Vec<OsString> {
+    vec!["agents".into(), "--json".into(), "--all".into()]
+}
+
+/// `claude stop <short id>`.
+pub fn argv_stop(short_id: &str) -> Result<Vec<OsString>, String> {
+    Ok(vec!["stop".into(), checked_short_id(short_id)?.into()])
+}
+
+/// `claude rm <short id>`, with `--discard-unpushed <token>` only when the
+/// caller passes the token Claude Code itself printed.
+pub fn argv_remove(short_id: &str, discard: Option<&str>) -> Result<Vec<OsString>, String> {
+    let mut args: Vec<OsString> = vec!["rm".into(), checked_short_id(short_id)?.into()];
+    if let Some(token) = discard {
+        // `<commit>@<worktree id>`, as in Claude Code's own refusal.
+        let shaped = token.split_once('@').is_some_and(|(commit, worktree)| is_hex(commit, 40) && is_hex(worktree, 32));
+        if !shaped {
+            return Err(format!("{token:?} is not a discard token as `claude rm` prints it"));
+        }
+        args.extend(["--discard-unpushed".into(), token.into()]);
+    }
+    Ok(args)
+}
+
+/// The `claude` commands the area uses. One implementation runs the real
+/// program; tests use a stand-in.
+pub trait ClaudeCli: Send + Sync {
+    /// Start a new background session in `cwd`.
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply>;
+    /// Wake a session that has no process, with a prompt.
+    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply>;
+    /// The registry, as JSON on stdout.
+    fn agents(&self) -> BoxFuture<'_, CliReply>;
+    fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply>;
+    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+}
+
+/// How long each command may run before it is killed.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub start: Duration,
+    pub agents: Duration,
+    pub stop: Duration,
+    pub remove: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            start: Duration::from_secs(90),
+            agents: Duration::from_secs(20),
+            stop: Duration::from_secs(60),
+            remove: Duration::from_secs(120),
+        }
+    }
+}
+
+/// The real `claude` program.
+pub struct RealClaude {
+    program: OsString,
+    env: Vec<(OsString, OsString)>,
+    /// Where the commands that belong to no project are run: a folder with no
+    /// Claude Code settings of its own.
+    neutral_dir: PathBuf,
+    limits: Limits,
+}
+
+impl RealClaude {
+    /// `claude` as found on the app's `PATH`, with the app's environment.
+    pub fn new(neutral_dir: PathBuf) -> Self {
+        Self::with("claude", std::env::vars_os(), neutral_dir, Limits::default())
+    }
+
+    pub fn with(
+        program: impl AsRef<OsStr>,
+        app_env: impl IntoIterator<Item = (OsString, OsString)>,
+        neutral_dir: PathBuf,
+        limits: Limits,
+    ) -> Self {
+        Self { program: program.as_ref().to_os_string(), env: task_env(app_env), neutral_dir, limits }
+    }
+
+    /// Run the program once, in `cwd`, within `limit`.
+    async fn run(&self, cwd: &Path, args: Result<Vec<OsString>, String>, limit: Duration) -> CliReply {
+        let args = match args {
+            Ok(args) => args,
+            Err(why) => return CliReply::not_started(why),
+        };
+        // Files, not pipes: see the module's notes.
+        let files = || -> std::io::Result<(std::fs::File, std::fs::File)> {
+            let file = tempfile::tempfile()?;
+            Ok((file.try_clone()?, file))
+        };
+        let ((child_out, out), (child_err, err)) = match (files(), files()) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(e), _) | (_, Err(e)) => {
+                return CliReply::not_started(format!("no file for the command's output: {e}"));
+            }
+        };
+        let mut cmd = crate::process::tokio_command(&self.program);
+        cmd.args(&args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(child_out))
+            .stderr(std::process::Stdio::from(child_err));
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let program = Path::new(&self.program).display();
+                return CliReply::not_started(format!("{program} could not be started in {}: {e}", cwd.display()));
+            }
+        };
+        let ran = match tokio::time::timeout(limit, child.wait()).await {
+            Ok(Ok(status)) => Ran::Finished { code: status.code() },
+            // The wait itself failed: the command's end was not seen.
+            Ok(Err(_)) => Ran::Finished { code: None },
+            Err(_) => {
+                // This process and no other: never its group.
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Ran::TimedOut
+            }
+        };
+        CliReply { ran, stdout: read_back(out, 4 * 1024 * 1024), stderr: read_back(err, 256 * 1024) }
+    }
+}
+
+/// What the command wrote to `file`, from its start, up to `cap` bytes.
+fn read_back(mut file: std::fs::File, cap: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.take(cap).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+impl ClaudeCli for RealClaude {
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start))
+    }
+
+    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(cwd, argv_resume(session_id, prompt), self.limits.start))
+    }
+
+    fn agents(&self) -> BoxFuture<'_, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_agents()), self.limits.agents))
+    }
+
+    fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop))
+    }
+
+    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: &[OsString]) -> Vec<String> {
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn finished(code: i32, stdout: &str, stderr: &str) -> CliReply {
+        CliReply { ran: Ran::Finished { code: Some(code) }, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    const SESSION: &str = "2db186c2-7d3d-43d9-9ecd-d75125f27323";
+    const HELP: &str = "  claude agents             list sessions\n  claude attach 2db186c2    open in this terminal\n  claude logs 2db186c2      show recent output\n  claude stop 2db186c2      stop this session\n";
+
+    #[test]
+    fn the_prompt_is_the_last_argument_after_a_double_dash() {
+        let settings = Path::new("/data/.local/native/runs/7/settings.json");
+        let args = argv_launch("bhq-pilot-t12-r1-a1b2", settings, "Fix the export button.\n\nDone means: a CSV downloads.").unwrap();
+        assert_eq!(
+            strings(&args),
+            [
+                "--bg",
+                "-n",
+                "bhq-pilot-t12-r1-a1b2",
+                "--settings",
+                "/data/.local/native/runs/7/settings.json",
+                "--",
+                "Fix the export button.\n\nDone means: a CSV downloads.",
+            ]
+        );
+        let args = argv_resume(SESSION, "A follow-up.").unwrap();
+        assert_eq!(strings(&args), ["--bg", "--resume", SESSION, "--", "A follow-up."]);
+
+        // Whatever the prompt looks like, it is one argument, the last, and
+        // the one before it is the `--`.
+        for prompt in ["--dangerously-skip-permissions", "-n other-name", "--", "--add-dir /etc please", "  leading blanks", "a\nb\n--settings x"] {
+            for args in [argv_launch("bhq-a-t1-r1-0000", settings, prompt).unwrap(), argv_resume(SESSION, prompt).unwrap()] {
+                let args = strings(&args);
+                assert_eq!(args.last().map(String::as_str), Some(prompt));
+                assert_eq!(args[args.len() - 2], "--");
+                assert_eq!(args.iter().filter(|a| *a == "--").count(), if prompt == "--" { 2 } else { 1 }, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_commands_are_the_ones_a_person_would_type() {
+        assert_eq!(strings(&argv_agents()), ["agents", "--json", "--all"]);
+        assert_eq!(strings(&argv_stop("2db186c2").unwrap()), ["stop", "2db186c2"]);
+        assert_eq!(strings(&argv_remove("2db186c2", None).unwrap()), ["rm", "2db186c2"]);
+        let token = "1f39baa78ad5c148c48a6ce2db3f0dc444f21b31@8ec36f9933e31900b5f93eface72af21";
+        assert_eq!(
+            strings(&argv_remove("2db186c2", Some(token)).unwrap()),
+            ["rm", "2db186c2", "--discard-unpushed", token]
+        );
+    }
+
+    #[test]
+    fn an_argument_that_could_be_read_as_something_else_is_refused_here() {
+        let settings = Path::new("/abs/settings.json");
+        // A name is ours: lower-case letters, digits and dashes, not starting with a dash.
+        for name in ["", "-n", "--bg", "has space", "UPPER", "semi;colon", "new\nline", "a/b"] {
+            assert!(argv_launch(name, settings, "p").is_err(), "name {name:?}");
+        }
+        // A prompt that is empty starts a session with nothing to do.
+        for prompt in ["", "   ", "\n"] {
+            assert!(argv_launch("bhq-a-t1-r1-0000", settings, prompt).is_err(), "prompt {prompt:?}");
+            assert!(argv_resume(SESSION, prompt).is_err(), "prompt {prompt:?}");
+        }
+        assert!(argv_launch("bhq-a-t1-r1-0000", settings, "a\0b").is_err(), "a NUL in the prompt");
+        assert!(argv_launch("bhq-a-t1-r1-0000", settings, &"x".repeat(200_001)).is_err(), "a prompt over the cap");
+        assert!(argv_launch("bhq-a-t1-r1-0000", Path::new("relative/settings.json"), "p").is_err(), "a relative settings path");
+        // Ids are exactly the shapes Claude Code prints.
+        for id in ["", "2db186c2", "--resume", "2db186c2-7d3d-43d9-9ecd-d75125f2732", "2DB186C2-7D3D-43D9-9ECD-D75125F27323", "2db186c2-7d3d-43d9-9ecd-d75125f27323 x"] {
+            assert!(argv_resume(id, "p").is_err(), "session id {id:?}");
+        }
+        for short in ["", "2db186c", "2db186c2x", "--any", "2DB186C2", "pivot-bg"] {
+            assert!(argv_stop(short).is_err(), "short id {short:?}");
+            assert!(argv_remove(short, None).is_err(), "short id {short:?}");
+        }
+        for token in ["", "--force-remove-worktree", "1f39baa@8ec36f99", "1f39baa78ad5c148c48a6ce2db3f0dc444f21b31", "1f39baa78ad5c148c48a6ce2db3f0dc444f21b31@8ec36f9933e31900b5f93eface72af21 x"] {
+            assert!(argv_remove("2db186c2", Some(token)).is_err(), "discard token {token:?}");
+        }
+    }
+
+    #[test]
+    fn the_recorded_replies_are_recognised() {
+        // A start (evidence §4, B1), the first one of the day.
+        let started = finished(0, &format!("backgrounded · 2db186c2 · pivot-bg-1\n{HELP}"), "Starting background service…\n");
+        assert_eq!(
+            read_reply(&started),
+            Reply::Backgrounded { short: "2db186c2".into(), name: Some("pivot-bg-1".into()), waiting_for_prompt: false }
+        );
+
+        // A wake of a session with no process (§4 B5b, §22).
+        let woke = finished(
+            0,
+            &format!("note: woke session 2db186c2 with its saved options (-n, --settings, --model).\nbackgrounded · 2db186c2 · pivot-bg-1\n{HELP}"),
+            "",
+        );
+        assert_eq!(read_reply(&woke), Reply::Woke { short: "2db186c2".into(), saved_options: "-n, --settings, --model".into() });
+
+        // A "wake" of a session that was still alive: a copy (§4 B5, §21).
+        let copy = finished(
+            0,
+            &format!("backgrounded · c93875f1\n{}note: session 2db186c2 is already running in the background, so this started a copy as c93875f1. `claude attach 2db186c2` opens the original.\n", HELP.replace("2db186c2", "c93875f1")),
+            "",
+        );
+        assert_eq!(read_reply(&copy), Reply::Copy { of: "2db186c2".into(), new: "c93875f1".into() });
+
+        // A folder Claude Code has not been told to trust (§4, and again on 2026-11-10 13:24Z).
+        let untrusted = finished(1, "", "Workspace not trusted. Run `claude` in /private/tmp/pivot-probe/repo once and accept the trust prompt, then retry.\n");
+        assert_eq!(read_reply(&untrusted), Reply::NotTrusted { dir: "/private/tmp/pivot-probe/repo".into() });
+
+        // A start whose prompt was swallowed by an option (§28).
+        let idle = finished(
+            0,
+            "backgrounded · 8752e199 · pivot-bg-sid (idle — send a prompt to start)\nwarning: --bg manages the session id; ignoring --session-id (use --resume <id> to continue an existing session)\n",
+            "",
+        );
+        assert_eq!(
+            read_reply(&idle),
+            Reply::Backgrounded { short: "8752e199".into(), name: Some("pivot-bg-sid".into()), waiting_for_prompt: true }
+        );
+    }
+
+    #[test]
+    fn the_notes_are_found_on_either_stream_and_in_any_order() {
+        let woke = finished(0, "backgrounded · 2db186c2 · pivot-bg-1\n", "note: woke session 2db186c2 with its saved options (-n, --model).\n");
+        assert_eq!(read_reply(&woke), Reply::Woke { short: "2db186c2".into(), saved_options: "-n, --model".into() });
+        let copy = finished(0, "", "note: session 43f7d4f6 is already running in the background, so this started a copy as 2bdbf7dd. `claude attach 43f7d4f6` opens the original.\n");
+        assert_eq!(read_reply(&copy), Reply::Copy { of: "43f7d4f6".into(), new: "2bdbf7dd".into() });
+        // A copy is a copy even when the text also says "backgrounded".
+        let both = finished(0, "backgrounded · 2bdbf7dd\n", "note: session 43f7d4f6 is already running in the background, so this started a copy as 2bdbf7dd.\n");
+        assert_eq!(read_reply(&both), Reply::Copy { of: "43f7d4f6".into(), new: "2bdbf7dd".into() });
+    }
+
+    #[test]
+    fn anything_else_is_unknown_and_never_guessed() {
+        let others = [
+            finished(0, "stopped 2db186c2\n  worktree retained at /x\n  run 'claude rm 2db186c2' to remove worktree and job state\n", ""),
+            finished(0, "removed 2db186c2\n", ""),
+            finished(1, "", "error: unknown option '--bg'\n"),
+            finished(0, "", ""),
+            // A changed separator, a short id that is not one, a name with nothing before it.
+            finished(0, "backgrounded - 2db186c2 - pivot-bg-1\n", ""),
+            finished(0, "backgrounded · not-an-id · pivot-bg-1\n", ""),
+            finished(0, "backgrounded ·  · pivot-bg-1\n", ""),
+            finished(0, "note: woke session everything with its saved options (-n).\n", ""),
+            finished(0, "note: session 2db186c2 is already running in the background, so this started a copy as somewhere.\n", ""),
+            // The text is there but the command did not end by itself.
+            CliReply { ran: Ran::TimedOut, stdout: "backgrounded · 2db186c2 · pivot-bg-1\n".into(), stderr: String::new() },
+            CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "no such program".into() },
+            CliReply { ran: Ran::Finished { code: None }, stdout: "backgrounded · 2db186c2 · pivot-bg-1\n".into(), stderr: String::new() },
+        ];
+        for reply in others {
+            assert_eq!(read_reply(&reply), Reply::Other, "{reply:?}");
+        }
+        // A start that printed its line and then exited with an error is not
+        // a start to rely on either.
+        assert_eq!(read_reply(&finished(1, "backgrounded · 2db186c2 · pivot-bg-1\n", "")), Reply::Other);
+    }
+
+    #[test]
+    fn a_command_gets_a_short_list_of_the_apps_variables_and_nothing_else() {
+        let app: Vec<(OsString, OsString)> = [
+            ("HOME", "/Users/someone"),
+            ("USER", "someone"),
+            ("LOGNAME", "someone"),
+            ("SHELL", "/bin/zsh"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("SSH_AUTH_SOCK", "/private/tmp/agent.sock"),
+            ("TMPDIR", "/var/folders/xx/T/"),
+            // What bot-hq sets for its own participants, and what a parent
+            // Claude Code leaves in a shell.
+            ("BOT_HQ_SESSION_ID", "s-12345678"),
+            ("BOT_HQ_AGENT", "hands"),
+            ("CLAUDE_CONFIG_DIR", "/Users/someone/.claude-acct-2"),
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk"),
+            ("CLAUDE_CODE_EFFORT_LEVEL", "max"),
+            ("ANTHROPIC_MODEL", "some-model"),
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1"),
+            ("ANTHROPIC_AUTH_TOKEN", "secret"),
+            ("AI_AGENT", "1"),
+            ("CODEX_HOME", "/Users/someone/.codex-bot-hq"),
+            ("RUST_LOG", "debug"),
+            ("NVM_DIR", "/Users/someone/.nvm"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+
+        let env = task_env(app);
+        let names: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["HOME", "LANG", "LOGNAME", "PATH", "SHELL", "SSH_AUTH_SOCK", "TERM", "TMPDIR", "USER"]);
+        for (name, _) in &env {
+            assert!(KEPT_VARIABLES.contains(&name.to_string_lossy().as_ref()), "{name:?} is not on the list");
+        }
+        // The two a terminal program expects are given when the app has none.
+        let value = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_string_lossy().into_owned());
+        assert_eq!(value("TERM").as_deref(), Some("xterm-256color"));
+        assert_eq!(value("LANG").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(value("PATH").as_deref(), Some("/usr/local/bin:/usr/bin"));
+        // And the app's own are kept when it has them.
+        let env = task_env([(OsString::from("TERM"), OsString::from("xterm-ghostty")), (OsString::from("LANG"), OsString::from("en_GB.UTF-8"))]);
+        assert_eq!(env.len(), 2);
+        assert!(env.contains(&(OsString::from("TERM"), OsString::from("xterm-ghostty"))));
+    }
+
+    /// A stand-in for `claude`: a shell script, so these run on Unix only.
+    #[cfg(unix)]
+    mod with_a_stand_in {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        struct StandIn {
+            dir: tempfile::TempDir,
+            claude: RealClaude,
+        }
+
+        impl StandIn {
+            /// `script` is the body of a `/bin/sh` program run in place of `claude`.
+            fn new(script: &str, limit: Duration) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let program = dir.path().join("claude");
+                let body = format!("#!/bin/sh\n[ \"$1\" = warm-up ] && exit 0\nHERE='{}'\n{script}\n", dir.path().display());
+                std::fs::write(&program, body).unwrap();
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // macOS takes about 200 ms, and far longer under load, to
+                // start a program file it has not seen before (measured). Paid
+                // here once, so a test's time limit measures the command.
+                assert!(std::process::Command::new(&program).arg("warm-up").status().unwrap().success());
+                let app_env = [
+                    ("HOME", dir.path().to_str().unwrap()),
+                    ("PATH", "/usr/bin:/bin"),
+                    ("BOT_HQ_SESSION_ID", "s-12345678"),
+                    ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+                    ("ANTHROPIC_MODEL", "some-model"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+                let limits = Limits { start: limit, agents: limit, stop: limit, remove: limit };
+                let claude = RealClaude::with(&program, app_env, dir.path().join("neutral"), limits);
+                std::fs::create_dir_all(dir.path().join("neutral")).unwrap();
+                Self { dir, claude }
+            }
+
+            fn file(&self, name: &str) -> String {
+                std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
+            }
+
+            fn pid(&self, name: &str) -> String {
+                self.file(name).trim().to_string()
+            }
+        }
+
+        fn alive(pid: &str) -> bool {
+            !pid.is_empty()
+                && std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        }
+
+        fn stop(pid: &str) {
+            let _ = std::process::Command::new("kill").args(["-9", pid]).stderr(std::process::Stdio::null()).status();
+        }
+
+        #[tokio::test]
+        async fn the_program_gets_the_arguments_the_folder_and_only_the_kept_variables() {
+            let s = StandIn::new(
+                r#"printf '%s\n' "$@" > "$HERE/args"; pwd > "$HERE/cwd"; env | cut -d= -f1 | sort > "$HERE/env"
+echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting background service…" >&2"#,
+                Duration::from_secs(20),
+            );
+            let cwd = s.dir.path().join("checkout");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let settings = s.dir.path().join("settings.json");
+
+            let reply = s.claude.launch(&cwd, "bhq-pilot-t1-r1-a1b2", &settings, "Do the task.\nSecond line.").await;
+            assert!(reply.succeeded(), "{reply:?}");
+            assert_eq!(reply.stderr, "Starting background service…\n");
+            assert_eq!(
+                read_reply(&reply),
+                Reply::Backgrounded { short: "2db186c2".into(), name: Some("bhq-pilot-t1-r1-a1b2".into()), waiting_for_prompt: false }
+            );
+            assert_eq!(
+                s.file("args"),
+                format!("--bg\n-n\nbhq-pilot-t1-r1-a1b2\n--settings\n{}\n--\nDo the task.\nSecond line.\n", settings.display())
+            );
+            assert_eq!(std::fs::canonicalize(s.file("cwd").trim()).unwrap(), std::fs::canonicalize(&cwd).unwrap());
+            let env: Vec<String> = s.file("env").lines().map(str::to_string).collect();
+            for name in &env {
+                // `sh` adds a few of its own (PWD, SHLVL, _, OLDPWD); nothing else may be there.
+                assert!(KEPT_VARIABLES.contains(&name.as_str()) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name.as_str()), "{name} reached the program");
+            }
+            assert!(env.iter().any(|n| n == "HOME") && env.iter().any(|n| n == "PATH"));
+
+            // The commands of no project run in the neutral folder.
+            let reply = s.claude.agents().await;
+            assert!(reply.succeeded());
+            assert_eq!(s.file("args"), "agents\n--json\n--all\n");
+            assert_eq!(
+                std::fs::canonicalize(s.file("cwd").trim()).unwrap(),
+                std::fs::canonicalize(s.dir.path().join("neutral")).unwrap()
+            );
+        }
+
+        #[tokio::test]
+        async fn an_argument_refused_here_starts_nothing() {
+            let s = StandIn::new(r#"echo ran > "$HERE/ran""#, Duration::from_secs(20));
+            let reply = s.claude.stop("--any").await;
+            assert_eq!(reply.ran, Ran::NotStarted);
+            assert!(!reply.stderr.is_empty());
+            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "  ").await;
+            assert_eq!(reply.ran, Ran::NotStarted);
+            assert_eq!(s.file("ran"), "", "the program was run");
+        }
+
+        #[tokio::test]
+        async fn a_missing_program_is_reported_not_guessed() {
+            let dir = tempfile::tempdir().unwrap();
+            let claude = RealClaude::with(dir.path().join("no-such-claude"), [], dir.path().to_path_buf(), Limits::default());
+            let reply = claude.agents().await;
+            assert_eq!(reply.ran, Ran::NotStarted);
+            assert!(reply.stderr.contains("no-such-claude"), "{reply:?}");
+            assert_eq!(read_reply(&reply), Reply::Other);
+        }
+
+        /// The stand-in starts something that outlives it, as `claude --bg`
+        /// starts the background service: in its group, holding its output.
+        #[tokio::test]
+        async fn what_the_command_leaves_running_neither_holds_the_call_nor_is_touched() {
+            let s = StandIn::new(
+                r#"sleep 300 &
+echo $! > "$HERE/service"
+echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2""#,
+                Duration::from_secs(20),
+            );
+            let began = Instant::now();
+            let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.").await;
+            let service = s.pid("service");
+            assert!(began.elapsed() < Duration::from_secs(10), "the call waited for what the command left running");
+            assert!(reply.succeeded(), "{reply:?}");
+            assert!(reply.stdout.starts_with("backgrounded"), "{reply:?}");
+            assert!(alive(&service), "what the command left running was stopped");
+            stop(&service);
+        }
+
+        #[tokio::test]
+        async fn a_command_past_its_limit_is_killed_alone() {
+            let s = StandIn::new(
+                r#"sleep 300 &
+echo $! > "$HERE/service"
+echo $$ > "$HERE/self"
+echo "backgrounded · 2db186c2 · half-done"
+exec sleep 300"#,
+                Duration::from_millis(1500),
+            );
+            let began = Instant::now();
+            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "p").await;
+            let (own, service) = (s.pid("self"), s.pid("service"));
+            assert_eq!(reply.ran, Ran::TimedOut, "{reply:?}");
+            assert!(began.elapsed() < Duration::from_secs(10));
+            // What it printed before is kept as evidence, and read as unknown.
+            assert!(reply.stdout.starts_with("backgrounded"), "{reply:?}");
+            assert_eq!(read_reply(&reply), Reply::Other);
+            assert!(!alive(&own), "the command is still running");
+            assert!(alive(&service), "killing the command took what it had started with it");
+            stop(&service);
+        }
+
+        #[tokio::test]
+        async fn the_command_is_not_in_the_apps_process_group() {
+            let s = StandIn::new(r#"ps -o pgid= -p $$ | tr -d ' ' > "$HERE/group""#, Duration::from_secs(20));
+            assert!(s.claude.agents().await.succeeded());
+            let ours = std::process::Command::new("ps").args(["-o", "pgid=", "-p", &std::process::id().to_string()]).output().unwrap();
+            let ours = String::from_utf8_lossy(&ours.stdout).trim().to_string();
+            let theirs = s.pid("group");
+            assert!(!theirs.is_empty() && !ours.is_empty());
+            assert_ne!(theirs, ours, "the command shares the app's process group");
+        }
+    }
+}
