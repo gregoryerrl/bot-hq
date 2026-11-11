@@ -143,7 +143,7 @@ impl Views {
         Ok(viewed.map(|viewed| {
             let (view, terminal) = viewed.terminal;
             let (snapshot, cols, rows) = terminal.open_view();
-            Opened { key: key(viewed.run), run: viewed.run, view, snapshot, cols, rows, wakes: viewed.op.is_some() }
+            Opened { key: key(viewed.run), run: viewed.run, view, snapshot, cols, rows, wakes: viewed.wakes }
         }))
     }
 
@@ -495,7 +495,8 @@ mod tests {
         eventually!(w.attached().await == 0, "the run stayed open in a view after its client had ended");
         eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
         assert!(!w.views.close(1, opened.view).await.unwrap(), "a view that had ended was closed a second time");
-        assert_eq!(w.ops().await, [] as [String; 0]);
+        // Its opening is settled where the view ends: the list shows the session running.
+        assert_eq!(w.ops().await, ["attach succeeded"]);
 
         // An opening that was to wake the session: its client ends, and the list never showed
         // the session running. What became of that opening is then not known.
