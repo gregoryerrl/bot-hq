@@ -75,6 +75,11 @@ impl Route {
             Route::Resume => "resume",
         }
     }
+
+    /// The route a stored word names ([`Stored::route`]).
+    pub fn of(word: &str) -> Option<Self> {
+        [Route::TurnEnd, Route::Resume].into_iter().find(|route| route.as_str() == word)
+    }
 }
 
 /// A message taken by a route: what to send, and which offer of it this is.
@@ -355,6 +360,13 @@ impl FollowUps {
     /// the watcher that looks for each one's record.
     pub async fn open_claims(&self) -> Result<Vec<Stored>> {
         self.stored("WHERE state = 'claimed'", None).await
+    }
+
+    /// Every message that has left and is not known to have arrived, across
+    /// runs: claimed, or uncertain. The session's own record of it settles
+    /// either one.
+    pub async fn awaiting_receipt(&self) -> Result<Vec<Stored>> {
+        self.stored("WHERE state IN ('claimed', 'uncertain')", None).await
     }
 
     /// The hook's question at the end of a turn. A follow-up is handed over
@@ -1054,6 +1066,29 @@ mod tests {
         }
         assert!(neither > 0 && both > 0, "the steps did not reach both ends: {neither} / {both}");
         db.close().await;
+    }
+
+    #[test]
+    fn a_route_is_read_back_from_the_word_it_is_stored_as() {
+        for route in [Route::TurnEnd, Route::Resume] {
+            assert_eq!(Route::of(route.as_str()), Some(route));
+        }
+        assert_eq!((Route::of("turn_end"), Route::of("resume")), (Some(Route::TurnEnd), Some(Route::Resume)));
+        assert_eq!((Route::of(""), Route::of("Resume"), Route::of("resume ")), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn the_messages_that_wait_for_their_record_are_the_claimed_and_the_uncertain() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let mut tags = Vec::new();
+        for state in ["queued", "claimed", "uncertain", "accepted", "cancelled", "claimed"] {
+            let tag = f.enqueue(run, state, Sender::User).await.unwrap();
+            sqlx::query("UPDATE follow_ups SET state = ? WHERE tag = ?").bind(state).bind(&tag).execute(db.pool()).await.unwrap();
+            tags.push(tag);
+        }
+        let waiting = f.awaiting_receipt().await.unwrap();
+        assert_eq!(waiting.iter().map(|m| (m.tag.as_str(), m.state.as_str())).collect::<Vec<_>>(), [(tags[1].as_str(), "claimed"), (tags[2].as_str(), "uncertain"), (tags[5].as_str(), "claimed")]);
     }
 
     #[tokio::test]

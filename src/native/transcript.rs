@@ -73,7 +73,7 @@ const LONGEST_ROW: usize = 16 * 1024 * 1024;
 /// One look reads this much at most, and one row it can hold on top of it,
 /// so a look at a long transcript, or at one very long row, does not hold
 /// its caller for long. The next look goes on from there.
-const LOOK_BYTES: u64 = 64 * 1024 * 1024;
+pub const LOOK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How much of a file's beginning is kept to know the file again.
 const HEAD_BYTES: usize = 256;
@@ -655,7 +655,13 @@ impl Follow {
     /// path the turn-end hook was last given, when there is one. What was
     /// read before is kept when the file is gone or cannot be read.
     pub fn look(&mut self, projects_dir: &Path, hint: Option<&Path>) -> Look {
-        self.look_with(projects_dir, hint, LONGEST_ROW, LOOK_BYTES)
+        self.look_up_to(projects_dir, hint, LOOK_BYTES)
+    }
+
+    /// [`Self::look`], reading at most `bytes` this time, and one row on top
+    /// of them.
+    pub fn look_up_to(&mut self, projects_dir: &Path, hint: Option<&Path>, bytes: u64) -> Look {
+        self.look_with(projects_dir, hint, LONGEST_ROW, bytes)
     }
 
     fn look_with(&mut self, projects_dir: &Path, hint: Option<&Path>, longest_row: usize, look_bytes: u64) -> Look {
@@ -748,8 +754,90 @@ impl Follow {
     }
 }
 
+/// Rows shaped like the ones Claude Code 2.1.322 wrote, with made-up ids:
+/// for the tests here, and for those of whoever reads a session's record.
+#[cfg(test)]
+pub(crate) mod recorded {
+    use serde_json::json;
+
+    pub(crate) fn base(session: &str, at: &str) -> serde_json::Value {
+        json!({
+            "parentUuid": "11111111-0000-4000-8000-000000000000", "isSidechain": false,
+            "uuid": "22222222-0000-4000-8000-000000000000", "timestamp": at,
+            "sessionKind": "bg", "userType": "external", "entrypoint": "cli",
+            "cwd": "/work/repo/.claude/worktrees/a-task", "sessionId": session, "version": "2.1.322", "gitBranch": "worktree-a-task"
+        })
+    }
+
+    pub(crate) fn with(mut row: serde_json::Value, more: serde_json::Value) -> String {
+        for (key, value) in more.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        row.to_string()
+    }
+
+    /// A prompt: the first one, one typed into the session, or a wake's.
+    pub(crate) fn prompt_row(session: &str, at: &str, text: &str) -> String {
+        with(
+            base(session, at),
+            json!({"promptId": "33333333-0000-4000-8000-000000000000", "type": "user", "message": {"role": "user", "content": text},
+                   "permissionMode": "auto", "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",
+                   "turnPosition": {"promptIndex": 2, "turnIndex": 2}}),
+        )
+    }
+
+    /// The row Claude Code writes for a Stop hook's reason.
+    pub(crate) fn feedback_row(session: &str, at: &str, reason: &str) -> String {
+        with(
+            base(session, at),
+            json!({"promptId": "33333333-0000-4000-8000-000000000000", "type": "user",
+                   "message": {"role": "user", "content": format!("Stop hook feedback:\n{reason}")}, "isMeta": true, "session_id": session}),
+        )
+    }
+
+    /// The summary row written beside it.
+    pub(crate) fn summary_row(session: &str, at: &str, reason: &str) -> String {
+        with(
+            base(session, at),
+            json!({"type": "system", "subtype": "stop_hook_summary", "hookCount": 2, "hookErrors": [reason], "preventedContinuation": false,
+                   "hasOutput": true, "level": "suggestion", "session_id": session}),
+        )
+    }
+
+    pub(crate) fn turn_end_row(session: &str, at: &str) -> String {
+        with(base(session, at), json!({"type": "system", "subtype": "turn_duration", "durationMs": 112849, "messageCount": 95, "isMeta": false}))
+    }
+
+    pub(crate) fn assistant_row(session: &str, at: &str, content: serde_json::Value) -> String {
+        with(
+            base(session, at),
+            json!({"type": "assistant", "message": {"model": "claude-haiku-5-5", "id": "msg_0", "type": "message", "role": "assistant",
+                   "content": content, "stop_reason": "tool_use", "usage": {"input_tokens": 2, "output_tokens": 60}}}),
+        )
+    }
+
+    pub(crate) fn said_row(session: &str, at: &str, text: &str) -> String {
+        assistant_row(session, at, json!([{"type": "text", "text": text}]))
+    }
+
+    pub(crate) fn ask_row(session: &str, at: &str, id: &str, question: &str, options: &[&str]) -> String {
+        let options: Vec<_> = options.iter().map(|label| json!({"label": label, "description": format!("Take {label}")})).collect();
+        let input = json!({"questions": [{"question": question, "header": "Pick", "multiSelect": false, "options": options}]});
+        assistant_row(session, at, json!([{"type": "tool_use", "id": id, "name": "AskUserQuestion", "input": input, "caller": {"type": "direct"}}]))
+    }
+
+    pub(crate) fn result_row(session: &str, at: &str, id: &str, text: &str) -> String {
+        with(
+            base(session, at),
+            json!({"type": "user", "message": {"role": "user", "content": [{"tool_use_id": id, "type": "tool_result", "content": text, "is_error": false}]},
+                   "toolUseResult": {"stdout": text, "stderr": "", "interrupted": false}}),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::recorded::*;
     use super::*;
     use crate::native::hook::{block_reason, FollowUp, Sender};
     use serde_json::json;
@@ -760,82 +848,6 @@ mod tests {
 
     fn follow_up(tag: &str) -> FollowUp {
         FollowUp { tag: tag.into(), from: Sender::Driver, text: "Also add a test for the empty file.\nThen finish.".into() }
-    }
-
-    // Rows shaped like the ones Claude Code 2.1.322 wrote, with made-up ids.
-
-    fn base(session: &str, at: &str) -> serde_json::Value {
-        json!({
-            "parentUuid": "11111111-0000-4000-8000-000000000000", "isSidechain": false,
-            "uuid": "22222222-0000-4000-8000-000000000000", "timestamp": at,
-            "sessionKind": "bg", "userType": "external", "entrypoint": "cli",
-            "cwd": "/work/repo/.claude/worktrees/a-task", "sessionId": session, "version": "2.1.322", "gitBranch": "worktree-a-task"
-        })
-    }
-
-    fn with(mut row: serde_json::Value, more: serde_json::Value) -> String {
-        for (key, value) in more.as_object().unwrap() {
-            row[key] = value.clone();
-        }
-        row.to_string()
-    }
-
-    /// A prompt: the first one, one typed into the session, or a wake's.
-    fn prompt_row(session: &str, at: &str, text: &str) -> String {
-        with(
-            base(session, at),
-            json!({"promptId": "33333333-0000-4000-8000-000000000000", "type": "user", "message": {"role": "user", "content": text},
-                   "permissionMode": "auto", "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",
-                   "turnPosition": {"promptIndex": 2, "turnIndex": 2}}),
-        )
-    }
-
-    /// The row Claude Code writes for a Stop hook's reason.
-    fn feedback_row(session: &str, at: &str, reason: &str) -> String {
-        with(
-            base(session, at),
-            json!({"promptId": "33333333-0000-4000-8000-000000000000", "type": "user",
-                   "message": {"role": "user", "content": format!("Stop hook feedback:\n{reason}")}, "isMeta": true, "session_id": session}),
-        )
-    }
-
-    /// The summary row written beside it.
-    fn summary_row(session: &str, at: &str, reason: &str) -> String {
-        with(
-            base(session, at),
-            json!({"type": "system", "subtype": "stop_hook_summary", "hookCount": 2, "hookErrors": [reason], "preventedContinuation": false,
-                   "hasOutput": true, "level": "suggestion", "session_id": session}),
-        )
-    }
-
-    fn turn_end_row(session: &str, at: &str) -> String {
-        with(base(session, at), json!({"type": "system", "subtype": "turn_duration", "durationMs": 112849, "messageCount": 95, "isMeta": false}))
-    }
-
-    fn assistant_row(session: &str, at: &str, content: serde_json::Value) -> String {
-        with(
-            base(session, at),
-            json!({"type": "assistant", "message": {"model": "claude-haiku-5-5", "id": "msg_0", "type": "message", "role": "assistant",
-                   "content": content, "stop_reason": "tool_use", "usage": {"input_tokens": 2, "output_tokens": 60}}}),
-        )
-    }
-
-    fn said_row(session: &str, at: &str, text: &str) -> String {
-        assistant_row(session, at, json!([{"type": "text", "text": text}]))
-    }
-
-    fn ask_row(session: &str, at: &str, id: &str, question: &str, options: &[&str]) -> String {
-        let options: Vec<_> = options.iter().map(|label| json!({"label": label, "description": format!("Take {label}")})).collect();
-        let input = json!({"questions": [{"question": question, "header": "Pick", "multiSelect": false, "options": options}]});
-        assistant_row(session, at, json!([{"type": "tool_use", "id": id, "name": "AskUserQuestion", "input": input, "caller": {"type": "direct"}}]))
-    }
-
-    fn result_row(session: &str, at: &str, id: &str, text: &str) -> String {
-        with(
-            base(session, at),
-            json!({"type": "user", "message": {"role": "user", "content": [{"tool_use_id": id, "type": "tool_result", "content": text, "is_error": false}]},
-                   "toolUseResult": {"stdout": text, "stderr": "", "interrupted": false}}),
-        )
     }
 
     /// The rows that hold a hook's output or a request to the model, and so

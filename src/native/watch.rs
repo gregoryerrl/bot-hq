@@ -1,32 +1,63 @@
-//! The watcher: one look at Claude Code's list of sessions, for all runs at
-//! once.
+//! The watcher: one look at Claude Code's list of sessions, and at each
+//! session's own record, for all runs at once.
 //!
-//! What a session is doing is observed here, never decided: a look writes
+//! What a session is doing is observed here, never decided. A look writes
 //! down what the list shows of every run's session (`runs.sight`, what it
-//! waits for, where it works), and says so once when that has changed.
+//! waits for, where it works) and what its record shows (what it last said,
+//! what it asks), and says so once when that has changed. And it settles
+//! each message that has left for a session by that session's record: found
+//! there, the message is accepted; not found in time, it is the user's to
+//! decide.
 //!
 //! - **What cannot be read changes nothing.** A list that cannot be read, or
 //!   one that does not say what a session is doing, leaves what was last
-//!   seen of it, and when (`runs.last_seen_at`).
+//!   seen of it, and when (`runs.last_seen_at`). A record that is missing,
+//!   or not yet read to its end, leaves what the session was last known to
+//!   have said.
 //! - **A run is read before the list is.** What the list then shows is
 //!   newer than what the look knows of the run, so the one thing a look
 //!   takes off a run, the mark of a session set going a moment ago
 //!   (`runs.set_going_at`), is taken off only if it is still the mark that
 //!   was read: one written since belongs to a later wake.
 //! - **A session seen alive settles nothing.** It says the list has caught
-//!   up with whatever set the session going, and no more.
+//!   up with whatever set the session going, and no more. A wake is settled
+//!   by its message's record ([`FollowUps::accept`]), or by the user.
+//! - **A message is accepted from its record alone,** in the shape and from
+//!   the time [`transcript`] asks for, in the run's own session.
+//! - **A record's silence is believed late.** A message that has left is
+//!   called uncertain only when all of this holds: the turn that could have
+//!   carried it is over, as seen at a look after the one that first found
+//!   it gone (the hook reported a turn's end, the record shows one, or the
+//!   list shows the session idle, without a process, or not at all); since
+//!   then [`Pace::doubt`] has passed, on this watcher's own clock; the wake
+//!   that carried it, if one did, is not still under way; and a read of the
+//!   whole record, from its start, does not show it. A message that was
+//!   already gone when this watcher first looked needs no turn's end: the
+//!   app was not there to see one. A record that cannot be read at all for
+//!   the whole wait makes the message uncertain too. Nothing is ever sent
+//!   again from here.
+//! - **A record is read off the threads everything else runs on,** a
+//!   bounded part at a look. Each watcher reads every record to its end
+//!   once, for what the session did while nobody watched; after that, the
+//!   record of a session without a process is left alone until the session
+//!   runs again or a message leaves for it.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use serde_json::json;
 use sqlx::Row;
 use tokio::sync::broadcast;
 
 use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
+use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, Registry, Sight};
 use crate::native::runner::{list_caught_up, same_place};
+use crate::native::transcript::{self, Facts, Follow, InWhole, Look, Question, LOOK_BYTES};
 
 /// Something a look found changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +74,30 @@ pub enum What {
     /// What the list shows of its session: the state (as `runs.sight` now
     /// has it), what it waits for, or where it works.
     Sight(&'static str),
+    /// What its session last said, or what it asks.
+    Said,
+    /// A message that had left for its session: `accepted`, its record is
+    /// there; or `uncertain`, it was not there in time.
+    Message { tag: String, state: &'static str },
+}
+
+/// How long the watcher waits, and how much it reads at once.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// How long a message that has left may go without its record, once the
+    /// turn that could have carried it is over, before it is called
+    /// uncertain. Longer than the turn-end hook may run
+    /// ([`crate::native::hook::HOOK_TIMEOUT_SECS`]): the hook's own word
+    /// that it never printed a message comes first, and sends it back.
+    pub doubt: Duration,
+    /// How much of a session's record one look reads at most.
+    pub look_bytes: u64,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { doubt: Duration::from_secs(60), look_bytes: LOOK_BYTES }
+    }
 }
 
 /// A run as a look reads it, before it reads the list.
@@ -54,29 +109,114 @@ struct Watched {
     sight: String,
     waiting_for: Option<String>,
     worktree_path: Option<String>,
+    transcript_path: Option<String>,
+    last_line: Option<String>,
+    asking: Option<String>,
     set_going_at: Option<String>,
     checkout: Option<String>,
 }
 
+impl Watched {
+    fn change(&self, what: What) -> Change {
+        Change::Run { project: self.project.clone(), task: self.task, run: self.id, what }
+    }
+}
+
+/// The reading of one session's record, kept from look to look.
+struct Record {
+    session: String,
+    follow: Follow,
+    /// The session had no process when its record was last read as far as it
+    /// goes: nothing is added to it until the session runs again.
+    read_out: bool,
+}
+
+/// What this watcher has seen of a message that has left and has no record
+/// yet.
+struct Doubt {
+    /// The look that first found it gone. The first look of all finds what
+    /// was left open before this watcher began.
+    first: u64,
+    /// Since when the turn that could have carried it has been over.
+    over_since: Option<Instant>,
+    /// Since when its session's record could not be read.
+    unread_since: Option<Instant>,
+}
+
 /// What is kept from one look to the next.
-#[derive(Default)]
 struct Kept {
+    /// How many looks there have been, this one included.
+    looks: u64,
     /// Whether the last look could read the list. `None` before the first.
     list_readable: Option<bool>,
+    /// The turn ends the hook reports.
+    turn_ends: broadcast::Receiver<TurnEnded>,
+    /// By run.
+    records: HashMap<i64, Record>,
+    /// By a message's tag and which offer of it has left.
+    doubts: HashMap<(String, i64), Doubt>,
+}
+
+/// One run at one look: what a message of it is held against.
+struct Seen<'a> {
+    run: &'a Watched,
+    session: &'a str,
+    look_no: u64,
+    look: &'a Look,
+    record: &'a Record,
+    /// What the list showed of the session at this look, if it said.
+    sight: Option<&'a Sight>,
+    /// The hook reported a turn's end of the session since the last look.
+    turn_ended: bool,
+    /// Where the hook last said the record is.
+    hint: Option<PathBuf>,
 }
 
 pub struct Watcher {
     db: NativeDb,
     claude: Arc<dyn ClaudeCli>,
+    follow_ups: FollowUps,
+    /// Where Claude Code keeps sessions' records.
+    projects_dir: PathBuf,
+    pace: Pace,
     changes: broadcast::Sender<Change>,
     /// Held for the whole of a look: looks do not overlap.
     kept: tokio::sync::Mutex<Kept>,
 }
 
+/// The runs whose turn ends were heard since the last look.
+fn heard(turn_ends: &mut broadcast::Receiver<TurnEnded>) -> HashSet<i64> {
+    let mut ended = HashSet::new();
+    loop {
+        match turn_ends.try_recv() {
+            Ok(TurnEnded { run_id }) => {
+                ended.insert(run_id);
+            }
+            // Some were missed. Which is not known, and nothing is made of them.
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return ended,
+        }
+    }
+}
+
+/// What a session asks, as it is stored on its run.
+fn asking(question: &Question) -> String {
+    let asked: Vec<_> = question.asked.iter().map(|one| json!({"question": one.question, "options": one.options})).collect();
+    json!({"at": question.at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)), "asked": asked}).to_string()
+}
+
 impl Watcher {
-    pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>) -> Self {
+    /// `projects_dir` is where Claude Code keeps sessions' records
+    /// ([`transcript::projects_dir`]).
+    pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
-        Self { db, claude, changes, kept: Default::default() }
+        let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
+        Self { db, claude, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept) }
+    }
+
+    pub fn with_pace(mut self, pace: Pace) -> Self {
+        self.pace = pace;
+        self
     }
 
     /// Every change, as it is found.
@@ -84,37 +224,27 @@ impl Watcher {
         self.changes.subscribe()
     }
 
-    /// One look: what the list shows of every run that has not ended, written
-    /// down where it differs from what was last seen. Returns what changed.
+    /// One look: what the list and the records show of every run that has
+    /// not ended, written down where it differs from what was last seen.
+    /// Returns what changed.
     pub async fn tick(&self) -> Result<Vec<Change>> {
         let mut kept = self.kept.lock().await;
+        let kept = &mut *kept;
+        kept.looks += 1;
         let mut changes = Vec::new();
+        // The turn ends heard since the last look are taken before anything
+        // is read: one that was reported before a message left is thus heard
+        // no later than the look that first finds the message gone.
+        let ended = heard(&mut kept.turn_ends);
         // The runs first, then the list: see the module's words on the order.
         let runs = self.runs().await?;
         if runs.is_empty() {
+            kept.records.clear();
+            kept.doubts.clear();
             return Ok(changes);
         }
-        let listed = registry::read(&self.claude.agents().await);
-        let readable = listed.is_some();
-        if readable != kept.list_readable.unwrap_or(true) {
-            self.say(&mut changes, Change::List { readable });
-        }
-        kept.list_readable = Some(readable);
-        let Some(listed) = listed else {
-            return Ok(changes);
-        };
-        let mut seen = Vec::new();
-        for run in &runs {
-            if self.see(run, &listed, &mut changes).await? {
-                seen.push(run.id);
-            }
-        }
-        // One statement for all of them: when the list last said something of each.
-        sqlx::query("UPDATE runs SET last_seen_at = ? WHERE ended_at IS NULL AND id IN (SELECT value FROM json_each(?))")
-            .bind(now())
-            .bind(serde_json::to_string(&seen)?)
-            .execute(self.db.pool())
-            .await?;
+        let seen = self.see_all(kept, &runs, &mut changes).await?;
+        self.read_records(kept, &runs, &seen, &ended, &mut changes).await?;
         Ok(changes)
     }
 
@@ -129,7 +259,7 @@ impl Watcher {
     /// Every run that has not ended, as it is now.
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
-            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.waiting_for, r.worktree_path, r.set_going_at, p.checkout_path
+            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -145,6 +275,9 @@ impl Watcher {
                 sight: row.try_get("sight")?,
                 waiting_for: row.try_get("waiting_for")?,
                 worktree_path: row.try_get("worktree_path")?,
+                transcript_path: row.try_get("transcript_path")?,
+                last_line: row.try_get("last_line")?,
+                asking: row.try_get("asking")?,
                 set_going_at: row.try_get("set_going_at")?,
                 checkout: row.try_get("checkout_path")?,
             });
@@ -152,16 +285,44 @@ impl Watcher {
         Ok(runs)
     }
 
+    /// The list, read once for all runs: what it shows of each is written
+    /// down where that changed. Returns what it showed of every run it said
+    /// something certain of.
+    async fn see_all(&self, kept: &mut Kept, runs: &[Watched], changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
+        let listed = registry::read(&self.claude.agents().await);
+        let readable = listed.is_some();
+        if readable != kept.list_readable.unwrap_or(true) {
+            self.say(changes, Change::List { readable });
+        }
+        kept.list_readable = Some(readable);
+        let mut seen = HashMap::new();
+        let Some(listed) = listed else {
+            return Ok(seen);
+        };
+        for run in runs {
+            if let Some(sight) = self.see(run, &listed, changes).await? {
+                seen.insert(run.id, sight);
+            }
+        }
+        // One statement for all of them: when the list last said something of each.
+        sqlx::query("UPDATE runs SET last_seen_at = ? WHERE ended_at IS NULL AND id IN (SELECT value FROM json_each(?))")
+            .bind(now())
+            .bind(serde_json::to_string(&seen.keys().collect::<Vec<_>>())?)
+            .execute(self.db.pool())
+            .await?;
+        Ok(seen)
+    }
+
     /// Write down what `listed` shows of one run's session, where that is
-    /// not what the run has. Returns whether the list said anything of it.
-    async fn see(&self, run: &Watched, listed: &Registry, changes: &mut Vec<Change>) -> Result<bool> {
+    /// not what the run has. Returns what it shows, if it says.
+    async fn see(&self, run: &Watched, listed: &Registry, changes: &mut Vec<Change>) -> Result<Option<Sight>> {
         let Some(session) = run.session.as_deref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let sight = registry::sight(Some(listed), session);
         if sight == Sight::Unknown {
             // The list does not say. What was last seen stands.
-            return Ok(false);
+            return Ok(None);
         }
         if sight.is_alive() {
             if let Some(read) = &run.set_going_at {
@@ -171,7 +332,7 @@ impl Watcher {
         let waiting_for = sight.waiting_for().map(str::to_string);
         let place = place(registry::row_of(listed, session), run);
         if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path {
-            return Ok(true);
+            return Ok(Some(sight));
         }
         // A run that ended since it was read keeps what was last seen of it.
         let written = sqlx::query("UPDATE runs SET sight = ?, waiting_for = ?, worktree_path = ? WHERE id = ? AND ended_at IS NULL")
@@ -182,9 +343,187 @@ impl Watcher {
             .execute(self.db.pool())
             .await?;
         if written.rows_affected() == 1 {
-            self.say(changes, Change::Run { project: run.project.clone(), task: run.task, run: run.id, what: What::Sight(sight.as_str()) });
+            self.say(changes, run.change(What::Sight(sight.as_str())));
         }
-        Ok(true)
+        Ok(Some(sight))
+    }
+
+    /// The sessions' own records: what each last said and asks, and what
+    /// became of each message that has left for it.
+    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, ended: &HashSet<i64>, changes: &mut Vec<Change>) -> Result<()> {
+        let awaiting = self.follow_ups.awaiting_receipt().await?;
+        // The wakes that are under way right now, by the message each carries.
+        let under_way: HashSet<String> = sqlx::query_scalar::<_, Option<String>>("SELECT json_extract(payload, '$.tag') FROM ops WHERE kind = 'resume' AND state = 'running'")
+            .fetch_all(self.db.pool())
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        for run in runs {
+            let Some(session) = run.session.as_deref() else {
+                continue;
+            };
+            let mine: Vec<&Stored> = awaiting.iter().filter(|message| message.run_id == run.id).collect();
+            let gone_out = mine.iter().any(|message| message.state == "claimed");
+            // A session with no process adds nothing to its record. What the
+            // list showed at this look says whether it has one; where the
+            // list did not say, what it last showed does.
+            let shown: &str = match seen.get(&run.id) {
+                Some(sight) => sight.as_str(),
+                None => run.sight.as_str(),
+            };
+            let quiet = matches!(shown, "no_process" | "gone");
+            let known = kept.records.remove(&run.id).filter(|record| record.session == session);
+            if quiet && !gone_out && known.as_ref().is_some_and(|record| record.read_out) {
+                // Read as far as it goes since its session stopped: there is
+                // nothing new in it.
+                kept.records.extend(known.map(|record| (run.id, record)));
+                continue;
+            }
+            let mut record = known.unwrap_or_else(|| Record { session: session.to_string(), follow: Follow::new(session), read_out: false });
+            let hint = run.transcript_path.as_deref().map(PathBuf::from);
+            let (dir, at, bytes) = (self.projects_dir.clone(), hint.clone(), self.pace.look_bytes);
+            // A file is read off the threads everything else here runs on.
+            let read = tokio::task::spawn_blocking(move || {
+                let look = record.follow.look_up_to(&dir, at.as_deref(), bytes);
+                (record, look)
+            })
+            .await;
+            let (mut record, look) = match read {
+                Ok(read) => read,
+                Err(failed) => {
+                    // The reading is begun anew at the next look.
+                    tracing::warn!(run = run.id, "reading a session's record did not end: {failed}");
+                    continue;
+                }
+            };
+            record.read_out = quiet && !matches!(look, Look::Read { caught_up: false });
+            let at = Seen { run, session, look_no: kept.looks, look: &look, record: &record, sight: seen.get(&run.id), turn_ended: ended.contains(&run.id), hint };
+            let done = self.read_one(&mut kept.doubts, &at, &mine, &under_way, changes).await;
+            kept.records.insert(run.id, record);
+            done?;
+        }
+        // What is kept is of runs that have not ended, and of messages that
+        // are still out.
+        kept.records.retain(|run, _| runs.iter().any(|live| live.id == *run));
+        kept.doubts.retain(|(tag, offer), _| awaiting.iter().any(|message| message.state == "claimed" && message.tag == *tag && message.offers == *offer));
+        Ok(())
+    }
+
+    /// One run's record at one look.
+    async fn read_one(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, mine: &[&Stored], under_way: &HashSet<String>, changes: &mut Vec<Change>) -> Result<()> {
+        if matches!(at.look, Look::Read { caught_up: true }) {
+            // Only a record read to its end says what was said LAST.
+            self.said(at.run, at.record.follow.facts(), changes).await?;
+        }
+        for message in mine {
+            self.settle(doubts, at, message, under_way.contains(&message.tag), changes).await?;
+        }
+        Ok(())
+    }
+
+    /// Write down what the session last said and what it asks, where that
+    /// is not what its run has.
+    async fn said(&self, run: &Watched, facts: &Facts, changes: &mut Vec<Change>) -> Result<()> {
+        let (last, asks) = (facts.last_said(), facts.pending_question().map(asking));
+        if last == run.last_line.as_deref() && asks == run.asking {
+            return Ok(());
+        }
+        let written = sqlx::query("UPDATE runs SET last_line = ?, asking = ? WHERE id = ? AND ended_at IS NULL").bind(last).bind(&asks).bind(run.id).execute(self.db.pool()).await?;
+        if written.rows_affected() == 1 {
+            self.say(changes, run.change(What::Said));
+        }
+        Ok(())
+    }
+
+    /// Hold one message that has left against its session's record: see the
+    /// module's words on when a record's silence is believed.
+    async fn settle(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, message: &Stored, wake_under_way: bool, changes: &mut Vec<Change>) -> Result<()> {
+        let (Some(route), Some(claimed_at)) = (message.route.as_deref().and_then(Route::of), message.claimed_at.as_deref()) else {
+            return Ok(());
+        };
+        let key = (message.tag.clone(), message.offers);
+        let facts = at.record.follow.facts();
+        if matches!(at.look, Look::Read { .. }) && facts.receipt(&message.tag, route, claimed_at) {
+            doubts.remove(&key);
+            return self.accepted(at.run, message, changes).await;
+        }
+        if message.state != "claimed" {
+            // Uncertain already: only its record changes that.
+            return Ok(());
+        }
+        let doubt = doubts.entry(key.clone()).or_insert(Doubt { first: at.look_no, over_since: None, unread_since: None });
+        if route == Route::Resume && wake_under_way {
+            // Its wake has not answered yet, and may still send it back.
+            return Ok(());
+        }
+        // A message that was gone before this watcher's first look was left
+        // open by whoever was here before.
+        let (from_before, first_sight) = (doubt.first == 1, doubt.first == at.look_no);
+        if first_sight && !from_before {
+            // Whatever this look saw, it may have seen before the message
+            // left: a turn's end that the hook reports is reported before
+            // the message is taken.
+            return Ok(());
+        }
+        let now = Instant::now();
+        match at.look {
+            Look::Read { .. } => doubt.unread_since = None,
+            Look::Missing | Look::Unreadable(_) => {
+                doubt.unread_since.get_or_insert(now);
+            }
+        }
+        let over = from_before || at.turn_ended || matches!(at.sight, Some(Sight::Idle | Sight::NoProcess | Sight::Gone)) || facts.turn_end_after(claimed_at).is_some();
+        if over {
+            doubt.over_since.get_or_insert(now);
+        }
+        let waited = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() >= self.pace.doubt);
+        let (unread, silent) = (waited(doubt.unread_since), waited(doubt.over_since) && matches!(at.look, Look::Read { caught_up: true }));
+        if unread {
+            doubts.remove(&key);
+            return self.uncertain(at.run, message, changes).await;
+        }
+        if !silent {
+            return Ok(());
+        }
+        // The reading went on from where it stood. That the message is not
+        // there is concluded only from the whole record, read from its start.
+        let hint = at.hint.clone().or_else(|| at.record.follow.path().map(Path::to_path_buf));
+        let (dir, session, tag, claimed) = (self.projects_dir.clone(), at.session.to_string(), message.tag.clone(), claimed_at.to_string());
+        let whole = tokio::task::spawn_blocking(move || transcript::receipt_in_whole_file(&dir, &session, hint.as_deref(), &tag, route, &claimed)).await;
+        match whole {
+            Ok(InWhole::Found) => {
+                doubts.remove(&key);
+                self.accepted(at.run, message, changes).await
+            }
+            Ok(InWhole::Absent) => {
+                doubts.remove(&key);
+                self.uncertain(at.run, message, changes).await
+            }
+            Ok(InWhole::Missing | InWhole::Unreadable(_)) | Err(_) => {
+                // Not read: that has its own wait.
+                if let Some(doubt) = doubts.get_mut(&key) {
+                    doubt.unread_since.get_or_insert(now);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The session's record shows the message.
+    async fn accepted(&self, run: &Watched, message: &Stored, changes: &mut Vec<Change>) -> Result<()> {
+        if self.follow_ups.accept(&message.tag).await? {
+            self.say(changes, run.change(What::Message { tag: message.tag.clone(), state: "accepted" }));
+        }
+        Ok(())
+    }
+
+    /// The offer that was watched has no record in time.
+    async fn uncertain(&self, run: &Watched, message: &Stored, changes: &mut Vec<Change>) -> Result<()> {
+        if self.follow_ups.mark_uncertain(&message.tag, message.offers).await? {
+            self.say(changes, run.change(What::Message { tag: message.tag.clone(), state: "uncertain" }));
+        }
+        Ok(())
     }
 }
 
@@ -211,12 +550,22 @@ fn place(row: Option<&AgentRow>, run: &Watched) -> Option<String> {
 mod tests {
     use super::*;
     use crate::native::claude_cli::{CliReply, Ran};
+    use crate::native::hook::{block_reason, FollowUp, Sender, TurnEnd, PROTOCOL};
+    use crate::native::transcript::recorded::{ask_row, feedback_row, prompt_row, result_row, said_row, turn_end_row};
     use futures::future::BoxFuture;
-    use serde_json::{json, Value};
+    use serde_json::Value;
+    use std::io::{Seek, SeekFrom, Write};
     use std::sync::Mutex;
 
     const SESSIONS: [&str; 2] = ["2db186c2-7d3d-43d9-9ecd-d75125f27323", "56898fcb-79be-4d7b-a1b3-0aa0273a2fab"];
     const CHECKOUT: &str = "/x/native/pilot/checkout";
+    /// Before any message of these tests left, and after.
+    const EARLIER: &str = "2020-01-01T00:00:00.000Z";
+    const LATER: &str = "2099-01-01T00:00:00.000Z";
+    const HOUR: Duration = Duration::from_secs(3600);
+    const TEXT: &str = "Also add a test for the empty file.";
+    /// No wait at all: what was seen decides alone.
+    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES };
 
     /// A stand-in for `claude` that has only a list: the rows the test set,
     /// or nothing that can be read.
@@ -278,12 +627,20 @@ mod tests {
     struct World {
         db: NativeDb,
         list: Arc<Listing>,
+        follow_ups: FollowUps,
+        /// Where the stand-in sessions' records are.
+        projects: tempfile::TempDir,
         watcher: Watcher,
     }
 
     impl World {
-        /// The project `pilot` and its task 1, whose run 1 has the session `SESSIONS[0]`.
+        /// The project `pilot` and its task 1, whose run 1 has the session
+        /// `SESSIONS[0]`; and a watcher that waits for nothing.
         async fn new() -> Self {
+            Self::pacing(AT_ONCE).await
+        }
+
+        async fn pacing(pace: Pace) -> Self {
             let db = NativeDb::memory().await.unwrap();
             sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/x/user/pilot', ?, 'git@example.invalid:pilot.git', 'then')")
                 .bind(CHECKOUT)
@@ -291,10 +648,54 @@ mod tests {
                 .await
                 .unwrap();
             let list = Arc::new(Listing::default());
-            let watcher = Watcher::new(db.clone(), list.clone());
-            let world = Self { db, list, watcher };
+            let follow_ups = FollowUps::new(db.clone());
+            let projects = tempfile::tempdir().unwrap();
+            let watcher = Watcher::new(db.clone(), list.clone(), follow_ups.clone(), projects.path().to_path_buf()).with_pace(pace);
+            let world = Self { db, list, follow_ups, projects, watcher };
             world.a_run(1, Some(SESSIONS[0])).await;
             world
+        }
+
+        /// A watcher that begins now, over the same database, list and
+        /// records: the app was started again.
+        fn begun_again(&self, pace: Pace) -> Watcher {
+            Watcher::new(self.db.clone(), self.list.clone(), self.follow_ups.clone(), self.projects.path().to_path_buf()).with_pace(pace)
+        }
+
+        fn record_of(&self, session: &str) -> PathBuf {
+            self.projects.path().join("-x-native-pilot-checkout").join(format!("{session}.jsonl"))
+        }
+
+        /// Add rows to a session's record.
+        fn writes(&self, session: &str, rows: &[String]) {
+            let path = self.record_of(session);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            for row in rows {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
+
+        /// A message for run 1 that has left by `route`. Returns its tag.
+        async fn gone_out(&self, route: Route) -> String {
+            let tag = self.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+            assert_eq!(self.follow_ups.claim(1, route).await.unwrap().unwrap().follow_up.tag, tag);
+            tag
+        }
+
+        async fn state_of(&self, tag: &str) -> String {
+            sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(tag).fetch_one(self.db.pool()).await.unwrap()
+        }
+
+        /// A wake of run 1 that carried `tag`, as the runner writes one down.
+        async fn a_wake(&self, tag: &str, state: &str) -> i64 {
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'resume', 'user', ?, ?, 'then')")
+                .bind(json!({"tag": tag, "offer": 1}).to_string())
+                .bind(state)
+                .execute(self.db.pool())
+                .await
+                .unwrap()
+                .last_insert_rowid()
         }
 
         /// Task `number` of the project, with a run of the same number.
@@ -330,6 +731,26 @@ mod tests {
     fn sight(run: i64, word: &'static str) -> Change {
         Change::Run { project: "pilot".into(), task: run, run, what: What::Sight(word) }
     }
+
+    fn said(run: i64) -> Change {
+        Change::Run { project: "pilot".into(), task: run, run, what: What::Said }
+    }
+
+    fn message(run: i64, tag: &str, state: &'static str) -> Change {
+        Change::Run { project: "pilot".into(), task: run, run, what: What::Message { tag: tag.into(), state } }
+    }
+
+    /// The words a message enters a session with, at a turn's end and with a wake alike.
+    fn reason(tag: &str) -> String {
+        block_reason(&FollowUp { tag: tag.into(), from: Sender::User, text: TEXT.into() })
+    }
+
+    /// The hook's question at the end of a turn of run 1's own session.
+    fn turn_end() -> TurnEnd {
+        TurnEnd { v: PROTOCOL, run: 1, session_id: SESSIONS[0].into(), stop_hook_active: false, transcript_path: None }
+    }
+
+    const FIRST_PROMPT: &str = "Create the file one.txt.";
 
     /// A session's row as the list shows it while it has a process.
     fn alive(session: &str, status: &str, cwd: &str) -> Value {
@@ -437,10 +858,10 @@ mod tests {
         assert_ne!(w.of_run(1, "last_seen_at").await.as_deref(), Some("when it was read"));
 
         // A watcher whose first look cannot read the list says so; one whose first look can says nothing of it.
-        let fresh = Watcher::new(w.db.clone(), w.list.clone());
+        let fresh = w.begun_again(AT_ONCE);
         assert_eq!(fresh.tick().await.unwrap(), []);
         w.list.cannot_be_read();
-        let fresh = Watcher::new(w.db.clone(), w.list.clone());
+        let fresh = w.begun_again(AT_ONCE);
         assert_eq!(fresh.tick().await.unwrap(), [Change::List { readable: false }]);
     }
 
@@ -536,5 +957,384 @@ mod tests {
         w.run("UPDATE runs SET set_going_at = 'not a time' WHERE id = 1").await;
         w.tick().await;
         assert_eq!(w.of_run(1, "set_going_at").await, None);
+    }
+
+    #[tokio::test]
+    async fn what_a_session_last_said_and_what_it_asks_are_kept_from_its_own_record() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), said_row(SESSIONS[0], EARLIER, "one.txt is written.")]);
+        assert_eq!(w.tick().await, [sight(1, "working"), said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("one.txt is written."));
+        assert_eq!(w.of_run(1, "asking").await, None);
+        assert_eq!(w.tick().await, [], "said once");
+        // It asks something.
+        w.writes(SESSIONS[0], &[ask_row(SESSIONS[0], EARLIER, "toolu_1", "Which name?", &["one", "two"])]);
+        assert_eq!(w.tick().await, [said(1)]);
+        let asking: Value = serde_json::from_str(&w.of_run(1, "asking").await.unwrap()).unwrap();
+        assert_eq!(asking, json!({"at": EARLIER, "asked": [{"question": "Which name?", "options": ["one", "two"]}]}));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("one.txt is written."));
+        assert_eq!(w.tick().await, []);
+        // It is answered, and goes on.
+        w.writes(SESSIONS[0], &[result_row(SESSIONS[0], EARLIER, "toolu_1", "two"), said_row(SESSIONS[0], EARLIER, "two it is.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "asking").await, None);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("two it is."));
+        // Rows of another session in the same file (a copy carries the original's) are not this session's words.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[1], EARLIER, "I am somebody else.")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("two it is."));
+        // A run that ended while its record was read keeps what it had.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Said after the run ended.")]);
+        *w.list.meanwhile.lock().unwrap() = Some((w.db.clone(), "UPDATE runs SET ended_at = 'now' WHERE id = 1"));
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("two it is."));
+    }
+
+    /// Another file under the session's name, in another project's folder, newer than any written here.
+    fn a_newer_file_elsewhere(w: &World, session: &str, rows: &[String]) {
+        let elsewhere = w.projects.path().join("-somewhere-else");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let path = elsewhere.join(format!("{session}.jsonl"));
+        std::fs::write(&path, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + HOUR).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_is_read_where_the_hook_last_said_it_is() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // Two files carry the session's name; a search would take the newer.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "From the file the hook named.")]);
+        a_newer_file_elsewhere(&w, SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "From a newer file.")]);
+        sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = 1").bind(w.record_of(SESSIONS[0]).to_str().unwrap()).execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "working"), said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("From the file the hook named."));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_taken_from_a_record_that_is_not_read_to_its_end() {
+        // One look reads a bounded part: here, one row. What a session said
+        // last in the part read so far is not what it said last.
+        let w = World::pacing(Pace { look_bytes: 10, ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "first"), said_row(SESSIONS[0], EARLIER, "second"), said_row(SESSIONS[0], EARLIER, "third")]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.of_run(1, "last_line").await, None);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "last_line").await, None);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("third"));
+
+        // A session without a process is read on, part by part, to its record's end.
+        let w = World::pacing(Pace { look_bytes: 10, ..AT_ONCE }).await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "first"), said_row(SESSIONS[0], EARLIER, "second"), said_row(SESSIONS[0], EARLIER, "third")]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("third"));
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_receipt_is_in_the_sessions_own_record_is_accepted() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // Sent at a turn's end: its receipt is the row Claude Code writes for the hook's reason.
+        let tag = w.gone_out(Route::TurnEnd).await;
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [sight(1, "working"), message(1, &tag, "accepted")]);
+        assert_eq!(w.state_of(&tag).await, "accepted");
+        assert_eq!(w.tick().await, []);
+
+        // Sent with a wake whose own answer was never had: the prompt's row
+        // is the receipt, and the wake is settled with it.
+        let tag = w.gone_out(Route::Resume).await;
+        let wake = w.a_wake(&tag, "unknown").await;
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+        let settled: String = sqlx::query_scalar("SELECT state FROM ops WHERE id = ?").bind(wake).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(settled, "succeeded");
+
+        // A record is a file: it is read, and its message accepted, with a list that cannot be read.
+        w.list.cannot_be_read();
+        let tag = w.gone_out(Route::TurnEnd).await;
+        w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [Change::List { readable: false }, message(1, &tag, "accepted")]);
+    }
+
+    #[tokio::test]
+    async fn words_without_the_receipts_shape_or_from_before_the_message_left_accept_nothing() {
+        let w = World::pacing(Pace { doubt: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let tag = w.gone_out(Route::TurnEnd).await;
+        w.writes(
+            SESSIONS[0],
+            &[
+                // The hook's row, from before the message left: a copy carries the original's earlier rows.
+                feedback_row(SESSIONS[0], EARLIER, &reason(&tag)),
+                // The right row, in another session's name.
+                feedback_row(SESSIONS[1], LATER, &reason(&tag)),
+                // The words as a prompt: the receipt of the other route.
+                prompt_row(SESSIONS[0], LATER, &reason(&tag)),
+            ],
+        );
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_called_uncertain_while_its_turn_may_still_carry_it() {
+        // No wait at all: only what was seen decides.
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // A turn of the session ended long before the message left.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), turn_end_row(SESSIONS[0], EARLIER)]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::TurnEnd).await;
+        // The session works on: its turn may carry the message, whatever its record shows so far.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // Its turn is over, and the record, read whole, does not show the message.
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle"), message(1, &tag, "uncertain")]);
+        assert_eq!(w.state_of(&tag).await, "uncertain");
+        assert_eq!(w.tick().await, []);
+    }
+
+    #[tokio::test]
+    async fn each_sign_that_a_turn_is_over_counts_when_it_is_seen_after_the_message_left() {
+        for sign in ["no process", "not listed", "the hook's report", "the record's own turn end"] {
+            let w = World::new().await;
+            w.list.shows(vec![working(SESSIONS[0])]);
+            w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+            assert_eq!(w.tick().await, [sight(1, "working")]);
+            let tag = w.gone_out(Route::TurnEnd).await;
+            assert_eq!(w.tick().await, [], "{sign}");
+            match sign {
+                "no process" => w.list.shows(vec![stopped(SESSIONS[0])]),
+                "not listed" => w.list.shows(vec![]),
+                // The hook asks again: a later turn has ended. Nothing waits, so nothing is taken.
+                "the hook's report" => assert_eq!(w.follow_ups.turn_end(&turn_end()).await.unwrap(), None),
+                _ => w.writes(SESSIONS[0], &[turn_end_row(SESSIONS[0], LATER)]),
+            }
+            assert_eq!(w.tick().await.last(), Some(&message(1, &tag, "uncertain")), "{sign}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_look_that_first_finds_a_message_gone_sees_is_not_about_its_turn() {
+        // The hook reports a turn's end and THEN takes the message: the
+        // report, and an idle session seen around it, are of the turn before.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        // As the hook's server does it.
+        assert_eq!(w.follow_ups.turn_end(&turn_end()).await.unwrap().unwrap().follow_up.tag, tag);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // The session goes on with the message; its record shows it a moment later.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_out_the_doubt_before_it_is_called_uncertain() {
+        let patient = Pace { doubt: HOUR, ..AT_ONCE };
+        let w = World::pacing(patient).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::TurnEnd).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // One that was left open before a watcher began waits as long.
+        let again = w.begun_again(patient);
+        for _ in 0..3 {
+            assert_eq!(again.tick().await.unwrap(), []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+    }
+
+    #[tokio::test]
+    async fn a_message_left_open_before_the_watcher_began_needs_no_turns_end() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        // The app went away with two messages gone out, and is back. The
+        // session is at work; nobody saw whether a turn ended meanwhile.
+        let lost = w.gone_out(Route::TurnEnd).await;
+        let arrived = w.gone_out(Route::Resume).await;
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], LATER, &reason(&arrived))]);
+        // The one in the record is accepted from it; the other is the user's to decide.
+        assert_eq!(w.tick().await, [sight(1, "working"), message(1, &lost, "uncertain"), message(1, &arrived, "accepted")]);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_for_the_whole_wait_makes_its_message_uncertain() {
+        // No record at all, and a session at work: no turn's end is seen.
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+
+        // Not before the wait is over.
+        let w = World::pacing(Pace { doubt: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::Resume).await;
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+
+        // And a record that was missing for a moment and is read again starts no such wait.
+        let w = World::pacing(Pace { doubt: Duration::from_millis(150), ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [], "missing: the wait begins");
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [], "read: the wait is off");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_is_under_way_settles_its_own_message_first() {
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        let tag = w.gone_out(Route::Resume).await;
+        let wake = w.a_wake(&tag, "running").await;
+        // The list shows no process, look after look. The wake's command has
+        // not answered yet, and may still send its message back.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // It has answered, and what became of it is not known.
+        sqlx::query("UPDATE ops SET state = 'unknown' WHERE id = ?").bind(wake).execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_the_reading_passed_over_is_found_by_the_whole_read() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        let tag = w.gone_out(Route::Resume).await;
+        // The record: a first row, then the wake's prompt with one character
+        // of its mark spoiled, then more than the stretch a look checks again.
+        let receipt = prompt_row(SESSIONS[0], LATER, &reason(&tag));
+        let spoiled = receipt.replacen("[follow-up ", "(follow-up ", 1);
+        assert_eq!((spoiled.len(), spoiled == receipt), (receipt.len(), false));
+        let filler: Vec<String> = (0..400).map(|n| said_row(SESSIONS[0], EARLIER, &format!("{n} {}", "x".repeat(1000)))).collect();
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), spoiled]);
+        w.writes(SESSIONS[0], &filler);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // The character is put right in place: the same file, as long as it
+        // was, its beginning and its end unchanged.
+        let path = w.record_of(SESSIONS[0]);
+        let at = std::fs::read_to_string(&path).unwrap().find("(follow-up ").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(b"[").unwrap();
+        drop(file);
+        // A newer file under the session's name appears elsewhere. The whole
+        // read is of the record that was being read, not of whatever a
+        // search finds now.
+        a_newer_file_elsewhere(&w, SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        // The reading goes on from where it stood, and finds nothing new.
+        // The read of the whole record finds the row.
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_message_whose_record_shows_later_is_accepted() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.gone_out(Route::TurnEnd).await;
+        assert_eq!(w.tick().await, []);
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle"), message(1, &tag, "uncertain")]);
+        // Its row is written after all.
+        w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+        assert_eq!(w.state_of(&tag).await, "accepted");
+    }
+
+    #[tokio::test]
+    async fn a_message_offered_a_second_time_is_watched_anew() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        let first = w.follow_ups.claim(1, Route::TurnEnd).await.unwrap().unwrap();
+        assert_eq!(w.tick().await, []);
+        // The hook says it never began to write it: it waits again, and leaves again.
+        assert_eq!(w.follow_ups.not_delivered(&tag, first.offer).await.unwrap().as_deref(), Some("queued"));
+        assert_eq!(w.follow_ups.claim(1, Route::TurnEnd).await.unwrap().unwrap().offer, 2);
+        // The look that first finds the second offer gone makes nothing of the idle session it sees.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_sleeps_is_read_to_its_end_once_and_then_left_until_it_runs() {
+        let w = World::new().await;
+        w.run("UPDATE runs SET sight = 'no_process' WHERE id = 1").await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done while the app was away.")]);
+        // Asleep when the watcher began: its record is read once, for what the session did meanwhile.
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done while the app was away."));
+        // Then it is left alone. (Nothing writes to the record of a session
+        // with no process; a row is added here to see that it is not read.)
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Not read.")]);
+        assert_eq!(w.tick().await, []);
+        // The same when the list cannot say: what was last seen of the session decides.
+        w.list.cannot_be_read();
+        assert_eq!(w.tick().await, [Change::List { readable: false }]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done while the app was away."));
+        // It runs: read.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [Change::List { readable: true }, sight(1, "working"), said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Not read."));
+        // It sleeps: read once more, to its end, for what it wrote last.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done.")]);
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "no_process"), said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done."));
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Not read either.")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done."));
+        // A message that has left for it has its record read again.
+        w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Not read either."));
     }
 }
