@@ -578,6 +578,7 @@ mod tests {
         let came = handle.shut_down(short).await.expect("the ending says its word at its deadline");
         assert!(matches!(&came, Ended::Incomplete(why) if why.contains("command")), "{came:?}");
         assert!(began.elapsed() < Duration::from_secs(1), "the ending took {:?}", began.elapsed());
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!((ended.load(Ordering::SeqCst), handle.standing()), (0, Standing::Closed(came.clone())), "an area with a command in it was ended");
         drop(admitted);
         eventually("the area is ended once the command has let go", || ended.load(Ordering::SeqCst) == 1).await;
@@ -666,6 +667,25 @@ mod tests {
         let (handle, ended) = up(Stand { takes: Duration::from_millis(20), ..Stand::default() }).await;
         let (a, b) = in_time("two askings at once", async { tokio::join!(handle.shut_down(Duration::from_secs(2)), handle.shut_down(Duration::from_secs(2))) }).await;
         assert_eq!((a, b, ended.load(Ordering::SeqCst)), (Ok(clean()), Ok(clean()), 1), "the area was ended twice, or its two askers were told different things");
+    }
+
+    /// A caller whose own time runs out before the ending has said its word
+    /// is told exactly that. It is not handed a word the ending never said,
+    /// and the ending goes on for whoever asks later.
+    #[tokio::test]
+    async fn a_caller_whose_own_time_runs_out_is_told_so() {
+        let (handle, ended) = up(Stand::default()).await;
+        let admitted = handle.admit().expect("the area is up");
+        let first = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.shut_down(Duration::from_secs(2)).await }
+        });
+        eventually("the ending has begun", || handle.standing() != Standing::Ready).await;
+        assert_eq!(handle.shut_down(Duration::from_millis(10)).await, Err(NoWordYet));
+        assert_eq!((handle.standing(), ended.load(Ordering::SeqCst)), (Standing::Closing, 0), "a caller that gave up changed the ending");
+        drop(admitted);
+        assert_eq!(in_time("the ending", first).await.unwrap(), Ok(clean()));
+        assert_eq!(handle.shut_down(Duration::from_millis(10)).await, Ok(clean()));
     }
 
     /// Nothing is started once the app is closing.
