@@ -1026,6 +1026,11 @@ mod tests {
         let opened = area.view_open(task, None).await.unwrap().expect("the task's view opens");
         let pid_file = native_dir(&w.local()).join("checkouts/pid");
         eventually("the client is there", || pid_file.is_file()).await;
+        // Closing it is asked of the views: another view's number changes nothing, and its own
+        // finds a client that will not leave.
+        assert_eq!(area.view_close(task, opened.view + 7).await.ok(), Some(false));
+        let not_closed = area.view_close(task, opened.view).await.expect_err("a view whose client had not ended was called closed");
+        assert!(format!("{not_closed:#}").contains("has not ended"), "{not_closed:#}");
 
         let removed = area.remove(task, Actor::User, None).await.unwrap();
         assert_eq!((removed.state, removed.code), (State::Succeeded, "removed"), "{removed:?}");
@@ -1035,8 +1040,6 @@ mod tests {
         assert!(again.left_over.as_deref().is_some_and(|left| left.contains("has not ended")), "the client that is still there was not named: {again:?}");
         assert_eq!(w.list.launched().len(), 2);
 
-        // Closing a view that is no longer the task's own changes nothing.
-        assert!(matches!(area.view_close(task, opened.view + 7).await, Ok(false) | Err(_)));
         let left = area.end(soon()).await.expect("the area ends");
         assert!(left.iter().any(|note| note.contains(&format!("run {}", opened.run))), "the client that was left running was not named: {left:?}");
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
