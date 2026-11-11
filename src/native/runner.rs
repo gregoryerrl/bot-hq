@@ -669,6 +669,23 @@ impl Runner {
         Ok(open > 0)
     }
 
+    /// What became of an opening is not known: its client is gone, or could
+    /// not be given its terminal, and the list has not shown the session
+    /// running since the opening began. Written only over an opening that is
+    /// still written down as under way, in the one statement that looks:
+    /// the watcher's looks wait for no lock, and one of them may have
+    /// settled the opening a moment ago ([`list_caught_up`]). What is
+    /// settled stays settled. `false` when nothing was written.
+    async fn attach_not_known(&self, op: i64, text: &str) -> Result<bool> {
+        let written = sqlx::query("UPDATE ops SET state = 'unknown', outcome = ?, finished_at = ? WHERE id = ? AND kind = 'attach' AND state = 'running'")
+            .bind(format!("outcome_unknown: {text}"))
+            .bind(now())
+            .bind(op)
+            .execute(self.db.pool())
+            .await?;
+        Ok(written.rows_affected() == 1)
+    }
+
     /// Whether a removal of the run's session was begun and is not settled.
     async fn removal_unsettled(&self, run: i64) -> Result<bool> {
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'remove' AND state IN ('running', 'unknown')").bind(run).fetch_one(self.db.pool()).await?;
@@ -1608,7 +1625,14 @@ impl Runner {
                     "the terminal could not be made ({failed:#}). Whether its client ran first, and woke the session, is not known. \
                      The session is not woken a second time, and keeps its place in the project, until it is seen running or you give this up"
                 );
-                Ok(Err(self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await?))
+                if self.attach_not_known(op, &text).await? {
+                    return Ok(Err(Report { op: Some(op), run: Some(run.id), state: State::Unknown, code: "outcome_unknown", text }));
+                }
+                // A look saw the session running while the terminal was
+                // being made, and settled the opening. That stands; only
+                // the terminal failed.
+                let text = format!("the terminal could not be made ({failed:#}). The session was seen running meanwhile, so nothing of this opening is left open");
+                Ok(Err(Report { op: Some(op), run: Some(run.id), state: State::Failed, code: "view_failed", text }))
             }
         }
     }
@@ -1743,6 +1767,20 @@ impl Runner {
                     // Its message in the session's record does: see `wake_not_known`.
                     let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
                     self.wake_not_known(op, run.id, text.to_string()).await?
+                }
+                ("attach", Some(run)) => {
+                    // Its client was this app's own, and went with the app.
+                    // Whether it woke the session is told by the list, when
+                    // that shows the session running; never by this look.
+                    // And a look may have settled it since it was read here.
+                    let text = "the app went away while this opening was under way: whether its client woke the session is not known. \
+                                The session is not woken a second time, and keeps its place in the project, until it is seen running or you give this up";
+                    self.attach_not_known(op, text).await?;
+                    let state: String = sqlx::query_scalar("SELECT state FROM ops WHERE id = ?").bind(op).fetch_one(self.db.pool()).await?;
+                    match state.as_str() {
+                        "succeeded" => Report { op: Some(op), run: Some(run.id), state: State::Succeeded, code: "opened", text: "the list has shown the session running".into() },
+                        _ => Report { op: Some(op), run: Some(run.id), state: State::Unknown, code: "outcome_unknown", text: text.into() },
+                    }
                 }
                 (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
             };
@@ -4315,6 +4353,7 @@ mod tests {
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
         let settled = again.reconcile().await.unwrap();
         assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        assert_eq!(w.ops().await[1], "attach user unknown outcome_unknown", "an opening the app went away under is still written down as under way");
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
     }
@@ -4354,6 +4393,33 @@ mod tests {
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
         assert_eq!(w.ops().await[1], "attach user succeeded opened");
+    }
+
+    /// Finding c208b553. While a client's terminal is being made, a look may
+    /// see the session running and settle the opening. A terminal that then
+    /// fails does not take that back: the opening stays settled, and only
+    /// the terminal is said to have failed. Nothing is left that would keep
+    /// the session from being woken once it has stopped.
+    #[tokio::test]
+    async fn a_terminal_that_fails_after_its_opening_was_settled_leaves_it_settled() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let settled_then_fails = |_, _, _| async {
+            // The client wakes the session, and a look that read the run after the opening began
+            // sees it running, as the watcher's does.
+            w.show(SESSIONS[0], Shown::Working);
+            let read = w.runner.live_run(w.task).await.unwrap().unwrap();
+            w.runner.caught_up(&read).await.unwrap();
+            Err::<&'static str, _>(anyhow::anyhow!("its output could not be read"))
+        };
+        let report = w.runner.open_view(w.task, |_| async { None }, settled_then_fails).await.unwrap().expect_err("opened");
+        assert_eq!(word(&report), (State::Failed, "view_failed"), "{report:?}");
+        assert!(report.text.contains("its output could not be read"), "{}", report.text);
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user succeeded opened"), "a terminal's failure took back what a look had settled");
+        // Later it has stopped: a waiting message wakes it, as usual.
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "an opening that was settled kept a message from waking the session: {report:?}");
     }
 
     /// Finding 4b52cf2d. While a client that may wake the session is being
