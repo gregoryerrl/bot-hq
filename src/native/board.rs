@@ -1,0 +1,568 @@
+//! What the planner's screens read: the projects, one project's tasks as
+//! they stand, and one task with its runs, its messages and what was begun
+//! for it.
+//!
+//! Each is read from the area's database in one read of its own, so that a
+//! screen never shows two moments at once. Nothing here changes anything,
+//! and nothing here asks Claude Code: what a session is doing is what the
+//! watcher last wrote down, with the time it was seen.
+//!
+//! The words kept in the database are passed on as they are (`sight`, a
+//! task's `status`, a message's `state`, an operation's `kind` and `state`):
+//! what each is called on a screen is the screen's own business.
+
+use anyhow::Result;
+use serde::Serialize;
+use specta::Type;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
+
+use crate::native::db::NativeDb;
+
+/// The most operations of one task that are passed on with it: the newest.
+/// Every one that is not settled is on the task itself, whatever its age.
+pub const OPS_SHOWN: i64 = 100;
+
+/// A project that is enabled for native tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ProjectView {
+    pub project: String,
+    pub user_repo: String,
+    pub checkout_path: String,
+    pub remote_url: String,
+    /// What its tasks are told about git. `null`: nothing.
+    pub git_rule: Option<String>,
+    pub max_running: i64,
+    pub tasks: i64,
+    /// How many of its tasks have a run that is not over.
+    pub running: i64,
+}
+
+/// Something that was begun for a task and is not settled: under way
+/// (`running`), or with an outcome that is not known (`unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct UnsettledView {
+    pub op: i64,
+    /// `start`, `resume`, `deliver_now`, `stop`, `remove`, `release` or `attach`.
+    pub kind: String,
+    pub state: String,
+    /// The run it was begun for, once it has one.
+    pub run: Option<i64>,
+    pub started_at: Option<String>,
+}
+
+/// One task of a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct TaskView {
+    pub id: i64,
+    pub number: i64,
+    pub title: String,
+    pub file_path: String,
+    /// `idea`, `agreed`, `running`, `done` or `dropped`: somebody's word about
+    /// the task, never what its session is doing.
+    pub status: String,
+    pub status_by: Option<String>,
+    pub status_at: Option<String>,
+    pub hold: bool,
+    /// What is wrong with the task's file, when something is.
+    pub problem: Option<String>,
+    /// Messages of any run of the task, also of one that is over, that left
+    /// and were never seen to arrive: the user's to send again or to drop.
+    pub undecided: i64,
+    /// What was begun for the task and is not settled, oldest first.
+    pub unsettled: Vec<UnsettledView>,
+    /// Its run that is not over, when it has one.
+    pub run: Option<RunView>,
+}
+
+/// A run of a task: its session, as bot-hq last saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RunView {
+    pub id: i64,
+    pub name: String,
+    pub session: Option<String>,
+    pub short: Option<String>,
+    /// `working`, `idle`, `waiting`, `no_process`, `gone` or `unknown`: what
+    /// Claude Code's list showed of the session when it was last read.
+    pub sight: String,
+    pub waiting_for: Option<String>,
+    pub last_seen_at: Option<String>,
+    /// Whether the session is open in a task view.
+    pub attached: bool,
+    /// The end of what the session last said.
+    pub last_line: Option<String>,
+    /// What the session asks its user, as it was read from its record (JSON).
+    pub asking: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub base_commit: Option<String>,
+    /// Messages that wait to go.
+    pub waiting: i64,
+    /// Why the first of them has not gone. Only while one waits.
+    pub waits_because: Option<String>,
+    /// Messages that have left and may yet be seen to arrive.
+    pub on_their_way: i64,
+    /// Messages that left and were never seen to arrive.
+    pub uncertain: i64,
+    /// Sessions that were found beside the run's own.
+    pub copies: i64,
+}
+
+/// A project with its tasks, by number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct Board {
+    pub project: ProjectView,
+    pub tasks: Vec<TaskView>,
+}
+
+/// A message for a run's session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct MessageView {
+    pub tag: String,
+    pub text: String,
+    /// `user` or `driver`.
+    pub from: String,
+    /// `queued`, `claimed`, `accepted`, `uncertain` or `cancelled`.
+    pub state: String,
+    /// `turn_end` or `resume`: which way it last left.
+    pub route: Option<String>,
+    pub offers: i64,
+    pub created_at: String,
+    pub claimed_at: Option<String>,
+    pub accepted_at: Option<String>,
+    /// Whether this is an earlier message sent again (it stands right after
+    /// the one it replaces).
+    pub sent_again: bool,
+}
+
+/// A session that was found beside a run's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct CopyView {
+    pub session: String,
+    pub cwd: Option<String>,
+    pub first_seen_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub note: Option<String>,
+}
+
+/// An operation: something that was asked for a task, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct OpView {
+    pub id: i64,
+    pub kind: String,
+    /// `user` or `driver`.
+    pub by: String,
+    /// `queued`, `running`, `succeeded`, `failed` or `unknown`.
+    pub state: String,
+    pub outcome: Option<String>,
+    pub run: Option<i64>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// A run with its messages, as they stand in line, and its copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RunDetail {
+    pub run: RunView,
+    pub messages: Vec<MessageView>,
+    pub copies: Vec<CopyView>,
+}
+
+/// One task, whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct TaskDetail {
+    pub project: String,
+    pub task: TaskView,
+    /// Every run of the task, the newest first.
+    pub runs: Vec<RunDetail>,
+    /// The newest operations of the task, the newest first: at most
+    /// [`OPS_SHOWN`].
+    pub ops: Vec<OpView>,
+}
+
+const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running,
+        (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project) AS tasks,
+        (SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running
+   FROM projects_native p";
+
+const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.status, t.status_by, t.status_at, t.hold, t.problem,
+        (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
+   FROM tasks t";
+
+const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
+        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because,
+        (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
+        (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
+        (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
+        (SELECT COUNT(*) FROM copies c WHERE c.run_id = r.id) AS copies
+   FROM runs r JOIN tasks t ON t.id = r.task_id";
+
+const UNSETTLED: &str = "SELECT o.id, o.task_id, o.kind, o.state, o.run_id, o.started_at FROM ops o JOIN tasks t ON t.id = o.task_id WHERE o.state IN ('running', 'unknown')";
+
+/// Which tasks a read is for.
+#[derive(Clone, Copy)]
+enum Which<'a> {
+    Project(&'a str),
+    Task(i64),
+}
+
+impl Which<'_> {
+    /// The condition on `t` that picks them, with one value to give it.
+    fn condition(self) -> &'static str {
+        match self {
+            Which::Project(_) => "t.project = ?",
+            Which::Task(_) => "t.id = ?",
+        }
+    }
+
+    /// `sql` with that value given.
+    fn given<'q>(self, sql: &'q str) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+        match self {
+            Which::Project(project) => sqlx::query(sql).bind(project.to_string()),
+            Which::Task(task) => sqlx::query(sql).bind(task),
+        }
+    }
+}
+
+fn project_of(row: &SqliteRow) -> Result<ProjectView> {
+    Ok(ProjectView {
+        project: row.try_get("project")?,
+        user_repo: row.try_get("user_repo")?,
+        checkout_path: row.try_get("checkout_path")?,
+        remote_url: row.try_get("remote_url")?,
+        git_rule: row.try_get("git_rule")?,
+        max_running: row.try_get("max_running")?,
+        tasks: row.try_get("tasks")?,
+        running: row.try_get("running")?,
+    })
+}
+
+fn task_of(row: &SqliteRow) -> Result<TaskView> {
+    Ok(TaskView {
+        id: row.try_get("id")?,
+        number: row.try_get("number")?,
+        title: row.try_get("title")?,
+        file_path: row.try_get("file_path")?,
+        status: row.try_get("status")?,
+        status_by: row.try_get("status_by")?,
+        status_at: row.try_get("status_at")?,
+        hold: row.try_get("hold")?,
+        problem: row.try_get("problem")?,
+        undecided: row.try_get("undecided")?,
+        unsettled: Vec::new(),
+        run: None,
+    })
+}
+
+fn run_of(row: &SqliteRow) -> Result<RunView> {
+    let waiting: i64 = row.try_get("waiting")?;
+    let ended_at: Option<String> = row.try_get("ended_at")?;
+    let waits_because: Option<String> = row.try_get("waits_because")?;
+    Ok(RunView {
+        id: row.try_get("id")?,
+        name: row.try_get("name_tag")?,
+        session: row.try_get("claude_session_id")?,
+        short: row.try_get("short_id")?,
+        sight: row.try_get("sight")?,
+        waiting_for: row.try_get("waiting_for")?,
+        last_seen_at: row.try_get("last_seen_at")?,
+        attached: row.try_get("attached")?,
+        last_line: row.try_get("last_line")?,
+        asking: row.try_get("asking")?,
+        started_at: row.try_get("started_at")?,
+        worktree_path: row.try_get("worktree_path")?,
+        branch: row.try_get("branch")?,
+        base_commit: row.try_get("base_commit")?,
+        waiting,
+        // The reason is kept on the run until the next try to send. It says something only
+        // while a message waits for a run that goes on: nobody sends for one that is over.
+        waits_because: waits_because.filter(|_| waiting > 0 && ended_at.is_none()),
+        ended_at,
+        on_their_way: row.try_get("on_their_way")?,
+        uncertain: row.try_get("uncertain")?,
+        copies: row.try_get("copies")?,
+    })
+}
+
+/// The tasks `which` picks, by project and number: each with what is not
+/// settled for it, and with its run that is not over.
+async fn tasks_of(read: &mut SqliteConnection, which: Which<'_>) -> Result<Vec<(String, TaskView)>> {
+    let condition = which.condition();
+    let mut tasks = Vec::new();
+    for row in which.given(&format!("{TASKS} WHERE {condition} ORDER BY t.project, t.number")).fetch_all(&mut *read).await? {
+        tasks.push((row.try_get::<String, _>("project")?, task_of(&row)?));
+    }
+    for row in which.given(&format!("{UNSETTLED} AND {condition} ORDER BY o.id")).fetch_all(&mut *read).await? {
+        let task: i64 = row.try_get("task_id")?;
+        if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == task) {
+            of.unsettled.push(UnsettledView { op: row.try_get("id")?, kind: row.try_get("kind")?, state: row.try_get("state")?, run: row.try_get("run_id")?, started_at: row.try_get("started_at")? });
+        }
+    }
+    // Oldest first: should a task ever have two runs that are not over, the newest is the one shown.
+    for row in which.given(&format!("{RUNS} WHERE r.ended_at IS NULL AND {condition} ORDER BY r.id")).fetch_all(&mut *read).await? {
+        let task: i64 = row.try_get("task_id")?;
+        if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == task) {
+            of.run = Some(run_of(&row)?);
+        }
+    }
+    Ok(tasks)
+}
+
+/// Every project that is enabled, by name.
+pub async fn projects(db: &NativeDb) -> Result<Vec<ProjectView>> {
+    sqlx::query(&format!("{PROJECTS} ORDER BY p.project")).fetch_all(db.pool()).await?.iter().map(project_of).collect()
+}
+
+/// A project with its tasks. `None`: the project is not enabled.
+pub async fn board(db: &NativeDb, project: &str) -> Result<Option<Board>> {
+    let mut read = db.pool().begin().await?;
+    let Some(row) = sqlx::query(&format!("{PROJECTS} WHERE p.project = ?")).bind(project).fetch_optional(&mut *read).await? else {
+        return Ok(None);
+    };
+    let tasks = tasks_of(&mut read, Which::Project(project)).await?;
+    Ok(Some(Board { project: project_of(&row)?, tasks: tasks.into_iter().map(|(_, task)| task).collect() }))
+}
+
+/// One task, whole. `None`: there is no such task.
+pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
+    let mut read = db.pool().begin().await?;
+    let Some((project, view)) = tasks_of(&mut read, Which::Task(task)).await?.pop() else {
+        return Ok(None);
+    };
+    let mut runs = Vec::new();
+    for row in sqlx::query(&format!("{RUNS} WHERE r.task_id = ? ORDER BY r.id DESC")).bind(task).fetch_all(&mut *read).await? {
+        let run = run_of(&row)?;
+        let messages = sqlx::query(
+            "SELECT tag, text, from_actor, state, claim_route, offers, created_at, claimed_at, accepted_at, in_place_of
+               FROM follow_ups WHERE run_id = ? ORDER BY COALESCE(in_place_of, id), id",
+        )
+        .bind(run.id)
+        .fetch_all(&mut *read)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(MessageView {
+                tag: row.try_get("tag")?,
+                text: row.try_get("text")?,
+                from: row.try_get("from_actor")?,
+                state: row.try_get("state")?,
+                route: row.try_get("claim_route")?,
+                offers: row.try_get("offers")?,
+                created_at: row.try_get("created_at")?,
+                claimed_at: row.try_get("claimed_at")?,
+                accepted_at: row.try_get("accepted_at")?,
+                sent_again: row.try_get::<Option<i64>, _>("in_place_of")?.is_some(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let copies = sqlx::query("SELECT claude_session_id, cwd, first_seen_at, stopped_at, note FROM copies WHERE run_id = ? ORDER BY id")
+            .bind(run.id)
+            .fetch_all(&mut *read)
+            .await?
+            .iter()
+            .map(|row| Ok(CopyView { session: row.try_get("claude_session_id")?, cwd: row.try_get("cwd")?, first_seen_at: row.try_get("first_seen_at")?, stopped_at: row.try_get("stopped_at")?, note: row.try_get("note")? }))
+            .collect::<Result<Vec<_>>>()?;
+        runs.push(RunDetail { run, messages, copies });
+    }
+    let ops = sqlx::query("SELECT id, kind, requested_by, state, outcome, run_id, started_at, finished_at FROM ops WHERE task_id = ? ORDER BY id DESC LIMIT ?")
+        .bind(task)
+        .bind(OPS_SHOWN)
+        .fetch_all(&mut *read)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(OpView {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                by: row.try_get("requested_by")?,
+                state: row.try_get("state")?,
+                outcome: row.try_get("outcome")?,
+                run: row.try_get("run_id")?,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(TaskDetail { project, task: view, runs, ops }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Two projects. In `pilot`: task 1 runs for the second time, is on hold
+    /// and has messages of every kind; task 2 is an idea whose file is gone;
+    /// task 3 is done, and its one run is over. In `other`: task 1, whose
+    /// start is under way and has no run yet.
+    async fn world() -> NativeDb {
+        let db = NativeDb::memory().await.unwrap();
+        for sql in [
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, git_rule, max_running, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'Never merge.', 2, 'then')",
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('other', '/u/other', '/n/other', 'git@example.invalid:other.git', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, status_by, status_at, hold, created_at, updated_at) VALUES (1, 'pilot', 1, 'tasks/001-a.md', 'A', 'running', 'driver', 't2', 1, 'then', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, problem, created_at, updated_at) VALUES (2, 'pilot', 2, 'tasks/002-b.md', 'B', 'idea', 'its file is gone: it was tasks/002-b.md', 'then', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (3, 'pilot', 3, 'tasks/003-c.md', 'C', 'done', 'then', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (4, 'other', 1, 'tasks/001-x.md', 'X', 'agreed', 'then', 'then')",
+            // Task 1: an earlier run that is over, and the one that goes on.
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, started_at, ended_at) VALUES (1, 1, 'bhq-pilot-t1-r1-aaaa', 'session-1', 'sess1', 'gone', 't0', 't1')",
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit)
+             VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123')",
+            // Task 3: its run is over, with a message that never left, and a reason that is stale.
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1')",
+            // Run 1: one arrived, one never seen to arrive.
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, accepted_at, offers, created_at) VALUES (1, 1, 'fu-000000000001', 'old, arrived', 'user', 'accepted', 'turn_end', 'c1', 'a1', 1, 'm1')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (2, 1, 'fu-000000000002', 'old, not known', 'driver', 'uncertain', 'resume', 'c2', 1, 'm2')",
+            // Run 2: A was sent again as A2 (which waits in its place), B waits, C has left, D was never seen to arrive.
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (3, 2, 'fu-00000000000a', 'A', 'user', 'cancelled', 'resume', 'c3', 1, 'm3')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, created_at) VALUES (4, 2, 'fu-00000000000b', 'B', 'driver', 'queued', 'm4')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (5, 2, 'fu-00000000000c', 'C', 'user', 'claimed', 'turn_end', 'c5', 1, 'm5')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (6, 2, 'fu-00000000000d', 'D', 'user', 'uncertain', 'turn_end', 'c6', 2, 'm6')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, in_place_of, created_at) VALUES (7, 2, 'fu-0000000000a2', 'A', 'user', 'queued', 3, 'm7')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, created_at) VALUES (8, 3, 'fu-00000000000e', 'never left', 'user', 'queued', 'm8')",
+            // What was asked for task 1, and for the task of the other project.
+            "INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, outcome, started_at, finished_at) VALUES (1, 1, 2, 'start', 'user', '{}', 'succeeded', 'started: ok', 's1', 'f1')",
+            "INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, outcome, started_at) VALUES (2, 1, 2, 'resume', 'driver', '{\"tag\":\"fu-00000000000a\",\"offer\":1}', 'unknown', 'outcome_unknown: it did not answer in time', 's2')",
+            "INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (3, 1, 2, 'attach', 'user', '{}', 'running', 's3')",
+            "INSERT INTO ops (id, task_id, kind, requested_by, payload, state, started_at) VALUES (4, 4, 'start', 'user', '{}', 'running', 's4')",
+            "INSERT INTO copies (run_id, claude_session_id, cwd, first_seen_at, note) VALUES (2, 'session-9', '/elsewhere', 'k1', 'bot-hq did nothing to it')",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.unwrap_or_else(|failed| panic!("{sql}: {failed}"));
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn the_projects_are_listed_with_how_much_of_each_runs() {
+        let db = world().await;
+        let listed = projects(&db).await.unwrap();
+        let short: Vec<_> = listed.iter().map(|p| (p.project.as_str(), p.git_rule.as_deref(), p.max_running, p.tasks, p.running)).collect();
+        assert_eq!(short, [("other", None, 3, 1, 0), ("pilot", Some("Never merge."), 2, 3, 1)]);
+        assert_eq!((listed[1].user_repo.as_str(), listed[1].checkout_path.as_str(), listed[1].remote_url.as_str()), ("/u/pilot", "/n/pilot", "git@example.invalid:pilot.git"));
+    }
+
+    /// A project's tasks, by number, each with its run that goes on, what
+    /// waits and what is not known of its messages, and what is not settled.
+    #[tokio::test]
+    async fn a_projects_tasks_are_read_as_they_stand() {
+        let db = world().await;
+        assert_eq!(board(&db, "nowhere").await.unwrap(), None);
+        let pilot = board(&db, "pilot").await.unwrap().expect("the project is enabled");
+        assert_eq!((pilot.project.project.as_str(), pilot.project.tasks, pilot.project.running), ("pilot", 3, 1));
+        let rows: Vec<_> = pilot.tasks.iter().map(|t| (t.number, t.title.as_str(), t.status.as_str(), t.hold, t.undecided, t.run.as_ref().map(|run| run.id))).collect();
+        assert_eq!(rows, [(1, "A", "running", true, 2, Some(2)), (2, "B", "idea", false, 0, None), (3, "C", "done", false, 0, None)]);
+
+        let first = &pilot.tasks[0];
+        assert_eq!((first.id, first.file_path.as_str(), first.status_by.as_deref(), first.status_at.as_deref(), first.problem.as_deref()), (1, "tasks/001-a.md", Some("driver"), Some("t2"), None));
+        let unsettled: Vec<_> = first.unsettled.iter().map(|u| (u.op, u.kind.as_str(), u.state.as_str(), u.run, u.started_at.as_deref())).collect();
+        assert_eq!(unsettled, [(2, "resume", "unknown", Some(2), Some("s2")), (3, "attach", "running", Some(2), Some("s3"))]);
+        let run = first.run.clone().unwrap();
+        assert_eq!(
+            run,
+            RunView {
+                id: 2,
+                name: "bhq-pilot-t1-r2-bbbb".into(),
+                session: Some("session-2".into()),
+                short: Some("sess2".into()),
+                sight: "waiting".into(),
+                waiting_for: Some("permission".into()),
+                last_seen_at: Some("t3".into()),
+                attached: true,
+                last_line: Some("May I?".into()),
+                asking: Some("{\"at\":\"t3\"}".into()),
+                started_at: Some("t2".into()),
+                ended_at: None,
+                worktree_path: Some("/n/pilot/.claude/worktrees/t1".into()),
+                branch: Some("task-1".into()),
+                base_commit: Some("abc123".into()),
+                waiting: 2,
+                waits_because: Some("held: the task is on hold".into()),
+                on_their_way: 1,
+                uncertain: 1,
+                copies: 1,
+            }
+        );
+        assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));
+
+        // A start that is under way and has no run yet stands with its task.
+        let other = board(&db, "other").await.unwrap().unwrap();
+        let unsettled: Vec<_> = other.tasks[0].unsettled.iter().map(|u| (u.op, u.kind.as_str(), u.state.as_str(), u.run)).collect();
+        assert_eq!((other.tasks.len(), unsettled, other.tasks[0].run.is_none()), (1, vec![(4, "start", "running", None)], true));
+
+        // Why a message waits is said only while one waits.
+        sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE run_id = 2 AND state = 'queued'").execute(db.pool()).await.unwrap();
+        let run = board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap();
+        assert_eq!((run.waiting, run.waits_because), (0, None));
+    }
+
+    /// One task, whole: every run, the newest first, each with its messages
+    /// as they stand in line and its copies; and what was asked for the
+    /// task, the newest first.
+    #[tokio::test]
+    async fn a_task_is_read_whole() {
+        let db = world().await;
+        assert_eq!(detail(&db, 99).await.unwrap(), None);
+        let read = detail(&db, 1).await.unwrap().expect("the task is there");
+        assert_eq!((read.project.as_str(), read.task.number, read.task.undecided, read.task.unsettled.len(), read.task.run.as_ref().map(|run| run.id)), ("pilot", 1, 2, 2, Some(2)));
+        assert_eq!(read.runs.iter().map(|r| (r.run.id, r.run.ended_at.as_deref())).collect::<Vec<_>>(), [(2, None), (1, Some("t1"))]);
+        assert_eq!(read.runs[0].run, read.task.run.clone().unwrap());
+        let line: Vec<_> = read.runs[0].messages.iter().map(|m| (m.tag.as_str(), m.text.as_str(), m.from.as_str(), m.state.as_str(), m.sent_again)).collect();
+        assert_eq!(
+            line,
+            [
+                ("fu-00000000000a", "A", "user", "cancelled", false),
+                ("fu-0000000000a2", "A", "user", "queued", true),
+                ("fu-00000000000b", "B", "driver", "queued", false),
+                ("fu-00000000000c", "C", "user", "claimed", false),
+                ("fu-00000000000d", "D", "user", "uncertain", false),
+            ]
+        );
+        let left = &read.runs[0].messages[4];
+        assert_eq!((left.route.as_deref(), left.offers, left.created_at.as_str(), left.claimed_at.as_deref(), left.accepted_at.as_deref()), (Some("turn_end"), 2, "m6", Some("c6"), None));
+        assert_eq!(read.runs[0].copies, [CopyView { session: "session-9".into(), cwd: Some("/elsewhere".into()), first_seen_at: Some("k1".into()), stopped_at: None, note: Some("bot-hq did nothing to it".into()) }]);
+        let old: Vec<_> = read.runs[1].messages.iter().map(|m| (m.text.as_str(), m.state.as_str(), m.accepted_at.as_deref())).collect();
+        assert_eq!((old, read.runs[1].copies.len()), (vec![("old, arrived", "accepted", Some("a1")), ("old, not known", "uncertain", None)], 0));
+        let asked: Vec<_> = read.ops.iter().map(|o| (o.id, o.kind.as_str(), o.by.as_str(), o.state.as_str(), o.outcome.as_deref(), o.run, o.started_at.as_deref(), o.finished_at.as_deref())).collect();
+        assert_eq!(
+            asked,
+            [
+                (3, "attach", "user", "running", None, Some(2), Some("s3"), None),
+                (2, "resume", "driver", "unknown", Some("outcome_unknown: it did not answer in time"), Some(2), Some("s2"), None),
+                (1, "start", "user", "succeeded", Some("started: ok"), Some(2), Some("s1"), Some("f1")),
+            ]
+        );
+
+        // A run that is over: what never left is still counted, and nothing says why it waits.
+        let done = detail(&db, 3).await.unwrap().unwrap();
+        assert_eq!((done.task.run.is_none(), done.runs.len(), done.runs[0].run.waiting, done.runs[0].run.waits_because.clone()), (true, 1, 1, None));
+    }
+
+    /// Only the newest operations of a task are passed on with it; one that
+    /// is not settled stands with the task however old it is.
+    #[tokio::test]
+    async fn a_task_with_many_operations_shows_the_newest_and_all_that_is_not_settled() {
+        let db = world().await;
+        for n in 0..OPS_SHOWN + 5 {
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 2, 'resume', 'user', '{}', 'succeeded', ?)").bind(format!("later {n}")).execute(db.pool()).await.unwrap();
+        }
+        let read = detail(&db, 1).await.unwrap().unwrap();
+        let newest: i64 = sqlx::query_scalar("SELECT MAX(id) FROM ops").fetch_one(db.pool()).await.unwrap();
+        assert_eq!((read.ops.len() as i64, read.ops[0].id, read.ops.last().unwrap().id), (OPS_SHOWN, newest, newest - OPS_SHOWN + 1));
+        assert_eq!(read.task.unsettled.iter().map(|u| u.op).collect::<Vec<_>>(), [2, 3], "an old operation that is not settled was lost with the old ones");
+    }
+
+    /// What a screen is sent, as it is sent.
+    #[tokio::test]
+    async fn what_is_read_is_passed_on_under_its_own_names() {
+        let db = world().await;
+        let sent = serde_json::to_value(board(&db, "pilot").await.unwrap().unwrap()).unwrap();
+        assert_eq!(sent["project"], json!({"project": "pilot", "user_repo": "/u/pilot", "checkout_path": "/n/pilot", "remote_url": "git@example.invalid:pilot.git", "git_rule": "Never merge.", "max_running": 2, "tasks": 3, "running": 1}));
+        assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2"}));
+        assert_eq!((&sent["tasks"][0]["run"]["on_their_way"], &sent["tasks"][0]["run"]["waits_because"], &sent["tasks"][1]["run"]), (&json!(1), &json!("held: the task is on hold"), &json!(null)));
+        let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
+        assert_eq!(whole["runs"][0]["messages"][1], json!({"tag": "fu-0000000000a2", "text": "A", "from": "user", "state": "queued", "route": null, "offers": 0, "created_at": "m7", "claimed_at": null, "accepted_at": null, "sent_again": true}));
+        assert_eq!(whole["ops"][2], json!({"id": 1, "kind": "start", "by": "user", "state": "succeeded", "outcome": "started: ok", "run": 2, "started_at": "s1", "finished_at": "f1"}));
+    }
+}
