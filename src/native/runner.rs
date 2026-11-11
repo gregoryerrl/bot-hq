@@ -280,6 +280,16 @@ impl Detached {
     }
 }
 
+/// What a stop finds of a run's session in Claude Code's list.
+enum ToStop {
+    /// It has no process: there is nothing to tell it.
+    NoProcess,
+    /// It runs, under this short id, which is the run's own beyond doubt.
+    Runs(String),
+    /// It cannot be told to stop: the answer's code, and why.
+    Cannot(&'static str, String),
+}
+
 /// What ends a run's view for the runner, before the runner stops or removes
 /// the run's session ([`Runner::set_detach`]). It is the views'
 /// (`src/native/view.rs`). Both are asked while the runner holds the run's
@@ -1371,7 +1381,11 @@ impl Runner {
     /// woken by a key typed into a view that was forgotten. If the view's
     /// end cannot be written down, the session is told nothing. A client
     /// that has not ended does not keep the session from being stopped; the
-    /// answer then says both.
+    /// answer then says both. What the list shows of the session is read
+    /// again once the view has ended, and only that reading decides what is
+    /// done: ending a view takes its time, and a session can be set going
+    /// meanwhile. (What cannot be stopped anyway is found before, and leaves
+    /// the view as it is.)
     pub async fn stop(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1385,28 +1399,26 @@ impl Runner {
         };
         self.set_hold(task_id, true).await?;
         const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
-        let not_closed = |why: &str| format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was told to the session. {HELD}");
-        let listed = self.listed().await;
-        match registry::sight(listed.as_ref(), &session) {
-            Sight::NoProcess => {
-                let view = self.detach(task_id, run.id).await;
-                if let Detached::NotWritten(why) = &view {
-                    return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
-                }
-                self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}{}", view.note())).await
-            }
-            Sight::Working | Sight::Idle | Sight::Waiting(_) => {
+        // What cannot be stopped anyway leaves the task's view as it is.
+        if let ToStop::Cannot(code, why) = Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+            return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await;
+        }
+        // The hold is on and the stop is on record: now the view.
+        let view = self.detach(task_id, run.id).await;
+        if let Detached::NotWritten(why) = &view {
+            let text = format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was told to the session. {HELD}");
+            return self.finish(op, Some(run.id), State::Failed, "view_not_closed", text).await;
+        }
+        let note = view.note();
+        // And the list is read again. Seeing the view's client out takes
+        // its time, and the session can be set going meanwhile: a line typed
+        // into the view just before it ended wakes a session that sleeps.
+        // What the list showed before the view was touched decides nothing.
+        match Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+            ToStop::Cannot(code, why) => self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}{note}")).await,
+            ToStop::NoProcess => self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}{note}")).await,
+            ToStop::Runs(short) => {
                 self.caught_up(&run).await?;
-                let short = match own_short(listed.as_ref(), &run) {
-                    Ok(short) => short,
-                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await,
-                };
-                // The hold is on and the stop is on record: now the view.
-                let view = self.detach(task_id, run.id).await;
-                if let Detached::NotWritten(why) = &view {
-                    return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
-                }
-                let note = view.note();
                 let stopped = self.claude.stop(&short).await;
                 match read_stop(&stopped) {
                     Told::NotRun => {
@@ -1425,10 +1437,21 @@ impl Runner {
                     self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process. {HELD}{note}")).await
                 }
             }
-            Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", format!("Claude Code no longer lists the session. {HELD}")).await,
+        }
+    }
+
+    /// What a stop finds of the run's session in the list as it is read.
+    fn to_stop(listed: Option<&Registry>, run: &Run, session: &str) -> ToStop {
+        match registry::sight(listed, session) {
+            Sight::NoProcess => ToStop::NoProcess,
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => match own_short(listed, run) {
+                Ok(short) => ToStop::Runs(short),
+                Err((code, why)) => ToStop::Cannot(code, why.to_string()),
+            },
+            Sight::Gone => ToStop::Cannot("session_gone", "Claude Code no longer lists the session".to_string()),
             Sight::Unknown => {
-                let (code, why) = own_short(listed.as_ref(), &run).err().unwrap_or(("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
-                self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await
+                let (code, why) = own_short(listed, run).err().unwrap_or(("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
+                ToStop::Cannot(code, why.to_string())
             }
         }
     }
@@ -1444,7 +1467,10 @@ impl Runner {
     /// message back once the open view no longer does. No hold is put on
     /// for it. If the view's end cannot be written down, nothing is
     /// removed. A client that has not ended does not keep the session from
-    /// being removed; the answer then says both.
+    /// being removed; the answer then says both. What the list shows of the
+    /// session is read again once the view has ended, and only that reading
+    /// decides what is done. (A session whose short id is not the run's own
+    /// beyond doubt is refused before, and its view is left as it is.)
     pub async fn remove(&self, task_id: i64, by: Actor, discard: Option<&str>) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1456,26 +1482,36 @@ impl Runner {
             Ok(found) => found,
             Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
-        let not_closed = |why: &str| format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was removed");
+        // Whose session it is has to be beyond doubt before its view is
+        // touched: a removal that is refused for that leaves the view as it
+        // is. (A session that is no longer listed has nobody to confuse it
+        // with.)
         let listed = self.listed().await;
-        if registry::sight(listed.as_ref(), &session) == Sight::Gone {
-            let view = self.detach(task_id, run.id).await;
-            if let Detached::NotWritten(why) = &view {
-                return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+        if registry::sight(listed.as_ref(), &session) != Sight::Gone {
+            if let Err((code, why)) = own_short(listed.as_ref(), &run) {
+                return self.finish(op, Some(run.id), State::Failed, code, why).await;
             }
-            self.end_run(run.id).await?;
-            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", format!("Claude Code no longer lists the session.{}", view.note())).await;
         }
-        let short = match own_short(listed.as_ref(), &run) {
-            Ok(short) => short,
-            Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
-        };
         // The removal is on record: now the view.
         let view = self.detach(task_id, run.id).await;
         if let Detached::NotWritten(why) = &view {
-            return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+            let text = format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was removed");
+            return self.finish(op, Some(run.id), State::Failed, "view_not_closed", text).await;
         }
         let note = view.note();
+        // And the list is read again: seeing the view's client out takes
+        // its time, and what the list showed before decides nothing. A
+        // session that was not listed may be listed now, and is then not
+        // written off as gone.
+        let listed = self.listed().await;
+        if registry::sight(listed.as_ref(), &session) == Sight::Gone {
+            self.end_run(run.id).await?;
+            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", format!("Claude Code no longer lists the session.{note}")).await;
+        }
+        let short = match own_short(listed.as_ref(), &run) {
+            Ok(short) => short,
+            Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}.{note}")).await,
+        };
         let reply = self.claude.remove(&short, discard).await;
         match read_removal(&reply, &short) {
             Told::Done => {
@@ -5178,6 +5214,8 @@ mod tests {
         seen: Kept<Seen>,
         /// When set, seeing a client out waits here.
         gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// What happens in the world while a client is being seen out.
+        meanwhile: Kept<Option<Box<dyn Fn() + Send>>>,
         asked: Kept<Vec<String>>,
     }
 
@@ -5195,6 +5233,9 @@ mod tests {
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
                 }
+                if let Some(happens) = &*self.meanwhile.lock().unwrap() {
+                    happens();
+                }
                 *self.seen.lock().unwrap()
             })
         }
@@ -5207,7 +5248,7 @@ mod tests {
     impl World {
         /// Give `runner` views that say `seen` of every run's view.
         fn views_for(runner: &Runner, seen: Seen) -> Arc<SomeViews> {
-            let views = Arc::new(SomeViews { seen: Kept::new(seen), gate: Default::default(), asked: Default::default() });
+            let views = Arc::new(SomeViews { seen: Kept::new(seen), gate: Default::default(), meanwhile: Default::default(), asked: Default::default() });
             let weak: std::sync::Weak<dyn Detach> = Arc::downgrade(&(views.clone() as Arc<dyn Detach>));
             runner.set_detach(weak);
             views
@@ -5390,6 +5431,45 @@ mod tests {
         // When that client ends at last, its end is written down as any other, for the run that is over.
         w.client_was_ended().await;
         assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+    }
+
+    /// Finding 324fcf0b. Seeing a view's client out takes its time, and the
+    /// session can be set going meanwhile: a line typed into the view just
+    /// before it ends wakes a session that sleeps. So what the list showed
+    /// before the view was ended decides nothing. Here the session had no
+    /// process when the stop began, and runs when its view has ended: it is
+    /// told to stop, and the answer is not the one for a session that had
+    /// nothing to stop. The same for a removal of a session that was not
+    /// listed and is listed when its view has ended: it is removed, and its
+    /// run is not written off as already gone.
+    #[tokio::test]
+    async fn a_stop_and_a_removal_look_at_the_list_again_once_the_view_has_ended() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.fake.calls.lock().unwrap().clear();
+        *views.meanwhile.lock().unwrap() = Some(Box::new({
+            let (fake, at) = (w.fake.clone(), w.checkout().join(".claude/worktrees/a-task"));
+            move || fake.show(SESSIONS[0], None, Shown::Working, &at)
+        }));
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Succeeded, "stopped"), "a session that was set going while its view was ended was not stopped: {stopped:?}");
+        assert_eq!(w.fake.commands(), ["stop 2db186c2"]);
+
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.show(SESSIONS[0], Shown::Absent);
+        w.fake.calls.lock().unwrap().clear();
+        *views.meanwhile.lock().unwrap() = Some(Box::new({
+            let (fake, at) = (w.fake.clone(), w.checkout().join(".claude/worktrees/a-task"));
+            move || fake.show(SESSIONS[0], None, Shown::Working, &at)
+        }));
+        let removed = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removed), (State::Succeeded, "removed"), "a session that is listed again was written off as gone: {removed:?}");
+        assert_eq!(w.fake.commands(), ["remove 2db186c2 -"]);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await.is_some());
     }
 
     /// Finding 4ad4b7fa. Whoever asked for the stop goes away while the
