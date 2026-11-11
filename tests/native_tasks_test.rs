@@ -32,6 +32,8 @@ struct Meanwhile {
     before_a_write: Mutex<VecDeque<Step>>,
     writes: AtomicUsize,
     listing_fails: AtomicBool,
+    /// A file that is listed, and is not there when it is read.
+    vanishing: Mutex<Option<String>>,
 }
 
 impl Files for Meanwhile {
@@ -43,7 +45,12 @@ impl Files for Meanwhile {
     }
 
     fn read<'a>(&'a self, project: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(self.library.read(project, rel))
+        Box::pin(async move {
+            if self.vanishing.lock().unwrap().as_deref() == Some(rel) {
+                return Ok(None);
+            }
+            self.library.read(project, rel).await
+        })
     }
 
     fn write<'a>(&'a self, project: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, by: Writer) -> BoxFuture<'a, Result<String>> {
@@ -84,7 +91,7 @@ async fn fixture() -> Fixture {
     storage.upsert_project(PROJECT, PROJECT, None, None, None).await.unwrap();
     bridge.set_storage(storage.clone()).await;
     let db = NativeDb::memory().await.unwrap();
-    let files = Arc::new(Meanwhile { library: Library::new(bridge), before_a_write: Mutex::default(), writes: AtomicUsize::new(0), listing_fails: AtomicBool::new(false) });
+    let files = Arc::new(Meanwhile { library: Library::new(bridge), before_a_write: Mutex::default(), writes: AtomicUsize::new(0), listing_fails: AtomicBool::new(false), vanishing: Mutex::default() });
     Fixture { tasks: Tasks::new(db.clone(), files.clone()), files, db, storage, dir }
 }
 
@@ -426,7 +433,8 @@ async fn a_status_is_the_rows_and_is_noted_in_the_tasks_log() {
     let before = (f.status(1).await, f.on_disk("001-export.md"), f.writes());
     let refused = f.tasks.set_status(task, "running", Actor::User).await.expect_err("a task was marked as running by hand");
     assert!(format!("{refused:#}").contains("start"), "{refused:#}");
-    assert!(f.tasks.set_status(task, "finished", Actor::User).await.is_err(), "a status nobody knows was written");
+    let refused = f.tasks.set_status(task, "finished", Actor::User).await.expect_err("a status nobody knows was written");
+    assert!(format!("{refused:#}").contains("`finished` is no status of a task"), "{refused:#}");
     assert!(f.tasks.set_status(999, "done", Actor::User).await.is_err(), "a task that is not there was marked");
     assert_eq!((f.status(1).await, f.on_disk("001-export.md"), f.writes()), before);
 }
@@ -563,4 +571,30 @@ async fn anything_can_be_noted_in_a_tasks_log() {
     assert!(f.on_disk("001-export.md").ends_with(&line_for("driver", "started")), "{}", f.on_disk("001-export.md"));
     assert_eq!(f.status(1).await, ("idea".to_string(), None));
     assert!(f.tasks.log(999, Actor::User, "started").await.is_err(), "a task that is not there has a log");
+}
+
+/// A file that was listed and is not there when it is read was missed, like
+/// one that cannot be read: the look is not whole. And a folder that cannot
+/// be listed is an error that changes nothing.
+#[tokio::test]
+async fn a_file_that_went_missing_while_it_was_looked_for_was_not_read() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.look().await;
+    let rows = f.rows().await;
+    *f.files.vanishing.lock().unwrap() = Some("tasks/002-login.md".into());
+    let found = f.look().await;
+    assert!(!found.complete, "{found:?}");
+    assert_eq!(found.problems.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["tasks/002-login.md"]);
+    assert_eq!(f.rows().await, rows, "a file that was not read was said to be gone");
+    *f.files.vanishing.lock().unwrap() = None;
+
+    f.files.listing_fails.store(true, Ordering::SeqCst);
+    f.take_away("002-login.md");
+    let failed = f.tasks.sync(PROJECT).await.expect_err("a look that could not list the folder said what it found");
+    assert!(format!("{failed:#}").contains("cannot be listed today"), "{failed:#}");
+    assert!(f.tasks.create(PROJECT, "Three", None, "Do three.").await.is_err(), "a task was made without a look");
+    assert!(f.tasks.brief_at_launch(f.id(1).await).await.is_err(), "a task had a brief to start from without a look");
+    assert_eq!((f.rows().await, f.names()), (rows, vec!["001-export.md".to_string()]));
 }
