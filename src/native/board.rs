@@ -184,7 +184,7 @@ pub struct TaskDetail {
 
 const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running,
         (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project) AS tasks,
-        (SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running
+        (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running
    FROM projects_native p";
 
 const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.status, t.status_by, t.status_at, t.hold, t.problem,
@@ -490,6 +490,13 @@ mod tests {
         let other = board(&db, "other").await.unwrap().unwrap();
         let unsettled: Vec<_> = other.tasks[0].unsettled.iter().map(|u| (u.op, u.kind.as_str(), u.state.as_str(), u.run)).collect();
         assert_eq!((other.tasks.len(), unsettled, other.tasks[0].run.is_none()), (1, vec![(4, "start", "running", None)], true));
+
+        // Should a task ever have two runs that are not over, it is shown with the newest, the one
+        // the runner takes for it; and it is still one task that runs.
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, sight, started_at) VALUES (9, 1, 'bhq-pilot-t1-r3-dddd', 'unknown', 't9')").execute(db.pool()).await.unwrap();
+        let twice = board(&db, "pilot").await.unwrap().unwrap();
+        assert_eq!((twice.tasks[0].run.as_ref().map(|run| run.id), twice.project.running, projects(&db).await.unwrap()[1].running), (Some(9), 1, 1));
+        sqlx::query("DELETE FROM runs WHERE id = 9").execute(db.pool()).await.unwrap();
 
         // Why a message waits is said only while one waits.
         sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE run_id = 2 AND state = 'queued'").execute(db.pool()).await.unwrap();
