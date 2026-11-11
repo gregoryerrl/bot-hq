@@ -160,9 +160,31 @@ impl SessionTerminal {
     /// emits — `None` in unit tests keeps the terminal fully headless.
     pub fn spawn(
         session_id: &str,
+        cmd: CommandBuilder,
+        cwd: Option<PathBuf>,
+        app: Option<tauri::AppHandle>,
+    ) -> Result<Arc<Self>> {
+        Self::spawn_as(session_id, cmd, cwd, app, true)
+    }
+
+    /// A terminal that runs `cmd` and is not a session's shell: a native
+    /// task's view of its own Claude Code session (`src/native/view.rs`).
+    /// `key` takes the place of the session id in the registry and in the
+    /// `terminal:output` events. It is given no `BOT_HQ_SESSION_ID`, and one
+    /// that `cmd` would pass on is taken off: what is typed in it commits
+    /// and pushes as nobody's session. Everything else is [`Self::spawn`].
+    pub fn spawn_command(key: &str, cmd: CommandBuilder, cwd: Option<PathBuf>, app: Option<tauri::AppHandle>) -> Result<Arc<Self>> {
+        Self::spawn_as(key, cmd, cwd, app, false)
+    }
+
+    /// `session_id` is the session's id, or the key of a terminal that is no
+    /// session's shell (`a_sessions_shell` false).
+    fn spawn_as(
+        session_id: &str,
         mut cmd: CommandBuilder,
         cwd: Option<PathBuf>,
         app: Option<tauri::AppHandle>,
+        a_sessions_shell: bool,
     ) -> Result<Arc<Self>> {
         let pty = native_pty_system();
         let pair = pty
@@ -193,7 +215,11 @@ impl SessionTerminal {
         // (round 8, M1; CODEBASE.md seam 6). The PTY is the session's shell —
         // whoever types in it, agent or user, commits and pushes as that
         // session, which is what the gates are scoped to.
-        cmd.env("BOT_HQ_SESSION_ID", session_id);
+        if a_sessions_shell {
+            cmd.env("BOT_HQ_SESSION_ID", session_id);
+        } else {
+            cmd.env_remove("BOT_HQ_SESSION_ID");
+        }
 
         let child = pair
             .slave
@@ -311,6 +337,22 @@ impl SessionTerminal {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// Wait until the terminal's process has exited and been reaped. No
+    /// polling: the reader thread notifies on the exit as on every output.
+    pub async fn wait_dead(&self) {
+        loop {
+            // Listening before looking: an exit between the look and the
+            // wait would otherwise be slept through.
+            let notified = self.output_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_dead() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Snapshot + geometry for `terminal_open`'s replay.
@@ -594,6 +636,20 @@ impl TerminalRegistry {
         let term = SessionTerminal::spawn(session_id, Self::default_shell(), cwd, app)?;
         map.insert(session_id.to_string(), Arc::clone(&term));
         Ok(term)
+    }
+
+    /// The live terminal under `key`, or a new one running `cmd` when there
+    /// is none or it has exited: see [`SessionTerminal::spawn_command`].
+    /// Returns the terminal, and whether it was made by this call (`cmd` is
+    /// not run when a live one is there).
+    pub async fn ensure_command(&self, key: &str, cmd: CommandBuilder, cwd: Option<PathBuf>, app: Option<tauri::AppHandle>) -> Result<(Arc<SessionTerminal>, bool)> {
+        let mut map = self.terminals.lock().await;
+        if let Some(live) = map.get(key).filter(|t| !t.is_dead()) {
+            return Ok((Arc::clone(live), false));
+        }
+        let term = SessionTerminal::spawn_command(key, cmd, cwd, app)?;
+        map.insert(key.to_string(), Arc::clone(&term));
+        Ok((term, true))
     }
 
     /// The live terminal, if one is running (no spawn). Dead ones count as
@@ -1005,5 +1061,66 @@ mod tests {
         reg.kill_and_remove("s1").await;
         assert!(wait_for(&live, |t| t.is_dead(), 5_000).await);
         assert!(reg.get_live("s1").await.is_none());
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(script);
+        cmd
+    }
+
+    /// A terminal that is not a session's shell is given no session's id,
+    /// also when whoever starts it has one: nothing typed in it commits or
+    /// pushes as a session. A session's shell carries its id as before.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_for_a_command_carries_no_session_id_and_a_sessions_shell_still_does() {
+        let says_it = "echo \"id=[${BOT_HQ_SESSION_ID-none}]\"";
+        let mut inherits = sh(says_it);
+        inherits.env("BOT_HQ_SESSION_ID", "s-inherited");
+        let keyed = SessionTerminal::spawn_command("native-run-7", inherits, None, None).expect("pty spawn");
+        assert!(wait_for(&keyed, |t| t.is_dead(), 5_000).await);
+        let said = String::from_utf8_lossy(&keyed.open_view().0).into_owned();
+        assert!(said.contains("id=[none]"), "{said}");
+        assert_eq!(keyed.session_id, "native-run-7", "the key is what its output is sent under");
+
+        let shell = spawn_shell(says_it);
+        assert!(wait_for(&shell, |t| t.is_dead(), 5_000).await);
+        let said = String::from_utf8_lossy(&shell.open_view().0).into_owned();
+        assert!(said.contains("id=[test-session]"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_terminal_is_kept_while_it_lives_and_replaced_once_it_has_exited() {
+        let reg = TerminalRegistry::new();
+        let (first, made) = reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        assert!(made);
+        // Asked for again while it lives: the same terminal, and the command given now is not run.
+        let (again, made) = reg.ensure_command("native-run-1", sh(script::EXIT_OK), None, None).await.unwrap();
+        assert!(!made && Arc::ptr_eq(&first, &again));
+        // Input and resize find it by its key, as they find a session's.
+        assert!(reg.get_live("native-run-1").await.is_some_and(|live| Arc::ptr_eq(&live, &first)));
+
+        // Its end can be waited for.
+        let waiting = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.wait_dead().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "the wait ended while the terminal lived");
+        first.kill();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.expect("the wait did not end with the terminal").unwrap();
+        assert!(first.is_dead());
+        // Waiting for one that has exited already returns at once.
+        tokio::time::timeout(std::time::Duration::from_secs(5), first.wait_dead()).await.expect("a dead terminal was waited for");
+
+        // Exited: the next asking makes a new one.
+        let (next, made) = reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        assert!(made && !Arc::ptr_eq(&first, &next));
+        reg.kill_and_remove("native-run-1").await;
+        assert!(wait_for(&next, |t| t.is_dead(), 5_000).await);
     }
 }
