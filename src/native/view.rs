@@ -50,6 +50,11 @@
 //! for a view any more. A client that has not ended by then is let go of,
 //! and named in what the shutting down says.
 //!
+//! **A stop or a removal of a task's session ends the task's view first.**
+//! The runner asks for that itself, once its own stop or removal is on
+//! record ([`Detach`]): the client is seen out as a close sees it out, and
+//! the runner writes its end down before the view is given up.
+//!
 //! On Windows a terminal never reports its client's end (`core::terminal`).
 //! A client that ends by itself leaves its view open there until it is
 //! closed, and a close ends its client without waiting for it to leave, so
@@ -66,7 +71,8 @@ use portable_pty::CommandBuilder;
 
 use crate::core::terminal::{SessionTerminal, TerminalRegistry};
 use crate::native::claude_cli::RealClaude;
-use crate::native::runner::{Report, Runner};
+use crate::native::runner::{Detach, Report, Runner, Seen};
+use futures::future::BoxFuture;
 
 /// The key of the terminal that shows `run`'s session: what its output is
 /// sent under, and what input and resizing name. A session's id is made of
@@ -197,7 +203,8 @@ impl Views {
 
     pub fn pacing(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client, pace: Pace) -> Arc<Self> {
         let (closing, _) = tokio::sync::watch::channel(false);
-        Arc::new(Self {
+        let for_stops = Arc::clone(&runner);
+        let views = Arc::new(Self {
             runner,
             terminals,
             client,
@@ -209,7 +216,11 @@ impl Views {
             still_running: Mutex::default(),
             #[cfg(test)]
             between_the_steps: Mutex::default(),
-        })
+        });
+        // A stop or a removal of a run's session ends the run's view first.
+        let detach: std::sync::Weak<dyn Detach> = Arc::downgrade(&(Arc::clone(&views) as Arc<dyn Detach>));
+        for_stops.set_detach(detach);
+        views
     }
 
     /// Open the task's session in a terminal. A terminal of it whose client
@@ -449,14 +460,47 @@ impl Views {
             }
             self.seen_out(terminal).await
         };
-        let give_up = || async {
-            self.terminals.end_same(&key(run), terminal).await;
-            let mut newest = self.newest();
-            if newest.get(&task).is_some_and(|newest| Arc::ptr_eq(&newest.terminal, terminal)) {
-                newest.remove(&task);
+        self.runner.close_view(run, the_end, || self.let_go(task, run, terminal)).await
+    }
+
+    /// Let go of `terminal`, whose end is written down: it is taken out if
+    /// it is still the run's, and the view it was shown in is no longer the
+    /// task's newest.
+    async fn let_go(&self, task: i64, run: i64, terminal: &Arc<SessionTerminal>) {
+        self.terminals.end_same(&key(run), terminal).await;
+        let mut newest = self.newest();
+        if newest.get(&task).is_some_and(|newest| Arc::ptr_eq(&newest.terminal, terminal)) {
+            newest.remove(&task);
+        }
+    }
+}
+
+/// For the runner's stop and removal of a run's session: asked while the
+/// runner holds the run's task, with the stop's hold or the removal already
+/// on record. Nothing here asks anything of the runner.
+///
+/// These are not counted for [`Views::shut_down`]: whoever asks for a stop
+/// or a removal is counted, and waited for, by the area's own owner before
+/// the views are shut down.
+impl Detach for Views {
+    fn see_out(&self, _task: i64, run: i64) -> BoxFuture<'_, Seen> {
+        Box::pin(async move {
+            let Some(terminal) = self.terminals.get_any(&key(run)).await else {
+                return Seen::NoView;
+            };
+            match self.seen_out(&terminal).await {
+                Some(left_by_itself) => Seen::Ended { left_by_itself },
+                None => Seen::StillRuns,
             }
-        };
-        self.runner.close_view(run, the_end, give_up).await
+        })
+    }
+
+    fn give_up(&self, task: i64, run: i64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(terminal) = self.terminals.get_any(&key(run)).await {
+                self.let_go(task, run, &terminal).await;
+            }
+        })
     }
 }
 
@@ -502,6 +546,22 @@ mod tests {
         rows: Mutex<Vec<Value>>,
         /// When set, a read of the list waits here.
         gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// What it was told, and whether the run's terminal had a client that ran at that moment.
+        told: Mutex<Vec<(String, bool)>>,
+        /// The terminals, to look at when it is told something.
+        terminals: Mutex<Option<Arc<TerminalRegistry>>>,
+    }
+
+    impl Listing {
+        /// Note a command, with whether run 1's terminal has a client that runs right now.
+        async fn note(&self, what: String) {
+            let terminals = self.terminals.lock().unwrap().clone();
+            let live = match terminals {
+                Some(terminals) => terminals.get_live(&key(1)).await.is_some(),
+                None => false,
+            };
+            self.told.lock().unwrap().push((what, live));
+        }
     }
 
     fn never() -> CliReply {
@@ -524,11 +584,24 @@ mod tests {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() }
             })
         }
-        fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
-            Box::pin(async { never() })
+        fn stop<'a>(&'a self, short: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("stop {short}")).await;
+                for row in self.rows.lock().unwrap().iter_mut().filter(|row| row["id"] == short) {
+                    let row = row.as_object_mut().unwrap();
+                    row.remove("pid");
+                    row.remove("status");
+                    row.insert("state".into(), json!("done"));
+                }
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("stopped {short}\n"), stderr: String::new() }
+            })
         }
-        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-            Box::pin(async { never() })
+        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(format!("remove {short}")).await;
+                self.rows.lock().unwrap().retain(|row| row["id"] != short);
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("removed {short}\n"), stderr: String::new() }
+            })
         }
     }
 
@@ -595,6 +668,7 @@ mod tests {
             let follow_ups = FollowUps::new(db.clone());
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let terminals = Arc::new(TerminalRegistry::new());
+            *list.terminals.lock().unwrap() = Some(terminals.clone());
             let script = Arc::new(Mutex::new(script));
             let no_client: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
             let client: Client = Arc::new({
@@ -1109,6 +1183,46 @@ mod tests {
         assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet::default()));
         assert!(w.terminals.get_any(&key(1)).await.is_none(), "the client of an opening that was under way was left running");
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+    }
+
+    /// Finding 4ad4b7fa, with a real terminal. A stop of the task's session,
+    /// and a removal, end the task's view themselves: the client is seen out
+    /// by its own key and its end is written down before the session is told
+    /// anything, and the view is given up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_and_a_removal_end_the_tasks_view_first() {
+        use crate::native::runner::Actor;
+        for removal in [false, true] {
+            let w = World::pacing(LEAVES, PATIENT).await;
+            w.shows(true);
+            let opened = w.open().await;
+            let term = w.terminal().await;
+            eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+            let report = if removal { w.runner.remove(1, Actor::User, None).await.unwrap() } else { w.runner.stop(1, Actor::User).await.unwrap() };
+            let (code, command, op) = if removal { ("removed", "remove 2db186c2", "remove succeeded") } else { ("stopped", "stop 2db186c2", "stop succeeded") };
+            assert_eq!(report.code, code, "{report:?}");
+            assert_eq!(*w.list.told.lock().unwrap(), [(command.to_string(), false)], "the session was told while the client of its view still ran");
+            assert_eq!(term.exited_cleanly(), Some(true), "the client was not seen out by its own key: {:?}", printed(&term));
+            assert!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a view that was ended was kept");
+            assert_eq!(w.record().await, on_record(0, &["attach succeeded", op]));
+            assert!(!w.views.close(1, opened.view).await.unwrap(), "the view that was ended was still the task's newest");
+        }
+
+        // A client that has not ended does not keep the session from being stopped. Its view
+        // stays open on record, and its end is written down when it comes.
+        let w = World::pacing(UNMOVED, IMPATIENT).await;
+        w.shows(true);
+        w.open().await;
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+        let report = w.runner.stop(1, Actor::User).await.unwrap();
+        assert_eq!(report.code, "stopped", "{report:?}");
+        assert!(report.text.contains("has not ended"), "{}", report.text);
+        assert!(!term.is_dead() && w.keeps(&term).await, "the terminal of a client that still runs was given up");
+        assert_eq!(w.record().await, on_record(1, &["attach running", "stop succeeded"]));
+        w.end_the_unmoved_client();
+        eventually!(w.attached().await == 0, "the end of a client that ended at last was not written down");
+        assert_eq!(w.ops().await, ["attach unknown", "stop succeeded"]);
     }
 
     /// Advisory bee69f3d. A client that minds neither its key for leaving nor

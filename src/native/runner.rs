@@ -115,7 +115,9 @@
 //! wakes it. And when a view has ended, the list is given its moment before
 //! a "no process" of the session is believed again: what the client last
 //! asked of the session may not show yet. Showing again a terminal whose
-//! client still runs starts nothing, and is held to nothing.
+//! client still runs starts nothing: nothing is asked of Claude Code for it,
+//! and none of a wake's checks is made. (It is written down like any view,
+//! so it still needs the area's database.)
 //!
 //! The locks above are kept in memory by this runner: an app has one
 //! `Runner`, shared by all callers.
@@ -132,6 +134,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
+use futures::future::BoxFuture;
 use serde_json::json;
 use sqlx::Row;
 
@@ -237,6 +240,56 @@ impl Report {
     fn nothing(code: &'static str, text: impl Into<String>) -> Self {
         Self { op: None, run: None, state: State::Nothing, code, text: text.into() }
     }
+}
+
+/// How the view of a run stood when [`Detach::see_out`] was through with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// The run has no view: no terminal of it is there.
+    NoView,
+    /// Its client has ended: by itself and without an error, or not.
+    Ended { left_by_itself: bool },
+    /// Its client was asked to leave, and told to end, and has not ended.
+    StillRuns,
+}
+
+/// How a run's view stood once a stop or a removal had asked for its end
+/// ([`Runner::detach`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Detached {
+    /// There was none.
+    NoView,
+    /// Its client has ended, that is written down, and the view is given up.
+    Ended,
+    /// Its client has not ended. Nothing is written, nothing is given up.
+    StillRuns,
+    /// Its client has ended, and that could not be written down: why.
+    NotWritten(String),
+}
+
+impl Detached {
+    /// What an answer says beside its own words when the view's client is
+    /// still there.
+    fn note(&self) -> &'static str {
+        match self {
+            Detached::StillRuns => {
+                " The client in the task's view was asked to leave, and told to end, and has not ended: the view stays open on record, and what became of its opening is written down when that client ends."
+            }
+            _ => "",
+        }
+    }
+}
+
+/// What ends a run's view for the runner, before the runner stops or removes
+/// the run's session ([`Runner::set_detach`]). It is the views'
+/// (`src/native/view.rs`). Both are asked while the runner holds the run's
+/// task, so neither may ask anything of the runner.
+pub trait Detach: Send + Sync {
+    /// Make sure the client of the run's view has ended, if the run has a
+    /// view, and say how that went. Nothing is given up yet.
+    fn see_out(&self, task: i64, run: i64) -> BoxFuture<'_, Seen>;
+    /// Let go of the run's view. Asked only once its end is written down.
+    fn give_up(&self, task: i64, run: i64) -> BoxFuture<'_, ()>;
 }
 
 /// What [`Runner::open_view`] gave: the run whose session is open in the
@@ -400,11 +453,21 @@ pub struct Runner {
     waits: Waits,
     tasks: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     projects: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// See [`Self::set_detach`].
+    detach: std::sync::OnceLock<std::sync::Weak<dyn Detach>>,
 }
 
 impl Runner {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, checkouts: Checkouts, follow_ups: FollowUps, places: Places) -> Self {
-        Self { db, claude, checkouts, follow_ups, places, waits: Waits::default(), tasks: Default::default(), projects: Default::default() }
+        Self { db, claude, checkouts, follow_ups, places, waits: Waits::default(), tasks: Default::default(), projects: Default::default(), detach: Default::default() }
+    }
+
+    /// Whoever ends a run's view before its session is stopped or removed.
+    /// Set once, before anybody can ask for a stop or a removal. Kept
+    /// weakly: the views hold the runner, not the other way round. Without
+    /// it, a stop and a removal take no view to be there.
+    pub fn set_detach(&self, views: std::sync::Weak<dyn Detach>) {
+        let _ = self.detach.set(views);
     }
 
     /// The run's session was set going just now, or may have been. Written
@@ -1283,6 +1346,14 @@ impl Runner {
     /// while the stop is on its way is given no waiting message, and a stop
     /// that could not be made, or did not work, leaves the task held. Only
     /// the user takes the hold off.
+    ///
+    /// The task's view is ended first, by this stop itself and only once
+    /// the hold is on ([`Self::detach`]): a client whose session is stopped
+    /// under it may end with an error, and a stopped task is not to be
+    /// woken by a key typed into a view that was forgotten. If the view's
+    /// end cannot be written down, the session is told nothing. A client
+    /// that has not ended does not keep the session from being stopped; the
+    /// answer then says both.
     pub async fn stop(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1296,31 +1367,44 @@ impl Runner {
         };
         self.set_hold(task_id, true).await?;
         const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
+        let not_closed = |why: &str| format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was told to the session. {HELD}");
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
-            Sight::NoProcess => self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}")).await,
+            Sight::NoProcess => {
+                let view = self.detach(task_id, run.id).await;
+                if let Detached::NotWritten(why) = &view {
+                    return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+                }
+                self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}{}", view.note())).await
+            }
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 self.caught_up(&run).await?;
                 let short = match own_short(listed.as_ref(), &run) {
                     Ok(short) => short,
                     Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await,
                 };
+                // The hold is on and the stop is on record: now the view.
+                let view = self.detach(task_id, run.id).await;
+                if let Detached::NotWritten(why) = &view {
+                    return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+                }
+                let note = view.note();
                 let stopped = self.claude.stop(&short).await;
                 match read_stop(&stopped) {
                     Told::NotRun => {
-                        let text = format!("the stop could not be run: {}. Nothing was sent to the session. {HELD}", said(&stopped));
+                        let text = format!("the stop could not be run: {}. Nothing was sent to the session. {HELD}{note}", said(&stopped));
                         return self.finish(op, Some(run.id), State::Failed, "not_run", text).await;
                     }
                     Told::Unknown => {
-                        let text = format!("{} {HELD}", Self::stop_not_known(&short, &stopped));
+                        let text = format!("{} {HELD}{note}", Self::stop_not_known(&short, &stopped));
                         return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await;
                     }
                     Told::Done | Told::Refused => {}
                 }
                 if self.shows_no_process(&session).await {
-                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}")).await
+                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}{note}")).await
                 } else {
-                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process. {HELD}")).await
+                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process. {HELD}{note}")).await
                 }
             }
             Sight::Gone => self.finish(op, Some(run.id), State::Failed, "session_gone", format!("Claude Code no longer lists the session. {HELD}")).await,
@@ -1335,6 +1419,14 @@ impl Runner {
     /// Code's own refusal is passed on as it is; `discard` is the word it
     /// asks for before it throws work away, given only by the user. The
     /// user's alone.
+    ///
+    /// The task's view is ended first, by this removal itself and only once
+    /// the removal is on record ([`Self::detach`]): while a removal is not
+    /// settled nothing is sent to the session, and that is what keeps a
+    /// message back once the open view no longer does. No hold is put on
+    /// for it. If the view's end cannot be written down, nothing is
+    /// removed. A client that has not ended does not keep the session from
+    /// being removed; the answer then says both.
     pub async fn remove(&self, task_id: i64, by: Actor, discard: Option<&str>) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1346,31 +1438,42 @@ impl Runner {
             Ok(found) => found,
             Err(none) => return self.finish(op, None, State::Failed, "no_session", format!("{none:#}")).await,
         };
+        let not_closed = |why: &str| format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was removed");
         let listed = self.listed().await;
         if registry::sight(listed.as_ref(), &session) == Sight::Gone {
+            let view = self.detach(task_id, run.id).await;
+            if let Detached::NotWritten(why) = &view {
+                return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+            }
             self.end_run(run.id).await?;
-            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", "Claude Code no longer lists the session").await;
+            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", format!("Claude Code no longer lists the session.{}", view.note())).await;
         }
         let short = match own_short(listed.as_ref(), &run) {
             Ok(short) => short,
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
         };
+        // The removal is on record: now the view.
+        let view = self.detach(task_id, run.id).await;
+        if let Detached::NotWritten(why) = &view {
+            return self.finish(op, Some(run.id), State::Failed, "view_not_closed", not_closed(why)).await;
+        }
+        let note = view.note();
         let reply = self.claude.remove(&short, discard).await;
         match read_removal(&reply, &short) {
             Told::Done => {
                 self.end_run(run.id).await?;
-                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed")).await
+                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed.{note}")).await
             }
             // Claude Code's own refusal, passed on word for word.
-            Told::Refused => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", said(&reply)).await,
-            Told::NotRun => self.finish(op, Some(run.id), State::Failed, "not_run", format!("the removal could not be run: {}", said(&reply))).await,
+            Told::Refused => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", format!("{}{note}", said(&reply))).await,
+            Told::NotRun => self.finish(op, Some(run.id), State::Failed, "not_run", format!("the removal could not be run: {}.{note}", said(&reply))).await,
             Told::Unknown => {
                 let how = match reply.ran {
                     Ran::TimedOut => "it did not answer in time".to_string(),
                     Ran::Finished { code: None } => "its end was not seen".to_string(),
                     _ => format!("it ended with an error that is no refusal known here ({})", said(&reply).lines().next().unwrap_or("it said nothing")),
                 };
-                let text = format!("whether session {short} was removed is not known: {how}. The removal may still happen. Nothing is sent to the session until this is settled, or until you give it up");
+                let text = format!("whether session {short} was removed is not known: {how}. The removal may still happen. Nothing is sent to the session until this is settled, or until you give it up.{note}");
                 self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
             }
         }
@@ -1478,7 +1581,8 @@ impl Runner {
     ///
     /// `live` is asked for the run's terminal if it has one whose client
     /// still runs. That one is shown again: nothing is started, so nothing
-    /// is asked of Claude Code and nothing is refused.
+    /// is asked of Claude Code and none of a wake's checks is made. (That it
+    /// is shown is written down, so the database has to take the write.)
     ///
     /// Otherwise `attach` is to start a client, with the run, the short id
     /// to attach to, and the folder to start it in. **A client that is
@@ -1674,6 +1778,14 @@ impl Runner {
         let Some(left_by_itself) = the_end().await else {
             return Ok(false);
         };
+        self.write_view_end(run, left_by_itself).await?;
+        give_up().await;
+        Ok(true)
+    }
+
+    /// Write down the end of the view of `run`'s session, whole: see
+    /// [`Self::close_view`]. For whoever holds the run's task.
+    async fn write_view_end(&self, run: i64, left_by_itself: bool) -> Result<()> {
         let at = now();
         let mut writing = self.db.pool().begin().await?;
         FollowUps::set_attached_within(&mut writing, run, false).await?;
@@ -1704,8 +1816,34 @@ impl Runner {
             .execute(&mut *writing)
             .await?;
         writing.commit().await?;
-        give_up().await;
-        Ok(true)
+        Ok(())
+    }
+
+    /// End the view of `run`'s session, for a stop or a removal of that
+    /// session: asked only once that operation's own barrier is on record
+    /// (the hold, or the removal as under way), because an open view keeps
+    /// messages from the session and its end must not let one through.
+    /// The task is the caller's own all the while.
+    ///
+    /// A client that has ended has its end written down, as
+    /// [`Self::close_view`] writes it, and its view is then given up. A
+    /// client that has not ended is left as it is, with everything that is
+    /// on record of it: the caller goes on, and says so.
+    async fn detach(&self, task_id: i64, run: i64) -> Detached {
+        let Some(views) = self.detach.get().and_then(std::sync::Weak::upgrade) else {
+            return Detached::NoView;
+        };
+        match views.see_out(task_id, run).await {
+            Seen::NoView => Detached::NoView,
+            Seen::StillRuns => Detached::StillRuns,
+            Seen::Ended { left_by_itself } => match self.write_view_end(run, left_by_itself).await {
+                Ok(()) => {
+                    views.give_up(task_id, run).await;
+                    Detached::Ended
+                }
+                Err(failed) => Detached::NotWritten(format!("{failed:#}")),
+            },
+        }
     }
 
     /// Look again for the session of the task's start, if that start is not
@@ -1939,6 +2077,8 @@ mod tests {
         list_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// When set, a stop waits here.
         stop_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, a removal waits here.
+        remove_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// A row the list will show after so many more looks.
         late: Kept<Option<(usize, Value)>>,
         /// Every prompt a session took.
@@ -1986,6 +2126,7 @@ mod tests {
                 gate: Default::default(),
                 list_gate: Default::default(),
                 stop_gate: Default::default(),
+                remove_gate: Default::default(),
                 late: Default::default(),
                 taken: Default::default(),
                 copy_rows: Default::default(),
@@ -2220,6 +2361,10 @@ mod tests {
         fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("remove {short_id} {}", discard.unwrap_or("-")), false).await;
+                let gate = self.remove_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
                 let how = self.removes.lock().unwrap().pop_front().unwrap_or(Remove::Removes);
                 match how {
                     Remove::Removes => {
@@ -4727,9 +4872,10 @@ mod tests {
     }
 
     /// A terminal of the run whose client still runs is shown again. Nothing
-    /// is started, so nothing is asked of Claude Code and nothing is refused:
-    /// not for the project's limit, and not for the opening that client
-    /// belongs to, which is under way for as long as the client runs.
+    /// is started, so nothing is asked of Claude Code and none of a wake's
+    /// checks is made: not the project's limit, and not the one for the
+    /// opening that client belongs to, which is under way for as long as
+    /// the client runs.
     #[tokio::test]
     async fn a_terminal_that_is_still_there_is_shown_again_and_nothing_is_started() {
         let w = started().await;
@@ -4921,6 +5067,250 @@ mod tests {
         assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 1").await, None);
         // A run that is not there is an error, not a silent nothing.
         assert!(w.runner.close_view(99, || async { Some(true) }, || async {}).await.is_err());
+    }
+
+    /// Stand-in views: they say of a run's view what the test tells them to,
+    /// and note what they were asked.
+    struct SomeViews {
+        seen: Kept<Seen>,
+        /// When set, seeing a client out waits here.
+        gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        asked: Kept<Vec<String>>,
+    }
+
+    impl SomeViews {
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Detach for SomeViews {
+        fn see_out(&self, task: i64, run: i64) -> BoxFuture<'_, Seen> {
+            Box::pin(async move {
+                self.asked.lock().unwrap().push(format!("see out {task} {run}"));
+                let gate = self.gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                *self.seen.lock().unwrap()
+            })
+        }
+
+        fn give_up(&self, task: i64, run: i64) -> BoxFuture<'_, ()> {
+            Box::pin(async move { self.asked.lock().unwrap().push(format!("give up {task} {run}")) })
+        }
+    }
+
+    impl World {
+        /// Give `runner` views that say `seen` of every run's view.
+        fn views_for(runner: &Runner, seen: Seen) -> Arc<SomeViews> {
+            let views = Arc::new(SomeViews { seen: Kept::new(seen), gate: Default::default(), asked: Default::default() });
+            let weak: std::sync::Weak<dyn Detach> = Arc::downgrade(&(views.clone() as Arc<dyn Detach>));
+            runner.set_detach(weak);
+            views
+        }
+
+        /// The same for this world's own runner.
+        fn views(&self, seen: Seen) -> Arc<SomeViews> {
+            Self::views_for(&self.runner, seen)
+        }
+
+        /// What a turn's end would be given now: a claim, as the hook server makes it, with no
+        /// lock of the runner's. (If one is given, the message is taken.)
+        async fn a_turn_end_is_given(&self) -> bool {
+            self.queue.claim(1, Route::TurnEnd).await.unwrap().is_some()
+        }
+
+        async fn hold(&self) -> i64 {
+            self.one("SELECT hold FROM tasks WHERE id = 1").await
+        }
+    }
+
+    /// Wait, at most five seconds, for `$ok` to hold.
+    macro_rules! eventually {
+        ($ok:expr, $($why:tt)+) => {{
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !$ok {
+                assert!(std::time::Instant::now() < deadline, $($why)+);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }};
+    }
+
+    /// Finding 4ad4b7fa. A stop ends the task's view itself, and only once
+    /// the task is on hold and the stop is on record: an open view keeps
+    /// messages from the session, and ending it must not let one through
+    /// before the hold does the same. Here the view's end, and then the stop
+    /// itself, are held back: at neither moment is a turn's end given the
+    /// waiting message, and the watcher's asking waits its turn.
+    #[tokio::test]
+    async fn a_stop_ends_the_tasks_view_only_once_the_task_is_on_hold() {
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        let (at_the_view, at_the_stop) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        *views.gate.lock().unwrap() = Some(at_the_view.clone());
+        *w.fake.stop_gate.lock().unwrap() = Some(at_the_stop.clone());
+        let stopping = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.stop(task, Actor::User).await.unwrap() }
+        });
+        eventually!(views.asked() == ["see out 1 1"], "the view was not asked to end: {:?}", views.asked());
+        // The view is being ended: the task is on hold already, and its stop is on record.
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await.last().unwrap().as_str()), (1, 1, "stop user running "));
+        assert!(!w.a_turn_end_is_given().await, "a message went out while the view of a task that is being stopped was ended");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "the session was told to stop before its view was ended");
+        at_the_view.add_permits(1);
+        // The view has ended, and its end is written down; the stop itself has not answered yet.
+        eventually!(w.fake.commands().len() == 1, "the session was not told to stop");
+        assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await[1].as_str()), (1, 0, "attach user succeeded left"));
+        assert!(!w.a_turn_end_is_given().await, "a message went out between the end of the view and the stop");
+        let pumping = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.pump(task).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!pumping.is_finished(), "a wake was decided while the task was being stopped");
+        at_the_stop.add_permits(1);
+        assert_eq!(word(&stopping.await.unwrap()), (State::Succeeded, "stopped"));
+        assert_eq!(word(&pumping.await.unwrap()), (State::Nothing, "held"));
+        assert!(!w.a_turn_end_is_given().await);
+
+        // A session that has no process is not told anything; its view is ended all the same,
+        // so that no key typed into a forgotten view wakes a task that was stopped.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "no_process"));
+        assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await[1].as_str()), (1, 0, "attach user succeeded left"));
+
+        // No view: nothing to end, and nothing given up.
+        let w = started().await;
+        let views = w.views(Seen::NoView);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "stopped"));
+        assert_eq!(views.asked(), ["see out 1 1"]);
+    }
+
+    /// Finding 4ad4b7fa. A removal ends the task's view itself, once the
+    /// removal is on record: while a removal is not settled nothing is sent
+    /// to the session, so the record is what keeps a message back when the
+    /// open view no longer does. No hold is put on for it.
+    #[tokio::test]
+    async fn a_removal_ends_the_tasks_view_only_once_it_is_on_record() {
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        let (at_the_view, at_the_removal) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        *views.gate.lock().unwrap() = Some(at_the_view.clone());
+        *w.fake.remove_gate.lock().unwrap() = Some(at_the_removal.clone());
+        let removing = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.remove(task, Actor::User, None).await.unwrap() }
+        });
+        eventually!(views.asked() == ["see out 1 1"], "the view was not asked to end: {:?}", views.asked());
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await.last().unwrap().as_str()), (0, 1, "remove user running "));
+        assert!(!w.a_turn_end_is_given().await, "a message went out while the view of a task that is being removed was ended");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "the session was removed before its view was ended");
+        at_the_view.add_permits(1);
+        eventually!(w.fake.commands().len() == 1, "the session was not removed");
+        assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user succeeded left"));
+        assert!(!w.a_turn_end_is_given().await, "a message went out between the end of the view and the removal");
+        // Claude Code refuses: the session stays, with no view and no hold. Its message goes at its next turn end.
+        let kept = "kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+        w.fake.removes.lock().unwrap().push_back(Remove::Refuses(kept));
+        at_the_removal.add_permits(1);
+        assert_eq!(word(&removing.await.unwrap()), (State::Failed, "refused_by_claude"));
+        assert_eq!((w.hold().await, w.attached().await), (0, 0), "a removal that was refused left a hold, or a view");
+        assert!(w.a_turn_end_is_given().await, "a removal that was refused went on keeping messages from the session");
+
+        // A session that is no longer listed: its run is ended, and its view first.
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: false });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.show(SESSIONS[0], Shown::Absent);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
+        assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+    }
+
+    /// Finding 4ad4b7fa. The end of the view could not be written down: the
+    /// session is told nothing, and the view is not given up. A stop leaves
+    /// its hold on all the same; a removal is settled as not made.
+    #[tokio::test]
+    async fn a_stop_or_a_removal_whose_view_could_not_be_closed_tells_the_session_nothing() {
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Failed, "view_not_closed"), "{stopped:?}");
+        assert!(stopped.text.contains("on hold"), "{}", stopped.text);
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await[1].as_str()), (1, 1, "attach user running "));
+        let removed = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removed), (State::Failed, "view_not_closed"), "{removed:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "the session was told something although its view could not be closed");
+        assert_eq!(views.asked(), ["see out 1 1", "see out 1 1"], "a view whose end could not be written down was given up");
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await, None);
+        // Once it can be written, the removal is made.
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+    }
+
+    /// The reviewer's condition on finding 4ad4b7fa. A client that was asked
+    /// to leave, and told to end, and has not ended, does not keep a task
+    /// from being stopped or removed. But the answer says both things: what
+    /// became of the session, and that the client is still there. Nothing is
+    /// written down for that client: the run stays open in a view on record,
+    /// with its opening under way, until the client's end is seen.
+    #[tokio::test]
+    async fn a_client_that_has_not_ended_does_not_keep_a_task_from_being_stopped_or_removed() {
+        let w = started().await;
+        let views = w.views(Seen::StillRuns);
+        assert!(w.open(w.task).await.0.is_ok());
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Succeeded, "stopped"), "{stopped:?}");
+        assert!(stopped.text.contains("has not ended") && stopped.text.contains("on hold"), "{}", stopped.text);
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await[1].as_str()), (1, 1, "attach user running "), "something was written down for a client that has not ended");
+        assert_eq!(views.asked(), ["see out 1 1"], "the view of a client that has not ended was given up");
+
+        let removed = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removed), (State::Succeeded, "removed"), "{removed:?}");
+        assert!(removed.text.contains("has not ended"), "{}", removed.text);
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await.is_some());
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (1, "attach user running "), "something was written down for a client that has not ended");
+        // When that client ends at last, its end is written down as any other, for the run that is over.
+        w.client_was_ended().await;
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+    }
+
+    /// Finding 4ad4b7fa. Whoever asked for the stop goes away while the
+    /// view is being ended. What was put on record first stands: the hold,
+    /// and the stop as under way. Nothing is sent to the session until the
+    /// user has said what is to become of that stop.
+    #[tokio::test]
+    async fn a_stop_that_is_cut_short_while_its_view_is_ended_keeps_messages_back() {
+        let w = started().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        *views.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.stop(w.task, Actor::User)).await;
+        assert!(cut.is_err(), "the stop answered");
+        assert_eq!((w.hold().await, w.attached().await, w.ops().await.last().unwrap().as_str()), (1, 1, "stop user running "));
+        assert!(!w.a_turn_end_is_given().await);
+        // The app is started again: no view is open any more. The stop is not known, and the hold is still on.
+        let again = w.restarted(Duration::ZERO);
+        w.queue.clear_attached().await.unwrap();
+        again.reconcile().await.unwrap();
+        assert!(!w.a_turn_end_is_given().await, "a message went out after a stop that was cut short");
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        assert_eq!(w.hold().await, 1);
     }
 
     #[test]
