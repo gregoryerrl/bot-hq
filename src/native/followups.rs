@@ -11,6 +11,8 @@
 //!    │               ├─▶ uncertain       no record in time: the user decides
 //!    └─ the hook said "not printed", once
 //! queued, uncertain ─▶ cancelled         by the user
+//! uncertain ─▶ cancelled, and a NEW message queued in its place
+//!                                        by the user ("send again")
 //! ```
 //!
 //! **Only one thing sends a claimed message back to the queue:** the hook's
@@ -22,6 +24,12 @@
 //! **A late word about an earlier offer changes nothing.** Each claim has a
 //! number, and "not delivered" and "uncertain" act only on the offer they
 //! name.
+//!
+//! **Messages go out in the order they were written.** A message that is
+//! sent again is a new message with a new tag, and waits in the place of the
+//! one it replaces (`in_place_of`: the first message's row, however often it
+//! is sent again), so that a later message does not go before it. That holds
+//! among messages that still wait: one that has left already has left.
 //!
 //! **Nothing is claimed while the task is on hold or its session is open in a
 //! task view.** Both are stored (`tasks.hold`, `runs.attached`) and read by
@@ -116,6 +124,17 @@ fn sender_of(word: &str) -> Result<Sender> {
         "user" => Ok(Sender::User),
         other => bail!("a follow-up from {other:?}"),
     }
+}
+
+/// What became of sending a message again: see [`FollowUps::send_again_within`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Again {
+    /// The old message is closed, and its text waits again under this tag,
+    /// for the same run and in the old message's place in line.
+    Queued { tag: String, run_id: i64 },
+    /// The run the message was for is over. Nothing was changed. Its text,
+    /// for a new message to whatever session the task has now.
+    RunOver { text: String },
 }
 
 /// A turn of a run's own session has ended.
@@ -217,7 +236,7 @@ impl FollowUps {
                                      WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')
                                        AND NOT (o.kind = 'resume' AND EXISTS (
                                                   SELECT 1 FROM follow_ups a WHERE a.state = 'accepted' AND a.tag = json_extract(o.payload, '$.tag')))))
-                           ORDER BY f.id LIMIT 1)
+                           ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
           RETURNING tag, text, from_actor, offers",
         )
@@ -323,35 +342,63 @@ impl FollowUps {
     }
 
     /// The user sends an uncertain message again: the old one is closed and a
-    /// NEW message, with a new tag, joins the queue. Both happen or neither
-    /// does: one transaction, so a failure cannot lose the message.
-    pub async fn send_again(&self, tag: &str) -> Result<String> {
-        self.send_again_as(tag, &new_tag()).await
+    /// NEW message, with a new tag, waits in its place. Both are parts of the
+    /// change `within`, which the caller commits whole or not at all: a
+    /// failure cannot lose the message, and whatever else the caller gives up
+    /// for it stands or falls with it.
+    ///
+    /// Only a message that is uncertain at that moment: the statement that
+    /// closes it reads its state, so a message whose arrival was seen a
+    /// moment before ([`Self::accept`]) is not sent again, and one that is
+    /// sent again first is not accepted under its old tag after.
+    ///
+    /// And only while the message's own run is not over. Nobody sends on
+    /// what waits for a run that has ended, so nothing is changed then, and
+    /// the message's text is handed back.
+    pub async fn send_again_within(within: &mut sqlx::SqliteConnection, tag: &str) -> Result<Again> {
+        Self::send_again_as(within, tag, &new_tag()).await
     }
 
-    async fn send_again_as(&self, tag: &str, new_tag: &str) -> Result<String> {
-        let mut tx = self.db.pool().begin().await?;
-        let row = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE tag = ? AND state = 'uncertain' RETURNING run_id, text, from_actor")
-            .bind(tag)
-            .fetch_optional(&mut *tx)
-            .await?
-            .with_context(|| format!("{tag} is not a message waiting for that decision"))?;
-        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
-            .bind(row.try_get::<i64, _>("run_id")?)
+    async fn send_again_as(within: &mut sqlx::SqliteConnection, tag: &str, new_tag: &str) -> Result<Again> {
+        let closed = sqlx::query(
+            "UPDATE follow_ups SET state = 'cancelled'
+              WHERE tag = ? AND state = 'uncertain'
+                AND EXISTS (SELECT 1 FROM runs WHERE runs.id = follow_ups.run_id AND runs.ended_at IS NULL)
+          RETURNING id, run_id, text, from_actor, in_place_of",
+        )
+        .bind(tag)
+        .fetch_optional(&mut *within)
+        .await?;
+        let Some(row) = closed else {
+            // Nothing was closed. Why not is read by the same change, after its own statement.
+            let found: Option<(String, String)> = sqlx::query_as("SELECT state, text FROM follow_ups WHERE tag = ?").bind(tag).fetch_optional(&mut *within).await?;
+            return match found {
+                Some((state, text)) if state == "uncertain" => Ok(Again::RunOver { text }),
+                _ => bail!("{tag} is not a message waiting for that decision"),
+            };
+        };
+        let run_id: i64 = row.try_get("run_id")?;
+        // The place in line is the first message's, however often it is sent again.
+        let place: i64 = match row.try_get::<Option<i64>, _>("in_place_of")? {
+            Some(first) => first,
+            None => row.try_get("id")?,
+        };
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, in_place_of, created_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+            .bind(run_id)
             .bind(new_tag)
             .bind(row.try_get::<String, _>("text")?)
             .bind(row.try_get::<String, _>("from_actor")?)
+            .bind(place)
             .bind(now())
-            .execute(&mut *tx)
+            .execute(&mut *within)
             .await
             .context("queueing the message again")?;
-        tx.commit().await?;
-        Ok(new_tag.to_string())
+        Ok(Again::Queued { tag: new_tag.to_string(), run_id })
     }
 
     async fn stored(&self, filter: &str, id: Option<i64>) -> Result<Vec<Stored>> {
         let sql = format!(
-            "SELECT tag, run_id, text, from_actor, state, claim_route, offers, claimed_at FROM follow_ups {filter} ORDER BY id"
+            "SELECT tag, run_id, text, from_actor, state, claim_route, offers, claimed_at FROM follow_ups {filter} ORDER BY COALESCE(in_place_of, id), id"
         );
         let mut query = sqlx::query(&sql);
         if let Some(id) = id {
@@ -373,7 +420,8 @@ impl FollowUps {
         Ok(out)
     }
 
-    /// Every follow-up of a run, oldest first.
+    /// Every follow-up of a run, as they stand in line: oldest first, and a
+    /// message that was sent again right after the one it replaces.
     pub async fn for_run(&self, run_id: i64) -> Result<Vec<Stored>> {
         self.stored("WHERE run_id = ?", Some(run_id)).await
     }
@@ -689,6 +737,26 @@ mod tests {
 
     async fn state(f: &FollowUps, tag: &str) -> String {
         sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(tag).fetch_one(f.db.pool()).await.unwrap()
+    }
+
+    /// [`FollowUps::send_again_within`] as a change of its own, under the
+    /// tag `new` when one is given.
+    async fn send_again_as(f: &FollowUps, tag: &str, new: Option<&str>) -> Result<Again> {
+        let mut change = f.db.pool().begin().await?;
+        let again = match new {
+            Some(new) => FollowUps::send_again_as(&mut change, tag, new).await?,
+            None => FollowUps::send_again_within(&mut change, tag).await?,
+        };
+        change.commit().await?;
+        Ok(again)
+    }
+
+    /// The tag a message was queued again under.
+    async fn send_again(f: &FollowUps, tag: &str) -> Result<String> {
+        match send_again_as(f, tag, None).await? {
+            Again::Queued { tag, .. } => Ok(tag),
+            other => bail!("not queued again: {other:?}"),
+        }
     }
 
     fn question(run: i64, session: &str) -> TurnEnd {
@@ -1041,10 +1109,10 @@ mod tests {
         let out = f.claim(run, Route::Resume).await.unwrap().unwrap();
         assert!(!f.cancel(&tag).await.unwrap(), "a message that has left was called back");
         assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
-        assert!(f.send_again(&waiting).await.is_err(), "a cancelled message was sent again");
+        assert!(send_again(&f, &waiting).await.is_err(), "a cancelled message was sent again");
 
         // Sent again: the old one is closed, a new one with a new tag waits.
-        let anew = f.send_again(&tag).await.unwrap();
+        let anew = send_again(&f, &tag).await.unwrap();
         assert_ne!(anew, tag);
         assert_eq!((state(&f, &tag).await.as_str(), state(&f, &anew).await.as_str()), ("cancelled", "queued"));
         let again = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
@@ -1071,15 +1139,82 @@ mod tests {
         assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
 
         // The new message's tag is already in use: it cannot be stored.
-        assert!(f.send_again_as(&tag, &taken).await.is_err());
+        assert!(send_again_as(&f, &tag, Some(&taken)).await.is_err());
         assert_eq!(state(&f, &tag).await, "uncertain", "the old message was closed although its replacement was not stored");
         // And it can still be sent again, or dropped: one message closed, one new one.
         let before = f.for_run(run).await.unwrap().len();
-        let anew = f.send_again(&tag).await.unwrap();
+        let anew = send_again(&f, &tag).await.unwrap();
         assert_eq!((state(&f, &tag).await.as_str(), state(&f, &anew).await.as_str()), ("cancelled", "queued"));
         let all = f.for_run(run).await.unwrap();
         assert_eq!(all.len(), before + 1);
         assert_eq!(all.iter().filter(|m| m.state == "queued").count(), 1);
+    }
+
+    /// A message that is sent again waits in the place of the one it
+    /// replaces, so that a later message does not go before it; and it keeps
+    /// that place when it is sent again a second time. They are listed in
+    /// that order too.
+    #[tokio::test]
+    async fn a_message_sent_again_keeps_its_place_in_line() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let first = f.enqueue(run, "first", Sender::User).await.unwrap();
+        f.enqueue(run, "second", Sender::Driver).await.unwrap();
+        let out = f.claim(run, Route::Resume).await.unwrap().unwrap();
+        assert!(f.mark_uncertain(&first, out.offer).await.unwrap());
+        let again = send_again(&f, &first).await.unwrap();
+        let out = f.claim(run, Route::Resume).await.unwrap().unwrap();
+        assert_eq!((out.follow_up.tag.as_str(), out.follow_up.text.as_str(), out.offer), (again.as_str(), "first", 1), "a later message went before the one that was sent again");
+        // Never seen to arrive either, and sent again once more.
+        assert!(f.mark_uncertain(&again, out.offer).await.unwrap());
+        let once_more = send_again(&f, &again).await.unwrap();
+        let out = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+        assert_eq!((out.follow_up.tag.as_str(), out.follow_up.text.as_str()), (once_more.as_str(), "first"), "a later message went before one that was sent again twice");
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().unwrap().follow_up.text, "second");
+        // Each time under a tag of its own; and a tag that was closed vouches for nothing.
+        assert!(first != again && again != once_more && first != once_more);
+        assert!(!f.accept(&first).await.unwrap() && !f.accept(&again).await.unwrap(), "a closed message's tag was taken for the arrival of the one that replaced it");
+        let listed: Vec<(String, String)> = f.for_run(run).await.unwrap().into_iter().map(|m| (m.text, m.state)).collect();
+        let listed: Vec<(&str, &str)> = listed.iter().map(|(text, state)| (text.as_str(), state.as_str())).collect();
+        assert_eq!(listed, [("first", "cancelled"), ("first", "cancelled"), ("first", "claimed"), ("second", "claimed")]);
+    }
+
+    /// Seeing a message arrive and sending it again cannot both happen:
+    /// whichever comes first decides, and the other finds nothing to do.
+    #[tokio::test]
+    async fn a_message_is_seen_to_arrive_or_sent_again_never_both() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        // Seen to arrive first: there is nothing to send again.
+        let seen = f.enqueue(run, "seen", Sender::User).await.unwrap();
+        let out = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+        assert!(f.mark_uncertain(&seen, out.offer).await.unwrap());
+        assert!(f.accept(&seen).await.unwrap());
+        assert!(send_again(&f, &seen).await.is_err(), "a message that was seen to arrive was sent again");
+        assert_eq!(f.for_run(run).await.unwrap().len(), 1);
+        // Sent again first: the old tag is closed, and is not accepted after.
+        let old = f.enqueue(run, "sent again", Sender::User).await.unwrap();
+        let out = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+        assert!(f.mark_uncertain(&old, out.offer).await.unwrap());
+        let new = send_again(&f, &old).await.unwrap();
+        assert!(!f.accept(&old).await.unwrap(), "a message that was closed was accepted after all");
+        assert_eq!((state(&f, &old).await.as_str(), state(&f, &new).await.as_str()), ("cancelled", "queued"));
+    }
+
+    /// Nothing is queued again for a run that is over: nobody would send it
+    /// on. The message stays as it is, and its text is handed back.
+    #[tokio::test]
+    async fn a_message_of_a_run_that_is_over_is_not_queued_again() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let tag = f.enqueue(run, "the uncertain one", Sender::Driver).await.unwrap();
+        let out = f.claim(run, Route::Resume).await.unwrap().unwrap();
+        assert!(f.mark_uncertain(&tag, out.offer).await.unwrap());
+        sqlx::query("UPDATE runs SET ended_at = 'then' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+        assert_eq!(send_again_as(&f, &tag, None).await.unwrap(), Again::RunOver { text: "the uncertain one".into() });
+        let all: Vec<(String, String)> = f.for_run(run).await.unwrap().into_iter().map(|m| (m.tag, m.state)).collect();
+        assert_eq!(all, [(tag, "uncertain".to_string())], "something was changed for a run that is over");
+        assert!(send_again_as(&f, "fu-nonesuch000", None).await.is_err(), "a message nobody has was sent again");
     }
 
     /// The same finding, when whoever is sending it again goes away part way.
@@ -1100,7 +1235,7 @@ mod tests {
             let anew = format!("fu-given-up-{steps:02}");
             {
                 // Run it for so many steps, then let go of it, finished or not.
-                let mut sending = Box::pin(f.send_again_as(&tag, &anew));
+                let mut sending = Box::pin(send_again_as(&f, &tag, Some(&anew)));
                 for _ in 0..steps {
                     if futures::poll!(sending.as_mut()).is_ready() {
                         break;

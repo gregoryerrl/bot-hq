@@ -19,6 +19,10 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Schema 1. Every statement is safe to run again on a database that has it.
 ///
+/// Until a build with this area has run on real data, schema 1 itself is
+/// still changed in place (last: `follow_ups.in_place_of`). From then on a
+/// change is a new version, with its own step from the one before.
+///
 /// Stored task status is the user's (or the Driver's) word about a task:
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing
 /// right now is observed, kept on its run (`sight`), and never a status.
@@ -97,6 +101,7 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     claimed_at  TEXT,
     accepted_at TEXT,
     offers      INTEGER NOT NULL DEFAULT 0,
+    in_place_of INTEGER REFERENCES follow_ups(id),
     created_at  TEXT NOT NULL
 );
 
