@@ -138,9 +138,6 @@ struct Looked {
     unread: Vec<(String, String)>,
     /// The file of every number that one file alone carries.
     files: BTreeMap<i64, Read>,
-    /// The highest number any file carries (0 when none does), also one that
-    /// two files carry.
-    highest: i64,
 }
 
 impl Looked {
@@ -208,16 +205,18 @@ impl Tasks {
 
     /// Make a new task: its file in the library, and its row. Its number is
     /// the next one above every number a file or a row of the project
-    /// carries. Refused while a file under `tasks/` cannot be read: which
-    /// numbers are taken cannot be told then. And refused without a title.
+    /// carries, after a look of its own. Refused while a file under `tasks/`
+    /// cannot be read: which numbers are taken cannot be told then. And
+    /// refused without a title.
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
         let looked = self.sync_looked(project).await?;
         // A file that is only no task file does not keep a task from being made; one that was not read does.
         anyhow::ensure!(looked.found.complete, "which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", looked.missed());
-        let highest_in_rows: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
-        let number = looked.highest.max(highest_in_rows.unwrap_or(0)) + 1;
+        // The look has given every number a file carries its row, so the rows hold every number that is taken.
+        let highest: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
+        let number = highest.unwrap_or(0) + 1;
         let path = taskfile::suggested_path(number, title);
         let file = taskfile::TaskFile::new(number, title, source, brief);
         // The file first: one that is saved without its row is found by the next look.
@@ -244,9 +243,7 @@ impl Tasks {
     /// number is not carried by one file alone, and when there is nothing
     /// under `## Brief`.
     pub async fn brief_at_launch(&self, task: i64) -> Result<AtLaunch> {
-        // A row's project and number never change.
-        let (project, number): (String, i64) =
-            sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?.with_context(|| format!("there is no task {task}"))?;
+        let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
         let looked = self.sync_looked(&project).await?;
         if !looked.found.complete {
@@ -410,12 +407,11 @@ impl Tasks {
             sqlx::query("UPDATE tasks SET problem = ?, updated_at = ? WHERE id = ?").bind(problem).bind(&at).bind(id).execute(&mut *writing).await?;
         }
         writing.commit().await?;
-        let highest = found.tasks.keys().chain(found.claimed_twice.keys()).copied().max().unwrap_or(0);
         let mut problems = found.problems;
         problems.extend(unread.iter().cloned());
         problems.sort();
         let files = found.tasks.into_iter().filter_map(|(number, (path, file))| texts.remove(&path).map(|text| (number, Read { path, text, file }))).collect();
-        Ok(Looked { found: Synced { problems, complete }, unread, files, highest })
+        Ok(Looked { found: Synced { problems, complete }, unread, files })
     }
 }
 
