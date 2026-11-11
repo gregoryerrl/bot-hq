@@ -1135,9 +1135,49 @@ mod tests {
         *w.shelf.on_write.lock().unwrap() = Some(Box::new(move || at_the_write.store(counting.lock().unwrap().len(), Ordering::SeqCst)));
         said(&mut changes);
         assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
-        let all = said(&mut changes);
-        assert!(all.iter().all(|change| *change == pilot) && all.len() > said_before_the_line.load(Ordering::SeqCst), "the last notice of a start came before its line was in the task's log: {} notices, {} of them before the write", all.len(), said_before_the_line.load(Ordering::SeqCst));
+        // Once at once (the session runs from then on, and the note can take a while), and once
+        // more when the note is in the task's log.
+        assert_eq!(
+            (said_before_the_line.load(Ordering::SeqCst), said(&mut changes)),
+            (1, vec![pilot.clone(), pilot.clone()]),
+            "a start that was made is said at once, and again after its line is in the task's log (how much was said before the line was written, and all that was said)"
+        );
         *w.shelf.on_write.lock().unwrap() = None;
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A look says so when it changed anything of a task that is shown: its
+    /// title, what is wrong with it, or the file it is. With the watcher
+    /// stopped, so that every notice here is the area's own.
+    #[tokio::test]
+    async fn a_look_says_so_for_whatever_of_a_task_it_changed() {
+        let w = World::new();
+        let (area, _task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
+        let nothing: [Changed; 0] = [];
+        let mut changes = area.changes();
+
+        // Its title.
+        w.shelf.put("tasks/001-export.md", &A_TASK.replace("Fix the export button", "Mend the export button"));
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), [pilot.clone()], "a look that found a new title did not say so");
+
+        // What is wrong with it: said when it is found, not again while it stands, and when it is gone.
+        w.shelf.put("tasks/001-copy.md", A_TASK);
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), [pilot.clone()], "a look that found a problem did not say so");
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), nothing, "a look that found the same problem again said so again");
+        w.shelf.files.lock().unwrap().remove("tasks/001-copy.md");
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), [pilot.clone()], "a look that found the problem gone did not say so");
+
+        // The file it is.
+        let text = w.shelf.files.lock().unwrap().remove("tasks/001-export.md").unwrap();
+        w.shelf.put("tasks/001-the-export.md", &text);
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), [pilot.clone()], "a look that found the task's file under a new name did not say so");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
