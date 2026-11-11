@@ -55,6 +55,16 @@ pub struct Synced {
     pub complete: bool,
 }
 
+/// A task's file as it is now, for the task's page: see [`Tasks::read`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRead {
+    pub path: String,
+    pub source: Option<String>,
+    pub brief: String,
+    pub decisions: String,
+    pub log: String,
+}
+
 /// A task that [`Tasks::create`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
@@ -286,6 +296,31 @@ impl Tasks {
     /// read before the project is held.
     async fn row(&self, task: i64) -> Result<(String, i64)> {
         sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?.with_context(|| format!("there is no task {task}"))
+    }
+
+    /// The task's file as it is at this moment, for the task's page. It is
+    /// read at the path the last look found it under; no look is made here,
+    /// and nothing is written. `Err` in the answer is what to show in its
+    /// place: the file is gone, cannot be read, is no task file, or carries
+    /// another task's number now. A look at the project's task files puts
+    /// the task's row right.
+    pub async fn read(&self, task: i64) -> Result<Result<FileRead, String>> {
+        let row: Option<(String, i64, String)> = sqlx::query_as("SELECT project, number, file_path FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?;
+        let (project, number, path) = row.with_context(|| format!("there is no task {task}"))?;
+        let again = "Look at the project's task files again";
+        let text = match self.library.read(&project, &path).await {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Err(format!("the task's file is gone: it was {path}. {again}"))),
+            Err(why) => return Ok(Err(format!("the task's file {path} could not be read: {why:#}"))),
+        };
+        let file = match taskfile::TaskFile::parse(&text) {
+            Ok(file) => file,
+            Err(why) => return Ok(Err(format!("{path} is not a task file: {why}. {again}"))),
+        };
+        if file.number() != number {
+            return Ok(Err(format!("{path} carries task {} now, and this is task {number}. {again}", file.number())));
+        }
+        Ok(Ok(FileRead { path, source: file.source().map(str::to_string), brief: file.brief().to_string(), decisions: file.decisions().to_string(), log: file.log().to_string() }))
     }
 
     /// Say what the task is now: an `idea`, `agreed`, `done` or `dropped`.

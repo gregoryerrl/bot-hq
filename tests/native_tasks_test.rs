@@ -12,7 +12,7 @@ use anyhow::Result;
 use bot_hq::native::db::NativeDb;
 use bot_hq::native::library::{Library, Seen, Writer};
 use bot_hq::native::runner::Actor;
-use bot_hq::native::tasks::{AtLaunch, Files, Logged, Marked, Synced, Tasks};
+use bot_hq::native::tasks::{AtLaunch, FileRead, Files, Logged, Marked, Synced, Tasks};
 use bot_hq::policy::ViolationsLog;
 use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
@@ -665,3 +665,42 @@ async fn a_log_line_is_not_written_while_the_tasks_problem_stands() {
     assert!(matches!(&logged, Logged::NotWritten(why) if why.starts_with("two files carry task 1")), "{logged:?}");
     assert_eq!((f.on_disk("001-export.md"), f.writes()), (file(1, "Fix the export button"), 0), "the file that could still be read was taken for the task's");
 }
+
+/// A task's file is read for its page as it is at that moment, with no look
+/// in between. What cannot be shown is said in its place: a file that is
+/// gone, one that is no task file, one that carries another task's number.
+#[tokio::test]
+async fn a_tasks_file_is_read_for_its_page() {
+    let f = fixture().await;
+    f.put("001-export.md", "---\ntask: 1\ntitle: Fix the export button\nsource: https://example.invalid/issues/7\n---\n\n## Brief\n\nMake it download a CSV.\n\n## Decisions\n\n- CSV, not XLSX.\n\n## Log\n\n- 2026-11-11 10:00 · you · agreed\n");
+    f.look().await;
+    let task = f.id(1).await;
+    let page = FileRead {
+        path: "tasks/001-export.md".into(),
+        source: Some("https://example.invalid/issues/7".into()),
+        brief: "Make it download a CSV.".into(),
+        decisions: "- CSV, not XLSX.".into(),
+        log: "- 2026-11-11 10:00 · you · agreed".into(),
+    };
+    assert_eq!(f.tasks.read(task).await.unwrap(), Ok(page.clone()));
+
+    // Changed since the last look: read as it is now. Nothing is looked at again, and nothing written.
+    let (rows, writes) = (f.rows().await, f.writes());
+    f.put("001-export.md", "---\ntask: 1\ntitle: Mend the export button\n---\n\n## Brief\n\nMake it download a CSV, with a header row.\n");
+    let now = f.tasks.read(task).await.unwrap().expect("the file is there");
+    assert_eq!((now.brief.as_str(), now.source, now.decisions.as_str(), now.log.as_str()), ("Make it download a CSV, with a header row.", None, "", ""));
+    assert_eq!((f.rows().await, f.writes()), (rows, writes), "reading a task's file for its page looked at the files again, or wrote something");
+
+    // No task file any more; another task's file; gone.
+    f.put("001-export.md", "Just some notes.\n");
+    let why = f.tasks.read(task).await.unwrap().expect_err("a file that is no task file was shown as one");
+    assert!(why.contains("tasks/001-export.md") && why.contains("not a task file"), "{why}");
+    f.put("001-export.md", file(2, "Another task"));
+    let why = f.tasks.read(task).await.unwrap().expect_err("another task's file was shown as this task's");
+    assert!(why.contains("carries task 2") && why.contains("task 1"), "{why}");
+    f.take_away("001-export.md");
+    let why = f.tasks.read(task).await.unwrap().expect_err("a file that is gone was shown");
+    assert!(why.contains("is gone") && why.contains("tasks/001-export.md"), "{why}");
+    assert!(f.tasks.read(99).await.is_err(), "a task that is not there has a page");
+}
+
