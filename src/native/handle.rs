@@ -48,7 +48,7 @@ use tokio::time::Instant;
 const FOR_THE_WORD: Duration = Duration::from_millis(250);
 
 /// How long an area gets to end when it is ended after the ending's own
-/// time: nobody waits for it then.
+/// time: nobody waits for it then, and it is not waited for longer.
 const RETIRING: Duration = Duration::from_secs(30);
 
 /// Something that was started and can be ended: what a [`Handle`] owns.
@@ -200,6 +200,8 @@ pub struct Handle<A> {
     handed: Mutex<Option<Arc<A>>>,
     /// What came of the one ending.
     ended: watch::Sender<Option<Ended>>,
+    /// What came of ending, afterwards, what the ending had to leave.
+    late: Mutex<Option<Ended>>,
     begun: AtomicBool,
     /// Between the two steps of letting a command in, for the tests.
     #[cfg(test)]
@@ -214,6 +216,7 @@ impl<A: Ends> Handle<A> {
             closing: watch::Sender::new(false),
             handed: Mutex::default(),
             ended: watch::Sender::new(None),
+            late: Mutex::default(),
             begun: AtomicBool::new(false),
             #[cfg(test)]
             between_the_steps: Mutex::default(),
@@ -229,6 +232,13 @@ impl<A: Ends> Handle<A> {
     /// it.
     fn count(&self) -> Option<OwnedRwLockReadGuard<()>> {
         Arc::clone(&self.counts).try_read_owned().ok()
+    }
+
+    /// What came of ending what the ending had to leave, once that is over.
+    /// `None` before, and when there was nothing left to end. The ending's
+    /// own word ([`Standing::Closed`]) is not changed by it.
+    pub fn late_end(&self) -> Option<Ended> {
+        self.late.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// Where the area stands.
@@ -364,19 +374,30 @@ impl<A: Ends> Handle<A> {
         let Some(area) = up.or_else(|| self.handed().take()) else {
             return (Ended::Clean(Vec::new()), None);
         };
-        match tokio::time::timeout_at(deadline, std::panic::AssertUnwindSafe(area.end(deadline)).catch_unwind()).await {
-            Ok(Ok(Ok(left))) => (Ended::Clean(left), None),
-            Ok(Ok(Err(why))) => (Ended::Incomplete(why), Some(Still::Ending(area))),
-            // An end that broke off is not asked for again: what state it left is not known.
-            Ok(Err(broke)) => (Ended::Incomplete(format!("the area's end broke off{}", said_by(&broke))), None),
-            Err(_) => (Ended::Incomplete("the area was still ending when the time for it was up".into()), Some(Still::Ending(area))),
+        let asked = Self::ask_to_end(&area, deadline).await;
+        let once_more = asked.may_be_asked_again();
+        (asked.word(), once_more.then_some(Still::Ending(area)))
+    }
+
+    /// Ask the area to end, by `deadline`. A break in the area's end is
+    /// caught, also one that comes as the end is asked for, before anything
+    /// of it is under way; and a deadline the area's end does not keep by
+    /// itself is kept here.
+    async fn ask_to_end(area: &Arc<A>, deadline: Instant) -> Asked {
+        let asking = std::panic::AssertUnwindSafe(async { area.end(deadline).await }).catch_unwind();
+        match tokio::time::timeout_at(deadline, asking).await {
+            Ok(Ok(Ok(left))) => Asked::Ended(left),
+            Ok(Ok(Err(why))) => Asked::Refused(why),
+            Ok(Err(broke)) => Asked::BrokeOff(said_by(&broke)),
+            Err(_) => Asked::OutOfTime,
         }
     }
 
     /// End what the ending had to leave when its time was up. It waits, with
     /// no limit, until no command is in and the area's own start is over;
     /// then the area that was up, or the one a late start hands over, is
-    /// ended. Nothing of this changes what the ending has said.
+    /// asked to end, once, within [`RETIRING`]. What comes of that is kept
+    /// ([`Self::late_end`]); nothing of it changes what the ending has said.
     async fn retire(&self, still: Still<A>) {
         let _alone = self.counts.write().await;
         let area = match still {
@@ -384,7 +405,8 @@ impl<A: Ends> Handle<A> {
             Still::Ending(area) => Some(area),
         };
         if let Some(area) = area {
-            let _ = std::panic::AssertUnwindSafe(area.end(Instant::now() + RETIRING)).catch_unwind().await;
+            let late = Self::ask_to_end(&area, Instant::now() + RETIRING).await.word();
+            *self.late.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(late);
         }
     }
 
@@ -403,6 +425,36 @@ enum Still<A> {
     Ending(Arc<A>),
 }
 
+/// How one asking of the area's end went.
+enum Asked {
+    /// It ended, with what it left as it was.
+    Ended(Vec<String>),
+    /// Something of it would not end, and what.
+    Refused(String),
+    /// It had not ended when the time was up.
+    OutOfTime,
+    /// Its end broke off, with what that said.
+    BrokeOff(String),
+}
+
+impl Asked {
+    /// As the word of an ending.
+    fn word(self) -> Ended {
+        match self {
+            Asked::Ended(left) => Ended::Clean(left),
+            Asked::Refused(why) => Ended::Incomplete(why),
+            Asked::OutOfTime => Ended::Incomplete("the area was still ending when the time for it was up".into()),
+            Asked::BrokeOff(said) => Ended::Incomplete(format!("the area's end broke off{said}")),
+        }
+    }
+
+    /// Whether the area's end may be asked for once more. Not after it
+    /// broke off: what state that left is not known.
+    fn may_be_asked_again(&self) -> bool {
+        matches!(self, Asked::Refused(_) | Asked::OutOfTime)
+    }
+}
+
 /// What a task that broke off said, as a tail for a sentence.
 fn said_by(broke: &Box<dyn std::any::Any + Send>) -> String {
     let said = broke.downcast_ref::<&str>().map(|said| said.to_string()).or_else(|| broke.downcast_ref::<String>().cloned());
@@ -417,20 +469,25 @@ mod tests {
 
     const NOTE: &str = "one client was left running";
 
-    /// An area that can be ended: it counts how often it was, can take its
-    /// time over it, and can say that it would not end.
+    /// An area that can be ended: it counts how often that was asked of it,
+    /// can take its time over it, can say that it would not end, and can
+    /// break off.
     #[derive(Default)]
     struct Stand {
         ended: Arc<AtomicUsize>,
         takes: Duration,
         refuses: Option<&'static str>,
+        /// Its end breaks off while it is under way.
         breaks_off: bool,
+        /// Its end breaks off as it is asked for, before anything of it is under way.
+        breaks_off_at_once: bool,
     }
 
     impl Ends for Stand {
         fn end(&self, _deadline: Instant) -> BoxFuture<'_, Result<Vec<String>, String>> {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.breaks_off_at_once, "the stand-in's end breaks off as it is asked for (this panic is the test's)");
             Box::pin(async move {
-                self.ended.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(self.takes).await;
                 assert!(!self.breaks_off, "the stand-in's end breaks off (this panic is the test's)");
                 match self.refuses {
@@ -603,9 +660,12 @@ mod tests {
         let came = handle.shut_down(Duration::from_millis(250)).await;
         assert!(matches!(came, Ok(Ended::Incomplete(_))), "each stage was given the whole time: {came:?}");
 
-        // An area that says it would not end.
-        let (handle, _) = up(Stand { refuses: Some("the watcher is still working"), ..Stand::default() }).await;
-        assert_eq!(handle.shut_down(Duration::from_secs(1)).await, Ok(Ended::Incomplete("the watcher is still working".into())));
+        // An area that says it would not end is asked once more afterwards, and what it says then is kept.
+        let (handle, ended) = up(Stand { refuses: Some("the watcher is still working"), ..Stand::default() }).await;
+        let would_not = Ended::Incomplete("the watcher is still working".into());
+        assert_eq!(handle.shut_down(Duration::from_secs(1)).await, Ok(would_not.clone()));
+        eventually("an area that would not end is asked once more", || handle.late_end().is_some()).await;
+        assert_eq!((ended.load(Ordering::SeqCst), handle.late_end(), handle.standing()), (2, Some(would_not.clone()), Standing::Closed(would_not)));
     }
 
     /// A start that is still under way when the ending gives up is not lost
@@ -626,7 +686,8 @@ mod tests {
         assert!(matches!(&came, Ended::Incomplete(why) if why.contains("start")), "{came:?}");
         assert_eq!(handle.standing(), Standing::Closed(came.clone()));
         go.send(()).unwrap();
-        eventually("what the late start built is ended", || ended.load(Ordering::SeqCst) == 1).await;
+        eventually("what the late start built is ended", || handle.late_end() == Some(clean())).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
         assert_eq!(handle.standing(), Standing::Closed(came.clone()), "a late start changed what the ending had said, or was opened to commands");
         assert!(matches!(handle.admit(), Err(NotNow::Closing)), "an area that came up after the ending was opened to commands");
         assert_eq!(handle.shut_down(Duration::from_millis(80)).await, Ok(came));
@@ -635,17 +696,38 @@ mod tests {
     }
 
     /// An ending that breaks off says so, to its caller and to every later
-    /// one: the area does not stand as "closing" for good.
+    /// one: the area does not stand as "closing" for good. That holds when
+    /// the area's end breaks off under way, and when it breaks off as it is
+    /// asked for.
     #[tokio::test]
     async fn an_ending_that_breaks_off_says_so_to_everyone() {
-        let (handle, ended) = up(Stand { breaks_off: true, ..Stand::default() }).await;
-        let came = in_time("the ending", handle.shut_down(Duration::from_secs(1))).await.expect("an ending that broke off left its caller without a word");
-        assert!(matches!(&came, Ended::Incomplete(why) if why.contains("broke off")), "{came:?}");
-        assert_eq!(handle.standing(), Standing::Closed(came.clone()));
-        assert_eq!(in_time("a later asking", handle.shut_down(Duration::from_secs(1))).await, Ok(came));
-        assert!(matches!(handle.admit(), Err(NotNow::Closing)));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(ended.load(Ordering::SeqCst), 1, "an end that broke off was asked for again");
+        for stand in [Stand { breaks_off: true, ..Stand::default() }, Stand { breaks_off_at_once: true, ..Stand::default() }] {
+            let at_once = stand.breaks_off_at_once;
+            let (handle, ended) = up(stand).await;
+            let came = in_time("the ending", handle.shut_down(Duration::from_secs(1))).await.unwrap_or_else(|_| panic!("an ending that broke off left its caller without a word (at once: {at_once})"));
+            assert!(matches!(&came, Ended::Incomplete(why) if why.contains("broke off")), "{came:?}");
+            assert_eq!(handle.standing(), Standing::Closed(came.clone()));
+            assert_eq!(in_time("a later asking", handle.shut_down(Duration::from_secs(1))).await, Ok(came));
+            assert!(matches!(handle.admit(), Err(NotNow::Closing)));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!((ended.load(Ordering::SeqCst), handle.late_end()), (1, None), "an end that broke off was asked for again");
+        }
+    }
+
+    /// What the ending had to leave is ended within a time of its own, and
+    /// what came of that is kept beside the ending's word, which stays what
+    /// it was. An area whose end does not come back is let go of when that
+    /// time is up.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_that_comes_after_the_ending_has_a_time_of_its_own() {
+        let (handle, ended) = up(Stand { takes: Duration::from_secs(3600), ..Stand::default() }).await;
+        let came = handle.shut_down(Duration::from_millis(100)).await.expect("the ending says its word at its deadline");
+        assert!(matches!(came, Ended::Incomplete(_)));
+        assert_eq!(handle.late_end(), None);
+        tokio::time::sleep(RETIRING + Duration::from_secs(1)).await;
+        let late = handle.late_end().expect("an area whose end did not come back was waited for without end");
+        assert!(matches!(&late, Ended::Incomplete(why) if why.contains("still ending")), "{late:?}");
+        assert_eq!((ended.load(Ordering::SeqCst), handle.standing()), (2, Standing::Closed(came)));
     }
 
     /// There is one ending, whoever asks and however often, and it is
