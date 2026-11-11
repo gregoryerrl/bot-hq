@@ -5472,6 +5472,30 @@ mod tests {
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await.is_some());
     }
 
+    /// The second look can also say that nothing may be done. Here another
+    /// session whose id begins like the run's is listed by the time the view
+    /// has ended: which of the two a short id means cannot be told any more.
+    /// The stop and the removal are refused then, and the session is told
+    /// nothing. Its view has ended by that time, and a stop's hold is on.
+    #[tokio::test]
+    async fn a_stop_and_a_removal_are_refused_by_what_the_second_look_shows() {
+        for removal in [false, true] {
+            let w = started().await;
+            let views = w.views(Seen::Ended { left_by_itself: true });
+            assert!(w.open(w.task).await.0.is_ok());
+            w.fake.calls.lock().unwrap().clear();
+            *views.meanwhile.lock().unwrap() = Some(Box::new({
+                let (fake, at) = (w.fake.clone(), w.path("user"));
+                move || fake.show("2db186c2-0000-4000-8000-000000000000", None, Shown::Working, &at)
+            }));
+            let report = if removal { w.runner.remove(w.task, Actor::User, None).await.unwrap() } else { w.runner.stop(w.task, Actor::User).await.unwrap() };
+            assert_eq!(word(&report), (State::Failed, "not_the_runs_own"), "{removal}: {report:?}");
+            assert_eq!(w.fake.commands(), [] as [String; 0], "{removal}: a session that could not be told apart was told something");
+            assert_eq!((views.asked(), w.attached().await, w.hold().await), (vec!["see out 1 1".to_string(), "give up 1 1".to_string()], 0, i64::from(!removal)), "{removal}");
+            assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await, None, "{removal}");
+        }
+    }
+
     /// A stop that cannot be made anyway, and a removal of a session whose
     /// short id is not the run's own beyond doubt, leave the task's view as
     /// it is: nobody is asked to end it. (A stop still puts its hold on.)
