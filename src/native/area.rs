@@ -14,12 +14,13 @@
 //! the app left behind is put right (no view is open any more, and every
 //! operation that was under way is looked at again); then the hook's server
 //! listens; then the worker that passes on what nobody asked for (what the
-//! watcher finds, and a view's own end); then the watcher looks. The start
-//! asks whether the area is still wanted after everything it has waited
-//! for: before it puts anything right (that can take a while, it may read
-//! Claude Code's list), before the server is made, and before the watcher
-//! is set to look. When the app is closing it stops there, and what it has
-//! built so far is handed over as it is.
+//! watcher finds, a view's own end, and a push of the library that has
+//! ended); then the watcher looks. The start asks whether the area is still
+//! wanted after everything it has waited for: before it puts anything right
+//! (that can take a while, it may read Claude Code's list), before the
+//! server is made, and before the watcher is set to look. When the app is
+//! closing it stops there, and what it has built so far is handed over as
+//! it is.
 //!
 //! **Ended in this order** ([`Ends::end`]): the watcher (it sets the runner
 //! to work); the worker that passes changes on (it reads the database, and
@@ -48,7 +49,7 @@ use crate::native::followups::FollowUps;
 #[cfg(unix)]
 use crate::native::followups::HookServer;
 use crate::native::handle::{Ends, Handle, Wanted};
-use crate::native::library::Library;
+use crate::native::library::{Library, PushSeen};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
 use crate::native::board::{self, Board, ProjectView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Synced, Tasks};
@@ -62,6 +63,9 @@ pub type NativeHandle = Handle<Native>;
 /// How long a start that failed part way gives what it had built to end.
 const GIVING_UP: Duration = Duration::from_secs(2);
 
+/// Reads what the library's last push came to: see [`Library::last_push`].
+pub type PushRead = Arc<dyn Fn() -> Option<PushSeen> + Send + Sync>;
+
 /// What the area is started with.
 pub struct Config {
     /// The app's `.local` folder: the area's own files are under `native/`
@@ -74,6 +78,12 @@ pub struct Config {
     pub home: PathBuf,
     /// The projects' library.
     pub files: Arc<dyn Files>,
+    /// What the library's last push came to.
+    pub last_push: PushRead,
+    /// How often that is looked at for a change (not zero). A push ends
+    /// after the write it follows has returned, so nobody who asked for the
+    /// write hears of it.
+    pub library_pace: Duration,
     /// The app's terminals: a task's view is one of them, under a key of
     /// its own.
     pub terminals: Arc<TerminalRegistry>,
@@ -92,11 +102,15 @@ impl Config {
     /// The area as the app runs it: the real `claude`, and the usual waits.
     pub fn real(local_dir: PathBuf, exe: PathBuf, home: PathBuf, library: Library, terminals: Arc<TerminalRegistry>) -> Self {
         let claude = Arc::new(RealClaude::new(native_dir(&local_dir).join(NEUTRAL)));
+        let library = Arc::new(library);
+        let reads = Arc::clone(&library);
         Self {
             local_dir,
             exe,
             home,
-            files: Arc::new(library),
+            files: library,
+            last_push: Arc::new(move || reads.last_push()),
+            library_pace: Duration::from_secs(5),
             terminals,
             client: view::real_client(Arc::clone(&claude)),
             claude,
@@ -168,6 +182,8 @@ pub struct Native {
     #[cfg(unix)]
     hooks: Option<tokio::sync::Mutex<HookServer>>,
     changes: broadcast::Sender<Changed>,
+    last_push: PushRead,
+    library_pace: Duration,
     /// The worker that passes on what nobody asked for: what the watcher
     /// finds, and a view's own end. It reads the database, so it is the
     /// area's until it has been seen to end.
@@ -197,9 +213,12 @@ impl Native {
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
         let tasks = Tasks::new(db.clone(), config.files);
+        let (last_push, library_pace) = (config.last_push, config.library_pace);
         let mut area = Self { db, follow_ups, runner, tasks, views, watcher, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
+            last_push,
+            library_pace,
             passing_on: tokio::sync::Mutex::new(None),
             #[cfg(test)]
             before_a_view_end_is_passed_on: Arc::default(),
@@ -241,16 +260,31 @@ impl Native {
         if !wanted.still() {
             return Ok(());
         }
-        // What nobody asked for is passed on from here: what the watcher finds, and a view
-        // whose client ended by itself. This worker reads the database, and is ended with the
-        // area, before the database is closed.
+        // What nobody asked for is passed on from here: what the watcher finds, a view whose
+        // client ended by itself, and a push of the library that has ended (it ends after the
+        // write it follows has returned, so it is looked for at a steady pace). This worker
+        // reads the database, and is ended with the area, before the database is closed.
         let (mut heard, mut view_ends, changes, db) = (self.watcher.changes(), self.views.ends(), self.changes.clone(), self.db.clone());
+        let last_push = Arc::clone(&self.last_push);
+        let mut looks_at_the_library = tokio::time::interval(self.library_pace);
+        looks_at_the_library.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         #[cfg(test)]
         let pause = Arc::clone(&self.before_a_view_end_is_passed_on);
         let passing_on = tokio::spawn(async move {
             use broadcast::error::RecvError;
+            // What the library's last push came to when this worker began: said when it is another.
+            let mut pushed = last_push();
             loop {
                 let changed = tokio::select! {
+                    _ = looks_at_the_library.tick() => {
+                        let now = last_push();
+                        if now == pushed {
+                            continue;
+                        }
+                        pushed = now;
+                        // The push is the whole library's: of no project in particular.
+                        Changed { project: None }
+                    }
                     heard = heard.recv() => match heard {
                         Ok(watch::Change::Run { project, .. }) => Changed { project: Some(project) },
                         // The list as a whole, or more changes than were kept: read everything again.
@@ -290,6 +324,16 @@ impl Native {
     /// How the watcher is doing.
     pub fn health(&self) -> watch::Health {
         self.watcher.health()
+    }
+
+    /// What the last try to push the whole library to its remote came to, in
+    /// this run of the app: see [`PushSeen`]. It is the library's, of any
+    /// project's write and of the classic sessions' too, and says nothing
+    /// about one file. `None`: no push has been tried yet, which is not
+    /// "all is pushed". A try that ends is said to whoever shows the area
+    /// ([`Self::changes`], for no project in particular).
+    pub fn library_push(&self) -> Option<PushSeen> {
+        (self.last_push)()
     }
 
     /// What changes, as it changes.
@@ -575,7 +619,7 @@ fn left_as_they_were(quiet: &view::Quiet) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::native::claude_cli::{CliReply, Ran};
-    use crate::native::library::{Seen, Writer};
+    use crate::native::library::{PushKind, Seen, Writer};
     use crate::native::runner::State;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -728,11 +772,13 @@ mod tests {
         /// What a view's client runs, as a `/bin/sh` script. None: no client
         /// can be made.
         client: Option<&'static str>,
+        /// What the library's last push came to.
+        pushed: Arc<Mutex<Option<PushSeen>>>,
     }
 
     impl World {
         fn new() -> Self {
-            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default(), shelf: Arc::default(), client: None }
+            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default(), shelf: Arc::default(), client: None, pushed: Arc::default() }
         }
 
         /// The user's own checkout of a project that has a remote: where it is.
@@ -765,6 +811,11 @@ mod tests {
                 exe: PathBuf::from("/Applications/bot-hq"),
                 home: self.dir.path().join("home"),
                 files: self.shelf.clone(),
+                last_push: {
+                    let pushed = Arc::clone(&self.pushed);
+                    Arc::new(move || pushed.lock().unwrap().clone())
+                },
+                library_pace: Duration::from_millis(20),
                 terminals: Arc::new(TerminalRegistry::new()),
                 claude: self.list.clone(),
                 checkouts: Checkouts::with_env(
@@ -1329,6 +1380,41 @@ mod tests {
         assert_eq!((told, attached), (vec![pilot.clone(), pilot.clone()], 0));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(said(&mut changes), [] as [Changed; 0], "the end of a view was said more than once");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// What the library's last push came to is the area's to show. A push
+    /// ends after the write it follows has returned, so whoever shows the
+    /// area is told when one has ended, also while nothing else happens:
+    /// once for each try, and for no project in particular (the push is the
+    /// whole library's). With the watcher stopped, so that every notice
+    /// here is the area's own.
+    #[tokio::test]
+    async fn a_push_of_the_library_that_ends_after_its_write_is_said() {
+        let w = World::new();
+        let (area, _task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let nothing: [Changed; 0] = [];
+        let mut changes = area.changes();
+        assert_eq!(area.library_push(), None);
+        // A task is made. Its file is saved and the asking has its answer; no push is known of yet.
+        area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap();
+        assert_eq!(said(&mut changes), [Changed { project: Some("pilot".into()) }]);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!((said(&mut changes), area.library_push()), (nothing.to_vec(), None), "something was said of a push while none had ended");
+
+        // The push that followed that write fails, a while after.
+        let failed = PushSeen { at: "2026-11-11T23:00:00.000Z".into(), kind: PushKind::Failed, summary: "library push failed: could not resolve host".into() };
+        *w.pushed.lock().unwrap() = Some(failed.clone());
+        let heard = tokio::time::timeout(Duration::from_secs(2), changes.recv()).await.expect("nobody was told that the library's push had failed").unwrap();
+        assert_eq!((heard, area.library_push()), (Changed { project: None }, Some(failed)));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(said(&mut changes), nothing, "the same push was said a second time");
+
+        // A later try goes through: said again.
+        *w.pushed.lock().unwrap() = Some(PushSeen { at: "2026-11-11T23:05:00.000Z".into(), kind: PushKind::Pushed, summary: "pushed 2 commit(s) to the library remote".into() });
+        let heard = tokio::time::timeout(Duration::from_secs(2), changes.recv()).await.expect("nobody was told of the library's next push").unwrap();
+        assert_eq!((heard, area.library_push().map(|seen| seen.kind)), (Changed { project: None }, Some(PushKind::Pushed)));
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
