@@ -195,6 +195,9 @@ pub struct Views {
     /// What whoever waited for a client's end left behind when it let go
     /// with the client still running: see [`Quiet`].
     left_running: Mutex<Quiet>,
+    /// The task of each view whose client ended by itself, said once that
+    /// end is written down: see [`Views::ends`].
+    ends: tokio::sync::broadcast::Sender<i64>,
     /// Called between the two steps of [`Views::counted`], when set.
     #[cfg(test)]
     between_the_steps: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -218,6 +221,7 @@ impl Views {
             closing,
             waiting: Arc::default(),
             left_running: Mutex::default(),
+            ends: tokio::sync::broadcast::channel(64).0,
             #[cfg(test)]
             between_the_steps: Mutex::default(),
         });
@@ -225,6 +229,17 @@ impl Views {
         let detach: std::sync::Weak<dyn Detach> = Arc::downgrade(&(Arc::clone(&views) as Arc<dyn Detach>));
         for_stops.set_detach(detach);
         views
+    }
+
+    /// The task of each view that ends without anybody having asked for it:
+    /// its client left by itself, or was ended from outside. Said once that
+    /// end is written down, and only then: whoever reads the task on this
+    /// word finds its view closed. An end that cannot be written yet is said
+    /// when it has been; the end of a terminal that is no longer the run's
+    /// changes nothing and is not said. (A close, a stop and a removal are
+    /// said by whoever asked for them.)
+    pub fn ends(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.ends.subscribe()
     }
 
     /// Open the task's session in a terminal. A terminal of it whose client
@@ -344,17 +359,28 @@ impl Views {
         };
         let mut pause = self.pace.retry;
         let mut last_try = going_away;
-        while let Err(failed) = self.ended(task, run, &terminal).await {
-            if last_try {
-                tracing::warn!(task, run, "the end of a view's terminal could not be written down before the app went away: {failed:#}");
-                break;
+        let written = loop {
+            match self.ended(task, run, &terminal).await {
+                Ok(written) => break written,
+                Err(failed) if last_try => {
+                    tracing::warn!(task, run, "the end of a view's terminal could not be written down before the app went away: {failed:#}");
+                    break false;
+                }
+                Err(failed) => {
+                    tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(pause) => {}
+                        _ = told_to_close(&mut closing) => last_try = true,
+                    }
+                    pause = (pause * 2).min(self.pace.retry * 20);
+                }
             }
-            tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
-            tokio::select! {
-                _ = tokio::time::sleep(pause) => {}
-                _ = told_to_close(&mut closing) => last_try = true,
-            }
-            pause = (pause * 2).min(self.pace.retry * 20);
+        };
+        // Nobody asked for this end, so nobody else says it: whoever shows the task is told
+        // here, now that the end is written down. (Not for a terminal that is no longer the
+        // run's: nothing was written for it.)
+        if written {
+            let _ = self.ends.send(task);
         }
         // Only an app that is going away gets here with a client that still
         // runs, and nobody waits for that client's end from here on. Either
@@ -1011,6 +1037,39 @@ mod tests {
         eventually!(w.attached().await == 0, "the end of a client was never written down");
         eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
         assert_eq!(w.ops().await, ["attach succeeded"]);
+    }
+
+    /// Whoever shows a task is told when its view's client has ended by
+    /// itself: once that end is written down, and not before. An end that
+    /// cannot be written yet is said when it has been written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_a_client_is_said_once_it_is_written_down() {
+        use tokio::sync::broadcast::error::TryRecvError;
+        async fn told(ends: &mut tokio::sync::broadcast::Receiver<i64>) -> i64 {
+            tokio::time::timeout(Duration::from_secs(5), ends.recv()).await.expect("nobody was told that the view had ended").expect("the views are gone")
+        }
+        // It ends, and that is written down: said, with the end already on record.
+        let w = World::new("echo bye").await;
+        w.shows(true);
+        let mut ends = w.views.ends();
+        w.open().await;
+        assert_eq!((told(&mut ends).await, w.attached().await), (1, 0), "the end of a view was said before it was written down");
+
+        // It ends while that cannot be written down: nothing is said until it has been, and
+        // then it is said once.
+        let w = World::new("echo bye").await;
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        let mut ends = w.views.ends();
+        w.open().await;
+        let term = w.terminal().await;
+        eventually!(term.is_dead(), "the stand-in client did not end");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(matches!(ends.try_recv(), Err(TryRecvError::Empty)), "the end of a view was said while it was not written down");
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        assert_eq!((told(&mut ends).await, w.attached().await), (1, 0), "the end of a view was said before it was written down");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(matches!(ends.try_recv(), Err(TryRecvError::Empty)), "the end of a view was said more than once");
     }
 
     /// Finding 21189fae. The task is opened again after its client has
