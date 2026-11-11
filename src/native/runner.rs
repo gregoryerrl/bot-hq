@@ -1208,7 +1208,7 @@ impl Runner {
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
         };
         let reply = self.claude.remove(&short, discard).await;
-        match read_removal(&reply) {
+        match read_removal(&reply, &short) {
             Told::Done => {
                 self.end_run(run.id).await?;
                 self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed")).await
@@ -2728,7 +2728,7 @@ mod tests {
         // Remove: Claude Code's own refusal is passed on, word for word.
         let w = started().await;
         w.show(SESSIONS[0], Shown::NoProcess);
-        let refusal = "a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+        let refusal = "kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
         w.fake.removes.lock().unwrap().push_back(Remove::Refuses(refusal));
         let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
         assert_eq!(word(&report), (State::Failed, "refused_by_claude"), "{report:?}");
@@ -3212,7 +3212,7 @@ mod tests {
         // A removal that Claude Code refuses is settled by that answer: nothing is held back.
         let w = started().await;
         w.show(SESSIONS[0], Shown::NoProcess);
-        w.fake.removes.lock().unwrap().push_back(Remove::Refuses("a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n"));
+        w.fake.removes.lock().unwrap().push_back(Remove::Refuses("kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n"));
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "refused_by_claude"));
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Succeeded, "woke"), "a removal that was refused held the session back: {report:?}");

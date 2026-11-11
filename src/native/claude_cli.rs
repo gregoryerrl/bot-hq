@@ -151,15 +151,21 @@ pub fn read_stop(reply: &CliReply) -> Told {
     }
 }
 
-/// Read a removal's run. The one refusal recorded is the one that asks for
-/// the word before unpushed work is thrown away: `… To discard it: claude rm
-/// <short id> --discard-unpushed <token>`.
-pub fn read_removal(reply: &CliReply) -> Told {
-    match reply.ran {
-        Ran::NotStarted => Told::NotRun,
-        Ran::Finished { code: Some(0) } => Told::Done,
-        Ran::Finished { code: Some(_) } if reply.stdout.contains("--discard-unpushed ") || reply.stderr.contains("--discard-unpushed ") => Told::Refused,
-        Ran::Finished { .. } | Ran::TimedOut => Told::Unknown,
+/// Read the removal of the session `short_id`. A refusal, as recorded, opens
+/// with a line `kept <short id> — its worktree is still at …` (the session
+/// has unpushed commits, or uncommitted changes). Only that line, naming
+/// this very session, is a refusal: an error that merely quotes the command
+/// is not. And a reply that says the session was kept is never a removal,
+/// whatever its exit code.
+pub fn read_removal(reply: &CliReply, short_id: &str) -> Told {
+    let Ran::Finished { code: Some(code) } = reply.ran else {
+        return if reply.ran == Ran::NotStarted { Told::NotRun } else { Told::Unknown };
+    };
+    let kept = reply.stdout.lines().chain(reply.stderr.lines()).any(|line| line.strip_prefix("kept ").and_then(leading_short_id).is_some_and(|kept| is_short_id(short_id) && kept == short_id));
+    match (kept, code) {
+        (true, _) => Told::Refused,
+        (false, 0) => Told::Done,
+        (false, _) => Told::Unknown,
     }
 }
 
@@ -589,28 +595,43 @@ mod tests {
         assert_eq!(read_reply(&both), Reply::Copy { of: "43f7d4f6".into(), new: "2bdbf7dd".into() });
     }
 
+    /// `claude rm` as recorded on 2.1.322 when it keeps a session: with
+    /// unpushed commits, and with uncommitted changes.
+    const KEPT_UNPUSHED: &str = "kept 2db186c2 — its worktree is still at “/private/tmp/pivot-probe/repo/.claude/worktrees/bg-one-notes”\n  4 unpushed commits on “worktree-bg-one-notes”: 1f39baa “Append driver follow-up line to notes.txt” and 3 more. They exist on no remote, so deleting the worktree would lose them.\n  push them and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed 1f39baa78ad5c148c48a6ce2db3f0dc444f21b31@8ec36f9933e31900b5f93eface72af21\n";
+    const KEPT_UNCOMMITTED: &str = "kept 56898fcb — its worktree is still at “/private/tmp/pivot-probe/repo/.claude/worktrees/kept-local”\n  The worktree has uncommitted changes. Deleting it would lose them.\n  commit or stash them and run 'claude rm 56898fcb' again, or delete the session from 'claude agents' (ctrl+x twice) to discard them\n";
+
     #[test]
     fn a_stop_or_a_removal_is_done_refused_never_run_or_not_known() {
         let stopped = finished(0, "stopped 2db186c2\n  worktree retained at /x\n  run 'claude rm 2db186c2' to remove worktree and job state\n", "");
         let removed = finished(0, "removed 2db186c2\n", "");
-        assert_eq!((read_stop(&stopped), read_removal(&removed)), (Told::Done, Told::Done));
-        // The refusal that asks for the word before work is thrown away, on either stream.
-        let asks = "a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
-        assert_eq!(read_removal(&finished(1, "", asks)), Told::Refused);
-        assert_eq!(read_removal(&finished(1, asks, "")), Told::Refused);
-        // An error that is no recorded refusal says nothing about what was handed on.
+        assert_eq!((read_stop(&stopped), read_removal(&removed, "2db186c2")), (Told::Done, Told::Done));
+        // The two refusals on record: Claude Code says it kept the session. On either stream, and
+        // whatever the exit code: a reply that says "kept" is never a removal.
+        for (kept, short) in [(KEPT_UNPUSHED, "2db186c2"), (KEPT_UNCOMMITTED, "56898fcb")] {
+            for code in [1, 0] {
+                assert_eq!(read_removal(&finished(code, kept, ""), short), Told::Refused, "{short} exit {code}");
+                assert_eq!(read_removal(&finished(code, "", kept), short), Told::Refused, "{short} exit {code}");
+            }
+            // It kept another session than the one asked about: that is no answer about this one.
+            assert_eq!(read_removal(&finished(1, kept, ""), "0badc0de"), Told::Unknown);
+        }
+        // An error that merely quotes the command or its flag is no refusal: what was handed on is not known.
+        let quoting = finished(1, "", "error: could not reach the service while running: claude rm 2db186c2 --discard-unpushed abc@def\n");
+        assert_eq!(read_removal(&quoting, "2db186c2"), Told::Unknown);
         let error = finished(1, "", "error: the service could not be reached\n");
-        assert_eq!((read_stop(&error), read_removal(&error)), (Told::Unknown, Told::Unknown));
-        // Words of a refusal with an exit of 0 are not a refusal, and a stop has none recorded.
-        assert_eq!(read_removal(&finished(0, "", asks)), Told::Done);
-        assert_eq!(read_stop(&finished(1, "", asks)), Told::Unknown);
+        assert_eq!((read_stop(&error), read_removal(&error, "2db186c2")), (Told::Unknown, Told::Unknown));
+        // "kept" somewhere in a line, or before something that is not this short id, is not the refusal.
+        assert_eq!(read_removal(&finished(1, "", "error: nothing was kept 2db186c2\n"), "2db186c2"), Told::Unknown);
+        assert_eq!(read_removal(&finished(1, "", "kept 2db186c2f — its worktree is still at /x\n"), "2db186c2"), Told::Unknown);
+        // A stop has no refusal on record.
+        assert_eq!(read_stop(&finished(1, "", KEPT_UNPUSHED)), Told::Unknown);
         // Killed at its time limit, ended by a signal, or its end not seen: not known.
         for ran in [Ran::TimedOut, Ran::Finished { code: None }] {
             let reply = CliReply { ran, stdout: "removed 2db186c2\n".into(), stderr: String::new() };
-            assert_eq!((read_stop(&reply), read_removal(&reply)), (Told::Unknown, Told::Unknown), "{reply:?}");
+            assert_eq!((read_stop(&reply), read_removal(&reply, "2db186c2")), (Told::Unknown, Told::Unknown), "{reply:?}");
         }
         let never = CliReply::not_started("`claude` was not found");
-        assert_eq!((read_stop(&never), read_removal(&never)), (Told::NotRun, Told::NotRun));
+        assert_eq!((read_stop(&never), read_removal(&never, "2db186c2")), (Told::NotRun, Told::NotRun));
     }
 
     #[test]
