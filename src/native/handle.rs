@@ -66,7 +66,7 @@ pub enum Ended {
     /// what was left as it was (a client that would not leave, say).
     Clean(Vec<String>),
     /// Not all of it is known to have ended: what was still under way when
-    /// the time was up, or what would not end. The
+    /// the time was up, what would not end, or that the end broke off. The
     /// area's database is then left open, unless the time ran out while it
     /// was being closed.
     Incomplete(String),
@@ -364,9 +364,11 @@ impl<A: Ends> Handle<A> {
         let Some(area) = up.or_else(|| self.handed().take()) else {
             return (Ended::Clean(Vec::new()), None);
         };
-        match tokio::time::timeout_at(deadline, area.end(deadline)).await {
-            Ok(Ok(left)) => (Ended::Clean(left), None),
-            Ok(Err(why)) => (Ended::Incomplete(why), Some(Still::Ending(area))),
+        match tokio::time::timeout_at(deadline, std::panic::AssertUnwindSafe(area.end(deadline)).catch_unwind()).await {
+            Ok(Ok(Ok(left))) => (Ended::Clean(left), None),
+            Ok(Ok(Err(why))) => (Ended::Incomplete(why), Some(Still::Ending(area))),
+            // An end that broke off is not asked for again: what state it left is not known.
+            Ok(Err(broke)) => (Ended::Incomplete(format!("the area's end broke off{}", said_by(&broke))), None),
             Err(_) => (Ended::Incomplete("the area was still ending when the time for it was up".into()), Some(Still::Ending(area))),
         }
     }
@@ -382,7 +384,7 @@ impl<A: Ends> Handle<A> {
             Still::Ending(area) => Some(area),
         };
         if let Some(area) = area {
-            let _ = area.end(Instant::now() + RETIRING).await;
+            let _ = std::panic::AssertUnwindSafe(area.end(Instant::now() + RETIRING)).catch_unwind().await;
         }
     }
 
@@ -422,6 +424,7 @@ mod tests {
         ended: Arc<AtomicUsize>,
         takes: Duration,
         refuses: Option<&'static str>,
+        breaks_off: bool,
     }
 
     impl Ends for Stand {
@@ -429,6 +432,7 @@ mod tests {
             Box::pin(async move {
                 self.ended.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(self.takes).await;
+                assert!(!self.breaks_off, "the stand-in's end breaks off (this panic is the test's)");
                 match self.refuses {
                     Some(why) => Err(why.to_string()),
                     None => Ok(vec![NOTE.to_string()]),
@@ -627,6 +631,20 @@ mod tests {
         assert_eq!(handle.shut_down(Duration::from_millis(80)).await, Ok(came));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// An ending that breaks off says so, to its caller and to every later
+    /// one: the area does not stand as "closing" for good.
+    #[tokio::test]
+    async fn an_ending_that_breaks_off_says_so_to_everyone() {
+        let (handle, ended) = up(Stand { breaks_off: true, ..Stand::default() }).await;
+        let came = in_time("the ending", handle.shut_down(Duration::from_secs(1))).await.expect("an ending that broke off left its caller without a word");
+        assert!(matches!(&came, Ended::Incomplete(why) if why.contains("broke off")), "{came:?}");
+        assert_eq!(handle.standing(), Standing::Closed(came.clone()));
+        assert_eq!(in_time("a later asking", handle.shut_down(Duration::from_secs(1))).await, Ok(came));
+        assert!(matches!(handle.admit(), Err(NotNow::Closing)));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "an end that broke off was asked for again");
     }
 
     /// There is one ending, whoever asks and however often, and it is
