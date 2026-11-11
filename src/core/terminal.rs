@@ -685,6 +685,22 @@ impl TerminalRegistry {
         }
     }
 
+    /// End `term` and take it out, if it is still the terminal under `key`.
+    /// `false`, and nothing is done, when another one has taken its place or
+    /// none is there: the end of an old terminal never takes a newer one.
+    /// One that has exited already is taken out without being signalled.
+    pub async fn end_same(&self, key: &str, term: &Arc<SessionTerminal>) -> bool {
+        let mut map = self.terminals.lock().await;
+        if !map.get(key).is_some_and(|there| Arc::ptr_eq(there, term)) {
+            return false;
+        }
+        map.remove(key);
+        if !term.is_dead() {
+            term.kill();
+        }
+        true
+    }
+
     /// A session's shell under `session_id` that runs `cmd` in place of the
     /// user's login shell: what [`Self::ensure`] makes, kept hermetic.
     #[cfg(test)]
@@ -1177,6 +1193,32 @@ mod tests {
         assert!(made);
         reg.kill_and_remove("native:run:1").await;
         assert!(wait_for(&view, |t| t.is_dead(), 5_000).await);
+    }
+
+    /// Ending "this terminal" ends that one and no other: once another has
+    /// taken its place under the key, the old one's end leaves the new one
+    /// running and where it is.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_a_terminal_leaves_whatever_took_its_place() {
+        let reg = TerminalRegistry::new();
+        let (first, _) = reg.ensure_command("native:run:1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        assert!(!reg.end_same("native:run:2", &first).await, "it was ended under a key that is not its own");
+        assert!(reg.end_same("native:run:1", &first).await, "the terminal under the key was not ended");
+        assert!(wait_for(&first, |t| t.is_dead(), 5_000).await);
+        assert!(reg.get_any("native:run:1").await.is_none());
+        // Ended already: asking again does nothing.
+        assert!(!reg.end_same("native:run:1", &first).await);
+
+        let (second, made) = reg.ensure_command("native:run:1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        assert!(made);
+        assert!(!reg.end_same("native:run:1", &first).await, "the first one's end took the second");
+        assert!(!second.is_dead() && reg.get_live("native:run:1").await.is_some_and(|there| Arc::ptr_eq(&there, &second)));
+        // One that has exited by itself is taken out all the same.
+        second.kill();
+        assert!(wait_for(&second, |t| t.is_dead(), 5_000).await);
+        assert!(reg.end_same("native:run:1", &second).await);
+        assert!(reg.get_any("native:run:1").await.is_none());
     }
 
     /// Command terminals stay out of the alphabet of session ids. If that
