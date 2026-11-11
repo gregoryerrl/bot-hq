@@ -17,6 +17,7 @@ const PROJECT: &str = "pilot";
 struct Fixture {
     tasks: Tasks,
     db: NativeDb,
+    storage: Storage,
     dir: tempfile::TempDir,
 }
 
@@ -38,7 +39,7 @@ async fn fixture() -> Fixture {
     storage.upsert_project(PROJECT, PROJECT, None, None, None).await.unwrap();
     bridge.set_storage(storage.clone()).await;
     let db = NativeDb::memory().await.unwrap();
-    Fixture { tasks: Tasks::new(db.clone(), Library::new(bridge)), db, dir }
+    Fixture { tasks: Tasks::new(db.clone(), Library::new(bridge)), db, storage, dir }
 }
 
 /// A task file as its author writes it.
@@ -63,6 +64,22 @@ impl Fixture {
 
     async fn look(&self) -> Synced {
         self.tasks.sync(PROJECT).await.unwrap()
+    }
+
+    /// From now on the library's index takes no row: a write is saved, and
+    /// then reported as not indexed.
+    async fn the_index_takes_nothing(&self) {
+        for change in ["INSERT", "UPDATE"] {
+            let trigger = format!("CREATE TRIGGER no_index_{change} BEFORE {change} ON cl_index BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END");
+            sqlx::query(&trigger).execute(self.storage.pool()).await.unwrap();
+        }
+    }
+
+    /// The names of the files under `tasks/`, in order.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.folder()).map(|dir| dir.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        names.sort();
+        names
     }
 
     /// Every row: `number status title @ file (problem)`.
@@ -185,4 +202,31 @@ async fn a_new_task_gets_a_number_nobody_has_and_its_file_and_its_row() {
     let refused = f.tasks.create(PROJECT, "Three", None, "Do three.").await.expect_err("a task was made while a file could not be read");
     assert!(format!("{refused:#}").contains("009-unreadable.md"), "{refused:#}");
     assert!(!f.folder().join("008-three.md").exists() && !f.folder().join("010-three.md").exists());
+}
+
+/// A new task's row holds what its file holds, so the next look changes
+/// nothing. A task without a title is not made.
+#[tokio::test]
+async fn a_new_tasks_row_is_as_its_file_has_it() {
+    let f = fixture().await;
+    f.tasks.create(PROJECT, "  Fix   the\nexport button ", None, "").await.unwrap();
+    let made = f.rows().await;
+    assert_eq!(made, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
+    assert_eq!(f.look().await, Synced { problems: vec![], complete: true });
+    assert_eq!(f.rows().await, made, "the first look after a task was made changed its row");
+    let refused = f.tasks.create(PROJECT, " \n ", None, "Do it.").await.expect_err("a task without a title was made");
+    assert!(format!("{refused:#}").contains("title"), "{refused:#}");
+    assert_eq!((f.rows().await, f.names()), (made, vec!["001-fix-the-export-button.md".to_string()]));
+}
+
+/// A task whose file was saved has its row, also when the library's index
+/// could not follow: what the library said of that is passed on.
+#[tokio::test]
+async fn a_task_whose_file_was_saved_has_its_row_whatever_the_index_did() {
+    let f = fixture().await;
+    f.the_index_takes_nothing().await;
+    let made = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.").await.expect("a task whose file was saved was reported as not made");
+    assert!(made.said.contains("NOT indexed"), "{}", made.said);
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
+    assert_eq!(f.names(), ["001-fix-the-export-button.md"]);
 }

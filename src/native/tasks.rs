@@ -91,8 +91,9 @@ impl Tasks {
     /// Make a new task: its file in the library, and its row. Its number is
     /// the next one above every number a file or a row of the project
     /// carries. Refused while a file under `tasks/` cannot be read: which
-    /// numbers are taken cannot be told then.
+    /// numbers are taken cannot be told then. And refused without a title.
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
+        anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
         let (found, highest_in_files) = self.sync_looked(project).await?;
         if !found.complete {
@@ -104,15 +105,16 @@ impl Tasks {
         let highest_in_rows: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
         let number = highest_in_files.max(highest_in_rows.unwrap_or(0)) + 1;
         let path = taskfile::suggested_path(number, title);
-        let text = taskfile::TaskFile::new(number, title, source, brief).render();
+        let file = taskfile::TaskFile::new(number, title, source, brief);
         // The file first: one that is saved without its row is found by the next look.
-        let said = self.library.write(project, &path, &text, Seen::Nothing, Writer::Planner).await?;
+        let said = self.library.write(project, &path, &file.render(), Seen::Nothing, Writer::Planner).await?;
         let at = now();
         let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'idea', ?, ?)")
             .bind(project)
             .bind(number)
             .bind(&path)
-            .bind(title)
+            // The title as the file has it, which is what the next look reads.
+            .bind(file.title())
             .bind(&at)
             .bind(&at)
             .execute(self.db.pool())
