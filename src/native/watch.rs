@@ -110,11 +110,78 @@ pub struct Pace {
     /// How long after the last run ended the list is still read: a start
     /// that was given up may show its session after all.
     pub after_end: Duration,
+    /// From one look to the next while something is going on
+    /// ([`Looked::busy`]).
+    pub look: Duration,
+    /// From one look to the next while nothing is.
+    pub quiet: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { doubt: Duration::from_secs(60), look_bytes: LOOK_BYTES, retry: Duration::from_secs(15), after_end: Duration::from_secs(600) }
+        Self {
+            doubt: Duration::from_secs(60),
+            look_bytes: LOOK_BYTES,
+            retry: Duration::from_secs(15),
+            after_end: Duration::from_secs(600),
+            look: Duration::from_secs(3),
+            quiet: Duration::from_secs(15),
+        }
+    }
+}
+
+/// What a look found.
+#[derive(Debug, Default)]
+pub struct Looked {
+    pub changes: Vec<Change>,
+    /// What there is to do about it: [`Watcher::act`] does it.
+    pub to_do: ToDo,
+    /// Whether the next look should come soon: something is going on that
+    /// a look would see change. It is not when the list could not be read
+    /// at this look and at the one before (nothing is learned sooner by
+    /// asking a list that does not answer), nor when every session sleeps
+    /// with its record read, no message is out or about to go, and no
+    /// start is unsettled.
+    pub busy: bool,
+}
+
+/// How the watcher is doing, for whoever shows that it is at work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    /// When the last look ended.
+    pub looked_at: Option<String>,
+    /// Whether that look could read Claude Code's list. `None` when it had
+    /// no reason to read it.
+    pub list_readable: Option<bool>,
+    /// Why the last look failed, when it did.
+    pub trouble: Option<String>,
+}
+
+/// A stop's wait ran out with the watcher still at work: a look, or what a
+/// look set to work, has not ended. It goes on, so the area's database has
+/// to stay open for it; the stop is asked for again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StillWorking;
+
+/// A watcher that looks again and again: see [`Watcher::run`].
+pub struct Watching {
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Held, shared, by the looking for as long as it goes on, and by what a
+    /// look set to work until that has ended.
+    working: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl Watching {
+    /// Stop looking, and wait up to `wait` for a look that is under way and
+    /// for what a look set to work. `Ok` only when nothing is left at work.
+    pub async fn stop(&self, wait: Duration) -> Result<(), StillWorking> {
+        // Nobody listening means the looking has ended already.
+        let _ = self.stop.send(true);
+        // Alone with the lock: neither the looking nor its work holds it.
+        match tokio::time::timeout(wait, self.working.write()).await {
+            Ok(_alone) => Ok(()),
+            Err(_) => Err(StillWorking),
+        }
     }
 }
 
@@ -149,6 +216,26 @@ struct Ask {
     was: String,
     /// The word stored for why the run's message waits, before this.
     said: Option<String>,
+    /// Held from the look that found this to do until it has its answer,
+    /// or is let go of unasked.
+    _under_way: UnderWay,
+}
+
+/// What the runner is being asked right now, by kind and run.
+type Flight = Arc<std::sync::Mutex<HashSet<(Kind, i64)>>>;
+
+/// One thing the runner is being asked. While this is held, no look finds
+/// the same thing to do again: the runner would only be asked twice.
+#[derive(Debug)]
+struct UnderWay {
+    key: (Kind, i64),
+    flight: Flight,
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+    }
 }
 
 /// The last time the runner was asked something for a run.
@@ -185,6 +272,21 @@ struct Watched {
 impl Watched {
     fn change(&self, what: What) -> Change {
         Change::Run { project: self.project.clone(), task: self.task, run: self.id, what }
+    }
+
+    /// The word for the state of the run's session: what the list showed at
+    /// this look (`seen`), and where it did not say, what it last showed.
+    fn shown<'a>(&'a self, seen: &'a HashMap<i64, Sight>) -> &'a str {
+        match seen.get(&self.id) {
+            Some(sight) => sight.as_str(),
+            None => self.sight.as_str(),
+        }
+    }
+
+    /// Whether the run's session has no process, as far as is known: such a
+    /// session adds nothing to its record, and does nothing by itself.
+    fn sleeps(&self, seen: &HashMap<i64, Sight>) -> bool {
+        matches!(self.shown(seen), "no_process" | "gone")
     }
 }
 
@@ -253,6 +355,8 @@ pub struct Watcher {
     /// moment only: it is written by [`Watcher::act`], which a look does not
     /// wait for.
     tried: std::sync::Mutex<HashMap<(Kind, i64), Tried>>,
+    flight: Flight,
+    health: std::sync::Mutex<Health>,
 }
 
 /// The runs whose turn ends were heard since the last look.
@@ -282,7 +386,7 @@ impl Watcher {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
-        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default() }
+        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default() }
     }
 
     pub fn with_pace(mut self, pace: Pace) -> Self {
@@ -298,16 +402,90 @@ impl Watcher {
     /// A look, and then what it found to do, done before this returns.
     /// Returns what changed.
     pub async fn tick(&self) -> Result<Vec<Change>> {
-        let (mut changes, to_do) = self.look().await?;
+        let Looked { mut changes, to_do, .. } = self.look().await?;
         changes.extend(self.act(to_do).await);
         Ok(changes)
+    }
+
+    /// Look again and again, until the [`Watching`] this returns is told to
+    /// stop, or is dropped: every [`Pace::look`] while something is going
+    /// on, every [`Pace::quiet`] otherwise. What a look finds to do is set
+    /// to work beside the looking, which does not wait for it; a thing that
+    /// is still being asked is not found to do again until it has its
+    /// answer.
+    pub fn run(self: Arc<Self>) -> Watching {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let working = Arc::new(tokio::sync::RwLock::new(()));
+        let shared = working.clone();
+        tokio::spawn(async move {
+            let _looking = shared.clone().read_owned().await;
+            while !*stopped.borrow() {
+                let pause = match self.look().await {
+                    Ok(looked) => {
+                        // Nothing is set to work once the looking is told to stop.
+                        if !looked.to_do.is_empty() && !*stopped.borrow() {
+                            if let Ok(at_work) = shared.clone().try_read_owned() {
+                                let watcher = self.clone();
+                                tokio::spawn(async move {
+                                    watcher.act(looked.to_do).await;
+                                    drop(at_work);
+                                });
+                            }
+                        }
+                        if looked.busy {
+                            self.pace.look
+                        } else {
+                            self.pace.quiet
+                        }
+                    }
+                    Err(failed) => {
+                        // Not asked again at once: whatever failed is given time.
+                        tracing::warn!("a look at the native runs failed: {failed:#}");
+                        self.pace.quiet
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    told = stopped.changed() => {
+                        if told.is_err() {
+                            // Nobody holds the `Watching` any more.
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Watching { stop, working }
+    }
+
+    /// How the watcher is doing.
+    pub fn health(&self) -> Health {
+        self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// One look: what the list and the records show of every run that has
     /// not ended, written down where it differs from what was last seen.
     /// Returns what changed, and what there is to do about it. A look asks
     /// nothing of the runner, and so waits for nothing the runner does.
-    pub async fn look(&self) -> Result<(Vec<Change>, ToDo)> {
+    pub async fn look(&self) -> Result<Looked> {
+        let looked = self.look_once().await;
+        let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        health.looked_at = Some(now());
+        match looked {
+            Ok((looked, list_readable)) => {
+                (health.list_readable, health.trouble) = (list_readable, None);
+                Ok(looked)
+            }
+            Err(failed) => {
+                health.trouble = Some(format!("{failed:#}"));
+                Err(failed)
+            }
+        }
+    }
+
+    /// The look itself. Beside what it found: whether the list could be
+    /// read, when there was a reason to read it.
+    async fn look_once(&self) -> Result<(Looked, Option<bool>)> {
         let mut kept = self.kept.lock().await;
         let kept = &mut *kept;
         kept.looks += 1;
@@ -322,20 +500,27 @@ impl Watcher {
             kept.records.clear();
             kept.doubts.clear();
             if !self.a_run_ended_lately().await? {
-                return Ok((changes, to_do));
+                return Ok((Looked { changes, to_do, busy: false }, None));
             }
         }
+        let could_be_read = kept.list_readable;
         let listed = self.read_list(kept, &mut changes).await;
         let seen = match &listed {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
             None => HashMap::new(),
         };
-        self.read_records(kept, &runs, &seen, &ended, &mut changes).await?;
+        let out = self.read_records(kept, &runs, &seen, &ended, &mut changes).await?;
         if let Some(listed) = &listed {
             self.by_name(listed, &mut changes, &mut to_do).await?;
         }
-        self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
-        Ok((changes, to_do))
+        let soon = self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
+        // A session that does not sleep, and a start whose session is not
+        // known yet, are things a look would see change.
+        let awake = runs.iter().any(|run| run.session.is_none() || !run.sleeps(&seen));
+        // A list that could not be read twice running is not asked again soon.
+        let no_list = listed.is_none() && could_be_read == Some(false);
+        let busy = !no_list && (awake || out || soon || !to_do.is_empty());
+        Ok((Looked { changes, to_do, busy }, Some(listed.is_some())))
     }
 
     /// Do what a look found to do: ask the runner, for each run on its own,
@@ -358,6 +543,8 @@ impl Watcher {
             };
             let tried = Tried { was: ask.was, at: Instant::now(), code };
             self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((ask.kind, ask.run), tried);
+            // Its answer is on record: it may be found to do again.
+            drop(ask._under_way);
             let what = match (ask.kind, answer) {
                 (_, Err(failed)) => {
                     tracing::warn!(task = ask.task, kind = ?ask.kind, "the runner could not be asked: {failed:#}");
@@ -382,16 +569,32 @@ impl Watcher {
     }
 
     /// Whether the runner is to be asked `kind` for `run`, as things stand
-    /// (`was`): it was never asked, things stood otherwise when it was, or
-    /// what it said then may have changed by itself and [`Pace::retry`] has
-    /// passed.
-    fn due(&self, kind: Kind, run: i64, was: &str) -> bool {
-        let tried = self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match tried.get(&(kind, run)) {
+    /// (`was`): it is not being asked that right now, and it was never
+    /// asked, or things stood otherwise when it was, or what it said then
+    /// may have changed by itself and [`Pace::retry`] has passed. `Some` is
+    /// the mark of the asking, held until its answer.
+    fn due(&self, kind: Kind, run: i64, was: &str) -> Option<UnderWay> {
+        let key = (kind, run);
+        // Looked at and marked under one lock: of two looks, one finds it.
+        let mut flight = self.flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flight.contains(&key) {
+            return None;
+        }
+        let due = match self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
             None => true,
             Some(last) if last.was != was => true,
             Some(last) => !(kind == Kind::Pump && only_the_run_changes(last.code)) && last.at.elapsed() >= self.pace.retry,
+        };
+        if !due {
+            return None;
         }
+        flight.insert(key);
+        Some(UnderWay { key, flight: self.flight.clone() })
+    }
+
+    /// Whether the runner is being asked `kind` for `run` right now.
+    fn under_way(&self, kind: Kind, run: i64) -> bool {
+        self.flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(kind, run))
     }
 
     /// Whether a run ended a short while ago: see [`Pace::after_end`]. Times
@@ -436,8 +639,8 @@ impl Watcher {
                 let mut sessions: Vec<&str> = under.iter().filter_map(|row| row.session_id.as_deref()).collect();
                 sessions.sort_unstable();
                 let was = sessions.join(",");
-                if self.due(Kind::Start, run, &was) {
-                    to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None });
+                if let Some(under_way) = self.due(Kind::Start, run, &was) {
+                    to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None, _under_way: under_way });
                 }
                 continue;
             }
@@ -473,7 +676,12 @@ impl Watcher {
     /// message waits on the run. A session that is alive is asked about
     /// too: the runner's word is then that the message goes at the turn's
     /// end.
-    async fn waiting(&self, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<()> {
+    ///
+    /// Returns whether a message waits for something that may change by
+    /// itself: the runner is to be asked again in time, so the next look
+    /// should not be long.
+    async fn waiting(&self, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<bool> {
+        let mut soon = false;
         // Where no message waits any more, nothing is said to wait: one
         // statement, so that a message queued meanwhile keeps its word.
         let cleared: Vec<i64> = sqlx::query_scalar(
@@ -506,21 +714,22 @@ impl Watcher {
             };
             let (hold, attached, unsettled): (i64, i64, i64) = (row.try_get("hold")?, row.try_get("attached")?, row.try_get("unsettled")?);
             let (said, queued): (Option<String>, Option<String>) = (row.try_get("waits_because")?, row.try_get("queued")?);
-            let shown: &str = match seen.get(&id) {
-                Some(sight) => sight.as_str(),
-                None => run.sight.as_str(),
-            };
+            let shown = run.shown(seen);
             // What other runs of the project do decides too: how many of them are alive.
             let beside = runs.iter().filter(|other| other.project == run.project && other.id != id && seen.get(&other.id).is_some_and(Sight::is_alive)).count();
             let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}|{}", queued.unwrap_or_default());
-            if self.due(Kind::Pump, id, &was) {
+            if let Some(under_way) = self.due(Kind::Pump, id, &was) {
                 let said = said.and_then(|said| said.split(':').next().map(str::to_string));
-                to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said });
+                to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
+            } else {
+                // Being asked right now, or held back by what may change by itself.
+                soon |= self.under_way(Kind::Pump, id)
+                    || self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(Kind::Pump, id)).is_some_and(|last| !only_the_run_changes(last.code));
             }
         }
         // What was asked for runs that have ended is forgotten.
         self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(_, run), _| runs.iter().any(|live| live.id == *run));
-        Ok(())
+        Ok(soon)
     }
 
     /// A change is said when it is found: what was written down before a
@@ -627,8 +836,12 @@ impl Watcher {
 
     /// The sessions' own records: what each last said and asks, and what
     /// became of each message that has left for it.
-    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, ended: &HashSet<i64>, changes: &mut Vec<Change>) -> Result<()> {
+    ///
+    /// Returns whether a look has more to find here soon: a message is out,
+    /// or the record of a session that sleeps is not read to its end yet.
+    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, ended: &HashSet<i64>, changes: &mut Vec<Change>) -> Result<bool> {
         let awaiting = self.follow_ups.awaiting_receipt().await?;
+        let mut more = false;
         // The wakes that are under way right now, by the message each carries.
         let under_way: HashSet<String> = sqlx::query_scalar::<_, Option<String>>("SELECT json_extract(payload, '$.tag') FROM ops WHERE kind = 'resume' AND state = 'running'")
             .fetch_all(self.db.pool())
@@ -642,14 +855,8 @@ impl Watcher {
             };
             let mine: Vec<&Stored> = awaiting.iter().filter(|message| message.run_id == run.id).collect();
             let gone_out = mine.iter().any(|message| message.state == "claimed");
-            // A session with no process adds nothing to its record. What the
-            // list showed at this look says whether it has one; where the
-            // list did not say, what it last showed does.
-            let shown: &str = match seen.get(&run.id) {
-                Some(sight) => sight.as_str(),
-                None => run.sight.as_str(),
-            };
-            let quiet = matches!(shown, "no_process" | "gone");
+            more |= gone_out;
+            let quiet = run.sleeps(seen);
             let known = kept.records.remove(&run.id).filter(|record| record.session == session);
             if quiet && !gone_out && known.as_ref().is_some_and(|record| record.read_out) {
                 // Read as far as it goes since its session stopped: there is
@@ -675,6 +882,7 @@ impl Watcher {
                 }
             };
             record.read_out = quiet && !matches!(look, Look::Read { caught_up: false });
+            more |= quiet && !record.read_out;
             let at = Seen { run, session, look_no: kept.looks, look: &look, record: &record, sight: seen.get(&run.id), turn_ended: ended.contains(&run.id), hint };
             let done = self.read_one(&mut kept.doubts, &at, &mine, &under_way, changes).await;
             kept.records.insert(run.id, record);
@@ -684,7 +892,7 @@ impl Watcher {
         // are still out.
         kept.records.retain(|run, _| runs.iter().any(|live| live.id == *run));
         kept.doubts.retain(|(tag, offer), _| awaiting.iter().any(|message| message.state == "claimed" && message.tag == *tag && message.offers == *offer));
-        Ok(())
+        Ok(more)
     }
 
     /// One run's record at one look.
@@ -845,7 +1053,7 @@ mod tests {
     const TEXT: &str = "Also add a test for the empty file.";
     /// No wait at all: what was seen decides alone. And the runner is asked
     /// again only when something changed.
-    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600) };
+    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600), look: Duration::from_millis(5), quiet: Duration::from_millis(5) };
 
     /// A stand-in for `claude` that has only a list: the rows the test set,
     /// or nothing that can be read.
@@ -859,6 +1067,8 @@ mod tests {
         woken: Mutex<Vec<(String, String)>>,
         /// When set, a wake waits here until the test lets it go on.
         wake_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, a read of the list waits here.
+        list_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
 
     impl Listing {
@@ -907,6 +1117,10 @@ mod tests {
         fn agents(&self) -> BoxFuture<'_, CliReply> {
             Box::pin(async move {
                 *self.reads.lock().unwrap() += 1;
+                let gate = self.list_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
                 let meanwhile = self.meanwhile.lock().unwrap().take();
                 if let Some((db, sql)) = meanwhile {
                     sqlx::query(sql).execute(db.pool()).await.unwrap();
@@ -933,7 +1147,7 @@ mod tests {
         runner: Arc<Runner>,
         /// Where the stand-in sessions' records are, and the runner's own files.
         projects: tempfile::TempDir,
-        watcher: Watcher,
+        watcher: Arc<Watcher>,
     }
 
     impl World {
@@ -958,7 +1172,7 @@ mod tests {
             let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
-            let watcher = Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace);
+            let watcher = Arc::new(Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace));
             let world = Self { db, list, follow_ups, runner, projects, watcher };
             world.a_run(1, Some(SESSIONS[0])).await;
             world
@@ -1838,5 +2052,232 @@ mod tests {
         w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
         assert_eq!(w.tick().await, []);
         assert_eq!(w.list.reads(), 1);
+    }
+
+    /// Wait for `wanted` among what the watcher says, passing over the rest.
+    async fn hear(heard: &mut broadcast::Receiver<Change>, wanted: Change) {
+        let found = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if heard.recv().await.expect("the watcher is gone") == wanted {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "never said: {wanted:?}");
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_runs_looks_again_and_again_until_it_is_stopped() {
+        let w = World::new().await;
+        let mut heard = w.watcher.changes();
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.watcher.health(), Health::default());
+        let watching = w.watcher.clone().run();
+        hear(&mut heard, sight(1, "working")).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        hear(&mut heard, sight(1, "idle")).await;
+        let health = w.watcher.health();
+        assert!(health.looked_at.is_some());
+        assert_eq!((health.list_readable, health.trouble), (Some(true), None));
+
+        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
+        // Stopped: nothing is looked at any more.
+        let reads = w.list.reads();
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(w.list.reads(), reads);
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("idle"));
+        // Asked again, a stopped watcher has stopped.
+        assert_eq!(watching.stop(Duration::ZERO).await, Ok(()));
+
+        // A watcher whose `Watching` is let go stops, too.
+        let again = Arc::new(w.begun_again(AT_ONCE));
+        drop(again.clone().run());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reads = w.list.reads();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(w.list.reads(), reads);
+    }
+
+    #[tokio::test]
+    async fn a_look_does_not_wait_for_what_an_earlier_look_set_to_work_and_a_stop_does() {
+        let w = World::new().await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        // A wake that does not answer until the test lets it.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.wake_gate.lock().unwrap() = Some(gate.clone());
+        // The other session works in a place of its own: the checkout itself is free for the wake.
+        let own = format!("{CHECKOUT}/.claude/worktrees/bg-two");
+        w.list.shows(vec![stopped(SESSIONS[0]), alive(SESSIONS[1], "busy", &own)]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        let mut heard = w.watcher.changes();
+        let watching = w.watcher.clone().run();
+        let asked = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.list.woken().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(asked.is_ok(), "the sleeping session was never woken");
+        // The looking goes on beside it: what another session does is seen.
+        w.list.shows(vec![stopped(SESSIONS[0]), alive(SESSIONS[1], "idle", &own)]);
+        hear(&mut heard, sight(2, "idle")).await;
+        // A stop waits for the wake, and says so when its wait runs out.
+        assert_eq!(watching.stop(Duration::from_millis(100)).await, Err(StillWorking));
+        let reads = w.list.reads();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(w.list.reads(), reads, "the looking went on after the stop");
+        gate.add_permits(1);
+        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
+        // The wake was made once, and how it ended was said.
+        assert_eq!(w.list.woken().len(), 1);
+        let mut said = Vec::new();
+        while let Ok(change) = heard.try_recv() {
+            said.push(change);
+        }
+        assert!(said.contains(&of(1, What::Wake("woke"))), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn what_the_runner_is_being_asked_is_not_found_to_do_again_until_it_has_its_answer() {
+        let w = World::new().await;
+        let asking = w.watcher.due(Kind::Pump, 1, "as things stand").expect("never asked: due");
+        assert!(w.watcher.under_way(Kind::Pump, 1));
+        // The same thing, and things standing otherwise: still being asked.
+        assert!(w.watcher.due(Kind::Pump, 1, "as things stand").is_none());
+        assert!(w.watcher.due(Kind::Pump, 1, "otherwise").is_none());
+        // Another run, and another thing to ask for the same run, are their own.
+        assert!(w.watcher.due(Kind::Pump, 2, "as things stand").is_some());
+        assert!(w.watcher.due(Kind::Start, 1, "as things stand").is_some());
+        // Let go of, with or without an answer: it can be found to do again.
+        drop(asking);
+        assert!(!w.watcher.under_way(Kind::Pump, 1));
+        assert!(w.watcher.due(Kind::Pump, 1, "as things stand").is_some());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_set_to_work_once_the_watcher_is_told_to_stop() {
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        // A look that is held at its read of the list.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.list_gate.lock().unwrap() = Some(gate.clone());
+        let watching = Arc::new(w.watcher.clone().run());
+        let looking = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.list.reads() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(looking.is_ok(), "no look was made");
+        // Told to stop while that look is under way; then the look goes on, and finds a session to wake.
+        let stopping = tokio::spawn({
+            let watching = watching.clone();
+            async move { watching.stop(Duration::from_secs(20)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(100);
+        assert_eq!(stopping.await.unwrap(), Ok(()));
+        assert_eq!(w.list.woken(), [], "a wake was made after the stop was asked for");
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("no_process"), "the look that was under way did not end");
+    }
+
+    #[tokio::test]
+    async fn the_next_look_comes_soon_only_while_something_is_going_on() {
+        let w = World::new().await;
+        let busy = || async { w.watcher.look().await.unwrap().busy };
+        // A list that cannot be read: asked again soon once, and then not, for nothing is learned sooner by asking.
+        assert!(busy().await);
+        assert!(!busy().await);
+        // A session at work.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert!(busy().await);
+        // Asleep, and its record read as far as it goes.
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert!(!busy().await);
+        // A message that waits behind the task's own hold: asked once, then only a change is a reason to look soon.
+        w.run("UPDATE tasks SET hold = 1").await;
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert!(busy().await, "there is something to ask the runner");
+        w.tick().await;
+        assert!(!busy().await);
+        // A message that has left and has no record yet.
+        w.run("UPDATE tasks SET hold = 0").await;
+        assert_eq!(w.tick().await, [of(1, What::Wake("woke"))]);
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        assert!(busy().await);
+        // A start that is not settled.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert!(!w.watcher.look().await.unwrap().busy);
+        w.a_run(2, None).await;
+        assert!(w.watcher.look().await.unwrap().busy);
+        // No run at all.
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
+        assert!(!w.watcher.look().await.unwrap().busy);
+    }
+
+    #[tokio::test]
+    async fn a_message_held_back_by_what_may_change_by_itself_has_the_next_look_come_soon() {
+        // The user's local settings cannot be read as they are: the wake is held back, and may go once they are mended.
+        let w = World::new().await;
+        let repo = w.projects.path().join("user");
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(repo.join(".claude/settings.local.json"), "{ not json").unwrap();
+        sqlx::query("UPDATE projects_native SET user_repo = ?").bind(repo.to_str().unwrap()).execute(w.db.pool()).await.unwrap();
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("local_settings_broken: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert!(w.watcher.look().await.unwrap().busy);
+    }
+
+    #[tokio::test]
+    async fn how_the_watcher_is_doing_is_kept_for_whoever_shows_it() {
+        let w = World::new().await;
+        w.list.cannot_be_read();
+        w.watcher.look().await.unwrap();
+        let health = w.watcher.health();
+        assert_eq!((health.list_readable, health.trouble.clone()), (Some(false), None));
+        let first = health.looked_at.expect("when the look ended");
+        // A look with no run to watch reads no list, and says so.
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
+        w.watcher.look().await.unwrap();
+        assert_eq!(w.watcher.health().list_readable, None);
+        // A look that fails says why, and when.
+        w.db.close().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(w.watcher.look().await.is_err());
+        let health = w.watcher.health();
+        assert!(health.trouble.is_some());
+        assert!(health.looked_at.unwrap() > first);
+    }
+
+    #[tokio::test]
+    async fn looks_come_at_the_quiet_pace_when_nothing_is_going_on() {
+        // A session asleep: after the first looks, the next is a long way off.
+        let w = World::pacing(Pace { look: Duration::from_millis(5), quiet: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        let watching = w.watcher.clone().run();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(w.list.reads() <= 3, "{} looks in 300 ms with nothing going on", w.list.reads());
+        // And a stop does not wait for that pause to end.
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), watching.stop(Duration::from_secs(20))).await, Ok(Ok(())));
+
+        // A session at work: looks keep coming.
+        let w = World::pacing(Pace { look: Duration::from_millis(5), quiet: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let watching = w.watcher.clone().run();
+        let many = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.list.reads() < 10 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(many.is_ok(), "{} looks", w.list.reads());
+        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
     }
 }
