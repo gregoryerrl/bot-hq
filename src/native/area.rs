@@ -280,19 +280,23 @@ impl Native {
     ///
     /// Said to whoever shows the project only when the look changed
     /// something: a screen that looks again on every notice would otherwise
-    /// never come to rest.
+    /// never come to rest. For the same reason nothing is said when the rows
+    /// can be read neither before the look nor after it: nothing is known to
+    /// have changed then, and the look's own answer says what is wrong.
     pub async fn look(&self, project: &str) -> anyhow::Result<Synced> {
-        let before = self.rows_of(project).await;
+        let before = self.rows_of(project).await.ok();
         let found = self.tasks.sync(project).await;
-        if before.is_err() || self.rows_of(project).await.ok() != before.ok() {
+        if self.rows_of(project).await.ok() != before {
             self.changed(Some(project));
         }
         found
     }
 
-    /// The project's task rows as they stand: what a look can change.
-    async fn rows_of(&self, project: &str) -> anyhow::Result<Vec<(i64, String, String, String, Option<String>)>> {
-        Ok(sqlx::query_as("SELECT number, file_path, title, status, problem FROM tasks WHERE project = ? ORDER BY number").bind(project).fetch_all(self.db.pool()).await?)
+    /// Of the project's task rows, what a look can change, and so what is
+    /// compared: which tasks there are, the file each is, its title, and
+    /// what is wrong with it.
+    async fn rows_of(&self, project: &str) -> anyhow::Result<Vec<(i64, String, String, Option<String>)>> {
+        Ok(sqlx::query_as("SELECT number, file_path, title, problem FROM tasks WHERE project = ? ORDER BY number").bind(project).fetch_all(self.db.pool()).await?)
     }
 
     /// Make a new task: see [`Tasks::create`].
@@ -1178,7 +1182,13 @@ mod tests {
         w.shelf.put("tasks/001-the-export.md", &text);
         area.look("pilot").await.unwrap();
         assert_eq!(said(&mut changes), [pilot.clone()], "a look that found the task's file under a new name did not say so");
+
+        // Rows that cannot be read are not known to have changed. The look's own error says what
+        // is wrong; a notice would send a screen that looks again on every notice round for ever.
         assert_eq!(area.end(soon()).await, Ok(vec![]));
+        said(&mut changes);
+        assert!(area.look("pilot").await.is_err(), "a look read the rows of a database that was closed");
+        assert_eq!(said(&mut changes), nothing, "a look that could read no rows said that something had changed");
     }
 
     /// Advisory 1bffd1b8. Two first enablings of a project at once: the one
