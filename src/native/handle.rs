@@ -130,26 +130,54 @@ impl<A> Deref for Admitted<A> {
 /// What the area's own start asks before each thing it starts: whether the
 /// area is still wanted.
 #[derive(Clone)]
-pub struct Wanted(watch::Receiver<bool>);
+pub struct Wanted {
+    closing: watch::Receiver<bool>,
+    /// What a test wants done at a place a start names with [`Wanted::pause`].
+    #[cfg(test)]
+    at_a_pause: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Wanted {
+    fn hearing(closing: watch::Receiver<bool>) -> Self {
+        Self {
+            closing,
+            #[cfg(test)]
+            at_a_pause: None,
+        }
+    }
+
     /// `false` once the app has begun to close: start nothing more, end
     /// what was started, and give up.
     pub fn still(&self) -> bool {
-        !*self.0.borrow()
+        !*self.closing.borrow()
     }
 
     /// For the tests of what a start does with the answer.
     #[cfg(test)]
     pub(in crate::native) fn told(closing: bool) -> Self {
-        Self(watch::channel(closing).1)
+        Self::hearing(watch::channel(closing).1)
     }
 
     /// The same, with the way to say the closing word later.
     #[cfg(test)]
     pub(in crate::native) fn to_be_told() -> (watch::Sender<bool>, Self) {
         let (word, heard) = watch::channel(false);
-        (word, Self(heard))
+        (word, Self::hearing(heard))
+    }
+
+    /// For the tests: what is to happen at the start's pause.
+    #[cfg(test)]
+    pub(in crate::native) fn with_a_pause(mut self, then: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.at_a_pause = Some(then);
+        self
+    }
+
+    /// For the tests: a place in a start where something else may happen.
+    #[cfg(test)]
+    pub(in crate::native) fn pause(&self) {
+        if let Some(then) = &self.at_a_pause {
+            then();
+        }
     }
 }
 
@@ -239,7 +267,7 @@ impl<A: Ends> Handle<A> {
             return;
         }
         let owner = Arc::clone(self);
-        let wanted = Wanted(self.closing.subscribe());
+        let wanted = Wanted::hearing(self.closing.subscribe());
         tokio::spawn(async move {
             let built = std::panic::AssertUnwindSafe(async move { build(wanted).await }).catch_unwind().await;
             let built = built.unwrap_or_else(|broke| Err(format!("its start broke off{}", said_by(&broke))));

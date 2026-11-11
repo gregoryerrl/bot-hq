@@ -13,11 +13,12 @@
 //! are there before anything can ask for one); then what the last run of
 //! the app left behind is put right (no view is open any more, and every
 //! operation that was under way is looked at again); then the hook's server
-//! listens; then the watcher looks. The start asks twice whether the area is
-//! still wanted: before it puts anything right (that can take a while, it
-//! may read Claude Code's list), and again before anything listens or looks.
-//! When the app is closing it stops there, and what it has built so far is
-//! handed over as it is.
+//! listens; then the watcher looks. The start asks whether the area is still
+//! wanted after everything it has waited for: before it puts anything right
+//! (that can take a while, it may read Claude Code's list), before the
+//! server is made, and before the watcher is set to look. When the app is
+//! closing it stops there, and what it has built so far is handed over as
+//! it is.
 //!
 //! **Ended in this order** ([`Ends::end`]): the watcher (it sets the runner
 //! to work); the hook's server; the views, whose clients are seen out and
@@ -167,7 +168,7 @@ impl Native {
     /// What a start does once the area's parts are there: put right what the
     /// last run of the app left, then let the server listen and the watcher
     /// look. It stops, with no error, when the area is no longer wanted:
-    /// asked before the first, and again before the second.
+    /// asked before each of the three.
     #[cfg(unix)]
     async fn set_going(&mut self, dir: &Path, socket: &Path, wanted: &Wanted) -> anyhow::Result<()> {
         use anyhow::Context;
@@ -184,6 +185,13 @@ impl Native {
             return Ok(());
         }
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind(socket, self.follow_ups.clone()).await?));
+        // Making the server waited: the word may have come meanwhile. Asked again, so that
+        // nothing is set to look for an app that is closing.
+        #[cfg(test)]
+        wanted.pause();
+        if !wanted.still() {
+            return Ok(());
+        }
         let (mut heard, changes) = (self.watcher.changes(), self.changes.clone());
         let passing_on = tokio::spawn(async move {
             loop {
@@ -537,6 +545,26 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!w.socket().exists() && area.health().looked_at.is_none(), "a server or a watcher was set going after the app had begun to close");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// And the same when the word comes while the hook's server is being
+    /// made: the server that was made is ended with the area, and no watcher
+    /// is set to look after the word.
+    #[tokio::test]
+    async fn a_closing_word_that_comes_while_the_server_is_made_starts_no_watcher() {
+        let w = World::new();
+        let (word, wanted) = Wanted::to_be_told();
+        // The start's one pause is where the server has just been made.
+        let wanted = wanted.with_a_pause(Arc::new(move || {
+            word.send_replace(true);
+        }));
+        let area = Native::start(w.config(), wanted).await.expect("what was built is handed over, not thrown away");
+        w.a_running_task(&area).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(w.socket().exists(), "the test's word came before the server was made");
+        assert_eq!((w.list.reads.load(Ordering::SeqCst), area.health().looked_at), (0, None), "a watcher was set to look after the app had begun to close");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        assert!(area.db.pool().is_closed() && !w.socket().exists());
     }
 
     /// The area is not called ended while one of its parts is still at
