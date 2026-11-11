@@ -2758,6 +2758,16 @@ mod tests {
         let (_, report) = w.runner.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Succeeded, "woke"), "a wake Claude Code refused kept the next one back: {report:?}");
 
+        // The same when the list shows no row at all for a session that was started a moment ago.
+        let w = World::settling(Duration::from_secs(60)).await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::Absent);
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a session had just been started, its row not being listed: {other:?}");
+        w.long_ago().await;
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
         // Once the list has shown the session alive, it has caught up: "no process" after that is believed
         // at once, long before the moment is over. Each of the four that look at the list sees it for itself.
         let long = Duration::from_secs(60);
