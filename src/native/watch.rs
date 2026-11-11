@@ -39,9 +39,14 @@
 //!   again from here.
 //! - **A record is read off the threads everything else runs on,** a
 //!   bounded part at a look. Each watcher reads every record to its end
-//!   once, for what the session did while nobody watched; after that, the
-//!   record of a session without a process is left alone until the session
-//!   runs again or a message leaves for it.
+//!   once, for what the session did while nobody watched. After that a
+//!   record is read again when its file has changed (its length, or the
+//!   time it was last written), whatever the list shows of its session: a
+//!   session can run and sleep again between two looks. While a message is
+//!   out for a session, its record is read at every look. A record that
+//!   cannot be found or read is looked for again at every look while its
+//!   session has a process or a message is out for it, and otherwise in
+//!   time ([`Pace::retry`]).
 //! - **A look asks nothing of the runner, and waits for nothing it does.**
 //!   What a look finds to do is done beside the looking
 //!   ([`Watcher::act`]), each run on its own. Whether a session is woken,
@@ -121,7 +126,8 @@ pub struct Pace {
     /// How long until the runner is asked again for something it could not
     /// do, when nothing about the run has changed: wake a session whose
     /// wake was held back by what other runs do, or look for a start's
-    /// session.
+    /// session. And how long until a sleeping session's record that could
+    /// not be found or read is looked for again.
     pub retry: Duration,
     /// How long after the last run ended the list is still read: a start
     /// that was given up may show its session after all.
@@ -159,6 +165,9 @@ pub struct Looked {
     /// with its record read, no message is out or about to go, and no
     /// start is unsettled.
     pub busy: bool,
+    /// How many sessions' records this look read, or tried to. A record
+    /// that is as it was when it was last read to its end is not read.
+    pub records_read: usize,
 }
 
 /// How the watcher is doing, for whoever shows that it is at work.
@@ -321,9 +330,54 @@ impl Watched {
 struct Record {
     session: String,
     follow: Follow,
-    /// The session had no process when its record was last read as far as it
-    /// goes: nothing is added to it until the session runs again.
-    read_out: bool,
+    /// The record's file as it was when it was last read to its end. While
+    /// the file is still that, there is nothing new in it.
+    read_out: Option<Stamp>,
+    /// After a look that found no record, or could not read it: when it is
+    /// looked for again, for as long as its session sleeps and no message
+    /// is out for it.
+    not_before: Option<Instant>,
+}
+
+impl Record {
+    fn new(session: &str) -> Self {
+        Self { session: session.to_string(), follow: Follow::new(session), read_out: None, not_before: None }
+    }
+
+    /// Whether the record is as it was when it was last read to its end:
+    /// the same file, as long as it was and not written to since. `hint` is
+    /// where the hook last said the record is: another file there is
+    /// another record. (A place where no file is names none.)
+    fn unchanged(&self, hint: Option<&Path>) -> bool {
+        let Some(read) = &self.read_out else {
+            return false;
+        };
+        hint.is_none_or(|hint| hint == read.path || Stamp::of(hint).is_none()) && Stamp::of(&read.path).as_ref() == Some(read)
+    }
+}
+
+/// What a file looked like: enough to tell, cheaply, that nothing has been
+/// added to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    /// Of the file at `path`, when it is a file and not a link to one.
+    fn of(path: &Path) -> Option<Self> {
+        let found = std::fs::symlink_metadata(path).ok().filter(|found| found.is_file())?;
+        Some(Self { path: path.to_path_buf(), len: found.len(), modified: found.modified().ok() })
+    }
+
+    /// Of the file a reading has just come to the end of, when every byte
+    /// of it has been read: a line that is still being written, or rows
+    /// added since the reading stopped, leave something to read.
+    fn of_read(follow: &Follow) -> Option<Self> {
+        Self::of(follow.path()?).filter(|file| file.len == follow.read_to())
+    }
 }
 
 /// What this watcher has seen of a message that has left and has no record
@@ -524,7 +578,7 @@ impl Watcher {
             kept.records.clear();
             kept.doubts.clear();
             if !self.a_run_ended_lately().await? {
-                return Ok((Looked { changes, to_do, busy: false }, None));
+                return Ok((Looked { changes, to_do, busy: false, records_read: 0 }, None));
             }
         }
         let could_be_read = kept.list_readable;
@@ -533,7 +587,7 @@ impl Watcher {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
             None => HashMap::new(),
         };
-        let out = self.read_records(kept, &runs, &seen, &mut changes).await?;
+        let (out, records_read) = self.read_records(kept, &runs, &seen, &mut changes).await?;
         if let Some(listed) = &listed {
             self.by_name(listed, &mut changes, &mut to_do).await?;
         }
@@ -544,7 +598,7 @@ impl Watcher {
         // A list that could not be read twice running is not asked again soon.
         let no_list = listed.is_none() && could_be_read == Some(false);
         let busy = !no_list && (awake || out || soon || !to_do.is_empty());
-        Ok((Looked { changes, to_do, busy }, Some(listed.is_some())))
+        Ok((Looked { changes, to_do, busy, records_read }, Some(listed.is_some())))
     }
 
     /// Do what a look found to do: ask the runner, for each run on its own,
@@ -867,9 +921,17 @@ impl Watcher {
     /// The sessions' own records: what each last said and asks, and what
     /// became of each message that has left for it.
     ///
-    /// Returns whether a look has more to find here soon: a message is out,
-    /// or the record of a session that sleeps is not read to its end yet.
-    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>) -> Result<bool> {
+    /// Whether a record has something new is told by the record itself,
+    /// never by what the list shows of its session: a record is read when
+    /// its file is not what it was when it was last read to its end. (A
+    /// session can run and sleep again between two looks, and the list
+    /// shows it asleep at both.) While a message is out for the session,
+    /// its record is read at every look.
+    ///
+    /// Returns whether a look has more to find here soon (a message is out,
+    /// or the record of a session that sleeps is not read to its end yet),
+    /// and how many records were read.
+    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>) -> Result<(bool, usize)> {
         let awaiting = self.follow_ups.awaiting_receipt().await?;
         // The turn ends the hook reported are taken AFTER the messages are
         // read, never before. The hook reports a turn's end and then takes a
@@ -881,7 +943,7 @@ impl Watcher {
         // going. (Taken first, a report made while the look was under way
         // stayed for the next look, which took it for a later turn's.)
         let ended = heard(&mut kept.turn_ends);
-        let mut more = false;
+        let (mut more, mut read_now) = (false, 0);
         // The wakes that are under way right now, by the message each carries.
         let under_way: HashSet<String> = sqlx::query_scalar::<_, Option<String>>("SELECT json_extract(payload, '$.tag') FROM ops WHERE kind = 'resume' AND state = 'running'")
             .fetch_all(self.db.pool())
@@ -897,20 +959,27 @@ impl Watcher {
             let gone_out = mine.iter().any(|message| message.state == "claimed");
             more |= gone_out;
             let quiet = run.sleeps(seen);
-            let known = kept.records.remove(&run.id).filter(|record| record.session == session);
-            if quiet && !gone_out && known.as_ref().is_some_and(|record| record.read_out) {
-                // Read as far as it goes since its session stopped: there is
-                // nothing new in it.
-                kept.records.extend(known.map(|record| (run.id, record)));
+            let mut record = kept.records.remove(&run.id).filter(|record| record.session == session).unwrap_or_else(|| Record::new(session));
+            if quiet && !gone_out && record.not_before.is_some_and(|at| Instant::now() < at) {
+                // Not found, or not readable, a moment ago; its session
+                // sleeps and nothing is out for it. It is looked for again
+                // in time, not at every look.
+                kept.records.insert(run.id, record);
                 continue;
             }
-            let mut record = known.unwrap_or_else(|| Record { session: session.to_string(), follow: Follow::new(session), read_out: false });
             let hint = run.transcript_path.as_deref().map(PathBuf::from);
             let (dir, at, bytes) = (self.projects_dir.clone(), hint.clone(), self.pace.look_bytes);
-            // A file is read off the threads everything else here runs on.
+            // A file is looked at off the threads everything else here runs on.
             let read = tokio::task::spawn_blocking(move || {
+                if !gone_out && record.unchanged(at.as_deref()) {
+                    return (record, None);
+                }
                 let look = record.follow.look_up_to(&dir, at.as_deref(), bytes);
-                (record, look)
+                record.read_out = match look {
+                    Look::Read { caught_up: true } => Stamp::of_read(&record.follow),
+                    _ => None,
+                };
+                (record, Some(look))
             })
             .await;
             let (mut record, look) = match read {
@@ -921,8 +990,14 @@ impl Watcher {
                     continue;
                 }
             };
-            record.read_out = quiet && !matches!(look, Look::Read { caught_up: false });
-            more |= quiet && !record.read_out;
+            let Some(look) = look else {
+                // As it was when it was read to its end: nothing new in it.
+                kept.records.insert(run.id, record);
+                continue;
+            };
+            read_now += 1;
+            record.not_before = matches!(look, Look::Missing | Look::Unreadable(_)).then(|| Instant::now() + self.pace.retry);
+            more |= quiet && matches!(look, Look::Read { caught_up: false });
             let at = Seen { run, session, look_no: kept.looks, look: &look, record: &record, sight: seen.get(&run.id), turn_ended: ended.contains(&run.id), hint };
             let done = self.read_one(&mut kept.doubts, &at, &mine, &under_way, changes).await;
             kept.records.insert(run.id, record);
@@ -932,7 +1007,7 @@ impl Watcher {
         // are still out.
         kept.records.retain(|run, _| runs.iter().any(|live| live.id == *run));
         kept.doubts.retain(|(tag, offer), _| awaiting.iter().any(|message| message.state == "claimed" && message.tag == *tag && message.offers == *offer));
-        Ok(more)
+        Ok((more, read_now))
     }
 
     /// One run's record at one look.
@@ -1938,39 +2013,101 @@ mod tests {
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
+    /// Finding 8209e335. Whether a record has something new is told by the
+    /// record: by the file's length and time, never by what the list shows
+    /// of the session.
     #[tokio::test]
-    async fn a_session_that_sleeps_is_read_to_its_end_once_and_then_left_until_it_runs() {
+    async fn a_record_is_read_again_when_its_file_has_changed_and_not_otherwise() {
         let w = World::new().await;
         w.run("UPDATE runs SET sight = 'no_process' WHERE id = 1").await;
         w.list.shows(vec![stopped(SESSIONS[0])]);
         w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done while the app was away.")]);
         // Asleep when the watcher began: its record is read once, for what the session did meanwhile.
-        assert_eq!(w.tick().await, [said(1)]);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done while the app was away."));
-        // Then it is left alone. (Nothing writes to the record of a session
-        // with no process; a row is added here to see that it is not read.)
-        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Not read.")]);
-        assert_eq!(w.tick().await, []);
-        // The same when the list cannot say: what was last seen of the session decides.
-        w.list.cannot_be_read();
-        assert_eq!(w.tick().await, [Change::List { readable: false }]);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done while the app was away."));
-        // It runs: read.
-        w.list.shows(vec![working(SESSIONS[0])]);
-        assert_eq!(w.tick().await, [Change::List { readable: true }, sight(1, "working"), said(1)]);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Not read."));
-        // It sleeps: read once more, to its end, for what it wrote last.
-        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done.")]);
+        let first = w.watcher.look().await.unwrap();
+        assert_eq!((first.changes, first.records_read), (vec![said(1)], 1));
+        // As it was: not read again, look after look.
+        for _ in 0..3 {
+            let again = w.watcher.look().await.unwrap();
+            assert_eq!((again.changes, again.records_read), (vec![], 0));
+        }
+        // The session ran and slept again between two looks: the list shows it as before, and its record has grown.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done a second time.")]);
+        let grown = w.watcher.look().await.unwrap();
+        assert_eq!((grown.changes, grown.records_read), (vec![said(1)], 1));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done a second time."));
+        assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
+        // The same for a session that has a process and writes nothing: it is waiting for its user.
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let idle = w.watcher.look().await.unwrap();
+        assert_eq!((idle.changes, idle.records_read), (vec![sight(1, "idle")], 0));
+        // A line that is still being written is not read, and the record is not taken as read to its end.
+        let unfinished = said_row(SESSIONS[0], EARLIER, "Still being written.");
+        let path = w.record_of(SESSIONS[0]);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(unfinished.as_bytes()).unwrap();
+        for _ in 0..2 {
+            let partly = w.watcher.look().await.unwrap();
+            assert_eq!((partly.changes, partly.records_read), (vec![], 1));
+        }
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\n").unwrap();
+        let whole = w.watcher.look().await.unwrap();
+        assert_eq!((whole.changes, whole.records_read), (vec![said(1)], 1));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Still being written."));
+        // The hook names another file as the record: that one is read, though the first has not changed.
+        a_newer_file_elsewhere(&w, SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "From where the hook says now.")]);
+        let named = w.projects.path().join("records").join("-somewhere-else").join(format!("{}.jsonl", SESSIONS[0]));
+        sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = 1").bind(named.to_str().unwrap()).execute(w.db.pool()).await.unwrap();
+        let moved = w.watcher.look().await.unwrap();
+        assert_eq!((moved.changes, moved.records_read), (vec![said(1)], 1));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("From where the hook says now."));
+        assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
+        // A place the hook once named, where no file is any more, names no other record.
+        w.run("UPDATE runs SET transcript_path = '/x/gone/2db186c2-7d3d-43d9-9ecd-d75125f27323.jsonl' WHERE id = 1").await;
+        assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
+    }
+
+    /// Finding 8209e335: a record that was not there is not thereby read.
+    #[tokio::test]
+    async fn a_sleeping_sessions_record_that_was_missing_is_read_once_it_is_there() {
+        // Looked for again at once here (`retry` is nothing).
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
         w.list.shows(vec![stopped(SESSIONS[0])]);
-        assert_eq!(w.tick().await, [sight(1, "no_process"), said(1)]);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done."));
-        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Not read either.")]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
         assert_eq!(w.tick().await, []);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done."));
-        // A message that has left for it has its record read again.
-        w.gone_out(Route::Resume).await;
+        // The record is there now. What the list shows of the session has not changed.
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done.")]);
         assert_eq!(w.tick().await, [said(1)]);
-        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Not read either."));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done."));
+
+        // In time, not at every look: a record that is missing is looked for again after `retry`.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        let first = w.watcher.look().await.unwrap();
+        assert_eq!((first.changes, first.records_read), (vec![sight(1, "no_process")], 1));
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done.")]);
+        let soon = w.watcher.look().await.unwrap();
+        assert_eq!((soon.changes, soon.records_read), (vec![], 0));
+        // A session that has a process is not made to wait.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let awake = w.watcher.look().await.unwrap();
+        assert_eq!((awake.changes, awake.records_read), (vec![sight(1, "working"), said(1)], 1));
+    }
+
+    /// Finding 8209e335: a message that was called uncertain is still held
+    /// against the record of a session that sleeps.
+    #[tokio::test]
+    async fn an_uncertain_message_of_a_sleeping_session_is_accepted_when_its_record_shows_it() {
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        let tag = w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+        assert_eq!(w.tick().await, []);
+        // Its row is in the record after all. The list shows the session asleep, as before.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+        assert_eq!(w.state_of(&tag).await, "accepted");
     }
 
     #[tokio::test]
