@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bot_hq::native::db::NativeDb;
 use bot_hq::native::library::Library;
-use bot_hq::native::tasks::{Synced, Tasks};
+use bot_hq::native::tasks::{AtLaunch, Synced, Tasks};
 use bot_hq::policy::ViolationsLog;
 use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
@@ -64,6 +64,16 @@ impl Fixture {
 
     async fn look(&self) -> Synced {
         self.tasks.sync(PROJECT).await.unwrap()
+    }
+
+    /// The row's id of task `number`.
+    async fn id(&self, number: i64) -> i64 {
+        sqlx::query_scalar("SELECT id FROM tasks WHERE project = ? AND number = ?").bind(PROJECT).bind(number).fetch_one(self.db.pool()).await.unwrap()
+    }
+
+    /// What task `number` would be started with now.
+    async fn at_launch(&self, number: i64) -> AtLaunch {
+        self.tasks.brief_at_launch(self.id(number).await).await.unwrap()
     }
 
     /// From now on the library's index takes no row: a write is saved, and
@@ -229,4 +239,71 @@ async fn a_task_whose_file_was_saved_has_its_row_whatever_the_index_did() {
     assert!(made.said.contains("NOT indexed"), "{}", made.said);
     assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
     assert_eq!(f.names(), ["001-fix-the-export-button.md"]);
+}
+
+/// A task is started from its file as it is at that moment, found by its
+/// number: with its title, where it came from, its brief, the decisions so
+/// far, and the project's rule for git when it has one.
+#[tokio::test]
+async fn a_task_is_started_from_its_file_as_it_is_now() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.look().await;
+    assert_eq!(f.at_launch(2).await, AtLaunch::Brief("Task 2: Speed up the login\n\nDo Speed up the login.".into()));
+    // Since the last look the file of task 1 was renamed and rewritten.
+    f.take_away("001-export.md");
+    f.put(
+        "001-export-as-csv.md",
+        "---\ntask: 1\ntitle: Export as CSV\nsource: issue 431\n---\n\n## Brief\n\nMake it download a CSV.\n\nDone means: it opens in a spreadsheet.\n\n## Decisions\n\n- Keep the old endpoint.\n\n## Log\n\n- 2026-11-10T09:00Z · you · agreed\n",
+    );
+    let whole = "Task 1: Export as CSV\nSource: issue 431\n\nMake it download a CSV.\n\nDone means: it opens in a spreadsheet.\n\nDecisions so far:\n- Keep the old endpoint.";
+    assert_eq!(f.at_launch(1).await, AtLaunch::Brief(whole.into()));
+    assert_eq!(f.rows().await[0], "1 idea Export as CSV @ tasks/001-export-as-csv.md", "the look before a start is written down like any other");
+    // The project has a rule for git: every task is started with it.
+    sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, git_rule, created_at) VALUES (?, '/repo', '/checkout', 'remote', ?, '2026-11-10T00:00:00Z')")
+        .bind(PROJECT)
+        .bind("  push only this task's own branch; never merge. \n")
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(f.at_launch(1).await, AtLaunch::Brief(format!("{whole}\n\nGit rule for this project: push only this task's own branch; never merge.")));
+    assert_eq!(f.at_launch(2).await, AtLaunch::Brief("Task 2: Speed up the login\n\nDo Speed up the login.\n\nGit rule for this project: push only this task's own branch; never merge.".into()));
+    assert!(f.tasks.brief_at_launch(999).await.is_err(), "a task that is not there has a brief");
+}
+
+/// A task is not started from a file that is not certainly its own, nor
+/// with nothing to do: each refusal says why, in the runner's own words
+/// where it has them.
+#[tokio::test]
+async fn a_task_is_not_started_from_a_file_that_is_not_certainly_its_own() {
+    let word = |at: AtLaunch| match at {
+        AtLaunch::Refused(code, why) => (code, why),
+        AtLaunch::Brief(text) => panic!("it would be started with: {text}"),
+    };
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.put("003-empty.md", "---\ntask: 3\ntitle: Nothing yet\n---\n\n## Brief\n\n## Log\n");
+    f.look().await;
+    // Nothing to do.
+    let (code, why) = word(f.at_launch(3).await);
+    assert_eq!(code, "no_brief");
+    assert!(why.contains("task 3") && why.contains("tasks/003-empty.md"), "{why}");
+    // A second file with task 1's number has appeared since the last look.
+    f.put("001-copy.md", file(1, "A copy"));
+    let (code, why) = word(f.at_launch(1).await);
+    assert_eq!(code, "task_problem");
+    assert!(why.contains("two files carry task 1") && why.contains("tasks/001-copy.md") && why.contains("tasks/001-export.md"), "{why}");
+    // Both are gone.
+    f.take_away("001-copy.md");
+    f.take_away("001-export.md");
+    let (code, why) = word(f.at_launch(1).await);
+    assert_eq!((code, why.as_str()), ("task_problem", "its file is gone: it was tasks/001-export.md"));
+    // Task 2's own file reads well, and another file cannot be read: it may carry the same number.
+    assert!(matches!(f.at_launch(2).await, AtLaunch::Brief(_)));
+    f.put("009-unreadable.md", [0xff, 0xfe, 0x00, 0xff]);
+    let (code, why) = word(f.at_launch(2).await);
+    assert_eq!(code, "task_files_unread");
+    assert!(why.contains("task 2") && why.contains("tasks/009-unreadable.md"), "{why}");
 }

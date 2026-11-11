@@ -53,6 +53,59 @@ pub struct Created {
     pub said: String,
 }
 
+/// What a task is started with, or why it is not to be started now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtLaunch {
+    /// The text its session is started with.
+    Brief(String),
+    /// Not now: one fixed word, as the runner's reports have them, and why
+    /// in words.
+    Refused(&'static str, String),
+}
+
+/// What one look read, for whoever goes on from it under the same hold of
+/// the project.
+struct Looked {
+    found: Synced,
+    /// The files that could not be read, each with why: what keeps the look
+    /// from being whole.
+    unread: Vec<(String, String)>,
+    /// The file of every number that one file alone carries: its path, and
+    /// the file as it was read.
+    files: BTreeMap<i64, (String, taskfile::TaskFile)>,
+    /// The highest number any file carries (0 when none does), also one that
+    /// two files carry.
+    highest: i64,
+}
+
+impl Looked {
+    /// The files that were missed, in words.
+    fn missed(&self) -> String {
+        self.unread.iter().map(|(path, why)| format!("{path}: {why}")).collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// What a task's session is started with: the task's number and title, where
+/// it came from, its brief, the decisions made so far, and the project's
+/// rule for git when it has one.
+fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -> String {
+    let mut text = match file.title() {
+        "" => format!("Task {number}"),
+        title => format!("Task {number}: {title}"),
+    };
+    if let Some(source) = file.source() {
+        text.push_str(&format!("\nSource: {source}"));
+    }
+    text.push_str(&format!("\n\n{}", file.brief()));
+    if !file.decisions().is_empty() {
+        text.push_str(&format!("\n\nDecisions so far:\n{}", file.decisions()));
+    }
+    if let Some(rule) = git_rule.map(str::trim).filter(|rule| !rule.is_empty()) {
+        text.push_str(&format!("\n\nGit rule for this project: {rule}"));
+    }
+    text
+}
+
 pub struct Tasks {
     db: NativeDb,
     library: Library,
@@ -85,7 +138,7 @@ impl Tasks {
     /// nothing.
     pub async fn sync(&self, project: &str) -> Result<Synced> {
         let _one = self.one_at_a_time(project).await;
-        self.sync_held(project).await
+        Ok(self.sync_looked(project).await?.found)
     }
 
     /// Make a new task: its file in the library, and its row. Its number is
@@ -95,15 +148,11 @@ impl Tasks {
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
-        let (found, highest_in_files) = self.sync_looked(project).await?;
-        if !found.complete {
-            // The files that were missed say so in their reason ("it could not be read", "it was listed …");
-            // one that is only no task file does not keep a task from being made.
-            let missed: Vec<String> = found.problems.iter().filter(|(_, why)| why.starts_with("it ")).map(|(path, why)| format!("{path}: {why}")).collect();
-            anyhow::bail!("which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", missed.join("; "));
-        }
+        let looked = self.sync_looked(project).await?;
+        // A file that is only no task file does not keep a task from being made; one that was not read does.
+        anyhow::ensure!(looked.found.complete, "which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", looked.missed());
         let highest_in_rows: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
-        let number = highest_in_files.max(highest_in_rows.unwrap_or(0)) + 1;
+        let number = looked.highest.max(highest_in_rows.unwrap_or(0)) + 1;
         let path = taskfile::suggested_path(number, title);
         let file = taskfile::TaskFile::new(number, title, source, brief);
         // The file first: one that is saved without its row is found by the next look.
@@ -123,14 +172,37 @@ impl Tasks {
         Ok(Created { task, number, path, said })
     }
 
-    /// [`Self::sync`], for whoever holds the project already.
-    async fn sync_held(&self, project: &str) -> Result<Synced> {
-        Ok(self.sync_looked(project).await?.0)
+    /// What the task's session is started with, from its file as it is at
+    /// this moment: the project's files are looked at first, and the brief
+    /// is the one that look read. Refused when the look was not whole (a
+    /// file that was missed may carry the task's number), when the task's
+    /// number is not carried by one file alone, and when there is nothing
+    /// under `## Brief`.
+    pub async fn brief_at_launch(&self, task: i64) -> Result<AtLaunch> {
+        // A row's project and number never change.
+        let (project, number): (String, i64) =
+            sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?.with_context(|| format!("there is no task {task}"))?;
+        let _one = self.one_at_a_time(&project).await;
+        let looked = self.sync_looked(&project).await?;
+        if !looked.found.complete {
+            let why = format!("task {number} is not started while a file under `{FOLDER}/` cannot be read, because that file may carry its number: {}", looked.missed());
+            return Ok(AtLaunch::Refused("task_files_unread", why));
+        }
+        let Some((path, file)) = looked.files.get(&number) else {
+            // A whole look has just written down why no file is the task's.
+            let problem: Option<String> = sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await?;
+            return Ok(AtLaunch::Refused("task_problem", problem.unwrap_or_else(|| format!("no file under `{FOLDER}/` carries task {number}"))));
+        };
+        if file.brief().is_empty() {
+            return Ok(AtLaunch::Refused("no_brief", format!("task {number} has nothing under `## Brief` in {path}: a session is not started with nothing to do")));
+        }
+        let git_rule: Option<String> = sqlx::query_scalar("SELECT git_rule FROM projects_native WHERE project = ?").bind(&project).fetch_optional(self.db.pool()).await?.flatten();
+        Ok(AtLaunch::Brief(launch_text(number, file, git_rule.as_deref())))
     }
 
-    /// [`Self::sync_held`], and with it the highest number any file carries
-    /// (0 when none does), also one that two files carry.
-    async fn sync_looked(&self, project: &str) -> Result<(Synced, i64)> {
+    /// [`Self::sync`], for whoever holds the project already: what the look
+    /// found, with what it read.
+    async fn sync_looked(&self, project: &str) -> Result<Looked> {
         let listed = self.library.list(project, FOLDER).await.with_context(|| format!("listing the task files of `{project}`"))?;
         let mut files = Vec::new();
         let mut unread = Vec::new();
@@ -201,10 +273,24 @@ impl Tasks {
             sqlx::query("UPDATE tasks SET problem = ?, updated_at = ? WHERE id = ?").bind(problem).bind(&at).bind(id).execute(&mut *writing).await?;
         }
         writing.commit().await?;
-        let mut problems = found.problems;
-        problems.extend(unread);
-        problems.sort();
         let highest = found.tasks.keys().chain(found.claimed_twice.keys()).copied().max().unwrap_or(0);
-        Ok((Synced { problems, complete }, highest))
+        let mut problems = found.problems;
+        problems.extend(unread.iter().cloned());
+        problems.sort();
+        Ok(Looked { found: Synced { problems, complete }, unread, files: found.tasks, highest })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file without a title, and a rule for git that says nothing, add no
+    /// line of their own.
+    #[test]
+    fn a_task_without_a_title_and_a_blank_git_rule_add_nothing() {
+        let file = taskfile::TaskFile::parse("---\ntask: 5\n---\n\n## Brief\n\nDo it.\n").unwrap();
+        assert_eq!(launch_text(5, &file, Some("  \n")), "Task 5\n\nDo it.");
+        assert_eq!(launch_text(5, &file, None), "Task 5\n\nDo it.");
     }
 }
