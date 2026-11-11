@@ -178,12 +178,14 @@ impl FollowUps {
     /// Take the run's oldest waiting message for `route`. One statement: of
     /// two routes asking at once, one gets it, and nothing is taken while the
     /// task is on hold or its session is open in a task view. Nor is
-    /// anything taken at a turn's end while a stop, a removal or a "deliver
-    /// now" of the session is under way or was begun and not settled: its
-    /// command may still be on its way, and a message would set the session
-    /// to work that a late removal takes away. (A wake's own claim does not
-    /// ask this here: whoever wakes has asked it, leaving out the operation
-    /// the wake is part of.) All of it is read by the statement itself.
+    /// anything taken at a turn's end while a wake, a stop, a removal or a
+    /// "deliver now" of the session is under way or was begun and not
+    /// settled: its command may still be on its way. A message would set the
+    /// session to work that a late removal takes away; and a later message
+    /// would reach the session before the one an unsettled wake carries.
+    /// (A wake's own claim does not ask this here: whoever wakes has asked
+    /// it, leaving out the operation the wake is part of.) All of it is read
+    /// by the statement itself.
     pub async fn claim(&self, run_id: i64, route: Route) -> Result<Option<Claimed>> {
         let row = sqlx::query(
             "UPDATE follow_ups
@@ -194,7 +196,7 @@ impl FollowUps {
                            WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0
                              AND (?1 != 'turn_end' OR NOT EXISTS (
                                     SELECT 1 FROM ops o
-                                     WHERE o.run_id = r.id AND o.kind IN ('stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')))
+                                     WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')))
                            ORDER BY f.id LIMIT 1)
                 AND state = 'queued'
           RETURNING tag, text, from_actor, offers",
@@ -234,13 +236,31 @@ impl FollowUps {
     }
 
     /// Claude Code's own transcript shows the message: it arrived.
+    ///
+    /// If a wake carried it, that wake has arrived with it, and is settled
+    /// here in the same change: the wake's operation is the one whose record
+    /// names this message. Nothing else settles a wake whose own answer was
+    /// not had, short of the user's word.
     pub async fn accept(&self, tag: &str) -> Result<bool> {
+        let mut accepting = self.db.pool().begin().await?;
         let done = sqlx::query("UPDATE follow_ups SET state = 'accepted', accepted_at = ? WHERE tag = ? AND state IN ('claimed', 'uncertain')")
             .bind(now())
             .bind(tag)
-            .execute(self.db.pool())
+            .execute(&mut *accepting)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE ops SET state = 'succeeded', outcome = 'woke: its message is in the session''s own record', finished_at = ?
+              WHERE kind = 'resume' AND state IN ('running', 'unknown') AND json_extract(payload, '$.tag') = ?",
+        )
+        .bind(now())
+        .bind(tag)
+        .execute(&mut *accepting)
+        .await?;
+        accepting.commit().await?;
+        Ok(true)
     }
 
     /// Offer `offer` of `tag` has no record in the transcript in time, or
