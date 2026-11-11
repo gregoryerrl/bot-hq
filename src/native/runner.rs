@@ -1900,6 +1900,31 @@ impl Runner {
         }
     }
 
+    /// Before a task is started again: end what is left of the view of its
+    /// last run. A run ends only through a removal, which ends its view
+    /// itself; what can be left is a client that would not end then. It is
+    /// seen out once more. `Some` names a client that still has not ended:
+    /// the start goes on, and its new run gets a view of its own. An error
+    /// when its end could not be written down. A task whose run has not
+    /// ended is not touched: its start refuses by itself.
+    pub async fn end_last_view(&self, task_id: i64) -> Result<Option<String>> {
+        let _one = self.one_at_a_time(task_id).await;
+        if self.live_run(task_id).await?.is_some() {
+            return Ok(None);
+        }
+        let last: Option<i64> = sqlx::query_scalar("SELECT id FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1").bind(task_id).fetch_optional(self.db.pool()).await?;
+        let Some(last) = last else {
+            return Ok(None);
+        };
+        match self.detach(task_id, last).await {
+            Detached::NoView | Detached::Ended => Ok(None),
+            Detached::StillRuns => Ok(Some(
+                "The client in the view of the task's last session was asked to leave, and told to end, and has not ended. It is left as it is: its end is written down when it comes.".to_string(),
+            )),
+            Detached::NotWritten(why) => anyhow::bail!("the end of the view of the task's last session could not be written down: {why}"),
+        }
+    }
+
     /// Look again for the session of the task's start, if that start is not
     /// settled: see [`Self::settle_start`]. The watcher asks this when the
     /// list shows a session under the run's name. Nothing is run, and
@@ -5404,6 +5429,42 @@ mod tests {
         // Once it can be written, the removal is made.
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+    }
+
+    /// Before a task is started again, what is left of the view of its last
+    /// run is ended: a client that would not end when its session was
+    /// removed is seen out once more, and its end is written down. One that
+    /// still has not ended does not keep the task from being started, and
+    /// is named. A task whose run has not ended is left alone (its start
+    /// refuses by itself). And an end that cannot be written down is an
+    /// error: the view is as it was.
+    #[tokio::test]
+    async fn before_a_task_is_started_again_what_is_left_of_its_last_view_is_ended() {
+        let w = started().await;
+        let views = w.views(Seen::StillRuns);
+        assert!(w.open(w.task).await.0.is_ok());
+        assert_eq!(w.runner.end_last_view(w.task).await.unwrap(), None);
+        assert_eq!(views.asked(), [] as [String; 0], "the view of a run that has not ended was touched");
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(views.asked(), ["see out 1 1"]);
+
+        // Its client had not ended at the removal, and has not now.
+        let left = w.runner.end_last_view(w.task).await.unwrap().expect("a client that still runs was not named");
+        assert!(left.contains("has not ended"), "{left}");
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (1, "attach user running "), "something was written down for a client that has not ended");
+
+        // It has ended, and that cannot be written down.
+        *views.seen.lock().unwrap() = Seen::Ended { left_by_itself: false };
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        let failed = w.runner.end_last_view(w.task).await.expect_err("an end that was not written down was passed over");
+        assert!(format!("{failed:#}").contains("could not be written down"), "{failed:#}");
+        assert_eq!((w.attached().await, views.asked().len()), (1, 3), "a view whose end could not be written down was given up");
+
+        // Once it can be, it is, and the view is given up.
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.runner.end_last_view(w.task).await.unwrap(), None);
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+        assert_eq!(views.asked()[3..], ["see out 1 1", "give up 1 1"]);
     }
 
     /// The reviewer's condition on finding 4ad4b7fa. A client that was asked
