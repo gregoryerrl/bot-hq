@@ -171,6 +171,9 @@ pub struct Views {
     /// Held, shared, by whatever may write for a view, for as long as it
     /// may: see [`Views::counted`].
     waiting: Arc<tokio::sync::RwLock<()>>,
+    /// Called between the two steps of [`Views::counted`], when set.
+    #[cfg(test)]
+    between_the_steps: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Views {
@@ -189,6 +192,8 @@ impl Views {
             pace,
             closing,
             waiting: Arc::default(),
+            #[cfg(test)]
+            between_the_steps: Mutex::default(),
         })
     }
 
@@ -197,11 +202,13 @@ impl Views {
     /// runner allows it now. `Ok(Err(report))` is the runner's refusal, or a
     /// terminal that could not be made.
     pub async fn open(self: &Arc<Self>, task: i64, app: Option<tauri::AppHandle>) -> Result<Result<Opened, Report>> {
-        // Counted before anything is asked of the runner. It counts this
-        // opening for as long as it is under way, and goes on to whoever
-        // waits for its client's end. A shutting down that has begun gets
-        // none; one that begins meanwhile waits for it.
-        let Some(for_the_client) = self.counted() else {
+        // Counted twice, before anything is asked of the runner, and neither
+        // count is waited for. One is this call's, whole: what the runner
+        // writes for a terminal that could not be made comes after the
+        // making has failed. The other goes on to whoever waits for the
+        // client's end. A shutting down that has begun gives neither; one
+        // that begins meanwhile waits for both.
+        let (Some(_this_call), Some(for_the_client)) = (self.counted(), self.counted()) else {
             anyhow::bail!("the app is closing; no view is opened");
         };
         // The task's last client may have ended with that not written down
@@ -234,11 +241,24 @@ impl Views {
     /// To be held by whatever may write for a view, for as long as it may:
     /// [`Self::shut_down`] waits until nobody holds one. `None` once the
     /// shutting down has begun.
+    ///
+    /// The count is taken first, and the closing word looked at after: a
+    /// shutting down that says its word after this has looked waits for
+    /// this count, and one that said it before is seen here. The other way
+    /// round, a shutting down could begin and be done between the look and
+    /// the count. Never waited for: who holds one count and waited for a
+    /// second would wait for good behind a shutting down that waits for the
+    /// first.
     fn counted(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        if *self.closing.borrow() {
-            return None;
+        let counted = Arc::clone(&self.waiting).try_read_owned().ok()?;
+        #[cfg(test)]
+        {
+            let pause = self.between_the_steps.lock().unwrap().clone();
+            if let Some(pause) = pause {
+                pause();
+            }
         }
-        Arc::clone(&self.waiting).try_read_owned().ok()
+        (!*self.closing.borrow()).then_some(counted)
     }
 
     /// Make sure the client of `terminal` has ended, and say how: `true`
@@ -492,6 +512,9 @@ mod tests {
         views: Arc<Views>,
         /// What the stand-in client runs.
         script: Arc<Mutex<&'static str>>,
+        /// When set, no client can be made: this is called, and then the
+        /// making fails.
+        no_client: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     }
 
     impl World {
@@ -529,16 +552,22 @@ mod tests {
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let terminals = Arc::new(TerminalRegistry::new());
             let script = Arc::new(Mutex::new(script));
+            let no_client: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
             let client: Client = Arc::new({
-                let script = script.clone();
+                let (script, no_client) = (script.clone(), no_client.clone());
                 move |short: &str| {
+                    let fails = no_client.lock().unwrap().clone();
+                    if let Some(fails) = fails {
+                        fails();
+                        return Err("the client could not be made".into());
+                    }
                     let mut cmd = CommandBuilder::new("/bin/sh");
                     cmd.args(["-c", *script.lock().unwrap(), "client", short]);
                     Ok(cmd)
                 }
             });
             let views = Views::pacing(runner.clone(), terminals.clone(), client, pace);
-            Self { dir, db, list, runner, follow_ups, terminals, views, script }
+            Self { dir, db, list, runner, follow_ups, terminals, views, script, no_client }
         }
 
         fn checkout(&self) -> PathBuf {
@@ -963,7 +992,7 @@ mod tests {
         assert_eq!(term.exited_cleanly(), Some(true));
     }
 
-    /// Advisory 3e003e85 and finding 21189fae. Before the area's
+    /// Advisory 3e003e85, findings b0875e6f and 21189fae. Before the area's
     /// database is closed, nothing may be written for a view any more.
     /// `shut_down` sees every client out as a close does (the sessions they
     /// showed run on) and has its end written down; opens and closes no
@@ -1032,6 +1061,66 @@ mod tests {
         assert!(opening.await.unwrap().is_ok());
         assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(()));
         assert!(w.terminals.get_any(&key(1)).await.is_none(), "the client of an opening that was under way was left running");
+        assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+    }
+
+    /// Finding b0875e6f. Whoever is to write for a view is counted before it
+    /// looks for the closing word. Here a caller is held between the two: a
+    /// shutting down that begins meanwhile is not done before that caller
+    /// is, and the caller is then turned away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_that_is_counted_is_waited_for_and_then_turned_away() {
+        let w = World::new("sleep 30").await;
+        let (reached, at_the_gap) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        *w.views.between_the_steps.lock().unwrap() = Some(Arc::new(move || {
+            reached.send(()).unwrap();
+            may_go_on.lock().unwrap().recv().unwrap();
+        }));
+        let caller = std::thread::spawn({
+            let views = w.views.clone();
+            move || views.counted().is_some()
+        });
+        at_the_gap.recv_timeout(Duration::from_secs(5)).expect("the caller never got between its two steps");
+        assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down was done while a caller was between its two steps");
+        go_on.send(()).unwrap();
+        assert!(!caller.join().unwrap(), "a caller was let in after the closing word");
+        *w.views.between_the_steps.lock().unwrap() = None;
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+    }
+
+    /// Finding b0875e6f. A terminal could not be made; what is written down
+    /// for that comes after the making has failed. The shutting down waits
+    /// for it too. Here another writer holds the database at that moment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_waits_for_what_is_written_after_a_terminal_could_not_be_made() {
+        let w = World::new("sleep 30").await;
+        w.shows(true);
+        let (reached, at_the_client) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        *w.no_client.lock().unwrap() = Some(Arc::new(move || {
+            reached.send(()).unwrap();
+            may_go_on.lock().unwrap().recv().unwrap();
+        }));
+        let opening = tokio::spawn({
+            let views = w.views.clone();
+            async move { views.open(1, None).await.unwrap() }
+        });
+        // The opening is written down, and its client is being made. Now another writer takes
+        // the database, and the making fails.
+        at_the_client.recv_timeout(Duration::from_secs(5)).expect("no client was asked for");
+        let mut held = w.db.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await.unwrap();
+        go_on.send(()).unwrap();
+        assert_eq!(w.views.shut_down(Duration::from_millis(300)).await, Err(StillEnding), "the shutting down was done before what a failed terminal leaves to write was written");
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+        drop(held);
+        let report = opening.await.unwrap().expect_err("a view was opened with no client");
+        assert_eq!(report.code, "outcome_unknown", "{report:?}");
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
     }
 
