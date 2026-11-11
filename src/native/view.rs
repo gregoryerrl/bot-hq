@@ -47,7 +47,8 @@
 //!
 //! **Before the area's database is closed, [`Views::shut_down`]** sees every
 //! client out, as a close does, and waits until nothing is being written
-//! for a view any more.
+//! for a view any more. A client that has not ended by then is let go of,
+//! and named in what the shutting down says.
 //!
 //! On Windows a terminal never reports its client's end (`core::terminal`).
 //! A client that ends by itself leaves its view open there until it is
@@ -152,6 +153,17 @@ pub struct Opened {
     pub wakes: bool,
 }
 
+/// What [`Views::shut_down`] says once nothing is being written for a view
+/// any more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quiet {
+    /// The runs whose clients were asked to leave, and then told to end, and
+    /// had still not ended when whoever waited for them let go. Nothing was
+    /// written down for them: their openings stand as under way, which the
+    /// next start of the app takes as not known.
+    pub still_running: Vec<i64>,
+}
+
 /// [`Views::shut_down`]'s wait ran out while something was still being
 /// written for a view, or a client was still being seen out. That goes on,
 /// so the area's database has to stay open for it; the shutting down is
@@ -171,6 +183,8 @@ pub struct Views {
     /// Held, shared, by whatever may write for a view, for as long as it
     /// may: see [`Views::counted`].
     waiting: Arc<tokio::sync::RwLock<()>>,
+    /// See [`Quiet::still_running`].
+    still_running: Mutex<Vec<i64>>,
     /// Called between the two steps of [`Views::counted`], when set.
     #[cfg(test)]
     between_the_steps: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -192,6 +206,7 @@ impl Views {
             pace,
             closing,
             waiting: Arc::default(),
+            still_running: Mutex::default(),
             #[cfg(test)]
             between_the_steps: Mutex::default(),
         })
@@ -271,10 +286,11 @@ impl Views {
     /// waited for that. Whatever it does after it was told to end, it did
     /// not leave by itself.
     ///
-    /// (A program that does not read its keys itself never sees the key:
-    /// the terminal takes Ctrl+Z for its own, and stops nothing with it
-    /// here, because nobody in such a program's session could continue it.
-    /// Measured on macOS, 2026-11-11.)
+    /// (The key written to a program that does not read its keys itself:
+    /// the terminal takes Ctrl+Z for its own key for stopping the program.
+    /// Measured on macOS on 2026-11-11, with a shell: that stopped nothing,
+    /// and the shell went on reading. A client that is stopped all the same
+    /// does not end when told to, and is then not written down as ended.)
     async fn seen_out(&self, terminal: &SessionTerminal) -> Option<bool> {
         if !terminal.is_dead() {
             if !cfg!(unix) {
@@ -303,7 +319,8 @@ impl Views {
     /// is seen out here and its end written down, once. What that leaves
     /// undone (a client that does not end, an end that cannot be written)
     /// is found by the next start of the app as an opening under way, and
-    /// taken as not known.
+    /// taken as not known. A client that has not ended is let go of here,
+    /// and said to be still running ([`Quiet::still_running`]).
     async fn until_ended(self: Arc<Self>, task: i64, run: i64, terminal: Arc<SessionTerminal>, _counted: tokio::sync::OwnedRwLockReadGuard<()>) {
         let mut closing = self.closing.subscribe();
         let going_away = tokio::select! {
@@ -324,6 +341,15 @@ impl Views {
             }
             pause = (pause * 2).min(self.pace.retry * 20);
         }
+        // Only an app that is going away gets here with a client that still
+        // runs: it was asked to leave, and told to end, and has not. Nobody
+        // waits for its end from here on.
+        if !terminal.is_dead() {
+            let mut still_running = self.still_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !still_running.contains(&run) {
+                still_running.push(run);
+            }
+        }
     }
 
     /// The app is going away. No view is opened or closed from here on;
@@ -337,11 +363,21 @@ impl Views {
     ///
     /// A client that was told to end, or whose end could not be written,
     /// leaves its opening not known, here as anywhere.
-    pub async fn shut_down(&self, wait: Duration) -> Result<(), StillEnding> {
+    ///
+    /// `Ok` is not "every client has ended". A client that minds neither
+    /// its key for leaving nor being told to end is still there, with
+    /// nobody waiting for its end any more; `Ok` says which runs' clients
+    /// those are. Nothing is written down for them, so their openings stand
+    /// as under way, which the next start of the app takes as not known.
+    pub async fn shut_down(&self, wait: Duration) -> Result<Quiet, StillEnding> {
         self.closing.send_replace(true);
         // Alone with the lock: nobody is counted any more.
         match tokio::time::timeout(wait, self.waiting.write()).await {
-            Ok(_alone) => Ok(()),
+            Ok(_alone) => {
+                let mut still_running = self.still_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                still_running.sort_unstable();
+                Ok(Quiet { still_running })
+            }
             Err(_) => Err(StillEnding),
         }
     }
@@ -451,6 +487,14 @@ mod tests {
     const PACE: Pace = Pace { leave: Duration::from_millis(150), end: Duration::from_secs(5), retry: Duration::from_millis(50) };
     /// For a stand-in that leaves on its key: as long as that takes.
     const PATIENT: Pace = Pace { leave: Duration::from_secs(5), ..PACE };
+
+    /// A stand-in client that minds neither its key for leaving nor being
+    /// told to end. It writes its process id to `../pid`, says `ready`, and
+    /// ends by itself after a quarter of a minute, so that nothing is left
+    /// of it whatever becomes of a test.
+    const UNMOVED: &str = "trap '' HUP; echo $$ > ../pid; echo ready; i=0; while [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done";
+    /// For that stand-in: no long wait for what does not come.
+    const IMPATIENT: Pace = Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) };
 
     /// A stand-in for `claude` that has only a list.
     #[derive(Default)]
@@ -604,6 +648,13 @@ mod tests {
 
         async fn open(&self) -> Opened {
             self.views.open(1, None).await.unwrap().expect("refused")
+        }
+
+        /// End the stand-in client [`UNMOVED`] from outside, by the process id it wrote down itself.
+        fn end_the_unmoved_client(&self) {
+            let pid: i32 = std::fs::read_to_string(self.dir.path().join("pid")).unwrap().trim().parse().unwrap();
+            assert!(pid > 1);
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         }
 
         /// The run's terminal, whether its client runs or has ended.
@@ -950,10 +1001,7 @@ mod tests {
     /// comes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_has_not_ended_is_not_written_down_as_ended() {
-        // It minds neither its key for leaving nor being told to end. (It ends by itself in the
-        // end, so that nothing is left of it whatever becomes of this test.)
-        let script = "trap '' HUP; echo $$ > ../pid; echo ready; i=0; while [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done";
-        let w = World::pacing(script, Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) }).await;
+        let w = World::pacing(UNMOVED, IMPATIENT).await;
         w.shows(true);
         let opened = w.open().await;
         let term = w.terminal().await;
@@ -965,19 +1013,18 @@ mod tests {
             assert_eq!(w.record().await, on_record(1, &["attach running"]));
         }
         // It is ended from outside, by the id it wrote down itself.
-        let pid: i32 = std::fs::read_to_string(w.dir.path().join("pid")).unwrap().trim().parse().unwrap();
-        assert!(pid > 1);
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        w.end_the_unmoved_client();
         eventually!(w.attached().await == 0, "the end of a client that ended at last was not written down");
         eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
         assert_eq!(w.ops().await, ["attach unknown"], "a client that was told to end was taken for one that left by itself");
     }
 
-    /// What [`Views::seen_out`] relies on. Ctrl+Z written to a terminal
-    /// whose program does not read its keys itself is taken by the terminal
-    /// as its own key for stopping the program; and here that stops
-    /// nothing, because nobody in the program's session could continue it.
-    /// So the key that was to make a client leave never leaves one stopped.
+    /// What the key for leaving does to a program that does not read its
+    /// keys itself. The terminal takes Ctrl+Z for its own key for stopping
+    /// the program. For a shell in one of the app's terminals on this
+    /// system that stops nothing: the shell goes on reading. (One case,
+    /// pinned as it was measured. A client that is stopped all the same does
+    /// not end when told to: see the test of a client that has not ended.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_for_leaving_that_the_client_does_not_read_stops_nothing() {
         let mut cmd = CommandBuilder::new("/bin/sh");
@@ -1009,7 +1056,7 @@ mod tests {
             if script == LEAVES {
                 eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
             }
-            assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(()), "`{script}`");
+            assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet::default()), "`{script}`");
             assert!(term.is_dead(), "`{script}`: a client was left running");
             assert!(w.terminals.get_any(&key(1)).await.is_none(), "`{script}`: a terminal was kept");
             assert_eq!(w.record().await, on_record(0, &[settled]), "`{script}`");
@@ -1026,7 +1073,7 @@ mod tests {
         let term = w.terminal().await;
         eventually!(term.is_dead(), "the stand-in client did not end");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
         assert_eq!(w.record().await, on_record(1, &["attach running"]));
 
         // An end that is being written down at that moment is waited for. Here another writer
@@ -1042,7 +1089,7 @@ mod tests {
         assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down did not wait for an end that was being written down");
         sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
         drop(held);
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
         assert_eq!(w.record().await, on_record(0, &["attach succeeded"]), "an end that was being written down was cut short");
 
         // An opening that is under way is waited for as well. Its client is started, and seen out at once.
@@ -1059,9 +1106,46 @@ mod tests {
         *w.list.gate.lock().unwrap() = None;
         gate.add_permits(8);
         assert!(opening.await.unwrap().is_ok());
-        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet::default()));
         assert!(w.terminals.get_any(&key(1)).await.is_none(), "the client of an opening that was under way was left running");
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+    }
+
+    /// Advisory bee69f3d. A client that minds neither its key for leaving nor
+    /// being told to end is still there when the shutting down is through
+    /// with it. Nothing is being written for a view any more, so the
+    /// database can be closed. But that is not "every client has ended":
+    /// the shutting down says which runs' clients it left running. Nothing
+    /// is written down for them, so their openings stand as under way, and
+    /// the next start of the app takes them as not known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_says_which_clients_it_left_running() {
+        let w = World::pacing(UNMOVED, IMPATIENT).await;
+        w.shows(true);
+        w.open().await;
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet { still_running: vec![1] }));
+        assert!(!term.is_dead(), "the stand-in client ended after all");
+        assert_eq!(w.record().await, on_record(1, &["attach running"]), "something was written down for a client that has not ended");
+        // Asked again, it says the same.
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet { still_running: vec![1] }));
+        w.end_the_unmoved_client();
+        // The next start of the app: no view is open, and what became of that opening is not known.
+        w.follow_ups.clear_attached().await.unwrap();
+        let found: Vec<_> = w.runner.reconcile().await.unwrap().into_iter().map(|report| report.code).collect();
+        assert_eq!(found, ["outcome_unknown"]);
+        assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+
+        // A client that ended, with an end that could not be written down, is not among them: it
+        // is not running. (Its opening is found by the next start in the same way.)
+        let w = World::new("echo bye").await;
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        w.open().await;
+        let term = w.terminal().await;
+        eventually!(term.is_dead(), "the stand-in client did not end");
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
     }
 
     /// Finding b0875e6f. Whoever is to write for a view is counted before it
@@ -1087,7 +1171,7 @@ mod tests {
         go_on.send(()).unwrap();
         assert!(!caller.join().unwrap(), "a caller was let in after the closing word");
         *w.views.between_the_steps.lock().unwrap() = None;
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
     }
 
     /// Finding b0875e6f. A terminal could not be made; what is written down
@@ -1120,7 +1204,7 @@ mod tests {
         drop(held);
         let report = opening.await.unwrap().expect_err("a view was opened with no client");
         assert_eq!(report.code, "outcome_unknown", "{report:?}");
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
     }
 
