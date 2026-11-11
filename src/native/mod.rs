@@ -11,6 +11,7 @@
 //! read rule. The test fails the suite on any other `crate::` path named
 //! under `src/native/`.
 
+pub mod area;
 pub mod checkout;
 pub mod claude_cli;
 pub mod db;

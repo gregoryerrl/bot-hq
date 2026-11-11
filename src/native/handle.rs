@@ -122,6 +122,12 @@ impl Wanted {
     pub fn still(&self) -> bool {
         !*self.0.borrow()
     }
+
+    /// For the tests of what a start does with the answer.
+    #[cfg(test)]
+    pub(in crate::native) fn told(closing: bool) -> Self {
+        Self(watch::channel(closing).1)
+    }
 }
 
 enum Phase<A> {
