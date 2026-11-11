@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use crate::native::db::{now, NativeDb};
-use crate::native::library::Library;
+use crate::native::library::{Library, Seen, Writer};
 use crate::native::taskfile;
 
 /// The folder of a project's library that holds its task files.
@@ -40,6 +40,17 @@ pub struct Synced {
     pub problems: Vec<(String, String)>,
     /// Every file under `tasks/` was read.
     pub complete: bool,
+}
+
+/// A task that [`Tasks::create`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Created {
+    pub task: i64,
+    pub number: i64,
+    /// Its file's path in the library.
+    pub path: String,
+    /// What the library said of the write: shown as it is.
+    pub said: String,
 }
 
 pub struct Tasks {
@@ -77,8 +88,47 @@ impl Tasks {
         self.sync_held(project).await
     }
 
+    /// Make a new task: its file in the library, and its row. Its number is
+    /// the next one above every number a file or a row of the project
+    /// carries. Refused while a file under `tasks/` cannot be read: which
+    /// numbers are taken cannot be told then.
+    pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
+        let _one = self.one_at_a_time(project).await;
+        let (found, highest_in_files) = self.sync_looked(project).await?;
+        if !found.complete {
+            // The files that were missed say so in their reason ("it could not be read", "it was listed …");
+            // one that is only no task file does not keep a task from being made.
+            let missed: Vec<String> = found.problems.iter().filter(|(_, why)| why.starts_with("it ")).map(|(path, why)| format!("{path}: {why}")).collect();
+            anyhow::bail!("which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", missed.join("; "));
+        }
+        let highest_in_rows: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
+        let number = highest_in_files.max(highest_in_rows.unwrap_or(0)) + 1;
+        let path = taskfile::suggested_path(number, title);
+        let text = taskfile::TaskFile::new(number, title, source, brief).render();
+        // The file first: one that is saved without its row is found by the next look.
+        let said = self.library.write(project, &path, &text, Seen::Nothing, Writer::Planner).await?;
+        let at = now();
+        let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'idea', ?, ?)")
+            .bind(project)
+            .bind(number)
+            .bind(&path)
+            .bind(title)
+            .bind(&at)
+            .bind(&at)
+            .execute(self.db.pool())
+            .await?
+            .last_insert_rowid();
+        Ok(Created { task, number, path, said })
+    }
+
     /// [`Self::sync`], for whoever holds the project already.
     async fn sync_held(&self, project: &str) -> Result<Synced> {
+        Ok(self.sync_looked(project).await?.0)
+    }
+
+    /// [`Self::sync_held`], and with it the highest number any file carries
+    /// (0 when none does), also one that two files carry.
+    async fn sync_looked(&self, project: &str) -> Result<(Synced, i64)> {
         let listed = self.library.list(project, FOLDER).await.with_context(|| format!("listing the task files of `{project}`"))?;
         let mut files = Vec::new();
         let mut unread = Vec::new();
@@ -152,6 +202,7 @@ impl Tasks {
         let mut problems = found.problems;
         problems.extend(unread);
         problems.sort();
-        Ok(Synced { problems, complete })
+        let highest = found.tasks.keys().chain(found.claimed_twice.keys()).copied().max().unwrap_or(0);
+        Ok((Synced { problems, complete }, highest))
     }
 }
