@@ -141,7 +141,7 @@ use sqlx::Row;
 use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
 use crate::native::claude_cli::{read_removal, read_reply, read_stop, ClaudeCli, CliReply, Ran, Reply, Told};
 use crate::native::db::{now, NativeDb};
-use crate::native::followups::{Claimed, FollowUps, Route};
+use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
 use crate::native::registry::{self, Registry, Sight};
@@ -240,6 +240,17 @@ impl Report {
     fn nothing(code: &'static str, text: impl Into<String>) -> Self {
         Self { op: None, run: None, state: State::Nothing, code, text: text.into() }
     }
+}
+
+/// What became of the user's word to send a message again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentAgain {
+    /// The old message is closed and its text waits again under `tag`, in
+    /// the old message's place in line; and what became of sending it on.
+    Queued { tag: String, report: Report },
+    /// The run the message was for is over, so nothing was queued: nobody
+    /// would send it on. Its text, for a new message to the task's session.
+    RunOver { text: String },
 }
 
 /// How the view of a run stood when [`Detach::see_out`] was through with it.
@@ -1001,17 +1012,67 @@ impl Runner {
         let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
         let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
         let tag = self.follow_ups.enqueue(run.id, text, from.sender()).await?;
-        // From here on the message is saved, and that is what the caller is told, with its tag,
-        // whatever becomes of the try to send it on. An error here would be taken for "not
-        // sent", and the message would be sent a second time.
-        let report = match self.pump_one(task_id, None).await {
+        let report = self.pump_saved(task_id, run.id, &tag).await;
+        Ok((tag, report))
+    }
+
+    /// Try to send on the message that was just saved under `tag`. From its
+    /// saving on the message is saved, and that is what whoever saved it is
+    /// told, with its tag, whatever becomes of this try. An error here would
+    /// be taken for "not sent", and the message would be sent a second time.
+    async fn pump_saved(&self, task_id: i64, run: i64, tag: &str) -> Report {
+        match self.pump_one(task_id, None).await {
             Ok(report) => report,
             Err(failed) => {
                 let text = format!("the message is saved as {tag}. Whether it was sent on is not known here: {failed:#}. It is not to be sent a second time; the task shows what becomes of it");
-                Report { op: None, run: Some(run.id), state: State::Unknown, code: "saved_not_sent_on", text }
+                Report { op: None, run: Some(run), state: State::Unknown, code: "saved_not_sent_on", text }
             }
+        }
+    }
+
+    /// The user sends a message again whose arrival was never seen: see
+    /// [`FollowUps::send_again_within`]. The user's alone: anyone else gets
+    /// an error, and nothing is written down here for it.
+    ///
+    /// If a wake carried the message and is not settled, that wake is given
+    /// up with it, and nothing else that was begun for the session is. The
+    /// user has said what is to become of the wake's message, and until the
+    /// wake is given up nothing more is sent to the session. Closing the old
+    /// message, giving up its wake and queueing the new one are one change.
+    /// A wake that was given up and arrives after all still wakes the
+    /// session, with the old message.
+    ///
+    /// Then the new message is sent on if it can be, like any new message.
+    pub async fn send_again(&self, tag: &str, by: Actor) -> Result<SentAgain> {
+        ensure!(by == Actor::User, "only you can send a message again");
+        // Whose message it is never changes: its task is read here to know whose turn to wait
+        // for. What decides is read by the change itself, once it is this caller's turn.
+        let task_id: Option<i64> = sqlx::query_scalar("SELECT runs.task_id FROM follow_ups JOIN runs ON runs.id = follow_ups.run_id WHERE follow_ups.tag = ?")
+            .bind(tag)
+            .fetch_optional(self.db.pool())
+            .await?;
+        let task_id = task_id.with_context(|| format!("{tag} is not a message waiting for that decision"))?;
+        let _one = self.one_at_a_time(task_id).await;
+        // One change: the old message is closed, its text waits again, and the wake that
+        // carried it is given up; or none of the three.
+        let mut again = self.db.pool().begin().await?;
+        let (new_tag, run) = match FollowUps::send_again_within(&mut again, tag).await? {
+            Again::Queued { tag, run_id } => (tag, run_id),
+            Again::RunOver { text } => return Ok(SentAgain::RunOver { text }),
         };
-        Ok((tag, report))
+        // The wake of the message's own run that carried this very message, and nothing else.
+        sqlx::query(
+            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user, who sent its message again', finished_at = ?
+              WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown') AND json_extract(payload, '$.tag') = ?",
+        )
+        .bind(now())
+        .bind(run)
+        .bind(tag)
+        .execute(&mut *again)
+        .await?;
+        again.commit().await?;
+        let report = self.pump_saved(task_id, run, &new_tag).await;
+        Ok(SentAgain::Queued { tag: new_tag, report })
     }
 
     /// Wake the task's session with its oldest waiting message, if it has one
@@ -5488,6 +5549,168 @@ mod tests {
         assert!(report.text.contains(&tag) && report.text.contains("no wake can be written down"), "{}", report.text);
         assert_eq!(w.one::<String>("SELECT group_concat(tag) FROM follow_ups").await, tag, "the message was not saved once");
         assert!(w.runner.follow_up(999, "x", Actor::User).await.is_err(), "a message for a task that is not there was saved");
+    }
+
+    /// The user sends a message again whose wake was never settled. That
+    /// wake is given up with it, the old message is closed and its text
+    /// waits again in its place, and then it is sent on: before a message
+    /// that came later. Only the user can say so, and only of a message
+    /// whose arrival is not known.
+    #[tokio::test]
+    async fn a_message_is_sent_again_past_the_wake_that_carried_it() {
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        // It has left, and may yet be seen to arrive: that is not for sending again.
+        assert!(again.send_again(&first, Actor::User).await.is_err(), "a message that may yet arrive was sent again");
+        assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+        assert!(again.send_again(&first, Actor::Driver).await.is_err(), "the Driver sent a message again");
+        assert!(again.send_again("fu-nonesuch000", Actor::User).await.is_err(), "a message nobody has was sent again");
+        assert_eq!(w.states().await, ["uncertain 1", "queued 0"]);
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "wake_unsettled"));
+
+        let sent = again.send_again(&first, Actor::User).await.unwrap();
+        let SentAgain::Queued { tag, report } = sent else { panic!("not queued again: {sent:?}") };
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        // The wake that carried it is given up, and one is made for the message that was sent again.
+        assert_eq!(w.ops().await[1..], ["resume user failed released", "resume user succeeded woke"]);
+        let line: Vec<String> = w.queue.for_run(1).await.unwrap().iter().map(|m| format!("{} {}", m.text, m.state)).collect();
+        assert_eq!(line, ["Also update the README. cancelled", "Also update the README. claimed", "And the changelog. queued"], "the message that was sent again did not go before the later one");
+        assert_eq!(w.queue.for_run(1).await.unwrap()[1].tag, tag);
+        let woken_with = w.fake.taken.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(woken_with.contains(&tag) && woken_with.contains("Also update the README."), "the session was not woken with the message that was sent again: {woken_with}");
+    }
+
+    /// Sending again gives up the wake that carried the message, and nothing
+    /// else that was begun for the session: a stop that is not settled still
+    /// keeps every message back. And all of it is one change: when the wake
+    /// cannot be given up, the message stays as it was.
+    #[tokio::test]
+    async fn sending_again_gives_up_nothing_but_the_wake_that_carried_the_message() {
+        // A message given at a turn's end and never seen to arrive; then a stop whose answer is not known.
+        let w = started().await;
+        let (tag, _) = w.runner.follow_up(w.task, "Use tabs.", Actor::User).await.unwrap();
+        let out = w.queue.claim(1, Route::TurnEnd).await.unwrap().unwrap();
+        assert!(w.queue.mark_uncertain(&tag, out.offer).await.unwrap());
+        w.fake.stops.lock().unwrap().push_back(Stop::TimesOutAndTheSessionStops);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        let sent = w.runner.send_again(&tag, Actor::User).await.unwrap();
+        let SentAgain::Queued { tag: anew, report } = sent else { panic!("not queued again: {sent:?}") };
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "a stop that is not settled was given up with the message: {report:?}");
+        assert_eq!(w.ops().await.last().map(String::as_str), Some("stop user unknown outcome_unknown"));
+        assert_eq!(w.states().await, ["cancelled 1", "queued 0"]);
+        assert_eq!(w.queue.for_run(1).await.unwrap()[1].tag, anew);
+
+        // The wake that is given up is the one of the message's own run that carried this very
+        // message. Beside it stand a wake of the same run that carried another message, and one
+        // on record for another run under this message's tag: neither is touched.
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+        for (run, tag) in [(1, "fu-0123456789ab"), (7, first.as_str())] {
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, ?, 'resume', 'driver', ?, 'unknown', 'then')")
+                .bind(w.task)
+                .bind(run)
+                .bind(json!({"tag": tag, "offer": 1}).to_string())
+                .execute(w.db.pool())
+                .await
+                .unwrap();
+        }
+        let sent = again.send_again(&first, Actor::User).await.unwrap();
+        let SentAgain::Queued { report, .. } = sent else { panic!("not queued again: {sent:?}") };
+        assert_eq!(w.ops().await[1..], ["resume user failed released", "resume driver unknown ", "resume driver unknown "], "another wake was given up with the message's own");
+        assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "{report:?}");
+
+        // The wake that carried a message cannot be given up: nothing is changed.
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+        sqlx::query("CREATE TRIGGER no_giving_up BEFORE UPDATE OF state ON ops WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'test: the wake cannot be given up'); END").execute(w.db.pool()).await.unwrap();
+        let failed = again.send_again(&first, Actor::User).await.expect_err("a message was sent again past a wake that could not be given up");
+        assert!(format!("{failed:#}").contains("the wake cannot be given up"), "{failed:#}");
+        assert_eq!(w.states().await, ["uncertain 1", "queued 0"], "the message was closed, or queued again, although its wake was not given up");
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "wake_unsettled"));
+    }
+
+    /// A message of a run that is over is not queued again: its text is
+    /// handed back, and nothing is changed. And a
+    /// message that was queued again is told as saved, with its new name,
+    /// whatever becomes of sending it on.
+    #[tokio::test]
+    async fn a_message_of_a_run_that_is_over_is_handed_back_and_one_that_was_saved_is_told_as_saved() {
+        let w = started().await;
+        let (tag, _) = w.runner.follow_up(w.task, "Use tabs.", Actor::User).await.unwrap();
+        w.queue.claim(1, Route::TurnEnd).await.unwrap().unwrap();
+        // The session is removed: what had left and was never seen to arrive is the user's to decide.
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(w.states().await, ["uncertain 1"]);
+        assert_eq!(w.runner.send_again(&tag, Actor::User).await.unwrap(), SentAgain::RunOver { text: "Use tabs.".into() });
+        assert_eq!(w.states().await, ["uncertain 1"], "something was changed for a run that is over");
+        // The task is started again, and a wake of its new session is cut short. That wake is
+        // the new run's own: the old run's message is still handed back, and nothing of the
+        // new run is given up or queued for it.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[1], None, Shown::NoProcess, &w.checkout());
+        w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "For the new session.", Actor::User)).await;
+        assert!(cut.is_err(), "the wake answered");
+        let all = || async { (w.ops().await, w.one::<String>("SELECT group_concat(run_id || ' ' || state || ' ' || text, '; ') FROM follow_ups").await) };
+        let before = all().await;
+        assert!(before.0.last().is_some_and(|op| op.starts_with("resume user running")) && before.1.ends_with("2 claimed For the new session."), "{before:?}");
+        assert_eq!(w.runner.send_again(&tag, Actor::User).await.unwrap(), SentAgain::RunOver { text: "Use tabs.".into() });
+        assert_eq!(all().await, before, "something of the task's new run was changed for a message of its old one");
+
+        // Queued again, and the wake's own record cannot be written.
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+        sqlx::query("CREATE TRIGGER no_wake BEFORE INSERT ON ops WHEN NEW.kind = 'resume' BEGIN SELECT RAISE(ABORT, 'test: no wake can be written down'); END").execute(w.db.pool()).await.unwrap();
+        let sent = again.send_again(&first, Actor::User).await.expect("a message that was queued again was reported as not sent again");
+        let SentAgain::Queued { tag, report } = sent else { panic!("not queued again: {sent:?}") };
+        assert_eq!(word(&report), (State::Unknown, "saved_not_sent_on"), "{report:?}");
+        assert!(report.text.contains(&tag) && report.text.contains("no wake can be written down"), "{}", report.text);
+        assert_eq!(w.queue.for_run(1).await.unwrap().iter().filter(|m| m.tag == tag).count(), 1, "the message was not queued again once");
+    }
+
+    /// A message is seen to arrive while it is being sent again. One of the
+    /// two happens, whole, and the other finds nothing to do: a message that
+    /// arrived is not sent again, and one that was sent again is not
+    /// accepted under its old name. Seeing a message arrive does not wait
+    /// for the task's turn, so the change itself has to decide.
+    #[tokio::test]
+    async fn a_message_that_arrives_while_it_is_sent_again_is_one_or_the_other() {
+        let (mut arrived, mut sent_again) = (0, 0);
+        // The first round lets the arrival go first, the second the sending again; the rest race.
+        for (wait_to_accept, wait_to_send) in [(0, 40), (40, 0), (0, 0), (0, 0), (0, 1), (1, 0)] {
+            let (w, again) = a_wake_cut_short().await;
+            let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+            assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+            let accept = async {
+                tokio::time::sleep(Duration::from_millis(wait_to_accept)).await;
+                w.queue.accept(&first).await.unwrap()
+            };
+            let send = async {
+                tokio::time::sleep(Duration::from_millis(wait_to_send)).await;
+                again.send_again(&first, Actor::User).await
+            };
+            let (accepted, sent) = tokio::join!(accept, send);
+            let line: Vec<String> = w.queue.for_run(1).await.unwrap().iter().map(|m| format!("{} {}", m.text, m.state)).collect();
+            let wakes = w.ops().await[1..].to_vec();
+            match (accepted, &sent) {
+                (true, Err(_)) => {
+                    arrived += 1;
+                    assert_eq!(line, ["Also update the README. accepted", "And the changelog. queued"], "{sent:?}");
+                    assert_eq!(wakes, ["resume user succeeded woke"]);
+                }
+                (false, Ok(SentAgain::Queued { .. })) => {
+                    sent_again += 1;
+                    assert_eq!(line, ["Also update the README. cancelled", "Also update the README. claimed", "And the changelog. queued"]);
+                    assert_eq!(wakes, ["resume user failed released", "resume user succeeded woke"]);
+                }
+                both_or_neither => panic!("the message was seen to arrive: {}; and it was sent again: {:?}", both_or_neither.0, both_or_neither.1),
+            }
+        }
+        assert!(arrived > 0 && sent_again > 0, "the rounds did not reach both ends: {arrived} / {sent_again}");
     }
 
     /// Before a task is started again, what is left of the view of its last
