@@ -276,11 +276,20 @@ fn name_for(project: &str, number: i64, nth: i64) -> String {
 }
 
 /// Whether two paths are one place.
-fn same_place(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Take the mark `read` off a run whose session the list has shown alive:
+/// see [`Runner::caught_up`]. `read` is the mark as whoever looked read it
+/// with the run, before reading the list; if the run carries another by
+/// now, that one stays. One statement, for the runner and the watcher alike.
+pub(crate) async fn list_caught_up(db: &NativeDb, run: i64, read: &str) -> Result<()> {
+    sqlx::query("UPDATE runs SET set_going_at = NULL WHERE id = ? AND set_going_at = ?").bind(run).bind(read).execute(db.pool()).await?;
+    Ok(())
 }
 
 /// What a command said, short enough to show.
@@ -359,7 +368,7 @@ impl Runner {
     /// since belongs to a later wake.
     async fn caught_up(&self, run: &Run) -> Result<()> {
         if let Some(read) = &run.set_going_at {
-            sqlx::query("UPDATE runs SET set_going_at = NULL WHERE id = ? AND set_going_at = ?").bind(run.id).bind(read).execute(self.db.pool()).await?;
+            list_caught_up(&self.db, run.id, read).await?;
         }
         Ok(())
     }

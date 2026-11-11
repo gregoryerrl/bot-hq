@@ -22,3 +22,4 @@ pub mod registry;
 pub mod runner;
 pub mod taskfile;
 pub mod transcript;
+pub mod watch;
