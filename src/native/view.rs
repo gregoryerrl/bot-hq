@@ -943,6 +943,7 @@ mod tests {
     async fn the_end_of_an_old_terminal_leaves_a_newer_view_as_it_is() {
         let w = World::new("sleep 0.2").await;
         w.shows(true);
+        let mut ends = w.views.ends();
         let first = w.open().await;
         let old = w.terminal().await;
         // The client leaves. Nothing here lets go of the thread until the task is opened again,
@@ -964,6 +965,8 @@ mod tests {
         assert!(!new.is_dead(), "the old terminal's end took the new one");
         assert!(w.keeps(&new).await);
         assert_eq!(w.record().await, on_record(1, &["attach succeeded", "attach running"]), "the old terminal's end closed the newer view");
+        // Nothing was written for it, so nothing is said: whoever opened the task again says so.
+        assert!(ends.try_recv().is_err(), "the end of a terminal that is not the run's any more was said");
         assert!(w.views.close(1, second.view).await.unwrap());
     }
 
