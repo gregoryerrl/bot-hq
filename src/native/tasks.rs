@@ -208,6 +208,9 @@ impl Tasks {
     /// carries, after a look of its own. Refused while a file under `tasks/`
     /// cannot be read: which numbers are taken cannot be told then. Refused
     /// without a title, and when no number is left.
+    ///
+    /// An error after the file was saved says so, with the file's path: the
+    /// task is then made by the next look, and not by a second call.
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
@@ -234,7 +237,8 @@ impl Tasks {
             .bind(&at)
             .bind(&at)
             .execute(self.db.pool())
-            .await?
+            .await
+            .with_context(|| format!("the file of task {number} was saved as {path}, and its row could not be written. The task is not lost: the next look at the project's tasks makes its row. It is not to be made a second time"))?
             .last_insert_rowid();
         Ok(Created { task, number, path, said })
     }

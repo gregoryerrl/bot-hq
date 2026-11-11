@@ -612,6 +612,22 @@ async fn no_task_is_made_when_no_number_is_left() {
     assert_eq!((f.rows().await.len(), f.names()), (1, vec!["last.md".to_string()]));
 }
 
+/// A new task whose file was saved and whose row could not be written is
+/// not lost, and is not to be made a second time: the refusal says where
+/// its file is, and the next look makes its row.
+#[tokio::test]
+async fn a_new_task_whose_row_could_not_be_written_is_made_by_the_next_look() {
+    let f = fixture().await;
+    sqlx::query("CREATE TRIGGER no_row BEFORE INSERT ON tasks WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'test row unavailable'); END").execute(f.db.pool()).await.unwrap();
+    let refused = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.").await.expect_err("a task without a row was reported as made");
+    let said = format!("{refused:#}");
+    assert!(said.contains("task 1") && said.contains("tasks/001-fix-the-export-button.md") && said.contains("test row unavailable"), "{said}");
+    assert_eq!((f.rows().await.len(), f.names()), (0, vec!["001-fix-the-export-button.md".to_string()]));
+    sqlx::query("DROP TRIGGER no_row").execute(f.db.pool()).await.unwrap();
+    f.look().await;
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
+}
+
 /// A problem on a task stands until a whole look takes it back. While it
 /// stands the task gets no log line: of two files that carry its number,
 /// the one that can still be read is not thereby the task's.
