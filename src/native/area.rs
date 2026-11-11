@@ -259,8 +259,13 @@ impl Native {
     /// Make a project known to the area: its native checkout is made, and
     /// it gets the usual rule for git unless it has one already.
     pub async fn enable(&self, project: &str, user_repo: &Path) -> anyhow::Result<()> {
+        // Only a project that is new here gets the usual rule: no rule is a choice its user can
+        // have made since, and it is not undone by enabling the project again.
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects_native WHERE project = ?)").bind(project).fetch_one(self.db.pool()).await?;
         self.runner.register(project, user_repo).await?;
-        sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ? AND git_rule IS NULL").bind(DEFAULT_GIT_RULE).bind(project).execute(self.db.pool()).await?;
+        if !known {
+            sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ? AND git_rule IS NULL").bind(DEFAULT_GIT_RULE).bind(project).execute(self.db.pool()).await?;
+        }
         self.changed(Some(project));
         Ok(())
     }
@@ -1021,6 +1026,9 @@ mod tests {
         assert_eq!(rule().await.as_deref(), Some("I handle git myself."), "enabling a project again took its own rule away");
         area.set_git_rule("pilot", " ").await.unwrap();
         assert_eq!(rule().await, None);
+        // No rule is the user's choice too: enabling the project again does not undo it.
+        area.enable("pilot", &w.dir.path().join("user")).await.unwrap();
+        assert_eq!(rule().await, None, "enabling a project again gave it back a rule its user had taken away");
         area.mark(task, "agreed", Actor::User).await.unwrap();
         area.start(task, Actor::User).await.unwrap();
         assert_eq!(w.list.launched(), ["Task 1: Fix the export button\n\nMake it download a CSV."]);
