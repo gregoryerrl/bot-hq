@@ -1448,6 +1448,9 @@ mod tests {
         let not_yet = area.end(Instant::now() + Duration::from_millis(300)).await.expect_err("the area was called ended while its worker was still at work");
         assert!(not_yet.contains("passes changes on"), "{not_yet}");
         assert!(!area.db.pool().is_closed(), "the database was closed under a worker that reads it");
+        // Asked for again while the worker is still held: it is still the area's to wait for.
+        let still_not = area.end(Instant::now() + Duration::from_millis(300)).await.expect_err("an end that was asked for again had forgotten the worker");
+        assert!(still_not.contains("passes changes on") && !area.db.pool().is_closed(), "{still_not}");
         drop(holding);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
         assert!(area.db.pool().is_closed());
