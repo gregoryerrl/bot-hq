@@ -549,47 +549,51 @@ impl Watcher {
 
     /// Do what a look found to do: ask the runner, for each run on its own,
     /// so that one that waits for its turn holds up no other. Returns what
-    /// changed.
+    /// changed, once every one of them has its answer. Each answer is kept
+    /// and said when it comes: see [`Self::ask`].
     pub async fn act(&self, to_do: ToDo) -> Vec<Change> {
-        let asked = to_do.asks.into_iter().map(|ask| async move {
-            let answer = match ask.kind {
-                Kind::Pump => self.runner.pump(ask.task).await.map(Some),
-                Kind::Start => self.runner.look_again(ask.task).await,
-            };
-            (ask, answer)
-        });
-        let mut changes = Vec::new();
-        for (ask, answer) in futures::future::join_all(asked).await {
-            let code = match &answer {
-                Ok(Some(report)) => report.code,
-                Ok(None) => "nothing_to_do",
-                Err(_) => "failed",
-            };
-            let tried = Tried { was: ask.was, at: Instant::now(), code };
-            self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((ask.kind, ask.run), tried);
-            // Its answer is on record: it may be found to do again.
-            drop(ask._under_way);
-            let what = match (ask.kind, answer) {
-                (_, Err(failed)) => {
-                    tracing::warn!(task = ask.task, kind = ?ask.kind, "the runner could not be asked: {failed:#}");
-                    None
-                }
-                // A wake was tried: however it ended, that is news.
-                (Kind::Pump, Ok(Some(report))) if report.state != State::Nothing => Some(What::Wake(report.code)),
-                // Nothing was sent. What is stored for why is the runner's
-                // word of this try; it is news when it is another word.
-                (Kind::Pump, Ok(Some(report))) => {
-                    let says = Some(report.code).filter(|code| !matches!(*code, "nothing_waiting" | "no_session"));
-                    (says != ask.said.as_deref()).then_some(What::Waits)
-                }
-                (Kind::Start, Ok(Some(report))) if report.state == State::Succeeded => Some(What::Start(report.code)),
-                _ => None,
-            };
-            if let Some(what) = what {
-                self.say(&mut changes, Change::Run { project: ask.project, task: ask.task, run: ask.run, what });
+        let asked = to_do.asks.into_iter().map(|ask| self.ask(ask));
+        futures::future::join_all(asked).await.into_iter().flatten().collect()
+    }
+
+    /// Ask the runner one thing. When its answer comes, that answer is
+    /// kept, what it changed is said, and the asking is over: the run can
+    /// be found to need asking again. None of that waits for anything else
+    /// that is being asked.
+    async fn ask(&self, ask: Ask) -> Option<Change> {
+        let answer = match ask.kind {
+            Kind::Pump => self.runner.pump(ask.task).await.map(Some),
+            Kind::Start => self.runner.look_again(ask.task).await,
+        };
+        let code = match &answer {
+            Ok(Some(report)) => report.code,
+            Ok(None) => "nothing_to_do",
+            Err(_) => "failed",
+        };
+        let what = match (ask.kind, answer) {
+            (_, Err(failed)) => {
+                tracing::warn!(task = ask.task, kind = ?ask.kind, "the runner could not be asked: {failed:#}");
+                None
             }
-        }
-        changes
+            // A wake was tried: however it ended, that is news.
+            (Kind::Pump, Ok(Some(report))) if report.state != State::Nothing => Some(What::Wake(report.code)),
+            // Nothing was sent. What is stored for why is the runner's
+            // word of this try; it is news when it is another word.
+            (Kind::Pump, Ok(Some(report))) => {
+                let says = Some(report.code).filter(|code| !matches!(*code, "nothing_waiting" | "no_session"));
+                (says != ask.said.as_deref()).then_some(What::Waits)
+            }
+            (Kind::Start, Ok(Some(report))) if report.state == State::Succeeded => Some(What::Start(report.code)),
+            _ => None,
+        };
+        let Ask { kind, project, task, run, was, _under_way: under_way, .. } = ask;
+        self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, run), Tried { was, at: Instant::now(), code });
+        // Its answer is on record: the run may be found to need asking again.
+        drop(under_way);
+        let change = Change::Run { project, task, run, what: what? };
+        // Nobody listening is not a failure.
+        let _ = self.changes.send(change.clone());
+        Some(change)
     }
 
     /// Whether the runner is to be asked `kind` for `run`, as things stand
@@ -1103,6 +1107,8 @@ mod tests {
         woken: Mutex<Vec<(String, String)>>,
         /// When set, a wake waits here until the test lets it go on.
         wake_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, only wakes of this session wait at the gate.
+        wake_gate_for: Mutex<Option<&'static str>>,
         /// When set, a read of the list waits here.
         list_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
@@ -1137,7 +1143,8 @@ mod tests {
         fn resume<'a>(&'a self, _: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.woken.lock().unwrap().push((session_id.to_string(), prompt.to_string()));
-                let gate = self.wake_gate.lock().unwrap().clone();
+                let only = *self.wake_gate_for.lock().unwrap();
+                let gate = self.wake_gate.lock().unwrap().clone().filter(|_| only.is_none_or(|only| only == session_id));
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
                 }
@@ -1258,8 +1265,24 @@ mod tests {
 
         /// Task `number` of the project, with a run of the same number.
         async fn a_run(&self, number: i64, session: Option<&str>) {
-            sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (?1, 'pilot', ?1, 'tasks/' || ?1 || '.md', 't', 'running', 'then', 'then')")
+            self.a_run_in("pilot", number, session).await;
+        }
+
+        /// Another project, with a checkout of its own.
+        async fn a_project(&self, project: &str, checkout: &str) {
+            sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES (?1, '/x/user/' || ?1, ?2, 'git@example.invalid:other.git', 'then')")
+                .bind(project)
+                .bind(checkout)
+                .execute(self.db.pool())
+                .await
+                .unwrap();
+        }
+
+        /// Task `number` (its id too) of `project`, with a run of the same number.
+        async fn a_run_in(&self, project: &str, number: i64, session: Option<&str>) {
+            sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (?1, ?2, ?1, 'tasks/' || ?1 || '.md', 't', 'running', 'then', 'then')")
                 .bind(number)
+                .bind(project)
                 .execute(self.db.pool())
                 .await
                 .unwrap();
@@ -2349,6 +2372,55 @@ mod tests {
         assert_eq!(w.list.woken(), [], "a wake was made after the stop was asked for");
         assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
         assert_eq!(w.list.reads(), 1, "the runner was asked, or another look was made");
+    }
+
+    /// Finding 0b008ceb: each thing the runner is asked has its answer kept,
+    /// said and its asking ended when THAT answer comes, not when the slowest
+    /// of the things asked beside it has answered.
+    #[tokio::test]
+    async fn an_answer_is_kept_and_said_without_waiting_for_another_runs_answer() {
+        // The runner is asked again at once here, so that only an asking that is still under way keeps a run from being asked again.
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        // A run in another project: the two wakes do not wait for each other in the runner.
+        let elsewhere = "/x/native/other/checkout";
+        w.a_project("other", elsewhere).await;
+        w.a_run_in("other", 2, Some(SESSIONS[1])).await;
+        let asleep_elsewhere = || {
+            let mut row = stopped(SESSIONS[1]);
+            row["cwd"] = json!(elsewhere);
+            row
+        };
+        // The first session's wake does not answer until the test lets it.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.wake_gate.lock().unwrap() = Some(gate.clone());
+        *w.list.wake_gate_for.lock().unwrap() = Some(SESSIONS[0]);
+        w.list.shows(vec![stopped(SESSIONS[0]), asleep_elsewhere()]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        let first = w.follow_ups.enqueue(2, TEXT, Sender::User).await.unwrap();
+        let mut heard = w.watcher.changes();
+        // One look finds both to do, and both are set to work together.
+        let looked = w.watcher.look().await.unwrap();
+        let both = tokio::spawn({
+            let watcher = w.watcher.clone();
+            async move { watcher.act(looked.to_do).await }
+        });
+        let other_woke = Change::Run { project: "other".into(), task: 2, run: 2, what: What::Wake("woke") };
+        // The second session's wake is made, and said while the first's has not answered.
+        hear(&mut heard, other_woke.clone()).await;
+        assert!(!both.is_finished());
+        // That session takes its message, does its turn and sleeps again; another message waits for it.
+        w.writes(SESSIONS[1], &[prompt_row(SESSIONS[1], LATER, &reason(&first))]);
+        w.list.shows(vec![stopped(SESSIONS[0]), asleep_elsewhere()]);
+        let second = w.follow_ups.enqueue(2, TEXT, Sender::User).await.unwrap();
+        // It goes, too: its run can be asked again, though the first run's asking is still under way.
+        let looked = w.watcher.look().await.unwrap();
+        assert_eq!(w.watcher.act(looked.to_do).await, [other_woke]);
+        let prompts: Vec<String> = w.list.woken().into_iter().filter(|(session, _)| session == SESSIONS[1]).map(|(_, prompt)| prompt).collect();
+        assert_eq!(prompts, [reason(&first), reason(&second)]);
+        assert!(!both.is_finished());
+        gate.add_permits(1);
+        let said = tokio::time::timeout(Duration::from_secs(20), both).await.expect("the first wake never answered").unwrap();
+        assert!(said.contains(&of(1, What::Wake("woke"))), "{said:?}");
     }
 
     #[tokio::test]
