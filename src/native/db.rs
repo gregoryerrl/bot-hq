@@ -287,7 +287,10 @@ impl NativeDb {
         // unstamped file that already has some of them is not a state this
         // code leaves behind; if one turns up it is simply finished here.
         let mut tx = pool.begin().await.context("starting the native schema")?;
-        sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.context("creating the native schema")?;
+        // Through the executor's own method, which hands back a future that is `Send` as it
+        // stands. `raw_sql(..).execute(..)` is an `async fn` over any executor, and its future
+        // is not found `Send` by whoever opens the database from a task of its own.
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SCHEMA)).await.context("creating the native schema")?;
         sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .execute(&mut *tx)
             .await
@@ -757,5 +760,16 @@ mod tests {
         assert_eq!(t.len(), "2026-11-10T11:00:32.123Z".len(), "{t}");
         assert!(t.ends_with('Z'), "{t}");
         assert!(chrono::DateTime::parse_from_rfc3339(&t).is_ok(), "{t}");
+    }
+
+    /// Opening the database is something a task of its own can do: the
+    /// future is `Send`. The compiler is this test: when that does not hold,
+    /// the line that hands the opening to a task does not build.
+    #[tokio::test]
+    async fn the_database_can_be_opened_from_a_task_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        let db = tokio::spawn(async move { NativeDb::open(&path).await }).await.unwrap().unwrap();
+        db.close().await;
     }
 }
