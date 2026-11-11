@@ -3543,6 +3543,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn looking_again_touches_nothing_but_a_start_that_is_not_settled() {
+        // A start whose session is on record, and whose operation was never
+        // closed (the app went away between the two writes): there is
+        // nothing to look for. Closing it is for `reconcile`.
+        let w = started().await;
+        sqlx::query("UPDATE ops SET state = 'running', outcome = NULL WHERE kind = 'start'").execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.runner.look_again(w.task).await.unwrap(), None);
+        assert_eq!(w.ops().await, ["start user running "]);
+        assert_eq!(w.fake.calls(), [] as [String; 0], "the list was read for a run whose session is known");
+
+        // A start that is not settled, and after it an operation of another
+        // kind that was left open: the start is looked for, and the other is
+        // not judged.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) SELECT task_id, run_id, 'release', 'user', '{}', 'running', 'then' FROM ops WHERE kind = 'start'")
+            .execute(w.db.pool())
+            .await
+            .unwrap();
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let again = w.runner.look_again(w.task).await.unwrap().unwrap();
+        assert_eq!(word(&again), (State::Succeeded, "started"), "{again:?}");
+        assert_eq!(w.ops().await, ["start user succeeded started", "release user running "]);
+
+        // A start that is written down as failed, on a run that was left
+        // open: no state this code leaves, made by hand. It is settled, so
+        // it is not looked for.
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        sqlx::query("UPDATE ops SET state = 'failed', outcome = 'not_started: by hand'").execute(w.db.pool()).await.unwrap();
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        assert_eq!(w.runner.look_again(w.task).await.unwrap(), None);
+        assert_eq!(w.ops().await, ["start user failed not_started"]);
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await, None);
+    }
+
+    #[tokio::test]
     async fn looking_again_waits_for_a_start_that_is_under_way() {
         let w = World::new().await;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
