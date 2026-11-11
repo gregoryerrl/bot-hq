@@ -994,7 +994,17 @@ impl Runner {
         let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
         let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
         let tag = self.follow_ups.enqueue(run.id, text, from.sender()).await?;
-        Ok((tag, self.pump_one(task_id, None).await?))
+        // From here on the message is saved, and that is what the caller is told, with its tag,
+        // whatever becomes of the try to send it on. An error here would be taken for "not
+        // sent", and the message would be sent a second time.
+        let report = match self.pump_one(task_id, None).await {
+            Ok(report) => report,
+            Err(failed) => {
+                let text = format!("the message is saved as {tag}. Whether it was sent on is not known here: {failed:#}. It is not to be sent a second time; the task shows what becomes of it");
+                Report { op: None, run: Some(run.id), state: State::Unknown, code: "saved_not_sent_on", text }
+            }
+        };
+        Ok((tag, report))
     }
 
     /// Wake the task's session with its oldest waiting message, if it has one
@@ -1014,9 +1024,13 @@ impl Runner {
     /// it is always the last try's word; a try that sent a message, or found
     /// none waiting, leaves none.
     async fn pump_one(&self, task_id: i64, within: Option<i64>) -> Result<Report> {
-        let report = self.pump_once(task_id, within).await?;
+        let mut report = self.pump_once(task_id, within).await?;
         let why = (report.state == State::Nothing && !matches!(report.code, "nothing_waiting" | "no_session")).then(|| format!("{}: {}", report.code, report.text));
-        sqlx::query("UPDATE runs SET waits_because = ? WHERE task_id = ? AND ended_at IS NULL").bind(why).bind(task_id).execute(self.db.pool()).await?;
+        // What was done is done, whatever becomes of this note: its failure is said beside the
+        // answer, and does not take the answer's place.
+        if let Err(failed) = sqlx::query("UPDATE runs SET waits_because = ? WHERE task_id = ? AND ended_at IS NULL").bind(why).bind(task_id).execute(self.db.pool()).await {
+            report.text.push_str(&format!(" (Why the message waits, or that it no longer does, could not be written down for the task's page: {failed})"));
+        }
         Ok(report)
     }
 
@@ -5429,6 +5443,44 @@ mod tests {
         // Once it can be written, the removal is made.
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+    }
+
+    /// Finding 16320cf8. A message that was saved is told as saved, with its
+    /// tag, whatever becomes of the try to send it on: a caller that got an
+    /// error would send it again, and the session would be told twice. Here
+    /// what follows the saving fails in three ways: why a held message waits
+    /// cannot be written down; a wake was made and its last note cannot be
+    /// written down; and the wake's own record cannot be written at all.
+    #[tokio::test]
+    async fn a_message_that_was_saved_is_told_as_saved_whatever_follows() {
+        const NO_WHY: &str = "CREATE TRIGGER no_why BEFORE UPDATE OF waits_because ON runs BEGIN SELECT RAISE(ABORT, 'test: why it waits cannot be written'); END";
+        // Held: nothing is sent, and the reason cannot be written down.
+        let w = started().await;
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
+        sqlx::query(NO_WHY).execute(w.db.pool()).await.unwrap();
+        let (tag, report) = w.runner.follow_up(w.task, "Use tabs.", Actor::User).await.expect("a message that was saved was reported as not sent");
+        assert_eq!((report.state, report.code), (State::Nothing, "held"), "{report:?}");
+        assert!(report.text.contains("could not be written down"), "{}", report.text);
+        assert_eq!(w.one::<String>("SELECT group_concat(tag || ' ' || state) FROM follow_ups").await, format!("{tag} queued"));
+
+        // Asleep: the wake is made, and its last note cannot be written down.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query(NO_WHY).execute(w.db.pool()).await.unwrap();
+        let (tag, report) = w.runner.follow_up(w.task, "Use tabs.", Actor::User).await.expect("a message that was sent on was reported as not sent");
+        assert_eq!((report.state, report.code), (State::Succeeded, "woke"), "{report:?}");
+        assert_eq!(w.one::<String>("SELECT group_concat(tag || ' ' || state) FROM follow_ups").await, format!("{tag} claimed"));
+        assert_eq!(w.fake.commands().iter().filter(|command| command.starts_with("resume")).count(), 1);
+
+        // Asleep, and the wake's own record cannot be written: what became of the message is not known here.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query("CREATE TRIGGER no_wake BEFORE INSERT ON ops WHEN NEW.kind = 'resume' BEGIN SELECT RAISE(ABORT, 'test: no wake can be written down'); END").execute(w.db.pool()).await.unwrap();
+        let (tag, report) = w.runner.follow_up(w.task, "Use tabs.", Actor::User).await.expect("a message that was saved was reported as not sent");
+        assert_eq!((report.state, report.code), (State::Unknown, "saved_not_sent_on"), "{report:?}");
+        assert!(report.text.contains(&tag) && report.text.contains("no wake can be written down"), "{}", report.text);
+        assert_eq!(w.one::<String>("SELECT group_concat(tag) FROM follow_ups").await, tag, "the message was not saved once");
+        assert!(w.runner.follow_up(999, "x", Actor::User).await.is_err(), "a message for a task that is not there was saved");
     }
 
     /// Before a task is started again, what is left of the view of its last
