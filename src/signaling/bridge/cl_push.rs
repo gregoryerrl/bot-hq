@@ -50,6 +50,102 @@ impl PushOutcome {
     }
 }
 
+/// The most characters of a push's one line that are kept for showing.
+pub const LIBRARY_PUSH_SUMMARY_MAX: usize = 300;
+
+/// Which way a push of the library went, for whoever shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryPushKind {
+    Pushed,
+    /// The remote had everything already.
+    UpToDate,
+    /// The library has no remote: it is kept on this machine only.
+    NoRemote,
+    /// The scan found a credential-shaped file, and nothing was pushed.
+    RefusedSecrets,
+    /// git failed: offline, not allowed, or the remote has moved on.
+    Failed,
+    /// The push's own task broke off: what became of it is not known.
+    Broke,
+}
+
+/// What the last attempt to push the WHOLE library came to, and when it
+/// ended: for whoever shows whether the library reaches its remote.
+///
+/// It is of whichever write pushed last, by any session and in any
+/// project, so it says nothing about one write in particular. None of it
+/// is an error for a write: a library that cannot push is saved all the
+/// same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryPushSeen {
+    /// When the attempt ended: UTC, RFC 3339.
+    pub at: String,
+    pub kind: LibraryPushKind,
+    /// One line about it, at most [`LIBRARY_PUSH_SUMMARY_MAX`] characters,
+    /// with nothing of a credential's shape: of git's own words the first
+    /// line, an address without the name and password in front of it.
+    pub summary: String,
+}
+
+impl LibraryPushSeen {
+    /// What `outcome` is shown as, at this moment.
+    pub fn of(outcome: &PushOutcome) -> Self {
+        let kind = match outcome {
+            PushOutcome::Pushed { .. } => LibraryPushKind::Pushed,
+            PushOutcome::UpToDate => LibraryPushKind::UpToDate,
+            PushOutcome::NoRemote => LibraryPushKind::NoRemote,
+            PushOutcome::RefusedSecrets(_) => LibraryPushKind::RefusedSecrets,
+            PushOutcome::Failed(_) => LibraryPushKind::Failed,
+        };
+        Self::now(kind, &outcome.summary())
+    }
+
+    /// The push's own task broke off, with `why`.
+    pub fn broke(why: &str) -> Self {
+        Self::now(LibraryPushKind::Broke, &format!("the push's own task broke off, and what became of the push is not known: {why}"))
+    }
+
+    fn now(kind: LibraryPushKind, said: &str) -> Self {
+        Self { at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true), kind, summary: one_line(said) }
+    }
+}
+
+/// `said` as it may be shown: its first line, every address without what
+/// stands before its `@`, nothing of a secret's shape, and no longer than
+/// [`LIBRARY_PUSH_SUMMARY_MAX`] characters.
+fn one_line(said: &str) -> String {
+    let first = said.lines().next().unwrap_or_default();
+    let shown = secret_scan::redact(&without_userinfo(first)).into_owned();
+    if shown.chars().count() <= LIBRARY_PUSH_SUMMARY_MAX {
+        return shown;
+    }
+    let mut cut: String = shown.chars().take(LIBRARY_PUSH_SUMMARY_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// `line` with the name and password taken out of every address in it:
+/// `scheme://name:password@host/…` becomes `scheme://…@host/…`.
+fn without_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        out.push_str(before);
+        // Where the address's host part ends: at the first `/`, blank or quote.
+        let end = after.find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"').unwrap_or(after.len());
+        rest = match after[..end].rfind('@') {
+            Some(name_ends) => {
+                out.push('…');
+                &after[name_ends..]
+            }
+            None => after,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Run `git` in the library, returning trimmed stdout on success.
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::process::command("git");
@@ -165,6 +261,37 @@ mod tests {
         git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
         git(&root, &["push", "-q", "-u", "origin", "main"]).unwrap();
         (dir, root)
+    }
+
+    /// What whoever shows the library's backup is given of a push: which
+    /// way it went, when, and one line that is bounded and carries nothing
+    /// of a credential's shape.
+    #[test]
+    fn what_is_shown_of_a_push_is_its_kind_and_one_bounded_line_without_credentials() {
+        let seen = LibraryPushSeen::of(&PushOutcome::Pushed { commits: 2 });
+        assert_eq!((seen.kind, seen.summary.as_str()), (LibraryPushKind::Pushed, "pushed 2 commit(s) to the library remote"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&seen.at).is_ok_and(|at| at.timezone().local_minus_utc() == 0), "{}", seen.at);
+        // Three ways of "nothing was sent" that are not the same thing.
+        assert_eq!(LibraryPushSeen::of(&PushOutcome::UpToDate).kind, LibraryPushKind::UpToDate);
+        assert_eq!(LibraryPushSeen::of(&PushOutcome::NoRemote).kind, LibraryPushKind::NoRemote);
+        let refused = LibraryPushSeen::of(&PushOutcome::RefusedSecrets(vec![SecretHit { path: "env/prod.env".into(), reason: "an environment file" }]));
+        assert_eq!(refused.kind, LibraryPushKind::RefusedSecrets);
+        assert!(refused.summary.contains("env/prod.env") && refused.summary.contains("refusing to push"), "{}", refused.summary);
+
+        // git's own words: the first line, without what stands before the `@` of an address,
+        // without a token wherever it stands, and no longer than the bound.
+        let token = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyzAB");
+        let stderr = format!("fatal: unable to access 'https://someone:{token}@example.invalid/library.git/': The requested URL returned error: 403 for {token}\nhint: {}", "x".repeat(900));
+        let failed = LibraryPushSeen::of(&PushOutcome::Failed(stderr));
+        assert_eq!(failed.kind, LibraryPushKind::Failed);
+        assert!(failed.summary.starts_with("library push failed: fatal: unable to access 'https://…@example.invalid/library.git/'"), "{}", failed.summary);
+        assert!(!failed.summary.contains(&token) && !failed.summary.contains("someone") && !failed.summary.contains("hint"), "{}", failed.summary);
+        let long = LibraryPushSeen::of(&PushOutcome::Failed("y".repeat(2000)));
+        assert_eq!((long.summary.chars().count(), long.summary.ends_with('…')), (LIBRARY_PUSH_SUMMARY_MAX, true));
+
+        let broke = LibraryPushSeen::broke("task 7 panicked");
+        assert_eq!(broke.kind, LibraryPushKind::Broke);
+        assert!(broke.summary.contains("task 7 panicked") && broke.summary.contains("not known"), "{}", broke.summary);
     }
 
     /// rc3 **P6**: the refusal is the half worth testing.

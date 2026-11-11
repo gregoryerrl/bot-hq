@@ -674,9 +674,13 @@ impl SignalingBridge {
                 Ok(o) => o,
                 Err(e) => {
                     tracing::warn!(%e, "library push task panicked");
+                    bridge.note_library_push(crate::signaling::bridge::LibraryPushSeen::broke(&e.to_string()));
                     return;
                 }
             };
+            // On record for whoever shows the library's backup, whichever way it went. Nothing
+            // below reads it: what is logged and what is posted are as they were.
+            bridge.note_library_push(crate::signaling::bridge::LibraryPushSeen::of(&outcome));
             match &outcome {
                 crate::signaling::bridge::PushOutcome::RefusedSecrets(_) => {
                     let body = format!("[System: {}]", outcome.summary());
@@ -703,6 +707,17 @@ impl SignalingBridge {
         // Keep the newest handle for the tests; a superseded one is simply
         // dropped — the task it names keeps running to completion (detached).
         *self.library_push.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    }
+
+    /// What the last attempt to push the library came to, in this run of the
+    /// app: see [`LibraryPushSeen`]. `None`: none has been tried yet, which
+    /// says nothing about whether the library is level with its remote.
+    pub fn library_push_seen(&self) -> Option<crate::signaling::bridge::LibraryPushSeen> {
+        self.library_push_seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn note_library_push(&self, seen: crate::signaling::bridge::LibraryPushSeen) {
+        *self.library_push_seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(seen);
     }
 
     /// Await the most recent detached library push, if one was spawned. Tests
@@ -1957,9 +1972,11 @@ mod tests {
     /// all. Deleting the call in `cl_write_file` turns this red.
     #[tokio::test]
     async fn a_cl_write_reaches_the_remote_unless_it_carries_a_credential() {
+        use crate::signaling::bridge::cl_push::LibraryPushKind;
         let (bridge, _storage, tmp) = bridge_with_data_dir().await;
         let remote_head = with_remote(&tmp);
         let before = remote_head();
+        assert_eq!(bridge.library_push_seen(), None, "a push was on record before any was tried");
 
         bridge
             .cl_write_file(
@@ -1978,6 +1995,8 @@ mod tests {
         bridge.await_library_push().await;
         let after_write = remote_head();
         assert_ne!(before, after_write, "the CL write never reached the remote");
+        let pushed = bridge.library_push_seen().expect("the push that was made is not on record");
+        assert_eq!(pushed.kind, LibraryPushKind::Pushed, "{pushed:?}");
 
         // Now the case the order exists for: a credential lands in the library
         // (the `git add -f` an agent can do), and the next write's push must be
@@ -2011,6 +2030,11 @@ mod tests {
             .find(|m| m.content.contains("refusing to push"))
             .expect("the refusal must leave a row");
         assert!(notice.content.contains("prod.env"), "got: {}", notice.content);
+        // The same is on record for whoever has no session to read that row in: which file, and
+        // nothing of what the file holds.
+        let refused = bridge.library_push_seen().expect("the refusal is not on record");
+        assert_eq!(refused.kind, LibraryPushKind::RefusedSecrets, "{refused:?}");
+        assert!(refused.summary.contains("prod.env") && !refused.summary.contains("hunter2") && refused.at >= pushed.at, "{refused:?} after {pushed:?}");
     }
 
     #[tokio::test]

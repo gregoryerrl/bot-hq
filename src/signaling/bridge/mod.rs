@@ -49,7 +49,7 @@ pub use action_gate::{
 pub(crate) use action_gate::{AutoPublishPreparation, ParkOutcome};
 mod cl_facade;
 mod cl_push;
-pub use cl_push::{scan_then_push, PushOutcome};
+pub use cl_push::{scan_then_push, LibraryPushSeen, PushOutcome};
 mod cl_refs;
 mod cl_staleness;
 pub use cl_staleness::RETIREMENT_MARKERS;
@@ -696,6 +696,11 @@ pub struct SignalingBridge {
     /// network round trip — but the tests that assert on the remote need to,
     /// so the handle is kept: `await_library_push` (test-only) drains it.
     library_push: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// What the last push of the library came to: `None` until one has been
+    /// tried in this run of the app. Kept for whoever shows whether the
+    /// library reaches its remote and has no session a refusal could be
+    /// posted to (`library_push_seen`). The push itself is as it was.
+    library_push_seen: std::sync::Mutex<Option<LibraryPushSeen>>,
 }
 
 /// What an `advance_phase` call actually did — **the tool's honest answer**.
@@ -843,6 +848,7 @@ impl SignalingBridge {
             mcp_tokens: std::sync::Mutex::new(HashMap::new()),
             hook_token: std::sync::Mutex::new(None),
             library_push: std::sync::Mutex::new(None),
+            library_push_seen: std::sync::Mutex::new(None),
         })
     }
 
