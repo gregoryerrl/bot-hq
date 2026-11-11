@@ -15,6 +15,7 @@ pub mod checkout;
 pub mod claude_cli;
 pub mod db;
 pub mod followups;
+pub mod handle;
 pub mod hook;
 pub mod launch;
 pub mod library;
