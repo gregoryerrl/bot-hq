@@ -522,6 +522,8 @@ mod tests {
     #[derive(Default)]
     struct Shelf {
         files: Mutex<BTreeMap<String, String>>,
+        /// Under whose name each write was made, in order.
+        writers: Mutex<Vec<Writer>>,
     }
 
     impl Shelf {
@@ -543,8 +545,9 @@ mod tests {
             Box::pin(async move { Ok(self.files.lock().unwrap().get(rel).cloned()) })
         }
 
-        fn write<'a>(&'a self, _: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, _: Writer) -> BoxFuture<'a, anyhow::Result<String>> {
+        fn write<'a>(&'a self, _: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, by: Writer) -> BoxFuture<'a, anyhow::Result<String>> {
             Box::pin(async move {
+                self.writers.lock().unwrap().push(by);
                 let mut files = self.files.lock().unwrap();
                 let as_seen = match (seen, files.get(rel)) {
                     (Seen::Nothing, None) => true,
@@ -989,6 +992,12 @@ mod tests {
         }
         // The user's own word is the runner's to carry out: here, there is nothing unsettled to give up.
         assert_eq!(area.release(task, Actor::User).await.unwrap().code, "nothing_to_release");
+
+        // A task the Driver makes and marks is the Driver's, in the library and on the row.
+        let made = area.create("pilot", "A second one", None, "Do it.", Actor::Driver).await.unwrap();
+        assert_eq!((made.number, w.shelf.writers.lock().unwrap().last().copied()), (2, Some(Writer::Driver)));
+        area.mark(made.task, "agreed", Actor::Driver).await.unwrap();
+        assert_eq!(status(&area, made.task).await, ("agreed".to_string(), Some("driver".to_string())));
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
@@ -1000,8 +1009,15 @@ mod tests {
         let (area, task) = w.with_a_task().await;
         let rule = || async { sqlx::query_scalar::<_, Option<String>>("SELECT git_rule FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap() };
         assert_eq!(rule().await.as_deref(), Some(DEFAULT_GIT_RULE));
+        // Nothing of the project runs, so nobody but the one who changes something says so.
+        let mut changes = area.changes();
+        let told = |changes: &mut broadcast::Receiver<Changed>| said(changes) == [Changed { project: Some("pilot".into()) }];
         area.set_git_rule("pilot", "  I handle git myself. \n").await.unwrap();
+        assert!(told(&mut changes), "nobody was told of the new rule");
+        area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap();
+        assert!(told(&mut changes), "nobody was told of the new task");
         area.enable("pilot", &w.dir.path().join("user")).await.unwrap();
+        assert!(told(&mut changes), "nobody was told that the project was enabled");
         assert_eq!(rule().await.as_deref(), Some("I handle git myself."), "enabling a project again took its own rule away");
         area.set_git_rule("pilot", " ").await.unwrap();
         assert_eq!(rule().await, None);
