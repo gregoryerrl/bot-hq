@@ -179,12 +179,23 @@ pub struct Health {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StillWorking;
 
-/// A watcher that looks again and again: see [`Watcher::run`].
+/// A watcher that looks again and again: see [`Watcher::run`]. Letting go
+/// of this tells the watcher to stop, as [`Watching::stop`] does, without
+/// waiting for it.
 pub struct Watching {
     stop: tokio::sync::watch::Sender<bool>,
     /// Held, shared, by the looking for as long as it goes on, and by what a
     /// look set to work until that has ended.
     working: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        // The word itself, not only the silence of nobody being there: the
+        // looking reads it before each look and before it sets anything to
+        // work, and would otherwise notice only at its next pause.
+        let _ = self.stop.send(true);
+    }
 }
 
 impl Watching {
@@ -424,8 +435,9 @@ impl Watcher {
     }
 
     /// Look again and again, until the [`Watching`] this returns is told to
-    /// stop, or is dropped: every [`Pace::look`] while something is going
-    /// on, every [`Pace::quiet`] otherwise. What a look finds to do is set
+    /// stop, or is let go of: every [`Pace::look`] while something is going
+    /// on, every [`Pace::quiet`] otherwise. No look begins, and nothing is
+    /// set to work, once that word is given; what is under way ends. What a look finds to do is set
     /// to work beside the looking, which does not wait for it; a thing that
     /// is still being asked is not found to do again until it has its
     /// answer.
@@ -464,7 +476,7 @@ impl Watcher {
                     _ = tokio::time::sleep(pause) => {}
                     told = stopped.changed() => {
                         if told.is_err() {
-                            // Nobody holds the `Watching` any more.
+                            // Nobody holds the `Watching` any more; it said so as it went.
                             break;
                         }
                     }
@@ -2194,13 +2206,50 @@ mod tests {
         // Asked again, a stopped watcher has stopped.
         assert_eq!(watching.stop(Duration::ZERO).await, Ok(()));
 
-        // A watcher whose `Watching` is let go stops, too.
-        let again = Arc::new(w.begun_again(AT_ONCE));
-        drop(again.clone().run());
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let reads = w.list.reads();
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(w.list.reads(), reads);
+    }
+
+    /// Finding 343781dd: letting go of the `Watching` is telling the watcher
+    /// to stop. No look begins after it, and a look that was under way sets
+    /// nothing to work.
+    #[tokio::test]
+    async fn a_watcher_whose_watching_is_let_go_begins_nothing_more() {
+        // Let go of at once, before the looking has begun: no look at all.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        drop(w.watcher.clone().run());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.list.reads(), 0, "a look was made after the watcher was let go");
+        assert_eq!(w.list.woken(), []);
+
+        // Let go of while a look is held at its read of the list. The look goes on, and finds a session to wake.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.list_gate.lock().unwrap() = Some(gate.clone());
+        let watching = w.watcher.clone().run();
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.list.reads() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(held.is_ok(), "no look was made");
+        drop(watching);
+        *w.list.list_gate.lock().unwrap() = None;
+        gate.add_permits(100);
+        // The look ends (what it saw is written down), and nothing is asked of the runner.
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.of_run(1, "sight").await.as_deref() != Some("no_process") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the look that was under way did not end");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.list.woken(), [], "a wake was made after the watcher was let go");
+        assert_eq!(w.list.reads(), 1, "the runner was asked, or another look was made");
     }
 
     #[tokio::test]
@@ -2286,10 +2335,20 @@ mod tests {
         // Told to stop while that look is under way, and the stop's wait runs
         // out. Then the look goes on, and finds a session to wake.
         assert_eq!(watching.stop(Duration::from_millis(50)).await, Err(StillWorking));
+        *w.list.list_gate.lock().unwrap() = None;
         gate.add_permits(100);
-        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
+        // Nobody waits for the stop just now: only the word that was given keeps work from being set going.
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.of_run(1, "sight").await.as_deref() != Some("no_process") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the look that was under way did not end");
+        tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(w.list.woken(), [], "a wake was made after the stop was asked for");
-        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("no_process"), "the look that was under way did not end");
+        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
+        assert_eq!(w.list.reads(), 1, "the runner was asked, or another look was made");
     }
 
     #[tokio::test]
