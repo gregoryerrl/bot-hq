@@ -1279,7 +1279,8 @@ impl Runner {
     }
 
     /// Stop the task's session at once, so that its waiting message can be
-    /// delivered now. The user's alone.
+    /// delivered now. The user's alone. Not while the task's view is open:
+    /// nothing is stopped then.
     pub async fn deliver_now(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1294,6 +1295,14 @@ impl Runner {
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
             return self.finish(op, Some(run.id), State::Failed, "nothing_waiting", "no message is waiting to be delivered").await;
+        }
+        // While the task's view is open no message is sent with a wake. So
+        // this is asked before the session is stopped, not only before it
+        // would be woken: a session that was stopped for a message which
+        // then could not go would be left stopped for nothing.
+        if run.attached {
+            let text = "the task's session is open in a view, and no message is sent to it with a wake meanwhile. Nothing was stopped. Close the view first, or say it in the view";
+            return self.finish(op, Some(run.id), State::Failed, "open_in_a_view", text).await;
         }
         // Not while something else that was begun for the session is not
         // settled: asked before the session is stopped, not only before it
@@ -5067,6 +5076,24 @@ mod tests {
         assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 1").await, None);
         // A run that is not there is an error, not a silent nothing.
         assert!(w.runner.close_view(99, || async { Some(true) }, || async {}).await.is_err());
+    }
+
+    /// "Deliver now" stops the session and wakes it with the waiting message.
+    /// While the task's view is open no message is sent with a wake, so the
+    /// stop would leave the session stopped and nothing delivered. It is
+    /// refused before anything is stopped.
+    #[tokio::test]
+    async fn deliver_now_stops_nothing_while_the_tasks_view_is_open() {
+        let w = started().await;
+        assert!(w.open(w.task).await.0.is_ok());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "open_in_a_view"), "{report:?}");
+        assert_eq!(w.fake.calls(), [] as [String; 0], "the session was stopped for a message that could not be delivered");
+        // The view's client leaves: now it is delivered.
+        w.client_left().await;
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"));
     }
 
     /// Stand-in views: they say of a run's view what the test tells them to,
