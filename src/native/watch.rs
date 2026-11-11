@@ -506,10 +506,6 @@ impl Watcher {
         let kept = &mut *kept;
         kept.looks += 1;
         let (mut changes, mut to_do) = (Vec::new(), ToDo::default());
-        // The turn ends heard since the last look are taken before anything
-        // is read: one that was reported before a message left is thus heard
-        // no later than the look that first finds the message gone.
-        let ended = heard(&mut kept.turn_ends);
         // The runs first, then the list: see the module's words on the order.
         let runs = self.runs().await?;
         if runs.is_empty() {
@@ -525,7 +521,7 @@ impl Watcher {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
             None => HashMap::new(),
         };
-        let out = self.read_records(kept, &runs, &seen, &ended, &mut changes).await?;
+        let out = self.read_records(kept, &runs, &seen, &mut changes).await?;
         if let Some(listed) = &listed {
             self.by_name(listed, &mut changes, &mut to_do).await?;
         }
@@ -857,8 +853,18 @@ impl Watcher {
     ///
     /// Returns whether a look has more to find here soon: a message is out,
     /// or the record of a session that sleeps is not read to its end yet.
-    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, ended: &HashSet<i64>, changes: &mut Vec<Change>) -> Result<bool> {
+    async fn read_records(&self, kept: &mut Kept, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>) -> Result<bool> {
         let awaiting = self.follow_ups.awaiting_receipt().await?;
+        // The turn ends the hook reported are taken AFTER the messages are
+        // read, never before. The hook reports a turn's end and then takes a
+        // message; so every report made before a message left has been made
+        // by the time that message is read here, and is taken by this look
+        // or an earlier one. The look that first finds a message gone
+        // concludes nothing from what it took, so a turn's end from before a
+        // message is never heard as the end of the turn that message set
+        // going. (Taken first, a report made while the look was under way
+        // stayed for the next look, which took it for a later turn's.)
+        let ended = heard(&mut kept.turn_ends);
         let mut more = false;
         // The wakes that are under way right now, by the message each carries.
         let under_way: HashSet<String> = sqlx::query_scalar::<_, Option<String>>("SELECT json_extract(payload, '$.tag') FROM ops WHERE kind = 'resume' AND state = 'running'")
@@ -1700,6 +1706,45 @@ mod tests {
         assert_eq!(w.state_of(&tag).await, "claimed");
         w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
         assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+    }
+
+    /// Finding 31597043: the hook reports a turn's end and takes a message
+    /// while a look is under way. That look is the first to find the message
+    /// gone; the report, which it had no chance to hear, is still of the turn
+    /// before, and must not be heard by the next look as the end of the turn
+    /// the message set going.
+    #[tokio::test]
+    async fn a_turn_end_reported_while_a_look_is_under_way_is_not_the_end_of_the_turn_it_set_going() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        // The next look is held at its read of the list.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.list_gate.lock().unwrap() = Some(gate.clone());
+        let looking = tokio::spawn({
+            let watcher = w.watcher.clone();
+            async move { watcher.tick().await.unwrap() }
+        });
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            while w.list.reads() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(held.is_ok(), "the look never came to the list");
+        // Meanwhile, as the hook's server does it: the turn's end is told, then the message is taken.
+        assert_eq!(w.follow_ups.turn_end(&turn_end()).await.unwrap().unwrap().follow_up.tag, tag);
+        *w.list.list_gate.lock().unwrap() = None;
+        gate.add_permits(100);
+        let found = tokio::time::timeout(Duration::from_secs(20), looking).await.expect("the look never ended").unwrap();
+        assert!(!found.iter().any(|change| matches!(change, Change::Run { what: What::Message { .. }, .. })), "{found:?}");
+        // The session works on with the message. No turn has ended since, and its record does not show it yet.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
     }
 
     #[tokio::test]
