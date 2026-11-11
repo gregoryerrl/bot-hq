@@ -19,10 +19,14 @@
 //!   however often. It is said before it waits for anything, so nothing new
 //!   is let in. It then waits for every command and for the area's own
 //!   start, ends the area, and keeps what came of it. All of that has one
-//!   deadline. Running out of time is not a clean end, and after it the
-//!   area's database is left open.
+//!   deadline. Running out of time is not a clean end.
 //! - **The ending is nobody's future.** It runs as a task of its own, so that
 //!   a caller who gives up, or is cancelled, strands no other caller.
+//! - **What the ending had to leave is still its own.** When its time is up
+//!   it says so, and what it said stays said. It then waits, on nobody's
+//!   time, for whatever was still under way: an area that was in use, or
+//!   that a late start hands over, is ended once nobody is in it. An area
+//!   that came up after the ending is never opened to commands.
 //!
 //! The owner knows nothing of what it owns beyond [`Ends`].
 
@@ -43,6 +47,10 @@ use tokio::time::Instant;
 /// of it: a caller that gave up at the same instant would report a guess.
 const FOR_THE_WORD: Duration = Duration::from_millis(250);
 
+/// How long an area gets to end when it is ended after the ending's own
+/// time: nobody waits for it then.
+const RETIRING: Duration = Duration::from_secs(30);
+
 /// Something that was started and can be ended: what a [`Handle`] owns.
 pub trait Ends: Send + Sync + 'static {
     /// End all of it, in its own order, by `deadline`. `Ok` only when
@@ -57,10 +65,18 @@ pub enum Ended {
     /// All of it ended in time, and nothing of it is open any more. With
     /// what was left as it was (a client that would not leave, say).
     Clean(Vec<String>),
-    /// Not all of it: what was still under way when the time was up, or
-    /// what would not end. The area's database was not closed.
+    /// Not all of it is known to have ended: what was still under way when
+    /// the time was up, or what would not end. The
+    /// area's database is then left open, unless the time ran out while it
+    /// was being closed.
     Incomplete(String),
 }
+
+/// A caller's own time for [`Handle::shut_down`] is up, and the ending has
+/// not said what came of it. This is not the ending's word: the ending goes
+/// on, and whoever asks later is told what it came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoWordYet;
 
 /// Why a command was not let in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,18 +242,17 @@ impl<A: Ends> Handle<A> {
         let wanted = Wanted(self.closing.subscribe());
         tokio::spawn(async move {
             let built = std::panic::AssertUnwindSafe(async move { build(wanted).await }).catch_unwind().await;
-            let built = built.unwrap_or_else(|broke| {
-                let said = broke.downcast_ref::<&str>().map(|said| said.to_string()).or_else(|| broke.downcast_ref::<String>().cloned());
-                Err(format!("its start broke off{}", said.map(|said| format!(": {said}")).unwrap_or_default()))
-            });
+            let built = built.unwrap_or_else(|broke| Err(format!("its start broke off{}", said_by(&broke))));
             {
                 // One step, under the lock the ending takes to say its word.
                 let mut phase = owner.phase();
                 let still_starting = matches!(*phase, Phase::Starting);
                 match built {
                     Ok(area) if still_starting => *phase = Phase::Ready(Arc::new(area)),
-                    // The app is closing: what was built is the ending's to end.
-                    Ok(area) => *owner.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(area)),
+                    // The app is closing, or has given up waiting for this start: what was
+                    // built is the ending's to end. It takes it once this count is let go of,
+                    // within its time or after it.
+                    Ok(area) => *owner.handed() = Some(Arc::new(area)),
                     Err(why) if still_starting => *phase = Phase::Unavailable(why),
                     Err(_) => {}
                 }
@@ -275,7 +290,7 @@ impl<A: Ends> Handle<A> {
     /// later call waits for the same ending and gets the same answer. A
     /// caller that goes away takes nothing with it. A caller waits for its
     /// own budget and a moment more ([`FOR_THE_WORD`]), and no longer.
-    pub async fn shut_down(self: &Arc<Self>, budget: Duration) -> Ended {
+    pub async fn shut_down(self: &Arc<Self>, budget: Duration) -> Result<Ended, NoWordYet> {
         let mut ended = self.ended.subscribe();
         {
             // The word is said before anything is waited for.
@@ -285,40 +300,83 @@ impl<A: Ends> Handle<A> {
                 self.closing.send_replace(true);
                 let (owner, deadline) = (Arc::clone(self), Instant::now() + budget);
                 tokio::spawn(async move {
-                    let came = owner.ending(was, deadline).await;
+                    let (came, mut still_to_end) = owner.ending(was, deadline).await;
                     *owner.phase() = Phase::Stopped(came.clone());
                     owner.ended.send_replace(Some(came));
+                    // The time is up and that has been said: nobody waits any longer. What was
+                    // still under way is waited for all the same, by this task and on nobody's
+                    // time, and the area is ended once nobody is in it.
+                    if let Some(still) = still_to_end.take() {
+                        owner.retire(still).await;
+                    }
                 });
             }
         }
         if let Ok(Ok(came)) = tokio::time::timeout(budget + FOR_THE_WORD, ended.wait_for(Option::is_some)).await {
             if let Some(came) = came.clone() {
-                return came;
+                return Ok(came);
             }
         }
-        Ended::Incomplete("the area's ending had not said what came of it when this caller's time was up".into())
+        Err(NoWordYet)
     }
 
     /// The one ending, with one deadline for all of it: every command and
-    /// the area's own start, then the area itself.
-    async fn ending(&self, was: Phase<A>, deadline: Instant) -> Ended {
+    /// the area's own start, then the area itself. With what came of it,
+    /// what is still to be ended after the deadline, if anything.
+    async fn ending(&self, was: Phase<A>, deadline: Instant) -> (Ended, Option<Still<A>>) {
+        let up = match was {
+            Phase::Ready(area) => Some(area),
+            _ => None,
+        };
         // Alone with the lock: no command is in, and the area's own start is over.
         let Ok(_alone) = tokio::time::timeout_at(deadline, self.counts.write()).await else {
-            return Ended::Incomplete("a command, or the area's own start, was still under way when the time for ending was up".into());
+            let why = "a command, or the area's own start, was still under way when the time for ending was up";
+            return (Ended::Incomplete(why.into()), Some(Still::InUse(up)));
         };
-        let area = match was {
-            Phase::Ready(area) => Some(area),
-            _ => self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(),
-        };
-        let Some(area) = area else {
-            return Ended::Clean(Vec::new());
+        let Some(area) = up.or_else(|| self.handed().take()) else {
+            return (Ended::Clean(Vec::new()), None);
         };
         match tokio::time::timeout_at(deadline, area.end(deadline)).await {
-            Ok(Ok(left)) => Ended::Clean(left),
-            Ok(Err(why)) => Ended::Incomplete(why),
-            Err(_) => Ended::Incomplete("the area was still ending when the time for it was up".into()),
+            Ok(Ok(left)) => (Ended::Clean(left), None),
+            Ok(Err(why)) => (Ended::Incomplete(why), Some(Still::Ending(area))),
+            Err(_) => (Ended::Incomplete("the area was still ending when the time for it was up".into()), Some(Still::Ending(area))),
         }
     }
+
+    /// End what the ending had to leave when its time was up. It waits, with
+    /// no limit, until no command is in and the area's own start is over;
+    /// then the area that was up, or the one a late start hands over, is
+    /// ended. Nothing of this changes what the ending has said.
+    async fn retire(&self, still: Still<A>) {
+        let _alone = self.counts.write().await;
+        let area = match still {
+            Still::InUse(up) => up.or_else(|| self.handed().take()),
+            Still::Ending(area) => Some(area),
+        };
+        if let Some(area) = area {
+            let _ = area.end(Instant::now() + RETIRING).await;
+        }
+    }
+
+    fn handed(&self) -> MutexGuard<'_, Option<Arc<A>>> {
+        self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// What the ending left when its time was up.
+enum Still<A> {
+    /// Commands, or the area's own start, were still under way. With the
+    /// area that was up, if one was: it could not be ended under them.
+    InUse(Option<Arc<A>>),
+    /// The area's own end had not finished, or said that something would
+    /// not end.
+    Ending(Arc<A>),
+}
+
+/// What a task that broke off said, as a tail for a sentence.
+fn said_by(broke: &Box<dyn std::any::Any + Send>) -> String {
+    let said = broke.downcast_ref::<&str>().map(|said| said.to_string()).or_else(|| broke.downcast_ref::<String>().cloned());
+    said.map(|said| format!(": {said}")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -408,7 +466,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!again.load(Ordering::SeqCst), "the area was started a second time");
         drop(handle.admit().expect("the area is up"));
-        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, clean());
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(clean()));
         assert!(matches!(handle.admit(), Err(NotNow::Closing)), "a command was let into an area that has ended");
         assert_eq!(handle.standing(), Standing::Closed(clean()));
 
@@ -417,7 +475,7 @@ mod tests {
         handle.begin(|_| async { Err("its database was written by another build".to_string()) });
         eventually("the start has failed", || handle.standing() != Standing::Starting).await;
         assert_eq!(handle.admit().err(), Some(NotNow::Unavailable("its database was written by another build".into())));
-        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ended::Clean(vec![]));
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(Ended::Clean(vec![])));
         assert!(matches!(handle.admit(), Err(NotNow::Closing)));
     }
 
@@ -446,7 +504,7 @@ mod tests {
         assert!(!closing.is_finished(), "the ending did not wait for the area's own start");
         assert_eq!(handle.standing(), Standing::Closing);
         go.send(()).unwrap();
-        assert_eq!(in_time("the ending", closing).await.unwrap(), clean(), "what the start had built was not ended");
+        assert_eq!(in_time("the ending", closing).await.unwrap(), Ok(clean()), "what the start had built was not ended");
         assert_eq!(ended.load(Ordering::SeqCst), 1);
         assert_eq!(*wanted_at_end.lock().unwrap(), Some(false), "the area's own start was not told that the app is closing");
         assert!(matches!(handle.admit(), Err(NotNow::Closing)), "an area that was handed to the closing was opened to commands");
@@ -469,33 +527,38 @@ mod tests {
         assert_eq!(handle.standing(), Standing::Closing);
         assert!(matches!(handle.admit(), Err(NotNow::Closing)), "a command was let in while the area was closing");
         drop(admitted);
-        assert_eq!(in_time("the ending", closing).await.unwrap(), clean());
+        assert_eq!(in_time("the ending", closing).await.unwrap(), Ok(clean()));
         assert_eq!(ended.load(Ordering::SeqCst), 1);
     }
 
-    /// Running out of time is not a clean end. A command that does not let
-    /// go in time leaves the area as it is (its database stays open), and
-    /// that is what every later asking is told too. The time is one for
-    /// all of it: the commands and the area's own end share it.
+    /// Running out of time is not a clean end, and what the ending said then
+    /// stays what it said. A command that does not let go in time leaves the
+    /// area as it is for the moment; the area is ended all the same once the
+    /// command has let go, by the ending itself and on nobody's time. The
+    /// time is one for all of it: the commands and the area's own end share
+    /// it.
     #[tokio::test]
     async fn running_out_of_time_is_not_a_clean_end() {
         let short = Duration::from_millis(100);
         let (handle, ended) = up(Stand::default()).await;
         let admitted = handle.admit().expect("the area is up");
         let began = Instant::now();
-        let came = handle.shut_down(short).await;
+        let came = handle.shut_down(short).await.expect("the ending says its word at its deadline");
         assert!(matches!(&came, Ended::Incomplete(why) if why.contains("command")), "{came:?}");
         assert!(began.elapsed() < Duration::from_secs(1), "the ending took {:?}", began.elapsed());
         assert_eq!((ended.load(Ordering::SeqCst), handle.standing()), (0, Standing::Closed(came.clone())), "an area with a command in it was ended");
         drop(admitted);
-        assert_eq!(handle.shut_down(short).await, came, "a second asking began a second ending");
-        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        eventually("the area is ended once the command has let go", || ended.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(handle.shut_down(short).await, Ok(came.clone()), "a second asking began a second ending, or the word of the first was changed");
+        assert_eq!((ended.load(Ordering::SeqCst), handle.standing()), (1, Standing::Closed(came)));
+        assert!(matches!(handle.admit(), Err(NotNow::Closing)));
 
-        // An area whose own end takes longer than there is.
-        let (handle, _) = up(Stand { takes: Duration::from_secs(5), ..Stand::default() }).await;
+        // An area whose own end takes longer than there is. It is asked again afterwards, on nobody's time.
+        let (handle, ended) = up(Stand { takes: Duration::from_millis(300), ..Stand::default() }).await;
         let began = Instant::now();
-        assert!(matches!(handle.shut_down(short).await, Ended::Incomplete(_)));
-        assert!(began.elapsed() < Duration::from_secs(1), "the area's end was given time of its own: {:?}", began.elapsed());
+        assert!(matches!(handle.shut_down(short).await, Ok(Ended::Incomplete(_))));
+        assert!(began.elapsed() < Duration::from_millis(280), "the area's end was given time of its own: {:?}", began.elapsed());
+        eventually("the area's end is asked for again", || ended.load(Ordering::SeqCst) == 2).await;
 
         // A command that lets go late and an end that takes a while: each within the time, both together not.
         let (handle, _) = up(Stand { takes: Duration::from_millis(150), ..Stand::default() }).await;
@@ -505,11 +568,37 @@ mod tests {
             drop(admitted);
         });
         let came = handle.shut_down(Duration::from_millis(250)).await;
-        assert!(matches!(came, Ended::Incomplete(_)), "each stage was given the whole time: {came:?}");
+        assert!(matches!(came, Ok(Ended::Incomplete(_))), "each stage was given the whole time: {came:?}");
 
         // An area that says it would not end.
         let (handle, _) = up(Stand { refuses: Some("the watcher is still working"), ..Stand::default() }).await;
-        assert_eq!(handle.shut_down(Duration::from_secs(1)).await, Ended::Incomplete("the watcher is still working".into()));
+        assert_eq!(handle.shut_down(Duration::from_secs(1)).await, Ok(Ended::Incomplete("the watcher is still working".into())));
+    }
+
+    /// A start that is still under way when the ending gives up is not lost
+    /// with it. When it comes back, what it built is ended by the ending,
+    /// on nobody's time; nothing is opened to commands, and what the ending
+    /// had said stays what it said.
+    #[tokio::test]
+    async fn a_start_that_comes_back_after_the_ending_gave_up_is_ended_and_lets_nobody_in() {
+        let handle = Handle::<Stand>::new();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (go, held) = oneshot::channel::<()>();
+        let counter = Arc::clone(&ended);
+        handle.begin(move |_| async move {
+            held.await.ok();
+            Ok(Stand { ended: counter, ..Stand::default() })
+        });
+        let came = handle.shut_down(Duration::from_millis(80)).await.expect("the ending says its word at its deadline");
+        assert!(matches!(&came, Ended::Incomplete(why) if why.contains("start")), "{came:?}");
+        assert_eq!(handle.standing(), Standing::Closed(came.clone()));
+        go.send(()).unwrap();
+        eventually("what the late start built is ended", || ended.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(handle.standing(), Standing::Closed(came.clone()), "a late start changed what the ending had said, or was opened to commands");
+        assert!(matches!(handle.admit(), Err(NotNow::Closing)), "an area that came up after the ending was opened to commands");
+        assert_eq!(handle.shut_down(Duration::from_millis(80)).await, Ok(came));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
     }
 
     /// There is one ending, whoever asks and however often, and it is
@@ -525,19 +614,19 @@ mod tests {
         eventually("the ending has begun", || handle.standing() == Standing::Closing).await;
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        assert_eq!(in_time("the second asking", handle.shut_down(Duration::from_secs(2))).await, clean(), "the first caller took the ending with it");
+        assert_eq!(in_time("the second asking", handle.shut_down(Duration::from_secs(2))).await, Ok(clean()), "the first caller took the ending with it");
         assert_eq!(ended.load(Ordering::SeqCst), 1);
 
         let (handle, ended) = up(Stand { takes: Duration::from_millis(20), ..Stand::default() }).await;
         let (a, b) = in_time("two askings at once", async { tokio::join!(handle.shut_down(Duration::from_secs(2)), handle.shut_down(Duration::from_secs(2))) }).await;
-        assert_eq!((a, b, ended.load(Ordering::SeqCst)), (clean(), clean(), 1), "the area was ended twice, or its two askers were told different things");
+        assert_eq!((a, b, ended.load(Ordering::SeqCst)), (Ok(clean()), Ok(clean()), 1), "the area was ended twice, or its two askers were told different things");
     }
 
     /// Nothing is started once the app is closing.
     #[tokio::test]
     async fn nothing_is_started_once_the_app_is_closing() {
         let handle = Handle::<Stand>::new();
-        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ended::Clean(vec![]));
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(Ended::Clean(vec![])));
         let ran = Arc::new(AtomicBool::new(false));
         let mark = Arc::clone(&ran);
         handle.begin(move |_| async move {
@@ -563,7 +652,7 @@ mod tests {
         });
         eventually("the start is over", || handle.standing() != Standing::Starting).await;
         assert!(matches!(handle.admit(), Err(NotNow::Unavailable(why)) if why.contains("broke off")), "{:?}", handle.standing());
-        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ended::Clean(vec![]));
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(Ended::Clean(vec![])));
     }
 
     /// A command that asks to be let in at the very moment the app begins
@@ -599,7 +688,7 @@ mod tests {
         assert!(!(over && let_in.is_ok()), "a command was let into an area that had ended while it asked");
         assert_eq!(let_in.err(), Some(NotNow::Closing));
         if !over {
-            assert_eq!(in_time("the ending", closing).await.unwrap(), clean());
+            assert_eq!(in_time("the ending", closing).await.unwrap(), Ok(clean()));
         }
         assert_eq!(ended.load(Ordering::SeqCst), 1);
     }

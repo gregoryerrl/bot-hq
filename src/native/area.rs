@@ -576,7 +576,7 @@ mod tests {
             assert!(w.socket().exists());
             area.db.clone()
         };
-        assert_eq!(handle.shut_down(Duration::from_secs(2)).await, Ended::Clean(vec![]));
+        assert_eq!(handle.shut_down(Duration::from_secs(2)).await, Ok(Ended::Clean(vec![])));
         assert!(db.pool().is_closed() && !w.socket().exists());
         assert_eq!(handle.admit().err(), Some(NotNow::Closing));
     }
