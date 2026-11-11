@@ -18,15 +18,28 @@
 //! file, problems are only added: none is cleared, and no row is said to
 //! have lost its file.
 //!
+//! **A task is started from its file as it is at that moment**
+//! ([`Tasks::brief_at_launch`]), and only when a whole look found its number
+//! carried by one file alone.
+//!
+//! **A status is the row's; the log in the file is a note of it.**
+//! [`Tasks::set_status`] changes the row, once, and then adds a line to the
+//! task's log. A line that cannot be written takes nothing back: the status
+//! holds, and why the line is missing is told beside it. A line is added to
+//! the file as a look at that moment read it, and saved only over exactly
+//! that text.
+//!
 //! One look, or one change, at a time in a project.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use futures::future::BoxFuture;
 
 use crate::native::db::{now, NativeDb};
-use crate::native::library::{Library, Seen, Writer};
+use crate::native::library::{is_conflict, Library, Seen, Writer};
+use crate::native::runner::Actor;
 use crate::native::taskfile;
 
 /// The folder of a project's library that holds its task files.
@@ -53,6 +66,51 @@ pub struct Created {
     pub said: String,
 }
 
+/// What the task list needs of the project's library. [`Library`] is it.
+pub trait Files: Send + Sync {
+    /// [`Library::list`].
+    fn list<'a>(&'a self, project: &'a str, dir: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
+    /// [`Library::read`].
+    fn read<'a>(&'a self, project: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
+    /// [`Library::write`].
+    fn write<'a>(&'a self, project: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, by: Writer) -> BoxFuture<'a, Result<String>>;
+}
+
+impl Files for Library {
+    fn list<'a>(&'a self, project: &'a str, dir: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(Library::list(self, project, dir))
+    }
+
+    fn read<'a>(&'a self, project: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(Library::read(self, project, rel))
+    }
+
+    fn write<'a>(&'a self, project: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, by: Writer) -> BoxFuture<'a, Result<String>> {
+        Box::pin(Library::write(self, project, rel, content, seen, by))
+    }
+}
+
+/// What became of a line for a task's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Logged {
+    /// The line is in the task's file. What the library said of the write,
+    /// shown as it is.
+    Written(String),
+    /// The line is not in the file, and why. What it tells of holds all the
+    /// same: the row is bot-hq's record, the log line is a note of it.
+    NotWritten(String),
+}
+
+/// What became of a change of a task's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marked {
+    /// The status the row has now.
+    pub status: String,
+    /// What became of the line for the task's log. `None` when the task had
+    /// that status already: nothing was changed, and nothing written.
+    pub logged: Option<Logged>,
+}
+
 /// What a task is started with, or why it is not to be started now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtLaunch {
@@ -63,6 +121,14 @@ pub enum AtLaunch {
     Refused(&'static str, String),
 }
 
+/// A task's file as one look read it.
+struct Read {
+    path: String,
+    /// Its text, exactly as the library gave it.
+    text: String,
+    file: taskfile::TaskFile,
+}
+
 /// What one look read, for whoever goes on from it under the same hold of
 /// the project.
 struct Looked {
@@ -70,9 +136,8 @@ struct Looked {
     /// The files that could not be read, each with why: what keeps the look
     /// from being whole.
     unread: Vec<(String, String)>,
-    /// The file of every number that one file alone carries: its path, and
-    /// the file as it was read.
-    files: BTreeMap<i64, (String, taskfile::TaskFile)>,
+    /// The file of every number that one file alone carries.
+    files: BTreeMap<i64, Read>,
     /// The highest number any file carries (0 when none does), also one that
     /// two files carry.
     highest: i64,
@@ -108,12 +173,12 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
 
 pub struct Tasks {
     db: NativeDb,
-    library: Library,
+    library: Arc<dyn Files>,
     projects: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Tasks {
-    pub fn new(db: NativeDb, library: Library) -> Self {
+    pub fn new(db: NativeDb, library: Arc<dyn Files>) -> Self {
         Self { db, library, projects: Mutex::default() }
     }
 
@@ -188,7 +253,7 @@ impl Tasks {
             let why = format!("task {number} is not started while a file under `{FOLDER}/` cannot be read, because that file may carry its number: {}", looked.missed());
             return Ok(AtLaunch::Refused("task_files_unread", why));
         }
-        let Some((path, file)) = looked.files.get(&number) else {
+        let Some(Read { path, file, .. }) = looked.files.get(&number) else {
             // A whole look has just written down why no file is the task's.
             let problem: Option<String> = sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await?;
             return Ok(AtLaunch::Refused("task_problem", problem.unwrap_or_else(|| format!("no file under `{FOLDER}/` carries task {number}"))));
@@ -198,6 +263,79 @@ impl Tasks {
         }
         let git_rule: Option<String> = sqlx::query_scalar("SELECT git_rule FROM projects_native WHERE project = ?").bind(&project).fetch_optional(self.db.pool()).await?.flatten();
         Ok(AtLaunch::Brief(launch_text(number, file, git_rule.as_deref())))
+    }
+
+    /// A row's project and number. Neither ever changes, so they may be
+    /// read before the project is held.
+    async fn row(&self, task: i64) -> Result<(String, i64)> {
+        sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?.with_context(|| format!("there is no task {task}"))
+    }
+
+    /// Say what the task is now: an `idea`, `agreed`, `done` or `dropped`.
+    /// (`running` is written by a start.) The row is bot-hq's record and is
+    /// changed first, once; then a line for it goes into the task's log.
+    /// What became of that line is told beside the status: a line that could
+    /// not be written takes nothing back. A task that has the status already
+    /// is left as it is.
+    pub async fn set_status(&self, task: i64, status: &str, by: Actor) -> Result<Marked> {
+        let what = match status {
+            "idea" => "back to an idea",
+            "agreed" | "done" | "dropped" => status,
+            "running" => anyhow::bail!("`running` is what a start writes: it is not given by hand"),
+            other => anyhow::bail!("`{other}` is no status of a task: it is an idea, agreed, done or dropped"),
+        };
+        let (project, number) = self.row(task).await?;
+        let _one = self.one_at_a_time(&project).await;
+        let had: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await?;
+        if had == status {
+            return Ok(Marked { status: had, logged: None });
+        }
+        let at = now();
+        sqlx::query("UPDATE tasks SET status = ?, status_by = ?, status_at = ?, updated_at = ? WHERE id = ?").bind(status).bind(by.word()).bind(&at).bind(&at).bind(task).execute(self.db.pool()).await?;
+        let logged = self.log_held(&project, task, number, by, what).await;
+        Ok(Marked { status: status.to_string(), logged: Some(logged) })
+    }
+
+    /// Add a line to the task's log: who, and what.
+    pub async fn log(&self, task: i64, by: Actor, what: &str) -> Result<Logged> {
+        let (project, number) = self.row(task).await?;
+        let _one = self.one_at_a_time(&project).await;
+        Ok(self.log_held(&project, task, number, by, what).await)
+    }
+
+    /// [`Self::log`], for whoever holds the project already.
+    ///
+    /// The line is added to the file that carries the task's number in a
+    /// look made now, and saved over exactly the text that look read. When
+    /// the library says the file is no longer that text, the whole of it is
+    /// done once more from a fresh look: the file is found by the number
+    /// again, and the line is added to what it holds then. Nothing that was
+    /// read before is written. No other refusal is tried again.
+    async fn log_held(&self, project: &str, task: i64, number: i64, by: Actor, what: &str) -> Logged {
+        let (who, writer) = match by {
+            Actor::User => ("you", Writer::Planner),
+            Actor::Driver => ("driver", Writer::Driver),
+        };
+        let when = taskfile::log_stamp();
+        let mut tried_before = false;
+        loop {
+            let looked = match self.sync_looked(project).await {
+                Ok(looked) => looked,
+                Err(failed) => return Logged::NotWritten(format!("{failed:#}")),
+            };
+            let Some(read) = looked.files.get(&number) else {
+                // The look has written down why, unless the file that is the task's is one it could not read.
+                let problem: Option<String> = sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await.ok().flatten().flatten();
+                return Logged::NotWritten(problem.unwrap_or_else(|| format!("no file under `{FOLDER}/` that could be read carries task {number} ({})", looked.missed())));
+            };
+            let mut with_line = read.file.clone();
+            with_line.append_log(&when, who, what);
+            match self.library.write(project, &read.path, &with_line.render(), Seen::Text(&read.text), writer).await {
+                Ok(said) => return Logged::Written(said),
+                Err(refused) if is_conflict(&refused) && !tried_before => tried_before = true,
+                Err(refused) => return Logged::NotWritten(format!("{refused:#}")),
+            }
+        }
     }
 
     /// [`Self::sync`], for whoever holds the project already: what the look
@@ -215,9 +353,8 @@ impl Tasks {
             }
         }
         let complete = unread.is_empty();
-        // Each file's title, from this one reading: nothing is read again once the writing has begun.
-        let titles: HashMap<String, String> =
-            files.iter().filter_map(|(path, text)| taskfile::TaskFile::parse(text).ok().map(|file| (path.clone(), file.title().to_string()))).collect();
+        // Each file's text, from this one reading: nothing is read again once the writing has begun.
+        let mut texts: HashMap<String, String> = files.iter().cloned().collect();
         let found = taskfile::index(files);
         // The files that are no task files, by path: a row that points at one says so.
         let broken: BTreeMap<&str, &str> = found.problems.iter().map(|(path, why)| (path.as_str(), why.as_str())).collect();
@@ -244,7 +381,7 @@ impl Tasks {
         for (number, paths) in &found.claimed_twice {
             let problem = format!("two files carry task {number}: {}", paths.join(", "));
             // A row that is there keeps its path and title: which file is the task is not settled.
-            let title = titles.get(&paths[0]).cloned().unwrap_or_default();
+            let title = texts.get(&paths[0]).and_then(|text| taskfile::TaskFile::parse(text).ok()).map(|file| file.title().to_string()).unwrap_or_default();
             sqlx::query(
                 "INSERT INTO tasks (project, number, file_path, title, status, problem, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'idea', ?5, ?6, ?6)
                  ON CONFLICT (project, number) DO UPDATE SET problem = excluded.problem, updated_at = excluded.updated_at",
@@ -277,7 +414,8 @@ impl Tasks {
         let mut problems = found.problems;
         problems.extend(unread.iter().cloned());
         problems.sort();
-        Ok(Looked { found: Synced { problems, complete }, unread, files: found.tasks, highest })
+        let files = found.tasks.into_iter().filter_map(|(number, (path, file))| texts.remove(&path).map(|text| (number, Read { path, text, file }))).collect();
+        Ok(Looked { found: Synced { problems, complete }, unread, files, highest })
     }
 }
 

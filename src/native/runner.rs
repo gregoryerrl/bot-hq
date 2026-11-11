@@ -154,7 +154,7 @@ pub enum Actor {
 }
 
 impl Actor {
-    fn word(self) -> &'static str {
+    pub(in crate::native) fn word(self) -> &'static str {
         match self {
             Actor::User => "user",
             Actor::Driver => "driver",

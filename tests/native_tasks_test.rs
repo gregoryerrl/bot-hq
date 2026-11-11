@@ -2,20 +2,65 @@
 //! folder, as `native_library_test` has them: the task files are read through
 //! the library, and the rows are the area's own database.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
 use bot_hq::native::db::NativeDb;
-use bot_hq::native::library::Library;
-use bot_hq::native::tasks::{AtLaunch, Synced, Tasks};
+use bot_hq::native::library::{Library, Seen, Writer};
+use bot_hq::native::runner::Actor;
+use bot_hq::native::tasks::{AtLaunch, Files, Logged, Marked, Synced, Tasks};
 use bot_hq::policy::ViolationsLog;
 use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
+use futures::future::BoxFuture;
 
 const PROJECT: &str = "pilot";
 
+/// Something a test wants done just before a write reaches the library. One
+/// that gives a refusal back keeps that write from being made.
+type Step = Box<dyn FnOnce() -> Option<anyhow::Error> + Send>;
+
+/// The project's real library, as the task list is given it: with what a
+/// test wants to happen meanwhile, and a count of the writes asked for.
+struct Meanwhile {
+    library: Library,
+    /// Each waiting step is taken by one write, in order.
+    before_a_write: Mutex<VecDeque<Step>>,
+    writes: AtomicUsize,
+    listing_fails: AtomicBool,
+}
+
+impl Files for Meanwhile {
+    fn list<'a>(&'a self, project: &'a str, dir: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            anyhow::ensure!(!self.listing_fails.load(Ordering::SeqCst), "the folder cannot be listed today");
+            self.library.list(project, dir).await
+        })
+    }
+
+    fn read<'a>(&'a self, project: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(self.library.read(project, rel))
+    }
+
+    fn write<'a>(&'a self, project: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, by: Writer) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let step = self.before_a_write.lock().unwrap().pop_front();
+            if let Some(refusal) = step.and_then(|step| step()) {
+                return Err(refusal);
+            }
+            self.library.write(project, rel, content, seen, by).await
+        })
+    }
+}
+
 struct Fixture {
     tasks: Tasks,
+    files: Arc<Meanwhile>,
     db: NativeDb,
     storage: Storage,
     dir: tempfile::TempDir,
@@ -39,7 +84,8 @@ async fn fixture() -> Fixture {
     storage.upsert_project(PROJECT, PROJECT, None, None, None).await.unwrap();
     bridge.set_storage(storage.clone()).await;
     let db = NativeDb::memory().await.unwrap();
-    Fixture { tasks: Tasks::new(db.clone(), Library::new(bridge)), db, storage, dir }
+    let files = Arc::new(Meanwhile { library: Library::new(bridge), before_a_write: Mutex::default(), writes: AtomicUsize::new(0), listing_fails: AtomicBool::new(false) });
+    Fixture { tasks: Tasks::new(db.clone(), files.clone()), files, db, storage, dir }
 }
 
 /// A task file as its author writes it.
@@ -64,6 +110,31 @@ impl Fixture {
 
     async fn look(&self) -> Synced {
         self.tasks.sync(PROJECT).await.unwrap()
+    }
+
+    fn on_disk(&self, name: &str) -> String {
+        fs::read_to_string(self.folder().join(name)).unwrap()
+    }
+
+    /// Just before the next write reaches the library, this happens. A
+    /// second call is for the write after that.
+    fn before_the_next_write(&self, step: impl FnOnce() -> Option<anyhow::Error> + Send + 'static) {
+        self.files.before_a_write.lock().unwrap().push_back(Box::new(step));
+    }
+
+    /// How many writes the task list has asked the library for.
+    fn writes(&self) -> usize {
+        self.files.writes.load(Ordering::SeqCst)
+    }
+
+    /// The status of task `number`, and who gave it.
+    async fn status(&self, number: i64) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, status_by FROM tasks WHERE project = ? AND number = ?").bind(PROJECT).bind(number).fetch_one(self.db.pool()).await.unwrap()
+    }
+
+    /// The newest commit of the library's history.
+    fn last_snapshot(&self) -> String {
+        git(&self.dir.path().join("library"), &["log", "-1", "--format=%s"])
     }
 
     /// The row's id of task `number`.
@@ -306,4 +377,190 @@ async fn a_task_is_not_started_from_a_file_that_is_not_certainly_its_own() {
     let (code, why) = word(f.at_launch(2).await);
     assert_eq!(code, "task_files_unread");
     assert!(why.contains("task 2") && why.contains("tasks/009-unreadable.md"), "{why}");
+}
+
+/// The one line a log holds for `who` and `what`, with its time left out.
+fn line_for(who: &str, what: &str) -> String {
+    format!("Z · {who} · {what}\n")
+}
+
+/// A status is the row's: who gave it is kept with it, and a line for it
+/// goes into the task's log, with nothing else in the file touched. Saying
+/// what a task is already changes nothing. `running` is not given by hand.
+#[tokio::test]
+async fn a_status_is_the_rows_and_is_noted_in_the_tasks_log() {
+    let f = fixture().await;
+    let text = file(1, "Fix the export button");
+    f.put("001-export.md", &text);
+    f.look().await;
+    let task = f.id(1).await;
+
+    let marked = f.tasks.set_status(task, "agreed", Actor::User).await.unwrap();
+    assert_eq!(marked.status, "agreed");
+    assert!(matches!(&marked.logged, Some(Logged::Written(said)) if said.contains("replaced")), "{marked:?}");
+    assert_eq!(f.status(1).await, ("agreed".to_string(), Some("user".to_string())));
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT status_at IS NOT NULL FROM tasks WHERE id = ?").bind(task).fetch_one(f.db.pool()).await.unwrap(), 1);
+    let agreed = f.on_disk("001-export.md");
+    let line = agreed.strip_prefix(&format!("{text}\n## Log\n\n")).unwrap_or_else(|| panic!("what was in the file was not kept as it was: {agreed}"));
+    assert!(line.starts_with("- 2") && line.ends_with(&line_for("you", "agreed")) && line.len() == "- 2026-11-10T09:00Z · you · agreed\n".len(), "{line}");
+
+    // It is agreed already: nothing changes, whoever says it.
+    assert_eq!(f.tasks.set_status(task, "agreed", Actor::Driver).await.unwrap(), Marked { status: "agreed".into(), logged: None });
+    assert_eq!((f.status(1).await.1, f.on_disk("001-export.md"), f.writes()), (Some("user".to_string()), agreed.clone(), 1));
+
+    // The Driver says it is done: its word, in the row, in the log, and in the library's history.
+    let marked = f.tasks.set_status(task, "done", Actor::Driver).await.unwrap();
+    assert!(matches!(&marked.logged, Some(Logged::Written(_))) && marked.status == "done", "{marked:?}");
+    assert_eq!(f.status(1).await, ("done".to_string(), Some("driver".to_string())));
+    let done = f.on_disk("001-export.md");
+    let line = done.strip_prefix(&agreed).unwrap_or_else(|| panic!("{done}"));
+    assert!(line.starts_with("- 2") && line.ends_with(&line_for("driver", "done")) && line.lines().count() == 1, "{line}");
+    assert!(f.last_snapshot().contains("native-driver"), "{}", f.last_snapshot());
+
+    // And back.
+    f.tasks.set_status(task, "idea", Actor::User).await.unwrap();
+    assert!(f.on_disk("001-export.md").ends_with(&line_for("you", "back to an idea")), "{}", f.on_disk("001-export.md"));
+    assert!(f.last_snapshot().contains("native-planner"), "{}", f.last_snapshot());
+
+    // What cannot be said.
+    let before = (f.status(1).await, f.on_disk("001-export.md"), f.writes());
+    let refused = f.tasks.set_status(task, "running", Actor::User).await.expect_err("a task was marked as running by hand");
+    assert!(format!("{refused:#}").contains("start"), "{refused:#}");
+    assert!(f.tasks.set_status(task, "finished", Actor::User).await.is_err(), "a status nobody knows was written");
+    assert!(f.tasks.set_status(999, "done", Actor::User).await.is_err(), "a task that is not there was marked");
+    assert_eq!((f.status(1).await, f.on_disk("001-export.md"), f.writes()), before);
+}
+
+/// A log line joins the file as it is when the line is written: what
+/// somebody changed meanwhile is kept, and the line is there once.
+#[tokio::test]
+async fn a_log_line_joins_the_file_as_it_is_when_it_is_written() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.look().await;
+    let edited = "---\ntask: 1\ntitle: Fix the export button\n---\n\n## Brief\n\nMake it download a CSV, not a PDF.\n";
+    let path = f.folder().join("001-export.md");
+    f.before_the_next_write(move || {
+        fs::write(&path, edited).unwrap();
+        None
+    });
+    let marked = f.tasks.set_status(f.id(1).await, "agreed", Actor::User).await.unwrap();
+    assert!(matches!(marked.logged, Some(Logged::Written(_))), "{marked:?}");
+    let now = f.on_disk("001-export.md");
+    assert!(now.starts_with(edited), "what was changed meanwhile was lost: {now}");
+    assert!(now.ends_with(&line_for("you", "agreed")) && now.matches(" · you · agreed").count() == 1, "{now}");
+    assert_eq!(f.writes(), 2, "one write that the library refused, and one made from a fresh reading");
+}
+
+/// A log line goes only into the file that is the task's when the line is
+/// written. A file that has become another task's gets nothing; a file that
+/// was renamed is followed; and a file that keeps changing is given up
+/// after the second try. The status holds each time.
+#[tokio::test]
+async fn a_log_line_goes_only_into_the_file_that_is_the_tasks_at_that_moment() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.put("003-search.md", file(3, "Search by name"));
+    f.look().await;
+
+    // The file of task 1 is replaced by another task's.
+    let (path, other) = (f.folder().join("001-export.md"), file(7, "Another task"));
+    let put = other.clone();
+    f.before_the_next_write(move || {
+        fs::write(&path, &put).unwrap();
+        None
+    });
+    let marked = f.tasks.set_status(f.id(1).await, "agreed", Actor::User).await.unwrap();
+    assert_eq!(marked, Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("its file is gone: it was tasks/001-export.md".into())) });
+    assert_eq!(f.on_disk("001-export.md"), other, "a line for task 1 was written into the file of task 7");
+    assert_eq!((f.status(1).await.0.as_str(), f.writes()), ("agreed", 1));
+
+    // The file of task 2 is renamed.
+    let (from, to) = (f.folder().join("002-login.md"), f.folder().join("002-sign-in.md"));
+    f.before_the_next_write(move || {
+        fs::rename(&from, &to).unwrap();
+        None
+    });
+    let marked = f.tasks.set_status(f.id(2).await, "agreed", Actor::User).await.unwrap();
+    assert!(matches!(marked.logged, Some(Logged::Written(_))), "{marked:?}");
+    assert!(f.on_disk("002-sign-in.md").ends_with(&line_for("you", "agreed")) && !f.folder().join("002-login.md").exists(), "{:?}", f.names());
+    assert_eq!(f.writes(), 3);
+
+    // The file of task 3 changes before each of the two tries.
+    for round in ["once", "twice"] {
+        let path = f.folder().join("003-search.md");
+        f.before_the_next_write(move || {
+            fs::write(&path, file(3, round)).unwrap();
+            None
+        });
+    }
+    let marked = f.tasks.set_status(f.id(3).await, "agreed", Actor::User).await.unwrap();
+    assert!(matches!(&marked.logged, Some(Logged::NotWritten(why)) if why.contains("write conflict")), "{marked:?}");
+    assert_eq!((f.on_disk("003-search.md"), f.status(3).await.0.as_str(), f.writes()), (file(3, "twice"), "agreed", 5), "a third try was made, or the file was written over");
+}
+
+/// A status holds when its line cannot be written, and why is said. A
+/// write the library refuses for a reason of its own is not tried again;
+/// and one that it saved is a line that was written, once.
+#[tokio::test]
+async fn a_status_holds_when_its_line_cannot_be_written() {
+    let not_written = |marked: &Marked| match &marked.logged {
+        Some(Logged::NotWritten(why)) => why.clone(),
+        other => panic!("{other:?}"),
+    };
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.look().await;
+    let (one, two) = (f.id(1).await, f.id(2).await);
+
+    // The task's own file cannot be read.
+    f.put("001-export.md", [0xff, 0xfe, 0x00, 0xff]);
+    let marked = f.tasks.set_status(one, "agreed", Actor::User).await.unwrap();
+    let why = not_written(&marked);
+    assert!(why.contains("task 1") && why.contains("tasks/001-export.md"), "{why}");
+    assert_eq!((f.status(1).await.0.as_str(), f.writes()), ("agreed", 0));
+
+    // Two files carry its number.
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("001-copy.md", file(1, "A copy"));
+    let marked = f.tasks.set_status(one, "done", Actor::Driver).await.unwrap();
+    assert!(not_written(&marked).starts_with("two files carry task 1"), "{marked:?}");
+    assert_eq!((f.status(1).await.0.as_str(), f.writes()), ("done", 0));
+    f.take_away("001-copy.md");
+
+    // The library refuses the write for a reason of its own.
+    f.before_the_next_write(|| Some(anyhow::anyhow!("the library is closed for the day")));
+    let marked = f.tasks.set_status(one, "dropped", Actor::User).await.unwrap();
+    assert!(not_written(&marked).contains("closed for the day"), "{marked:?}");
+    assert_eq!((f.status(1).await.0.as_str(), f.writes(), f.on_disk("001-export.md")), ("dropped", 1, file(1, "Fix the export button")));
+
+    // The task files cannot be listed.
+    f.files.listing_fails.store(true, Ordering::SeqCst);
+    let marked = f.tasks.set_status(two, "agreed", Actor::User).await.unwrap();
+    assert!(not_written(&marked).contains("cannot be listed today"), "{marked:?}");
+    assert_eq!((f.status(2).await.0.as_str(), f.writes()), ("agreed", 1));
+    f.files.listing_fails.store(false, Ordering::SeqCst);
+
+    // The library saves the line, and its index cannot follow.
+    f.the_index_takes_nothing().await;
+    let marked = f.tasks.set_status(two, "done", Actor::User).await.unwrap();
+    assert!(matches!(&marked.logged, Some(Logged::Written(said)) if said.contains("NOT indexed")), "{marked:?}");
+    assert_eq!((f.on_disk("002-login.md").matches(" · you · done").count(), f.writes()), (1, 2), "a line that was saved was written again, or not counted as written");
+}
+
+/// Anything can be noted in a task's log, by either of the two: the row is
+/// not touched.
+#[tokio::test]
+async fn anything_can_be_noted_in_a_tasks_log() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.look().await;
+    let task = f.id(1).await;
+    let logged = f.tasks.log(task, Actor::Driver, "started").await.unwrap();
+    assert!(matches!(logged, Logged::Written(_)), "{logged:?}");
+    assert!(f.on_disk("001-export.md").ends_with(&line_for("driver", "started")), "{}", f.on_disk("001-export.md"));
+    assert_eq!(f.status(1).await, ("idea".to_string(), None));
+    assert!(f.tasks.log(999, Actor::User, "started").await.is_err(), "a task that is not there has a log");
 }
