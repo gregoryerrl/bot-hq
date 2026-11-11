@@ -314,6 +314,18 @@ pub fn argv_remove(short_id: &str, discard: Option<&str>) -> Result<Vec<OsString
     Ok(args)
 }
 
+/// `claude attach <short id>`: the session opened in the terminal the command
+/// runs in. Not run through [`ClaudeCli`]: it is a program for a person at a
+/// terminal, and is given one (`src/native/view.rs`).
+///
+/// As recorded on 2.1.322: it also takes part of a session's NAME in place
+/// of the id, so whoever calls this makes sure no other session's name
+/// holds the short id; it wakes a session that has no process; and leaving
+/// it (Ctrl+Z) does not stop the session.
+pub fn argv_attach(short_id: &str) -> Result<Vec<OsString>, String> {
+    Ok(vec!["attach".into(), checked_short_id(short_id)?.into()])
+}
+
 /// The `claude` commands the area uses. One implementation runs the real
 /// program; tests use a stand-in.
 pub trait ClaudeCli: Send + Sync {
@@ -370,6 +382,13 @@ impl RealClaude {
         limits: Limits,
     ) -> Self {
         Self { program: program.as_ref().to_os_string(), env: task_env(app_env), neutral_dir, limits }
+    }
+
+    /// What a terminal is given to run `claude attach <short id>`: the
+    /// program, its arguments, and the same environment every other `claude`
+    /// command of the area gets.
+    pub fn attach(&self, short_id: &str) -> Result<(OsString, Vec<OsString>, Vec<(OsString, OsString)>), String> {
+        Ok((self.program.clone(), argv_attach(short_id)?, self.env.clone()))
     }
 
     /// Run the program once, in `cwd`, within `limit`.
@@ -463,6 +482,20 @@ mod tests {
 
     fn strings(args: &[OsString]) -> Vec<String> {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn attach_is_given_a_short_id_and_nothing_else() {
+        assert_eq!(strings(&argv_attach("2db186c2").unwrap()), ["attach", "2db186c2"]);
+        // Not a name, an option, a full id or a part of one: `claude attach` would take a name's part for an id.
+        for not_one in ["", "bhq-pilot-t1-r1-a1b2", "--help", "2db186c2-7d3d-43d9-9ecd-d75125f27323", "2db186c", "2DB186C2", "2db186c2 x"] {
+            assert!(argv_attach(not_one).is_err(), "{not_one:?}");
+        }
+        let real = RealClaude::with("claude", [("PATH".into(), "/usr/bin".into()), ("BOT_HQ_SESSION_ID".into(), "s-1".into())], PathBuf::from("/x"), Limits::default());
+        let (program, args, env) = real.attach("2db186c2").unwrap();
+        assert_eq!((program.to_str(), strings(&args)), (Some("claude"), vec!["attach".to_string(), "2db186c2".to_string()]));
+        assert!(env.iter().any(|(name, _)| name == "PATH") && !env.iter().any(|(name, _)| name == "BOT_HQ_SESSION_ID"));
+        assert!(real.attach("pilot").is_err());
     }
 
     fn finished(code: i32, stdout: &str, stderr: &str) -> CliReply {
