@@ -2120,6 +2120,13 @@ mod tests {
         assert_eq!((rewritten.changes, rewritten.records_read), (vec![said(1)], 1));
         assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done a SECOND TIME."));
         assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
+        // Grown, with a time that did not move (a clock too coarse to tell two writes apart): its length says so.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], EARLIER, "Done a third time.")]);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(before).unwrap();
+        let longer = w.watcher.look().await.unwrap();
+        assert_eq!((longer.changes, longer.records_read), (vec![said(1)], 1));
+        assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
         // The same for a session that has a process and writes nothing: it is waiting for its user.
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         let idle = w.watcher.look().await.unwrap();
