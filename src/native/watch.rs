@@ -2120,6 +2120,37 @@ mod tests {
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
+    /// Finding 6f614c0b, for two messages of one session: the record has one
+    /// reading, and a reading begun anew for one message confirms nothing
+    /// for another whose wait was not over when it began.
+    #[tokio::test]
+    async fn a_reading_begun_for_one_message_confirms_nothing_for_another_whose_wait_was_not_over() {
+        let wait = Duration::from_millis(600);
+        let w = World::pacing(Pace { doubt: wait, ..AT_ONCE }).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
+        // The first message was out before the watcher began: its wait begins with the first look.
+        let first = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.follow_ups.claim(1, Route::TurnEnd).await.unwrap().unwrap().follow_up.tag, first);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        // The second leaves later; it is found gone, and then its turn is seen over: its wait begins there.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.follow_ups.claim(1, Route::Resume).await.unwrap().unwrap().follow_up.tag, second);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        // The first one's wait is over, the second one's is not. The record is read anew for the first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [message(1, &first, "uncertain")]);
+        assert_eq!(w.state_of(&second).await, "claimed");
+        // The second one's wait is over. The reading that was made for the first began before that: the record is read anew again.
+        tokio::time::sleep(wait).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&second).await, "claimed");
+        assert_eq!(w.tick().await, [message(1, &second, "uncertain")]);
+    }
+
     /// Advisory a5aa61fd: the reading of a whole record, from its start, is
     /// a bounded part at a look like every other reading here. Until it has
     /// come to the record's end, the message is not called anything.
