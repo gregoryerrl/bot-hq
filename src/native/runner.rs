@@ -530,7 +530,9 @@ impl Runner {
     /// with no process, or gone from the list, holds no place; but one with
     /// a wake that is not settled, or one that was set going a moment ago,
     /// holds its place whatever the list shows. One whose state or place
-    /// cannot be told counts as running, and as in the checkout.
+    /// cannot be told counts as running, and as in the checkout. And one
+    /// that is not counted still keeps others out of the checkout it was
+    /// in while a removal of it is not settled.
     async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
         let mut others = Others { running: 0, in_checkout: None };
         for other in self.live_runs_in(name).await? {
@@ -548,17 +550,32 @@ impl Runner {
                 Sight::Gone | Sight::NoProcess => !(self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No),
                 _ => false,
             };
+            // In a place of its own only when the list says where it is, and that is not the checkout.
+            let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
+            let in_a_place_of_its_own = cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
             if holds_no_place {
+                // It is not counted. But a removal of it that is not settled
+                // may still reach the place it was in, and what a removal
+                // takes away there is not known: if that place is the
+                // checkout itself, or cannot be told, nobody else is put
+                // there meanwhile.
+                if !in_a_place_of_its_own && self.removal_unsettled(other.id).await? {
+                    others.in_checkout.get_or_insert(other.task_number);
+                }
                 continue;
             }
             others.running += 1;
-            // In a place of its own only when the list says where it is, and that is not the checkout.
-            let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
-            if !cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path)) {
+            if !in_a_place_of_its_own {
                 others.in_checkout.get_or_insert(other.task_number);
             }
         }
         Ok(others)
+    }
+
+    /// Whether a removal of the run's session was begun and is not settled.
+    async fn removal_unsettled(&self, run: i64) -> Result<bool> {
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'remove' AND state IN ('running', 'unknown')").bind(run).fetch_one(self.db.pool()).await?;
+        Ok(open > 0)
     }
 
     async fn end_run(&self, run: i64) -> Result<()> {
@@ -3262,6 +3279,42 @@ mod tests {
         assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+    }
+
+    /// Advisory c160f10e: a removal that is not settled may still reach the
+    /// place its session was in. If that is the checkout itself, or cannot be
+    /// told, no other task is put there meanwhile. A session in a worktree of
+    /// its own keeps nobody out, and takes no place in the project's count.
+    #[tokio::test]
+    async fn a_removal_that_is_not_settled_keeps_others_out_of_the_checkout_its_session_was_in() {
+        // The session stopped in the checkout itself, and its removal is not known to have failed.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.removes.lock().unwrap().push_back(Remove::IsLost);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a removal may still arrive: {other:?}");
+        assert!(other.text.contains("task 1"), "{}", other.text);
+        // Where it was cannot be told any more: its row is gone. The same.
+        w.show(SESSIONS[0], Shown::Absent);
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "{other:?}");
+        // Asking for the removal again finds the session gone, and ends the run: the checkout is free.
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+
+        // A session in a worktree of its own: its unsettled removal keeps nobody out, and is not counted.
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.removes.lock().unwrap().push_back(Remove::IsLost);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Succeeded, "started"), "a removal in a worktree of its own kept another task out: {other:?}");
     }
 
     /// A session with no process; its removal was asked for, and whoever
