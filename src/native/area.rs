@@ -441,6 +441,14 @@ mod tests {
     use std::sync::Mutex;
 
     const SESSION: &str = "2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11";
+    /// The session of a second launch.
+    const SECOND: &str = "56898fcb-79be-4d7b-a1b3-0aa0273a2fab";
+
+    /// A stand-in client that minds neither its key for leaving nor being
+    /// told to end. It writes its process id to `../pid`, and ends by itself
+    /// after a quarter of a minute, so that nothing is left of it whatever
+    /// becomes of a test.
+    const UNMOVED: &str = "trap '' HUP; echo $$ > ../pid; echo ready; i=0; while [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done";
 
     /// A stand-in for `claude`: a list (the rows the test set, and the
     /// session of every launch it took), and what each launch was given. A
@@ -469,10 +477,14 @@ mod tests {
         /// the answer is Claude Code's for a session sent to the background.
         fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
-                self.launched.lock().unwrap().push(prompt.to_string());
-                self.rows.lock().unwrap().push(json!({"id": &SESSION[..8], "sessionId": SESSION, "name": name, "kind": "background", "pid": 4242,
+                let session = {
+                    let mut launched = self.launched.lock().unwrap();
+                    launched.push(prompt.to_string());
+                    [SESSION, SECOND][launched.len() - 1]
+                };
+                self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
                     "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
-                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &SESSION[..8]), stderr: String::new() }
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
             })
         }
 
@@ -496,8 +508,12 @@ mod tests {
             Box::pin(async { never() })
         }
 
-        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-            Box::pin(async { never() })
+        /// The session is gone from the list, and Claude Code says so.
+        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.rows.lock().unwrap().retain(|row| row["id"] != short);
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("removed {short}\n"), stderr: String::new() }
+            })
         }
     }
 
@@ -558,11 +574,14 @@ mod tests {
         dir: tempfile::TempDir,
         list: Arc<Listing>,
         shelf: Arc<Shelf>,
+        /// What a view's client runs, as a `/bin/sh` script. None: no client
+        /// can be made.
+        client: Option<&'static str>,
     }
 
     impl World {
         fn new() -> Self {
-            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default(), shelf: Arc::default() }
+            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default(), shelf: Arc::default(), client: None }
         }
 
         /// The user's own checkout of a project that has a remote: where it is.
@@ -602,10 +621,19 @@ mod tests {
                         .into_iter()
                         .map(|(name, value)| (OsString::from(name), OsString::from(value))),
                 ),
-                client: Arc::new(|_: &str| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+                client: {
+                    let script = self.client;
+                    Arc::new(move |short: &str| -> Result<portable_pty::CommandBuilder, String> {
+                        let script = script.ok_or("no client in this test")?;
+                        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+                        cmd.args(["-c", script, "client", short]);
+                        Ok(cmd)
+                    })
+                },
                 waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO },
                 watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
-                view_pace: view::Pace::default(),
+                // No long wait for a client that does not leave.
+                view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
             }
         }
 
@@ -982,5 +1010,37 @@ mod tests {
         assert_eq!(w.list.launched(), ["Task 1: Fix the export button\n\nMake it download a CSV."]);
         assert!(area.set_git_rule("nowhere", "x").await.is_err(), "a project that is not enabled was given a rule");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A task whose session was removed while the client in its view would
+    /// not end is started again all the same, and the start says that the
+    /// client is still there. And when the area ends, it says which clients
+    /// it left running.
+    #[tokio::test]
+    async fn a_task_is_started_again_past_a_client_that_would_not_end() {
+        let mut w = World::new();
+        w.client = Some(UNMOVED);
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        let opened = area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        let pid_file = native_dir(&w.local()).join("checkouts/pid");
+        eventually("the client is there", || pid_file.is_file()).await;
+
+        let removed = area.remove(task, Actor::User, None).await.unwrap();
+        assert_eq!((removed.state, removed.code), (State::Succeeded, "removed"), "{removed:?}");
+        assert!(removed.text.contains("has not ended"), "{}", removed.text);
+        let again = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((again.report.state, again.report.code), (State::Succeeded, "started"), "{again:?}");
+        assert!(again.left_over.as_deref().is_some_and(|left| left.contains("has not ended")), "the client that is still there was not named: {again:?}");
+        assert_eq!(w.list.launched().len(), 2);
+
+        // Closing a view that is no longer the task's own changes nothing.
+        assert!(matches!(area.view_close(task, opened.view + 7).await, Ok(false) | Err(_)));
+        let left = area.end(soon()).await.expect("the area ends");
+        assert!(left.iter().any(|note| note.contains(&format!("run {}", opened.run))), "the client that was left running was not named: {left:?}");
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(pid > 1);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     }
 }

@@ -5465,6 +5465,15 @@ mod tests {
         assert_eq!(w.runner.end_last_view(w.task).await.unwrap(), None);
         assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
         assert_eq!(views.asked()[3..], ["see out 1 1", "give up 1 1"]);
+
+        // A second run, removed with its client still there: it is that run's view, the last one's.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[1], Shown::Working);
+        *views.seen.lock().unwrap() = Seen::StillRuns;
+        assert!(w.open(w.task).await.0.is_ok());
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert!(w.runner.end_last_view(w.task).await.unwrap().is_some());
+        assert_eq!(views.asked()[5..], ["see out 1 2", "see out 1 2"], "the view of an earlier run was taken for the last one's");
     }
 
     /// The reviewer's condition on finding 4ad4b7fa. A client that was asked
