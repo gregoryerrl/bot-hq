@@ -183,6 +183,8 @@ impl FollowUps {
     /// settled: its command may still be on its way. A message would set the
     /// session to work that a late removal takes away; and a later message
     /// would reach the session before the one an unsettled wake carries.
+    /// A wake whose message is accepted has arrived, whatever its record
+    /// says, and keeps nothing back.
     /// (A wake's own claim does not ask this here: whoever wakes has asked
     /// it, leaving out the operation the wake is part of.) All of it is read
     /// by the statement itself.
@@ -196,7 +198,9 @@ impl FollowUps {
                            WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0
                              AND (?1 != 'turn_end' OR NOT EXISTS (
                                     SELECT 1 FROM ops o
-                                     WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')))
+                                     WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')
+                                       AND NOT (o.kind = 'resume' AND EXISTS (
+                                                  SELECT 1 FROM follow_ups a WHERE a.state = 'accepted' AND a.tag = json_extract(o.payload, '$.tag')))))
                            ORDER BY f.id LIMIT 1)
                 AND state = 'queued'
           RETURNING tag, text, from_actor, offers",

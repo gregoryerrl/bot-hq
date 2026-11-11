@@ -975,11 +975,26 @@ impl Runner {
     /// A wake's own answer does not say what became of it. If its message
     /// has been accepted from the session's record meanwhile, that has
     /// settled it, and it stays settled.
+    ///
+    /// One statement, so that nothing comes between the looking and the
+    /// writing: "not known" is written only while the wake's message is not
+    /// accepted. An acceptance that was written before it stands; one that
+    /// is written after it settles the wake itself ([`FollowUps::accept`]).
     async fn wake_not_known(&self, op: i64, run: i64, text: String) -> Result<Report> {
-        if self.wake_arrived(op).await? {
-            return self.finish(op, Some(run), State::Succeeded, "woke", "its message is in the session's own record").await;
+        let written = sqlx::query(
+            "UPDATE ops SET state = 'unknown', outcome = ?, finished_at = ?, run_id = COALESCE(?, run_id)
+              WHERE id = ? AND NOT EXISTS (SELECT 1 FROM follow_ups a WHERE a.state = 'accepted' AND a.tag = json_extract(ops.payload, '$.tag'))",
+        )
+        .bind(format!("outcome_unknown: {text}"))
+        .bind(now())
+        .bind(run)
+        .bind(op)
+        .execute(self.db.pool())
+        .await?;
+        if written.rows_affected() == 1 {
+            return Ok(Report { op: Some(op), run: Some(run), state: State::Unknown, code: "outcome_unknown", text });
         }
-        self.finish(op, Some(run), State::Unknown, "outcome_unknown", text).await
+        self.finish(op, Some(run), State::Succeeded, "woke", "its message is in the session's own record").await
     }
 
     /// The session was alive after all, and Claude Code started a copy of it
@@ -1358,12 +1373,9 @@ impl Runner {
                 }
                 ("resume", Some(run)) => {
                     // That the session is alive now would not say that this wake arrived.
-                    if self.wake_arrived(op).await? {
-                        self.finish(op, Some(run.id), State::Succeeded, "woke", "its message is in the session's own record").await?
-                    } else {
-                        let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
-                        self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await?
-                    }
+                    // Its message in the session's record does: see `wake_not_known`.
+                    let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
+                    self.wake_not_known(op, run.id, text.to_string()).await?
                 }
                 (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
             };
@@ -3155,6 +3167,20 @@ mod tests {
         assert_eq!((w.states().await, w.ops().await[1].clone()), (vec!["accepted 1".to_string()], "resume user succeeded woke".to_string()));
         w.queue.enqueue(1, "And the changelog.", Sender::User).await.unwrap();
         assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_some(), "a wake that had arrived kept the next message from the turn's end");
+        // Finding fd98cabb: an acceptance is not written over. Should "not known" ever stand on a wake
+        // whose message is accepted, the next message is not kept from a turn's end by it,
+        sqlx::query("UPDATE ops SET state = 'unknown' WHERE kind = 'resume'").execute(w.db.pool()).await.unwrap();
+        w.queue.enqueue(1, "And the licence.", Sender::User).await.unwrap();
+        assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_some(), "a wake whose message is accepted kept the next message back");
+        // writing "not known" for that wake changes nothing: its message is accepted,
+        let wake: i64 = w.one("SELECT id FROM ops WHERE kind = 'resume'").await;
+        sqlx::query("UPDATE ops SET state = 'succeeded' WHERE kind = 'resume'").execute(w.db.pool()).await.unwrap();
+        let report = w.runner.wake_not_known(wake, 1, "a late answer that says nothing".to_string()).await.unwrap();
+        assert_eq!((word(&report), w.ops().await[1].clone()), ((State::Succeeded, "woke"), "resume user succeeded woke".to_string()), "an accepted wake was written down as not known");
+        // and a look puts such a record right.
+        sqlx::query("UPDATE ops SET state = 'unknown' WHERE kind = 'resume'").execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.runner.reconcile().await.unwrap().iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "woke")]);
+        assert_eq!(w.ops().await[1], "resume user succeeded woke");
 
         // No restart and no second look: whoever asked went away, the wake is still written down as under
         // way, and that holds the session back just the same.
