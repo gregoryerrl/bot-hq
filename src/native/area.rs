@@ -1004,28 +1004,38 @@ mod tests {
 
     /// Whoever asks is passed on with the asking: what is the user's alone
     /// is refused for the Driver, by the runner. And whoever shows the
-    /// project is told that something has changed.
+    /// project is told that something may have changed: once for each thing
+    /// that was asked, whatever became of it. With the watcher stopped, so
+    /// that every notice here is the area's own.
     #[tokio::test]
     async fn what_is_asked_of_a_task_is_asked_in_the_askers_name() {
         let w = World::new();
         let (area, task) = w.with_a_task().await;
         area.mark(task, "agreed", Actor::User).await.unwrap();
         assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
         let mut changes = area.changes();
 
         assert!(area.hold(task, true, Actor::Driver).await.is_err(), "the Driver put a task on hold");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the hold that was refused");
         area.hold(task, true, Actor::User).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks WHERE id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap(), 1);
-        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told of the hold");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the hold");
 
         let (tag, report) = area.follow_up(task, "Use tabs.", Actor::Driver).await.unwrap();
         assert!(tag.starts_with("fu-") && report.code == "held", "{tag} {report:?}");
         assert_eq!(sqlx::query_scalar::<_, String>("SELECT from_actor FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(area.db.pool()).await.unwrap(), "driver");
-        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told of the message");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the message");
 
-        for refused in [area.stop(task, Actor::Driver).await.unwrap(), area.remove(task, Actor::Driver, None).await.unwrap(), area.deliver_now(task, Actor::Driver).await.unwrap(), area.release(task, Actor::Driver).await.unwrap()] {
-            assert_eq!((refused.state, refused.code), (State::Failed, "users_only"), "{refused:?}");
-        }
+        let refused = area.stop(task, Actor::Driver).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a stop in the Driver's name: {refused:?}");
+        let refused = area.remove(task, Actor::Driver, None).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a removal in the Driver's name: {refused:?}");
+        let refused = area.deliver_now(task, Actor::Driver).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a deliver-now in the Driver's name: {refused:?}");
+        let refused = area.release(task, Actor::Driver).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a giving up in the Driver's name: {refused:?}");
         // The user's own word is the runner's to carry out: here, there is nothing unsettled to give up.
         assert_eq!(area.release(task, Actor::User).await.unwrap().code, "nothing_to_release");
 
@@ -1078,7 +1088,12 @@ mod tests {
         let (area, task) = w.with_a_task().await;
         area.mark(task, "agreed", Actor::User).await.unwrap();
         assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        // With the watcher stopped, every notice from here on is the area's own.
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
         let opened = area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told that the task's view was opened");
         let pid_file = native_dir(&w.local()).join("checkouts/pid");
         eventually("the client is there", || pid_file.is_file()).await;
         // Closing it is asked of the views: another view's number changes nothing, and its own
@@ -1086,10 +1101,12 @@ mod tests {
         assert_eq!(area.view_close(task, opened.view + 7).await.ok(), Some(false));
         let not_closed = area.view_close(task, opened.view).await.expect_err("a view whose client had not ended was called closed");
         assert!(format!("{not_closed:#}").contains("has not ended"), "{not_closed:#}");
+        assert_eq!(said(&mut changes), [pilot.clone(), pilot.clone()], "each asking to close a view is said once");
 
         let removed = area.remove(task, Actor::User, None).await.unwrap();
         assert_eq!((removed.state, removed.code), (State::Succeeded, "removed"), "{removed:?}");
         assert!(removed.text.contains("has not ended"), "{}", removed.text);
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the removal");
         let again = area.start(task, Actor::User).await.unwrap();
         assert_eq!((again.report.state, again.report.code), (State::Succeeded, "started"), "{again:?}");
         assert!(again.left_over.as_deref().is_some_and(|left| left.contains("has not ended")), "the client that is still there was not named: {again:?}");
