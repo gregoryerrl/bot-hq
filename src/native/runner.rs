@@ -65,6 +65,16 @@
 //! been attached to by its user, and a row that is missing does not say
 //! that the command can no longer arrive.
 //!
+//! **A stop or a removal that was begun and is not settled keeps messages
+//! from the session.** Its command may still be on its way too. Until it is
+//! settled nothing is sent to the session by itself: it is not woken, and a
+//! turn of it that ends is given no waiting message (the claim's own
+//! statement sees to that). A removal that arrived late would otherwise take
+//! the work of a session that had just been set going. The same holds for a
+//! "deliver now" that was cut short while it was stopping the session. Such
+//! an operation is settled by its own answer, a refusal included, or by the
+//! user's word.
+//!
 //! **The list is given a moment to catch up.** After a start, or a wake
 //! that was run, a list that shows the session with no process is not
 //! believed until the list has shown it alive, or a set time has passed
@@ -377,6 +387,33 @@ impl Runner {
             }
         }
         Ok(unsettled)
+    }
+
+    /// A stop, a removal or a "deliver now" of the run's session that was
+    /// begun and is not settled, other than `within` (the caller's own
+    /// operation): which of the three. Its command may still be on its way.
+    /// Until it is settled nothing is sent to the session by itself: it is
+    /// not woken, and [`FollowUps::claim`] gives a turn's end no message. A
+    /// removal that arrived late would take the work of a session that had
+    /// been set going meanwhile. It is settled by its own answer (a refusal
+    /// included), or by the user's word ([`Self::release`]).
+    async fn lifecycle_unsettled(&self, run: i64, within: Option<i64>) -> Result<Option<&'static str>> {
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM ops WHERE run_id = ?1 AND kind IN ('stop', 'remove', 'deliver_now') AND state IN ('running', 'unknown') AND (?2 IS NULL OR id != ?2) ORDER BY id LIMIT 1",
+        )
+        .bind(run)
+        .bind(within)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(kind.map(|kind| match kind.as_str() {
+            "remove" => "a removal",
+            "stop" => "a stop",
+            _ => "a \"deliver now\"",
+        }))
+    }
+
+    fn not_settled(what: &str) -> String {
+        format!("{what} of this session was begun and is not settled: it may still be on its way. Nothing is sent to the session until it is settled, or until you give it up")
     }
 
     /// Whether the run's session was set going so recently, and has not been
@@ -740,7 +777,7 @@ impl Runner {
         let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
         let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
         let tag = self.follow_ups.enqueue(run.id, text, from.sender()).await?;
-        Ok((tag, self.pump_one(task_id).await?))
+        Ok((tag, self.pump_one(task_id, None).await?))
     }
 
     /// Wake the task's session with its oldest waiting message, if it has one
@@ -748,10 +785,11 @@ impl Runner {
     /// is seen to have stopped.
     pub async fn pump(&self, task_id: i64) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
-        self.pump_one(task_id).await
+        self.pump_one(task_id, None).await
     }
 
-    async fn pump_one(&self, task_id: i64) -> Result<Report> {
+    /// `within` is the operation this wake is a part of, if it is one ("deliver now").
+    async fn pump_one(&self, task_id: i64, within: Option<i64>) -> Result<Report> {
         let task = self.task(task_id).await?;
         let Some(run) = self.live_run(task_id).await? else {
             return Ok(Report::nothing("no_session", "the task has no run"));
@@ -762,6 +800,9 @@ impl Runner {
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
             return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+        }
+        if let Some(what) = self.lifecycle_unsettled(run.id, within).await? {
+            return Ok(Report::nothing("operation_unsettled", Self::not_settled(what)));
         }
         if task.hold {
             return Ok(Report::nothing("held", "the task is on hold"));
@@ -998,6 +1039,16 @@ impl Runner {
         if waiting == 0 {
             return self.finish(op, Some(run.id), State::Failed, "nothing_waiting", "no message is waiting to be delivered").await;
         }
+        // Not while something else that was begun for the session is not
+        // settled: asked before the session is stopped, not only before it
+        // is woken.
+        if let Some(what) = self.lifecycle_unsettled(run.id, Some(op)).await? {
+            return self.finish(op, Some(run.id), State::Failed, "operation_unsettled", Self::not_settled(what)).await;
+        }
+        if self.wake_unsettled(run.id).await? {
+            let text = "an earlier wake of this session was begun and is not settled: it may still be on its way";
+            return self.finish(op, Some(run.id), State::Failed, "wake_unsettled", text).await;
+        }
         let listed = self.listed().await;
         match registry::sight(listed.as_ref(), &session) {
             Sight::NoProcess => {}
@@ -1016,7 +1067,7 @@ impl Runner {
             Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
             Sight::Unknown => return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await,
         }
-        let woke = self.pump_one(task_id).await?;
+        let woke = self.pump_one(task_id, Some(op)).await?;
         self.finish(op, Some(run.id), if woke.state == State::Nothing { State::Failed } else { woke.state }, woke.code, woke.text).await
     }
 
@@ -1123,7 +1174,7 @@ impl Runner {
             return self.finish(op, None, State::Failed, "nothing_to_release", "the task has no start or wake that is unsettled").await;
         };
         if run.session.is_some() {
-            return self.release_wake(op, &run).await;
+            return self.release_unsettled(op, &run).await;
         }
         let Some(listed) = self.listed().await.filter(|listed| listed.unreadable() == 0) else {
             let text = "Claude Code's list of sessions cannot be read whole, so whether the run's session is there cannot be told";
@@ -1143,18 +1194,21 @@ impl Runner {
         self.finish(op, Some(run.id), State::Succeeded, "released", format!("the run {} was given up; the task can be started again", run.name)).await
     }
 
-    /// The wake half of [`Self::release`]. The user's word needs nothing from
-    /// the list: whether the session is running now says nothing about a
-    /// command that may still be on its way.
-    async fn release_wake(&self, op: i64, run: &Run) -> Result<Report> {
-        if !self.wake_unsettled(run.id).await? {
-            return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the task has no start or wake that is unsettled").await;
+    /// The half of [`Self::release`] for a run that has its session: every
+    /// wake, stop, removal and "deliver now" of it that was begun and is not
+    /// settled is given up. The user's word needs nothing from the list:
+    /// whether the session is running now says nothing about a command that
+    /// may still be on its way.
+    async fn release_unsettled(&self, op: i64, run: &Run) -> Result<Report> {
+        let a_wake = self.wake_unsettled(run.id).await?;
+        if !a_wake && self.lifecycle_unsettled(run.id, None).await?.is_none() {
+            return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the task has nothing that was begun and is not settled").await;
         }
-        // One change: the wakes are given up and what each of them carried
-        // becomes the user's to decide, or neither.
+        // One change: they are given up and what each wake among them
+        // carried becomes the user's to decide, or neither.
         let mut giving_up = self.db.pool().begin().await?;
         let given_up = sqlx::query(
-            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown') RETURNING payload",
+            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind IN ('resume', 'stop', 'remove', 'deliver_now') AND state IN ('running', 'unknown') RETURNING payload",
         )
         .bind(now())
         .bind(run.id)
@@ -1168,7 +1222,8 @@ impl Runner {
             }
         }
         giving_up.commit().await?;
-        let text = "the wake was given up, and what becomes of its message is yours to decide. If that wake arrives after all, the session runs with it all the same";
+        let text = "what was begun for this session and not settled was given up. What becomes of a message a wake carried is yours to decide. \
+                    If a command that was given up arrives after all, it still does what it was sent to do";
         self.finish(op, Some(run.id), State::Succeeded, "released", text).await
     }
 
@@ -1323,6 +1378,10 @@ mod tests {
     enum Remove {
         Removes,
         Refuses(&'static str),
+        /// The command does not answer while anybody waits for it, and goes
+        /// on by itself: it removes the session when the test says so
+        /// (`Fake::removal_arrives`).
+        IsStillOnItsWayWhenItsCallerGoesAway,
     }
 
     /// How the stand-in's list shows a session.
@@ -1373,6 +1432,8 @@ mod tests {
         held_at_stop: Kept<Vec<Vec<i64>>>,
         /// Wakes that are still on their way: the session and its prompt.
         on_its_way: Kept<Vec<(String, String)>>,
+        /// Removals that are still on their way: the short id each was given.
+        removals_on_their_way: Kept<Vec<String>>,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -1410,6 +1471,7 @@ mod tests {
                 list_after_wake: Default::default(),
                 held_at_stop: Default::default(),
                 on_its_way: Default::default(),
+                removals_on_their_way: Default::default(),
             }
         }
 
@@ -1465,6 +1527,12 @@ mod tests {
                 let at = self.cwd_of(&session);
                 self.show(&session, None, Shown::Working, &at);
             }
+        }
+
+        /// The removals that were still on their way arrive: each session goes from the list.
+        fn removal_arrives(&self) {
+            let arriving: Vec<String> = self.removals_on_their_way.lock().unwrap().drain(..).collect();
+            self.rows.lock().unwrap().retain(|row| !arriving.iter().any(|short_id| row["id"] == short_id.as_str()));
         }
 
         fn cwd_of(&self, session: &str) -> PathBuf {
@@ -1618,12 +1686,17 @@ mod tests {
         fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("remove {short_id} {}", discard.unwrap_or("-")), false).await;
-                match self.removes.lock().unwrap().pop_front().unwrap_or(Remove::Removes) {
+                let how = self.removes.lock().unwrap().pop_front().unwrap_or(Remove::Removes);
+                match how {
                     Remove::Removes => {
                         self.rows.lock().unwrap().retain(|row| row["id"] != short_id);
                         ok(format!("removed {short_id}\n"))
                     }
                     Remove::Refuses(why) => failed(why),
+                    Remove::IsStillOnItsWayWhenItsCallerGoesAway => {
+                        self.removals_on_their_way.lock().unwrap().push(short_id.to_string());
+                        std::future::pending::<CliReply>().await
+                    }
                 }
             })
         }
@@ -2869,6 +2942,10 @@ mod tests {
         let looked = again.reconcile().await.unwrap();
         assert_eq!(looked.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")], "a wake was settled because its session was alive");
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "waits_for_the_turn_end"));
+        // "Deliver now" does not stop the running session for a wake that cannot be made.
+        let report = again.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "wake_unsettled"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session was stopped for a delivery that could not be made");
         // Their turn ends and the session stops. The first wake is still on its way: nothing has changed for it.
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         let report = again.pump(w.task).await.unwrap();
@@ -2963,6 +3040,100 @@ mod tests {
         w.queue.enqueue(1, "And the changelog.", Sender::User).await.unwrap();
         let report = w.runner.pump(w.task).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "a wake still written down as under way did not hold the session back: {report:?}");
+    }
+
+    /// Finding 93cb5521: a stop or a removal that was begun and is not
+    /// settled may still be on its way. Until it is settled nothing is sent
+    /// to the session by itself: it is not woken, and a turn of it that ends
+    /// is given no waiting message. A removal that arrives late would
+    /// otherwise take the work of a session that had just been set going.
+    #[tokio::test]
+    async fn a_stop_or_a_removal_that_is_not_settled_keeps_messages_from_the_session() {
+        // A removal was asked for, and whoever asked went away before Claude Code answered. The command
+        // goes on by itself. The app has come back and looked again. A message for the session does not wake it,
+        let (w, again) = a_removal_cut_short().await;
+        let (_, report) = again.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "a session whose removal may still be on its way was woken: {report:?}");
+        // a turn of it that ends is given nothing,
+        assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none(), "a message was given to a session whose removal may still be on its way");
+        // and "deliver now" neither stops it nor wakes it.
+        let report = again.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "operation_unsettled"), "{report:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![format!("remove {} -", short(SESSIONS[0]))], vec!["queued 0".to_string()]), "something was sent to the session");
+        // Nor when the session is running meanwhile: it is not stopped for a delivery that cannot be made.
+        w.show(SESSIONS[0], Shown::Working);
+        let report = again.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "operation_unsettled"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "a session was stopped for a delivery that could not be made");
+        // The removal arrives: the session is gone, and asking for it again ends the run.
+        w.fake.removal_arrives();
+        assert_eq!(word(&again.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+
+        // The same removal, and nothing is ever seen of it. Only you can say that it did not happen;
+        // then the message wakes the session.
+        let (w, again) = a_removal_cut_short().await;
+        let (_, report) = again.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
+        assert_eq!(word(&again.release(w.task, Actor::Driver).await.unwrap()), (State::Failed, "users_only"));
+        let report = again.release(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "released"), "{report:?}");
+        assert_eq!(w.ops().await[1], "remove user failed released");
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // A removal that Claude Code refuses is settled by that answer: nothing is held back.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.removes.lock().unwrap().push_back(Remove::Refuses("a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n"));
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "refused_by_claude"));
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "a removal that was refused held the session back: {report:?}");
+
+        // "Deliver now", cut short while it was stopping the session: its stop may still be on its way.
+        let w = started().await;
+        w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
+        *w.fake.stop_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.deliver_now(w.task, Actor::User)).await;
+        assert!(cut.is_err(), "the stop answered");
+        *w.fake.stop_gate.lock().unwrap() = None;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "a session was woken while a stop of it may still be on its way: {report:?}");
+        assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none());
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // A stop you asked for, cut short. The task is on hold already; taking the hold off sends nothing
+        // while that stop is not settled.
+        let w = started().await;
+        w.queue.enqueue(1, "Read this when you are back.", Sender::User).await.unwrap();
+        *w.fake.stop_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.stop(w.task, Actor::User)).await;
+        assert!(cut.is_err(), "the stop answered");
+        *w.fake.stop_gate.lock().unwrap() = None;
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none(), "a turn's end was given a message while a stop of the session may still be on its way");
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
+    /// A session with no process; its removal was asked for, and whoever
+    /// asked went away before Claude Code answered; the app came back (a new
+    /// runner that has looked again).
+    async fn a_removal_cut_short() -> (World, Runner) {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.removes.lock().unwrap().push_back(Remove::IsStillOnItsWayWhenItsCallerGoesAway);
+        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.remove(w.task, Actor::User, None)).await;
+        assert!(cut.is_err(), "the removal answered");
+        let again = w.restarted(Duration::ZERO);
+        let settled = again.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        (w, again)
     }
 
     /// A session stopped in the checkout itself; a wake of it was made, and

@@ -177,8 +177,13 @@ impl FollowUps {
 
     /// Take the run's oldest waiting message for `route`. One statement: of
     /// two routes asking at once, one gets it, and nothing is taken while the
-    /// task is on hold or its session is open in a task view. Both are read
-    /// by the statement itself.
+    /// task is on hold or its session is open in a task view. Nor is
+    /// anything taken at a turn's end while a stop, a removal or a "deliver
+    /// now" of the session is under way or was begun and not settled: its
+    /// command may still be on its way, and a message would set the session
+    /// to work that a late removal takes away. (A wake's own claim does not
+    /// ask this here: whoever wakes has asked it, leaving out the operation
+    /// the wake is part of.) All of it is read by the statement itself.
     pub async fn claim(&self, run_id: i64, route: Route) -> Result<Option<Claimed>> {
         let row = sqlx::query(
             "UPDATE follow_ups
@@ -187,6 +192,9 @@ impl FollowUps {
                             JOIN runs r ON r.id = f.run_id
                             JOIN tasks t ON t.id = r.task_id
                            WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0
+                             AND (?1 != 'turn_end' OR NOT EXISTS (
+                                    SELECT 1 FROM ops o
+                                     WHERE o.run_id = r.id AND o.kind IN ('stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')))
                            ORDER BY f.id LIMIT 1)
                 AND state = 'queued'
           RETURNING tag, text, from_actor, offers",
