@@ -749,8 +749,17 @@ impl Runner {
         Ok(open > 0)
     }
 
+    /// The run is over. Written as one change with what that means for its
+    /// messages ([`FollowUps::run_ended_within`]): the watcher reads no
+    /// record of a run that is over, so a message that had left for it
+    /// would be looked for by nobody, and count as on its way for good.
+    /// Asked only where the end is beyond doubt: never for a removal that
+    /// was refused, or whose answer is not known.
     async fn end_run(&self, run: i64) -> Result<()> {
-        sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(now()).bind(run).execute(self.db.pool()).await?;
+        let mut ending = self.db.pool().begin().await?;
+        sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(now()).bind(run).execute(&mut *ending).await?;
+        FollowUps::run_ended_within(&mut ending, run).await?;
+        ending.commit().await?;
         Ok(())
     }
 
@@ -5076,6 +5085,61 @@ mod tests {
         assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 1").await, None);
         // A run that is not there is an error, not a silent nothing.
         assert!(w.runner.close_view(99, || async { Some(true) }, || async {}).await.is_err());
+    }
+
+    /// Advisory e1a8eeef. A message that has left for a session, and is not
+    /// yet known to have arrived, is looked for in that session's record
+    /// for as long as its run lives. When the run is over nobody looks any
+    /// more: so at a run's end that is beyond doubt, such a message is
+    /// written down as uncertain, in the same change as the end itself. One
+    /// that was accepted stays accepted, and one that never left stays
+    /// where it was.
+    #[tokio::test]
+    async fn a_run_that_ends_makes_its_messages_that_had_left_uncertain() {
+        let states = |w: &World| {
+            let db = w.db.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT state FROM follow_ups ORDER BY id").fetch_all(db.pool()).await.unwrap() }
+        };
+        let with_three = || async {
+            let w = started().await;
+            // One arrived, one has left and is not confirmed, one still waits.
+            let arrived = w.queue.enqueue(1, "First.", Sender::User).await.unwrap();
+            assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_some());
+            assert!(w.queue.accept(&arrived).await.unwrap());
+            w.queue.enqueue(1, "Second.", Sender::User).await.unwrap();
+            assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_some());
+            w.queue.enqueue(1, "Third.", Sender::User).await.unwrap();
+            w
+        };
+        let w = with_three().await;
+        assert_eq!(states(&w).await, ["accepted", "claimed", "queued"]);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await.is_some());
+        assert_eq!(states(&w).await, ["accepted", "uncertain", "queued"], "a message that had left for a run that is over is still looked for by nobody");
+
+        // The session is no longer listed: the run is over in the same way.
+        let w = with_three().await;
+        w.show(SESSIONS[0], Shown::Absent);
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
+        assert_eq!(states(&w).await, ["accepted", "uncertain", "queued"]);
+
+        // A removal that was refused, or whose answer is not known, ends no run.
+        for how in [Remove::Refuses("kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n"), Remove::IsLost] {
+            let w = with_three().await;
+            w.fake.removes.lock().unwrap().push_back(how);
+            let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+            assert_ne!(report.state, State::Succeeded, "{report:?}");
+            assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await, None);
+            assert_eq!(states(&w).await, ["accepted", "claimed", "queued"], "{report:?}");
+        }
+
+        // The end and what it means for the messages are one change: if the second cannot be
+        // written, the run is not written down as over.
+        let w = with_three().await;
+        sqlx::query("CREATE TRIGGER no_doubt BEFORE UPDATE OF state ON follow_ups WHEN NEW.state = 'uncertain' BEGIN SELECT RAISE(ABORT, 'it could not be written'); END").execute(w.db.pool()).await.unwrap();
+        assert!(w.runner.remove(w.task, Actor::User, None).await.is_err(), "a run's end that could not be written whole was taken as written");
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await, None, "a run was written down as over, and its messages left as they were");
+        assert_eq!(states(&w).await, ["accepted", "claimed", "queued"]);
     }
 
     /// "Deliver now" stops the session and wakes it with the waiting message.

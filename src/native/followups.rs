@@ -299,6 +299,17 @@ impl FollowUps {
         Ok(done.rows_affected() == 1)
     }
 
+    /// The run is over, beyond doubt: every message of it that has left and
+    /// is not known to have arrived becomes uncertain. Nobody reads the
+    /// record of a run that is over, so no receipt would ever settle it.
+    /// One that was accepted stays accepted; one that never left stays as
+    /// it is. A part of the change that writes the run's end: its caller
+    /// commits both, or neither.
+    pub async fn run_ended_within(within: &mut sqlx::SqliteConnection, run_id: i64) -> Result<u64> {
+        let done = sqlx::query("UPDATE follow_ups SET state = 'uncertain' WHERE run_id = ? AND state = 'claimed'").bind(run_id).execute(within).await?;
+        Ok(done.rows_affected())
+    }
+
     /// The user drops a message that is waiting or uncertain. One that is
     /// claimed has left and cannot be called back.
     pub async fn cancel(&self, tag: &str) -> Result<bool> {
