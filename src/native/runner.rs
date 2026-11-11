@@ -61,7 +61,9 @@
 //! the project, also after a restart of the app. Only what belongs to that
 //! wake settles it: its own answer, its message in the session's own
 //! record, or the user's word ([`Runner::release`]). Time does not, and
-//! neither does a session that is alive: its user may have attached to it.
+//! neither does anything the list shows: a session that is alive may have
+//! been attached to by its user, and a row that is missing does not say
+//! that the command can no longer arrive.
 //!
 //! **The list is given a moment to catch up.** After a start, or a wake
 //! that was run, a list that shows the session with no process is not
@@ -359,7 +361,7 @@ impl Runner {
 
     /// Whether a wake of the run's session was begun and has not been
     /// settled. Its command may still be on its way, whatever the list shows
-    /// meanwhile (no process, or alive) and however long ago
+    /// meanwhile (no process, alive, or no row at all) and however long ago
     /// it was begun: neither time nor the list settles anything here. What
     /// does is what belongs to that wake: its own answer (when it is still
     /// awaited), its message in the session's own record (settled here), or
@@ -478,10 +480,10 @@ impl Runner {
     /// What else of the project holds a place right now, as the list shows
     /// it: how many sessions other than `except`'s are running, and the
     /// task, if any, whose session is in the checkout itself. A session
-    /// with no process, or gone, holds no place; but one that was set going
-    /// a moment ago holds its place although the list shows no process yet.
-    /// One whose state or place cannot be told counts as running, and as in
-    /// the checkout.
+    /// with no process, or gone from the list, holds no place; but one with
+    /// a wake that is not settled, or one that was set going a moment ago,
+    /// holds its place whatever the list shows. One whose state or place
+    /// cannot be told counts as running, and as in the checkout.
     async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
         let mut others = Others { running: 0, in_checkout: None };
         for other in self.live_runs_in(name).await? {
@@ -492,9 +494,11 @@ impl Runner {
             if sight.is_alive() {
                 self.caught_up(&other).await?;
             }
+            // No process, or no row at all: no place is held, unless something may still set the
+            // session going. A wake that is not settled may still arrive; a missing row does not
+            // say it cannot. And a start or a wake that answered a moment ago may not show yet.
             let holds_no_place = match sight {
-                Sight::Gone => true,
-                Sight::NoProcess => !(self.going(&other).await? != Going::No || self.wake_unsettled(other.id).await?),
+                Sight::Gone | Sight::NoProcess => !(self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No),
                 _ => false,
             };
             if holds_no_place {
@@ -2814,9 +2818,9 @@ mod tests {
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "just_set_going"), "a time ahead of the clock was taken for long ago");
     }
 
-    /// Findings 4b13119a, c7d0f18d: a wake that was begun and has
+    /// Findings 4b13119a, c7d0f18d, 84942cb1: a wake that was begun and has
     /// not been settled may still be on its way, whatever the list shows
-    /// meanwhile (no process, or alive) and however long ago
+    /// meanwhile (no process, alive, or no row at all) and however long ago
     /// it was. Until it is settled the session is not woken again and keeps
     /// its place; a restart of the app changes nothing about that. Only what
     /// belongs to that wake settles it: its own answer, its message in the
@@ -2874,6 +2878,18 @@ mod tests {
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
         assert_eq!(w.fake.taken.lock().unwrap().len(), 2);
+
+        // Finding 84942cb1: the same wake, and the session's row is gone from the list meanwhile. A row
+        // that is missing does not say that the command can no longer arrive: the session's place is kept.
+        let (w, again) = a_wake_cut_short().await;
+        let second = w.new_task(2, "agreed").await;
+        w.show(SESSIONS[0], Shown::Absent);
+        let other = again.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a wake may still arrive, its session's row being gone: {other:?}");
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let other = again.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "at_capacity"), "a session whose wake may still arrive was not counted, its row being gone: {other:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("launch")));
 
         // The same wake, never seen running: but the session's own record shows its message (whoever
         // reads that record has accepted it). The wake arrived, the session did its turn and stopped.
