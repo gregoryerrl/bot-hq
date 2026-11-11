@@ -56,7 +56,7 @@ use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, Registry, Sight};
-use crate::native::runner::{list_caught_up, same_place};
+use crate::native::runner::{list_caught_up, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{self, Facts, Follow, InWhole, Look, Question, LOOK_BYTES};
 
 /// Something a look found changed.
@@ -79,6 +79,16 @@ pub enum What {
     /// A message that had left for its session: `accepted`, its record is
     /// there; or `uncertain`, it was not there in time.
     Message { tag: String, state: &'static str },
+    /// Why its waiting message has not gone (`runs.waits_because`).
+    Waits,
+    /// A wake of its session with a waiting message was tried: the runner's
+    /// word for how it ended.
+    Wake(&'static str),
+    /// Its start, which was not settled, found its session.
+    Start(&'static str),
+    /// A session that is not the run's own is listed under the run's name.
+    /// It is written down (`copies`), and never taken as the run's.
+    Stray { session: String },
 }
 
 /// How long the watcher waits, and how much it reads at once.
@@ -92,12 +102,68 @@ pub struct Pace {
     pub doubt: Duration,
     /// How much of a session's record one look reads at most.
     pub look_bytes: u64,
+    /// How long until the runner is asked again for something it could not
+    /// do, when nothing about the run has changed: wake a session whose
+    /// wake was held back by what other runs do, or look for a start's
+    /// session.
+    pub retry: Duration,
+    /// How long after the last run ended the list is still read: a start
+    /// that was given up may show its session after all.
+    pub after_end: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { doubt: Duration::from_secs(60), look_bytes: LOOK_BYTES }
+        Self { doubt: Duration::from_secs(60), look_bytes: LOOK_BYTES, retry: Duration::from_secs(15), after_end: Duration::from_secs(600) }
     }
+}
+
+/// What a look found to do. [`Watcher::act`] does it.
+#[derive(Debug, Default)]
+pub struct ToDo {
+    asks: Vec<Ask>,
+}
+
+impl ToDo {
+    pub fn is_empty(&self) -> bool {
+        self.asks.is_empty()
+    }
+}
+
+/// Something to ask the runner for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    /// Send a run's waiting message on, if it can go now.
+    Pump,
+    /// Look again for the session of a start that is not settled.
+    Start,
+}
+
+#[derive(Debug)]
+struct Ask {
+    kind: Kind,
+    project: String,
+    task: i64,
+    run: i64,
+    /// How things stood for the run when this was found to do.
+    was: String,
+    /// The word stored for why the run's message waits, before this.
+    said: Option<String>,
+}
+
+/// The last time the runner was asked something for a run.
+struct Tried {
+    was: String,
+    at: Instant,
+    code: &'static str,
+}
+
+/// Whether what the runner said last can change only with something a look
+/// sees of the run itself: its session's state, a hold, a view, or an
+/// operation of its own. Anything else may change by what other runs do, or
+/// with time, and is asked again after [`Pace::retry`].
+fn only_the_run_changes(code: &str) -> bool {
+    matches!(code, "waits_for_the_turn_end" | "held" | "open_in_a_view" | "operation_unsettled" | "wake_unsettled" | "session_gone")
 }
 
 /// A run as a look reads it, before it reads the list.
@@ -175,6 +241,7 @@ struct Seen<'a> {
 pub struct Watcher {
     db: NativeDb,
     claude: Arc<dyn ClaudeCli>,
+    runner: Arc<Runner>,
     follow_ups: FollowUps,
     /// Where Claude Code keeps sessions' records.
     projects_dir: PathBuf,
@@ -182,6 +249,10 @@ pub struct Watcher {
     changes: broadcast::Sender<Change>,
     /// Held for the whole of a look: looks do not overlap.
     kept: tokio::sync::Mutex<Kept>,
+    /// What the runner was last asked for each run. Its own lock, held for a
+    /// moment only: it is written by [`Watcher::act`], which a look does not
+    /// wait for.
+    tried: std::sync::Mutex<HashMap<(Kind, i64), Tried>>,
 }
 
 /// The runs whose turn ends were heard since the last look.
@@ -208,10 +279,10 @@ fn asking(question: &Question) -> String {
 impl Watcher {
     /// `projects_dir` is where Claude Code keeps sessions' records
     /// ([`transcript::projects_dir`]).
-    pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
+    pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
-        Self { db, claude, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept) }
+        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default() }
     }
 
     pub fn with_pace(mut self, pace: Pace) -> Self {
@@ -224,14 +295,23 @@ impl Watcher {
         self.changes.subscribe()
     }
 
-    /// One look: what the list and the records show of every run that has
-    /// not ended, written down where it differs from what was last seen.
+    /// A look, and then what it found to do, done before this returns.
     /// Returns what changed.
     pub async fn tick(&self) -> Result<Vec<Change>> {
+        let (mut changes, to_do) = self.look().await?;
+        changes.extend(self.act(to_do).await);
+        Ok(changes)
+    }
+
+    /// One look: what the list and the records show of every run that has
+    /// not ended, written down where it differs from what was last seen.
+    /// Returns what changed, and what there is to do about it. A look asks
+    /// nothing of the runner, and so waits for nothing the runner does.
+    pub async fn look(&self) -> Result<(Vec<Change>, ToDo)> {
         let mut kept = self.kept.lock().await;
         let kept = &mut *kept;
         kept.looks += 1;
-        let mut changes = Vec::new();
+        let (mut changes, mut to_do) = (Vec::new(), ToDo::default());
         // The turn ends heard since the last look are taken before anything
         // is read: one that was reported before a message left is thus heard
         // no later than the look that first finds the message gone.
@@ -241,11 +321,206 @@ impl Watcher {
         if runs.is_empty() {
             kept.records.clear();
             kept.doubts.clear();
-            return Ok(changes);
+            if !self.a_run_ended_lately().await? {
+                return Ok((changes, to_do));
+            }
         }
-        let seen = self.see_all(kept, &runs, &mut changes).await?;
+        let listed = self.read_list(kept, &mut changes).await;
+        let seen = match &listed {
+            Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
+            None => HashMap::new(),
+        };
         self.read_records(kept, &runs, &seen, &ended, &mut changes).await?;
-        Ok(changes)
+        if let Some(listed) = &listed {
+            self.by_name(listed, &mut changes, &mut to_do).await?;
+        }
+        self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
+        Ok((changes, to_do))
+    }
+
+    /// Do what a look found to do: ask the runner, for each run on its own,
+    /// so that one that waits for its turn holds up no other. Returns what
+    /// changed.
+    pub async fn act(&self, to_do: ToDo) -> Vec<Change> {
+        let asked = to_do.asks.into_iter().map(|ask| async move {
+            let answer = match ask.kind {
+                Kind::Pump => self.runner.pump(ask.task).await.map(Some),
+                Kind::Start => self.runner.look_again(ask.task).await,
+            };
+            (ask, answer)
+        });
+        let mut changes = Vec::new();
+        for (ask, answer) in futures::future::join_all(asked).await {
+            let code = match &answer {
+                Ok(Some(report)) => report.code,
+                Ok(None) => "nothing_to_do",
+                Err(_) => "failed",
+            };
+            let tried = Tried { was: ask.was, at: Instant::now(), code };
+            self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((ask.kind, ask.run), tried);
+            let what = match (ask.kind, answer) {
+                (_, Err(failed)) => {
+                    tracing::warn!(task = ask.task, kind = ?ask.kind, "the runner could not be asked: {failed:#}");
+                    None
+                }
+                // A wake was tried: however it ended, that is news.
+                (Kind::Pump, Ok(Some(report))) if report.state != State::Nothing => Some(What::Wake(report.code)),
+                // Nothing was sent. What is stored for why is the runner's
+                // word of this try; it is news when it is another word.
+                (Kind::Pump, Ok(Some(report))) => {
+                    let says = Some(report.code).filter(|code| !matches!(*code, "nothing_waiting" | "no_session"));
+                    (says != ask.said.as_deref()).then_some(What::Waits)
+                }
+                (Kind::Start, Ok(Some(report))) if report.state == State::Succeeded => Some(What::Start(report.code)),
+                _ => None,
+            };
+            if let Some(what) = what {
+                self.say(&mut changes, Change::Run { project: ask.project, task: ask.task, run: ask.run, what });
+            }
+        }
+        changes
+    }
+
+    /// Whether the runner is to be asked `kind` for `run`, as things stand
+    /// (`was`): it was never asked, things stood otherwise when it was, or
+    /// what it said then may have changed by itself and [`Pace::retry`] has
+    /// passed.
+    fn due(&self, kind: Kind, run: i64, was: &str) -> bool {
+        let tried = self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match tried.get(&(kind, run)) {
+            None => true,
+            Some(last) if last.was != was => true,
+            Some(last) => !(kind == Kind::Pump && only_the_run_changes(last.code)) && last.at.elapsed() >= self.pace.retry,
+        }
+    }
+
+    /// Whether a run ended a short while ago: see [`Pace::after_end`]. Times
+    /// are compared as they are written, all by [`now`].
+    async fn a_run_ended_lately(&self) -> Result<bool> {
+        let Some(since) = chrono::Duration::from_std(self.pace.after_end).ok().and_then(|ago| chrono::Utc::now().checked_sub_signed(ago)) else {
+            return Ok(true);
+        };
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runs WHERE ended_at > ?)").bind(since).fetch_one(self.db.pool()).await?)
+    }
+
+    /// The sessions the list shows under names bot-hq gave to runs.
+    ///
+    /// Under the name of a start that is not settled, its session may have
+    /// shown at last: the runner is asked to look again, and it alone takes
+    /// a session as a run's. Under any other run's name, a session that is
+    /// not the run's own is one that was started with what was the run's: a
+    /// copy, or the session of a start its user gave up. It is written
+    /// down, once, and said. Nothing is done to it, and it is never taken
+    /// as the run's.
+    async fn by_name(&self, listed: &Registry, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<()> {
+        let mut names: Vec<&str> = listed.rows.iter().filter_map(|row| row.name.as_deref()).filter(|name| name.starts_with(NAME_OPENS)).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let runs = sqlx::query(
+            "SELECT r.id, r.task_id, t.project, r.name_tag, r.claude_session_id, r.ended_at
+               FROM runs r JOIN tasks t ON t.id = r.task_id
+              WHERE r.name_tag IN (SELECT value FROM json_each(?)) ORDER BY r.id",
+        )
+        .bind(serde_json::to_string(&names)?)
+        .fetch_all(self.db.pool())
+        .await?;
+        for row in runs {
+            let (run, task, project): (i64, i64, String) = (row.try_get("id")?, row.try_get("task_id")?, row.try_get("project")?);
+            let (name, own, ended): (String, Option<String>, Option<String>) = (row.try_get("name_tag")?, row.try_get("claude_session_id")?, row.try_get("ended_at")?);
+            let under = registry::named(listed, &name);
+            if own.is_none() && ended.is_none() {
+                let mut sessions: Vec<&str> = under.iter().filter_map(|row| row.session_id.as_deref()).collect();
+                sessions.sort_unstable();
+                let was = sessions.join(",");
+                if self.due(Kind::Start, run, &was) {
+                    to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None });
+                }
+                continue;
+            }
+            for listed_row in under {
+                let Some(session) = listed_row.session_id.as_deref().filter(|session| !session.is_empty() && own.as_deref() != Some(*session)) else {
+                    continue;
+                };
+                let note = if ended.is_some() { "seen in Claude Code's list under the run's name, after the run had ended" } else { "seen in Claude Code's list under the run's name" };
+                // One statement: written down if it is not there, by whoever sees it first.
+                let written = sqlx::query(
+                    "INSERT INTO copies (run_id, claude_session_id, cwd, first_seen_at, note)
+                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM copies WHERE run_id = ?1 AND claude_session_id = ?2)",
+                )
+                .bind(run)
+                .bind(session)
+                .bind(listed_row.cwd.as_deref())
+                .bind(now())
+                .bind(note)
+                .execute(self.db.pool())
+                .await?;
+                if written.rows_affected() == 1 {
+                    self.say(changes, Change::Run { project: project.clone(), task, run, what: What::Stray { session: session.to_string() } });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The runs with a message waiting: whether the runner is to be asked
+    /// to send it on. It is asked when things stand otherwise than at the
+    /// last try, and again in time when what held the message back may have
+    /// changed by itself; the runner decides, and keeps its word for why a
+    /// message waits on the run. A session that is alive is asked about
+    /// too: the runner's word is then that the message goes at the turn's
+    /// end.
+    async fn waiting(&self, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<()> {
+        // Where no message waits any more, nothing is said to wait: one
+        // statement, so that a message queued meanwhile keeps its word.
+        let cleared: Vec<i64> = sqlx::query_scalar(
+            "UPDATE runs SET waits_because = NULL
+              WHERE ended_at IS NULL AND waits_because IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = runs.id AND f.state = 'queued')
+          RETURNING id",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        for run in runs.iter().filter(|run| cleared.contains(&run.id)) {
+            self.say(changes, run.change(What::Waits));
+        }
+        let waiting = sqlx::query(
+            "SELECT r.id, t.hold, r.attached, r.waits_because,
+                    (SELECT group_concat(tag) FROM (SELECT f.tag FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued' ORDER BY f.id)) AS queued,
+                    (SELECT COUNT(*) FROM ops o WHERE o.run_id = r.id AND o.state IN ('running', 'unknown')) AS unsettled
+               FROM runs r JOIN tasks t ON t.id = r.task_id
+              WHERE r.ended_at IS NULL AND r.claude_session_id IS NOT NULL
+                AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')
+              ORDER BY r.id",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        for row in waiting {
+            let id: i64 = row.try_get("id")?;
+            // A run that began since this look read the runs is the next look's.
+            let Some(run) = runs.iter().find(|run| run.id == id) else {
+                continue;
+            };
+            let (hold, attached, unsettled): (i64, i64, i64) = (row.try_get("hold")?, row.try_get("attached")?, row.try_get("unsettled")?);
+            let (said, queued): (Option<String>, Option<String>) = (row.try_get("waits_because")?, row.try_get("queued")?);
+            let shown: &str = match seen.get(&id) {
+                Some(sight) => sight.as_str(),
+                None => run.sight.as_str(),
+            };
+            // What other runs of the project do decides too: how many of them are alive.
+            let beside = runs.iter().filter(|other| other.project == run.project && other.id != id && seen.get(&other.id).is_some_and(Sight::is_alive)).count();
+            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}|{}", queued.unwrap_or_default());
+            if self.due(Kind::Pump, id, &was) {
+                let said = said.and_then(|said| said.split(':').next().map(str::to_string));
+                to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said });
+            }
+        }
+        // What was asked for runs that have ended is forgotten.
+        self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(_, run), _| runs.iter().any(|live| live.id == *run));
+        Ok(())
     }
 
     /// A change is said when it is found: what was written down before a
@@ -285,22 +560,24 @@ impl Watcher {
         Ok(runs)
     }
 
-    /// The list, read once for all runs: what it shows of each is written
-    /// down where that changed. Returns what it showed of every run it said
-    /// something certain of.
-    async fn see_all(&self, kept: &mut Kept, runs: &[Watched], changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
+    /// The list, read once at a look. That it cannot be read, or can be
+    /// again, is said once.
+    async fn read_list(&self, kept: &mut Kept, changes: &mut Vec<Change>) -> Option<Registry> {
         let listed = registry::read(&self.claude.agents().await);
         let readable = listed.is_some();
         if readable != kept.list_readable.unwrap_or(true) {
             self.say(changes, Change::List { readable });
         }
         kept.list_readable = Some(readable);
+        listed
+    }
+
+    /// What the list shows of each run, written down where that changed.
+    /// Returns what it showed of every run it said something certain of.
+    async fn see_all(&self, runs: &[Watched], listed: &Registry, changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
         let mut seen = HashMap::new();
-        let Some(listed) = listed else {
-            return Ok(seen);
-        };
         for run in runs {
-            if let Some(sight) = self.see(run, &listed, changes).await? {
+            if let Some(sight) = self.see(run, listed, changes).await? {
                 seen.insert(run.id, sight);
             }
         }
@@ -549,8 +826,10 @@ fn place(row: Option<&AgentRow>, run: &Watched) -> Option<String> {
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use crate::native::checkout::Checkouts;
     use crate::native::claude_cli::{CliReply, Ran};
     use crate::native::hook::{block_reason, FollowUp, Sender, TurnEnd, PROTOCOL};
+    use crate::native::runner::{Places, Waits};
     use crate::native::transcript::recorded::{ask_row, feedback_row, prompt_row, result_row, said_row, turn_end_row};
     use futures::future::BoxFuture;
     use serde_json::Value;
@@ -564,8 +843,9 @@ mod tests {
     const LATER: &str = "2099-01-01T00:00:00.000Z";
     const HOUR: Duration = Duration::from_secs(3600);
     const TEXT: &str = "Also add a test for the empty file.";
-    /// No wait at all: what was seen decides alone.
-    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES };
+    /// No wait at all: what was seen decides alone. And the runner is asked
+    /// again only when something changed.
+    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600) };
 
     /// A stand-in for `claude` that has only a list: the rows the test set,
     /// or nothing that can be read.
@@ -575,6 +855,10 @@ mod tests {
         reads: Mutex<usize>,
         /// What happens to the database while the list is being read.
         meanwhile: Mutex<Option<(NativeDb, &'static str)>>,
+        /// Every wake asked for: the session, and the prompt it was given.
+        woken: Mutex<Vec<(String, String)>>,
+        /// When set, a wake waits here until the test lets it go on.
+        wake_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
 
     impl Listing {
@@ -589,6 +873,10 @@ mod tests {
         fn reads(&self) -> usize {
             *self.reads.lock().unwrap()
         }
+
+        fn woken(&self) -> Vec<(String, String)> {
+            self.woken.lock().unwrap().clone()
+        }
     }
 
     fn never() -> CliReply {
@@ -599,8 +887,22 @@ mod tests {
         fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
-            Box::pin(async { never() })
+        /// A wake that wakes: the session takes the prompt, and the list shows it at work.
+        fn resume<'a>(&'a self, _: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.woken.lock().unwrap().push((session_id.to_string(), prompt.to_string()));
+                let gate = self.wake_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if let Some(rows) = self.rows.lock().unwrap().as_mut() {
+                    for row in rows.iter_mut().filter(|row| row["sessionId"] == session_id) {
+                        *row = working(session_id);
+                    }
+                }
+                let stdout = format!("note: woke session {} with its saved options (--settings /x/settings.json)\n", &session_id[..8]);
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout, stderr: String::new() }
+            })
         }
         fn agents(&self) -> BoxFuture<'_, CliReply> {
             Box::pin(async move {
@@ -628,7 +930,8 @@ mod tests {
         db: NativeDb,
         list: Arc<Listing>,
         follow_ups: FollowUps,
-        /// Where the stand-in sessions' records are.
+        runner: Arc<Runner>,
+        /// Where the stand-in sessions' records are, and the runner's own files.
         projects: tempfile::TempDir,
         watcher: Watcher,
     }
@@ -650,8 +953,13 @@ mod tests {
             let list = Arc::new(Listing::default());
             let follow_ups = FollowUps::new(db.clone());
             let projects = tempfile::tempdir().unwrap();
-            let watcher = Watcher::new(db.clone(), list.clone(), follow_ups.clone(), projects.path().to_path_buf()).with_pace(pace);
-            let world = Self { db, list, follow_ups, projects, watcher };
+            // A runner that believes the list at once, with its files in a folder of the test's own.
+            let native = projects.path().join("native");
+            let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO };
+            let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
+            let watcher = Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace);
+            let world = Self { db, list, follow_ups, runner, projects, watcher };
             world.a_run(1, Some(SESSIONS[0])).await;
             world
         }
@@ -659,11 +967,11 @@ mod tests {
         /// A watcher that begins now, over the same database, list and
         /// records: the app was started again.
         fn begun_again(&self, pace: Pace) -> Watcher {
-            Watcher::new(self.db.clone(), self.list.clone(), self.follow_ups.clone(), self.projects.path().to_path_buf()).with_pace(pace)
+            Watcher::new(self.db.clone(), self.list.clone(), self.runner.clone(), self.follow_ups.clone(), self.projects.path().join("records")).with_pace(pace)
         }
 
         fn record_of(&self, session: &str) -> PathBuf {
-            self.projects.path().join("-x-native-pilot-checkout").join(format!("{session}.jsonl"))
+            self.projects.path().join("records").join("-x-native-pilot-checkout").join(format!("{session}.jsonl"))
         }
 
         /// Add rows to a session's record.
@@ -738,6 +1046,21 @@ mod tests {
 
     fn message(run: i64, tag: &str, state: &'static str) -> Change {
         Change::Run { project: "pilot".into(), task: run, run, what: What::Message { tag: tag.into(), state } }
+    }
+
+    fn of(run: i64, what: What) -> Change {
+        Change::Run { project: "pilot".into(), task: run, run, what }
+    }
+
+    /// The name `World::a_run` gives run `run`'s session.
+    fn name_of(run: i64) -> String {
+        format!("bhq-pilot-t{run}-r1-a1b2")
+    }
+
+    /// `row`, listed under `name`.
+    fn named(mut row: Value, name: &str) -> Value {
+        row["name"] = json!(name);
+        row
     }
 
     /// The words a message enters a session with, at a turn's end and with a wake alike.
@@ -833,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn with_no_run_to_watch_the_list_is_not_read() {
         let w = World::new().await;
-        w.run("UPDATE runs SET ended_at = 'then'").await;
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
         w.list.shows(vec![working(SESSIONS[0])]);
         assert_eq!(w.tick().await, []);
         assert_eq!(w.list.reads(), 0);
@@ -993,7 +1316,7 @@ mod tests {
 
     /// Another file under the session's name, in another project's folder, newer than any written here.
     fn a_newer_file_elsewhere(w: &World, session: &str, rows: &[String]) {
-        let elsewhere = w.projects.path().join("-somewhere-else");
+        let elsewhere = w.projects.path().join("records").join("-somewhere-else");
         std::fs::create_dir_all(&elsewhere).unwrap();
         let path = elsewhere.join(format!("{session}.jsonl"));
         std::fs::write(&path, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
@@ -1336,5 +1659,184 @@ mod tests {
         w.gone_out(Route::Resume).await;
         assert_eq!(w.tick().await, [said(1)]);
         assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Not read either."));
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_session_with_a_waiting_message_is_woken_with_it() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        // A message comes while the session is at work: it waits for the turn's end, and the run says so.
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [of(1, What::Waits)]);
+        assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("waits_for_the_turn_end: the session is alive; the message goes at its next turn end"));
+        assert_eq!(w.tick().await, [], "said once");
+        assert_eq!(w.list.woken(), []);
+        // The session goes to sleep with the message still waiting: it is woken with it.
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Wake("woke"))]);
+        assert_eq!(w.list.woken(), [(SESSIONS[0].to_string(), reason(&tag))]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        assert_eq!(w.of_run(1, "waits_because").await, None);
+        // The list shows it at work again; nothing is sent a second time.
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.list.woken().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_is_held_back_says_why_and_is_tried_again_when_something_changed() {
+        // Two tasks, in a project that lets one session run.
+        let w = World::new().await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        w.run("UPDATE projects_native SET max_running = 1").await;
+        w.list.shows(vec![stopped(SESSIONS[0]), working(SESSIONS[1])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), sight(2, "working"), of(1, What::Waits)]);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("at_capacity: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert_eq!(w.list.reads(), 2, "the look's read of the list, and the try's own");
+        // Nothing changed: the look reads the list, and the wake is not tried again.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.list.reads(), 3);
+        assert_eq!(w.list.woken(), []);
+        // The other session stops: tried again at once, and made.
+        w.list.shows(vec![stopped(SESSIONS[0]), stopped(SESSIONS[1])]);
+        assert_eq!(w.tick().await, [sight(2, "no_process"), of(1, What::Wake("woke"))]);
+
+        // A hold, and its end: the run's own state is what changed.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.run("UPDATE tasks SET hold = 1").await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
+        assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("held: the task is on hold"));
+        assert_eq!(w.tick().await, []);
+        w.run("UPDATE tasks SET hold = 0").await;
+        assert_eq!(w.tick().await, [of(1, What::Wake("woke"))]);
+    }
+
+    #[tokio::test]
+    async fn what_other_runs_hold_back_is_tried_again_in_time_and_what_only_the_run_changes_is_not() {
+        // The runner is asked again at once here (`retry` is nothing).
+        let impatient = Pace { retry: Duration::ZERO, ..AT_ONCE };
+        // A list that the runner cannot believe yet (a mark of a moment ago, in a world whose runner waits for the list).
+        let w = World::pacing(impatient).await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        w.run("UPDATE projects_native SET max_running = 1").await;
+        w.list.shows(vec![stopped(SESSIONS[0]), working(SESSIONS[1])]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), sight(2, "working"), of(1, What::Waits)]);
+        // Held back by what another run does: asked again at every look, each with its own read of the list.
+        let before = w.list.reads();
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.list.reads() - before, 4);
+
+        // Held back by the task's own hold: only its end is a reason to ask again.
+        let w = World::pacing(impatient).await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.run("UPDATE tasks SET hold = 1").await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
+        // (A try that finds the task on hold does not read the list; one that did would show here.)
+        w.run("UPDATE runs SET waits_because = 'held: as it was said'").await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("held: as it was said"), "asked again with nothing changed");
+    }
+
+    #[tokio::test]
+    async fn why_a_message_waited_is_taken_off_when_none_waits_any_more() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "working"), of(1, What::Waits)]);
+        // The hook takes it at the turn's end, and the session's record shows it. Nobody asked the runner again.
+        assert_eq!(w.follow_ups.turn_end(&turn_end()).await.unwrap().unwrap().follow_up.tag, tag);
+        w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
+        assert_eq!(w.tick().await, [message(1, &tag, "accepted"), of(1, What::Waits)]);
+        assert_eq!(w.of_run(1, "waits_because").await, None);
+        assert_eq!(w.tick().await, []);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_was_not_settled_is_settled_when_a_session_shows_under_its_name() {
+        let w = World::new().await;
+        // Task 2 was started; the launch's answer was lost, and no session showed.
+        w.a_run(2, None).await;
+        w.run("UPDATE runs SET launch_settings_path = '/x/runs/2/settings.json' WHERE id = 2").await;
+        w.run("UPDATE tasks SET status = 'agreed' WHERE id = 2").await;
+        w.run("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (2, 2, 'start', 'user', '{}', 'unknown', 'then')").await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.list.reads(), 1, "nothing under its name: nothing to ask");
+        // Its session shows under the run's name: the runner looks again, and takes it.
+        w.list.shows(vec![working(SESSIONS[0]), named(working(SESSIONS[1]), &name_of(2))]);
+        assert_eq!(w.tick().await, [of(2, What::Start("started"))]);
+        assert_eq!(w.of_run(2, "claude_session_id").await.as_deref(), Some(SESSIONS[1]));
+        let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = 2").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(status, "running");
+        let copies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(copies, 0, "the run's own session was written down as a stray");
+        // From the next look on it is watched like any other.
+        assert_eq!(w.tick().await, [sight(2, "working")]);
+
+        // Two sessions under the name: neither is taken, and the runner is not asked at every look.
+        let w = World::new().await;
+        w.a_run(2, None).await;
+        w.run("UPDATE runs SET launch_settings_path = '/x/runs/2/settings.json' WHERE id = 2").await;
+        w.run("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (2, 2, 'start', 'user', '{}', 'unknown', 'then')").await;
+        w.list.shows(vec![named(working(SESSIONS[0]), "another"), named(working(SESSIONS[1]), &name_of(2)), named(working("9fd2128a-c57b-4bb8-8c7c-fa10421260d2"), &name_of(2))]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        assert_eq!(w.of_run(2, "claude_session_id").await, None);
+        assert_eq!(w.list.reads(), 2, "the look's read, and the runner's own");
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.list.reads(), 3, "asked again with the same sessions under the name");
+    }
+
+    #[tokio::test]
+    async fn a_session_under_a_runs_name_that_is_not_the_runs_own_is_written_down_and_never_taken() {
+        let w = World::new().await;
+        // Run 2's start was given up by the user; run 3 has ended with its session known.
+        w.a_run(2, None).await;
+        w.a_run(3, Some("d71676b4-ebaf-429e-9f61-a718444ff370")).await;
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z' WHERE id IN (2, 3)").await;
+        let late = named(alive(SESSIONS[1], "busy", "/x/native/pilot/checkout"), &name_of(2));
+        // Under run 1's name: its own session, and another. Under run 3's: its own, still listed.
+        let copy = named(working("9fd2128a-c57b-4bb8-8c7c-fa10421260d2"), &name_of(1));
+        let rows = vec![named(working(SESSIONS[0]), &name_of(1)), copy, late, named(stopped("d71676b4-ebaf-429e-9f61-a718444ff370"), &name_of(3))];
+        w.list.shows(rows);
+        let stray = |run: i64, session: &str| of(run, What::Stray { session: session.to_string() });
+        assert_eq!(w.tick().await, [sight(1, "working"), stray(1, "9fd2128a-c57b-4bb8-8c7c-fa10421260d2"), stray(2, SESSIONS[1])]);
+        let written: Vec<(i64, String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT run_id, claude_session_id, cwd, note FROM copies ORDER BY run_id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!((written[0].0, written[0].1.as_str(), written[0].2.as_deref()), (1, "9fd2128a-c57b-4bb8-8c7c-fa10421260d2", Some(CHECKOUT)));
+        assert_eq!((written[1].0, written[1].1.as_str()), (2, SESSIONS[1]));
+        assert!(written[1].3.as_deref().unwrap().contains("after the run had ended"), "{:?}", written[1].3);
+        assert!(!written[0].3.as_deref().unwrap().contains("after the run had ended"));
+        let first_seen: Option<String> = sqlx::query_scalar("SELECT first_seen_at FROM copies WHERE run_id = 2").fetch_one(w.db.pool()).await.unwrap();
+        assert!(first_seen.is_some());
+        // Never taken as the run's, and nothing was done to it.
+        assert_eq!(w.of_run(2, "claude_session_id").await, None);
+        assert_eq!(w.of_run(1, "claude_session_id").await.as_deref(), Some(SESSIONS[0]));
+        assert_eq!(w.list.woken(), []);
+        // Written down and said once.
+        assert_eq!(w.tick().await, []);
+        let copies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(copies, 2);
+    }
+
+    #[tokio::test]
+    async fn the_list_is_read_for_a_while_after_the_last_run_ended() {
+        // A start that was given up may show its session after all.
+        let w = World::new().await;
+        w.run("UPDATE runs SET claude_session_id = NULL, short_id = NULL").await;
+        sqlx::query("UPDATE runs SET ended_at = ?").bind(now()).execute(w.db.pool()).await.unwrap();
+        w.list.shows(vec![named(working(SESSIONS[0]), &name_of(1))]);
+        assert_eq!(w.tick().await, [of(1, What::Stray { session: SESSIONS[0].to_string() })]);
+        assert_eq!(w.list.reads(), 1);
+        // Not for ever.
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.list.reads(), 1);
     }
 }

@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS runs (
     attached             INTEGER NOT NULL DEFAULT 0,
     last_line            TEXT,
     asking               TEXT,
+    waits_because        TEXT,
     last_seen_at         TEXT,
     started_at           TEXT,
     set_going_at         TEXT,

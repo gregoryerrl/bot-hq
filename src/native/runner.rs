@@ -272,8 +272,12 @@ fn name_for(project: &str, number: i64, nth: i64) -> String {
     slug.truncate(40);
     let slug = slug.trim_end_matches('-');
     let slug = if slug.is_empty() { "p" } else { slug };
-    format!("bhq-{slug}-t{number}-r{nth}-{}", &uuid::Uuid::new_v4().simple().to_string()[..4])
+    format!("{NAME_OPENS}{slug}-t{number}-r{nth}-{}", &uuid::Uuid::new_v4().simple().to_string()[..4])
 }
+
+/// How the name of every run's session begins. Nothing else in Claude Code's
+/// list is looked at by name.
+pub(crate) const NAME_OPENS: &str = "bhq-";
 
 /// Whether two paths are one place.
 pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
@@ -833,7 +837,21 @@ impl Runner {
     }
 
     /// `within` is the operation this wake is a part of, if it is one ("deliver now").
+    ///
+    /// What kept a waiting message from going is kept on the run
+    /// (`runs.waits_because`), for whoever shows the task: a wake that is
+    /// held back writes no operation, and its reason would be lost with this
+    /// call's answer. It is written while the task is this caller's own, so
+    /// it is always the last try's word; a try that sent a message, or found
+    /// none waiting, leaves none.
     async fn pump_one(&self, task_id: i64, within: Option<i64>) -> Result<Report> {
+        let report = self.pump_once(task_id, within).await?;
+        let why = (report.state == State::Nothing && !matches!(report.code, "nothing_waiting" | "no_session")).then(|| format!("{}: {}", report.code, report.text));
+        sqlx::query("UPDATE runs SET waits_because = ? WHERE task_id = ? AND ended_at IS NULL").bind(why).bind(task_id).execute(self.db.pool()).await?;
+        Ok(report)
+    }
+
+    async fn pump_once(&self, task_id: i64, within: Option<i64>) -> Result<Report> {
         let task = self.task(task_id).await?;
         let Some(run) = self.live_run(task_id).await? else {
             return Ok(Report::nothing("no_session", "the task has no run"));
@@ -1341,6 +1359,39 @@ impl Runner {
         let done = sqlx::query("UPDATE tasks SET hold = ?, updated_at = ? WHERE id = ?").bind(on).bind(now()).bind(task_id).execute(self.db.pool()).await?;
         ensure!(done.rows_affected() == 1, "there is no task {task_id}");
         Ok(())
+    }
+
+    /// Look again for the session of the task's start, if that start is not
+    /// settled: see [`Self::settle_start`]. The watcher asks this when the
+    /// list shows a session under the run's name. Nothing is run, and
+    /// nothing else of the task is touched: an operation of another kind
+    /// that is not settled stays as it is. `None` when the task has no start
+    /// to look for.
+    ///
+    /// A start that is under way holds its task, so this waits for it and
+    /// then finds it settled.
+    pub async fn look_again(&self, task_id: i64) -> Result<Option<Report>> {
+        let _one = self.one_at_a_time(task_id).await;
+        // Read once the task is this look's own.
+        let Some(run) = self.live_run(task_id).await? else {
+            return Ok(None);
+        };
+        if run.session.is_some() || run.settings.is_none() {
+            // Its session is recorded. Or its launch was never made, which
+            // is for `reconcile` to say.
+            return Ok(None);
+        }
+        let open = sqlx::query("SELECT id, requested_by FROM ops WHERE run_id = ? AND kind = 'start' AND state IN ('running', 'unknown') ORDER BY id DESC LIMIT 1")
+            .bind(run.id)
+            .fetch_optional(self.db.pool())
+            .await?;
+        let Some(open) = open else {
+            return Ok(None);
+        };
+        let (op, by): (i64, String) = (open.try_get("id")?, open.try_get("requested_by")?);
+        let task = self.task(task_id).await?;
+        let by = if by == "driver" { "driver" } else { "user" };
+        Ok(Some(self.settle_start(op, &task, run.id, &run.name, by, None).await?))
     }
 
     /// Settle every operation that is still written down as under way, or as
@@ -3430,6 +3481,91 @@ mod tests {
         let (_, report) = again.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "{report:?}");
         (w, again)
+    }
+
+    #[tokio::test]
+    async fn why_a_message_waits_is_kept_on_its_run_until_it_goes_or_nothing_waits() {
+        let w = started().await;
+        let why = "SELECT waits_because FROM runs";
+        assert_eq!(w.one::<Option<String>>(why).await, None);
+        // Alive: the message goes at the turn's end, and the run says so.
+        w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(w.one::<Option<String>>(why).await.as_deref(), Some("waits_for_the_turn_end: the session is alive; the message goes at its next turn end"));
+        // On hold: the next try says that instead.
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
+        assert_eq!(w.one::<Option<String>>(why).await.as_deref(), Some("held: the task is on hold"));
+        // Off hold, with no process: it is sent, and nothing is said to wait.
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(w.one::<Option<String>>(why).await, None);
+        // Nothing waits: nothing is said to, whatever was said before.
+        sqlx::query("UPDATE runs SET waits_because = 'held: said earlier'").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
+        assert_eq!(w.one::<Option<String>>(why).await, None);
+        // "Deliver now" says why its message waits, too, when its wake is held back.
+        w.show(SESSIONS[0], Shown::Working);
+        w.runner.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
+        sqlx::query("UPDATE projects_native SET max_running = 0").execute(w.db.pool()).await.unwrap();
+        w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert!(w.one::<Option<String>>(why).await.unwrap().starts_with("at_capacity: "), "{:?}", w.one::<Option<String>>(why).await);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_not_settled_is_looked_for_again_by_its_name() {
+        let w = World::new().await;
+        // No run at all: nothing to look for.
+        assert_eq!(w.runner.look_again(w.task).await.unwrap(), None);
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        // Nothing under its name: looked for, not found, and the run keeps its place.
+        let again = w.runner.look_again(w.task).await.unwrap().unwrap();
+        assert_eq!(word(&again), (State::Unknown, "outcome_unknown"), "{again:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        // The session shows under the run's name: it is the run's. Nothing is run for it.
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        w.fake.show(SESSIONS[3], Some(&name), Shown::Working, &w.checkout());
+        let again = w.runner.look_again(w.task).await.unwrap().unwrap();
+        assert_eq!(word(&again), (State::Succeeded, "started"), "{again:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[3]));
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
+        assert_eq!(w.ops().await, ["start user succeeded started"]);
+        assert_eq!(w.fake.commands().len(), 1, "looking again ran a command");
+        // Settled: there is nothing more to look for.
+        assert_eq!(w.runner.look_again(w.task).await.unwrap(), None);
+
+        // An operation of another kind that is not settled is not this look's: it stays as it is.
+        let (w, again) = a_wake_cut_short().await;
+        let before = w.ops().await;
+        assert_eq!(again.look_again(w.task).await.unwrap(), None);
+        assert_eq!(w.ops().await, before);
+    }
+
+    #[tokio::test]
+    async fn looking_again_waits_for_a_start_that_is_under_way() {
+        let w = World::new().await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.gate.lock().unwrap() = Some(gate.clone());
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        while w.fake.commands().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The start is written down as under way, and its launch has not answered.
+        let looking = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.look_again(task).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!looking.is_finished(), "a start that is under way was judged by somebody else");
+        gate.add_permits(1);
+        let in_time = |handle| tokio::time::timeout(Duration::from_secs(20), handle);
+        assert_eq!(word(&in_time(starting).await.expect("the start never ended").unwrap()), (State::Succeeded, "started"));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), looking).await.expect("the look never ended").unwrap(), None);
+        assert_eq!(w.ops().await, ["start user succeeded started"]);
     }
 
     /// Advisory fa1fdd99: a run and its operation are written down together, or neither is.
