@@ -263,33 +263,34 @@ async fn only_a_whole_look_says_that_a_file_is_gone() {
 }
 
 /// A new task gets the next number above every one a file or a row carries,
-/// its file in the library, and its row as an idea. Two made at once get two
-/// numbers. And none is made while a file cannot be read: which numbers are
-/// taken cannot be told then.
+/// after a look of its own; its file in the library; and its row as an idea.
+/// Two made at once get two numbers. And none is made while a file cannot
+/// be read: which numbers are taken cannot be told then.
 #[tokio::test]
 async fn a_new_task_gets_a_number_nobody_has_and_its_file_and_its_row() {
     let f = fixture().await;
     f.put("004-old.md", file(4, "An old one"));
     f.look().await;
     f.take_away("004-old.md");
-    f.put("002-other.md", file(2, "Another"));
-    // Number 4 is a row's (its file is gone), number 2 a file's that no look has seen yet.
+    f.put("006-other.md", file(6, "Another"));
+    // Number 4 is a row's (its file is gone); number 6 a file's that no look has seen yet.
     let made = f.tasks.create(PROJECT, "Fix the export button", Some("issue 431"), "Make it download a CSV.").await.unwrap();
-    assert_eq!((made.number, made.path.as_str()), (5, "tasks/005-fix-the-export-button.md"));
-    let on_disk = fs::read_to_string(f.folder().join("005-fix-the-export-button.md")).unwrap();
-    assert!(on_disk.contains("task: 5") && on_disk.contains("title: Fix the export button") && on_disk.contains("source: issue 431") && on_disk.contains("Make it download a CSV."), "{on_disk}");
-    assert!(f.rows().await.contains(&"5 idea Fix the export button @ tasks/005-fix-the-export-button.md".to_string()), "{:?}", f.rows().await);
-    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT id FROM tasks WHERE number = 5").fetch_one(f.db.pool()).await.unwrap(), made.task);
+    assert_eq!((made.number, made.path.as_str()), (7, "tasks/007-fix-the-export-button.md"));
+    let on_disk = f.on_disk("007-fix-the-export-button.md");
+    assert!(on_disk.contains("task: 7") && on_disk.contains("title: Fix the export button") && on_disk.contains("source: issue 431") && on_disk.contains("Make it download a CSV."), "{on_disk}");
+    assert!(f.rows().await.contains(&"7 idea Fix the export button @ tasks/007-fix-the-export-button.md".to_string()), "{:?}", f.rows().await);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT id FROM tasks WHERE number = 7").fetch_one(f.db.pool()).await.unwrap(), made.task);
     // Two at once.
     let (a, b) = tokio::join!(f.tasks.create(PROJECT, "One", None, "Do one."), f.tasks.create(PROJECT, "Two", None, "Do two."));
     let mut numbers = [a.unwrap().number, b.unwrap().number];
     numbers.sort();
-    assert_eq!(numbers, [6, 7], "two tasks made at once shared a number");
+    assert_eq!(numbers, [8, 9], "two tasks made at once shared a number");
     // A file cannot be read: no task is made.
-    f.put("009-unreadable.md", [0xff, 0xfe, 0x00, 0xff]);
+    f.put("011-unreadable.md", [0xff, 0xfe, 0x00, 0xff]);
+    let before = (f.rows().await, f.names());
     let refused = f.tasks.create(PROJECT, "Three", None, "Do three.").await.expect_err("a task was made while a file could not be read");
-    assert!(format!("{refused:#}").contains("009-unreadable.md"), "{refused:#}");
-    assert!(!f.folder().join("008-three.md").exists() && !f.folder().join("010-three.md").exists());
+    assert!(format!("{refused:#}").contains("011-unreadable.md"), "{refused:#}");
+    assert_eq!((f.rows().await, f.names()), before);
 }
 
 /// A new task's row holds what its file holds, so the next look changes
