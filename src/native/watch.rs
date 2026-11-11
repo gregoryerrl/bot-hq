@@ -671,9 +671,11 @@ impl Watcher {
 
     /// The runs with a message waiting: whether the runner is to be asked
     /// to send it on. It is asked when things stand otherwise than at the
-    /// last try, and again in time when what held the message back may have
-    /// changed by itself; the runner decides, and keeps its word for why a
-    /// message waits on the run. A session that is alive is asked about
+    /// last try (the session's state, a hold, a view, the run's unsettled
+    /// operations, how many other sessions of the project are alive), and
+    /// again in time when what held the message back may have changed by
+    /// itself; the runner decides, and keeps its word for why a message
+    /// waits on the run. A session that is alive is asked about
     /// too: the runner's word is then that the message goes at the turn's
     /// end.
     ///
@@ -697,7 +699,6 @@ impl Watcher {
         }
         let waiting = sqlx::query(
             "SELECT r.id, t.hold, r.attached, r.waits_because,
-                    (SELECT group_concat(tag) FROM (SELECT f.tag FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued' ORDER BY f.id)) AS queued,
                     (SELECT COUNT(*) FROM ops o WHERE o.run_id = r.id AND o.state IN ('running', 'unknown')) AS unsettled
                FROM runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.ended_at IS NULL AND r.claude_session_id IS NOT NULL
@@ -713,11 +714,12 @@ impl Watcher {
                 continue;
             };
             let (hold, attached, unsettled): (i64, i64, i64) = (row.try_get("hold")?, row.try_get("attached")?, row.try_get("unsettled")?);
-            let (said, queued): (Option<String>, Option<String>) = (row.try_get("waits_because")?, row.try_get("queued")?);
+            let said: Option<String> = row.try_get("waits_because")?;
             let shown = run.shown(seen);
             // What other runs of the project do decides too: how many of them are alive.
             let beside = runs.iter().filter(|other| other.project == run.project && other.id != id && seen.get(&other.id).is_some_and(Sight::is_alive)).count();
-            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}|{}", queued.unwrap_or_default());
+            // Which messages wait is not among it: what holds one back holds any.
+            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}");
             if let Some(under_way) = self.due(Kind::Pump, id, &was) {
                 let said = said.and_then(|said| said.split(':').next().map(str::to_string));
                 to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
@@ -1926,6 +1928,36 @@ mod tests {
         assert_eq!(w.tick().await, []);
         w.run("UPDATE tasks SET hold = 0").await;
         assert_eq!(w.tick().await, [of(1, What::Wake("woke"))]);
+
+        // A view of the session, and its closing.
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.follow_ups.set_attached(1, true).await.unwrap();
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("open_in_a_view: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert_eq!(w.tick().await, []);
+        w.follow_ups.set_attached(1, false).await.unwrap();
+        assert_eq!(w.tick().await, [of(1, What::Wake("woke"))]);
+    }
+
+    #[tokio::test]
+    async fn a_message_behind_a_wake_that_is_not_settled_goes_once_that_wakes_message_is_accepted() {
+        let w = World::pacing(Pace { doubt: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        // A wake carried the first message, and what became of it is not known. A second message waits.
+        let first = w.gone_out(Route::Resume).await;
+        w.a_wake(&first, "unknown").await;
+        let second = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [of(1, What::Waits)]);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("wake_unsettled: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.list.woken(), []);
+        // The session's record shows the first message: its wake arrived, and is settled by that. The second goes.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], LATER, &reason(&first))]);
+        assert_eq!(w.tick().await, [message(1, &first, "accepted"), of(1, What::Wake("woke"))]);
+        assert_eq!(w.list.woken(), [(SESSIONS[0].to_string(), reason(&second))]);
     }
 
     #[tokio::test]
@@ -2004,6 +2036,16 @@ mod tests {
         assert_eq!(w.list.reads(), 2, "the look's read, and the runner's own");
         assert_eq!(w.tick().await, []);
         assert_eq!(w.list.reads(), 3, "asked again with the same sessions under the name");
+
+        // In time it is asked again all the same: an entry may become one that can be used. (Here, at once.)
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        w.a_run(2, None).await;
+        w.run("UPDATE runs SET launch_settings_path = '/x/runs/2/settings.json' WHERE id = 2").await;
+        w.run("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (2, 2, 'start', 'user', '{}', 'unknown', 'then')").await;
+        w.list.shows(vec![working(SESSIONS[0]), named(working(SESSIONS[1]), &name_of(2)), named(working("9fd2128a-c57b-4bb8-8c7c-fa10421260d2"), &name_of(2))]);
+        w.tick().await;
+        w.tick().await;
+        assert_eq!(w.list.reads(), 4);
     }
 
     #[tokio::test]
@@ -2164,7 +2206,7 @@ mod tests {
         // A look that is held at its read of the list.
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *w.list.list_gate.lock().unwrap() = Some(gate.clone());
-        let watching = Arc::new(w.watcher.clone().run());
+        let watching = w.watcher.clone().run();
         let looking = tokio::time::timeout(Duration::from_secs(20), async {
             while w.list.reads() == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2172,14 +2214,11 @@ mod tests {
         })
         .await;
         assert!(looking.is_ok(), "no look was made");
-        // Told to stop while that look is under way; then the look goes on, and finds a session to wake.
-        let stopping = tokio::spawn({
-            let watching = watching.clone();
-            async move { watching.stop(Duration::from_secs(20)).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Told to stop while that look is under way, and the stop's wait runs
+        // out. Then the look goes on, and finds a session to wake.
+        assert_eq!(watching.stop(Duration::from_millis(50)).await, Err(StillWorking));
         gate.add_permits(100);
-        assert_eq!(stopping.await.unwrap(), Ok(()));
+        assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
         assert_eq!(w.list.woken(), [], "a wake was made after the stop was asked for");
         assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("no_process"), "the look that was under way did not end");
     }
