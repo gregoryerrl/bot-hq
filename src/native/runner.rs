@@ -809,17 +809,24 @@ impl Runner {
 
     /// Make the project known: its native checkout is made if it is not
     /// there, and where the user's own checkout is is kept.
-    pub async fn register(&self, project: &str, user_repo: &Path) -> Result<()> {
+    ///
+    /// `rule_when_new` is what the project's tasks are told about git, and
+    /// only a project that is new here takes it: it goes in with the row, in
+    /// the one statement that makes it. A project that is known keeps what
+    /// it has, a rule or none, whoever else is making it known at the same
+    /// moment.
+    pub async fn register(&self, project: &str, user_repo: &Path, rule_when_new: Option<&str>) -> Result<()> {
         let dest = checkout::dest_under(&self.places.native_dir, project)?;
         let made = self.checkouts.ensure(user_repo, &dest).await?;
         sqlx::query(
-            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, git_rule, created_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (project) DO UPDATE SET user_repo = excluded.user_repo, checkout_path = excluded.checkout_path, remote_url = excluded.remote_url",
         )
         .bind(project)
         .bind(user_repo.to_string_lossy().as_ref())
         .bind(made.path.to_string_lossy().as_ref())
         .bind(&made.remote_url)
+        .bind(rule_when_new)
         .bind(now())
         .execute(self.db.pool())
         .await?;
@@ -2533,7 +2540,7 @@ mod tests {
             let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle };
             let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
-            runner.register("pilot", &root.join("user")).await.unwrap();
+            runner.register("pilot", &root.join("user"), None).await.unwrap();
             let mut world = Self { dir, db, fake, runner, queue, task: 0 };
             world.task = world.new_task(1, "agreed").await;
             world

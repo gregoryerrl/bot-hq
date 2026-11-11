@@ -257,15 +257,11 @@ impl Native {
 /// the request itself.
 impl Native {
     /// Make a project known to the area: its native checkout is made, and
-    /// it gets the usual rule for git unless it has one already.
+    /// a project that is new here gets the usual rule for git.
     pub async fn enable(&self, project: &str, user_repo: &Path) -> anyhow::Result<()> {
-        // Only a project that is new here gets the usual rule: no rule is a choice its user can
-        // have made since, and it is not undone by enabling the project again.
-        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects_native WHERE project = ?)").bind(project).fetch_one(self.db.pool()).await?;
-        self.runner.register(project, user_repo).await?;
-        if !known {
-            sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ? AND git_rule IS NULL").bind(DEFAULT_GIT_RULE).bind(project).execute(self.db.pool()).await?;
-        }
+        // The rule goes in with the project's row and at no other time. No rule is a choice its
+        // user can have made since: enabling the project again, or twice at once, does not undo it.
+        self.runner.register(project, user_repo, Some(DEFAULT_GIT_RULE)).await?;
         self.changed(Some(project));
         Ok(())
     }
@@ -1142,6 +1138,32 @@ mod tests {
         let all = said(&mut changes);
         assert!(all.iter().all(|change| *change == pilot) && all.len() > said_before_the_line.load(Ordering::SeqCst), "the last notice of a start came before its line was in the task's log: {} notices, {} of them before the write", all.len(), said_before_the_line.load(Ordering::SeqCst));
         *w.shelf.on_write.lock().unwrap() = None;
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// Advisory 1bffd1b8. Two first enablings of a project at once: the one
+    /// that comes second must not give the project back a rule its user has
+    /// taken away meanwhile. A project gets the usual rule in the statement
+    /// that makes its row, and at no other time.
+    #[tokio::test]
+    async fn two_enablings_at_once_do_not_bring_back_a_rule_that_was_cleared() {
+        let w = World::new();
+        let user = w.a_repository();
+        let area = w.up().await;
+        let rule = || async { sqlx::query_scalar::<_, Option<String>>("SELECT git_rule FROM projects_native WHERE project = 'pilot'").fetch_optional(area.db.pool()).await.unwrap().flatten() };
+        // As soon as the project has its rule, its user takes it away.
+        let cleared = async {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while rule().await.is_none() {
+                assert!(Instant::now() < limit, "the project never got its rule");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            area.set_git_rule("pilot", "").await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(area.enable("pilot", &user), area.enable("pilot", &user), cleared);
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(rule().await, None, "an enabling that came second gave the project back the rule its user had taken away");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 }
