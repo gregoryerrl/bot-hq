@@ -47,7 +47,7 @@ use crate::native::followups::FollowUps;
 use crate::native::followups::HookServer;
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::Library;
-use crate::native::runner::{Actor, Places, Report, Runner, State, Waits};
+use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
 use crate::native::tasks::{AtLaunch, Created, Files, Logged, Marked, Synced, Tasks};
 use crate::native::transcript;
 use crate::native::view::{self, Opened, Views};
@@ -362,6 +362,22 @@ impl Native {
         sent
     }
 
+    /// Send again a message whose arrival was never seen: see
+    /// [`Runner::send_again`]. The user's alone.
+    pub async fn send_again(&self, tag: &str, by: Actor) -> anyhow::Result<SentAgain> {
+        let sent = self.runner.send_again(tag, by).await;
+        self.changed_message(tag).await;
+        sent
+    }
+
+    /// Drop a message that still waits, or whose arrival was never seen:
+    /// see [`Runner::cancel`]. The user's alone.
+    pub async fn cancel(&self, tag: &str, by: Actor) -> anyhow::Result<bool> {
+        let dropped = self.runner.cancel(tag, by).await;
+        self.changed_message(tag).await;
+        dropped
+    }
+
     /// Put the task on hold, or take it off: see [`Runner::hold`].
     pub async fn hold(&self, task: i64, on: bool, by: Actor) -> anyhow::Result<()> {
         let held = self.runner.hold(task, on, by).await;
@@ -421,6 +437,18 @@ impl Native {
     /// The same, for the task's project.
     async fn changed_task(&self, task: i64) {
         let project: Option<String> = sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await.ok().flatten();
+        self.changed(project.as_deref());
+    }
+
+    /// The same, for the project of the task a message is for.
+    async fn changed_message(&self, tag: &str) {
+        let project: Option<String> =
+            sqlx::query_scalar("SELECT tasks.project FROM follow_ups JOIN runs ON runs.id = follow_ups.run_id JOIN tasks ON tasks.id = runs.task_id WHERE follow_ups.tag = ?")
+                .bind(tag)
+                .fetch_optional(self.db.pool())
+                .await
+                .ok()
+                .flatten();
         self.changed(project.as_deref());
     }
 }
@@ -1044,6 +1072,45 @@ mod tests {
         assert_eq!((made.number, w.shelf.writers.lock().unwrap().last().copied()), (2, Some(Writer::Driver)));
         area.mark(made.task, "agreed", Actor::Driver).await.unwrap();
         assert_eq!(status(&area, made.task).await, ("agreed".to_string(), Some("driver".to_string())));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A message is sent again, or dropped, in the user's name alone; and
+    /// whoever shows the project is told once for each asking, whatever
+    /// became of it. With the watcher stopped, so that every notice here is
+    /// the area's own.
+    #[tokio::test]
+    async fn a_message_is_sent_again_or_dropped_in_the_users_name_alone() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        area.hold(task, true, Actor::User).await.unwrap();
+        let (tag, _) = area.follow_up(task, "Use tabs.", Actor::Driver).await.unwrap();
+        // As if it had left at a turn's end and was never seen to arrive.
+        sqlx::query("UPDATE follow_ups SET state = 'uncertain', offers = 1, claim_route = 'turn_end', claimed_at = 'then' WHERE tag = ?").bind(&tag).execute(area.db.pool()).await.unwrap();
+        let messages = || async { sqlx::query_as::<_, (String, String, String)>("SELECT tag, state, from_actor FROM follow_ups ORDER BY id").fetch_all(area.db.pool()).await.unwrap() };
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
+
+        assert!(area.send_again(&tag, Actor::Driver).await.is_err(), "the Driver sent a message again");
+        assert_eq!((messages().await.len(), said(&mut changes)), (1, vec![pilot.clone()]), "an asking that was refused is said once");
+        let sent = area.send_again(&tag, Actor::User).await.unwrap();
+        let SentAgain::Queued { tag: anew, report } = sent else { panic!("not queued again: {sent:?}") };
+        assert_eq!(report.code, "held", "{report:?}");
+        assert_eq!(messages().await, [(tag.clone(), "cancelled".to_string(), "driver".to_string()), (anew.clone(), "queued".to_string(), "driver".to_string())]);
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told that a message was sent again");
+
+        assert!(area.cancel(&anew, Actor::Driver).await.is_err(), "the Driver dropped a message");
+        assert_eq!((messages().await[1].1.as_str(), said(&mut changes)), ("queued", vec![pilot.clone()]));
+        assert!(area.cancel(&anew, Actor::User).await.unwrap());
+        assert_eq!((messages().await[1].1.as_str(), said(&mut changes)), ("cancelled", vec![pilot.clone()]), "nobody was told that a message was dropped");
+
+        // A message nobody has is in no project: said for none in particular.
+        assert!(area.send_again("fu-0123456789ab", Actor::User).await.is_err());
+        assert!(!area.cancel("fu-0123456789ab", Actor::User).await.unwrap());
+        assert_eq!(said(&mut changes), [Changed { project: None }, Changed { project: None }]);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
