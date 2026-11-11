@@ -13,19 +13,21 @@
 //! are there before anything can ask for one); then what the last run of
 //! the app left behind is put right (no view is open any more, and every
 //! operation that was under way is looked at again); then the hook's server
-//! listens; then the watcher looks. The start asks whether the area is still
-//! wanted after everything it has waited for: before it puts anything right
-//! (that can take a while, it may read Claude Code's list), before the
-//! server is made, and before the watcher is set to look. When the app is
-//! closing it stops there, and what it has built so far is handed over as
-//! it is.
+//! listens; then the worker that passes on what nobody asked for (what the
+//! watcher finds, and a view's own end); then the watcher looks. The start
+//! asks whether the area is still wanted after everything it has waited
+//! for: before it puts anything right (that can take a while, it may read
+//! Claude Code's list), before the server is made, and before the watcher
+//! is set to look. When the app is closing it stops there, and what it has
+//! built so far is handed over as it is.
 //!
 //! **Ended in this order** ([`Ends::end`]): the watcher (it sets the runner
-//! to work); the hook's server; the views, whose clients are seen out and
-//! written down; and only then the database. Each waits for its own work
-//! that is under way, within the one deadline. The first that has not ended
-//! in time stops the ending there, and the database stays open: something
-//! may still write to it.
+//! to work); the worker that passes changes on (it reads the database, and
+//! is seen to have ended); the hook's server; the views, whose clients are
+//! seen out and written down; and only then the database. Each waits for
+//! its own work that is under way, within the one deadline. The first that
+//! has not ended in time stops the ending there, and the database stays
+//! open: something may still read it or write to it.
 //!
 //! Who may call in, and when, is not this file's business: see
 //! [`crate::native::handle`].
@@ -166,8 +168,14 @@ pub struct Native {
     #[cfg(unix)]
     hooks: Option<tokio::sync::Mutex<HookServer>>,
     changes: broadcast::Sender<Changed>,
-    /// What passes the watcher's changes on.
-    passing_on: Option<tokio::task::AbortHandle>,
+    /// The worker that passes on what nobody asked for: what the watcher
+    /// finds, and a view's own end. It reads the database, so it is the
+    /// area's until it has been seen to end.
+    passing_on: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Called by that worker before it reads whose project a view's end is,
+    /// when set.
+    #[cfg(test)]
+    before_a_view_end_is_passed_on: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl Native {
@@ -189,7 +197,13 @@ impl Native {
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
         let tasks = Tasks::new(db.clone(), config.files);
-        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, watching: None, hooks: None, changes: broadcast::channel(64).0, passing_on: None };
+        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, watching: None,
+            hooks: None,
+            changes: broadcast::channel(64).0,
+            passing_on: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_a_view_end_is_passed_on: Arc::default(),
+        };
         // From here on what was built is `area`'s: a failure ends it before it is told.
         match area.set_going(&dir, &socket, &wanted).await {
             Ok(()) => Ok(area),
@@ -231,6 +245,8 @@ impl Native {
         // whose client ended by itself. This worker reads the database, and is ended with the
         // area, before the database is closed.
         let (mut heard, mut view_ends, changes, db) = (self.watcher.changes(), self.views.ends(), self.changes.clone(), self.db.clone());
+        #[cfg(test)]
+        let pause = Arc::clone(&self.before_a_view_end_is_passed_on);
         let passing_on = tokio::spawn(async move {
             use broadcast::error::RecvError;
             loop {
@@ -242,7 +258,16 @@ impl Native {
                         Err(RecvError::Closed) => break,
                     },
                     ended = view_ends.recv() => match ended {
-                        Ok(task) => Changed { project: project_of(&db, task).await },
+                        Ok(task) => {
+                            #[cfg(test)]
+                            {
+                                let pause = pause.lock().unwrap().clone();
+                                if let Some(pause) = pause {
+                                    pause();
+                                }
+                            }
+                            Changed { project: project_of(&db, task).await }
+                        }
                         Err(RecvError::Lagged(_)) => Changed { project: None },
                         Err(RecvError::Closed) => break,
                     },
@@ -250,7 +275,7 @@ impl Native {
                 let _ = changes.send(changed);
             }
         });
-        self.passing_on = Some(passing_on.abort_handle());
+        *self.passing_on.get_mut() = Some(passing_on);
         self.watching = Some(Arc::clone(&self.watcher).run());
         Ok(())
     }
@@ -507,8 +532,17 @@ impl Ends for Native {
             if let Some(watching) = &self.watching {
                 watching.stop(left()).await.map_err(|_| "the watcher was still at work when the time for ending was up".to_string())?;
             }
-            if let Some(passing_on) = &self.passing_on {
-                passing_on.abort();
+            // The worker that passes changes on reads the database. It is told to end and seen
+            // to have ended before the database is closed. Until it has, it stays the area's: an
+            // end that is asked for again waits for it again.
+            {
+                let mut passing_on = self.passing_on.lock().await;
+                if let Some(worker) = passing_on.as_mut() {
+                    worker.abort();
+                    // Ended whichever way (told to, by itself, or broken off): it is at work no more.
+                    let _ended = tokio::time::timeout(left(), &mut *worker).await.map_err(|_| "the worker that passes changes on was still at work when the time for ending was up".to_string())?;
+                    *passing_on = None;
+                }
             }
             #[cfg(unix)]
             if let Some(hooks) = &self.hooks {
@@ -1296,6 +1330,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(said(&mut changes), [] as [Changed; 0], "the end of a view was said more than once");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// Advisory 7a0fa966. The worker that passes changes on reads the
+    /// database. The area's end tells it to end and waits until it has: the
+    /// database is closed only then. When the time is up first, the end says
+    /// so, the worker is still the area's, and an end that is asked for
+    /// again sees it out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_areas_end_waits_for_the_worker_that_passes_changes_on() {
+        let mut w = World::new();
+        w.client = Some("echo bye");
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        // The worker is held where it is about to read whose project a view's end is.
+        let (held, reached) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        let holding = held.lock().unwrap();
+        let pause: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let (held, reached) = (Arc::clone(&held), Arc::clone(&reached));
+            move || {
+                reached.fetch_add(1, Ordering::SeqCst);
+                drop(held.lock().unwrap());
+            }
+        });
+        *area.before_a_view_end_is_passed_on.lock().unwrap() = Some(pause);
+        area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        eventually("the worker is passing the view's end on", || reached.load(Ordering::SeqCst) == 1).await;
+
+        let not_yet = area.end(Instant::now() + Duration::from_millis(300)).await.expect_err("the area was called ended while its worker was still at work");
+        assert!(not_yet.contains("passes changes on"), "{not_yet}");
+        assert!(!area.db.pool().is_closed(), "the database was closed under a worker that reads it");
+        drop(holding);
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        assert!(area.db.pool().is_closed());
     }
 
     /// Whoever shows a project is told after the last thing was written,
