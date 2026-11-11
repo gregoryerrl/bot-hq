@@ -168,6 +168,14 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
     text
 }
 
+/// Under whose name the library keeps what `by` writes.
+fn writer_of(by: Actor) -> Writer {
+    match by {
+        Actor::User => Writer::Planner,
+        Actor::Driver => Writer::Driver,
+    }
+}
+
 pub struct Tasks {
     db: NativeDb,
     library: Arc<dyn Files>,
@@ -210,8 +218,9 @@ impl Tasks {
     /// without a title, and when no number is left.
     ///
     /// An error after the file was saved says so, with the file's path: the
-    /// task is then made by the next look, and not by a second call.
-    pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
+    /// task is then made by the next look, and not by a second call. The
+    /// library's history names who made it.
+    pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str, by: Actor) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
         let looked = self.sync_looked(project).await?;
@@ -230,7 +239,7 @@ impl Tasks {
         let path = taskfile::suggested_path(number, title);
         let file = taskfile::TaskFile::new(number, title, source, brief);
         // The file first: one that is saved without its row is found by the next look.
-        let said = self.library.write(project, &path, &file.render(), Seen::Nothing, Writer::Planner).await?;
+        let said = self.library.write(project, &path, &file.render(), Seen::Nothing, writer_of(by)).await?;
         let at = now();
         let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'idea', ?, ?)")
             .bind(project)
@@ -321,10 +330,11 @@ impl Tasks {
     /// again, and the line is added to what it holds then. Nothing that was
     /// read before is written. No other refusal is tried again.
     async fn log_held(&self, project: &str, task: i64, number: i64, by: Actor, what: &str) -> Logged {
-        let (who, writer) = match by {
-            Actor::User => ("you", Writer::Planner),
-            Actor::Driver => ("driver", Writer::Driver),
+        let who = match by {
+            Actor::User => "you",
+            Actor::Driver => "driver",
         };
+        let writer = writer_of(by);
         let when = taskfile::log_stamp();
         let mut tried_before = false;
         loop {

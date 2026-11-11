@@ -274,21 +274,26 @@ async fn a_new_task_gets_a_number_nobody_has_and_its_file_and_its_row() {
     f.take_away("004-old.md");
     f.put("006-other.md", file(6, "Another"));
     // Number 4 is a row's (its file is gone); number 6 a file's that no look has seen yet.
-    let made = f.tasks.create(PROJECT, "Fix the export button", Some("issue 431"), "Make it download a CSV.").await.unwrap();
+    let made = f.tasks.create(PROJECT, "Fix the export button", Some("issue 431"), "Make it download a CSV.", Actor::User).await.unwrap();
     assert_eq!((made.number, made.path.as_str()), (7, "tasks/007-fix-the-export-button.md"));
     let on_disk = f.on_disk("007-fix-the-export-button.md");
     assert!(on_disk.contains("task: 7") && on_disk.contains("title: Fix the export button") && on_disk.contains("source: issue 431") && on_disk.contains("Make it download a CSV."), "{on_disk}");
     assert!(f.rows().await.contains(&"7 idea Fix the export button @ tasks/007-fix-the-export-button.md".to_string()), "{:?}", f.rows().await);
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT id FROM tasks WHERE number = 7").fetch_one(f.db.pool()).await.unwrap(), made.task);
+    assert!(f.last_snapshot().contains("native-planner"), "{}", f.last_snapshot());
     // Two at once.
-    let (a, b) = tokio::join!(f.tasks.create(PROJECT, "One", None, "Do one."), f.tasks.create(PROJECT, "Two", None, "Do two."));
+    let (a, b) = tokio::join!(f.tasks.create(PROJECT, "One", None, "Do one.", Actor::User), f.tasks.create(PROJECT, "Two", None, "Do two.", Actor::User));
     let mut numbers = [a.unwrap().number, b.unwrap().number];
     numbers.sort();
     assert_eq!(numbers, [8, 9], "two tasks made at once shared a number");
+    // The Driver makes one: the library's history says whose it is.
+    let made = f.tasks.create(PROJECT, "By the Driver", None, "Do it.", Actor::Driver).await.unwrap();
+    assert_eq!(made.number, 10);
+    assert!(f.last_snapshot().contains("native-driver"), "{}", f.last_snapshot());
     // A file cannot be read: no task is made.
     f.put("011-unreadable.md", [0xff, 0xfe, 0x00, 0xff]);
     let before = (f.rows().await, f.names());
-    let refused = f.tasks.create(PROJECT, "Three", None, "Do three.").await.expect_err("a task was made while a file could not be read");
+    let refused = f.tasks.create(PROJECT, "Three", None, "Do three.", Actor::User).await.expect_err("a task was made while a file could not be read");
     assert!(format!("{refused:#}").contains("011-unreadable.md"), "{refused:#}");
     assert_eq!((f.rows().await, f.names()), before);
 }
@@ -298,12 +303,12 @@ async fn a_new_task_gets_a_number_nobody_has_and_its_file_and_its_row() {
 #[tokio::test]
 async fn a_new_tasks_row_is_as_its_file_has_it() {
     let f = fixture().await;
-    f.tasks.create(PROJECT, "  Fix   the\nexport button ", None, "").await.unwrap();
+    f.tasks.create(PROJECT, "  Fix   the\nexport button ", None, "", Actor::User).await.unwrap();
     let made = f.rows().await;
     assert_eq!(made, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
     assert_eq!(f.look().await, Synced { problems: vec![], complete: true });
     assert_eq!(f.rows().await, made, "the first look after a task was made changed its row");
-    let refused = f.tasks.create(PROJECT, " \n ", None, "Do it.").await.expect_err("a task without a title was made");
+    let refused = f.tasks.create(PROJECT, " \n ", None, "Do it.", Actor::User).await.expect_err("a task without a title was made");
     assert!(format!("{refused:#}").contains("title"), "{refused:#}");
     assert_eq!((f.rows().await, f.names()), (made, vec!["001-fix-the-export-button.md".to_string()]));
 }
@@ -314,7 +319,7 @@ async fn a_new_tasks_row_is_as_its_file_has_it() {
 async fn a_task_whose_file_was_saved_has_its_row_whatever_the_index_did() {
     let f = fixture().await;
     f.the_index_takes_nothing().await;
-    let made = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.").await.expect("a task whose file was saved was reported as not made");
+    let made = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.", Actor::User).await.expect("a task whose file was saved was reported as not made");
     assert!(made.said.contains("NOT indexed"), "{}", made.said);
     assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-fix-the-export-button.md"]);
     assert_eq!(f.names(), ["001-fix-the-export-button.md"]);
@@ -595,7 +600,7 @@ async fn a_file_that_went_missing_while_it_was_looked_for_was_not_read() {
     f.take_away("002-login.md");
     let failed = f.tasks.sync(PROJECT).await.expect_err("a look that could not list the folder said what it found");
     assert!(format!("{failed:#}").contains("cannot be listed today"), "{failed:#}");
-    assert!(f.tasks.create(PROJECT, "Three", None, "Do three.").await.is_err(), "a task was made without a look");
+    assert!(f.tasks.create(PROJECT, "Three", None, "Do three.", Actor::User).await.is_err(), "a task was made without a look");
     assert!(f.tasks.brief_at_launch(f.id(1).await).await.is_err(), "a task had a brief to start from without a look");
     assert_eq!((f.rows().await, f.names()), (rows, vec!["001-export.md".to_string()]));
 }
@@ -609,14 +614,14 @@ async fn a_file_that_went_missing_while_it_was_looked_for_was_not_read() {
 async fn no_task_is_made_when_no_number_is_left() {
     let f = fixture().await;
     f.put("last.md", file(i64::MAX, "The last one"));
-    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.").await.expect_err("a task was made with a number that there is not");
+    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.", Actor::User).await.expect_err("a task was made with a number that there is not");
     let said = format!("{refused:#}");
     assert!(said.contains(&format!("task {} (tasks/last.md)", i64::MAX)), "{said}");
     assert!(!said.contains("smaller number") && said.contains("keeps it also when its file gets another number") && said.contains("can still be added by hand"), "{said}");
     assert_eq!((f.rows().await.len(), f.names()), (1, vec!["last.md".to_string()]));
     // The file gets another number: the record keeps the old one, and the refusal says what became of its file.
     f.put("last.md", file(3, "The last one"));
-    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.").await.expect_err("a number was taken twice");
+    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.", Actor::User).await.expect_err("a number was taken twice");
     let said = format!("{refused:#}");
     assert!(said.contains(&format!("task {} (its file is gone: it was tasks/last.md)", i64::MAX)), "{said}");
     // By hand, under a free number.
@@ -632,7 +637,7 @@ async fn no_task_is_made_when_no_number_is_left() {
 async fn a_new_task_whose_row_could_not_be_written_is_made_by_the_next_look() {
     let f = fixture().await;
     sqlx::query("CREATE TRIGGER no_row BEFORE INSERT ON tasks WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'test row unavailable'); END").execute(f.db.pool()).await.unwrap();
-    let refused = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.").await.expect_err("a task without a row was reported as made");
+    let refused = f.tasks.create(PROJECT, "Fix the export button", None, "Make it download a CSV.", Actor::User).await.expect_err("a task without a row was reported as made");
     let said = format!("{refused:#}");
     assert!(said.contains("task 1") && said.contains("tasks/001-fix-the-export-button.md") && said.contains("test row unavailable"), "{said}");
     assert_eq!((f.rows().await.len(), f.names()), (0, vec!["001-fix-the-export-button.md".to_string()]));
