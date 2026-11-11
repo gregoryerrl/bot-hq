@@ -175,8 +175,8 @@ impl Native {
             return Ok(());
         }
         std::fs::create_dir_all(dir.join(NEUTRAL)).with_context(|| format!("making {}", dir.join(NEUTRAL).display()))?;
-        // The app that had the views open is gone, and so are its terminals. Before the server
-        // listens: an open view keeps messages from a session.
+        // The app that had the views open is gone, and so are its terminals. Put right while
+        // nothing can open a view and nothing yet asks whether one is open.
         self.follow_ups.clear_attached().await?;
         // What was under way when the app went: looked at again, never run again.
         self.runner.reconcile().await?;
@@ -243,11 +243,16 @@ impl Ends for Native {
             let quiet = self.views.shut_down(left()).await.map_err(|_| "a task's view was still being ended when the time for ending was up".to_string())?;
             // Nothing of the area is at work any more: now its database.
             self.db.close().await;
-            let asked = quiet.still_running.iter().map(|run| format!("the client of run {run}'s view was asked to leave, and then told to end, and had not ended"));
-            let never_asked = quiet.untouched.iter().map(|run| format!("the client of run {run}'s view still ran and was never asked to leave: nothing of the run could be read or written"));
-            Ok(asked.chain(never_asked).collect())
+            Ok(left_as_they_were(&quiet))
         })
     }
+}
+
+/// The clients of task views that the area's end left running, in words.
+fn left_as_they_were(quiet: &view::Quiet) -> Vec<String> {
+    let asked = quiet.still_running.iter().map(|run| format!("the client of run {run}'s view was asked to leave, and then told to end, and had not ended"));
+    let never_asked = quiet.untouched.iter().map(|run| format!("the client of run {run}'s view still ran and was never asked to leave: nothing of the run could be read or written"));
+    asked.chain(never_asked).collect()
 }
 
 #[cfg(test)]
@@ -382,6 +387,17 @@ mod tests {
         async fn the_start(&self, area: &Native) -> String {
             sqlx::query_scalar("SELECT state FROM ops WHERE kind = 'start'").fetch_one(area.db.pool()).await.unwrap()
         }
+    }
+
+    /// What the area's end left running is said run by run, and how far
+    /// each client was taken.
+    #[test]
+    fn the_clients_an_end_left_running_are_named() {
+        assert_eq!(left_as_they_were(&view::Quiet::default()), Vec::<String>::new());
+        let said = left_as_they_were(&view::Quiet { still_running: vec![3, 5], untouched: vec![8] });
+        assert_eq!(said.len(), 3);
+        assert!(said[0].contains("run 3") && said[1].contains("run 5") && said[0].contains("told to end"), "{said:?}");
+        assert!(said[2].contains("run 8") && said[2].contains("never asked to leave"), "{said:?}");
     }
 
     fn soon() -> Instant {
