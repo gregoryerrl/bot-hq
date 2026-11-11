@@ -611,3 +611,23 @@ async fn no_task_is_made_when_no_number_is_left() {
     assert!(said.contains(&format!("task {}", i64::MAX)) && said.contains("tasks/last.md"), "{said}");
     assert_eq!((f.rows().await.len(), f.names()), (1, vec!["last.md".to_string()]));
 }
+
+/// A problem on a task stands until a whole look takes it back. While it
+/// stands the task gets no log line: of two files that carry its number,
+/// the one that can still be read is not thereby the task's.
+#[tokio::test]
+async fn a_log_line_is_not_written_while_the_tasks_problem_stands() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("001-copy.md", file(1, "A copy"));
+    f.look().await;
+    let task = f.id(1).await;
+    // One of the two can no longer be read: the look is not whole, and the problem stays.
+    f.put("001-copy.md", [0xff, 0xfe, 0x00, 0xff]);
+    let marked = f.tasks.set_status(task, "agreed", Actor::User).await.unwrap();
+    assert_eq!(marked.status, "agreed");
+    assert!(matches!(&marked.logged, Some(Logged::NotWritten(why)) if why.starts_with("two files carry task 1")), "{marked:?}");
+    let logged = f.tasks.log(task, Actor::Driver, "started").await.unwrap();
+    assert!(matches!(&logged, Logged::NotWritten(why) if why.starts_with("two files carry task 1")), "{logged:?}");
+    assert_eq!((f.on_disk("001-export.md"), f.writes()), (file(1, "Fix the export button"), 0), "the file that could still be read was taken for the task's");
+}

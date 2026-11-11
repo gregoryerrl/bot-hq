@@ -306,7 +306,8 @@ impl Tasks {
     /// [`Self::log`], for whoever holds the project already.
     ///
     /// The line is added to the file that carries the task's number in a
-    /// look made now, and saved over exactly the text that look read. When
+    /// look made now, and saved over exactly the text that look read. A
+    /// task with a problem gets none, whatever the look could read. When
     /// the library says the file is no longer that text, the whole of it is
     /// done once more from a fresh look: the file is found by the number
     /// again, and the line is added to what it holds then. Nothing that was
@@ -323,10 +324,19 @@ impl Tasks {
                 Ok(looked) => looked,
                 Err(failed) => return Logged::NotWritten(format!("{failed:#}")),
             };
+            // A problem on the row stands until a whole look takes it back. While it stands, a file
+            // that can be read is not thereby the task's: of two that carry its number, the other
+            // may be the one that was missed.
+            let problem: Option<String> = match sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await {
+                Ok(problem) => problem,
+                Err(failed) => return Logged::NotWritten(format!("whether task {number} has a problem could not be read: {failed}")),
+            };
+            if let Some(problem) = problem {
+                return Logged::NotWritten(problem);
+            }
             let Some(read) = looked.files.get(&number) else {
-                // The look has written down why, unless the file that is the task's is one it could not read.
-                let problem: Option<String> = sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await.ok().flatten().flatten();
-                return Logged::NotWritten(problem.unwrap_or_else(|| format!("no file under `{FOLDER}/` that could be read carries task {number} ({})", looked.missed())));
+                // No problem and no file: the file that is the task's is one the look could not read.
+                return Logged::NotWritten(format!("no file under `{FOLDER}/` that could be read carries task {number} ({})", looked.missed()));
             };
             let mut with_line = read.file.clone();
             with_line.append_log(&when, who, what);
