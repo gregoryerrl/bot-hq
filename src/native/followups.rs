@@ -174,6 +174,15 @@ impl FollowUps {
         Ok(())
     }
 
+    /// [`Self::set_attached`] as one part of a change that its caller
+    /// commits whole, or not at all. The view is the user's once that
+    /// change is committed.
+    pub async fn set_attached_within(within: &mut sqlx::SqliteConnection, run_id: i64, attached: bool) -> Result<()> {
+        let done = sqlx::query(SET_ATTACHED).bind(attached).bind(run_id).execute(within).await?;
+        ensure!(done.rows_affected() == 1, "run {run_id} is not known, so no view of it is recorded");
+        Ok(())
+    }
+
     /// No view outlives the app: at start, none is open.
     pub async fn clear_attached(&self) -> Result<()> {
         sqlx::query("UPDATE runs SET attached = 0 WHERE attached != 0").execute(self.db.pool()).await?;
@@ -831,6 +840,19 @@ mod tests {
         assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().unwrap().follow_up.text, "second");
         // A view of a run that does not exist is not recorded as open.
         assert!(f.set_attached(run + 99, true).await.is_err());
+        // The same as one part of a larger change: nothing is taken once that change is committed,
+        // and nothing was changed by one that is not.
+        let mut change = db.pool().begin().await.unwrap();
+        FollowUps::set_attached_within(&mut change, run, true).await.unwrap();
+        assert!(FollowUps::set_attached_within(&mut change, run + 99, true).await.is_err());
+        drop(change);
+        f.enqueue(run, "third", Sender::User).await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().unwrap().follow_up.text, "third");
+        f.enqueue(run, "fourth", Sender::User).await.unwrap();
+        let mut change = db.pool().begin().await.unwrap();
+        FollowUps::set_attached_within(&mut change, run, true).await.unwrap();
+        change.commit().await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
     }
 
     /// Finding 6548e725, in the order that went wrong: the claim is already
