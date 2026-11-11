@@ -168,6 +168,9 @@ pub struct Quiet {
     /// written down for them: their openings stand as under way, which the
     /// next start of the app takes as not known.
     pub still_running: Vec<i64>,
+    /// The runs whose clients still ran and were never asked to leave:
+    /// nothing of the run could be read or written when its turn came.
+    pub untouched: Vec<i64>,
 }
 
 /// [`Views::shut_down`]'s wait ran out while something was still being
@@ -189,8 +192,9 @@ pub struct Views {
     /// Held, shared, by whatever may write for a view, for as long as it
     /// may: see [`Views::counted`].
     waiting: Arc<tokio::sync::RwLock<()>>,
-    /// See [`Quiet::still_running`].
-    still_running: Mutex<Vec<i64>>,
+    /// What whoever waited for a client's end left behind when it let go
+    /// with the client still running: see [`Quiet`].
+    left_running: Mutex<Quiet>,
     /// Called between the two steps of [`Views::counted`], when set.
     #[cfg(test)]
     between_the_steps: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -213,7 +217,7 @@ impl Views {
             pace,
             closing,
             waiting: Arc::default(),
-            still_running: Mutex::default(),
+            left_running: Mutex::default(),
             #[cfg(test)]
             between_the_steps: Mutex::default(),
         });
@@ -331,7 +335,7 @@ impl Views {
     /// undone (a client that does not end, an end that cannot be written)
     /// is found by the next start of the app as an opening under way, and
     /// taken as not known. A client that has not ended is let go of here,
-    /// and said to be still running ([`Quiet::still_running`]).
+    /// whichever way this ends, and said to be still running ([`Quiet`]).
     async fn until_ended(self: Arc<Self>, task: i64, run: i64, terminal: Arc<SessionTerminal>, _counted: tokio::sync::OwnedRwLockReadGuard<()>) {
         let mut closing = self.closing.subscribe();
         let going_away = tokio::select! {
@@ -343,7 +347,7 @@ impl Views {
         while let Err(failed) = self.ended(task, run, &terminal).await {
             if last_try {
                 tracing::warn!(task, run, "the end of a view's terminal could not be written down before the app went away: {failed:#}");
-                return;
+                break;
             }
             tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
             tokio::select! {
@@ -353,12 +357,15 @@ impl Views {
             pause = (pause * 2).min(self.pace.retry * 20);
         }
         // Only an app that is going away gets here with a client that still
-        // runs: it was asked to leave, and told to end, and has not. Nobody
-        // waits for its end from here on.
+        // runs, and nobody waits for that client's end from here on. Either
+        // it was asked to leave, and told to end, and has not ended; or it
+        // was never asked, because nothing of its run could be read.
         if !terminal.is_dead() {
-            let mut still_running = self.still_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !still_running.contains(&run) {
-                still_running.push(run);
+            let mut left = self.left_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if terminal.told_to_end() {
+                left.still_running.push(run);
+            } else {
+                left.untouched.push(run);
             }
         }
     }
@@ -377,17 +384,20 @@ impl Views {
     ///
     /// `Ok` is not "every client has ended". A client that minds neither
     /// its key for leaving nor being told to end is still there, with
-    /// nobody waiting for its end any more; `Ok` says which runs' clients
-    /// those are. Nothing is written down for them, so their openings stand
-    /// as under way, which the next start of the app takes as not known.
+    /// nobody waiting for its end any more; so is one that was never asked
+    /// to leave, because nothing of its run could be read. `Ok` says which
+    /// runs' clients those are ([`Quiet`]). Nothing is written down for
+    /// them, so their openings stand as under way, which the next start of
+    /// the app takes as not known.
     pub async fn shut_down(&self, wait: Duration) -> Result<Quiet, StillEnding> {
         self.closing.send_replace(true);
         // Alone with the lock: nobody is counted any more.
         match tokio::time::timeout(wait, self.waiting.write()).await {
             Ok(_alone) => {
-                let mut still_running = self.still_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-                still_running.sort_unstable();
-                Ok(Quiet { still_running })
+                let mut left = self.left_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                left.still_running.sort_unstable();
+                left.untouched.sort_unstable();
+                Ok(left)
             }
             Err(_) => Err(StillEnding),
         }
@@ -1239,11 +1249,11 @@ mod tests {
         w.open().await;
         let term = w.terminal().await;
         eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
-        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet { still_running: vec![1] }));
+        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet { still_running: vec![1], untouched: vec![] }));
         assert!(!term.is_dead(), "the stand-in client ended after all");
         assert_eq!(w.record().await, on_record(1, &["attach running"]), "something was written down for a client that has not ended");
         // Asked again, it says the same.
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet { still_running: vec![1] }));
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet { still_running: vec![1], untouched: vec![] }));
         w.end_the_unmoved_client();
         // The next start of the app: no view is open, and what became of that opening is not known.
         w.follow_ups.clear_attached().await.unwrap();
@@ -1260,6 +1270,24 @@ mod tests {
         let term = w.terminal().await;
         eventually!(term.is_dead(), "the stand-in client did not end");
         assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(Quiet::default()));
+    }
+
+    /// The reviewer's follow-up to advisory bee69f3d. Nothing of a run can
+    /// be read when the app goes away: its client is not asked to leave
+    /// (what became of it could not be written down), and it is still
+    /// running when the shutting down is through. It is named too, apart
+    /// from the clients that were told to end and did not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_says_which_clients_it_never_asked_to_leave() {
+        let w = World::new("sleep 30").await;
+        w.shows(true);
+        w.open().await;
+        let term = w.terminal().await;
+        w.db.close().await;
+        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(Quiet { still_running: vec![], untouched: vec![1] }));
+        assert!(!term.is_dead(), "a client was ended although nothing could be written down for it");
+        assert!(!term.told_to_end());
+        term.kill();
     }
 
     /// Finding b0875e6f. Whoever is to write for a view is counted before it

@@ -374,6 +374,12 @@ impl SessionTerminal {
         end.exited.map(|with_0| with_0 && !end.told_to_end)
     }
 
+    /// Whether the terminal's program was told to end through this terminal
+    /// ([`Self::kill`]) before its end was on record.
+    pub fn told_to_end(&self) -> bool {
+        self.end.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).told_to_end
+    }
+
     /// Wait until the terminal's process has exited and been reaped. No
     /// polling: the reader thread notifies on the exit as on every output.
     pub async fn wait_dead(&self) {
@@ -1281,12 +1287,15 @@ mod tests {
         // Told to end after its end is on record: that changes nothing of how it ended.
         left.kill();
         assert_eq!(left.exited_cleanly(), Some(true), "a program that had left by itself was taken for one that was told to end");
+        assert!(!left.told_to_end());
         let failed = run("exit 3");
         assert!(wait_for(&failed, |t| t.is_dead(), 5_000).await);
         assert_eq!(failed.exited_cleanly(), Some(false));
         let running = run(script::STAY_ALIVE);
         assert_eq!(running.exited_cleanly(), None, "a program that still runs was said to have ended");
+        assert!(!running.told_to_end());
         running.kill();
+        assert!(running.told_to_end(), "a program that was told to end is not said to have been");
         assert!(wait_for(&running, |t| t.is_dead(), 5_000).await);
         assert_eq!(running.exited_cleanly(), Some(false));
         // Told to end, it catches that and exits with 0 all the same.
