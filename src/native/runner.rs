@@ -1108,8 +1108,8 @@ impl Runner {
     /// while a session is listed under the run's name (looking again takes
     /// that one), and not while the list cannot be read whole.
     ///
-    /// A wake: it is given up, and its message becomes the user's to decide;
-    /// the run and its session stay the task's, and the next
+    /// A wake: it is given up, and its message becomes the user's to decide,
+    /// in one change; the run and its session stay the task's, and the next
     /// message may wake the session. What the list shows does not matter
     /// here: a session that is running does not say that the wake arrived.
     pub async fn release(&self, task_id: i64, by: Actor) -> Result<Report> {
@@ -1150,21 +1150,24 @@ impl Runner {
         if !self.wake_unsettled(run.id).await? {
             return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the task has no start or wake that is unsettled").await;
         }
+        // One change: the wakes are given up and what each of them carried
+        // becomes the user's to decide, or neither.
+        let mut giving_up = self.db.pool().begin().await?;
         let given_up = sqlx::query(
             "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind = 'resume' AND state IN ('running', 'unknown') RETURNING payload",
         )
         .bind(now())
         .bind(run.id)
-        .fetch_all(self.db.pool())
+        .fetch_all(&mut *giving_up)
         .await?;
-        // What each of those wakes carried is the user's to decide now.
         for row in given_up {
             let payload: Option<String> = row.try_get("payload")?;
             let payload = payload.as_deref().and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok());
             if let Some((tag, offer)) = payload.as_ref().and_then(|payload| payload["tag"].as_str().zip(payload["offer"].as_i64())) {
-                self.follow_ups.mark_uncertain(tag, offer).await?;
+                FollowUps::mark_uncertain_within(&mut giving_up, tag, offer).await?;
             }
         }
+        giving_up.commit().await?;
         let text = "the wake was given up, and what becomes of its message is yours to decide. If that wake arrives after all, the session runs with it all the same";
         self.finish(op, Some(run.id), State::Succeeded, "released", text).await
     }
@@ -2903,6 +2906,16 @@ mod tests {
         let (w, again) = a_wake_cut_short().await;
         assert_eq!(word(&again.release(w.task, Actor::Driver).await.unwrap()), (State::Failed, "users_only"));
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "wake_unsettled"));
+        // Advisory 1d1fbc54: giving the wake up and making its message yours to decide are one change.
+        // If the second cannot be written, the first is not written either.
+        sqlx::query("CREATE TRIGGER no_decision BEFORE UPDATE OF state ON follow_ups WHEN NEW.state = 'uncertain' BEGIN SELECT RAISE(ABORT, 'the message could not be written'); END")
+            .execute(w.db.pool())
+            .await
+            .unwrap();
+        assert!(again.release(w.task, Actor::User).await.is_err());
+        let left = (w.ops().await[1].clone(), w.states().await);
+        assert_eq!(left, ("resume user unknown outcome_unknown".to_string(), vec!["claimed 1".to_string(), "queued 0".to_string()]), "a wake was given up and its message left as it was");
+        sqlx::query("DROP TRIGGER no_decision").execute(w.db.pool()).await.unwrap();
         // Your word needs nothing from the list, which may not even be readable.
         w.fake.unreadable.store(true, Ordering::SeqCst);
         let report = again.release(w.task, Actor::User).await.unwrap();

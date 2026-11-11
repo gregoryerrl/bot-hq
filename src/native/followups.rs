@@ -238,10 +238,17 @@ impl FollowUps {
     /// Offer `offer` of `tag` has no record in the transcript in time, or
     /// none that can be read: nothing more is done with it without the user.
     pub async fn mark_uncertain(&self, tag: &str, offer: i64) -> Result<bool> {
+        let mut alone = self.db.pool().acquire().await?;
+        Self::mark_uncertain_within(&mut alone, tag, offer).await
+    }
+
+    /// [`Self::mark_uncertain`] as one part of a change that its caller
+    /// commits whole, or not at all.
+    pub async fn mark_uncertain_within(within: &mut sqlx::SqliteConnection, tag: &str, offer: i64) -> Result<bool> {
         let done = sqlx::query("UPDATE follow_ups SET state = 'uncertain' WHERE tag = ? AND state = 'claimed' AND offers = ?")
             .bind(tag)
             .bind(offer)
-            .execute(self.db.pool())
+            .execute(within)
             .await?;
         Ok(done.rows_affected() == 1)
     }
