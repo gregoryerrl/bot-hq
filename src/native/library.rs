@@ -31,6 +31,8 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::meeting::tools::cl_exclusion;
+use crate::signaling::LibraryPushKind;
+use crate::signaling::LibraryPushSeen;
 use crate::signaling::SignalingBridge;
 
 /// The file in a project's library folder that says what the Driver may
@@ -76,20 +78,88 @@ pub enum Seen<'a> {
     Text(&'a str),
 }
 
+/// Which way the last try to push the library went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushKind {
+    /// It reached the remote.
+    Pushed,
+    /// The remote had everything already.
+    UpToDate,
+    /// The library has no remote: it is kept on this computer only.
+    NoRemote,
+    /// A credential-shaped file is tracked in the library. Nothing is pushed
+    /// until it is taken out.
+    Refused,
+    /// git failed: offline, not allowed, or the remote has moved on.
+    Failed,
+    /// The try broke off: what became of it is not known.
+    Broke,
+}
+
+/// What the last try to push the WHOLE library to its remote came to, in
+/// this run of the app: see [`Library::last_push`].
+///
+/// It is the library's, not a write's: the try may have followed a write of
+/// another project, or of a classic session, and a write made a moment ago
+/// may not have been tried yet. It says how the library's backup stood
+/// when it was last tried, and nothing about one file in particular.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSeen {
+    /// When that try ended: UTC, RFC 3339.
+    pub at: String,
+    pub kind: PushKind,
+    /// One line about it, bounded, with nothing of a credential's shape.
+    pub summary: String,
+}
+
+/// Whether a write's account ([`Library::write`], [`Library::append`]) says
+/// that the file was saved and the library's index could not be brought up
+/// to date after. Read at the account's start, where the bridge's own word
+/// for it stands, and never looked for inside it: a file's name stands
+/// there too.
+pub fn not_indexed(said: &str) -> bool {
+    said.starts_with(SignalingBridge::CL_WRITTEN_NOT_INDEXED)
+}
+
+/// What to tell whoever saved a file whose account says [`not_indexed`].
+pub const NOT_INDEXED_ADVICE: &str =
+    "It is saved. The library's index did not take it up, so a search of the library does not find it yet. Have the library's folder read again (a rescan); do not save it a second time.";
+
 /// Whether a write was refused because the file is not as its writer saw it.
 /// The file is untouched; read it again and redo the change.
 pub fn is_conflict(refusal: &anyhow::Error) -> bool {
     refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT))
 }
 
+/// The bridge's word about a push, as the area passes it on.
+fn push_seen(theirs: LibraryPushSeen) -> PushSeen {
+    let kind = match theirs.kind {
+        LibraryPushKind::Pushed => PushKind::Pushed,
+        LibraryPushKind::UpToDate => PushKind::UpToDate,
+        LibraryPushKind::NoRemote => PushKind::NoRemote,
+        LibraryPushKind::RefusedSecrets => PushKind::Refused,
+        LibraryPushKind::Failed => PushKind::Failed,
+        LibraryPushKind::Broke => PushKind::Broke,
+    };
+    PushSeen { at: theirs.at, kind, summary: theirs.summary }
+}
+
 /// A write's outcome as the area takes it. The bridge refuses a write that
 /// it saved when it could not bring the library's index up to date after.
 /// The file holds the new text all the same: that is a write that was made,
 /// and its account says what was not done.
+///
+/// That account begins with the bridge's own word for it, whatever the
+/// bridge wrapped around its refusal: [`not_indexed`] reads it there.
 fn made(outcome: Result<String>) -> Result<String> {
-    match outcome {
-        Err(refusal) if refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITTEN_NOT_INDEXED)) => Ok(format!("{refusal:#}")),
-        outcome => outcome,
+    let refusal = match outcome {
+        Ok(said) => return Ok(said),
+        Err(refusal) => refusal,
+    };
+    let causes: Vec<String> = refusal.chain().map(|cause| cause.to_string()).collect();
+    match causes.iter().position(|cause| cause.starts_with(SignalingBridge::CL_WRITTEN_NOT_INDEXED)) {
+        Some(at) => Ok(causes[at..].join(": ")),
+        None => Err(refusal),
     }
 }
 
@@ -228,6 +298,13 @@ impl Library {
         Self { bridge }
     }
 
+    /// What the last try to push the whole library came to: see
+    /// [`PushSeen`]. `None`: none has been tried in this run of the app,
+    /// which says nothing either way about the library's backup.
+    pub fn last_push(&self) -> Option<PushSeen> {
+        self.bridge.library_push_seen().map(push_seen)
+    }
+
     /// The project's library folder.
     async fn root(&self, project: &str) -> Result<PathBuf> {
         ensure!(!project.trim().is_empty(), "a project is needed");
@@ -346,6 +423,44 @@ impl Library {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A write that was saved while the index could not follow is told as
+    /// made, and its account begins with the bridge's own word for that,
+    /// whatever the bridge wrapped around it. That word is read at the
+    /// account's start only.
+    #[test]
+    fn an_account_of_a_saved_write_that_was_not_indexed_begins_with_that() {
+        let mark = SignalingBridge::CL_WRITTEN_NOT_INDEXED;
+        let plain = made(Err(anyhow::anyhow!("{mark}: created 'tasks/001-a.md'. Indexing failed: no room."))).expect("a saved write was told as not made");
+        assert!(plain.starts_with(mark) && plain.ends_with("no room.") && not_indexed(&plain), "{plain}");
+        let wrapped = made(Err(anyhow::anyhow!("{mark}: created 'tasks/001-a.md'.").context("writing for the planner"))).expect("a saved write was told as not made");
+        assert_eq!((wrapped.as_str(), not_indexed(&wrapped)), (format!("{mark}: created 'tasks/001-a.md'.").as_str(), true));
+        // A write that was indexed, also one of a file with that word in its name.
+        for said in ["created 'tasks/001-a.md' (12 lines)".to_string(), format!("created 'tasks/{mark}.md' (3 lines)")] {
+            assert_eq!((made(Ok(said.clone())).unwrap(), not_indexed(&said)), (said.clone(), false));
+        }
+        // Any other refusal stays a refusal.
+        assert!(made(Err(anyhow::anyhow!("write conflict: 'tasks/001-a.md' has changed"))).is_err());
+        assert!(NOT_INDEXED_ADVICE.contains("do not save it a second time"));
+    }
+
+    /// The bridge's word about the library's last push, as the area passes
+    /// it on: each kind stays itself.
+    #[test]
+    fn the_last_push_is_passed_on_with_its_own_kind() {
+        use LibraryPushKind as Theirs;
+        for (theirs, ours) in [
+            (Theirs::Pushed, PushKind::Pushed),
+            (Theirs::UpToDate, PushKind::UpToDate),
+            (Theirs::NoRemote, PushKind::NoRemote),
+            (Theirs::RefusedSecrets, PushKind::Refused),
+            (Theirs::Failed, PushKind::Failed),
+            (Theirs::Broke, PushKind::Broke),
+        ] {
+            let passed_on = push_seen(LibraryPushSeen { at: "2026-11-11T23:00:00.000Z".into(), kind: theirs, summary: "one line".into() });
+            assert_eq!(passed_on, PushSeen { at: "2026-11-11T23:00:00.000Z".into(), kind: ours, summary: "one line".into() });
+        }
+    }
 
     #[test]
     fn a_library_path_is_relative_and_stays_inside() {

@@ -1972,7 +1972,7 @@ mod tests {
     /// all. Deleting the call in `cl_write_file` turns this red.
     #[tokio::test]
     async fn a_cl_write_reaches_the_remote_unless_it_carries_a_credential() {
-        use crate::signaling::bridge::cl_push::LibraryPushKind;
+        use crate::signaling::bridge::LibraryPushKind;
         let (bridge, _storage, tmp) = bridge_with_data_dir().await;
         let remote_head = with_remote(&tmp);
         let before = remote_head();

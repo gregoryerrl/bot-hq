@@ -49,7 +49,7 @@ pub use action_gate::{
 pub(crate) use action_gate::{AutoPublishPreparation, ParkOutcome};
 mod cl_facade;
 mod cl_push;
-pub use cl_push::{scan_then_push, LibraryPushSeen, PushOutcome};
+pub use cl_push::{scan_then_push, LibraryPushKind, LibraryPushSeen, PushOutcome};
 mod cl_refs;
 mod cl_staleness;
 pub use cl_staleness::RETIREMENT_MARKERS;

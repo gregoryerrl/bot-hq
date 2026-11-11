@@ -394,12 +394,38 @@ async fn a_write_that_was_saved_is_made_also_when_the_index_could_not_follow() {
     let path = "tasks/001-export.md";
     let said = f.library.write(PROJECT, path, &task.render(), Seen::Nothing, Writer::Planner).await.expect("a write that was saved was reported as one that was not made");
     assert!(said.contains("NOT indexed") && said.contains("test index unavailable") && said.contains("created"), "{said}");
+    assert!(library::not_indexed(&said), "the account of a saved write that was not indexed is not told apart: {said}");
     assert_eq!(f.on_disk(path), task.render());
     let said = f.library.append(PROJECT, "driver/summary.md", "One line.", Writer::Driver).await.expect("an addition that was saved was reported as one that was not made");
-    assert!(said.contains("NOT indexed"), "{said}");
+    assert!(said.contains("NOT indexed") && library::not_indexed(&said), "{said}");
     assert_eq!(f.on_disk("driver/summary.md").matches("One line.").count(), 1);
     // Refused before anything is saved: still a refusal, and of its own kind.
     let refusal = conflict(f.library.write(PROJECT, path, "something else\n", Seen::Nothing, Writer::Planner).await, "a file that is there was created again");
     assert!(!refusal.contains("NOT indexed"), "{refusal}");
     assert_eq!(f.on_disk(path), task.render());
+}
+
+
+/// What the last try to push the library came to is passed on from the
+/// bridge. Before any write nothing is known of it; after one, the try that
+/// follows it is on record. Here the library has no remote, and that is told
+/// as what it is: neither a push nor a failure.
+#[tokio::test]
+async fn the_librarys_last_push_is_known_once_one_was_tried() {
+    let f = fixture().await;
+    assert_eq!(f.library.last_push(), None, "a push was on record before any was tried");
+    let task = TaskFile::new(1, "Fix the export button", None, "Make it download a CSV.");
+    let said = f.library.write(PROJECT, "tasks/001-export.md", &task.render(), Seen::Nothing, Writer::Planner).await.unwrap();
+    assert!(!library::not_indexed(&said), "{said}");
+    // The push is made after the write has returned.
+    let began = std::time::Instant::now();
+    let seen = loop {
+        if let Some(seen) = f.library.last_push() {
+            break seen;
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "the push that follows a write was never on record");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(seen.kind, library::PushKind::NoRemote, "{seen:?}");
+    assert!(seen.at.ends_with('Z') && seen.at.len() >= 20 && !seen.summary.is_empty(), "{seen:?}");
 }
