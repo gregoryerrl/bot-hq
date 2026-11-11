@@ -2892,6 +2892,10 @@ mod tests {
         // The next message wakes the session.
         assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
         assert_eq!(word(&again.release(w.task, Actor::User).await.unwrap()), (State::Failed, "nothing_to_release"));
+        // Nor is there anything to give up once it has stopped again with no wake unsettled.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        let report = again.release(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "nothing_to_release"), "a wake was given up where none was unsettled: {report:?}");
 
         // The same wake, and the session is running when you would give it up: it arrived. Nothing is given up.
         let (w, again) = a_wake_cut_short().await;
