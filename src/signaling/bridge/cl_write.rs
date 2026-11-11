@@ -148,6 +148,11 @@ impl SignalingBridge {
     /// again, redo the change) from every other refusal by it.
     pub const CL_WRITE_CONFLICT: &'static str = "write conflict";
 
+    /// How the refusal of a library write starts when the file WAS saved and
+    /// only the index rescan after it failed. A caller tells by it that
+    /// nothing is to be written again.
+    pub const CL_WRITTEN_NOT_INDEXED: &'static str = "written but NOT indexed";
+
     /// [`Self::cl_write_file`] for a writer that edits a file it has read: the
     /// replace lands only if the file is still exactly `expected` (the body
     /// that was read), or, with `None`, only if there is still no file. The
@@ -634,7 +639,7 @@ impl SignalingBridge {
         }
         if let Some(error) = index_error {
             let error = crate::policy::secret_scan::redact_string(format!("{error:#}"));
-            anyhow::bail!("written but NOT indexed: {msg}. Indexing failed: {error}. The saved bytes are retained; snapshot status is shown above. Run cl_rescan for project {project:?}; do NOT repeat the write or append.");
+            anyhow::bail!("{}: {msg}. Indexing failed: {error}. The saved bytes are retained; snapshot status is shown above. Run cl_rescan for project {project:?}; do NOT repeat the write or append.", Self::CL_WRITTEN_NOT_INDEXED);
         }
         Ok(msg)
     }

@@ -379,3 +379,27 @@ async fn paths_outside_the_project_and_the_shared_library_are_refused() {
     assert!(f.library.write("", "notes.md", "x", Seen::Nothing, Writer::Driver).await.is_err());
     assert_eq!(fs::read_to_string(f.dir.path().join("library/secret-notes.md")).unwrap(), "not this project's\n");
 }
+
+/// A write that was saved while the library's index could not be brought up
+/// to date is a write that was made: its account says what was not done, and
+/// nothing is written again for it. A refusal before the save stays one.
+#[tokio::test]
+async fn a_write_that_was_saved_is_made_also_when_the_index_could_not_follow() {
+    let f = fixture().await;
+    let task = TaskFile::new(1, "Fix the export button", None, "Make it download a CSV.");
+    for change in ["INSERT", "UPDATE"] {
+        let trigger = format!("CREATE TRIGGER no_index_{change} BEFORE {change} ON cl_index BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END");
+        sqlx::query(&trigger).execute(f.storage.pool()).await.unwrap();
+    }
+    let path = "tasks/001-export.md";
+    let said = f.library.write(PROJECT, path, &task.render(), Seen::Nothing, Writer::Planner).await.expect("a write that was saved was reported as one that was not made");
+    assert!(said.contains("NOT indexed") && said.contains("test index unavailable") && said.contains("created"), "{said}");
+    assert_eq!(f.on_disk(path), task.render());
+    let said = f.library.append(PROJECT, "driver/summary.md", "One line.", Writer::Driver).await.expect("an addition that was saved was reported as one that was not made");
+    assert!(said.contains("NOT indexed"), "{said}");
+    assert_eq!(f.on_disk("driver/summary.md").matches("One line.").count(), 1);
+    // Refused before anything is saved: still a refusal, and of its own kind.
+    let refusal = conflict(f.library.write(PROJECT, path, "something else\n", Seen::Nothing, Writer::Planner).await, "a file that is there was created again");
+    assert!(!refusal.contains("NOT indexed"), "{refusal}");
+    assert_eq!(f.on_disk(path), task.render());
+}

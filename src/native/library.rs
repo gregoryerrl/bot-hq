@@ -82,6 +82,17 @@ pub fn is_conflict(refusal: &anyhow::Error) -> bool {
     refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT))
 }
 
+/// A write's outcome as the area takes it. The bridge refuses a write that
+/// it saved when it could not bring the library's index up to date after.
+/// The file holds the new text all the same: that is a write that was made,
+/// and its account says what was not done.
+fn made(outcome: Result<String>) -> Result<String> {
+    match outcome {
+        Err(refusal) if refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITTEN_NOT_INDEXED)) => Ok(format!("{refusal:#}")),
+        outcome => outcome,
+    }
+}
+
 /// A library path as the area accepts it: relative, forward slashes, no `..`.
 fn clean_rel(rel: &str) -> Result<PathBuf> {
     ensure!(!rel.contains('\\') && !rel.contains('\0'), "a library path uses forward slashes only: {rel:?}");
@@ -277,7 +288,10 @@ impl Library {
     /// Create a library file, or replace the one the writer read, through the
     /// bridge's guarded write. Refused, with nothing written, when the file is
     /// not as `seen` says ([`is_conflict`]). Returns the bridge's account of
-    /// the write.
+    /// the write. `Ok` is "the file holds it", also when the library's index
+    /// could not be brought up to date after (the account then says so). An
+    /// `Err` is a refusal made before anything was saved; only when the
+    /// write's own task broke off is what became of the file not known.
     ///
     /// What lands can differ from `content`: secret-shaped text is redacted on
     /// the way. Read the file again before writing it again.
@@ -291,7 +305,8 @@ impl Library {
             Seen::Nothing => None,
             Seen::Text(text) => Some(text.to_string()),
         };
-        self.bridge
+        let outcome = self
+            .bridge
             .cl_write_file_if_unchanged(
                 by.id().to_string(),
                 by.label().to_string(),
@@ -301,7 +316,8 @@ impl Library {
                 expected,
                 matches!(by, Writer::Planner),
             )
-            .await
+            .await;
+        made(outcome)
     }
 
     /// Add `addition` to the end of a library file, after a blank line,
@@ -310,7 +326,8 @@ impl Library {
     /// needs no [`Seen`].
     pub async fn append(&self, project: &str, rel: &str, addition: &str, by: Writer) -> Result<String> {
         let path = self.writable(project, rel).await?;
-        self.bridge
+        let outcome = self
+            .bridge
             .cl_write_file(
                 by.id().to_string(),
                 by.label().to_string(),
@@ -320,7 +337,8 @@ impl Library {
                 true,
                 false,
             )
-            .await
+            .await;
+        made(outcome)
     }
 }
 
