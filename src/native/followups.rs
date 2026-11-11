@@ -657,6 +657,75 @@ mod tests {
         TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()) }
     }
 
+    /// What a turn's end is given, and what an acceptance settles, also turn
+    /// on the runner's record of what it has begun for the session (`ops`).
+    #[tokio::test]
+    async fn a_turn_end_is_given_nothing_while_something_begun_for_the_session_is_not_settled() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        // A second task and its run.
+        sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('pilot', 2, 'tasks/002.md', 't', 'running', 'now', 'now')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let other_run = sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id) VALUES (2, 'bhq-pilot-t2-r1-c3d4', '56898fcb-79be-4d7b-a1b3-0aa0273a2fab')").execute(db.pool()).await.unwrap().last_insert_rowid();
+        let begun = |task: i64, run: i64, kind: &'static str, state: &'static str, tag: Option<String>| {
+            let db = db.clone();
+            async move {
+                let payload = tag.map(|tag| serde_json::json!({"tag": tag, "offer": 1}).to_string());
+                sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, ?, ?, 'user', ?, ?, 'then')")
+                    .bind(task)
+                    .bind(run)
+                    .bind(kind)
+                    .bind(payload)
+                    .bind(state)
+                    .execute(db.pool())
+                    .await
+                    .unwrap()
+                    .last_insert_rowid()
+            }
+        };
+        let state_of = |op: i64| {
+            let db = db.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT state FROM ops WHERE id = ?").bind(op).fetch_one(db.pool()).await.unwrap() }
+        };
+
+        // Each run's first message went out with a wake that is not settled.
+        let (first, other) = (f.enqueue(run, "first", Sender::User).await.unwrap(), f.enqueue(other_run, "other", Sender::User).await.unwrap());
+        assert!(f.claim(run, Route::Resume).await.unwrap().is_some() && f.claim(other_run, Route::Resume).await.unwrap().is_some());
+        let wake = begun(1, run, "resume", "unknown", Some(first.clone())).await;
+        let other_wake = begun(2, other_run, "resume", "running", Some(other.clone())).await;
+        // A later message is not given at a turn's end: it would arrive before the first.
+        f.enqueue(run, "later", Sender::User).await.unwrap();
+        assert!(f.claim(run, Route::TurnEnd).await.unwrap().is_none());
+        // Accepting a message settles the wake that carried it, and no other.
+        assert!(f.accept(&other).await.unwrap());
+        assert_eq!((state_of(other_wake).await, state_of(wake).await), ("succeeded".to_string(), "unknown".to_string()), "an acceptance settled a wake that did not carry its message");
+        assert!(f.claim(run, Route::TurnEnd).await.unwrap().is_none());
+        assert!(f.accept(&first).await.unwrap());
+        assert_eq!(state_of(wake).await, "succeeded");
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().map(|claimed| claimed.follow_up.text), Some("later".to_string()));
+
+        // A stop, a removal or a "deliver now", under way or not known: the same. One that is settled
+        // keeps nothing back, and neither does one of another run.
+        for kind in ["stop", "remove", "deliver_now"] {
+            for state in ["running", "unknown"] {
+                f.enqueue(run, kind, Sender::User).await.unwrap();
+                let op = begun(1, run, kind, state, None).await;
+                assert!(f.claim(run, Route::TurnEnd).await.unwrap().is_none(), "{kind} {state}: a turn's end was given a message");
+                // The wake that is part of that very operation is not kept back here: whoever wakes has asked.
+                assert!(f.claim(run, Route::Resume).await.unwrap().is_some(), "{kind} {state}: a wake's own claim was kept back");
+                sqlx::query("DELETE FROM ops WHERE id = ?").bind(op).execute(db.pool()).await.unwrap();
+            }
+            for settled in ["succeeded", "failed"] {
+                f.enqueue(run, kind, Sender::User).await.unwrap();
+                begun(1, run, kind, settled, None).await;
+                begun(2, other_run, kind, "unknown", None).await;
+                assert!(f.claim(run, Route::TurnEnd).await.unwrap().is_some(), "{kind} {settled}: a settled operation, or another run's, kept a message back");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn messages_go_out_in_order_one_per_turn_end_each_once() {
         let db = NativeDb::memory().await.unwrap();
