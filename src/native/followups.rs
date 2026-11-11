@@ -191,7 +191,9 @@ impl FollowUps {
 
     /// Take the run's oldest waiting message for `route`. One statement: of
     /// two routes asking at once, one gets it, and nothing is taken while the
-    /// task is on hold or its session is open in a task view. Nor is
+    /// task is on hold or its session is open in a task view, nor for a run
+    /// that is over (a turn's end can come late, when its session has been
+    /// removed: what it were given would leave for nobody). Nor is
     /// anything taken at a turn's end while a wake, a stop, a removal or a
     /// "deliver now" of the session is under way or was begun and not
     /// settled: its command may still be on its way. A message would set the
@@ -209,7 +211,7 @@ impl FollowUps {
               WHERE id = (SELECT f.id FROM follow_ups f
                             JOIN runs r ON r.id = f.run_id
                             JOIN tasks t ON t.id = r.task_id
-                           WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0
+                           WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL
                              AND (?1 != 'turn_end' OR NOT EXISTS (
                                     SELECT 1 FROM ops o
                                      WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')
@@ -818,6 +820,36 @@ mod tests {
             assert!(hook.is_some() != wake.is_some(), "round {round}: {hook:?} / {wake:?}");
             assert_eq!(hook.or(wake).unwrap().follow_up.tag, tag);
         }
+        db.close().await;
+    }
+
+    /// Finding c9e8cb89. A run that is over is given nothing. A message that
+    /// still waits for it is taken neither by a turn's end that comes late
+    /// nor by a wake: it would leave for a session that is gone, and count
+    /// as on its way for good. The claim's own statement asks it, so a run
+    /// that ends a moment earlier or later is either before the claim or
+    /// after it, never in between.
+    #[tokio::test]
+    async fn nothing_is_taken_for_a_run_that_is_over() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        // The claim comes first, then the end: that message has left, and is uncertain from the end on.
+        let left = f.enqueue(run, "first", Sender::User).await.unwrap();
+        let waits = f.enqueue(run, "second", Sender::User).await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().unwrap().follow_up.tag, left);
+        let mut ending = db.pool().begin().await.unwrap();
+        sqlx::query("UPDATE runs SET ended_at = 'now' WHERE id = ?").bind(run).execute(&mut *ending).await.unwrap();
+        assert_eq!(FollowUps::run_ended_within(&mut ending, run).await.unwrap(), 1);
+        ending.commit().await.unwrap();
+        assert_eq!((state(&f, &left).await.as_str(), state(&f, &waits).await.as_str()), ("uncertain", "queued"));
+        // The end comes first: nothing is taken, by either route, nor by the hook's own question.
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None, "a message was given to a turn's end of a run that is over");
+        assert_eq!(f.claim(run, Route::Resume).await.unwrap(), None, "a message was taken for a wake of a run that is over");
+        assert_eq!(f.turn_end(&question(run, SESSION)).await.unwrap(), None);
+        assert_eq!(state(&f, &waits).await, "queued");
+        // What the session's own record shows of the first one still settles it: evidence is not thrown away with the run.
+        assert!(f.accept(&left).await.unwrap());
+        assert_eq!(state(&f, &left).await, "accepted");
         db.close().await;
     }
 

@@ -5116,6 +5116,9 @@ mod tests {
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs WHERE id = 1").await.is_some());
         assert_eq!(states(&w).await, ["accepted", "uncertain", "queued"], "a message that had left for a run that is over is still looked for by nobody");
+        // A turn's end that comes late, after the run is over, is given nothing (finding c9e8cb89).
+        assert!(!w.a_turn_end_is_given().await, "a message was given to a turn's end of a run that is over");
+        assert_eq!(states(&w).await, ["accepted", "uncertain", "queued"]);
 
         // The session is no longer listed: the run is over in the same way.
         let w = with_three().await;
