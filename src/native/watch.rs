@@ -1943,6 +1943,15 @@ mod tests {
         }
         assert_eq!(w.state_of(&tag).await, "claimed");
 
+        // A session that sleeps, with a message out for it: its record is
+        // looked for at every look all the same, not "in time".
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        let tag = w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+
         // And a record that was missing for a moment and is read again starts no such wait.
         let w = World::pacing(Pace { doubt: Duration::from_millis(150), ..AT_ONCE }).await;
         w.list.shows(vec![working(SESSIONS[0])]);
@@ -2098,13 +2107,25 @@ mod tests {
         assert_eq!((grown.changes, grown.records_read), (vec![said(1)], 1));
         assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done a second time."));
         assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
+        // Written to in place, and as long as it was: the file's time says so.
+        let path = w.record_of(SESSIONS[0]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let at = text.find("second time").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(b"SECOND TIME").unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(2)).unwrap();
+        drop(file);
+        let rewritten = w.watcher.look().await.unwrap();
+        assert_eq!((rewritten.changes, rewritten.records_read), (vec![said(1)], 1));
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Done a SECOND TIME."));
+        assert_eq!(w.watcher.look().await.unwrap().records_read, 0);
         // The same for a session that has a process and writes nothing: it is waiting for its user.
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         let idle = w.watcher.look().await.unwrap();
         assert_eq!((idle.changes, idle.records_read), (vec![sight(1, "idle")], 0));
         // A line that is still being written is not read, and the record is not taken as read to its end.
         let unfinished = said_row(SESSIONS[0], EARLIER, "Still being written.");
-        let path = w.record_of(SESSIONS[0]);
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(unfinished.as_bytes()).unwrap();
         for _ in 0..2 {
             let partly = w.watcher.look().await.unwrap();
