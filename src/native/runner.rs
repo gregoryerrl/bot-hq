@@ -5133,6 +5133,15 @@ mod tests {
             assert_eq!(states(&w).await, ["accepted", "claimed", "queued"], "{report:?}");
         }
 
+        // Another task's message that has left is none of this run's.
+        let w = with_three().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.queue.enqueue(2, "For the other task.", Sender::User).await.unwrap();
+        assert!(w.queue.claim(2, Route::TurnEnd).await.unwrap().is_some());
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(states(&w).await, ["accepted", "uncertain", "queued", "claimed"], "a message of a run that goes on was made uncertain by another run's end");
+
         // The end and what it means for the messages are one change: if the second cannot be
         // written, the run is not written down as over.
         let w = with_three().await;
