@@ -8,7 +8,7 @@
 //! project all live in memory: a second runner, or a second task list,
 //! would not see them.
 //!
-//! **Started in this order** ([`Native::start`]): the database; the runner;
+//! **Started in this order** ([`Native::bring_up`]): the database; the runner;
 //! the views (a stop or a removal ends a task's view through them, so they
 //! are there before anything can ask for one); then what the last run of
 //! the app left behind is put right (no view is open any more, and every
@@ -47,10 +47,10 @@ use crate::native::followups::FollowUps;
 use crate::native::followups::HookServer;
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::Library;
-use crate::native::runner::{Places, Runner, Waits};
-use crate::native::tasks::{Files, Tasks};
+use crate::native::runner::{Actor, Places, Report, Runner, State, Waits};
+use crate::native::tasks::{AtLaunch, Created, Files, Logged, Marked, Synced, Tasks};
 use crate::native::transcript;
-use crate::native::view::{self, Views};
+use crate::native::view::{self, Opened, Views};
 use crate::native::watch::{self, Watcher, Watching};
 
 /// The owner of the app's one native area.
@@ -77,6 +77,9 @@ pub struct Config {
     pub claude: Arc<dyn ClaudeCli>,
     /// What runs as a view's client.
     pub client: view::Client,
+    /// How the projects' checkouts are kept: with which environment `git`
+    /// is run.
+    pub checkouts: Checkouts,
     pub waits: Waits,
     pub watch_pace: watch::Pace,
     pub view_pace: view::Pace,
@@ -94,6 +97,7 @@ impl Config {
             terminals,
             client: view::real_client(Arc::clone(&claude)),
             claude,
+            checkouts: Checkouts::new(),
             waits: Waits::default(),
             watch_pace: watch::Pace::default(),
             view_pace: view::Pace::default(),
@@ -108,6 +112,26 @@ const NEUTRAL: &str = "neutral";
 /// The area's own folder under the app's `.local`.
 fn native_dir(local_dir: &Path) -> PathBuf {
     local_dir.join("native")
+}
+
+/// What a task of a newly enabled project is told about git, until the user
+/// says otherwise: the rule the plan proposed. A session that is told
+/// nothing commits and pushes its own branch by itself.
+pub const DEFAULT_GIT_RULE: &str =
+    "Follow this repository's own instructions. Push only this task's own branch. Open a pull request only when this brief says so. Never merge.";
+
+/// What became of a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    /// The runner's word. Or, when the task could not be started from its
+    /// file, the task list's refusal: no operation was written down then.
+    pub report: Report,
+    /// What became of the line for the task's log. `None` when no start
+    /// was made.
+    pub logged: Option<Logged>,
+    /// A client in the view of the task's last session that has still not
+    /// ended, in words.
+    pub left_over: Option<String>,
 }
 
 /// Something of the area has changed: whoever shows it reads again.
@@ -142,14 +166,14 @@ impl Native {
     /// what has been built so far is returned as it is, with nothing more
     /// started, for the closing to end.
     #[cfg(unix)]
-    pub async fn start(config: Config, wanted: Wanted) -> Result<Self, String> {
+    pub async fn bring_up(config: Config, wanted: Wanted) -> Result<Self, String> {
         let said = |failed: anyhow::Error| format!("{failed:#}");
         let dir = native_dir(&config.local_dir);
         let db = NativeDb::open(&NativeDb::file_under(&config.local_dir)).await.map_err(said)?;
         let follow_ups = FollowUps::new(db.clone());
         let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
-        let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), Checkouts::new(), follow_ups.clone(), places).with_waits(config.waits));
+        let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_waits(config.waits));
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
@@ -211,7 +235,7 @@ impl Native {
 
     /// The area cannot run here yet.
     #[cfg(not(unix))]
-    pub async fn start(config: Config, wanted: Wanted) -> Result<Self, String> {
+    pub async fn bring_up(config: Config, wanted: Wanted) -> Result<Self, String> {
         let _ = (config, wanted);
         Err("native tasks need a Unix system for now: a task's turn-end hook reaches the app over a Unix socket".to_string())
     }
@@ -221,14 +245,154 @@ impl Native {
         self.watcher.health()
     }
 
-    /// The projects' tasks.
-    pub fn tasks(&self) -> &Tasks {
-        &self.tasks
-    }
-
     /// What changes, as it changes.
     pub fn changes(&self) -> broadcast::Receiver<Changed> {
         self.changes.subscribe()
+    }
+}
+
+/// What can be asked of the area. Whoever asks says who it is asking for:
+/// the user, or the project's Driver. That word is bound by whoever takes
+/// the request in (the window's commands are the user's), never taken from
+/// the request itself.
+impl Native {
+    /// Make a project known to the area: its native checkout is made, and
+    /// it gets the usual rule for git unless it has one already.
+    pub async fn enable(&self, project: &str, user_repo: &Path) -> anyhow::Result<()> {
+        self.runner.register(project, user_repo).await?;
+        sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ? AND git_rule IS NULL").bind(DEFAULT_GIT_RULE).bind(project).execute(self.db.pool()).await?;
+        self.changed(Some(project));
+        Ok(())
+    }
+
+    /// Say what a project's tasks are told about git. Nothing, when `rule`
+    /// is blank.
+    pub async fn set_git_rule(&self, project: &str, rule: &str) -> anyhow::Result<()> {
+        let rule = Some(rule.trim()).filter(|rule| !rule.is_empty());
+        let done = sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ?").bind(rule).bind(project).execute(self.db.pool()).await?;
+        anyhow::ensure!(done.rows_affected() == 1, "the project `{project}` is not enabled for native tasks");
+        self.changed(Some(project));
+        Ok(())
+    }
+
+    /// Look at the project's task files: see [`Tasks::sync`].
+    pub async fn look(&self, project: &str) -> anyhow::Result<Synced> {
+        self.tasks.sync(project).await
+    }
+
+    /// Make a new task: see [`Tasks::create`].
+    pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str, by: Actor) -> anyhow::Result<Created> {
+        let made = self.tasks.create(project, title, source, brief, by).await;
+        // Also after a failure: the task's file may have been saved.
+        self.changed(Some(project));
+        made
+    }
+
+    /// Say what a task is now: see [`Tasks::set_status`].
+    pub async fn mark(&self, task: i64, status: &str, by: Actor) -> anyhow::Result<Marked> {
+        let marked = self.tasks.set_status(task, status, by).await;
+        self.changed_task(task).await;
+        marked
+    }
+
+    /// Start the task's session.
+    ///
+    /// What is left of the view of the task's last session is ended first.
+    /// Then the task's file is read, as it is at that moment, and the
+    /// session is started with what it holds; a task that cannot be started
+    /// from its file is refused here, with nothing written down. A start
+    /// that was made is noted in the task's log. The task's status is the
+    /// runner's to write, and is not written here.
+    pub async fn start(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
+        let left_over = self.runner.end_last_view(task).await?;
+        // Read after that wait, so that the session is started with the file as it is now.
+        let brief = match self.tasks.brief_at_launch(task).await? {
+            AtLaunch::Brief(brief) => brief,
+            AtLaunch::Refused(code, text) => {
+                let report = Report { op: None, run: None, state: State::Failed, code, text };
+                return Ok(Started { report, logged: None, left_over });
+            }
+        };
+        let report = self.runner.start(task, &brief, by).await;
+        self.changed_task(task).await;
+        let report = report?;
+        // Only a start that was made is noted. One whose outcome is not known is not: the
+        // task's status says what is known of it.
+        let logged = match report.code {
+            // The start was made, whatever becomes of its note: the report is not lost with it.
+            "started" => Some(self.tasks.log(task, by, "started").await.unwrap_or_else(|failed| Logged::NotWritten(format!("{failed:#}")))),
+            _ => None,
+        };
+        Ok(Started { report, logged, left_over })
+    }
+
+    /// Send the task's session a message: see [`Runner::follow_up`].
+    pub async fn follow_up(&self, task: i64, text: &str, by: Actor) -> anyhow::Result<(String, Report)> {
+        let sent = self.runner.follow_up(task, text, by).await;
+        self.changed_task(task).await;
+        sent
+    }
+
+    /// Put the task on hold, or take it off: see [`Runner::hold`].
+    pub async fn hold(&self, task: i64, on: bool, by: Actor) -> anyhow::Result<()> {
+        let held = self.runner.hold(task, on, by).await;
+        self.changed_task(task).await;
+        held
+    }
+
+    /// See [`Runner::deliver_now`].
+    pub async fn deliver_now(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.deliver_now(task, by).await;
+        self.changed_task(task).await;
+        report
+    }
+
+    /// See [`Runner::stop`].
+    pub async fn stop(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.stop(task, by).await;
+        self.changed_task(task).await;
+        report
+    }
+
+    /// See [`Runner::remove`].
+    pub async fn remove(&self, task: i64, by: Actor, discard: Option<&str>) -> anyhow::Result<Report> {
+        let report = self.runner.remove(task, by, discard).await;
+        self.changed_task(task).await;
+        report
+    }
+
+    /// See [`Runner::release`].
+    pub async fn release(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.release(task, by).await;
+        self.changed_task(task).await;
+        report
+    }
+
+    /// Open the task's session in a terminal: see [`Views::open`]. The
+    /// user's alone: nothing of a view is for the Driver.
+    pub async fn view_open(&self, task: i64, app: Option<tauri::AppHandle>) -> anyhow::Result<Result<Opened, Report>> {
+        let opened = self.views.open(task, app).await;
+        self.changed_task(task).await;
+        opened
+    }
+
+    /// Close a view of the task: see [`Views::close`]. The user's alone.
+    pub async fn view_close(&self, task: i64, view: u64) -> anyhow::Result<bool> {
+        let closed = self.views.close(task, view).await;
+        self.changed_task(task).await;
+        closed
+    }
+
+    /// Tell whoever shows the area that something of `project` may have
+    /// changed (of any project, when it is not known which).
+    fn changed(&self, project: Option<&str>) {
+        let _ = self.changes.send(Changed { project: project.map(str::to_string) });
+    }
+
+    /// The same, for the task's project.
+    async fn changed_task(&self, task: i64) {
+        let project: Option<String> = sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await.ok().flatten();
+        self.changed(project.as_deref());
     }
 }
 
@@ -269,19 +433,31 @@ mod tests {
     use super::*;
     use crate::native::claude_cli::{CliReply, Ran};
     use crate::native::library::{Seen, Writer};
+    use crate::native::runner::State;
     use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const SESSION: &str = "2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11";
 
-    /// A stand-in for `claude` that has only a list: the rows the test set.
-    /// A read of the list can be made to wait.
+    /// A stand-in for `claude`: a list (the rows the test set, and the
+    /// session of every launch it took), and what each launch was given. A
+    /// read of the list can be made to wait.
     #[derive(Default)]
     struct Listing {
         rows: Mutex<Vec<Value>>,
         reads: AtomicUsize,
         gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        launched: Mutex<Vec<String>>,
+    }
+
+    impl Listing {
+        /// What each session was started with.
+        fn launched(&self) -> Vec<String> {
+            self.launched.lock().unwrap().clone()
+        }
     }
 
     fn never() -> CliReply {
@@ -289,8 +465,15 @@ mod tests {
     }
 
     impl ClaudeCli for Listing {
-        fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str) -> BoxFuture<'a, CliReply> {
-            Box::pin(async { never() })
+        /// The session starts and works: it is listed under its name, and
+        /// the answer is Claude Code's for a session sent to the background.
+        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.launched.lock().unwrap().push(prompt.to_string());
+                self.rows.lock().unwrap().push(json!({"id": &SESSION[..8], "sessionId": SESSION, "name": name, "kind": "background", "pid": 4242,
+                    "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &SESSION[..8]), stderr: String::new() }
+            })
         }
 
         fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
@@ -318,31 +501,83 @@ mod tests {
         }
     }
 
-    /// A library with nothing in it.
-    struct NoLibrary;
+    /// A library that holds what it is given, in memory. A write lands only
+    /// over what its writer saw, as the real one's does.
+    #[derive(Default)]
+    struct Shelf {
+        files: Mutex<BTreeMap<String, String>>,
+    }
 
-    impl Files for NoLibrary {
-        fn list<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
-            Box::pin(async { Ok(Vec::new()) })
+    impl Shelf {
+        fn put(&self, path: &str, text: &str) {
+            self.files.lock().unwrap().insert(path.to_string(), text.to_string());
         }
 
-        fn read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-            Box::pin(async { Ok(None) })
+        fn get(&self, path: &str) -> String {
+            self.files.lock().unwrap().get(path).cloned().unwrap_or_else(|| panic!("no file {path}"))
+        }
+    }
+
+    impl Files for Shelf {
+        fn list<'a>(&'a self, _: &'a str, dir: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+            Box::pin(async move { Ok(self.files.lock().unwrap().keys().filter(|path| path.starts_with(&format!("{dir}/"))).cloned().collect()) })
         }
 
-        fn write<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str, _: Seen<'a>, _: Writer) -> BoxFuture<'a, anyhow::Result<String>> {
-            Box::pin(async { anyhow::bail!("this library takes nothing") })
+        fn read<'a>(&'a self, _: &'a str, rel: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+            Box::pin(async move { Ok(self.files.lock().unwrap().get(rel).cloned()) })
         }
+
+        fn write<'a>(&'a self, _: &'a str, rel: &'a str, content: &'a str, seen: Seen<'a>, _: Writer) -> BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(async move {
+                let mut files = self.files.lock().unwrap();
+                let as_seen = match (seen, files.get(rel)) {
+                    (Seen::Nothing, None) => true,
+                    (Seen::Text(seen), Some(there)) => seen == there,
+                    _ => false,
+                };
+                anyhow::ensure!(as_seen, "write conflict: '{rel}' is not as its writer saw it");
+                files.insert(rel.to_string(), content.to_string());
+                Ok(format!("saved '{rel}'"))
+            })
+        }
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     struct World {
         dir: tempfile::TempDir,
         list: Arc<Listing>,
+        shelf: Arc<Shelf>,
     }
 
     impl World {
         fn new() -> Self {
-            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default() }
+            Self { dir: tempfile::tempdir().unwrap(), list: Arc::default(), shelf: Arc::default() }
+        }
+
+        /// The user's own checkout of a project that has a remote: where it is.
+        fn a_repository(&self) -> PathBuf {
+            let root = self.dir.path();
+            std::fs::create_dir_all(root.join("seed")).unwrap();
+            git(root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+            git(&root.join("seed"), &["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("seed/README.md"), "one\n").unwrap();
+            git(&root.join("seed"), &["add", "."]);
+            git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
+            git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
+            git(&root.join("seed"), &["push", "-q", "origin", "main"]);
+            git(root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+            root.join("user")
         }
 
         fn local(&self) -> PathBuf {
@@ -359,9 +594,14 @@ mod tests {
                 local_dir: self.local(),
                 exe: PathBuf::from("/Applications/bot-hq"),
                 home: self.dir.path().join("home"),
-                files: Arc::new(NoLibrary),
+                files: self.shelf.clone(),
                 terminals: Arc::new(TerminalRegistry::new()),
                 claude: self.list.clone(),
+                checkouts: Checkouts::with_env(
+                    [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.dir.path().join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+                        .into_iter()
+                        .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+                ),
                 client: Arc::new(|_: &str| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
                 waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO },
                 watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
@@ -370,7 +610,7 @@ mod tests {
         }
 
         async fn up(&self) -> Native {
-            Native::start(self.config(), Wanted::told(false)).await.expect("the area starts")
+            Native::bring_up(self.config(), Wanted::told(false)).await.expect("the area starts")
         }
 
         /// A task with a run whose session the list shows working: something
@@ -441,7 +681,7 @@ mod tests {
         let reads = w.list.reads.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(w.list.reads.load(Ordering::SeqCst), reads, "the watcher went on looking after the area's end");
-        let refused = area.views.open(1, None).await.err().expect("a view was opened after the area's end");
+        let refused = area.view_open(1, None).await.err().expect("a view was opened after the area's end");
         assert!(format!("{refused:#}").contains("closing"), "{refused:#}");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
@@ -470,7 +710,7 @@ mod tests {
     async fn an_area_whose_database_cannot_be_opened_is_not_started() {
         let w = World::new();
         std::fs::create_dir_all(NativeDb::file_under(&w.local())).unwrap();
-        let refused = Native::start(w.config(), Wanted::told(false)).await.err().expect("an area was started without a database");
+        let refused = Native::bring_up(w.config(), Wanted::told(false)).await.err().expect("an area was started without a database");
         assert!(refused.contains("native.db"), "{refused}");
         assert!(!w.socket().exists());
     }
@@ -481,7 +721,7 @@ mod tests {
     async fn a_start_that_fails_part_way_ends_what_it_had_built() {
         let w = World::new();
         std::fs::create_dir_all(w.socket()).unwrap();
-        let refused = Native::start(w.config(), Wanted::told(false)).await.err().expect("an area was started although its server could not listen");
+        let refused = Native::bring_up(w.config(), Wanted::told(false)).await.err().expect("an area was started although its server could not listen");
         assert!(refused.contains("hook.sock"), "{refused}");
         // Its database was closed, whole: the log beside it is folded in and gone.
         let mut log = NativeDb::file_under(&w.local()).into_os_string();
@@ -507,7 +747,7 @@ mod tests {
         drop(area);
         let reads = w.list.reads.load(Ordering::SeqCst);
 
-        let area = Native::start(w.config(), Wanted::told(true)).await.expect("what was built is handed over, not thrown away");
+        let area = Native::bring_up(w.config(), Wanted::told(true)).await.expect("what was built is handed over, not thrown away");
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!w.socket().exists(), "a server was set to listen while the app was closing");
         assert_eq!((w.list.reads.load(Ordering::SeqCst), area.health().looked_at), (reads, None), "a watcher was set to look while the app was closing");
@@ -537,7 +777,7 @@ mod tests {
         let reads = w.list.reads.load(Ordering::SeqCst);
         let (word, wanted) = Wanted::to_be_told();
         let config = w.config();
-        let starting = tokio::spawn(async move { Native::start(config, wanted).await });
+        let starting = tokio::spawn(async move { Native::bring_up(config, wanted).await });
         eventually("the start is looking at what was left", || w.list.reads.load(Ordering::SeqCst) > reads).await;
         word.send_replace(true);
         gate.add_permits(100);
@@ -558,7 +798,7 @@ mod tests {
         let wanted = wanted.with_a_pause(Arc::new(move || {
             word.send_replace(true);
         }));
-        let area = Native::start(w.config(), wanted).await.expect("what was built is handed over, not thrown away");
+        let area = Native::bring_up(w.config(), wanted).await.expect("what was built is handed over, not thrown away");
         w.a_running_task(&area).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(w.socket().exists(), "the test's word came before the server was made");
@@ -597,7 +837,7 @@ mod tests {
         let w = World::new();
         let handle = NativeHandle::new();
         let config = w.config();
-        handle.begin(move |wanted| Native::start(config, wanted));
+        handle.begin(move |wanted| Native::bring_up(config, wanted));
         eventually("the area is up", || handle.standing() == Standing::Ready).await;
         let db = {
             let area = handle.admit().expect("the area is up");
@@ -607,5 +847,140 @@ mod tests {
         assert_eq!(handle.shut_down(Duration::from_secs(2)).await, Ok(Ended::Clean(vec![])));
         assert!(db.pool().is_closed() && !w.socket().exists());
         assert_eq!(handle.admit().err(), Some(NotNow::Closing));
+    }
+
+    const A_TASK: &str = "---\ntask: 1\ntitle: Fix the export button\n---\n\n## Brief\n\nMake it download a CSV.\n";
+
+    impl World {
+        /// An area with the project `pilot` enabled, and task 1 of it as its
+        /// file under `tasks/` makes it: an idea.
+        async fn with_a_task(&self) -> (Native, i64) {
+            let user = self.a_repository();
+            let area = self.up().await;
+            area.enable("pilot", &user).await.unwrap();
+            self.shelf.put("tasks/001-export.md", A_TASK);
+            assert_eq!(area.look("pilot").await.unwrap(), Synced { problems: vec![], complete: true });
+            let task = sqlx::query_scalar("SELECT id FROM tasks WHERE project = 'pilot' AND number = 1").fetch_one(area.db.pool()).await.unwrap();
+            (area, task)
+        }
+    }
+
+    async fn status(area: &Native, task: i64) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap()
+    }
+
+    /// Every change the area has said so far.
+    fn said(changes: &mut broadcast::Receiver<Changed>) -> Vec<Changed> {
+        std::iter::from_fn(|| changes.try_recv().ok()).collect()
+    }
+
+    /// A task is started from its file as it is at that moment, by whoever
+    /// asks, and with the project's rule for git. The start is noted in the
+    /// task's log; the status is the runner's own to write. A task that is
+    /// running is not started twice, and nothing more is noted.
+    #[tokio::test]
+    async fn a_task_is_started_from_its_file_and_the_start_is_noted_in_it() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        let mut changes = area.changes();
+
+        // Not agreed yet: the runner's own refusal, and nothing is noted.
+        let refused = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((refused.report.state, refused.report.code, &refused.logged), (State::Failed, "not_agreed", &None));
+        assert_eq!(area.mark(task, "agreed", Actor::User).await.unwrap().status, "agreed");
+        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told that the task was marked");
+
+        // The file is changed after the last look: the start reads it now.
+        let edited = w.shelf.get("tasks/001-export.md").replace("download a CSV", "download a CSV, with a header row");
+        w.shelf.put("tasks/001-export.md", &edited);
+        let started = area.start(task, Actor::Driver).await.unwrap();
+        assert_eq!((started.report.state, started.report.code, &started.left_over), (State::Succeeded, "started", &None), "{started:?}");
+        assert!(matches!(started.logged, Some(Logged::Written(_))), "{started:?}");
+        assert_eq!(w.list.launched(), [format!("Task 1: Fix the export button\n\nMake it download a CSV, with a header row.\n\nGit rule for this project: {DEFAULT_GIT_RULE}")]);
+        let noted = w.shelf.get("tasks/001-export.md");
+        assert!(noted.contains(" · you · agreed\n") && noted.ends_with(" · driver · started\n") && noted.starts_with(edited.trim_end()), "{noted}");
+        assert_eq!(status(&area, task).await, ("running".to_string(), Some("driver".to_string())));
+        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told that the task was started");
+
+        // It runs: a second start is the runner's to refuse, and is not noted.
+        let again = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((again.report.code, &again.logged), ("already_started", &None));
+        assert_eq!((w.shelf.get("tasks/001-export.md"), w.list.launched().len()), (noted, 1));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A task that cannot be started from its file is refused before the
+    /// runner is asked: nothing is written down as an operation, and
+    /// nothing is started.
+    #[tokio::test]
+    async fn a_task_that_cannot_be_started_from_its_file_is_not_started() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        let ops = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ops").fetch_one(area.db.pool()).await.unwrap() };
+        let before = ops().await;
+
+        // Nothing under its brief.
+        w.shelf.put("tasks/001-export.md", "---\ntask: 1\ntitle: Fix the export button\n---\n\n## Brief\n");
+        let refused = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((refused.report.op, refused.report.state, refused.report.code, &refused.logged), (None, State::Failed, "no_brief", &None), "{refused:?}");
+
+        // A second file carries its number.
+        w.shelf.put("tasks/001-export.md", A_TASK);
+        w.shelf.put("tasks/001-copy.md", A_TASK);
+        let refused = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((refused.report.op, refused.report.code), (None, "task_problem"), "{refused:?}");
+        assert!(refused.report.text.contains("two files carry task 1"), "{}", refused.report.text);
+        assert_eq!((ops().await, w.list.launched().len(), status(&area, task).await.0.as_str()), (before, 0, "agreed"));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// Whoever asks is passed on with the asking: what is the user's alone
+    /// is refused for the Driver, by the runner. And whoever shows the
+    /// project is told that something has changed.
+    #[tokio::test]
+    async fn what_is_asked_of_a_task_is_asked_in_the_askers_name() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        let mut changes = area.changes();
+
+        assert!(area.hold(task, true, Actor::Driver).await.is_err(), "the Driver put a task on hold");
+        area.hold(task, true, Actor::User).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks WHERE id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap(), 1);
+        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told of the hold");
+
+        let (tag, report) = area.follow_up(task, "Use tabs.", Actor::Driver).await.unwrap();
+        assert!(tag.starts_with("fu-") && report.code == "held", "{tag} {report:?}");
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT from_actor FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(area.db.pool()).await.unwrap(), "driver");
+        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told of the message");
+
+        for refused in [area.stop(task, Actor::Driver).await.unwrap(), area.remove(task, Actor::Driver, None).await.unwrap(), area.deliver_now(task, Actor::Driver).await.unwrap(), area.release(task, Actor::Driver).await.unwrap()] {
+            assert_eq!((refused.state, refused.code), (State::Failed, "users_only"), "{refused:?}");
+        }
+        // The user's own word is the runner's to carry out: here, there is nothing unsettled to give up.
+        assert_eq!(area.release(task, Actor::User).await.unwrap().code, "nothing_to_release");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A project is enabled once with the usual rule for git, and keeps the
+    /// rule it was given when it is enabled again. A blank rule is no rule.
+    #[tokio::test]
+    async fn a_project_gets_the_usual_rule_for_git_and_keeps_its_own() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        let rule = || async { sqlx::query_scalar::<_, Option<String>>("SELECT git_rule FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap() };
+        assert_eq!(rule().await.as_deref(), Some(DEFAULT_GIT_RULE));
+        area.set_git_rule("pilot", "  I handle git myself. \n").await.unwrap();
+        area.enable("pilot", &w.dir.path().join("user")).await.unwrap();
+        assert_eq!(rule().await.as_deref(), Some("I handle git myself."), "enabling a project again took its own rule away");
+        area.set_git_rule("pilot", " ").await.unwrap();
+        assert_eq!(rule().await, None);
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        area.start(task, Actor::User).await.unwrap();
+        assert_eq!(w.list.launched(), ["Task 1: Fix the export button\n\nMake it download a CSV."]);
+        assert!(area.set_git_rule("nowhere", "x").await.is_err(), "a project that is not enabled was given a rule");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 }
