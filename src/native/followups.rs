@@ -751,11 +751,13 @@ mod tests {
         Ok(again)
     }
 
-    /// The tag a message was queued again under.
+    /// The tag a message was queued again under. For a message of a run
+    /// that goes on: any other answer than "queued again", or a refusal, is
+    /// this test's failure, so that it cannot pass for a refusal.
     async fn send_again(f: &FollowUps, tag: &str) -> Result<String> {
         match send_again_as(f, tag, None).await? {
             Again::Queued { tag, .. } => Ok(tag),
-            other => bail!("not queued again: {other:?}"),
+            other => panic!("not queued again, and not refused: {other:?}"),
         }
     }
 
