@@ -125,6 +125,44 @@ fn leading_short_id(text: &str) -> Option<&str> {
     (!next.is_some_and(|c| c.is_ascii_alphanumeric())).then_some(id)
 }
 
+/// What a stop's or a removal's run says about the command itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// It ran to its end and exited with 0.
+    Done,
+    /// Claude Code refused, in words that are recognised: nothing was done,
+    /// and nothing is still on its way.
+    Refused,
+    /// It was never run: nothing left bot-hq.
+    NotRun,
+    /// Anything else: it was killed at its time limit, a signal ended it,
+    /// its end was not seen, or it exited with an error that is no
+    /// recognised refusal. What it did, or will still do, is not known.
+    Unknown,
+}
+
+/// Read a stop's run. No refusal of a stop has been recorded, so an error
+/// exit says nothing about whether the stop was handed on.
+pub fn read_stop(reply: &CliReply) -> Told {
+    match reply.ran {
+        Ran::NotStarted => Told::NotRun,
+        Ran::Finished { code: Some(0) } => Told::Done,
+        Ran::Finished { .. } | Ran::TimedOut => Told::Unknown,
+    }
+}
+
+/// Read a removal's run. The one refusal recorded is the one that asks for
+/// the word before unpushed work is thrown away: `… To discard it: claude rm
+/// <short id> --discard-unpushed <token>`.
+pub fn read_removal(reply: &CliReply) -> Told {
+    match reply.ran {
+        Ran::NotStarted => Told::NotRun,
+        Ran::Finished { code: Some(0) } => Told::Done,
+        Ran::Finished { code: Some(_) } if reply.stdout.contains("--discard-unpushed ") || reply.stderr.contains("--discard-unpushed ") => Told::Refused,
+        Ran::Finished { .. } | Ran::TimedOut => Told::Unknown,
+    }
+}
+
 /// Read a start's or a wake's reply.
 pub fn read_reply(reply: &CliReply) -> Reply {
     let Ran::Finished { code } = reply.ran else {
@@ -549,6 +587,30 @@ mod tests {
         // A copy is a copy even when the text also says "backgrounded".
         let both = finished(0, "backgrounded · 2bdbf7dd\n", "note: session 43f7d4f6 is already running in the background, so this started a copy as 2bdbf7dd.\n");
         assert_eq!(read_reply(&both), Reply::Copy { of: "43f7d4f6".into(), new: "2bdbf7dd".into() });
+    }
+
+    #[test]
+    fn a_stop_or_a_removal_is_done_refused_never_run_or_not_known() {
+        let stopped = finished(0, "stopped 2db186c2\n  worktree retained at /x\n  run 'claude rm 2db186c2' to remove worktree and job state\n", "");
+        let removed = finished(0, "removed 2db186c2\n", "");
+        assert_eq!((read_stop(&stopped), read_removal(&removed)), (Told::Done, Told::Done));
+        // The refusal that asks for the word before work is thrown away, on either stream.
+        let asks = "a-task has 1 unpushed commit. To discard it: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+        assert_eq!(read_removal(&finished(1, "", asks)), Told::Refused);
+        assert_eq!(read_removal(&finished(1, asks, "")), Told::Refused);
+        // An error that is no recorded refusal says nothing about what was handed on.
+        let error = finished(1, "", "error: the service could not be reached\n");
+        assert_eq!((read_stop(&error), read_removal(&error)), (Told::Unknown, Told::Unknown));
+        // Words of a refusal with an exit of 0 are not a refusal, and a stop has none recorded.
+        assert_eq!(read_removal(&finished(0, "", asks)), Told::Done);
+        assert_eq!(read_stop(&finished(1, "", asks)), Told::Unknown);
+        // Killed at its time limit, ended by a signal, or its end not seen: not known.
+        for ran in [Ran::TimedOut, Ran::Finished { code: None }] {
+            let reply = CliReply { ran, stdout: "removed 2db186c2\n".into(), stderr: String::new() };
+            assert_eq!((read_stop(&reply), read_removal(&reply)), (Told::Unknown, Told::Unknown), "{reply:?}");
+        }
+        let never = CliReply::not_started("`claude` was not found");
+        assert_eq!((read_stop(&never), read_removal(&never)), (Told::NotRun, Told::NotRun));
     }
 
     #[test]

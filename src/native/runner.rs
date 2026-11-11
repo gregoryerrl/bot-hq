@@ -102,7 +102,7 @@ use serde_json::json;
 use sqlx::Row;
 
 use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
-use crate::native::claude_cli::{read_reply, ClaudeCli, CliReply, Ran, Reply};
+use crate::native::claude_cli::{read_removal, read_reply, read_stop, ClaudeCli, CliReply, Ran, Reply, Told};
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
@@ -410,6 +410,16 @@ impl Runner {
             "stop" => "a stop",
             _ => "a \"deliver now\"",
         }))
+    }
+
+    /// The words for a stop whose command's own answer is not known.
+    fn stop_not_known(short: &str, stopped: &CliReply) -> String {
+        let how = match stopped.ran {
+            Ran::TimedOut => "it did not answer in time".to_string(),
+            Ran::Finished { code: None } => "its end was not seen".to_string(),
+            _ => format!("it ended with an error ({})", said(stopped).lines().next().unwrap_or("it said nothing")),
+        };
+        format!("whether session {short} was told to stop is not known: {how}. The stop may still arrive. The session is not woken, and nothing is sent to it, until this is settled or you give it up.")
     }
 
     fn not_settled(what: &str) -> String {
@@ -1058,7 +1068,18 @@ impl Runner {
                     Ok(short) => short,
                     Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
                 };
-                self.claude.stop(&short).await;
+                let stopped = self.claude.stop(&short).await;
+                match read_stop(&stopped) {
+                    Told::NotRun => {
+                        let text = format!("the stop could not be run: {}. Nothing was sent to the session; the message goes at its next turn end", said(&stopped));
+                        return self.finish(op, Some(run.id), State::Failed, "not_run", text).await;
+                    }
+                    // Whatever the list shows of the session now: a stop that
+                    // is not known to have gone out may still arrive, and
+                    // would then stop the session this is about to wake.
+                    Told::Unknown => return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", Self::stop_not_known(&short, &stopped)).await,
+                    Told::Done | Told::Refused => {}
+                }
                 if !self.shows_no_process(&session).await {
                     let text = format!("session {short} was told to stop and still shows a process; nothing more was done");
                     return self.finish(op, Some(run.id), State::Failed, "still_running", text).await;
@@ -1101,7 +1122,18 @@ impl Runner {
                     Ok(short) => short,
                     Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await,
                 };
-                self.claude.stop(&short).await;
+                let stopped = self.claude.stop(&short).await;
+                match read_stop(&stopped) {
+                    Told::NotRun => {
+                        let text = format!("the stop could not be run: {}. Nothing was sent to the session. {HELD}", said(&stopped));
+                        return self.finish(op, Some(run.id), State::Failed, "not_run", text).await;
+                    }
+                    Told::Unknown => {
+                        let text = format!("{} {HELD}", Self::stop_not_known(&short, &stopped));
+                        return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await;
+                    }
+                    Told::Done | Told::Refused => {}
+                }
                 if self.shows_no_process(&session).await {
                     self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}")).await
                 } else {
@@ -1141,13 +1173,23 @@ impl Runner {
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
         };
         let reply = self.claude.remove(&short, discard).await;
-        if reply.succeeded() {
-            self.end_run(run.id).await?;
-            return self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed")).await;
-        }
-        match reply.ran {
-            Ran::TimedOut => self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", format!("removing session {short} did not answer in time")).await,
-            _ => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", said(&reply)).await,
+        match read_removal(&reply) {
+            Told::Done => {
+                self.end_run(run.id).await?;
+                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed")).await
+            }
+            // Claude Code's own refusal, passed on word for word.
+            Told::Refused => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", said(&reply)).await,
+            Told::NotRun => self.finish(op, Some(run.id), State::Failed, "not_run", format!("the removal could not be run: {}", said(&reply))).await,
+            Told::Unknown => {
+                let how = match reply.ran {
+                    Ran::TimedOut => "it did not answer in time".to_string(),
+                    Ran::Finished { code: None } => "its end was not seen".to_string(),
+                    _ => format!("it ended with an error that is no refusal known here ({})", said(&reply).lines().next().unwrap_or("it said nothing")),
+                };
+                let text = format!("whether session {short} was removed is not known: {how}. The removal may still happen. Nothing is sent to the session until this is settled, or until you give it up");
+                self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
+            }
         }
     }
 
@@ -1372,6 +1414,16 @@ mod tests {
     enum Stop {
         Stops,
         ChangesNothing,
+        /// The command is killed at its time limit, and the session goes on.
+        TimesOutAndTheSessionGoesOn,
+        /// The command is killed at its time limit, and the session has no process afterwards.
+        TimesOutAndTheSessionStops,
+        /// The command's end is not seen, and the session has no process afterwards.
+        IsLostAndTheSessionStops,
+        /// It exits with an error that is no refusal anybody recorded.
+        ExitsWithAnError,
+        /// The command was never run: the program is not there.
+        NeverRuns,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1382,6 +1434,10 @@ mod tests {
         /// on by itself: it removes the session when the test says so
         /// (`Fake::removal_arrives`).
         IsStillOnItsWayWhenItsCallerGoesAway,
+        /// The command's end is not seen. The session is still listed.
+        IsLost,
+        /// The command was never run.
+        NeverRuns,
     }
 
     /// How the stand-in's list shows a session.
@@ -1672,14 +1728,20 @@ mod tests {
                     gate.acquire().await.unwrap().forget();
                 }
                 let how = self.stops.lock().unwrap().pop_front().unwrap_or(Stop::Stops);
-                if how == Stop::Stops {
+                if matches!(how, Stop::Stops | Stop::TimesOutAndTheSessionStops | Stop::IsLostAndTheSessionStops) {
                     let session = self.rows.lock().unwrap().iter().find(|row| row["id"] == short_id).map(|row| row["sessionId"].as_str().unwrap().to_string());
                     if let Some(session) = session {
                         let at = self.cwd_of(&session);
                         self.show(&session, None, Shown::NoProcess, &at);
                     }
                 }
-                ok(format!("stopped {short_id}\n"))
+                match how {
+                    Stop::Stops | Stop::ChangesNothing => ok(format!("stopped {short_id}\n")),
+                    Stop::TimesOutAndTheSessionGoesOn | Stop::TimesOutAndTheSessionStops => timed_out(),
+                    Stop::IsLostAndTheSessionStops => CliReply { ran: Ran::Finished { code: None }, stdout: String::new(), stderr: String::new() },
+                    Stop::ExitsWithAnError => failed("error: the service could not be reached\n"),
+                    Stop::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "`claude` was not found\n".to_string() },
+                }
             })
         }
 
@@ -1697,6 +1759,8 @@ mod tests {
                         self.removals_on_their_way.lock().unwrap().push(short_id.to_string());
                         std::future::pending::<CliReply>().await
                     }
+                    Remove::IsLost => CliReply { ran: Ran::Finished { code: None }, stdout: String::new(), stderr: String::new() },
+                    Remove::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "\"x y\" is not a discard token as `claude rm` prints it\n".to_string() },
                 }
             })
         }
@@ -3119,6 +3183,85 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
         assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
+    /// Finding b1e4930a: the same when nobody went away, and the command's
+    /// own answer is what is not known: it was killed at its time limit, its
+    /// end was not seen, or it ended with an error that is no refusal anybody
+    /// recorded. What the list shows at that moment settles nothing.
+    #[tokio::test]
+    async fn a_stop_or_a_removal_whose_answer_is_not_known_keeps_messages_from_the_session() {
+        let unknown = [Stop::TimesOutAndTheSessionGoesOn, Stop::TimesOutAndTheSessionStops, Stop::IsLostAndTheSessionStops, Stop::ExitsWithAnError];
+
+        // "Deliver now": its stop is not known to have gone out. The session is not woken, whatever the
+        // list shows of it, and a turn of it that ends is given nothing.
+        for how in unknown {
+            let w = started().await;
+            w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
+            w.fake.stops.lock().unwrap().push_back(how);
+            let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{how:?}: {report:?}");
+            assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "{how:?}: a session was woken after a stop that is not known to have gone out");
+            assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none(), "{how:?}: a turn's end was given a message");
+            w.show(SESSIONS[0], Shown::NoProcess);
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"), "{how:?}");
+            assert_eq!(w.states().await, ["queued 0"], "{how:?}");
+            // Your word settles it.
+            assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"), "{how:?}");
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "{how:?}");
+        }
+        // A stop that was never run sent nothing: the message goes at the session's next turn end, as before.
+        let w = started().await;
+        w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
+        w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
+        assert!(report.text.contains("was not found"), "{}", report.text);
+        assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_some(), "a stop that was never run held a message back");
+
+        // A stop you ask for: the same. The task is on hold; taking the hold off sends nothing while the
+        // stop is not settled.
+        for how in unknown {
+            let w = started().await;
+            w.queue.enqueue(1, "Read this when you are back.", Sender::User).await.unwrap();
+            w.fake.stops.lock().unwrap().push_back(how);
+            let report = w.runner.stop(w.task, Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{how:?}: {report:?}");
+            assert!(report.text.contains("on hold"), "{how:?}: {}", report.text);
+            assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "{how:?}");
+            w.runner.hold(w.task, false, Actor::User).await.unwrap();
+            assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none(), "{how:?}: a turn's end was given a message");
+            w.show(SESSIONS[0], Shown::NoProcess);
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"), "{how:?}");
+            assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"), "{how:?}");
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "{how:?}");
+        }
+        let w = started().await;
+        w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+        let report = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "you asked for a stop: the task is held all the same");
+
+        // A removal whose end was not seen, or that ended with an error that is no refusal: not known.
+        for how in [Remove::IsLost, Remove::Refuses("error: the service could not be reached\n")] {
+            let w = started().await;
+            w.show(SESSIONS[0], Shown::NoProcess);
+            w.fake.removes.lock().unwrap().push_back(how);
+            let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+            assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{how:?}: {report:?}");
+            assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None, "{how:?}");
+            let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{how:?}: a session whose removal is not known to have failed was woken: {report:?}");
+            assert!(w.queue.claim(1, Route::TurnEnd).await.unwrap().is_none(), "{how:?}");
+        }
+        // One that was never run sent nothing, and holds nothing back.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.fake.removes.lock().unwrap().push_back(Remove::NeverRuns);
+        let report = w.runner.remove(w.task, Actor::User, Some("x y")).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
     }
 
     /// A session with no process; its removal was asked for, and whoever
