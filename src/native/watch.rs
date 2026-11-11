@@ -24,17 +24,22 @@
 //!   up with whatever set the session going, and no more. A wake is settled
 //!   by its message's record ([`FollowUps::accept`]), or by the user.
 //! - **A message is accepted from its record alone,** in the shape and from
-//!   the time [`transcript`] asks for, in the run's own session.
+//!   the time [`crate::native::transcript`] asks for, in the run's own
+//!   session.
 //! - **A record's silence is believed late.** A message that has left is
 //!   called uncertain only when all of this holds: the turn that could have
 //!   carried it is over, as seen at a look after the one that first found
 //!   it gone (the hook reported a turn's end, the record shows one, or the
 //!   list shows the session idle, without a process, or not at all); since
 //!   then [`Pace::doubt`] has passed, on this watcher's own clock; the wake
-//!   that carried it, if one did, is not still under way; and a read of the
-//!   whole record, from its start, does not show it. A message that was
-//!   already gone when this watcher first looked needs no turn's end: the
-//!   app was not there to see one. A record that cannot be read at all for
+//!   that carried it, if one did, is not still under way; and a reading of
+//!   the whole record, begun at its start no earlier than the look that
+//!   first found the message gone, has come to the record's end without
+//!   showing it. (A reading that went on from where an earlier one stood
+//!   is evidence, not proof: the record is then read anew, a bounded part
+//!   at a look, and nothing is concluded before its end.) A message that
+//!   was already gone when this watcher first looked needs no turn's end:
+//!   the app was not there to see one. A record that cannot be read at all for
 //!   the whole wait makes the message uncertain too. Nothing is ever sent
 //!   again from here.
 //! - **A record is read off the threads everything else runs on,** a
@@ -78,7 +83,7 @@ use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, Registry, Sight};
 use crate::native::runner::{list_caught_up, same_place, Runner, State, NAME_OPENS};
-use crate::native::transcript::{self, Facts, Follow, InWhole, Look, Question, LOOK_BYTES};
+use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
 
 /// Something a look found changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,11 +342,28 @@ struct Record {
     /// looked for again, for as long as its session sleeps and no message
     /// is out for it.
     not_before: Option<Instant>,
+    /// The look at which this reading began at the record's start. A
+    /// message's absence is believed only from a reading that began no
+    /// earlier than the look that first found the message gone.
+    began: u64,
+    /// Where the record was when its reading was begun anew: it is read
+    /// there again, whatever a search would find.
+    was_at: Option<PathBuf>,
 }
 
 impl Record {
-    fn new(session: &str) -> Self {
-        Self { session: session.to_string(), follow: Follow::new(session), read_out: None, not_before: None }
+    fn new(session: &str, look_no: u64) -> Self {
+        Self { session: session.to_string(), follow: Follow::new(session), read_out: None, not_before: None, began: look_no, was_at: None }
+    }
+
+    /// Begin the reading anew at the record's start, from the look after
+    /// `look_no` on: what was read so far was read on from where an earlier
+    /// reading stood, which is evidence and not proof (see
+    /// [`crate::native::transcript`]).
+    fn begin_anew(&mut self, look_no: u64) {
+        self.was_at = self.follow.path().map(Path::to_path_buf).or(self.was_at.take());
+        self.follow = Follow::new(&self.session);
+        (self.read_out, self.not_before, self.began) = (None, None, look_no + 1);
     }
 
     /// Whether the record is as it was when it was last read to its end:
@@ -409,7 +431,6 @@ struct Kept {
 /// One run at one look: what a message of it is held against.
 struct Seen<'a> {
     run: &'a Watched,
-    session: &'a str,
     look_no: u64,
     look: &'a Look,
     record: &'a Record,
@@ -417,8 +438,6 @@ struct Seen<'a> {
     sight: Option<&'a Sight>,
     /// The hook reported a turn's end of the session since the last look.
     turn_ended: bool,
-    /// Where the hook last said the record is.
-    hint: Option<PathBuf>,
 }
 
 pub struct Watcher {
@@ -463,7 +482,7 @@ fn asking(question: &Question) -> String {
 
 impl Watcher {
     /// `projects_dir` is where Claude Code keeps sessions' records
-    /// ([`transcript::projects_dir`]).
+    /// ([`crate::native::transcript::projects_dir`]).
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
@@ -959,7 +978,7 @@ impl Watcher {
             let gone_out = mine.iter().any(|message| message.state == "claimed");
             more |= gone_out;
             let quiet = run.sleeps(seen);
-            let mut record = kept.records.remove(&run.id).filter(|record| record.session == session).unwrap_or_else(|| Record::new(session));
+            let mut record = kept.records.remove(&run.id).filter(|record| record.session == session).unwrap_or_else(|| Record::new(session, kept.looks));
             if quiet && !gone_out && record.not_before.is_some_and(|at| Instant::now() < at) {
                 // Not found, or not readable, a moment ago; its session
                 // sleeps and nothing is out for it. It is looked for again
@@ -967,13 +986,16 @@ impl Watcher {
                 kept.records.insert(run.id, record);
                 continue;
             }
+            // Where the hook last said the record is.
             let hint = run.transcript_path.as_deref().map(PathBuf::from);
-            let (dir, at, bytes) = (self.projects_dir.clone(), hint.clone(), self.pace.look_bytes);
+            let (dir, bytes) = (self.projects_dir.clone(), self.pace.look_bytes);
             // A file is looked at off the threads everything else here runs on.
             let read = tokio::task::spawn_blocking(move || {
-                if !gone_out && record.unchanged(at.as_deref()) {
+                if !gone_out && record.unchanged(hint.as_deref()) {
                     return (record, None);
                 }
+                // A reading begun anew goes on where the record was, when the hook names no place.
+                let at = hint.or_else(|| record.was_at.clone());
                 let look = record.follow.look_up_to(&dir, at.as_deref(), bytes);
                 record.read_out = match look {
                     Look::Read { caught_up: true } => Stamp::of_read(&record.follow),
@@ -998,8 +1020,11 @@ impl Watcher {
             read_now += 1;
             record.not_before = matches!(look, Look::Missing | Look::Unreadable(_)).then(|| Instant::now() + self.pace.retry);
             more |= quiet && matches!(look, Look::Read { caught_up: false });
-            let at = Seen { run, session, look_no: kept.looks, look: &look, record: &record, sight: seen.get(&run.id), turn_ended: ended.contains(&run.id), hint };
+            let at = Seen { run, look_no: kept.looks, look: &look, record: &record, sight: seen.get(&run.id), turn_ended: ended.contains(&run.id) };
             let done = self.read_one(&mut kept.doubts, &at, &mine, &under_way, changes).await;
+            if matches!(done, Ok(true)) {
+                record.begin_anew(kept.looks);
+            }
             kept.records.insert(run.id, record);
             done?;
         }
@@ -1010,16 +1035,18 @@ impl Watcher {
         Ok((more, read_now))
     }
 
-    /// One run's record at one look.
-    async fn read_one(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, mine: &[&Stored], under_way: &HashSet<String>, changes: &mut Vec<Change>) -> Result<()> {
+    /// One run's record at one look. Returns whether the record is to be
+    /// read anew from its start: see [`Self::settle`].
+    async fn read_one(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, mine: &[&Stored], under_way: &HashSet<String>, changes: &mut Vec<Change>) -> Result<bool> {
         if matches!(at.look, Look::Read { caught_up: true }) {
             // Only a record read to its end says what was said LAST.
             self.said(at.run, at.record.follow.facts(), changes).await?;
         }
+        let mut anew = false;
         for message in mine {
-            self.settle(doubts, at, message, under_way.contains(&message.tag), changes).await?;
+            anew |= self.settle(doubts, at, message, under_way.contains(&message.tag), changes).await?;
         }
-        Ok(())
+        Ok(anew)
     }
 
     /// Write down what the session last said and what it asks, where that
@@ -1038,24 +1065,32 @@ impl Watcher {
 
     /// Hold one message that has left against its session's record: see the
     /// module's words on when a record's silence is believed.
-    async fn settle(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, message: &Stored, wake_under_way: bool, changes: &mut Vec<Change>) -> Result<()> {
+    ///
+    /// Returns whether the record is to be read anew from its start. That
+    /// is asked for when everything else says the message did not arrive
+    /// and the reading at hand went on from where an earlier one stood: the
+    /// message's absence is then concluded at a later look, from the new
+    /// reading, once that has come to the record's end. Like every reading
+    /// here it takes a bounded part at a look.
+    async fn settle(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, message: &Stored, wake_under_way: bool, changes: &mut Vec<Change>) -> Result<bool> {
         let (Some(route), Some(claimed_at)) = (message.route.as_deref().and_then(Route::of), message.claimed_at.as_deref()) else {
-            return Ok(());
+            return Ok(false);
         };
         let key = (message.tag.clone(), message.offers);
         let facts = at.record.follow.facts();
         if matches!(at.look, Look::Read { .. }) && facts.receipt(&message.tag, route, claimed_at) {
             doubts.remove(&key);
-            return self.accepted(at.run, message, changes).await;
+            self.accepted(at.run, message, changes).await?;
+            return Ok(false);
         }
         if message.state != "claimed" {
             // Uncertain already: only its record changes that.
-            return Ok(());
+            return Ok(false);
         }
         let doubt = doubts.entry(key.clone()).or_insert(Doubt { first: at.look_no, over_since: None, unread_since: None });
         if route == Route::Resume && wake_under_way {
             // Its wake has not answered yet, and may still send it back.
-            return Ok(());
+            return Ok(false);
         }
         // A message that was gone before this watcher's first look was left
         // open by whoever was here before.
@@ -1064,7 +1099,7 @@ impl Watcher {
             // Whatever this look saw, it may have seen before the message
             // left: a turn's end that the hook reports is reported before
             // the message is taken.
-            return Ok(());
+            return Ok(false);
         }
         let now = Instant::now();
         match at.look {
@@ -1079,35 +1114,25 @@ impl Watcher {
         }
         let waited = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() >= self.pace.doubt);
         let (unread, silent) = (waited(doubt.unread_since), waited(doubt.over_since) && matches!(at.look, Look::Read { caught_up: true }));
+        let first = doubt.first;
         if unread {
             doubts.remove(&key);
-            return self.uncertain(at.run, message, changes).await;
+            self.uncertain(at.run, message, changes).await?;
+            return Ok(false);
         }
         if !silent {
-            return Ok(());
+            return Ok(false);
         }
-        // The reading went on from where it stood. That the message is not
-        // there is concluded only from the whole record, read from its start.
-        let hint = at.hint.clone().or_else(|| at.record.follow.path().map(Path::to_path_buf));
-        let (dir, session, tag, claimed) = (self.projects_dir.clone(), at.session.to_string(), message.tag.clone(), claimed_at.to_string());
-        let whole = tokio::task::spawn_blocking(move || transcript::receipt_in_whole_file(&dir, &session, hint.as_deref(), &tag, route, &claimed)).await;
-        match whole {
-            Ok(InWhole::Found) => {
-                doubts.remove(&key);
-                self.accepted(at.run, message, changes).await
-            }
-            Ok(InWhole::Absent) => {
-                doubts.remove(&key);
-                self.uncertain(at.run, message, changes).await
-            }
-            Ok(InWhole::Missing | InWhole::Unreadable(_)) | Err(_) => {
-                // Not read: that has its own wait.
-                if let Some(doubt) = doubts.get_mut(&key) {
-                    doubt.unread_since.get_or_insert(now);
-                }
-                Ok(())
-            }
+        if at.record.began < first {
+            // The reading at hand began before the message was found gone,
+            // and went on from where it stood. That the message is not there
+            // is concluded only from a reading of the whole record that
+            // began since: this one is begun anew.
+            return Ok(true);
         }
+        doubts.remove(&key);
+        self.uncertain(at.run, message, changes).await?;
+        Ok(false)
     }
 
     /// The session's record shows the message.
@@ -1770,9 +1795,12 @@ mod tests {
             assert_eq!(w.tick().await, []);
         }
         assert_eq!(w.state_of(&tag).await, "claimed");
-        // Its turn is over, and the record, read whole, does not show the message.
+        // Its turn is over. The record is read anew from its start; that
+        // reading comes to its end at the next look, and does not show the message.
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
-        assert_eq!(w.tick().await, [sight(1, "idle"), message(1, &tag, "uncertain")]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
         assert_eq!(w.state_of(&tag).await, "uncertain");
         assert_eq!(w.tick().await, []);
     }
@@ -1793,7 +1821,9 @@ mod tests {
                 "the hook's report" => assert_eq!(w.follow_ups.turn_end(&turn_end()).await.unwrap(), None),
                 _ => w.writes(SESSIONS[0], &[turn_end_row(SESSIONS[0], LATER)]),
             }
-            assert_eq!(w.tick().await.last(), Some(&message(1, &tag, "uncertain")), "{sign}");
+            // Seen at this look, and the record begun anew; its silence is believed at the next.
+            assert!(!w.tick().await.contains(&message(1, &tag, "uncertain")), "{sign}");
+            assert_eq!(w.tick().await, [message(1, &tag, "uncertain")], "{sign}");
         }
     }
 
@@ -1943,11 +1973,12 @@ mod tests {
         assert_eq!(w.state_of(&tag).await, "claimed");
         // It has answered, and what became of it is not known.
         sqlx::query("UPDATE ops SET state = 'unknown' WHERE id = ?").bind(wake).execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.tick().await, [], "the record is read anew first");
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
     #[tokio::test]
-    async fn a_receipt_the_reading_passed_over_is_found_by_the_whole_read() {
+    async fn a_receipt_the_reading_passed_over_is_found_when_the_record_is_read_anew() {
         let w = World::new().await;
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         assert_eq!(w.tick().await, [sight(1, "idle")]);
@@ -1974,9 +2005,37 @@ mod tests {
         // read is of the record that was being read, not of whatever a
         // search finds now.
         a_newer_file_elsewhere(&w, SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
-        // The reading goes on from where it stood, and finds nothing new.
-        // The read of the whole record finds the row.
+        // The reading goes on from where it stood, and finds nothing new: the
+        // record is begun anew. The reading of the whole record finds the row.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.state_of(&tag).await, "claimed");
         assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+    }
+
+    /// Advisory a5aa61fd: the reading of a whole record, from its start, is
+    /// a bounded part at a look like every other reading here. Until it has
+    /// come to the record's end, the message is not called anything.
+    #[tokio::test]
+    async fn the_reading_of_a_whole_record_takes_a_bounded_part_at_a_look() {
+        // One row at a look.
+        let w = World::pacing(Pace { look_bytes: 10, ..AT_ONCE }).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let rows: Vec<String> = (0..4).map(|n| said_row(SESSIONS[0], EARLIER, &format!("row {n}"))).collect();
+        w.writes(SESSIONS[0], &rows);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [said(1)]);
+        let tag = w.gone_out(Route::Resume).await;
+        // The look that first finds it gone; then the look that finds the turn over and begins the record anew.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        // The record is read from its start, a row at a look. Nothing is concluded before its end.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+            assert_eq!(w.state_of(&tag).await, "claimed");
+        }
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
     #[tokio::test]
@@ -1988,7 +2047,8 @@ mod tests {
         let tag = w.gone_out(Route::TurnEnd).await;
         assert_eq!(w.tick().await, []);
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
-        assert_eq!(w.tick().await, [sight(1, "idle"), message(1, &tag, "uncertain")]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
         // Its row is written after all.
         w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
         assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
@@ -2010,6 +2070,8 @@ mod tests {
         // The look that first finds the second offer gone makes nothing of the idle session it sees.
         assert_eq!(w.tick().await, []);
         assert_eq!(w.state_of(&tag).await, "claimed");
+        // The next one does, and has the record read anew; the one after believes its silence.
+        assert_eq!(w.tick().await, []);
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
@@ -2101,6 +2163,7 @@ mod tests {
         w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT)]);
         assert_eq!(w.tick().await, [sight(1, "no_process")]);
         let tag = w.gone_out(Route::Resume).await;
+        assert_eq!(w.tick().await, []);
         assert_eq!(w.tick().await, []);
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
         assert_eq!(w.tick().await, []);
