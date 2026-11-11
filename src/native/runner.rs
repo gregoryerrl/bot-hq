@@ -237,6 +237,14 @@ enum Going {
     SinceNobodyKnowsWhen,
 }
 
+/// Why a session with no process is not set going now: see
+/// [`Runner::not_set_going`]. `text` is the reason alone; whoever asked adds
+/// what that means for what they asked.
+struct NotNow {
+    code: &'static str,
+    text: String,
+}
+
 /// What else of a project holds a place: see [`Runner::others_in`].
 struct Others {
     running: i64,
@@ -906,33 +914,10 @@ impl Runner {
             Sight::Unknown => return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
         }
         if let Some(listed) = &listed {
-            let others = self.others_in(&task.project, &project, listed, Some(run.id)).await?;
-            if others.running >= project.max_running {
-                let text = format!("{} tasks of `{}` are running; its limit is {}. The message waits.", others.running, task.project, project.max_running);
-                return Ok(Report::nothing("at_capacity", text));
+            if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
+                let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+                return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
             }
-            // Where the session would wake: where it stopped. In a worktree
-            // of its own it disturbs nobody. In the checkout itself, or
-            // somewhere the list does not say, only if nobody else is there.
-            let own = registry::row_of(listed, &session).and_then(|row| row.cwd.as_deref());
-            let in_its_own_place = own.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
-            if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
-                let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now. The message waits until the checkout is free.");
-                return Ok(Report::nothing("checkout_in_use", text));
-            }
-        }
-        // The run's settings file is written again: a wake reads it anew, and
-        // the hook's program or its socket may have moved since the start,
-        // or the user's local settings have changed. If it cannot be
-        // written as it should be now, the session is not woken with the
-        // old one; the message waits.
-        let local = match checkout::local_settings(&project.user_repo) {
-            LocalSettings::None => None,
-            LocalSettings::Some(local) => Some(local),
-            LocalSettings::Broken(why) => return Ok(Report::nothing("local_settings_broken", format!("{why}. The message waits."))),
-        };
-        if let Err(failed) = launch::write_settings(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket) {
-            return Ok(Report::nothing("settings_failed", format!("the run's settings file could not be written: {failed:#}. The message waits.")));
         }
         // Claimed before anything leaves; the turn-end hook cannot take it now.
         let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
@@ -951,6 +936,42 @@ impl Runner {
         let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone()).chain(listed.garbled.iter().cloned())).collect();
         let reply = self.claude.resume(&project.checkout_path, &session, &block_reason(&claimed.follow_up)).await;
         self.settle_wake(op, task_id, &run, &claimed, &reply, &before).await
+    }
+
+    /// What keeps a session that has no process from being set going now, if
+    /// anything does: the project's limit, the checkout, or the run's
+    /// settings file. One function, so that whatever sets a sleeping session
+    /// going is held to the same.
+    ///
+    /// The run's settings file is written again here, last: a session that
+    /// is set going reads it anew, and the hook's program or its socket may
+    /// have moved since the start, or the user's local settings have
+    /// changed. If it cannot be written as it should be now, the session is
+    /// not set going with the old one.
+    async fn not_set_going(&self, task: &Task, run: &Run, session: &str, project: &Project, listed: &Registry) -> Result<Option<NotNow>> {
+        let others = self.others_in(&task.project, project, listed, Some(run.id)).await?;
+        if others.running >= project.max_running {
+            let text = format!("{} tasks of `{}` are running; its limit is {}.", others.running, task.project, project.max_running);
+            return Ok(Some(NotNow { code: "at_capacity", text }));
+        }
+        // Where the session would wake: where it stopped. In a worktree
+        // of its own it disturbs nobody. In the checkout itself, or
+        // somewhere the list does not say, only if nobody else is there.
+        let own = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
+        let in_its_own_place = own.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
+        if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
+            let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now.");
+            return Ok(Some(NotNow { code: "checkout_in_use", text }));
+        }
+        let local = match checkout::local_settings(&project.user_repo) {
+            LocalSettings::None => None,
+            LocalSettings::Some(local) => Some(local),
+            LocalSettings::Broken(why) => return Ok(Some(NotNow { code: "local_settings_broken", text: format!("{why}.") })),
+        };
+        if let Err(failed) = launch::write_settings(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket) {
+            return Ok(Some(NotNow { code: "settings_failed", text: format!("the run's settings file could not be written: {failed:#}.") }));
+        }
+        Ok(None)
     }
 
     /// Say how a wake ended, and what that means for the message it carried.
