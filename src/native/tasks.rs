@@ -91,6 +91,9 @@ impl Tasks {
             }
         }
         let complete = unread.is_empty();
+        // Each file's title, from this one reading: nothing is read again once the writing has begun.
+        let titles: HashMap<String, String> =
+            files.iter().filter_map(|(path, text)| taskfile::TaskFile::parse(text).ok().map(|file| (path.clone(), file.title().to_string()))).collect();
         let found = taskfile::index(files);
         // The files that are no task files, by path: a row that points at one says so.
         let broken: BTreeMap<&str, &str> = found.problems.iter().map(|(path, why)| (path.as_str(), why.as_str())).collect();
@@ -117,7 +120,7 @@ impl Tasks {
         for (number, paths) in &found.claimed_twice {
             let problem = format!("two files carry task {number}: {}", paths.join(", "));
             // A row that is there keeps its path and title: which file is the task is not settled.
-            let title = taskfile::TaskFile::parse(&self.library.read(project, &paths[0]).await?.unwrap_or_default()).map(|file| file.title().to_string()).unwrap_or_default();
+            let title = titles.get(&paths[0]).cloned().unwrap_or_default();
             sqlx::query(
                 "INSERT INTO tasks (project, number, file_path, title, status, problem, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'idea', ?5, ?6, ?6)
                  ON CONFLICT (project, number) DO UPDATE SET problem = excluded.problem, updated_at = excluded.updated_at",
