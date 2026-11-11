@@ -37,6 +37,9 @@
 //! end of a client that could not be written down is tried again, by
 //! itself, until it is written or another terminal has taken its place.
 //!
+//! **Before the area's database is closed, [`Views::shut_down`]** ends the
+//! clients and waits until nothing is being written for a view any more.
+//!
 //! On Windows a terminal never reports its client's end (`core::terminal`),
 //! so a client that ends by itself leaves its view open there until it is
 //! closed.
@@ -87,6 +90,12 @@ fn pty_command(program: OsString, args: Vec<OsString>, env: Vec<(OsString, OsStr
     cmd
 }
 
+/// Wait for the word that the app is going away. (Nothing of the word is
+/// kept: holding on to it would hold the place it is kept in.)
+async fn told_to_close(closing: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = closing.wait_for(|closing| *closing).await;
+}
+
 /// A task's newest view.
 struct Newest {
     run: i64,
@@ -110,6 +119,12 @@ pub struct Opened {
     pub wakes: bool,
 }
 
+/// [`Views::shut_down`]'s wait ran out while the end of a client was still
+/// being written down. That goes on, so the area's database has to stay
+/// open for it; the shutting down is asked for again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StillEnding;
+
 pub struct Views {
     runner: Arc<Runner>,
     terminals: Arc<TerminalRegistry>,
@@ -117,6 +132,11 @@ pub struct Views {
     newest: Mutex<HashMap<i64, Newest>>,
     last: AtomicU64,
     retry: Duration,
+    /// `true` once the app is going away: see [`Views::shut_down`].
+    closing: tokio::sync::watch::Sender<bool>,
+    /// Held, shared, by whoever waits for a client's end, until that end is
+    /// written down or given over to the next start of the app.
+    waiting: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Views {
@@ -127,7 +147,8 @@ impl Views {
     /// `retry` is how long the end of a client that could not be written
     /// down waits before it is written again.
     pub fn pacing(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client, retry: Duration) -> Arc<Self> {
-        Arc::new(Self { runner, terminals, client, newest: Mutex::default(), last: AtomicU64::new(0), retry })
+        let (closing, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self { runner, terminals, client, newest: Mutex::default(), last: AtomicU64::new(0), retry, closing, waiting: Arc::default() })
     }
 
     /// Open the task's session in a terminal. A terminal of it whose client
@@ -135,27 +156,20 @@ impl Views {
     /// runner allows it now. `Ok(Err(report))` is the runner's refusal, or a
     /// terminal that could not be made.
     pub async fn open(self: &Arc<Self>, task: i64, app: Option<tauri::AppHandle>) -> Result<Result<Opened, Report>> {
+        // Counted before anything is asked of the runner. It counts this
+        // opening for as long as it is under way, and goes on to whoever
+        // waits for its client's end. A shutting down that has begun gets
+        // none; one that begins meanwhile waits for it.
+        let Some(for_the_client) = self.counted() else {
+            anyhow::bail!("the app is closing; no view is opened");
+        };
         let there = |run: i64| async move { self.terminals.get_live(&key(run)).await };
         let attach = |run: i64, short: String, cwd| async move {
             let cmd = (self.client)(&short).map_err(anyhow::Error::msg)?;
             let (terminal, made) = self.terminals.ensure_command(&key(run), cmd, Some(cwd), app).await?;
             if made {
                 // Its end is waited for from the moment it is there.
-                let (views, ending) = (Arc::clone(self), Arc::clone(&terminal));
-                tokio::spawn(async move {
-                    ending.wait_dead().await;
-                    // Written down, or no longer the run's terminal: done.
-                    // Not written: the terminal is kept as the run's, and
-                    // the same is tried again, for as long as it takes:
-                    // after a pause, then after twice that, up to twenty
-                    // times that.
-                    let mut pause = views.retry;
-                    while let Err(failed) = views.ended(task, run, &ending).await {
-                        tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
-                        tokio::time::sleep(pause).await;
-                        pause = (pause * 2).min(views.retry * 20);
-                    }
-                });
+                tokio::spawn(Arc::clone(self).until_ended(task, run, Arc::clone(&terminal), for_the_client));
             }
             Ok(terminal)
         };
@@ -165,6 +179,60 @@ impl Views {
             let (snapshot, cols, rows) = terminal.open_view();
             Opened { key: key(viewed.run), run: viewed.run, view, snapshot, cols, rows, wakes: viewed.wakes }
         }))
+    }
+
+    /// To be held by whatever writes for a view, for as long as it may:
+    /// [`Self::shut_down`] waits until nobody holds one. `None` once the
+    /// shutting down has begun.
+    fn counted(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        if *self.closing.borrow() {
+            return None;
+        }
+        Arc::clone(&self.waiting).try_read_owned().ok()
+    }
+
+    /// Wait for the end of `terminal`'s client, and write it down
+    /// ([`Self::ended`]). Written, or no longer the run's terminal: done.
+    /// Not written: the terminal is kept as the run's, and the same is tried
+    /// again, for as long as it takes: after [`Views::pacing`]'s pause, then
+    /// after twice that, up to twenty times that.
+    ///
+    /// When the app is going away instead ([`Self::shut_down`]), the client
+    /// is ended here and nothing is written for it: the next start of the
+    /// app finds no view open, and an opening still under way not known.
+    async fn until_ended(self: Arc<Self>, task: i64, run: i64, terminal: Arc<SessionTerminal>, _counted: tokio::sync::OwnedRwLockReadGuard<()>) {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            _ = terminal.wait_dead() => {}
+            _ = told_to_close(&mut closing) => {
+                self.terminals.end_same(&key(run), &terminal).await;
+                return;
+            }
+        }
+        let mut pause = self.retry;
+        while let Err(failed) = self.ended(task, run, &terminal).await {
+            tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {}
+                _ = told_to_close(&mut closing) => return,
+            }
+            pause = (pause * 2).min(self.retry * 20);
+        }
+    }
+
+    /// The app is going away. No view is opened or closed from here on;
+    /// every client the views started is ended (the sessions they showed run
+    /// on); and this waits, at most `wait`, until nothing is being written
+    /// for a view any more: no opening, no close, no client's end. Only
+    /// after `Ok` may the area's database be closed: until then such a
+    /// writing may still be under way.
+    pub async fn shut_down(&self, wait: Duration) -> Result<(), StillEnding> {
+        self.closing.send_replace(true);
+        // Alone with the lock: nobody waits for a client's end any more.
+        match tokio::time::timeout(wait, self.waiting.write()).await {
+            Ok(_alone) => Ok(()),
+            Err(_) => Err(StillEnding),
+        }
     }
 
     /// Each task's newest view. Never held across a wait.
@@ -184,6 +252,9 @@ impl Views {
     /// Close the view `view` of the task. `false`, and nothing is changed,
     /// when that is not the task's newest view any more.
     pub async fn close(&self, task: i64, view: u64) -> Result<bool> {
+        let Some(_counted) = self.counted() else {
+            anyhow::bail!("the app is closing; its views are ended with it");
+        };
         // Only whom to ask is taken from this reading; whether it is still
         // the newest is asked again once the runner holds the task.
         let Some(run) = self.newest().get(&task).filter(|newest| newest.view == view).map(|newest| newest.run) else {
@@ -628,6 +699,69 @@ mod tests {
         assert!(!new.is_dead(), "the old terminal's end took the new one");
         assert_eq!(w.attached().await, 1, "the old terminal's end closed the newer view");
         assert!(w.views.close(1, second.view).await.unwrap());
+    }
+
+    /// Advisory 3e003e85. Before the area's database is closed, nobody may be
+    /// about to write down a client's end any more. `shut_down` ends every
+    /// client the views started (the sessions they showed run on), opens no
+    /// view afterwards, and says `Ok` only when no such writing is left.
+    /// For the views it ends itself nothing is written: the next start of
+    /// the app finds no view open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_ends_the_clients_and_waits_for_an_end_that_is_being_written_down() {
+        let w = World::new("sleep 30").await;
+        w.shows(true);
+        w.open().await;
+        let term = w.terminals.get_live(&key(1)).await.unwrap();
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        eventually!(term.is_dead(), "a client was left running");
+        assert!(w.terminals.get_any(&key(1)).await.is_none(), "a terminal was kept");
+        assert_eq!(w.attached().await, 1, "something was written for a view the shutting down ended");
+        assert!(w.views.open(1, None).await.is_err(), "a view was opened by an app that is going away");
+
+        // An end that cannot be written down is tried again and again: the shutting down ends that.
+        let w = World::new("echo bye").await;
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        w.open().await;
+        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        eventually!(term.is_dead(), "the stand-in client did not end");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+
+        // An end that is being written down at that moment is waited for. Here it waits for the
+        // list: its opening is still under way, and the look that settles it does not come back.
+        let w = World::new("sleep 0.3").await;
+        w.shows(false);
+        w.open().await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.gate.lock().unwrap() = Some(gate.clone());
+        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        eventually!(term.is_dead(), "the stand-in client did not end");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down did not wait for an end that was being written down");
+        *w.list.gate.lock().unwrap() = None;
+        gate.add_permits(8);
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!((w.attached().await, w.ops().await), (0, vec!["attach unknown".to_string()]), "an end that was being written down was cut short");
+        assert!(w.views.close(1, 1).await.is_err(), "a view was closed by an app that had shut its views down");
+
+        // An opening that is under way is waited for as well. Its client is started, and ended at once.
+        let w = World::new("sleep 30").await;
+        w.shows(false);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.gate.lock().unwrap() = Some(gate.clone());
+        let opening = tokio::spawn({
+            let views = w.views.clone();
+            async move { views.open(1, None).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down did not wait for an opening that was under way");
+        *w.list.gate.lock().unwrap() = None;
+        gate.add_permits(8);
+        assert!(opening.await.unwrap().is_ok());
+        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert!(w.terminals.get_any(&key(1)).await.is_none(), "the client of an opening that was under way was left running");
     }
 
     /// Finding 715d7ff2. `native-run-1` is an id a session may have. Its
