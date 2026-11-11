@@ -121,6 +121,23 @@ pub struct SessionTerminal {
     shell_pid: Option<u32>,
     /// The shell has been seen at its first prompt ([`Self::wait_ready`]).
     ready: AtomicBool,
+    /// How the program's end stands. One record behind one lock: whether it
+    /// was told to end and how it ended are written and read together, by
+    /// whichever thread.
+    end: StdMutex<End>,
+}
+
+/// See [`SessionTerminal::exited_cleanly`].
+#[derive(Debug, Clone, Copy, Default)]
+struct End {
+    /// [`SessionTerminal::kill`] was asked for while the program had not
+    /// been seen to end: whatever status it then exits with, it did not
+    /// leave by itself.
+    told_to_end: bool,
+    /// Once the program has ended: whether it exited with status 0. An
+    /// error, a signal, and an end whose status could not be read are all
+    /// `false`.
+    exited: Option<bool>,
 }
 
 /// Who holds a terminal's foreground: the shell itself (at its prompt, or
@@ -250,6 +267,7 @@ impl SessionTerminal {
             emit_seq: AtomicU64::new(0),
             shell_pid,
             ready: AtomicBool::new(false),
+            end: StdMutex::new(End::default()),
         });
 
         // Emit coalescer: reader thread pushes into `pending`, this task
@@ -319,9 +337,14 @@ impl SessionTerminal {
                     }
                     // Reap before announcing the exit: after this the process
                     // is really gone rather than a zombie in the table.
-                    if let Err(e) = child.wait() {
-                        tracing::warn!(?e, "PTY child wait failed; it may be left a zombie");
-                    }
+                    let exited_with_0 = match child.wait() {
+                        Ok(status) => status.success(),
+                        Err(e) => {
+                            tracing::warn!(?e, "PTY child wait failed; it may be left a zombie");
+                            false
+                        }
+                    };
+                    term.end.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).exited = Some(exited_with_0);
                     let exit_note = b"\r\n[process exited]\r\n";
                     term.scrollback.lock().unwrap().append(exit_note);
                     pending.lock().unwrap().extend_from_slice(exit_note);
@@ -337,6 +360,18 @@ impl SessionTerminal {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// How the terminal's program ended: `None` until its end is on record.
+    /// `Some(true)` only for a program that exited with status 0 and had
+    /// not been told to end through this terminal ([`Self::kill`]) before
+    /// that: the signal that tells it can be caught, and answered with an
+    /// exit of 0, so the status alone does not say that a program left by
+    /// itself. Both are read from one record under one lock, so the answer
+    /// is the same from any thread.
+    pub fn exited_cleanly(&self) -> Option<bool> {
+        let end = *self.end.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        end.exited.map(|with_0| with_0 && !end.told_to_end)
     }
 
     /// Wait until the terminal's process has exited and been reaped. No
@@ -400,6 +435,17 @@ impl SessionTerminal {
     /// the kill causes, so the two are one sequence: signal here, the read ends,
     /// the thread waits the child and announces the exit.
     pub fn kill(&self) {
+        // Said before the signal goes out, in the record its end is read
+        // from: however the program ends after this, it was told to. A
+        // program whose end is on record already left before anybody told
+        // it, and is not signalled any more.
+        {
+            let mut end = self.end.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if end.exited.is_some() {
+                return;
+            }
+            end.told_to_end = true;
+        }
         let _ = self.killer.lock().unwrap().kill();
     }
 
@@ -1219,6 +1265,36 @@ mod tests {
         assert!(wait_for(&second, |t| t.is_dead(), 5_000).await);
         assert!(reg.end_same("native:run:1", &second).await);
         assert!(reg.get_any("native:run:1").await.is_none());
+    }
+
+    /// A terminal keeps how its program ended: by itself and without an
+    /// error, or not. One that was told to end is never taken for one that
+    /// left by itself, whatever status it then exits with: a program can
+    /// catch the signal and exit with 0.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_keeps_how_its_program_ended() {
+        let run = |script: &str| SessionTerminal::spawn_command("native:run:1", sh(script), None, None).expect("pty spawn");
+        let left = run("exit 0");
+        assert!(wait_for(&left, |t| t.is_dead(), 5_000).await);
+        assert_eq!(left.exited_cleanly(), Some(true));
+        // Told to end after its end is on record: that changes nothing of how it ended.
+        left.kill();
+        assert_eq!(left.exited_cleanly(), Some(true), "a program that had left by itself was taken for one that was told to end");
+        let failed = run("exit 3");
+        assert!(wait_for(&failed, |t| t.is_dead(), 5_000).await);
+        assert_eq!(failed.exited_cleanly(), Some(false));
+        let running = run(script::STAY_ALIVE);
+        assert_eq!(running.exited_cleanly(), None, "a program that still runs was said to have ended");
+        running.kill();
+        assert!(wait_for(&running, |t| t.is_dead(), 5_000).await);
+        assert_eq!(running.exited_cleanly(), Some(false));
+        // Told to end, it catches that and exits with 0 all the same.
+        let catches = run("trap 'exit 0' HUP; echo ready; while :; do sleep 0.05; done");
+        assert!(wait_for(&catches, |t| String::from_utf8_lossy(&t.open_view().0).contains("ready"), 5_000).await);
+        catches.kill();
+        assert!(wait_for(&catches, |t| t.is_dead(), 5_000).await);
+        assert_eq!(catches.exited_cleanly(), Some(false), "a program that was told to end and exited with 0 was taken for one that left by itself");
     }
 
     /// Command terminals stay out of the alphabet of session ids. If that
