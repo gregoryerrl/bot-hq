@@ -599,3 +599,15 @@ async fn a_file_that_went_missing_while_it_was_looked_for_was_not_read() {
     assert!(f.tasks.brief_at_launch(f.id(1).await).await.is_err(), "a task had a brief to start from without a look");
     assert_eq!((f.rows().await, f.names()), (rows, vec!["001-export.md".to_string()]));
 }
+
+/// When no number is left above the highest one a task has, a new task is
+/// refused: nothing is made, and the refusal names the task that holds it.
+#[tokio::test]
+async fn no_task_is_made_when_no_number_is_left() {
+    let f = fixture().await;
+    f.put("last.md", file(i64::MAX, "The last one"));
+    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.").await.expect_err("a task was made with a number that there is not");
+    let said = format!("{refused:#}");
+    assert!(said.contains(&format!("task {}", i64::MAX)) && said.contains("tasks/last.md"), "{said}");
+    assert_eq!((f.rows().await.len(), f.names()), (1, vec!["last.md".to_string()]));
+}

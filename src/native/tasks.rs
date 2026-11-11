@@ -206,8 +206,8 @@ impl Tasks {
     /// Make a new task: its file in the library, and its row. Its number is
     /// the next one above every number a file or a row of the project
     /// carries, after a look of its own. Refused while a file under `tasks/`
-    /// cannot be read: which numbers are taken cannot be told then. And
-    /// refused without a title.
+    /// cannot be read: which numbers are taken cannot be told then. Refused
+    /// without a title, and when no number is left.
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
@@ -215,8 +215,11 @@ impl Tasks {
         // A file that is only no task file does not keep a task from being made; one that was not read does.
         anyhow::ensure!(looked.found.complete, "which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", looked.missed());
         // The look has given every number a file carries its row, so the rows hold every number that is taken.
-        let highest: Option<i64> = sqlx::query_scalar("SELECT MAX(number) FROM tasks WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
-        let number = highest.unwrap_or(0) + 1;
+        let highest: Option<(i64, String)> = sqlx::query_as("SELECT number, file_path FROM tasks WHERE project = ? ORDER BY number DESC LIMIT 1").bind(project).fetch_optional(self.db.pool()).await?;
+        let number = match &highest {
+            None => 1,
+            Some((highest, path)) => highest.checked_add(1).with_context(|| format!("no number is left for a new task: task {highest} ({path}) has the highest there is. Give that task a smaller number first"))?,
+        };
         let path = taskfile::suggested_path(number, title);
         let file = taskfile::TaskFile::new(number, title, source, brief);
         // The file first: one that is saved without its row is found by the next look.
