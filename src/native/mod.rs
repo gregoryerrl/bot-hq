@@ -21,6 +21,7 @@ pub mod library;
 pub mod registry;
 pub mod runner;
 pub mod taskfile;
+pub mod tasks;
 pub mod transcript;
 pub mod view;
 pub mod watch;

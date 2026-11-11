@@ -1,0 +1,158 @@
+//! The native area's task list against a real bridge, storage and library
+//! folder, as `native_library_test` has them: the task files are read through
+//! the library, and the rows are the area's own database.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use bot_hq::native::db::NativeDb;
+use bot_hq::native::library::Library;
+use bot_hq::native::tasks::{Synced, Tasks};
+use bot_hq::policy::ViolationsLog;
+use bot_hq::signaling::SignalingBridge;
+use bot_hq::storage::Storage;
+
+const PROJECT: &str = "pilot";
+
+struct Fixture {
+    tasks: Tasks,
+    db: NativeDb,
+    dir: tempfile::TempDir,
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let library_root = dir.path().join("library");
+    fs::create_dir_all(library_root.join("projects").join(PROJECT)).unwrap();
+    git(&library_root, &["init", "-q"]);
+    git(&library_root, &["config", "user.email", "test@example.invalid"]);
+    git(&library_root, &["config", "user.name", "test"]);
+    let bridge = SignalingBridge::with_policy(ViolationsLog::new(dir.path()), dir.path().to_path_buf());
+    let storage = Storage::memory().await.unwrap();
+    storage.upsert_project(PROJECT, PROJECT, None, None, None).await.unwrap();
+    bridge.set_storage(storage.clone()).await;
+    let db = NativeDb::memory().await.unwrap();
+    Fixture { tasks: Tasks::new(db.clone(), Library::new(bridge)), db, dir }
+}
+
+/// A task file as its author writes it.
+fn file(number: i64, title: &str) -> String {
+    format!("---\ntask: {number}\ntitle: {title}\n---\n\n## Brief\n\nDo {title}.\n")
+}
+
+impl Fixture {
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join("library/projects").join(PROJECT).join("tasks")
+    }
+
+    /// The user, or the Driver, puts a file under `tasks/`.
+    fn put(&self, name: &str, text: impl AsRef<[u8]>) {
+        fs::create_dir_all(self.folder()).unwrap();
+        fs::write(self.folder().join(name), text).unwrap();
+    }
+
+    fn take_away(&self, name: &str) {
+        fs::remove_file(self.folder().join(name)).unwrap();
+    }
+
+    async fn look(&self) -> Synced {
+        self.tasks.sync(PROJECT).await.unwrap()
+    }
+
+    /// Every row: `number status title @ file (problem)`.
+    async fn rows(&self) -> Vec<String> {
+        let rows: Vec<(i64, String, String, String, Option<String>)> =
+            sqlx::query_as("SELECT number, status, title, file_path, problem FROM tasks WHERE project = ? ORDER BY number").bind(PROJECT).fetch_all(self.db.pool()).await.unwrap();
+        rows.into_iter()
+            .map(|(number, status, title, path, problem)| match problem {
+                Some(problem) => format!("{number} {status} {title} @ {path} ({})", problem.split(':').next().unwrap()),
+                None => format!("{number} {status} {title} @ {path}"),
+            })
+            .collect()
+    }
+}
+
+/// A file under `tasks/` is a task by being there: its row is made as an
+/// idea. Looking again changes no status; a renamed or retitled file is
+/// still its task.
+#[tokio::test]
+async fn a_task_file_becomes_a_task_and_a_look_never_changes_its_status() {
+    let f = fixture().await;
+    assert_eq!(f.look().await, Synced { problems: vec![], complete: true }, "a project with no tasks folder");
+    assert_eq!(f.rows().await, [] as [String; 0]);
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.put("notes.txt", "not a task file's name, and not looked at");
+    assert_eq!(f.look().await, Synced { problems: vec![], complete: true });
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-export.md", "2 idea Speed up the login @ tasks/002-login.md"]);
+    // The user agrees task 1; then its file is renamed and retitled.
+    sqlx::query("UPDATE tasks SET status = 'agreed', status_by = 'user' WHERE number = 1").execute(f.db.pool()).await.unwrap();
+    f.take_away("001-export.md");
+    f.put("001-export-as-csv.md", file(1, "Export as CSV"));
+    assert_eq!(f.look().await, Synced { problems: vec![], complete: true });
+    assert_eq!(f.rows().await, ["1 agreed Export as CSV @ tasks/001-export-as-csv.md", "2 idea Speed up the login @ tasks/002-login.md"], "a look reset a status, or lost a renamed task");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tasks").fetch_one(f.db.pool()).await.unwrap(), 2);
+}
+
+/// A number that two files carry belongs to neither: its row says so, and
+/// keeps what it was. When one of the files is gone, the other is the task
+/// again. A file that is no task file is named, and a task whose file no
+/// longer reads as one says that.
+#[tokio::test]
+async fn a_number_two_files_carry_and_a_file_that_is_no_task_file_are_problems() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.look().await;
+    sqlx::query("UPDATE tasks SET status = 'agreed' WHERE number = 1").execute(f.db.pool()).await.unwrap();
+    f.put("001-copy.md", file(1, "A copy"));
+    f.put("003-new.md", file(3, "A third"));
+    f.put("003-new-too.md", file(3, "A third, twice"));
+    assert_eq!(f.look().await, Synced { problems: vec![], complete: true });
+    assert_eq!(f.rows().await, ["1 agreed Fix the export button @ tasks/001-export.md (two files carry task 1)", "3 idea A third, twice @ tasks/003-new-too.md (two files carry task 3)"], "a new number that two files carry is shown by the first of them in path order");
+    f.take_away("001-copy.md");
+    f.take_away("003-new-too.md");
+    f.look().await;
+    assert_eq!(f.rows().await, ["1 agreed Fix the export button @ tasks/001-export.md", "3 idea A third @ tasks/003-new.md"]);
+    // The file of task 1 is broken; and a stray file that never was one.
+    f.put("001-export.md", "no front matter here\n");
+    f.put("zzz.md", "# notes\n");
+    let found = f.look().await;
+    assert!(found.complete);
+    assert_eq!(found.problems.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["tasks/001-export.md", "tasks/zzz.md"], "{found:?}");
+    assert_eq!(f.rows().await, ["1 agreed Fix the export button @ tasks/001-export.md (its file is not a task file)", "3 idea A third @ tasks/003-new.md"]);
+}
+
+/// Only a whole look says that a file is gone. After one that could not
+/// read a file, no row is said to have lost its file and no problem is
+/// cleared: the file that was missed may be the one.
+#[tokio::test]
+async fn only_a_whole_look_says_that_a_file_is_gone() {
+    let f = fixture().await;
+    f.put("001-export.md", file(1, "Fix the export button"));
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.put("002-copy.md", file(2, "A copy"));
+    f.look().await;
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-export.md", "2 idea A copy @ tasks/002-copy.md (two files carry task 2)"]);
+    // Task 1's file is taken away, and so is one of the two of task 2; and a file cannot be read.
+    f.take_away("001-export.md");
+    f.take_away("002-copy.md");
+    f.put("009-unreadable.md", [0xff, 0xfe, 0x00, 0xff]);
+    let found = f.look().await;
+    assert!(!found.complete, "{found:?}");
+    assert_eq!(found.problems.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["tasks/009-unreadable.md"]);
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-export.md", "2 idea Speed up the login @ tasks/002-login.md (two files carry task 2)"], "a look that missed a file said what only a whole look can say");
+    // The file that could not be read is gone: now the look is whole.
+    f.take_away("009-unreadable.md");
+    assert!(f.look().await.complete);
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-export.md (its file is gone)", "2 idea Speed up the login @ tasks/002-login.md"]);
+    // And when its file is back, so is the task.
+    f.put("001-again.md", file(1, "Fix the export button"));
+    f.look().await;
+    assert_eq!(f.rows().await, ["1 idea Fix the export button @ tasks/001-again.md", "2 idea Speed up the login @ tasks/002-login.md"]);
+}
