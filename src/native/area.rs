@@ -48,7 +48,8 @@ use crate::native::followups::HookServer;
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::Library;
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
-use crate::native::tasks::{AtLaunch, Created, Files, Logged, Marked, Synced, Tasks};
+use crate::native::board::{self, Board, ProjectView, TaskDetail};
+use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Synced, Tasks};
 use crate::native::transcript;
 use crate::native::view::{self, Opened, Views};
 use crate::native::watch::{self, Watcher, Watching};
@@ -119,6 +120,16 @@ fn native_dir(local_dir: &Path) -> PathBuf {
 /// nothing commits and pushes its own branch by itself.
 pub const DEFAULT_GIT_RULE: &str =
     "Follow this repository's own instructions. Push only this task's own branch. Open a pull request only when this brief says so. Never merge.";
+
+/// One task as its page shows it: what the area's database holds of it, and
+/// its file as it is at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPage {
+    pub detail: TaskDetail,
+    pub file: Option<FileRead>,
+    /// Why the file is not shown, when it is not.
+    pub file_problem: Option<String>,
+}
 
 /// What became of a start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +278,31 @@ impl Native {
 /// the request in (the window's commands are the user's), never taken from
 /// the request itself.
 impl Native {
+    /// The projects that are enabled: see [`board::projects`].
+    pub async fn projects(&self) -> anyhow::Result<Vec<ProjectView>> {
+        board::projects(&self.db).await
+    }
+
+    /// A project's tasks as they stand: see [`board::board`]. `None`: the
+    /// project is not enabled.
+    pub async fn board(&self, project: &str) -> anyhow::Result<Option<Board>> {
+        board::board(&self.db, project).await
+    }
+
+    /// One task for its page: see [`board::detail`], with the task's file as
+    /// it is now ([`Tasks::read`]). `None`: there is no such task.
+    pub async fn page(&self, task: i64) -> anyhow::Result<Option<TaskPage>> {
+        let Some(detail) = board::detail(&self.db, task).await? else {
+            return Ok(None);
+        };
+        // A file that cannot be shown does not take the rest of the page with it.
+        let (file, file_problem) = match self.tasks.read(task).await? {
+            Ok(file) => (Some(file), None),
+            Err(why) => (None, Some(why)),
+        };
+        Ok(Some(TaskPage { detail, file, file_problem }))
+    }
+
     /// Make a project known to the area: its native checkout is made, and
     /// a project that is new here gets the usual rule for git.
     pub async fn enable(&self, project: &str, user_repo: &Path) -> anyhow::Result<()> {
@@ -1088,6 +1124,35 @@ mod tests {
         assert_eq!((made.number, w.shelf.writers.lock().unwrap().last().copied()), (2, Some(Writer::Driver)));
         area.mark(made.task, "agreed", Actor::Driver).await.unwrap();
         assert_eq!(status(&area, made.task).await, ("agreed".to_string(), Some("driver".to_string())));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// What the screens read is asked of the area: the projects, a project's
+    /// tasks, and one task with its file as it is at that moment. Reading
+    /// says nothing to anybody.
+    #[tokio::test]
+    async fn the_screens_read_the_projects_a_projects_tasks_and_one_task() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let mut changes = area.changes();
+
+        let projects = area.projects().await.unwrap();
+        assert_eq!(projects.iter().map(|p| (p.project.as_str(), p.git_rule.as_deref(), p.tasks, p.running)).collect::<Vec<_>>(), [("pilot", Some(DEFAULT_GIT_RULE), 1, 0)]);
+        assert_eq!(area.board("nowhere").await.unwrap(), None);
+        let board = area.board("pilot").await.unwrap().expect("the project is enabled");
+        assert_eq!(board.tasks.iter().map(|t| (t.id, t.number, t.title.as_str(), t.status.as_str(), t.run.is_some())).collect::<Vec<_>>(), [(task, 1, "Fix the export button", "idea", false)]);
+
+        assert_eq!(area.page(task + 99).await.unwrap(), None);
+        let page = area.page(task).await.unwrap().expect("the task is there");
+        assert_eq!((page.detail.task.clone(), page.detail.project.as_str()), (board.tasks[0].clone(), "pilot"));
+        assert_eq!((page.file.as_ref().map(|file| (file.path.as_str(), file.brief.as_str())), page.file_problem.as_deref()), (Some(("tasks/001-export.md", "Make it download a CSV.")), None));
+        // The file is gone: the page still shows what is known of the task, and says so.
+        w.shelf.files.lock().unwrap().remove("tasks/001-export.md");
+        let page = area.page(task).await.unwrap().expect("the task is there");
+        assert!(page.file.is_none() && page.file_problem.as_deref().is_some_and(|why| why.contains("is gone")), "{page:?}");
+        assert_eq!(page.detail.task.id, task);
+        assert_eq!(said(&mut changes), [] as [Changed; 0], "reading said that something had changed");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
