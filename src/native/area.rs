@@ -13,9 +13,11 @@
 //! are there before anything can ask for one); then what the last run of
 //! the app left behind is put right (no view is open any more, and every
 //! operation that was under way is looked at again); then the hook's server
-//! listens; then the watcher looks. Before each thing that listens or looks
-//! the start asks whether the area is still wanted, and stops there when the
-//! app is closing: what it has built so far is handed over as it is.
+//! listens; then the watcher looks. The start asks twice whether the area is
+//! still wanted: before it puts anything right (that can take a while, it
+//! may read Claude Code's list), and again before anything listens or looks.
+//! When the app is closing it stops there, and what it has built so far is
+//! handed over as it is.
 //!
 //! **Ended in this order** ([`Ends::end`]): the watcher (it sets the runner
 //! to work); the hook's server; the views, whose clients are seen out and
@@ -164,8 +166,8 @@ impl Native {
 
     /// What a start does once the area's parts are there: put right what the
     /// last run of the app left, then let the server listen and the watcher
-    /// look. It stops, with no error, as soon as the area is no longer
-    /// wanted.
+    /// look. It stops, with no error, when the area is no longer wanted:
+    /// asked before the first, and again before the second.
     #[cfg(unix)]
     async fn set_going(&mut self, dir: &Path, socket: &Path, wanted: &Wanted) -> anyhow::Result<()> {
         use anyhow::Context;
@@ -182,9 +184,6 @@ impl Native {
             return Ok(());
         }
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind(socket, self.follow_ups.clone()).await?));
-        if !wanted.still() {
-            return Ok(());
-        }
         let (mut heard, changes) = (self.watcher.changes(), self.changes.clone());
         let passing_on = tokio::spawn(async move {
             loop {
@@ -373,6 +372,18 @@ mod tests {
         }
     }
 
+    impl World {
+        /// A start that the app wrote down and went away before making.
+        async fn a_start_that_was_never_made(&self, area: &Native) {
+            sqlx::query("INSERT INTO ops (task_id, kind, requested_by, state, started_at) VALUES (1, 'start', 'user', 'running', 'then')").execute(area.db.pool()).await.unwrap();
+        }
+
+        /// How that start stands on record.
+        async fn the_start(&self, area: &Native) -> String {
+            sqlx::query_scalar("SELECT state FROM ops WHERE kind = 'start'").fetch_one(area.db.pool()).await.unwrap()
+        }
+    }
+
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(2)
     }
@@ -406,21 +417,26 @@ mod tests {
         let reads = w.list.reads.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(w.list.reads.load(Ordering::SeqCst), reads, "the watcher went on looking after the area's end");
+        let refused = area.views.open(1, None).await.err().expect("a view was opened after the area's end");
+        assert!(format!("{refused:#}").contains("closing"), "{refused:#}");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
     /// What the last run of the app left behind is put right before
-    /// anything listens or looks: no view is open any more.
+    /// anything listens or looks: no view is open any more, and an
+    /// operation that was under way is looked at again.
     #[tokio::test]
     async fn what_the_last_run_of_the_app_left_is_put_right_at_the_start() {
         let w = World::new();
         let area = w.up().await;
         w.a_running_task(&area).await;
         sqlx::query("UPDATE runs SET attached = 1").execute(area.db.pool()).await.unwrap();
+        w.a_start_that_was_never_made(&area).await;
         assert_eq!(area.end(soon()).await, Ok(vec![]));
         drop(area);
         let area = w.up().await;
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT attached FROM runs").fetch_one(area.db.pool()).await.unwrap(), 0, "a view of the last run of the app still counts as open");
+        assert_eq!(w.the_start(&area).await, "failed", "a start the last run of the app wrote down and never made was not looked at again");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
@@ -453,20 +469,58 @@ mod tests {
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
-    /// A start that is told the app is closing sets nothing going: no
-    /// server listens and no watcher looks. What it had built is given back
-    /// to be ended, and its end closes the database.
+    /// A start that is told the app is closing sets nothing going, and puts
+    /// nothing right either: no server listens, no watcher looks, and what
+    /// the last run of the app left is as it was. What it had built is given
+    /// back to be ended, and its end closes the database.
     #[tokio::test]
     async fn a_start_that_is_told_the_app_is_closing_sets_nothing_going() {
         let w = World::new();
-        let area = Native::start(w.config(), Wanted::told(true)).await.expect("what was built is handed over, not thrown away");
+        let area = w.up().await;
         w.a_running_task(&area).await;
+        w.a_start_that_was_never_made(&area).await;
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        drop(area);
+        let reads = w.list.reads.load(Ordering::SeqCst);
+
+        let area = Native::start(w.config(), Wanted::told(true)).await.expect("what was built is handed over, not thrown away");
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!w.socket().exists(), "a server was set to listen while the app was closing");
-        assert_eq!((w.list.reads.load(Ordering::SeqCst), area.health().looked_at), (0, None), "a watcher was set to look while the app was closing");
+        assert_eq!((w.list.reads.load(Ordering::SeqCst), area.health().looked_at), (reads, None), "a watcher was set to look while the app was closing");
+        assert_eq!(w.the_start(&area).await, "running", "the start took its time over what the last run left, while the app was closing");
         assert!(!area.db.pool().is_closed());
         assert_eq!(area.end(soon()).await, Ok(vec![]));
         assert!(area.db.pool().is_closed());
+    }
+
+    /// The same when the word comes while the start is putting right what
+    /// the last run of the app left: it finishes that, and sets nothing
+    /// going after it.
+    #[tokio::test]
+    async fn a_start_that_hears_the_app_closing_meanwhile_sets_nothing_going_after_it() {
+        let w = World::new();
+        let area = w.up().await;
+        w.a_running_task(&area).await;
+        // A start whose launch may have been made: looking at it again reads the list.
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, launch_settings_path, started_at) VALUES (2, 1, 'bhq-pilot-t1-r2-abcd', '/x/settings.json', 'then')").execute(area.db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET ended_at = 'then' WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 2, 'start', 'user', 'running', 'then')").execute(area.db.pool()).await.unwrap();
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        drop(area);
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.gate.lock().unwrap() = Some(gate.clone());
+        let reads = w.list.reads.load(Ordering::SeqCst);
+        let (word, wanted) = Wanted::to_be_told();
+        let config = w.config();
+        let starting = tokio::spawn(async move { Native::start(config, wanted).await });
+        eventually("the start is looking at what was left", || w.list.reads.load(Ordering::SeqCst) > reads).await;
+        word.send_replace(true);
+        gate.add_permits(100);
+        let area = starting.await.unwrap().expect("what was built is handed over, not thrown away");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!w.socket().exists() && area.health().looked_at.is_none(), "a server or a watcher was set going after the app had begun to close");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
     /// The area is not called ended while one of its parts is still at

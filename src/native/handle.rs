@@ -128,6 +128,13 @@ impl Wanted {
     pub(in crate::native) fn told(closing: bool) -> Self {
         Self(watch::channel(closing).1)
     }
+
+    /// The same, with the way to say the closing word later.
+    #[cfg(test)]
+    pub(in crate::native) fn to_be_told() -> (watch::Sender<bool>, Self) {
+        let (word, heard) = watch::channel(false);
+        (word, Self(heard))
+    }
 }
 
 enum Phase<A> {
