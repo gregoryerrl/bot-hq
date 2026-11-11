@@ -427,10 +427,11 @@ mod tests {
             let handle = Arc::clone(&handle);
             async move { handle.shut_down(Duration::from_secs(2)).await }
         });
-        eventually("the ending has begun", || handle.standing() == Standing::Closing).await;
+        eventually("the ending has begun", || handle.standing() != Standing::Starting).await;
         assert!(matches!(handle.admit(), Err(NotNow::Closing)));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!closing.is_finished(), "the ending did not wait for the area's own start");
+        assert_eq!(handle.standing(), Standing::Closing);
         go.send(()).unwrap();
         assert_eq!(in_time("the ending", closing).await.unwrap(), clean(), "what the start had built was not ended");
         assert_eq!(ended.load(Ordering::SeqCst), 1);
@@ -449,9 +450,10 @@ mod tests {
             let handle = Arc::clone(&handle);
             async move { handle.shut_down(Duration::from_secs(2)).await }
         });
-        eventually("the ending has begun", || handle.standing() == Standing::Closing).await;
+        eventually("the ending has begun", || handle.standing() != Standing::Ready).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(ended.load(Ordering::SeqCst), 0, "the area was ended under a command");
+        assert_eq!(handle.standing(), Standing::Closing);
         assert!(matches!(handle.admit(), Err(NotNow::Closing)), "a command was let in while the area was closing");
         drop(admitted);
         assert_eq!(in_time("the ending", closing).await.unwrap(), clean());
