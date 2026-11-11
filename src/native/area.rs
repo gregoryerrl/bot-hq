@@ -281,8 +281,22 @@ impl Native {
     }
 
     /// Look at the project's task files: see [`Tasks::sync`].
+    ///
+    /// Said to whoever shows the project only when the look changed
+    /// something: a screen that looks again on every notice would otherwise
+    /// never come to rest.
     pub async fn look(&self, project: &str) -> anyhow::Result<Synced> {
-        self.tasks.sync(project).await
+        let before = self.rows_of(project).await;
+        let found = self.tasks.sync(project).await;
+        if before.is_err() || self.rows_of(project).await.ok() != before.ok() {
+            self.changed(Some(project));
+        }
+        found
+    }
+
+    /// The project's task rows as they stand: what a look can change.
+    async fn rows_of(&self, project: &str) -> anyhow::Result<Vec<(i64, String, String, String, Option<String>)>> {
+        Ok(sqlx::query_as("SELECT number, file_path, title, status, problem FROM tasks WHERE project = ? ORDER BY number").bind(project).fetch_all(self.db.pool()).await?)
     }
 
     /// Make a new task: see [`Tasks::create`].
@@ -309,6 +323,14 @@ impl Native {
     /// that was made is noted in the task's log. The task's status is the
     /// runner's to write, and is not written here.
     pub async fn start(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
+        let started = self.start_in_order(task, by).await;
+        // Said last, after everything a start writes, and whatever became of it: its look at the
+        // task's file may have written a problem down even when nothing was started.
+        self.changed_task(task).await;
+        started
+    }
+
+    async fn start_in_order(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
         let left_over = self.runner.end_last_view(task).await?;
         // Read after that wait, so that the session is started with the file as it is now.
         let brief = match self.tasks.brief_at_launch(task).await? {
@@ -318,14 +340,16 @@ impl Native {
                 return Ok(Started { report, logged: None, left_over });
             }
         };
-        let report = self.runner.start(task, &brief, by).await;
-        self.changed_task(task).await;
-        let report = report?;
+        let report = self.runner.start(task, &brief, by).await?;
         // Only a start that was made is noted. One whose outcome is not known is not: the
         // task's status says what is known of it.
         let logged = match report.code {
-            // The start was made, whatever becomes of its note: the report is not lost with it.
-            "started" => Some(self.tasks.log(task, by, "started").await.unwrap_or_else(|failed| Logged::NotWritten(format!("{failed:#}")))),
+            "started" => {
+                // The session runs from here on: said at once, because the note can take a while.
+                self.changed_task(task).await;
+                // The start was made, whatever becomes of its note: the report is not lost with it.
+                Some(self.tasks.log(task, by, "started").await.unwrap_or_else(|failed| Logged::NotWritten(format!("{failed:#}"))))
+            }
             _ => None,
         };
         Ok(Started { report, logged, left_over })
@@ -529,6 +553,8 @@ mod tests {
         files: Mutex<BTreeMap<String, String>>,
         /// Under whose name each write was made, in order.
         writers: Mutex<Vec<Writer>>,
+        /// Called when a write has landed.
+        on_write: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl Shelf {
@@ -561,6 +587,9 @@ mod tests {
                 };
                 anyhow::ensure!(as_seen, "write conflict: '{rel}' is not as its writer saw it");
                 files.insert(rel.to_string(), content.to_string());
+                if let Some(then) = &*self.on_write.lock().unwrap() {
+                    then();
+                }
                 Ok(format!("saved '{rel}'"))
             })
         }
@@ -923,8 +952,10 @@ mod tests {
         // Not agreed yet: the runner's own refusal, and nothing is noted.
         let refused = area.start(task, Actor::User).await.unwrap();
         assert_eq!((refused.report.state, refused.report.code, &refused.logged), (State::Failed, "not_agreed", &None));
+        let pilot = Changed { project: Some("pilot".into()) };
+        assert_eq!(said(&mut changes), [pilot.clone()], "a start that was refused says once that something may have changed");
         assert_eq!(area.mark(task, "agreed", Actor::User).await.unwrap().status, "agreed");
-        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told that the task was marked");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told that the task was marked");
 
         // The file is changed after the last look: the start reads it now.
         let edited = w.shelf.get("tasks/001-export.md").replace("download a CSV", "download a CSV, with a header row");
@@ -936,7 +967,7 @@ mod tests {
         let noted = w.shelf.get("tasks/001-export.md");
         assert!(noted.contains(" · you · agreed\n") && noted.ends_with(" · driver · started\n") && noted.starts_with(edited.trim_end()), "{noted}");
         assert_eq!(status(&area, task).await, ("running".to_string(), Some("driver".to_string())));
-        assert!(said(&mut changes).contains(&Changed { project: Some("pilot".into()) }), "nobody was told that the task was started");
+        assert!(said(&mut changes).contains(&pilot), "nobody was told that the task was started");
 
         // It runs: a second start is the runner's to refuse, and is not noted.
         let again = area.start(task, Actor::User).await.unwrap();
@@ -1069,5 +1100,48 @@ mod tests {
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(pid > 1);
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    /// Whoever shows a project is told after the last thing was written,
+    /// not before it: a screen that reads again on the notice must find what
+    /// the notice was about. With the watcher stopped, so that every notice
+    /// here is the area's own. A start is said after its line is in the
+    /// task's log; a start that is refused from the task's file is said too
+    /// (its look may have written a problem down); and a look says so only
+    /// when it changed something.
+    #[tokio::test]
+    async fn a_change_is_said_after_it_is_written() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
+
+        // A look that finds everything as it was says nothing; one that finds a new file says so once.
+        assert_eq!(area.look("pilot").await.unwrap().complete, true);
+        assert_eq!(said(&mut changes), [] as [Changed; 0], "a look that changed nothing said that something had changed");
+        w.shelf.put("tasks/002-login.md", "---\ntask: 2\ntitle: Speed up the login\n---\n\n## Brief\n\nDo it.\n");
+        area.look("pilot").await.unwrap();
+        assert_eq!(said(&mut changes), [pilot.clone()], "a look that found a new task did not say so");
+
+        // A start that is refused from the task's file, after its look has written a problem down.
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        w.shelf.put("tasks/001-copy.md", A_TASK);
+        said(&mut changes);
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "task_problem");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the problem a refused start found");
+        w.shelf.files.lock().unwrap().remove("tasks/001-copy.md");
+
+        // A start that is made: the last notice comes after the line is in the task's log.
+        let counting = Mutex::new(area.changes());
+        let said_before_the_line = Arc::new(AtomicUsize::new(usize::MAX));
+        let at_the_write = Arc::clone(&said_before_the_line);
+        *w.shelf.on_write.lock().unwrap() = Some(Box::new(move || at_the_write.store(counting.lock().unwrap().len(), Ordering::SeqCst)));
+        said(&mut changes);
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        let all = said(&mut changes);
+        assert!(all.iter().all(|change| *change == pilot) && all.len() > said_before_the_line.load(Ordering::SeqCst), "the last notice of a start came before its line was in the task's log: {} notices, {} of them before the write", all.len(), said_before_the_line.load(Ordering::SeqCst));
+        *w.shelf.on_write.lock().unwrap() = None;
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 }
