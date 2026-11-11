@@ -216,14 +216,25 @@ impl Native {
         if !wanted.still() {
             return Ok(());
         }
-        let (mut heard, changes) = (self.watcher.changes(), self.changes.clone());
+        // What nobody asked for is passed on from here: what the watcher finds, and a view
+        // whose client ended by itself. This worker reads the database, and is ended with the
+        // area, before the database is closed.
+        let (mut heard, mut view_ends, changes, db) = (self.watcher.changes(), self.views.ends(), self.changes.clone(), self.db.clone());
         let passing_on = tokio::spawn(async move {
+            use broadcast::error::RecvError;
             loop {
-                let changed = match heard.recv().await {
-                    Ok(watch::Change::Run { project, .. }) => Changed { project: Some(project) },
-                    // The list as a whole, or more changes than were kept: read everything again.
-                    Ok(watch::Change::List { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => Changed { project: None },
-                    Err(broadcast::error::RecvError::Closed) => break,
+                let changed = tokio::select! {
+                    heard = heard.recv() => match heard {
+                        Ok(watch::Change::Run { project, .. }) => Changed { project: Some(project) },
+                        // The list as a whole, or more changes than were kept: read everything again.
+                        Ok(watch::Change::List { .. }) | Err(RecvError::Lagged(_)) => Changed { project: None },
+                        Err(RecvError::Closed) => break,
+                    },
+                    ended = view_ends.recv() => match ended {
+                        Ok(task) => Changed { project: project_of(&db, task).await },
+                        Err(RecvError::Lagged(_)) => Changed { project: None },
+                        Err(RecvError::Closed) => break,
+                    },
                 };
                 let _ = changes.send(changed);
             }
@@ -436,8 +447,7 @@ impl Native {
 
     /// The same, for the task's project.
     async fn changed_task(&self, task: i64) {
-        let project: Option<String> = sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await.ok().flatten();
-        self.changed(project.as_deref());
+        self.changed(project_of(&self.db, task).await.as_deref());
     }
 
     /// The same, for the project of the task a message is for.
@@ -475,6 +485,12 @@ impl Ends for Native {
             Ok(left_as_they_were(&quiet))
         })
     }
+}
+
+/// The project a task belongs to. `None` when that cannot be told: whoever
+/// is told then reads every project again.
+async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await.ok().flatten()
 }
 
 /// The clients of task views that the area's end left running, in words.
@@ -1184,6 +1200,37 @@ mod tests {
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(pid > 1);
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    /// When the client in a task's view ends by itself, whoever shows the
+    /// project is told, once that end is written down. Nobody asked for
+    /// that end, so nothing else would say it. With the watcher stopped, so
+    /// that every notice here is the area's own: one for the opening, and
+    /// one for the end.
+    #[tokio::test]
+    async fn a_view_whose_client_ends_by_itself_is_said() {
+        let mut w = World::new();
+        w.client = Some("echo bye");
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
+        area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), changes.recv()).await {
+                Ok(Ok(change)) => told.push(change),
+                other => panic!("nobody was told that the view's client had ended: {other:?}, after {told:?}"),
+            }
+        }
+        // Whichever of the two came last, the end is on record by now: it was written before it was said.
+        let attached: i64 = sqlx::query_scalar("SELECT attached FROM runs WHERE task_id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!((told, attached), (vec![pilot.clone(), pilot.clone()], 0));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(said(&mut changes), [] as [Changed; 0], "the end of a view was said more than once");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
     /// Whoever shows a project is told after the last thing was written,
