@@ -32,14 +32,15 @@
 //!   it gone (the hook reported a turn's end, the record shows one, or the
 //!   list shows the session idle, without a process, or not at all); since
 //!   then [`Pace::doubt`] has passed, on this watcher's own clock; the wake
-//!   that carried it, if one did, is not still under way; and a reading of
-//!   the whole record, begun at its start no earlier than the look that
-//!   first found the message gone, has come to the record's end without
-//!   showing it. (A reading that went on from where an earlier one stood
-//!   is evidence, not proof: the record is then read anew, a bounded part
-//!   at a look, and nothing is concluded before its end.) A message that
-//!   was already gone when this watcher first looked needs no turn's end:
-//!   the app was not there to see one. A record that cannot be read at all for
+//!   that carried it, if one did, is not still under way; and, all that
+//!   being so, the record has been read once more from its start to its
+//!   end without showing it. That last reading is begun when the message's
+//!   absence has become believable, never earlier: a reading made before,
+//!   or one that went on from where an earlier one stood, is evidence and
+//!   not proof, since what it read may have changed behind it. It takes a
+//!   bounded part at a look, and nothing is concluded before its end. A
+//!   message that was already gone when this watcher first looked needs no
+//!   turn's end: the app was not there to see one. A record that cannot be read at all for
 //!   the whole wait makes the message uncertain too. Nothing is ever sent
 //!   again from here.
 //! - **A record is read off the threads everything else runs on,** a
@@ -343,8 +344,9 @@ struct Record {
     /// is out for it.
     not_before: Option<Instant>,
     /// The look at which this reading began at the record's start. A
-    /// message's absence is believed only from a reading that began no
-    /// earlier than the look that first found the message gone.
+    /// message's absence is believed only from a reading that began after
+    /// the look at which that absence became believable
+    /// ([`Doubt::believable_at`]).
     began: u64,
     /// Where the record was when its reading was begun anew: it is read
     /// there again, whatever a search would find.
@@ -412,6 +414,14 @@ struct Doubt {
     over_since: Option<Instant>,
     /// Since when its session's record could not be read.
     unread_since: Option<Instant>,
+    /// The look at which its absence first became believable: its turn
+    /// over, its wait passed, and the record read to its end without
+    /// showing it. From then on the record is read anew, and the absence is
+    /// believed only from a reading that began AFTER this look and has
+    /// missed no look since. A reading made earlier, however soon after the
+    /// message was found gone, is not a confirmation: what it read may have
+    /// changed behind it during the wait.
+    believable_at: Option<u64>,
 }
 
 /// What is kept from one look to the next.
@@ -1068,10 +1078,10 @@ impl Watcher {
     ///
     /// Returns whether the record is to be read anew from its start. That
     /// is asked for when everything else says the message did not arrive
-    /// and the reading at hand went on from where an earlier one stood: the
-    /// message's absence is then concluded at a later look, from the new
-    /// reading, once that has come to the record's end. Like every reading
-    /// here it takes a bounded part at a look.
+    /// and the reading at hand was begun before that was so: the message's
+    /// absence is then concluded at a later look, from the new reading,
+    /// once that has come to the record's end. Like every reading here it
+    /// takes a bounded part at a look.
     async fn settle(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, message: &Stored, wake_under_way: bool, changes: &mut Vec<Change>) -> Result<bool> {
         let (Some(route), Some(claimed_at)) = (message.route.as_deref().and_then(Route::of), message.claimed_at.as_deref()) else {
             return Ok(false);
@@ -1087,7 +1097,7 @@ impl Watcher {
             // Uncertain already: only its record changes that.
             return Ok(false);
         }
-        let doubt = doubts.entry(key.clone()).or_insert(Doubt { first: at.look_no, over_since: None, unread_since: None });
+        let doubt = doubts.entry(key.clone()).or_insert(Doubt { first: at.look_no, over_since: None, unread_since: None, believable_at: None });
         if route == Route::Resume && wake_under_way {
             // Its wake has not answered yet, and may still send it back.
             return Ok(false);
@@ -1106,6 +1116,10 @@ impl Watcher {
             Look::Read { .. } => doubt.unread_since = None,
             Look::Missing | Look::Unreadable(_) => {
                 doubt.unread_since.get_or_insert(now);
+                // A reading that missed a look is not one reading of the
+                // record from its start to its end: the confirmation, if
+                // one was under way, begins again.
+                doubt.believable_at = None;
             }
         }
         let over = from_before || at.turn_ended || matches!(at.sight, Some(Sight::Idle | Sight::NoProcess | Sight::Gone)) || facts.turn_end_after(claimed_at).is_some();
@@ -1114,20 +1128,21 @@ impl Watcher {
         }
         let waited = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() >= self.pace.doubt);
         let (unread, silent) = (waited(doubt.unread_since), waited(doubt.over_since) && matches!(at.look, Look::Read { caught_up: true }));
-        let first = doubt.first;
+        // The look at which its absence became believable: this one, if none before.
+        let believable_at = silent.then(|| *doubt.believable_at.get_or_insert(at.look_no));
         if unread {
             doubts.remove(&key);
             self.uncertain(at.run, message, changes).await?;
             return Ok(false);
         }
-        if !silent {
+        let Some(believable_at) = believable_at else {
             return Ok(false);
-        }
-        if at.record.began < first {
-            // The reading at hand began before the message was found gone,
-            // and went on from where it stood. That the message is not there
-            // is concluded only from a reading of the whole record that
-            // began since: this one is begun anew.
+        };
+        if at.record.began <= believable_at {
+            // The reading at hand was begun before the message's absence
+            // became believable, and went on from where it stood. That the
+            // message is not there is concluded only from a reading of the
+            // whole record that began since: this one is begun anew.
             return Ok(true);
         }
         doubts.remove(&key);
@@ -1919,8 +1934,11 @@ mod tests {
         let lost = w.gone_out(Route::TurnEnd).await;
         let arrived = w.gone_out(Route::Resume).await;
         w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], LATER, &reason(&arrived))]);
-        // The one in the record is accepted from it; the other is the user's to decide.
-        assert_eq!(w.tick().await, [sight(1, "working"), message(1, &lost, "uncertain"), message(1, &arrived, "accepted")]);
+        // The one in the record is accepted from it. For the other the record
+        // is read once more, and then it is the user's to decide.
+        assert_eq!(w.tick().await, [sight(1, "working"), message(1, &arrived, "accepted")]);
+        assert_eq!(w.state_of(&lost).await, "claimed");
+        assert_eq!(w.tick().await, [message(1, &lost, "uncertain")]);
     }
 
     #[tokio::test]
@@ -2019,6 +2037,87 @@ mod tests {
         assert_eq!(w.tick().await, []);
         assert_eq!(w.state_of(&tag).await, "claimed");
         assert_eq!(w.tick().await, [message(1, &tag, "accepted")]);
+    }
+
+    /// Finding 6f614c0b: a reading that was made before a message's wait was
+    /// over is not what the message's absence is believed from, however
+    /// early the message was found gone. The record is read anew once the
+    /// absence has become believable.
+    #[tokio::test]
+    async fn a_message_left_open_before_the_watcher_began_is_not_believed_absent_from_a_reading_made_before_its_wait() {
+        let w = World::pacing(Pace { doubt: Duration::from_millis(150), ..AT_ONCE }).await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // The app went away with a message out. The session's record holds the
+        // wake's prompt with one character of its mark spoiled, and after it
+        // more than the stretch a look checks again.
+        let tag = w.gone_out(Route::Resume).await;
+        let receipt = prompt_row(SESSIONS[0], LATER, &reason(&tag));
+        let spoiled = receipt.replacen("[follow-up ", "(follow-up ", 1);
+        assert_eq!((spoiled.len(), spoiled == receipt), (receipt.len(), false));
+        let filler: Vec<String> = (0..400).map(|n| said_row(SESSIONS[0], EARLIER, &format!("{n} {}", "x".repeat(1000)))).collect();
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), spoiled]);
+        w.writes(SESSIONS[0], &filler);
+        // The watcher's first look reads the record to its end. The message's wait has only begun.
+        assert_eq!(w.tick().await, [sight(1, "working"), said(1)]);
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // During the wait the character is put right in place: the same file,
+        // as long as it was, its beginning and its end unchanged.
+        let path = w.record_of(SESSIONS[0]);
+        let at = std::fs::read_to_string(&path).unwrap().find("(follow-up ").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(b"[").unwrap();
+        drop(file);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The wait is over. The record is read anew, and the row is found.
+        let mut said_since = Vec::new();
+        for _ in 0..3 {
+            said_since.extend(w.tick().await);
+        }
+        assert_eq!(said_since, [message(1, &tag, "accepted")]);
+        assert_eq!(w.state_of(&tag).await, "accepted");
+    }
+
+    /// Finding 6f614c0b, the other half: the reading that confirms a
+    /// message's absence is one reading, from the record's start to its end,
+    /// with no look missed. If the record cannot be read at a look meanwhile,
+    /// what was read before that look confirms nothing: once the record can
+    /// be read again and the absence is believable again, it is read anew.
+    #[tokio::test]
+    async fn a_confirming_reading_that_missed_a_look_is_begun_again() {
+        // One row at a look; a wait that is short, and not nothing.
+        let w = World::pacing(Pace { doubt: Duration::from_millis(150), look_bytes: 10, ..AT_ONCE }).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let rows: Vec<String> = (0..4).map(|n| said_row(SESSIONS[0], EARLIER, &format!("row {n}"))).collect();
+        w.writes(SESSIONS[0], &rows);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, [said(1)]);
+        let tag = w.gone_out(Route::Resume).await;
+        // Found gone; then its turn is seen over, and its wait begins.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Its absence is believable: the record is begun anew, and its first row read.
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.tick().await, []);
+        // For one look the record is not there.
+        let path = w.record_of(SESSIONS[0]);
+        let aside = w.projects.path().join("set-aside");
+        std::fs::rename(&path, &aside).unwrap();
+        assert_eq!(w.tick().await, []);
+        std::fs::rename(&aside, &path).unwrap();
+        // It is read on to its end: three more rows. That is not a confirmation.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.state_of(&tag).await, "claimed");
+        // The record is read anew once more, row by row, and then its silence is believed.
+        for _ in 0..3 {
+            assert_eq!(w.tick().await, []);
+        }
+        assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
     }
 
     /// Advisory a5aa61fd: the reading of a whole record, from its start, is
