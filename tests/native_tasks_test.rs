@@ -602,14 +602,27 @@ async fn a_file_that_went_missing_while_it_was_looked_for_was_not_read() {
 
 /// When no number is left above the highest one a task has, a new task is
 /// refused: nothing is made, and the refusal names the task that holds it.
+/// Giving that task's file another number frees nothing, because the number
+/// stays with the task's record; a file with a free number can still be
+/// added by hand. The refusal says both.
 #[tokio::test]
 async fn no_task_is_made_when_no_number_is_left() {
     let f = fixture().await;
     f.put("last.md", file(i64::MAX, "The last one"));
     let refused = f.tasks.create(PROJECT, "One more", None, "Do it.").await.expect_err("a task was made with a number that there is not");
     let said = format!("{refused:#}");
-    assert!(said.contains(&format!("task {}", i64::MAX)) && said.contains("tasks/last.md"), "{said}");
+    assert!(said.contains(&format!("task {} (tasks/last.md)", i64::MAX)), "{said}");
+    assert!(!said.contains("smaller number") && said.contains("keeps it also when its file gets another number") && said.contains("can still be added by hand"), "{said}");
     assert_eq!((f.rows().await.len(), f.names()), (1, vec!["last.md".to_string()]));
+    // The file gets another number: the record keeps the old one, and the refusal says what became of its file.
+    f.put("last.md", file(3, "The last one"));
+    let refused = f.tasks.create(PROJECT, "One more", None, "Do it.").await.expect_err("a number was taken twice");
+    let said = format!("{refused:#}");
+    assert!(said.contains(&format!("task {} (its file is gone: it was tasks/last.md)", i64::MAX)), "{said}");
+    // By hand, under a free number.
+    f.put("004-by-hand.md", file(4, "By hand"));
+    f.look().await;
+    assert_eq!(f.rows().await[..2], ["3 idea The last one @ tasks/last.md", "4 idea By hand @ tasks/004-by-hand.md"]);
 }
 
 /// A new task whose file was saved and whose row could not be written is

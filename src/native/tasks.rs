@@ -218,10 +218,14 @@ impl Tasks {
         // A file that is only no task file does not keep a task from being made; one that was not read does.
         anyhow::ensure!(looked.found.complete, "which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", looked.missed());
         // The look has given every number a file carries its row, so the rows hold every number that is taken.
-        let highest: Option<(i64, String)> = sqlx::query_as("SELECT number, file_path FROM tasks WHERE project = ? ORDER BY number DESC LIMIT 1").bind(project).fetch_optional(self.db.pool()).await?;
+        let highest: Option<(i64, String, Option<String>)> = sqlx::query_as("SELECT number, file_path, problem FROM tasks WHERE project = ? ORDER BY number DESC LIMIT 1").bind(project).fetch_optional(self.db.pool()).await?;
         let number = match &highest {
             None => 1,
-            Some((highest, path)) => highest.checked_add(1).with_context(|| format!("no number is left for a new task: task {highest} ({path}) has the highest there is. Give that task a smaller number first"))?,
+            // The number stays with the task's row, whatever becomes of its file: no file edit frees it.
+            Some((highest, path, problem)) => highest.checked_add(1).with_context(|| {
+                let about = problem.as_deref().unwrap_or(path);
+                format!("no number is left for a new task: task {highest} ({about}) has the highest there is, and keeps it also when its file gets another number. A task file with a free number can still be added by hand")
+            })?,
         };
         let path = taskfile::suggested_path(number, title);
         let file = taskfile::TaskFile::new(number, title, source, brief);
