@@ -1075,6 +1075,15 @@ impl Runner {
         Ok(SentAgain::Queued { tag: new_tag, report })
     }
 
+    /// The user drops a message that still waits, or one whose arrival was
+    /// never seen: see [`FollowUps::cancel`]. The user's alone. `false`:
+    /// nothing was dropped. The message has left and may yet arrive, or has
+    /// arrived, or was dropped before, or was never there.
+    pub async fn cancel(&self, tag: &str, by: Actor) -> Result<bool> {
+        ensure!(by == Actor::User, "only you can drop a message");
+        self.follow_ups.cancel(tag).await
+    }
+
     /// Wake the task's session with its oldest waiting message, if it has one
     /// and the session has no process. The watcher calls this when a session
     /// is seen to have stopped.
@@ -5633,7 +5642,7 @@ mod tests {
     }
 
     /// A message of a run that is over is not queued again: its text is
-    /// handed back, and nothing is changed. And a
+    /// handed back, and nothing is changed. It can still be dropped. And a
     /// message that was queued again is told as saved, with its new name,
     /// whatever becomes of sending it on.
     #[tokio::test]
@@ -5659,6 +5668,8 @@ mod tests {
         assert!(before.0.last().is_some_and(|op| op.starts_with("resume user running")) && before.1.ends_with("2 claimed For the new session."), "{before:?}");
         assert_eq!(w.runner.send_again(&tag, Actor::User).await.unwrap(), SentAgain::RunOver { text: "Use tabs.".into() });
         assert_eq!(all().await, before, "something of the task's new run was changed for a message of its old one");
+        assert!(w.runner.cancel(&tag, Actor::User).await.unwrap());
+        assert_eq!(w.states().await, ["cancelled 1"]);
 
         // Queued again, and the wake's own record cannot be written.
         let (w, again) = a_wake_cut_short().await;
@@ -5711,6 +5722,40 @@ mod tests {
             }
         }
         assert!(arrived > 0 && sent_again > 0, "the rounds did not reach both ends: {arrived} / {sent_again}");
+    }
+
+    /// Only the user drops a message, and only one that still waits or whose
+    /// arrival was never seen. Dropping a message gives up nothing: a wake
+    /// that carried it and is not settled may still arrive, and goes on
+    /// keeping other messages back until the user gives it up.
+    #[tokio::test]
+    async fn only_the_user_drops_a_message_and_only_one_that_has_not_left() {
+        let w = started().await;
+        let (waiting, _) = w.runner.follow_up(w.task, "Use tabs.", Actor::Driver).await.unwrap();
+        assert!(w.runner.cancel(&waiting, Actor::Driver).await.is_err(), "the Driver dropped a message");
+        assert_eq!(w.states().await, ["queued 0"]);
+        assert!(w.runner.cancel(&waiting, Actor::User).await.unwrap());
+        assert!(!w.runner.cancel(&waiting, Actor::User).await.unwrap(), "a message was dropped twice");
+        assert!(!w.runner.cancel("fu-nonesuch000", Actor::User).await.unwrap());
+        let (left, _) = w.runner.follow_up(w.task, "Use spaces.", Actor::User).await.unwrap();
+        w.queue.claim(1, Route::TurnEnd).await.unwrap().unwrap();
+        assert!(!w.runner.cancel(&left, Actor::User).await.unwrap(), "a message that has left was called back");
+        assert_eq!(w.states().await, ["cancelled 0", "claimed 1"]);
+        // Seen to arrive: there is nothing to drop.
+        assert!(w.queue.accept(&left).await.unwrap());
+        assert!(!w.runner.cancel(&left, Actor::User).await.unwrap(), "a message that had arrived was dropped");
+        assert_eq!(w.states().await, ["cancelled 0", "accepted 1"]);
+
+        // Never seen to arrive, and the wake that carried it is not settled: the message is
+        // dropped, and the wake stays as it is.
+        let (w, again) = a_wake_cut_short().await;
+        let first = w.queue.for_run(1).await.unwrap()[0].tag.clone();
+        assert!(w.queue.mark_uncertain(&first, 1).await.unwrap());
+        let wake_before = w.ops().await[1].clone();
+        assert!(again.cancel(&first, Actor::User).await.unwrap());
+        assert_eq!(w.states().await, ["cancelled 1", "queued 0"]);
+        assert_eq!((w.ops().await[1].clone(), wake_before.starts_with("resume user unknown")), (wake_before, true), "dropping a message gave up the wake that carried it");
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "wake_unsettled"));
     }
 
     /// Before a task is started again, what is left of the view of its last
