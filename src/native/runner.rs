@@ -90,6 +90,23 @@
 //! Claude Code's list really lags is not measured, so the set time is a
 //! guess.
 //!
+//! **A session opened in a terminal is looked at, or woken.** The user's
+//! view of a task is `claude attach` in a terminal ([`Runner::open_view`]).
+//! Beside a session that is alive it changes nothing, and is held to
+//! nothing. But attaching to a session with no process wakes it: that is an
+//! activation like a start or a wake, one at a time in the project, within
+//! its limit, not into a checkout another task is in, with the settings
+//! file written anew, and not while a wake of the session is unsettled. It
+//! is written down before its client is started, and stays open until the
+//! list has shown the session running, which is what it was to bring about.
+//! A client that is gone before that leaves it not known: what it asked for
+//! may still happen. Meanwhile the session is not woken with a message (a
+//! second wake would start a copy) and keeps its place in the project. So
+//! does a session that is open in a view, for as long as the view is open:
+//! whoever types there wakes it. And when a view has ended, the list is
+//! given its moment before a "no process" of the session is believed again:
+//! what the client last asked of the session may not show yet.
+//!
 //! The locks above are kept in memory by this runner: an app has one
 //! `Runner`, shared by all callers.
 //!
@@ -212,6 +229,18 @@ impl Report {
     }
 }
 
+/// What [`Runner::open_view`] gave: the run whose session is open in the
+/// caller's terminal.
+#[derive(Debug)]
+pub struct Viewed<T> {
+    pub run: i64,
+    pub terminal: T,
+    /// The operation written down for it, when the session had no process:
+    /// attaching to such a session wakes it, so that opening is an
+    /// activation, and stays on record until the session is seen running.
+    pub op: Option<i64>,
+}
+
 struct Task {
     id: i64,
     project: String,
@@ -298,8 +327,25 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 /// Take the mark `read` off a run whose session the list has shown alive:
 /// see [`Runner::caught_up`]. `read` is the mark as whoever looked read it
 /// with the run, before reading the list; if the run carries another by
-/// now, that one stays. One statement, for the runner and the watcher alike.
+/// now, that one stays. For the runner and the watcher alike.
+///
+/// The same sighting settles an opening in a terminal that was to wake the
+/// session ([`Runner::open_view`]), if this is the mark that opening wrote:
+/// the list was then read after the opening began, and a session that has a
+/// process is what the opening was to bring about. A sighting made with an
+/// earlier mark says nothing of it. The opening is settled first, the mark
+/// taken off after: cut short between the two, the mark is still there for
+/// the next sighting to take off, and nothing is left open for good.
 pub(crate) async fn list_caught_up(db: &NativeDb, run: i64, read: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE ops SET state = 'succeeded', outcome = 'opened: the list has shown the session running', finished_at = ?
+          WHERE run_id = ? AND kind = 'attach' AND state IN ('running', 'unknown') AND json_extract(payload, '$.going') = ?",
+    )
+    .bind(now())
+    .bind(run)
+    .bind(read)
+    .execute(db.pool())
+    .await?;
     sqlx::query("UPDATE runs SET set_going_at = NULL WHERE id = ? AND set_going_at = ?").bind(run).bind(read).execute(db.pool()).await?;
     Ok(())
 }
@@ -557,8 +603,10 @@ impl Runner {
     /// it: how many sessions other than `except`'s are running, and the
     /// task, if any, whose session is in the checkout itself. A session
     /// with no process, or gone from the list, holds no place; but one with
-    /// a wake that is not settled, or one that was set going a moment ago,
-    /// holds its place whatever the list shows. One whose state or place
+    /// a wake that is not settled, one that was set going a moment ago, one
+    /// that is open in a view (whoever types there wakes it), or one an
+    /// opening may still wake, holds its place whatever the list shows. One
+    /// whose state or place
     /// cannot be told counts as running, and as in the checkout. And one
     /// that is not counted still keeps others out of the checkout it was
     /// in while a removal of it is not settled.
@@ -576,7 +624,9 @@ impl Runner {
             // session going. A wake that is not settled may still arrive; a missing row does not
             // say it cannot. And a start or a wake that answered a moment ago may not show yet.
             let holds_no_place = match sight {
-                Sight::Gone | Sight::NoProcess => !(self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No),
+                Sight::Gone | Sight::NoProcess => {
+                    !(other.attached || self.wake_unsettled(other.id).await? || self.attach_unsettled(other.id).await? || self.going(&other).await? != Going::No)
+                }
                 _ => false,
             };
             // In a place of its own only when the list says where it is, and that is not the checkout.
@@ -599,6 +649,19 @@ impl Runner {
             }
         }
         Ok(others)
+    }
+
+    /// Whether an opening of the run's session in a terminal, one that was
+    /// to wake it ([`Self::open_view`]), was begun and is not settled: the
+    /// list has not shown the session running since. Its client may still
+    /// wake the session, or the request of a client that is gone may still
+    /// be served. Until then the session is not woken by a message (a
+    /// second wake would start a copy) and keeps its place in the project.
+    /// It is settled by a sighting of the session alive ([`list_caught_up`]),
+    /// by a newer opening, or by the user's word ([`Self::release`]).
+    async fn attach_unsettled(&self, run: i64) -> Result<bool> {
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'attach' AND state IN ('running', 'unknown')").bind(run).fetch_one(self.db.pool()).await?;
+        Ok(open > 0)
     }
 
     /// Whether a removal of the run's session was begun and is not settled.
@@ -898,6 +961,11 @@ impl Runner {
                         until its record shows that wake's message, or until you give that wake up";
             return Ok(Report::nothing("wake_unsettled", text));
         }
+        if sight == Sight::NoProcess && self.attach_unsettled(run.id).await? {
+            let text = "the session was opened in a terminal, which wakes it, and has not been seen running since: that may still happen. It is not woken a second time, which would start a copy. \
+                        The message waits until the session is seen running, or until you give that opening up";
+            return Ok(Report::nothing("operation_unsettled", text));
+        }
         let going = if sight == Sight::NoProcess { self.going(&run).await? } else { Going::No };
         match sight {
             Sight::NoProcess if going == Going::Just => {
@@ -940,8 +1008,9 @@ impl Runner {
 
     /// What keeps a session that has no process from being set going now, if
     /// anything does: the project's limit, the checkout, or the run's
-    /// settings file. One function, so that whatever sets a sleeping session
-    /// going is held to the same.
+    /// settings file. One function for a wake and for an opening in a
+    /// terminal that wakes ([`Self::open_view`]): whatever sets a sleeping
+    /// session going is held to the same.
     ///
     /// The run's settings file is written again here, last: a session that
     /// is set going reads it anew, and the hook's program or its socket may
@@ -1303,6 +1372,9 @@ impl Runner {
     /// in one change; the run and its session stay the task's, and the next
     /// message may wake the session. What the list shows does not matter
     /// here: a session that is running does not say that the wake arrived.
+    ///
+    /// A stop, a removal, a "deliver now" or an opening in a terminal that
+    /// is not settled is given up with it.
     pub async fn release(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
@@ -1335,20 +1407,20 @@ impl Runner {
     }
 
     /// The half of [`Self::release`] for a run that has its session: every
-    /// wake, stop, removal and "deliver now" of it that was begun and is not
-    /// settled is given up. The user's word needs nothing from the list:
+    /// wake, stop, removal, "deliver now" and opening in a terminal of it
+    /// that was begun and is not settled is given up. The user's word needs nothing from the list:
     /// whether the session is running now says nothing about a command that
     /// may still be on its way.
     async fn release_unsettled(&self, op: i64, run: &Run) -> Result<Report> {
         let a_wake = self.wake_unsettled(run.id).await?;
-        if !a_wake && self.lifecycle_unsettled(run.id, None).await?.is_none() {
+        if !a_wake && self.lifecycle_unsettled(run.id, None).await?.is_none() && !self.attach_unsettled(run.id).await? {
             return self.finish(op, Some(run.id), State::Failed, "nothing_to_release", "the task has nothing that was begun and is not settled").await;
         }
         // One change: they are given up and what each wake among them
         // carried becomes the user's to decide, or neither.
         let mut giving_up = self.db.pool().begin().await?;
         let given_up = sqlx::query(
-            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind IN ('resume', 'stop', 'remove', 'deliver_now') AND state IN ('running', 'unknown') RETURNING payload",
+            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind IN ('resume', 'stop', 'remove', 'deliver_now', 'attach') AND state IN ('running', 'unknown') RETURNING payload",
         )
         .bind(now())
         .bind(run.id)
@@ -1380,6 +1452,213 @@ impl Runner {
         let done = sqlx::query("UPDATE tasks SET hold = ?, updated_at = ? WHERE id = ?").bind(on).bind(now()).bind(task_id).execute(self.db.pool()).await?;
         ensure!(done.rows_affected() == 1, "there is no task {task_id}");
         Ok(())
+    }
+
+    /// Open the task's session in a terminal of the user's: `claude attach`
+    /// run as a client of that session. The terminal is the caller's
+    /// (`src/native/view.rs`); whose session it is, whether it may be opened
+    /// now, and what is written down for it are decided here, while the
+    /// task is this call's own.
+    ///
+    /// `live` is asked for the run's terminal if it has one whose client
+    /// still runs. That one is shown again: nothing is started, so nothing
+    /// is asked of Claude Code and nothing is refused.
+    ///
+    /// Otherwise `attach` is to start the client, with the run, the short id
+    /// to attach to, and the folder to start it in. It is asked only once
+    /// the run is marked as open in a view. What comes before that depends
+    /// on what the list shows of the session:
+    ///
+    /// - **Alive: a look.** A client beside a session that is alive changes
+    ///   nothing of the session. No operation, no limit, no settings.
+    /// - **No process: an activation.** Attaching to such a session wakes
+    ///   it, so this is held to what a wake is held to
+    ///   ([`Self::not_set_going`]; and not while a wake of the session is
+    ///   unsettled, whose command would then start a copy). It is written
+    ///   down as an operation before the client is started, and that stays
+    ///   open until the list has shown the session running: see
+    ///   [`list_caught_up`], [`Self::close_view`] and the module's words on
+    ///   an opening that wakes.
+    /// - **Anything else** (no row, a list that cannot be read, a session
+    ///   that is not the run's own beyond doubt): refused. What cannot be
+    ///   told is not taken for a look.
+    ///
+    /// Neither is done while a stop, a removal or a "deliver now" of the
+    /// session is not settled. A hold keeps no terminal shut: the hold is on
+    /// what is sent by itself, and a terminal is its user's own.
+    ///
+    /// `Ok(Err(report))` is a refusal, or a terminal that could not be made.
+    pub async fn open_view<T, L, LF, A, AF>(&self, task_id: i64, live: L, attach: A) -> Result<Result<Viewed<T>, Report>>
+    where
+        L: FnOnce(i64) -> LF,
+        LF: std::future::Future<Output = Option<T>>,
+        A: FnOnce(i64, String, PathBuf) -> AF,
+        AF: std::future::Future<Output = Result<T>>,
+    {
+        let _one = self.one_at_a_time(task_id).await;
+        let task = self.task(task_id).await?;
+        let refused = |code: &'static str, text: String| Ok(Err(Report::nothing(code, text)));
+        let Some(run) = self.live_run(task_id).await? else {
+            return refused("no_session", "the task has no run".into());
+        };
+        let Some(session) = run.session.clone() else {
+            return refused("no_session", "the task's run has no session yet".into());
+        };
+        if let Some(terminal) = live(run.id).await {
+            self.follow_ups.set_attached(run.id, true).await?;
+            return Ok(Ok(Viewed { run: run.id, terminal, op: None }));
+        }
+        let Some(project) = self.project(&task.project).await? else {
+            return refused("no_project", format!("the project `{}` is not known", task.project));
+        };
+        // The client is started in the project's checkout, or not at all:
+        // whoever makes the terminal would otherwise start it wherever the
+        // app itself happens to be.
+        if !project.checkout_path.is_dir() {
+            return refused("checkout_missing", format!("the project's checkout is not at {}; the session is not opened anywhere else", project.checkout_path.display()));
+        }
+        if let Some(what) = self.lifecycle_unsettled(run.id, None).await? {
+            return refused("operation_unsettled", format!("{}. Its terminal is not opened meanwhile", Self::not_settled(what)));
+        }
+        // An opening that wakes is an activation in the project, like a
+        // start or a wake: one at a time, from this look at the list on.
+        let _activating = self.one_activation_in(&task.project).await;
+        let listed = self.listed().await;
+        let asleep = match registry::sight(listed.as_ref(), &session) {
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => {
+                self.caught_up(&run).await?;
+                false
+            }
+            Sight::NoProcess => true,
+            Sight::Gone => return refused("session_gone", "Claude Code no longer lists the session".into()),
+            Sight::Unknown => return refused("registry_unreadable", "what Claude Code's list shows of the session cannot be told".into()),
+        };
+        let short = match own_short(listed.as_ref(), &run) {
+            Ok(short) => short,
+            Err((code, why)) => return refused(code, why.into()),
+        };
+        // `claude attach` takes part of a session's name in place of an id.
+        // How it reads ids is not recorded, so a session whose id holds the
+        // short id anywhere is minded too.
+        let holds_it = |text: &Option<String>| text.as_deref().is_some_and(|text| text.contains(&short));
+        let also_meant = listed.iter().flat_map(|listed| listed.rows.iter()).find(|row| row.session_id.as_deref() != Some(session.as_str()) && (holds_it(&row.name) || holds_it(&row.session_id)));
+        if let Some(other) = also_meant {
+            let called = other.name.as_deref().or(other.session_id.as_deref()).unwrap_or_default();
+            let text = format!("another session's name or id holds the short id {short} ({called}); `claude attach {short}` could mean that one");
+            return refused("not_the_runs_own", text);
+        }
+        let mut op = None;
+        if asleep {
+            if self.wake_unsettled(run.id).await? {
+                let text = "an earlier wake of this session was begun and is not settled: it may still be on its way, and would start a copy of a session its terminal had woken. \
+                            The session is not opened until its record shows that wake's message, or until you give that wake up";
+                return refused("wake_unsettled", text.into());
+            }
+            if let Some(listed) = &listed {
+                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
+                    return refused(not_now.code, format!("{} Opening the session in a terminal would wake it, so it is not opened now.", not_now.text));
+                }
+            }
+            // On record before the client is started, as one change: the
+            // operation, with the mark its settling is told by; that it
+            // takes the place of an earlier opening that is not settled,
+            // whose doubt it carries from here on; the run as open in a
+            // view; and that mark on the run.
+            let at = now();
+            let mut writing = self.db.pool().begin().await?;
+            let began = sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, ?, 'attach', 'user', ?, 'running', ?)")
+                .bind(task_id)
+                .bind(run.id)
+                .bind(json!({"going": at}).to_string())
+                .bind(&at)
+                .execute(&mut *writing)
+                .await?
+                .last_insert_rowid();
+            sqlx::query("UPDATE ops SET state = 'failed', outcome = 'replaced: the session was opened again', finished_at = ? WHERE run_id = ? AND kind = 'attach' AND state IN ('running', 'unknown') AND id != ?")
+                .bind(&at)
+                .bind(run.id)
+                .bind(began)
+                .execute(&mut *writing)
+                .await?;
+            FollowUps::set_attached_within(&mut writing, run.id, true).await?;
+            sqlx::query("UPDATE runs SET set_going_at = ? WHERE id = ?").bind(&at).bind(run.id).execute(&mut *writing).await?;
+            writing.commit().await?;
+            op = Some(began);
+        } else {
+            self.follow_ups.set_attached(run.id, true).await?;
+        }
+        match attach(run.id, short, project.checkout_path.clone()).await {
+            Ok(terminal) => Ok(Ok(Viewed { run: run.id, terminal, op })),
+            Err(failed) => {
+                self.follow_ups.set_attached(run.id, false).await?;
+                let Some(op) = op else {
+                    return Ok(Err(Report { op: None, run: Some(run.id), state: State::Failed, code: "view_failed", text: format!("the terminal could not be made: {failed:#}") }));
+                };
+                // The client is started before the last of its terminal is
+                // set up: a terminal that could not be made does not say
+                // that no client ran.
+                let text = format!(
+                    "the terminal could not be made ({failed:#}). Whether its client ran first, and woke the session, is not known. \
+                     The session is not woken a second time, and keeps its place in the project, until it is seen running or you give this up"
+                );
+                Ok(Err(self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await?))
+            }
+        }
+    }
+
+    /// A view of `run`'s session has ended: its terminal was closed, or its
+    /// client is gone. `ended` is asked once the run's task is this call's
+    /// own: it ends that terminal if it is still the one this call is about,
+    /// and says whether it was. If it was not (a newer view has taken its
+    /// place, or it was ended already), nothing is changed.
+    ///
+    /// Otherwise the run is no longer open in a view. And an opening that
+    /// may have woken the session, and is still under way, is settled if the
+    /// list shows the session running at this moment; if not, what became of
+    /// it is not known: its client is gone, and what it asked for may still
+    /// happen. With no opening left open, the list is given its moment
+    /// before a "no process" of the session is believed again.
+    pub async fn close_view<E, EF>(&self, run: i64, ended: E) -> Result<bool>
+    where
+        E: FnOnce() -> EF,
+        EF: std::future::Future<Output = bool>,
+    {
+        let task_id: Option<i64> = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = ?").bind(run).fetch_optional(self.db.pool()).await?;
+        let task_id = task_id.with_context(|| format!("there is no run {run}"))?;
+        let _one = self.one_at_a_time(task_id).await;
+        if !ended().await {
+            return Ok(false);
+        }
+        self.follow_ups.set_attached(run, false).await?;
+        let under_way: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'attach' AND state = 'running'").bind(run).fetch_one(self.db.pool()).await?;
+        if under_way > 0 {
+            // One look, the run read before the list: see `caught_up`.
+            let sql = format!("{} WHERE r.id = ?", Self::RUNS);
+            let read = sqlx::query(&sql).bind(run).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()?;
+            if let Some((read, session)) = read.as_ref().and_then(|read| Some((read, read.session.as_deref()?))) {
+                if registry::sight(self.listed().await.as_ref(), session).is_alive() {
+                    self.caught_up(read).await?;
+                }
+            }
+            let text = "outcome_unknown: its terminal ended before the list showed the session running. Whether opening it woke the session is not known: \
+                        the session is not woken a second time, and keeps its place in the project, until it is seen running or you give this up";
+            sqlx::query("UPDATE ops SET state = 'unknown', outcome = ?, finished_at = ? WHERE run_id = ? AND kind = 'attach' AND state = 'running'")
+                .bind(text)
+                .bind(now())
+                .bind(run)
+                .execute(self.db.pool())
+                .await?;
+        }
+        // The client was there a moment ago, and what it last asked of the
+        // session may not show in the list yet: its own attaching, or a line
+        // typed just before the view was closed, which wakes a session that
+        // sleeps. So the list is given its moment, as after a wake
+        // ([`Waits::settle`]). Not while an opening is still open on record:
+        // that holds the session by itself, and is settled by its own mark.
+        if !self.attach_unsettled(run).await? {
+            self.set_going(run).await?;
+        }
+        Ok(true)
     }
 
     /// Look again for the session of the task's start, if that start is not
@@ -3729,6 +4008,573 @@ mod tests {
         assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "started")], "the session of a start that was made could not be taken any more");
         assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs").await.as_deref(), Some(SESSIONS[3]));
         assert_eq!(w.fake.commands().len(), 1, "the task was launched twice");
+    }
+
+    /// What whoever makes a view's terminal was asked for, and what the
+    /// database held at that moment.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Asked {
+        run: i64,
+        short: String,
+        cwd: PathBuf,
+        attached: i64,
+        going: Option<String>,
+        /// The operations, each as `kind state`.
+        ops: Vec<String>,
+    }
+
+    type Opened = Result<Viewed<&'static str>, Report>;
+
+    impl World {
+        /// Open the task's session in a terminal, as `runner` does it.
+        /// `there` is the run's terminal when it has one whose client still
+        /// runs; `made` is what becomes of making one. Returned with it:
+        /// what whoever makes the terminal was asked for, if it was asked.
+        async fn open_as(&self, runner: &Runner, task: i64, there: Option<&'static str>, made: Result<&'static str, &'static str>) -> (Opened, Option<Asked>) {
+            let asked = Kept::new(None);
+            let (noted, db) = (&asked, &self.db);
+            let opened = runner
+                .open_view(
+                    task,
+                    |_| async move { there },
+                    |run, short, cwd| async move {
+                        let (attached, going): (i64, Option<String>) = sqlx::query_as("SELECT attached, set_going_at FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+                        let ops: Vec<String> = sqlx::query_scalar("SELECT kind || ' ' || state FROM ops ORDER BY id").fetch_all(db.pool()).await.unwrap();
+                        *noted.lock().unwrap() = Some(Asked { run, short, cwd, attached, going, ops });
+                        made.map_err(|why| anyhow::anyhow!(why))
+                    },
+                )
+                .await
+                .unwrap();
+            (opened, asked.into_inner().unwrap())
+        }
+
+        /// Open it with this world's runner, in a terminal that can be made.
+        async fn open(&self, task: i64) -> (Opened, Option<Asked>) {
+            self.open_as(&self.runner, task, None, Ok("a terminal")).await
+        }
+
+        /// The view of run 1 has ended, and it was the one that was open.
+        async fn close(&self) {
+            assert!(self.runner.close_view(1, || async { true }).await.unwrap());
+        }
+
+        async fn attached(&self) -> i64 {
+            self.one("SELECT attached FROM runs WHERE id = 1").await
+        }
+    }
+
+    /// Why an opening was refused; and its client was not started.
+    fn refusal(opened: (Opened, Option<Asked>)) -> Report {
+        let (opened, asked) = opened;
+        assert_eq!(asked, None, "its client was started");
+        opened.expect_err("it was opened")
+    }
+
+    /// Finding 4b52cf2d. Attaching to a session that is alive changes nothing
+    /// of the session: its client is started once the run is marked as open
+    /// in a view, and that is all. No operation, no mark, and none of what
+    /// an activation is held to: the project's limit, the checkout, the
+    /// settings file.
+    #[tokio::test]
+    async fn opening_a_session_that_is_alive_starts_its_client_and_nothing_else() {
+        let w = started().await;
+        // Nothing may be set going in this project, and its local settings are broken.
+        sqlx::query("UPDATE projects_native SET max_running = 0").execute(w.db.pool()).await.unwrap();
+        std::fs::create_dir_all(w.path("user/.claude")).unwrap();
+        std::fs::write(w.path("user/.claude/settings.local.json"), "{ not json").unwrap();
+        for how in [Shown::Working, Shown::Idle, Shown::Waiting] {
+            w.fake.show(SESSIONS[0], None, how, &w.checkout());
+            let (opened, asked) = w.open(w.task).await;
+            let opened = opened.unwrap_or_else(|refused| panic!("{how:?}: {refused:?}"));
+            assert_eq!((opened.run, opened.terminal, opened.op), (1, "a terminal", None), "{how:?}");
+            let asked = asked.expect("no client was started");
+            assert_eq!((asked.run, asked.short.as_str(), &asked.cwd), (1, short(SESSIONS[0]), &w.checkout()), "{how:?}");
+            assert_eq!(asked.attached, 1, "the client was started before the run was marked as open in a view");
+            assert_eq!(asked.ops, ["start succeeded"], "a look at a session that is alive was written down as an operation");
+            w.queue.set_attached(1, false).await.unwrap();
+        }
+        // The list was read once for each, and nothing else was asked of Claude Code.
+        assert_eq!(w.fake.calls(), ["agents", "agents", "agents"]);
+        // No mark of a session set going: the one its start left was taken off by this sighting of it alive.
+        assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs").await, None);
+    }
+
+    /// Finding 4b52cf2d. Attaching to a session that has no process wakes
+    /// it. That is an activation, and it is on record before the client that
+    /// makes it is started: the operation as under way, the run as open in a
+    /// view and as set going, and the run's settings file written anew, as
+    /// before any wake.
+    #[tokio::test]
+    async fn opening_a_session_with_no_process_is_an_activation_written_down_before_its_client_is_started() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        // The app's program has moved since the start.
+        let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
+        let later = Runner::new(w.db.clone(), w.fake.clone(), Checkouts::new(), w.queue.clone(), moved);
+        let (opened, asked) = w.open_as(&later, w.task, None, Ok("a terminal")).await;
+        let opened = opened.expect("refused");
+        let asked = asked.expect("no client was started");
+        assert_eq!(asked.ops, ["start succeeded", "attach running"], "the opening was not on record when its client was started");
+        assert_eq!((asked.attached, asked.short.as_str(), &asked.cwd), (1, short(SESSIONS[0]), &w.checkout()));
+        let going = asked.going.expect("the session was not marked as set going before its client was started");
+        assert!(chrono::DateTime::parse_from_rfc3339(&going).is_ok(), "{going}");
+        assert_eq!(w.one::<Option<String>>("SELECT json_extract(payload, '$.going') FROM ops WHERE kind = 'attach'").await, Some(going), "the run's mark is not the one the opening is settled by");
+        assert_eq!(opened.op, Some(w.one::<i64>("SELECT id FROM ops WHERE kind = 'attach'").await));
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(w.path("data/native/runs/1/settings.json")).unwrap()).unwrap();
+        let hook = written["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(hook.starts_with("'/Applications/bot-hq 2/bot-hq' native-hook turn-end "), "the settings file was not written anew: {hook}");
+        // Nothing but the list was asked of Claude Code: the client is the caller's to start.
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        // It stays under way while its client runs and the list has not shown the session running.
+        assert_eq!(w.ops().await[1], "attach user running ");
+    }
+
+    /// Finding 4b52cf2d. An opening that wakes is held to what a wake is
+    /// held to: the project's limit, and a checkout nobody else is in.
+    #[tokio::test]
+    async fn a_sleeping_session_is_not_opened_over_the_projects_limit_or_into_a_checkout_in_use() {
+        // A stopped in the checkout itself; B was started there since.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "checkout_in_use"), "{refused:?}");
+        assert!(refused.text.contains("task 2"), "{}", refused.text);
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 2), "something was written for an opening that was refused");
+        // B has moved to a worktree of its own: A is opened where it stopped.
+        w.fake.show(SESSIONS[1], None, Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
+        assert!(w.open(w.task).await.0.is_ok());
+
+        // A stopped in a worktree of its own: whoever is in the checkout does not keep it shut.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.runner.start(second, "brief", Actor::User).await.unwrap();
+        // The project's one place is B's.
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "at_capacity"), "{refused:?}");
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 2));
+        sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap();
+        let (opened, _) = w.open(w.task).await;
+        assert!(opened.expect("refused").op.is_some());
+    }
+
+    /// Finding 4b52cf2d. A removal, a stop or a wake of the session that was
+    /// begun and is not settled is not passed by with a terminal.
+    #[tokio::test]
+    async fn a_session_is_not_opened_while_something_begun_for_it_is_not_settled() {
+        // A removal whose answer is not known: whether the session sleeps or runs, it is not opened.
+        let (w, again) = a_removal_cut_short().await;
+        for how in [Shown::NoProcess, Shown::Working] {
+            w.show(SESSIONS[0], how);
+            let refused = refusal(w.open_as(&again, w.task, None, Ok("a terminal")).await);
+            assert_eq!(word(&refused), (State::Nothing, "operation_unsettled"), "{how:?}: {refused:?}");
+            assert!(refused.text.contains("a removal"), "{}", refused.text);
+        }
+        assert_eq!(w.attached().await, 0);
+        // Given up by the user: it is opened.
+        assert_eq!(word(&again.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert!(w.open_as(&again, w.task, None, Ok("a terminal")).await.0.is_ok());
+
+        // A stop whose answer is not known. The task is on hold from it; a hold keeps no terminal shut.
+        let w = started().await;
+        w.fake.stops.lock().unwrap().push_back(Stop::TimesOutAndTheSessionGoesOn);
+        assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "operation_unsettled"), "{refused:?}");
+        assert!(refused.text.contains("a stop"), "{}", refused.text);
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        assert!(w.open(w.task).await.0.is_ok(), "a task on hold could not be looked at");
+
+        // A wake that is not settled: its command may still arrive, and would start a copy of a
+        // session a terminal had woken meanwhile. The sleeping session is not opened.
+        let (w, again) = a_wake_cut_short().await;
+        let refused = refusal(w.open_as(&again, w.task, None, Ok("a terminal")).await);
+        assert_eq!(word(&refused), (State::Nothing, "wake_unsettled"), "{refused:?}");
+        assert_eq!(w.attached().await, 0);
+        // Alive, the session is only looked at: nothing more can come of that.
+        w.fake.show(SESSIONS[0], None, Shown::Working, &w.checkout());
+        let (opened, _) = w.open_as(&again, w.task, None, Ok("a terminal")).await;
+        assert_eq!(opened.expect("refused").op, None);
+    }
+
+    /// Finding 4b52cf2d. A sleeping session's settings file is written anew
+    /// before its client wakes it, as before any wake. If that cannot be
+    /// done as it should be now, the session is not opened with the old one.
+    #[tokio::test]
+    async fn a_sleeping_session_is_not_opened_with_settings_that_are_broken_or_cannot_be_written() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        // The user's local settings file is broken.
+        std::fs::create_dir_all(w.path("user/.claude")).unwrap();
+        std::fs::write(w.path("user/.claude/settings.local.json"), "{ not json").unwrap();
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "local_settings_broken"), "{refused:?}");
+        std::fs::remove_file(w.path("user/.claude/settings.local.json")).unwrap();
+        // A folder sits where the run's settings file goes.
+        let file = w.path("data/native/runs/1/settings.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("kept")).unwrap();
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "settings_failed"), "{refused:?}");
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 1), "something was written for an opening that was refused");
+        // Once it can be written it is, and the session is opened.
+        std::fs::remove_dir_all(&file).unwrap();
+        assert!(w.open(w.task).await.0.is_ok());
+        assert!(file.is_file(), "the settings file was not written anew");
+    }
+
+    /// Finding 4b52cf2d. An opening that may have woken the session stays on
+    /// record when its terminal ends before the list has shown the session
+    /// running: the client's request may still be on its way. Until the
+    /// session is seen running, or the user gives the opening up, the
+    /// session is not woken (that would start a copy of one the client had
+    /// woken after all) and keeps its place in the project. A restart of the
+    /// app changes nothing about that.
+    #[tokio::test]
+    async fn an_opening_that_ended_before_the_session_was_seen_running_is_not_followed_by_a_wake() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.fake.calls.lock().unwrap().clear();
+        let (opened, _) = w.open(w.task).await;
+        assert!(opened.expect("refused").op.is_some());
+        // Its terminal is closed at once. The list still shows the session with no process.
+        w.close().await;
+        assert_eq!(w.attached().await, 0);
+        assert_eq!(w.ops().await[1], "attach user unknown outcome_unknown");
+        // A message waits, and the runner is asked as the watcher asks it: no wake.
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
+        assert!(w.one::<Option<String>>("SELECT waits_because FROM runs WHERE id = 1").await.unwrap().starts_with("operation_unsettled: "));
+        // Nobody else is started into the checkout it may wake in, and it counts in the project.
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a session may still be woken: {other:?}");
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "at_capacity"), "a session that may still be woken was not counted: {other:?}");
+        // The app is restarted: the same.
+        let again = w.restarted(Duration::ZERO);
+        w.queue.clear_attached().await.unwrap();
+        again.reconcile().await.unwrap();
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        // The list shows the session running: that is what the opening was to bring about. It is
+        // settled, and the message goes at the session's next turn end like any other.
+        w.fake.show(SESSIONS[0], None, Shown::Working, &w.checkout());
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "waits_for_the_turn_end"));
+        assert_eq!(w.ops().await[1], "attach user succeeded opened");
+        // Later it has stopped: an ordinary wake.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // The app goes away while the client is being started: when it is back, what became of
+        // the opening is not known either.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert!(w.open(w.task).await.0.is_ok());
+        assert_eq!(w.ops().await[1], "attach user running ");
+        let again = w.restarted(Duration::ZERO);
+        w.queue.clear_attached().await.unwrap();
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        // No view is open any more, and the opening is still written down as under way: no wake.
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        let settled = again.reconcile().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
+        assert_eq!(word(&again.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+    }
+
+    /// Finding 4b52cf2d. A terminal that could not be made is no proof that
+    /// its client never ran: the client is started before the last of the
+    /// terminal is set up. For an opening that may wake, what became of it
+    /// is then not known, and stays so until the session is seen running or
+    /// the user gives it up. For a look at a session that is alive there is
+    /// nothing to be in doubt about.
+    #[tokio::test]
+    async fn a_terminal_that_could_not_be_made_leaves_an_opening_that_may_wake_not_known() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let (opened, asked) = w.open_as(&w.runner, w.task, None, Err("its output could not be read")).await;
+        let report = opened.expect_err("opened");
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert!(report.text.contains("its output could not be read"), "{}", report.text);
+        assert!(asked.is_some());
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        // The user's word that it did not happen: the message may wake the session.
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert_eq!(w.ops().await[1], "attach user failed released");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // Alive: the terminal could not be made, and that is all.
+        let w = started().await;
+        let (opened, _) = w.open_as(&w.runner, w.task, None, Err("its output could not be read")).await;
+        let report = opened.expect_err("opened");
+        assert_eq!(word(&report), (State::Failed, "view_failed"), "{report:?}");
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 1));
+    }
+
+    /// Finding 4b52cf2d. While a client that may wake the session is being
+    /// started, nothing else is decided for the task or set going in the
+    /// project: the watcher's asking for a wake waits, and so does another
+    /// task's start. Once it has answered, the message waits for the view to
+    /// close, and the checkout is taken.
+    #[tokio::test]
+    async fn an_opening_under_way_holds_its_task_and_its_projects_activations() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        // The client is slow to start.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let opening = tokio::spawn({
+            let (runner, gate, task) = (w.runner.clone(), gate.clone(), w.task);
+            async move {
+                let slow = move |_, _, _| async move {
+                    gate.acquire().await.unwrap().forget();
+                    Ok("a terminal")
+                };
+                runner.open_view(task, |_| async { None }, slow).await.unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!opening.is_finished());
+        let pumping = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.pump(task).await.unwrap() }
+        });
+        let starting = tokio::spawn({
+            let runner = w.runner.clone();
+            async move { runner.start(second, "brief", Actor::User).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The end of a view of it, asked for meanwhile, waits its turn behind them.
+        let closing = tokio::spawn({
+            let runner = w.runner.clone();
+            async move { runner.close_view(1, || async { true }).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!pumping.is_finished(), "a wake was decided while the session's client was being started");
+        assert!(!starting.is_finished(), "another start was decided while the session's client was being started");
+        assert!(!closing.is_finished(), "a view was ended while the session's client was being started");
+        gate.add_permits(1);
+        assert!(opening.await.unwrap().expect("refused").op.is_some());
+        assert_eq!(word(&pumping.await.unwrap()), (State::Nothing, "open_in_a_view"));
+        assert_eq!(word(&starting.await.unwrap()), (State::Failed, "checkout_in_use"));
+        assert!(closing.await.unwrap());
+        assert_eq!(w.attached().await, 0);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "something was set going beside an opening");
+    }
+
+    /// Whoever types into a view wakes a session that has stopped meanwhile,
+    /// where it stopped. So a session that is open in a view keeps its place
+    /// in the project while it has no process: nobody else is started into
+    /// the checkout it is in, and it counts.
+    #[tokio::test]
+    async fn a_session_open_in_a_view_keeps_its_place_while_it_has_no_process() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        // Alive, in the checkout itself: a look.
+        assert_eq!(w.open(w.task).await.0.expect("refused").op, None);
+        // It stops while its view is open.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where an open view may wake a session: {other:?}");
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "at_capacity"), "a session an open view may wake was not counted: {other:?}");
+        // The view is closed: nothing can wake it there now, and its place is free.
+        w.close().await;
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+    }
+
+    /// Whoever types a line into the view of a session that sleeps wakes it,
+    /// and may close the view the next moment; and the client's own
+    /// attaching may not show in the list yet when the view is gone. So once
+    /// a view has ended, the list is given its moment, as after a wake: the
+    /// session is not woken with a message on a "no process" from that
+    /// moment, and keeps its place.
+    #[tokio::test]
+    async fn a_view_that_has_just_ended_gives_the_list_its_moment() {
+        let settle = Duration::from_millis(500);
+        let w = World::settling(settle).await;
+        let second = w.new_task(2, "agreed").await;
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(w.open(w.task).await.0.expect("refused").op, None);
+        // It stopped while its view was open. A line is typed into the view, and the view is closed.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        w.close().await;
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "just_set_going"), "a session was woken the moment its view had ended: {report:?}");
+        let other = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&other), (State::Failed, "checkout_in_use"), "another task was started where a view had just ended: {other:?}");
+        // When the list has had its moment, what it shows is believed.
+        tokio::time::sleep(settle + Duration::from_millis(60)).await;
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
+    /// Only the run's own session is opened, by a short id that can mean no
+    /// other: `claude attach` takes part of a session's name in place of an
+    /// id. And it is opened in the project's checkout or not at all.
+    #[tokio::test]
+    async fn a_session_is_opened_only_when_it_is_the_runs_own_beyond_doubt() {
+        // A task that was never started, and one whose start has no session yet.
+        let w = World::new().await;
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "no_session"));
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "no_session"));
+
+        let w = started().await;
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        // The list cannot be read; an entry of it cannot be read; the session is no longer listed.
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "registry_unreadable"));
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        w.fake.rows.lock().unwrap().push(json!({"sessionId": twin, "pid": "not a number"}));
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "registry_unreadable"));
+        w.fake.rows.lock().unwrap().pop();
+        w.show(SESSIONS[0], Shown::Absent);
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "session_gone"));
+        // Its row is there, with a process, in a state nobody recorded: that is not "alive", and
+        // what cannot be told is not taken for a look.
+        let odd = json!({"id": short(SESSIONS[0]), "sessionId": SESSIONS[0], "kind": "background", "pid": 4242, "cwd": w.checkout().display().to_string(), "status": "suspended", "state": "working", "startedAt": 1});
+        w.fake.rows.lock().unwrap().push(odd);
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "registry_unreadable"));
+        w.fake.rows.lock().unwrap().pop();
+        w.show(SESSIONS[0], Shown::Working);
+        // Another session whose id begins like the run's.
+        w.fake.show(twin, None, Shown::Working, &w.path("user"));
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "not_the_runs_own"));
+        w.fake.show(twin, None, Shown::Absent, &w.path("user"));
+        // Another session whose name holds the run's short id.
+        let name = format!("notes-on-{}", short(SESSIONS[0]));
+        w.fake.show(SESSIONS[2], Some(&name), Shown::Idle, &w.path("user"));
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Nothing, "not_the_runs_own"), "{refused:?}");
+        assert!(refused.text.contains(&name), "{}", refused.text);
+        w.fake.show(SESSIONS[2], None, Shown::Absent, &w.path("user"));
+        // Another session whose id holds the run's short id further in.
+        let holds_it = "0badc0de-0000-4000-8000-00002db186c2";
+        w.fake.show(holds_it, None, Shown::Idle, &w.path("user"));
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "not_the_runs_own"));
+        w.fake.show(holds_it, None, Shown::Absent, &w.path("user"));
+        // The run's own session under such a name is still the one meant.
+        w.fake.show(SESSIONS[0], Some(&name), Shown::Working, &w.checkout());
+        assert!(w.open(w.task).await.0.is_ok(), "a session was kept shut by its own name");
+        w.close().await;
+        // The project's checkout is not there: the client is not started anywhere else.
+        std::fs::rename(w.checkout(), w.path("moved-away")).unwrap();
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "checkout_missing"));
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 1), "something was written for an opening that was refused");
+        // Back where it was, and nothing in the way: opened.
+        std::fs::rename(w.path("moved-away"), w.checkout()).unwrap();
+        assert!(w.open(w.task).await.0.is_ok());
+        w.close().await;
+        // A project nobody registered has no checkout to open it in.
+        sqlx::query("DELETE FROM projects_native").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "no_project"));
+    }
+
+    /// A terminal of the run whose client still runs is shown again. Nothing
+    /// is started, so nothing is asked of Claude Code and nothing is refused.
+    #[tokio::test]
+    async fn a_terminal_that_is_still_there_is_shown_again_and_nothing_is_started() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query("UPDATE projects_native SET max_running = 0").execute(w.db.pool()).await.unwrap();
+        let (opened, asked) = w.open_as(&w.runner, w.task, Some("the one that is there"), Ok("a new one")).await;
+        let opened = opened.expect("refused");
+        assert_eq!((opened.terminal, opened.op, asked), ("the one that is there", None, None));
+        assert_eq!(w.attached().await, 1);
+        assert_eq!((w.fake.calls(), w.ops().await.len()), (vec![], 1));
+    }
+
+    /// An opening is settled by a sighting of the session alive that was
+    /// made after it began, and by no earlier one: a look that read the run
+    /// before the opening carries the mark of that time, not the opening's.
+    #[tokio::test]
+    async fn an_opening_is_settled_only_by_a_sighting_made_after_it_began() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        // A look reads the run, with the mark its start left. (It reads the list next, and sees the
+        // session alive, as it then was.)
+        let read_earlier = w.runner.live_run(w.task).await.unwrap().unwrap();
+        assert!(read_earlier.set_going_at.is_some(), "this test needs a mark from before the opening");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(w.open(w.task).await.0.is_ok());
+        w.runner.caught_up(&read_earlier).await.unwrap();
+        assert_eq!(w.ops().await[1], "attach user running ", "a sighting from before an opening settled it");
+        assert!(w.one::<Option<String>>("SELECT set_going_at FROM runs").await.is_some(), "a sighting from before an opening took its mark off");
+        // A look that read the run after the opening began, and saw the session alive.
+        let read_later = w.runner.live_run(w.task).await.unwrap().unwrap();
+        w.runner.caught_up(&read_later).await.unwrap();
+        assert_eq!(w.ops().await[1], "attach user succeeded opened");
+        assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs").await, None);
+    }
+
+    /// A session that is opened again before it was seen running: the newer
+    /// opening takes the older one's place on record, and one sighting
+    /// settles what is left. Here the list shows the session running when
+    /// the second view ends.
+    #[tokio::test]
+    async fn a_newer_opening_takes_the_place_of_one_that_is_not_settled() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert!(w.open(w.task).await.0.is_ok());
+        w.close().await;
+        assert!(w.open(w.task).await.0.is_ok());
+        assert_eq!(w.ops().await[1..], ["attach user failed replaced", "attach user running "]);
+        w.show(SESSIONS[0], Shown::Working);
+        w.close().await;
+        assert_eq!(w.ops().await[1..], ["attach user failed replaced", "attach user succeeded opened"]);
+        assert_eq!(w.attached().await, 0);
+    }
+
+    /// What is on record of an opening that wakes is one change: the
+    /// operation, the run as open in a view, and its mark. If a part of it
+    /// cannot be written none of it is, and no client is started.
+    #[tokio::test]
+    async fn what_is_written_for_an_opening_that_wakes_is_written_whole_or_not_at_all() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query("CREATE TRIGGER no_mark BEFORE UPDATE OF set_going_at ON runs BEGIN SELECT RAISE(ABORT, 'the mark could not be written'); END").execute(w.db.pool()).await.unwrap();
+        let asked = Kept::new(false);
+        let made = |_, _, _| async {
+            *asked.lock().unwrap() = true;
+            Ok("a terminal")
+        };
+        assert!(w.runner.open_view(w.task, |_| async { None }, made).await.is_err(), "an opening that could not be written down was made");
+        assert!(!*asked.lock().unwrap(), "the client was started");
+        assert_eq!((w.attached().await, w.ops().await.len()), (0, 1), "a part of an opening was left behind");
+        sqlx::query("DROP TRIGGER no_mark").execute(w.db.pool()).await.unwrap();
+        assert!(w.open(w.task).await.0.is_ok());
+    }
+
+    /// The end of a view that is no longer the one changes nothing.
+    #[tokio::test]
+    async fn the_end_of_a_view_that_is_not_the_one_changes_nothing() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        assert!(w.open(w.task).await.0.is_ok());
+        assert!(!w.runner.close_view(1, || async { false }).await.unwrap());
+        assert_eq!((w.attached().await, w.ops().await[1].as_str()), (1, "attach user running "));
+        // A run that is not there is an error, not a silent nothing.
+        assert!(w.runner.close_view(99, || async { true }).await.is_err());
     }
 
     #[test]

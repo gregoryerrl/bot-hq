@@ -2877,4 +2877,32 @@ mod tests {
         assert!(many.is_ok(), "{} looks", w.list.reads());
         assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
     }
+
+    /// Finding 4b52cf2d, as the watcher meets it. A session was opened in a
+    /// terminal, which wakes it, and that terminal ended before the list
+    /// showed the session running. A message for it is not sent with a wake
+    /// when the watcher asks; and the look that first sees the session
+    /// running settles the opening, by the mark the opening wrote.
+    #[tokio::test]
+    async fn a_session_that_an_opening_may_still_wake_is_not_woken_with_a_message() {
+        let w = World::new().await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        // As the runner leaves it when the view of a sleeping session has ended unseen.
+        w.run("UPDATE runs SET set_going_at = '2026-11-11T03:00:00.000Z' WHERE id = 1").await;
+        w.run(r#"INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'attach', 'user', '{"going":"2026-11-11T03:00:00.000Z"}', 'unknown', 'then')"#).await;
+        let tag = w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("operation_unsettled: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert_eq!(w.tick().await, []);
+        assert_eq!((w.list.woken(), w.state_of(&tag).await.as_str()), (vec![], "queued"));
+        // The list shows the session running: what the opening was to bring about.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&sight(1, "working")), "{changes:?}");
+        let state: String = sqlx::query_scalar("SELECT state FROM ops WHERE kind = 'attach'").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(state, "succeeded", "a sighting of the session alive did not settle the opening");
+        assert_eq!(w.of_run(1, "set_going_at").await, None);
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("waits_for_the_turn_end: "), "{:?}", w.of_run(1, "waits_because").await);
+        assert_eq!(w.list.woken(), []);
+    }
 }

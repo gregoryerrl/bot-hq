@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS ops (
     id           INTEGER PRIMARY KEY,
     task_id      INTEGER NOT NULL,
     run_id       INTEGER,
-    kind         TEXT NOT NULL CHECK (kind IN ('start','resume','deliver_now','stop','remove','release')),
+    kind         TEXT NOT NULL CHECK (kind IN ('start','resume','deliver_now','stop','remove','release','attach')),
     requested_by TEXT NOT NULL CHECK (requested_by IN ('user','driver')),
     payload      TEXT,
     state        TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed','unknown')),
@@ -698,7 +698,7 @@ mod tests {
             ),
             (
                 "INSERT INTO ops (task_id, kind, requested_by, state) VALUES (1, ?, 'user', 'queued')",
-                &["start", "resume", "deliver_now", "stop", "remove"],
+                &["start", "resume", "deliver_now", "stop", "remove", "release", "attach"],
                 &["kill", "type"],
             ),
             (
