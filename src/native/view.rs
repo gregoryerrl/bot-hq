@@ -30,6 +30,13 @@
 //! disagree. This file's own lock is taken inside those calls, never around
 //! one.
 //!
+//! **What is written down comes first.** A view is made known as the task's
+//! newest only once the runner has written it down, and it is ended only
+//! once its end is written down. If the writing fails, the view is as it
+//! was: its number still closes it, its terminal is still the run's. The
+//! end of a client that could not be written down is tried again, by
+//! itself, until it is written or another terminal has taken its place.
+//!
 //! On Windows a terminal never reports its client's end (`core::terminal`),
 //! so a client that ends by itself leaves its view open there until it is
 //! closed.
@@ -38,6 +45,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use portable_pty::CommandBuilder;
@@ -108,11 +116,18 @@ pub struct Views {
     client: Client,
     newest: Mutex<HashMap<i64, Newest>>,
     last: AtomicU64,
+    retry: Duration,
 }
 
 impl Views {
     pub fn new(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client) -> Arc<Self> {
-        Arc::new(Self { runner, terminals, client, newest: Mutex::default(), last: AtomicU64::new(0) })
+        Self::pacing(runner, terminals, client, Duration::from_secs(3))
+    }
+
+    /// `retry` is how long the end of a client that could not be written
+    /// down waits before it is written again.
+    pub fn pacing(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client, retry: Duration) -> Arc<Self> {
+        Arc::new(Self { runner, terminals, client, newest: Mutex::default(), last: AtomicU64::new(0), retry })
     }
 
     /// Open the task's session in a terminal. A terminal of it whose client
@@ -120,10 +135,7 @@ impl Views {
     /// runner allows it now. `Ok(Err(report))` is the runner's refusal, or a
     /// terminal that could not be made.
     pub async fn open(self: &Arc<Self>, task: i64, app: Option<tauri::AppHandle>) -> Result<Result<Opened, Report>> {
-        let there = |run: i64| async move {
-            let terminal = self.terminals.get_live(&key(run)).await?;
-            Some(self.shown(task, run, terminal))
-        };
+        let there = |run: i64| async move { self.terminals.get_live(&key(run)).await };
         let attach = |run: i64, short: String, cwd| async move {
             let cmd = (self.client)(&short).map_err(anyhow::Error::msg)?;
             let (terminal, made) = self.terminals.ensure_command(&key(run), cmd, Some(cwd), app).await?;
@@ -132,14 +144,22 @@ impl Views {
                 let (views, ending) = (Arc::clone(self), Arc::clone(&terminal));
                 tokio::spawn(async move {
                     ending.wait_dead().await;
-                    if let Err(failed) = views.ended(task, run, &ending).await {
-                        tracing::warn!(task, run, "the end of a view's terminal could not be written down: {failed:#}");
+                    // Written down, or no longer the run's terminal: done.
+                    // Not written: the terminal is kept as the run's, and
+                    // the same is tried again, for as long as it takes:
+                    // after a pause, then after twice that, up to twenty
+                    // times that.
+                    let mut pause = views.retry;
+                    while let Err(failed) = views.ended(task, run, &ending).await {
+                        tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(views.retry * 20);
                     }
                 });
             }
-            Ok(self.shown(task, run, terminal))
+            Ok(terminal)
         };
-        let viewed = self.runner.open_view(task, there, attach).await?;
+        let viewed = self.runner.open_view(task, there, attach, |run, terminal| self.shown(task, run, terminal)).await?;
         Ok(viewed.map(|viewed| {
             let (view, terminal) = viewed.terminal;
             let (snapshot, cols, rows) = terminal.open_view();
@@ -169,38 +189,31 @@ impl Views {
         let Some(run) = self.newest().get(&task).filter(|newest| newest.view == view).map(|newest| newest.run) else {
             return Ok(false);
         };
-        self.runner
-            .close_view(run, || async {
-                let mine = {
-                    let mut newest = self.newest();
-                    let still = newest.get(&task).is_some_and(|newest| newest.view == view);
-                    still.then(|| newest.remove(&task)).flatten()
-                };
-                let Some(mine) = mine else {
-                    return false;
-                };
+        let still_newest = || async { self.newest().get(&task).is_some_and(|newest| newest.view == view) };
+        let end = || async {
+            // Still the newest: the runner holds the task from the asking
+            // above to here, and nothing of the task's views changes without.
+            let mine = self.newest().remove(&task);
+            if let Some(mine) = mine {
                 self.terminals.end_same(&key(mine.run), &mine.terminal).await;
-                true
-            })
-            .await
+            }
+        };
+        self.runner.close_view(run, still_newest, end).await
     }
 
     /// The client of `terminal` is gone. If that terminal is still the
     /// run's, it is taken out, and the view it was shown in is closed. If
     /// another has taken its place, nothing is changed.
     async fn ended(&self, task: i64, run: i64, terminal: &Arc<SessionTerminal>) -> Result<bool> {
-        self.runner
-            .close_view(run, || async {
-                if !self.terminals.end_same(&key(run), terminal).await {
-                    return false;
-                }
-                let mut newest = self.newest();
-                if newest.get(&task).is_some_and(|newest| Arc::ptr_eq(&newest.terminal, terminal)) {
-                    newest.remove(&task);
-                }
-                true
-            })
-            .await
+        let still_the_runs = || async { self.terminals.get_any(&key(run)).await.is_some_and(|there| Arc::ptr_eq(&there, terminal)) };
+        let end = || async {
+            self.terminals.end_same(&key(run), terminal).await;
+            let mut newest = self.newest();
+            if newest.get(&task).is_some_and(|newest| Arc::ptr_eq(&newest.terminal, terminal)) {
+                newest.remove(&task);
+            }
+        };
+        self.runner.close_view(run, still_the_runs, end).await
     }
 }
 
@@ -217,7 +230,6 @@ mod tests {
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     const SESSION: &str = "2db186c2-7d3d-43d9-9ecd-d75125f27323";
 
@@ -279,6 +291,8 @@ mod tests {
         follow_ups: FollowUps,
         terminals: Arc<TerminalRegistry>,
         views: Arc<Views>,
+        /// What the stand-in client runs.
+        script: Arc<Mutex<&'static str>>,
     }
 
     impl World {
@@ -311,13 +325,17 @@ mod tests {
             let follow_ups = FollowUps::new(db.clone());
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let terminals = Arc::new(TerminalRegistry::new());
-            let client: Client = Arc::new(move |short: &str| {
-                let mut cmd = CommandBuilder::new("/bin/sh");
-                cmd.args(["-c", script, "client", short]);
-                Ok(cmd)
+            let script = Arc::new(Mutex::new(script));
+            let client: Client = Arc::new({
+                let script = script.clone();
+                move |short: &str| {
+                    let mut cmd = CommandBuilder::new("/bin/sh");
+                    cmd.args(["-c", *script.lock().unwrap(), "client", short]);
+                    Ok(cmd)
+                }
             });
-            let views = Views::new(runner.clone(), terminals.clone(), client);
-            Self { dir, db, list, runner, follow_ups, terminals, views }
+            let views = Views::pacing(runner.clone(), terminals.clone(), client, Duration::from_millis(50));
+            Self { dir, db, list, runner, follow_ups, terminals, views, script }
         }
 
         fn checkout(&self) -> PathBuf {
@@ -530,6 +548,84 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!new.is_dead(), "the old terminal's end took the new one");
         assert!(w.terminals.get_live(&key(1)).await.is_some_and(|there| Arc::ptr_eq(&there, &new)));
+        assert_eq!(w.attached().await, 1, "the old terminal's end closed the newer view");
+        assert!(w.views.close(1, second.view).await.unwrap());
+    }
+
+    /// What makes a write of whether a run is open in a view fail: every such write, or only the taking off.
+    const NO_VIEW_WRITTEN: &str = "CREATE TRIGGER no_view BEFORE UPDATE OF attached ON runs BEGIN SELECT RAISE(ABORT, 'whether it is open in a view could not be written'); END";
+    const NO_END_WRITTEN: &str = "CREATE TRIGGER no_view BEFORE UPDATE OF attached ON runs WHEN NEW.attached = 0 BEGIN SELECT RAISE(ABORT, 'the end of the view could not be written'); END";
+
+    /// Finding f5106cb6. A terminal is shown again, and that could not be
+    /// written down. The view that was open before is still the task's
+    /// newest: its close is still the one that closes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_that_could_not_be_shown_again_leaves_the_older_view_the_one_to_close() {
+        let w = World::new("sleep 30").await;
+        w.shows(true);
+        let first = w.open().await;
+        let term = w.terminals.get_live(&key(1)).await.unwrap();
+        sqlx::query(NO_VIEW_WRITTEN).execute(w.db.pool()).await.unwrap();
+        assert!(w.views.open(1, None).await.is_err(), "a view that could not be written down was opened");
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        assert!(w.views.close(1, first.view).await.unwrap(), "the view that was open could no longer be closed");
+        eventually!(term.is_dead(), "the terminal was not ended");
+        assert_eq!(w.attached().await, 0);
+    }
+
+    /// Finding f5106cb6. A view's close could not be written down. Nothing
+    /// of the view is given up: its terminal runs on, it is still the task's
+    /// newest, and the same close, asked for again, closes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_that_could_not_be_written_down_can_be_asked_for_again() {
+        let w = World::new("sleep 30").await;
+        w.shows(true);
+        let opened = w.open().await;
+        let term = w.terminals.get_live(&key(1)).await.unwrap();
+        sqlx::query(NO_VIEW_WRITTEN).execute(w.db.pool()).await.unwrap();
+        assert!(w.views.close(1, opened.view).await.is_err(), "a close that could not be written down was taken as made");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!term.is_dead(), "the terminal of a view whose close could not be written down was ended");
+        assert_eq!(w.attached().await, 1);
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        assert!(w.views.close(1, opened.view).await.unwrap(), "a view whose close had failed could not be closed any more");
+        eventually!(term.is_dead(), "the terminal was not ended");
+        assert_eq!(w.attached().await, 0);
+    }
+
+    /// Finding f5106cb6. A client ends by itself while that cannot be
+    /// written down. Its terminal is kept as the run's, so that the end can
+    /// be written once it can be: without the app being started again, and
+    /// without anybody asking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_a_client_is_written_down_once_it_can_be() {
+        let w = World::new("echo bye").await;
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        w.open().await;
+        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        eventually!(term.is_dead(), "the stand-in client did not end");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(w.attached().await, 1);
+        assert!(w.terminals.get_any(&key(1)).await.is_some_and(|there| Arc::ptr_eq(&there, &term)), "the terminal whose end is not written down yet was given up");
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        eventually!(w.attached().await == 0, "the end of a client was never written down");
+        eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
+
+        // Meanwhile the task is opened again: the old terminal's end is not the newer view's.
+        let w = World::new("sleep 0.2").await;
+        sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        w.open().await;
+        let old = w.terminals.get_any(&key(1)).await.unwrap();
+        eventually!(old.is_dead(), "the stand-in client did not end");
+        *w.script.lock().unwrap() = "sleep 30";
+        let second = w.open().await;
+        let new = w.terminals.get_live(&key(1)).await.expect("no new terminal");
+        assert!(!Arc::ptr_eq(&old, &new));
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!new.is_dead(), "the old terminal's end took the new one");
         assert_eq!(w.attached().await, 1, "the old terminal's end closed the newer view");
         assert!(w.views.close(1, second.view).await.unwrap());
     }
