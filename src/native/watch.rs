@@ -1,13 +1,14 @@
-//! The watcher: one look at Claude Code's list of sessions, and at each
-//! session's own record, for all runs at once.
+//! The watcher: a look, again and again, at Claude Code's list of sessions
+//! and at each session's own record, for all runs at once.
 //!
 //! What a session is doing is observed here, never decided. A look writes
 //! down what the list shows of every run's session (`runs.sight`, what it
 //! waits for, where it works) and what its record shows (what it last said,
-//! what it asks), and says so once when that has changed. And it settles
-//! each message that has left for a session by that session's record: found
+//! what it asks), and says so once when that has changed. It settles each
+//! message that has left for a session by that session's record: found
 //! there, the message is accepted; not found in time, it is the user's to
-//! decide.
+//! decide. And it finds what there is to ask the runner: to send a waiting
+//! message on, or to look again for the session of a start.
 //!
 //! - **What cannot be read changes nothing.** A list that cannot be read, or
 //!   one that does not say what a session is doing, leaves what was last
@@ -41,6 +42,21 @@
 //!   once, for what the session did while nobody watched; after that, the
 //!   record of a session without a process is left alone until the session
 //!   runs again or a message leaves for it.
+//! - **A look asks nothing of the runner, and waits for nothing it does.**
+//!   What a look finds to do is done beside the looking
+//!   ([`Watcher::act`]), each run on its own. Whether a session is woken,
+//!   and whether a session is a run's, is the runner's to say, by its own
+//!   rules and its own look at the list ([`Runner::pump`],
+//!   [`Runner::look_again`]); the watcher only asks, when things stand
+//!   otherwise than at the last asking, or in time.
+//! - **A session that is not the run's own is written down and left
+//!   alone.** Listed under a run's name with another session's id, it is a
+//!   copy, or the session of a start its user gave up. It goes into
+//!   `copies`, once, and is said. It is never taken as the run's, nothing
+//!   is sent to it, and it is not stopped: the list is everyone's.
+//! - **The looking stops when it is told to, and says when it has.**
+//!   [`Watching::stop`] is `Ok` only when no look and nothing a look set to
+//!   work is left; until then the area's database has to stay open.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2179,6 +2195,14 @@ mod tests {
             said.push(change);
         }
         assert!(said.contains(&of(1, What::Wake("woke"))), "{said:?}");
+    }
+
+    #[test]
+    fn the_doubt_outlasts_the_turn_end_hook() {
+        // The hook's own word that it never printed a message sends that
+        // message back. It has to come before the watcher calls the message
+        // uncertain, and the hook may take this long to say it.
+        assert!(Pace::default().doubt > Duration::from_secs(crate::native::hook::HOOK_TIMEOUT_SECS));
     }
 
     #[tokio::test]
