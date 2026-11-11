@@ -642,7 +642,15 @@ impl TerminalRegistry {
     /// is none or it has exited: see [`SessionTerminal::spawn_command`].
     /// Returns the terminal, and whether it was made by this call (`cmd` is
     /// not run when a live one is there).
+    ///
+    /// A `key` that could be a session's id is refused, and nothing is
+    /// made: sessions' shells and these terminals are kept in one map, and
+    /// under a shared key each would be handed out, replaced and ended as
+    /// the other.
     pub async fn ensure_command(&self, key: &str, cmd: CommandBuilder, cwd: Option<PathBuf>, app: Option<tauri::AppHandle>) -> Result<(Arc<SessionTerminal>, bool)> {
+        if could_be_a_session_id(key) {
+            return Err(anyhow!("`{key}` could be a session's id; a terminal that is no session's shell is not kept under it"));
+        }
         let mut map = self.terminals.lock().await;
         if let Some(live) = map.get(key).filter(|t| !t.is_dead()) {
             return Ok((Arc::clone(live), false));
@@ -676,6 +684,24 @@ impl TerminalRegistry {
             t.kill();
         }
     }
+
+    /// A session's shell under `session_id` that runs `cmd` in place of the
+    /// user's login shell: what [`Self::ensure`] makes, kept hermetic.
+    #[cfg(test)]
+    pub(crate) async fn put_shell_for_tests(&self, session_id: &str, cmd: CommandBuilder) -> Arc<SessionTerminal> {
+        let term = SessionTerminal::spawn(session_id, cmd, None, None).expect("pty spawn");
+        self.terminals.lock().await.insert(session_id.to_string(), Arc::clone(&term));
+        term
+    }
+}
+
+/// Whether `key` could be a session's id: one is made of letters, digits,
+/// `-` and `_` and nothing else (`tauri_cmd::sessions::create_session_record`).
+/// A terminal that is no session's shell is kept under a key that could not
+/// be one, so that neither is ever handed out, replaced or ended as the
+/// other.
+fn could_be_a_session_id(key: &str) -> bool {
+    key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,11 +1106,11 @@ mod tests {
         let says_it = "echo \"id=[${BOT_HQ_SESSION_ID-none}]\"";
         let mut inherits = sh(says_it);
         inherits.env("BOT_HQ_SESSION_ID", "s-inherited");
-        let keyed = SessionTerminal::spawn_command("native-run-7", inherits, None, None).expect("pty spawn");
+        let keyed = SessionTerminal::spawn_command("native:run:7", inherits, None, None).expect("pty spawn");
         assert!(wait_for(&keyed, |t| t.is_dead(), 5_000).await);
         let said = String::from_utf8_lossy(&keyed.open_view().0).into_owned();
         assert!(said.contains("id=[none]"), "{said}");
-        assert_eq!(keyed.session_id, "native-run-7", "the key is what its output is sent under");
+        assert_eq!(keyed.session_id, "native:run:7", "the key is what its output is sent under");
 
         let shell = spawn_shell(says_it);
         assert!(wait_for(&shell, |t| t.is_dead(), 5_000).await);
@@ -1096,13 +1122,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_terminal_is_kept_while_it_lives_and_replaced_once_it_has_exited() {
         let reg = TerminalRegistry::new();
-        let (first, made) = reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        let (first, made) = reg.ensure_command("native:run:1", sh(script::STAY_ALIVE), None, None).await.unwrap();
         assert!(made);
         // Asked for again while it lives: the same terminal, and the command given now is not run.
-        let (again, made) = reg.ensure_command("native-run-1", sh(script::EXIT_OK), None, None).await.unwrap();
+        let (again, made) = reg.ensure_command("native:run:1", sh(script::EXIT_OK), None, None).await.unwrap();
         assert!(!made && Arc::ptr_eq(&first, &again));
         // Input and resize find it by its key, as they find a session's.
-        assert!(reg.get_live("native-run-1").await.is_some_and(|live| Arc::ptr_eq(&live, &first)));
+        assert!(reg.get_live("native:run:1").await.is_some_and(|live| Arc::ptr_eq(&live, &first)));
 
         // Its end can be waited for.
         let waiting = tokio::spawn({
@@ -1118,9 +1144,49 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), first.wait_dead()).await.expect("a dead terminal was waited for");
 
         // Exited: the next asking makes a new one.
-        let (next, made) = reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        let (next, made) = reg.ensure_command("native:run:1", sh(script::STAY_ALIVE), None, None).await.unwrap();
         assert!(made && !Arc::ptr_eq(&first, &next));
-        reg.kill_and_remove("native-run-1").await;
+        reg.kill_and_remove("native:run:1").await;
         assert!(wait_for(&next, |t| t.is_dead(), 5_000).await);
+    }
+
+    /// A terminal that is no session's shell is never kept under a key a
+    /// session could have as its id: asked for under one, nothing is made,
+    /// and a session's shell that is there, running or exited, is left as it
+    /// is. Under `native-run-1` a task's view and the session of that name
+    /// would have been handed each other's terminal.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_terminal_is_refused_a_key_a_session_could_have() {
+        let reg = TerminalRegistry::new();
+        for key in ["native-run-1", "s-0a3813c2", "Session_7", ""] {
+            let refused = reg.ensure_command(key, sh(script::STAY_ALIVE), None, None).await;
+            assert!(refused.is_err(), "{key:?} was taken");
+            assert!(reg.get_any(key).await.is_none(), "something was started under {key:?}");
+        }
+        // A session's shell under that id is not handed out, and not replaced once it has exited.
+        let shell = reg.put_shell_for_tests("native-run-1", sh(script::STAY_ALIVE)).await;
+        assert!(reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.is_err());
+        assert!(reg.get_live("native-run-1").await.is_some_and(|there| Arc::ptr_eq(&there, &shell)));
+        shell.kill();
+        assert!(wait_for(&shell, |t| t.is_dead(), 5_000).await);
+        assert!(reg.ensure_command("native-run-1", sh(script::STAY_ALIVE), None, None).await.is_err());
+        assert!(reg.get_any("native-run-1").await.is_some_and(|there| Arc::ptr_eq(&there, &shell)), "the shell that had exited was replaced");
+        // A key no session can have is taken.
+        let (view, made) = reg.ensure_command("native:run:1", sh(script::STAY_ALIVE), None, None).await.unwrap();
+        assert!(made);
+        reg.kill_and_remove("native:run:1").await;
+        assert!(wait_for(&view, |t| t.is_dead(), 5_000).await);
+    }
+
+    /// Command terminals stay out of the alphabet of session ids. If that
+    /// alphabet is ever widened, this fails, and the keys of command
+    /// terminals have to be looked at again.
+    #[test]
+    fn the_alphabet_of_session_ids_is_the_one_command_keys_stay_out_of() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tauri_cmd/sessions.rs")).unwrap();
+        assert!(source.contains("!id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')"), "the rule for a session's id has changed");
+        assert!(could_be_a_session_id("native-run-1") && could_be_a_session_id("s-0a3813c2"));
+        assert!(!could_be_a_session_id("native:run:1"));
     }
 }
