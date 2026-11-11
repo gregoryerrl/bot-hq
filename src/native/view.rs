@@ -16,10 +16,17 @@
 //! after the task was opened again, never takes the terminal from under the
 //! view that is open now.
 //!
-//! **A client that ends by itself closes its view.** Leaving the client ends
-//! its process; the terminal's end is waited for, and the run is then no
-//! longer open in a view. The end of a terminal that has been replaced
-//! meanwhile changes nothing.
+//! **A view is closed by its client's own key for leaving** ([`LEAVE_KEY`]),
+//! written to its terminal like a key that is typed. A client that leaves
+//! on it has ended by itself, and that is the one end that settles its
+//! opening: see the runner's words on an opening. A client that does not
+//! leave in time is told to end, which leaves its opening not known. One
+//! that has still not ended is not written down as ended: its view stays
+//! open, and its end is written down when it comes.
+//!
+//! **A client that ends by itself closes its view.** The terminal's end is
+//! waited for, and written down with how the client ended. The end of a
+//! terminal that has been replaced meanwhile changes nothing.
 //!
 //! **The client gets the environment every other `claude` command of the
 //! area gets, and nothing else of the app's** ([`real_client`]).
@@ -31,26 +38,29 @@
 //! one.
 //!
 //! **What is written down comes first.** A view is made known as the task's
-//! newest only once the runner has written it down, and it is ended only
-//! once its end is written down. If the writing fails, the view is as it
-//! was: its number still closes it, its terminal is still the run's. The
-//! end of a client that could not be written down is tried again, by
-//! itself, until it is written or another terminal has taken its place.
+//! newest only once the runner has written it down. And a view is given up
+//! only once its end is written down: its client has ended by then, but its
+//! terminal stays the run's, with how the client ended, and its number
+//! still closes it. The end of a client that could not be written down is
+//! written again, by itself, until it is written or another terminal has
+//! taken its place; and the next opening of the task writes it first.
 //!
-//! **Before the area's database is closed, [`Views::shut_down`]** ends the
-//! clients and waits until nothing is being written for a view any more.
+//! **Before the area's database is closed, [`Views::shut_down`]** sees every
+//! client out, as a close does, and waits until nothing is being written
+//! for a view any more.
 //!
-//! On Windows a terminal never reports its client's end (`core::terminal`),
-//! so a client that ends by itself leaves its view open there until it is
-//! closed.
+//! On Windows a terminal never reports its client's end (`core::terminal`).
+//! A client that ends by itself leaves its view open there until it is
+//! closed, and a close ends its client without waiting for it to leave, so
+//! every opening that is closed there is left not known.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use portable_pty::CommandBuilder;
 
 use crate::core::terminal::{SessionTerminal, TerminalRegistry};
@@ -90,6 +100,29 @@ fn pty_command(program: OsString, args: Vec<OsString>, env: Vec<(OsString, OsStr
     cmd
 }
 
+/// The client's own key for leaving: Ctrl+Z. `claude attach` says of it:
+/// "Ctrl+Z drops back to your shell. The session keeps running either way."
+/// (Claude Code 2.1.322; there the client ended with 0 on it.)
+pub const LEAVE_KEY: u8 = 0x1a;
+
+/// How long the views wait.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// For a client to leave, once its key for leaving is written to it.
+    pub leave: Duration,
+    /// For the end of a client that was told to end.
+    pub end: Duration,
+    /// Before the end of a client that could not be written down is written
+    /// again; then twice that, up to twenty times that.
+    pub retry: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { leave: Duration::from_secs(2), end: Duration::from_secs(2), retry: Duration::from_secs(3) }
+    }
+}
+
 /// Wait for the word that the app is going away. (Nothing of the word is
 /// kept: holding on to it would hold the place it is kept in.)
 async fn told_to_close(closing: &mut tokio::sync::watch::Receiver<bool>) {
@@ -119,9 +152,10 @@ pub struct Opened {
     pub wakes: bool,
 }
 
-/// [`Views::shut_down`]'s wait ran out while the end of a client was still
-/// being written down. That goes on, so the area's database has to stay
-/// open for it; the shutting down is asked for again.
+/// [`Views::shut_down`]'s wait ran out while something was still being
+/// written for a view, or a client was still being seen out. That goes on,
+/// so the area's database has to stay open for it; the shutting down is
+/// asked for again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StillEnding;
 
@@ -131,24 +165,31 @@ pub struct Views {
     client: Client,
     newest: Mutex<HashMap<i64, Newest>>,
     last: AtomicU64,
-    retry: Duration,
+    pace: Pace,
     /// `true` once the app is going away: see [`Views::shut_down`].
     closing: tokio::sync::watch::Sender<bool>,
-    /// Held, shared, by whoever waits for a client's end, until that end is
-    /// written down or given over to the next start of the app.
+    /// Held, shared, by whatever may write for a view, for as long as it
+    /// may: see [`Views::counted`].
     waiting: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Views {
     pub fn new(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client) -> Arc<Self> {
-        Self::pacing(runner, terminals, client, Duration::from_secs(3))
+        Self::pacing(runner, terminals, client, Pace::default())
     }
 
-    /// `retry` is how long the end of a client that could not be written
-    /// down waits before it is written again.
-    pub fn pacing(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client, retry: Duration) -> Arc<Self> {
+    pub fn pacing(runner: Arc<Runner>, terminals: Arc<TerminalRegistry>, client: Client, pace: Pace) -> Arc<Self> {
         let (closing, _) = tokio::sync::watch::channel(false);
-        Arc::new(Self { runner, terminals, client, newest: Mutex::default(), last: AtomicU64::new(0), retry, closing, waiting: Arc::default() })
+        Arc::new(Self {
+            runner,
+            terminals,
+            client,
+            newest: Mutex::default(),
+            last: AtomicU64::new(0),
+            pace,
+            closing,
+            waiting: Arc::default(),
+        })
     }
 
     /// Open the task's session in a terminal. A terminal of it whose client
@@ -163,6 +204,15 @@ impl Views {
         let Some(for_the_client) = self.counted() else {
             anyhow::bail!("the app is closing; no view is opened");
         };
+        // The task's last client may have ended with that not written down
+        // yet: whoever waits for its end is on the way, or waits to try
+        // again. It is written now. The runner starts no second client
+        // while an earlier opening is under way on record, and this one is
+        // in fact over.
+        let over = self.newest().get(&task).filter(|newest| newest.terminal.is_dead()).map(|newest| (newest.run, Arc::clone(&newest.terminal)));
+        if let Some((run, terminal)) = over {
+            self.ended(task, run, &terminal).await.context("the end of the task's last view is not written down yet, and could not be written now; no view is opened")?;
+        }
         let there = |run: i64| async move { self.terminals.get_live(&key(run)).await };
         let attach = |run: i64, short: String, cwd| async move {
             let cmd = (self.client)(&short).map_err(anyhow::Error::msg)?;
@@ -181,7 +231,7 @@ impl Views {
         }))
     }
 
-    /// To be held by whatever writes for a view, for as long as it may:
+    /// To be held by whatever may write for a view, for as long as it may:
     /// [`Self::shut_down`] waits until nobody holds one. `None` once the
     /// shutting down has begun.
     fn counted(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -191,44 +241,85 @@ impl Views {
         Arc::clone(&self.waiting).try_read_owned().ok()
     }
 
+    /// Make sure the client of `terminal` has ended, and say how: `true`
+    /// when it left by itself ([`SessionTerminal::exited_cleanly`]), `None`
+    /// when it has not ended.
+    ///
+    /// One that still runs is given its own key for leaving, and
+    /// [`Pace::leave`] to leave on it. If it has not left by then it is told
+    /// to end, which it may not do at once, or at all: [`Pace::end`] is
+    /// waited for that. Whatever it does after it was told to end, it did
+    /// not leave by itself.
+    ///
+    /// (A program that does not read its keys itself never sees the key:
+    /// the terminal takes Ctrl+Z for its own, and stops nothing with it
+    /// here, because nobody in such a program's session could continue it.
+    /// Measured on macOS, 2026-11-11.)
+    async fn seen_out(&self, terminal: &SessionTerminal) -> Option<bool> {
+        if !terminal.is_dead() {
+            if !cfg!(unix) {
+                // Its end is never seen here: it is ended on this word.
+                terminal.kill();
+                return Some(false);
+            }
+            if terminal.write_input(&[LEAVE_KEY]).is_ok() {
+                let _ = tokio::time::timeout(self.pace.leave, terminal.wait_dead()).await;
+            }
+            if !terminal.is_dead() {
+                terminal.kill();
+                tokio::time::timeout(self.pace.end, terminal.wait_dead()).await.ok()?;
+            }
+        }
+        Some(terminal.exited_cleanly() == Some(true))
+    }
+
     /// Wait for the end of `terminal`'s client, and write it down
     /// ([`Self::ended`]). Written, or no longer the run's terminal: done.
     /// Not written: the terminal is kept as the run's, and the same is tried
-    /// again, for as long as it takes: after [`Views::pacing`]'s pause, then
-    /// after twice that, up to twenty times that.
+    /// again, for as long as it takes: after [`Pace::retry`], then after
+    /// twice that, up to twenty times that.
     ///
     /// When the app is going away instead ([`Self::shut_down`]), the client
-    /// is ended here and nothing is written for it: the next start of the
-    /// app finds no view open, and an opening still under way not known.
+    /// is seen out here and its end written down, once. What that leaves
+    /// undone (a client that does not end, an end that cannot be written)
+    /// is found by the next start of the app as an opening under way, and
+    /// taken as not known.
     async fn until_ended(self: Arc<Self>, task: i64, run: i64, terminal: Arc<SessionTerminal>, _counted: tokio::sync::OwnedRwLockReadGuard<()>) {
         let mut closing = self.closing.subscribe();
-        tokio::select! {
-            _ = terminal.wait_dead() => {}
-            _ = told_to_close(&mut closing) => {
-                self.terminals.end_same(&key(run), &terminal).await;
+        let going_away = tokio::select! {
+            _ = terminal.wait_dead() => false,
+            _ = told_to_close(&mut closing) => true,
+        };
+        let mut pause = self.pace.retry;
+        let mut last_try = going_away;
+        while let Err(failed) = self.ended(task, run, &terminal).await {
+            if last_try {
+                tracing::warn!(task, run, "the end of a view's terminal could not be written down before the app went away: {failed:#}");
                 return;
             }
-        }
-        let mut pause = self.retry;
-        while let Err(failed) = self.ended(task, run, &terminal).await {
             tracing::warn!(task, run, "the end of a view's terminal could not be written down, and is tried again in {pause:?}: {failed:#}");
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {}
-                _ = told_to_close(&mut closing) => return,
+                _ = told_to_close(&mut closing) => last_try = true,
             }
-            pause = (pause * 2).min(self.retry * 20);
+            pause = (pause * 2).min(self.pace.retry * 20);
         }
     }
 
     /// The app is going away. No view is opened or closed from here on;
-    /// every client the views started is ended (the sessions they showed run
-    /// on); and this waits, at most `wait`, until nothing is being written
-    /// for a view any more: no opening, no close, no client's end. Only
-    /// after `Ok` may the area's database be closed: until then such a
-    /// writing may still be under way.
+    /// every client the views started is seen out as a close sees it out
+    /// (the sessions they showed run on), with its end written down; and
+    /// this waits, at most `wait`, until nothing is being written for a
+    /// view any more: no opening, no close, no client's end. Only after
+    /// `Ok` may the area's database be closed: until then such a writing
+    /// may still be under way. `wait` should be longer than
+    /// [`Pace::leave`] and [`Pace::end`] together.
+    ///
+    /// A client that was told to end, or whose end could not be written,
+    /// leaves its opening not known, here as anywhere.
     pub async fn shut_down(&self, wait: Duration) -> Result<(), StillEnding> {
         self.closing.send_replace(true);
-        // Alone with the lock: nobody waits for a client's end any more.
+        // Alone with the lock: nobody is counted any more.
         match tokio::time::timeout(wait, self.waiting.write()).await {
             Ok(_alone) => Ok(()),
             Err(_) => Err(StillEnding),
@@ -249,19 +340,33 @@ impl Views {
         (view, terminal)
     }
 
-    /// Close the view `view` of the task. `false`, and nothing is changed,
-    /// when that is not the task's newest view any more.
+    /// Close the view `view` of the task: its client is seen out
+    /// ([`Self::seen_out`]), its end is written down, and it is given up.
+    /// `false`, and nothing is changed, when that is not the task's newest
+    /// view any more.
+    ///
+    /// An error when the end could not be written down, or when the client
+    /// has not ended. Either way nothing of the view is given up, and the
+    /// same close can be asked for again: it writes down the end that is on
+    /// record by then, and types nothing into a client that has ended.
     pub async fn close(&self, task: i64, view: u64) -> Result<bool> {
         let Some(_counted) = self.counted() else {
             anyhow::bail!("the app is closing; its views are ended with it");
         };
-        // Only whom to ask is taken from this reading; whether it is still
-        // the newest is asked again once the runner holds the task.
-        let Some(run) = self.newest().get(&task).filter(|newest| newest.view == view).map(|newest| newest.run) else {
+        // Only whom to ask is taken from this reading: the run of the task's
+        // newest view. Whether `view` is that one is asked once the runner
+        // holds the task.
+        let Some(run) = self.newest().get(&task).map(|newest| newest.run) else {
             return Ok(false);
         };
-        let still_newest = || async { self.newest().get(&task).is_some_and(|newest| newest.view == view) };
-        let end = || async {
+        let still_runs = AtomicBool::new(false);
+        let the_end = || async {
+            let terminal = self.newest().get(&task).filter(|newest| newest.view == view).map(|newest| Arc::clone(&newest.terminal))?;
+            let how = self.seen_out(&terminal).await;
+            still_runs.store(how.is_none(), Ordering::Relaxed);
+            how
+        };
+        let give_up = || async {
             // Still the newest: the runner holds the task from the asking
             // above to here, and nothing of the task's views changes without.
             let mine = self.newest().remove(&task);
@@ -269,22 +374,33 @@ impl Views {
                 self.terminals.end_same(&key(mine.run), &mine.terminal).await;
             }
         };
-        self.runner.close_view(run, still_newest, end).await
+        let closed = self.runner.close_view(run, the_end, give_up).await?;
+        anyhow::ensure!(
+            !still_runs.load(Ordering::Relaxed),
+            "the session's client was asked to leave, and then told to end, and has not ended. Its view stays open until it has; its end is then written down by itself"
+        );
+        Ok(closed)
     }
 
-    /// The client of `terminal` is gone. If that terminal is still the
-    /// run's, it is taken out, and the view it was shown in is closed. If
-    /// another has taken its place, nothing is changed.
+    /// The client of `terminal` has ended, or is to be seen out now. If that
+    /// terminal is still the run's, its end is written down, and it is given
+    /// up with the view it was shown in. If another has taken its place,
+    /// nothing is changed; nor when its client has not ended.
     async fn ended(&self, task: i64, run: i64, terminal: &Arc<SessionTerminal>) -> Result<bool> {
-        let still_the_runs = || async { self.terminals.get_any(&key(run)).await.is_some_and(|there| Arc::ptr_eq(&there, terminal)) };
-        let end = || async {
+        let the_end = || async {
+            if !self.terminals.get_any(&key(run)).await.is_some_and(|there| Arc::ptr_eq(&there, terminal)) {
+                return None;
+            }
+            self.seen_out(terminal).await
+        };
+        let give_up = || async {
             self.terminals.end_same(&key(run), terminal).await;
             let mut newest = self.newest();
             if newest.get(&task).is_some_and(|newest| Arc::ptr_eq(&newest.terminal, terminal)) {
                 newest.remove(&task);
             }
         };
-        self.runner.close_view(run, still_the_runs, end).await
+        self.runner.close_view(run, the_end, give_up).await
     }
 }
 
@@ -303,6 +419,18 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const SESSION: &str = "2db186c2-7d3d-43d9-9ecd-d75125f27323";
+
+    /// A stand-in client that reads its keys itself, as a program that draws
+    /// the whole screen does. It leaves with 0 on the key for leaving, and
+    /// with 9 on any other key. It says `ready` once it reads its keys.
+    const LEAVES: &str = "stty -isig -icanon -echo min 1 time 0; echo ready; key=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); [ \"$key\" = 1a ] && exit 0; exit 9";
+
+    /// How the tests wait: not long for a client to leave (most stand-ins
+    /// never do), long for the end of one that was told to end (it comes at
+    /// once), and soon again for an end that could not be written down.
+    const PACE: Pace = Pace { leave: Duration::from_millis(150), end: Duration::from_secs(5), retry: Duration::from_millis(50) };
+    /// For a stand-in that leaves on its key: as long as that takes.
+    const PATIENT: Pace = Pace { leave: Duration::from_secs(5), ..PACE };
 
     /// A stand-in for `claude` that has only a list.
     #[derive(Default)]
@@ -368,6 +496,10 @@ mod tests {
 
     impl World {
         async fn new(script: &'static str) -> Self {
+            Self::pacing(script, PACE).await
+        }
+
+        async fn pacing(script: &'static str, pace: Pace) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let checkout = dir.path().join("checkout");
             std::fs::create_dir_all(&checkout).unwrap();
@@ -405,7 +537,7 @@ mod tests {
                     Ok(cmd)
                 }
             });
-            let views = Views::pacing(runner.clone(), terminals.clone(), client, Duration::from_millis(50));
+            let views = Views::pacing(runner.clone(), terminals.clone(), client, pace);
             Self { dir, db, list, runner, follow_ups, terminals, views, script }
         }
 
@@ -444,6 +576,26 @@ mod tests {
         async fn open(&self) -> Opened {
             self.views.open(1, None).await.unwrap().expect("refused")
         }
+
+        /// The run's terminal, whether its client runs or has ended.
+        async fn terminal(&self) -> Arc<SessionTerminal> {
+            self.terminals.get_any(&key(1)).await.expect("the run has no terminal")
+        }
+
+        /// Whether `term` is still kept as the run's terminal.
+        async fn keeps(&self, term: &Arc<SessionTerminal>) -> bool {
+            self.terminals.get_any(&key(1)).await.is_some_and(|there| Arc::ptr_eq(&there, term))
+        }
+
+        /// What is on record of run 1's view: whether it is open, and its openings.
+        async fn record(&self) -> (i64, Vec<String>) {
+            (self.attached().await, self.ops().await)
+        }
+    }
+
+    /// What is on record, as [`World::record`] gives it.
+    fn on_record(attached: i64, ops: &[&str]) -> (i64, Vec<String>) {
+        (attached, ops.iter().map(|op| op.to_string()).collect())
     }
 
     /// What a terminal has printed so far.
@@ -575,25 +727,23 @@ mod tests {
         eventually!(later.is_dead(), "the terminal was not ended");
     }
 
+    /// A client that ends by itself closes its view, and how it ended is
+    /// what settles its opening, whatever the list shows of the session
+    /// (finding 21189fae): one that left without an error has attached and
+    /// left; what became of the opening of one that ended with an error is
+    /// not known.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_ends_by_itself_closes_its_view() {
-        // Beside a session that is alive.
-        let w = World::new("echo bye").await;
-        w.shows(true);
-        let opened = w.open().await;
-        eventually!(w.attached().await == 0, "the run stayed open in a view after its client had ended");
-        eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
-        assert!(!w.views.close(1, opened.view).await.unwrap(), "a view that had ended was closed a second time");
-        // Its opening is settled where the view ends: the list shows the session running.
-        assert_eq!(w.ops().await, ["attach succeeded"]);
-
-        // An opening that was to wake the session: its client ends, and the list never showed
-        // the session running. What became of that opening is then not known.
-        let w = World::new("echo bye").await;
-        w.shows(false);
-        assert!(w.open().await.wakes);
-        eventually!(w.attached().await == 0, "the run stayed open in a view after its client had ended");
-        eventually!(w.ops().await == ["attach unknown"], "{:?}", w.ops().await);
+        for (alive, script, settled) in [(true, "echo bye", "attach succeeded"), (false, "echo bye", "attach succeeded"), (true, "exit 3", "attach unknown"), (false, "exit 3", "attach unknown")] {
+            let w = World::new(script).await;
+            w.shows(alive);
+            let opened = w.open().await;
+            assert_eq!(opened.wakes, !alive);
+            eventually!(w.attached().await == 0, "{alive} `{script}`: the run stayed open in a view after its client had ended");
+            eventually!(w.terminals.get_any(&key(1)).await.is_none(), "{alive} `{script}`: the terminal of a client that had ended was kept");
+            assert!(!w.views.close(1, opened.view).await.unwrap(), "a view that had ended was closed a second time");
+            assert_eq!(w.ops().await, [settled], "{alive} `{script}`");
+        }
     }
 
     /// Finding from the design review (EYES-2, check c): the end of a
@@ -601,25 +751,29 @@ mod tests {
     /// it.
     #[tokio::test]
     async fn the_end_of_an_old_terminal_leaves_a_newer_view_as_it_is() {
-        let w = World::new("sleep 30").await;
+        let w = World::new("sleep 0.2").await;
         w.shows(true);
         let first = w.open().await;
-        let old = w.terminals.get_live(&key(1)).await.unwrap();
-        // The client dies. Nothing here lets go of the thread until the task is opened again,
-        // so whoever waits for that end has not acted on it when the opening takes the task.
-        old.kill();
+        let old = w.terminal().await;
+        // The client leaves. Nothing here lets go of the thread until the task is opened again,
+        // so whoever waits for that end has not acted on it when the opening is asked for.
         while !old.is_dead() {
             std::thread::sleep(Duration::from_millis(5));
         }
+        *w.script.lock().unwrap() = "sleep 30";
         let second = w.open().await;
         assert_eq!(second.view, first.view + 1);
         let new = w.terminals.get_live(&key(1)).await.expect("no new terminal");
         assert!(!Arc::ptr_eq(&old, &new), "a terminal whose client had ended was shown again");
-        // Now the old terminal's end is acted on. It is not the run's terminal any more.
+        assert_eq!(w.record().await, on_record(1, &["attach succeeded", "attach running"]));
+        // Whoever waited for the old terminal's end comes to write it down as well, now or (when
+        // the writing had failed) after a pause. It is not the run's terminal any more: nothing
+        // is changed.
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!w.views.ended(1, 1, &old).await.unwrap(), "the end of a terminal that is not the run's any more was written down");
         assert!(!new.is_dead(), "the old terminal's end took the new one");
-        assert!(w.terminals.get_live(&key(1)).await.is_some_and(|there| Arc::ptr_eq(&there, &new)));
-        assert_eq!(w.attached().await, 1, "the old terminal's end closed the newer view");
+        assert!(w.keeps(&new).await);
+        assert_eq!(w.record().await, on_record(1, &["attach succeeded", "attach running"]), "the old terminal's end closed the newer view");
         assert!(w.views.close(1, second.view).await.unwrap());
     }
 
@@ -644,24 +798,34 @@ mod tests {
         assert_eq!(w.attached().await, 0);
     }
 
-    /// Finding f5106cb6. A view's close could not be written down. Nothing
-    /// of the view is given up: its terminal runs on, it is still the task's
-    /// newest, and the same close, asked for again, closes it.
+    /// Findings f5106cb6 and 21189fae. A view's close could not be written
+    /// down. Its client has ended by then; but nothing of the view is given
+    /// up: its terminal is still the run's, with how its client ended, it is
+    /// still the task's newest, and the same close, asked for again, writes
+    /// that end down and closes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_close_that_could_not_be_written_down_can_be_asked_for_again() {
-        let w = World::new("sleep 30").await;
-        w.shows(true);
-        let opened = w.open().await;
-        let term = w.terminals.get_live(&key(1)).await.unwrap();
-        sqlx::query(NO_VIEW_WRITTEN).execute(w.db.pool()).await.unwrap();
-        assert!(w.views.close(1, opened.view).await.is_err(), "a close that could not be written down was taken as made");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!term.is_dead(), "the terminal of a view whose close could not be written down was ended");
-        assert_eq!(w.attached().await, 1);
-        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
-        assert!(w.views.close(1, opened.view).await.unwrap(), "a view whose close had failed could not be closed any more");
-        eventually!(term.is_dead(), "the terminal was not ended");
-        assert_eq!(w.attached().await, 0);
+        for (script, pace, settled) in [(LEAVES, PATIENT, "attach succeeded"), ("sleep 30", PACE, "attach unknown")] {
+            // Whoever waits for the client's end tries once, and then not again in this test's time:
+            // the close that is asked for again is what writes the end down.
+            let w = World::pacing(script, Pace { retry: Duration::from_secs(3600), ..pace }).await;
+            w.shows(true);
+            let opened = w.open().await;
+            let term = w.terminal().await;
+            if script == LEAVES {
+                eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+            }
+            sqlx::query(NO_VIEW_WRITTEN).execute(w.db.pool()).await.unwrap();
+            assert!(w.views.close(1, opened.view).await.is_err(), "`{script}`: a close that could not be written down was taken as made");
+            assert!(term.is_dead(), "`{script}`: the client was not seen out");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(w.keeps(&term).await, "`{script}`: the terminal of a view whose close could not be written down was given up");
+            assert_eq!(w.record().await, on_record(1, &["attach running"]), "`{script}`");
+            sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
+            assert!(w.views.close(1, opened.view).await.unwrap(), "`{script}`: a view whose close had failed could not be closed any more");
+            assert!(w.terminals.get_any(&key(1)).await.is_none(), "`{script}`: the terminal of a view that was closed was kept");
+            assert_eq!(w.record().await, on_record(0, &[settled]), "`{script}`");
+        }
     }
 
     /// Finding f5106cb6. A client ends by itself while that cannot be
@@ -674,79 +838,185 @@ mod tests {
         sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
         w.shows(true);
         w.open().await;
-        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        let term = w.terminal().await;
         eventually!(term.is_dead(), "the stand-in client did not end");
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(w.attached().await, 1);
-        assert!(w.terminals.get_any(&key(1)).await.is_some_and(|there| Arc::ptr_eq(&there, &term)), "the terminal whose end is not written down yet was given up");
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        assert!(w.keeps(&term).await, "the terminal whose end is not written down yet was given up");
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
         eventually!(w.attached().await == 0, "the end of a client was never written down");
         eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
+        assert_eq!(w.ops().await, ["attach succeeded"]);
+    }
 
-        // Meanwhile the task is opened again: the old terminal's end is not the newer view's.
-        let w = World::new("sleep 0.2").await;
+    /// Finding 21189fae. The task is opened again after its client has
+    /// ended, and before that end is written down. No second client is
+    /// started over an opening that is under way on record: while the end
+    /// cannot be written, nothing is opened. Once it can be, the opening
+    /// writes it down first, by itself, and then starts its client.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opening_first_writes_down_the_end_of_the_tasks_last_client() {
+        // Whoever waits for the client's end tries once, and then not again in this test's time.
+        let w = World::pacing("sleep 0.2", Pace { retry: Duration::from_secs(3600), ..PACE }).await;
         sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
         w.shows(true);
         w.open().await;
-        let old = w.terminals.get_any(&key(1)).await.unwrap();
+        let old = w.terminal().await;
         eventually!(old.is_dead(), "the stand-in client did not end");
+        tokio::time::sleep(Duration::from_millis(300)).await;
         *w.script.lock().unwrap() = "sleep 30";
+        assert!(w.views.open(1, None).await.is_err(), "a view was opened while the end of the task's last client could not be written down");
+        assert!(w.keeps(&old).await, "the terminal whose end is not written down yet was given up");
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
         let second = w.open().await;
         let new = w.terminals.get_live(&key(1)).await.expect("no new terminal");
         assert!(!Arc::ptr_eq(&old, &new));
-        sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(!new.is_dead(), "the old terminal's end took the new one");
-        assert_eq!(w.attached().await, 1, "the old terminal's end closed the newer view");
+        assert_eq!(w.record().await, on_record(1, &["attach succeeded", "attach running"]));
         assert!(w.views.close(1, second.view).await.unwrap());
     }
 
-    /// Advisory 3e003e85. Before the area's database is closed, nobody may be
-    /// about to write down a client's end any more. `shut_down` ends every
-    /// client the views started (the sessions they showed run on), opens no
-    /// view afterwards, and says `Ok` only when no such writing is left.
-    /// For the views it ends itself nothing is written: the next start of
-    /// the app finds no view open.
+    /// Finding 21189fae. A view is closed by its client's own key for
+    /// leaving. A client that leaves on it has ended by itself, which
+    /// settles its opening: the task can be opened again. One that does not
+    /// leave is told to end, and what became of its opening is then not
+    /// known: no second client is started until the user gives that up.
     #[tokio::test(flavor = "multi_thread")]
-    async fn shutting_down_ends_the_clients_and_waits_for_an_end_that_is_being_written_down() {
+    async fn a_view_is_closed_by_its_clients_own_key_for_leaving() {
+        let w = World::pacing(LEAVES, PATIENT).await;
+        w.shows(true);
+        let opened = w.open().await;
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+        assert!(w.views.close(1, opened.view).await.unwrap());
+        assert_eq!(term.exited_cleanly(), Some(true), "the client did not leave on its key: {:?}", printed(&term));
+        assert!(w.terminals.get_any(&key(1)).await.is_none());
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded"]));
+        // Opened again: a new client, and a new opening.
+        let again = w.open().await;
+        assert_eq!(w.record().await, on_record(1, &["attach succeeded", "attach running"]));
+        let second = w.terminal().await;
+        eventually!(printed(&second).contains("ready"), "the second client did not start: {:?}", printed(&second));
+        assert!(w.views.close(1, again.view).await.unwrap());
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded", "attach succeeded"]));
+
+        // This one never reads the key.
         let w = World::new("sleep 30").await;
         w.shows(true);
-        w.open().await;
-        let term = w.terminals.get_live(&key(1)).await.unwrap();
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
-        eventually!(term.is_dead(), "a client was left running");
-        assert!(w.terminals.get_any(&key(1)).await.is_none(), "a terminal was kept");
-        assert_eq!(w.attached().await, 1, "something was written for a view the shutting down ended");
-        assert!(w.views.open(1, None).await.is_err(), "a view was opened by an app that is going away");
+        let opened = w.open().await;
+        let term = w.terminal().await;
+        assert!(w.views.close(1, opened.view).await.unwrap());
+        assert!(term.is_dead(), "a client that did not leave was left running");
+        assert_eq!(term.exited_cleanly(), Some(false));
+        assert!(w.terminals.get_any(&key(1)).await.is_none());
+        assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+        let refused = w.views.open(1, None).await.unwrap().expect_err("a second client was started beside an opening that is not known");
+        assert_eq!(refused.code, "operation_unsettled", "{refused:?}");
+        assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
+    }
 
-        // An end that cannot be written down is tried again and again: the shutting down ends that.
+    /// A client that was told to end has not ended for that. One that still
+    /// runs is not written down as ended: its view stays open, nothing of it
+    /// is given up, and the close says so. Its end is written down when it
+    /// comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_has_not_ended_is_not_written_down_as_ended() {
+        // It minds neither its key for leaving nor being told to end. (It ends by itself in the
+        // end, so that nothing is left of it whatever becomes of this test.)
+        let script = "trap '' HUP; echo $$ > ../pid; echo ready; i=0; while [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done";
+        let w = World::pacing(script, Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) }).await;
+        w.shows(true);
+        let opened = w.open().await;
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+        for _ in 0..2 {
+            let said = w.views.close(1, opened.view).await.expect_err("a client that still runs was taken as ended");
+            assert!(format!("{said:#}").contains("has not ended"), "{said:#}");
+            assert!(!term.is_dead() && w.keeps(&term).await, "the terminal of a client that still runs was given up");
+            assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        }
+        // It is ended from outside, by the id it wrote down itself.
+        let pid: i32 = std::fs::read_to_string(w.dir.path().join("pid")).unwrap().trim().parse().unwrap();
+        assert!(pid > 1);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        eventually!(w.attached().await == 0, "the end of a client that ended at last was not written down");
+        eventually!(w.terminals.get_any(&key(1)).await.is_none(), "the terminal of a client that had ended was kept");
+        assert_eq!(w.ops().await, ["attach unknown"], "a client that was told to end was taken for one that left by itself");
+    }
+
+    /// What [`Views::seen_out`] relies on. Ctrl+Z written to a terminal
+    /// whose program does not read its keys itself is taken by the terminal
+    /// as its own key for stopping the program; and here that stops
+    /// nothing, because nobody in the program's session could continue it.
+    /// So the key that was to make a client leave never leaves one stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_for_leaving_that_the_client_does_not_read_stops_nothing() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "echo ready; read line; echo \"got <$line>\""]);
+        let term = SessionTerminal::spawn_command(&key(1), cmd, None, None).unwrap();
+        eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+        term.write_input(&[LEAVE_KEY]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        term.write_input(b"still here\n").unwrap();
+        eventually!(printed(&term).contains("got <still here>"), "the program was stopped, or was given the key: {:?}", printed(&term));
+        tokio::time::timeout(Duration::from_secs(5), term.wait_dead()).await.expect("the program did not end");
+        assert_eq!(term.exited_cleanly(), Some(true));
+    }
+
+    /// Advisory 3e003e85 and finding 21189fae. Before the area's
+    /// database is closed, nothing may be written for a view any more.
+    /// `shut_down` sees every client out as a close does (the sessions they
+    /// showed run on) and has its end written down; opens and closes no
+    /// view afterwards; and says `Ok` only when no such writing is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_sees_the_clients_out_and_waits_for_what_is_being_written_down() {
+        // A client that leaves on its key: its opening is settled. One that has to be told to end:
+        // what became of its opening is not known.
+        for (script, pace, settled) in [(LEAVES, PATIENT, "attach succeeded"), ("sleep 30", PACE, "attach unknown")] {
+            let w = World::pacing(script, pace).await;
+            w.shows(true);
+            w.open().await;
+            let term = w.terminal().await;
+            if script == LEAVES {
+                eventually!(printed(&term).contains("ready"), "{:?}", printed(&term));
+            }
+            assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(()), "`{script}`");
+            assert!(term.is_dead(), "`{script}`: a client was left running");
+            assert!(w.terminals.get_any(&key(1)).await.is_none(), "`{script}`: a terminal was kept");
+            assert_eq!(w.record().await, on_record(0, &[settled]), "`{script}`");
+            assert!(w.views.open(1, None).await.is_err(), "a view was opened by an app that is going away");
+            assert!(w.views.close(1, 1).await.is_err(), "a view was closed by an app that had shut its views down");
+        }
+
+        // An end that cannot be written down is tried again and again: the shutting down ends that,
+        // after one last try. What it leaves is for the next start of the app.
         let w = World::new("echo bye").await;
         sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
         w.shows(true);
         w.open().await;
-        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        let term = w.terminal().await;
         eventually!(term.is_dead(), "the stand-in client did not end");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
 
-        // An end that is being written down at that moment is waited for. Here it waits for the
-        // list: its opening is still under way, and the look that settles it does not come back.
+        // An end that is being written down at that moment is waited for. Here another writer
+        // holds the database.
         let w = World::new("sleep 0.3").await;
-        w.shows(false);
+        w.shows(true);
         w.open().await;
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *w.list.gate.lock().unwrap() = Some(gate.clone());
-        let term = w.terminals.get_any(&key(1)).await.unwrap();
+        let term = w.terminal().await;
+        let mut held = w.db.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await.unwrap();
         eventually!(term.is_dead(), "the stand-in client did not end");
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down did not wait for an end that was being written down");
-        *w.list.gate.lock().unwrap() = None;
-        gate.add_permits(8);
+        sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+        drop(held);
         assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
-        assert_eq!((w.attached().await, w.ops().await), (0, vec!["attach unknown".to_string()]), "an end that was being written down was cut short");
-        assert!(w.views.close(1, 1).await.is_err(), "a view was closed by an app that had shut its views down");
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded"]), "an end that was being written down was cut short");
 
-        // An opening that is under way is waited for as well. Its client is started, and ended at once.
+        // An opening that is under way is waited for as well. Its client is started, and seen out at once.
         let w = World::new("sleep 30").await;
         w.shows(false);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -760,8 +1030,9 @@ mod tests {
         *w.list.gate.lock().unwrap() = None;
         gate.add_permits(8);
         assert!(opening.await.unwrap().is_ok());
-        assert_eq!(w.views.shut_down(Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(w.views.shut_down(Duration::from_secs(10)).await, Ok(()));
         assert!(w.terminals.get_any(&key(1)).await.is_none(), "the client of an opening that was under way was left running");
+        assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
     }
 
     /// Finding 715d7ff2. `native-run-1` is an id a session may have. Its
