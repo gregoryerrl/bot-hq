@@ -55,11 +55,15 @@
 //! nothing saw the process end: the host is not called ended but lost
 //! ([`Status::Lost`]), and its project stays held.
 //!
-//! **What the end does not reach.** The process is told to end as a tree:
-//! itself and whatever hangs under it at that moment. No signal goes to its
-//! process group. A command of the Driver's shell that has left the tree
-//! (its parent ended) is not looked for, and when Codex ends by itself
-//! nothing under it is looked for at all.
+//! **What the end does not reach, and what it says of that.** The process
+//! is told to end as a tree: itself and whatever hangs under it at that
+//! moment, listed anew each time. No signal goes to its process group. What
+//! is found is told to end, and how many of those were still there when the
+//! process's own end was seen is kept ([`UnderIt`]); when the tree cannot be
+//! listed, only the process itself is told, and that is said instead of
+//! passing for a tree that was ended. A command of the Driver's shell that
+//! has left the tree (its parent ended) is not looked for, and when Codex
+//! ends by itself nothing under it is looked for at all.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -182,12 +186,28 @@ impl std::fmt::Debug for LastWords {
     }
 }
 
+/// What became of what hung under the process when it was told to end.
+/// "Told to end" is what was done; that each of them did end is not seen
+/// by anybody but `still_there`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnderIt {
+    /// What was found under it was told to end as well: how many, and how
+    /// many of those were still there when the process's own end was seen.
+    ToldToEnd { many: usize, still_there: usize },
+    /// What hung under it could not be listed, and why: only the process
+    /// itself was told to end.
+    NotListed(String),
+    /// The process ended by itself: nothing under it was looked for.
+    NotLookedFor,
+}
+
 /// How the process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exit {
     /// In words: its exit code, or the signal that ended it.
     pub how: String,
     pub last_words: Option<LastWords>,
+    pub under_it: UnderIt,
 }
 
 /// What was seen of the process's end.
@@ -231,9 +251,48 @@ struct Child {
     said_last: Arc<Mutex<Vec<u8>>>,
     /// The reading of its error output, until that has been seen to end.
     reading: Option<tokio::task::JoinHandle<()>>,
+    /// What lists the processes under one: `None` when they cannot be listed.
+    list: fn(u32) -> Option<Vec<u32>>,
+    /// What tells processes to end.
+    tell: fn(&[u32]),
+    /// What was found under it each time it was told to end, or why that
+    /// could not be listed. `None`: it was never told to end.
+    told: Option<Result<Vec<u32>, String>>,
     /// A wait for it has failed: it may have been collected behind this
     /// handle's back, and then its id is not its own any more.
     unwatched: bool,
+}
+
+/// The processes under `pid`, deepest first; `None` when they cannot be listed.
+#[cfg(unix)]
+fn under(pid: u32) -> Option<Vec<u32>> {
+    crate::process::descendants_checked(pid)
+}
+
+/// No process tree is walked on this system.
+#[cfg(not(unix))]
+fn under(_pid: u32) -> Option<Vec<u32>> {
+    None
+}
+
+/// Tell each of `pids` to end.
+#[cfg(unix)]
+fn tell_to_end(pids: &[u32]) {
+    crate::process::kill_each(pids);
+}
+
+#[cfg(not(unix))]
+fn tell_to_end(_pids: &[u32]) {}
+
+/// Whether the process `pid` is no more.
+#[cfg(unix)]
+fn is_no_more(pid: u32) -> bool {
+    crate::process::is_gone(pid)
+}
+
+#[cfg(not(unix))]
+fn is_no_more(_pid: u32) -> bool {
+    false
 }
 
 impl Process for Child {
@@ -246,7 +305,24 @@ impl Process for Child {
             return;
         }
         let Some(pid) = self.child.id() else { return };
-        crate::process::kill_process_tree(pid);
+        // What hangs under it is listed anew each time, and what cannot be listed is not
+        // taken for nothing: only the process itself is told to end then, and that is said.
+        match (self.list)(pid) {
+            Some(found) => {
+                (self.tell)(&found);
+                match &mut self.told {
+                    Some(Ok(told)) => {
+                        let new: Vec<u32> = found.into_iter().filter(|pid| !told.contains(pid)).collect();
+                        told.extend(new);
+                    }
+                    told => *told = Some(Ok(found)),
+                }
+            }
+            None if !matches!(self.told, Some(Ok(_))) => {
+                self.told = Some(Err("what hung under it could not be listed, so only the process itself was told to end".to_string()));
+            }
+            None => {}
+        }
         let _ = self.child.start_kill();
     }
 
@@ -275,7 +351,12 @@ impl Process for Child {
             }
             let said = self.said_last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             let said = String::from_utf8_lossy(&said).trim().to_string();
-            End::Seen(Exit { how, last_words: (!said.is_empty()).then_some(LastWords(said)) })
+            let under_it = match self.told.take() {
+                None => UnderIt::NotLookedFor,
+                Some(Err(why)) => UnderIt::NotListed(why),
+                Some(Ok(told)) => UnderIt::ToldToEnd { many: told.len(), still_there: told.iter().filter(|pid| !is_no_more(**pid)).count() },
+            };
+            End::Seen(Exit { how, last_words: (!said.is_empty()).then_some(LastWords(said)), under_it })
         })
     }
 }
@@ -337,7 +418,7 @@ pub fn spawn(launch: &Launch) -> Result<Wires> {
     };
     let said_last = Arc::new(Mutex::new(Vec::new()));
     let reading = tokio::spawn(keep_the_end(errors, Arc::clone(&said_last)));
-    Ok(Wires { process: Box::new(Child { child, said_last, reading: Some(reading), unwatched: false }), reader: Box::new(reader), writer: Box::new(writer) })
+    Ok(Wires { process: Box::new(Child { child, said_last, reading: Some(reading), list: under, tell: tell_to_end, told: None, unwatched: false }), reader: Box::new(reader), writer: Box::new(writer) })
 }
 
 /// One call of a tool, as Codex sent it.
@@ -506,8 +587,9 @@ pub enum Status {
     /// its process has not been seen to end.
     Ending { why: String, held_up: Option<String> },
     /// It has ended, and its process was seen to end: why, how the process
-    /// ended, and what it last wrote to its error output.
-    Ended { why: String, exit: String, last_words: Option<LastWords> },
+    /// ended, what became of what hung under it, and what it last wrote to
+    /// its error output.
+    Ended { why: String, exit: String, under_it: UnderIt, last_words: Option<LastWords> },
     /// The host's own work broke off before its end was seen. Its requests
     /// are ended; whether its process has ended is not known, and the
     /// project stays held until bot-hq is started again.
@@ -838,7 +920,7 @@ async fn own(me: Owner, reading: BoxFuture<'static, Ending>, mut tasks: OwnerTas
     while !tasks.join(Duration::from_secs(1)).await {}
     // The process was seen to end, and nothing of this host is under way: the project is free.
     kept.let_go();
-    me.status.send_replace(Status::Ended { why, exit: exit.how, last_words: exit.last_words });
+    me.status.send_replace(Status::Ended { why, exit: exit.how, under_it: exit.under_it, last_words: exit.last_words });
 }
 
 /// One start of a project's Driver.
@@ -1157,7 +1239,10 @@ mod tests {
                 }
                 let seen = standing.wait_for(|standing| standing.is_some()).await.map(|standing| standing.clone()).ok().flatten();
                 match seen {
-                    Some(Ok(how)) => End::Seen(Exit { how, last_words: None }),
+                    Some(Ok(how)) => {
+                        let under_it = if told { UnderIt::ToldToEnd { many: 0, still_there: 0 } } else { UnderIt::NotLookedFor };
+                        End::Seen(Exit { how, last_words: None, under_it })
+                    }
                     Some(Err(why)) => {
                         ended.send_replace(None);
                         End::Unseen(why)
@@ -1945,6 +2030,8 @@ mod tests {
         process.kill();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("the process was not seen to end"));
         assert!(exit.how.contains("ended from outside"), "{exit:?}");
+        // What hung under it was listed and told to end, and was gone when the process's own end was seen.
+        assert!(matches!(exit.under_it, UnderIt::ToldToEnd { many, still_there: 0 } if many >= 1), "{:?}", exit.under_it);
         let said = exit.last_words.expect("what it last wrote");
         assert!(said.0.ends_with("x last words") && said.0.len() <= LAST_WORDS && said.0.len() > LAST_WORDS - 16, "{} bytes kept", said.0.len());
         assert_eq!(format!("{said:?}"), format!("LastWords({} bytes)", said.0.len()), "what Codex last wrote can be anything: it is not for a log");
@@ -2154,7 +2241,7 @@ mod tests {
         assert!(std::env::var_os("HOME").is_some(), "this test needs a variable of its own to look for");
         let mut wires = spawn(&launch).unwrap();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), wires.process.ended()).await.expect("the process was not seen to end"));
-        assert_eq!(exit.how, "it exited with code 3");
+        assert_eq!((exit.how.as_str(), &exit.under_it), ("it exited with code 3", &UnderIt::NotLookedFor));
         let said = exit.last_words.expect("its last words").0;
         let lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines.last(), Some(&"no such model"), "{said}");
@@ -2235,13 +2322,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             read_late.lock().unwrap().extend_from_slice(b"the reason it went");
         });
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading), unwatched: false };
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading), list: under, tell: tell_to_end, told: None, unwatched: false };
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!((exit.how.as_str(), exit.last_words), ("it exited with code 3", Some(LastWords("the reason it went".to_string()))));
 
         // Its error output never closes: what was read so far is what there is, soon, and the reading is ended.
         let (said_last, reading_over) = (Arc::new(Mutex::new(b"so far".to_vec())), Arc::new(AtomicBool::new(false)));
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(never_ending(&reading_over)), unwatched: false };
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(never_ending(&reading_over)), list: under, tell: tell_to_end, told: None, unwatched: false };
         let asked = std::time::Instant::now();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!(exit.last_words, Some(LastWords("so far".to_string())));
@@ -2250,9 +2337,26 @@ mod tests {
 
         // A process nobody holds: its reading goes with it.
         let reading_over = Arc::new(AtomicBool::new(false));
-        let process = Child { child: gone_at_once(), said_last: Arc::default(), reading: Some(never_ending(&reading_over)), unwatched: false };
+        let process = Child { child: gone_at_once(), said_last: Arc::default(), reading: Some(never_ending(&reading_over)), list: under, tell: tell_to_end, told: None, unwatched: false };
         drop(process);
         until("the reading of a process nobody holds has ended", || reading_over.load(Ordering::SeqCst)).await;
+    }
+
+    /// What hangs under the process cannot be listed: the process itself is
+    /// still told to end, and its end says that what hung under it was not
+    /// found, instead of passing for a whole tree that was ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tree_that_cannot_be_listed_is_said_so_and_the_process_is_still_ended() {
+        fn cannot(_pid: u32) -> Option<Vec<u32>> {
+            None
+        }
+        let child = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).spawn().expect("a shell");
+        let mut process = Child { child, said_last: Arc::default(), reading: None, list: cannot, tell: tell_to_end, told: None, unwatched: false };
+        process.kill();
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
+        assert!(exit.how.contains("ended from outside"), "{exit:?}");
+        assert!(matches!(&exit.under_it, UnderIt::NotListed(why) if why.contains("could not be listed")), "{:?}", exit.under_it);
     }
 
     /// A process that takes longer to end than the host allows for it: the
@@ -2370,6 +2474,28 @@ mod tests {
         assert!(matches!(w.host.shut_down("again", Duration::from_millis(200)).await, ShutDown::Incomplete(_)), "asked again, a host nobody saw out was called over");
     }
 
+    /// What was told to end and is still there when the process's own end
+    /// is seen is counted: "told to end" is not passed off as "ended".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_told_to_end_and_is_still_there_is_counted() {
+        static STAYS: AtomicUsize = AtomicUsize::new(0);
+        fn the_one_that_stays(_pid: u32) -> Option<Vec<u32>> {
+            Some(vec![STAYS.load(Ordering::SeqCst) as u32])
+        }
+        fn tells_nobody(_pids: &[u32]) {}
+        // A process of the test's own, which nothing here tells to end.
+        let mut stays = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).kill_on_drop(true).spawn().expect("a shell");
+        STAYS.store(stays.id().expect("its id") as usize, Ordering::SeqCst);
+        let child = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).spawn().expect("a shell");
+        let mut process = Child { child, said_last: Arc::default(), reading: None, list: the_one_that_stays, tell: tells_nobody, told: None, unwatched: false };
+        process.kill();
+        process.kill();
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
+        assert_eq!(exit.under_it, UnderIt::ToldToEnd { many: 1, still_there: 1 }, "told twice, it is one process; and it is still there");
+        stays.kill().await.expect("the test's own process");
+    }
+
     /// The wait for the real process fails (here: something else has
     /// collected it). That is not taken for its end. And from then on the
     /// process is not signalled by its id: that id may be another
@@ -2377,9 +2503,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_wait_that_fails_is_not_taken_for_the_process_end() {
+        static LISTED: AtomicUsize = AtomicUsize::new(0);
+        fn counting(pid: u32) -> Option<Vec<u32>> {
+            LISTED.fetch_add(1, Ordering::SeqCst);
+            under(pid)
+        }
         let child = crate::process::tokio_command("/bin/sh").args(["-c", "exit 0"]).spawn().expect("a shell");
         let pid = child.id().expect("its id") as i32;
-        let mut process = Child { child, said_last: Arc::default(), reading: None, unwatched: false };
+        let mut process = Child { child, said_last: Arc::default(), reading: None, list: counting, tell: tell_to_end, told: None, unwatched: false };
         // Collected behind the handle's back, once it has gone.
         let mut status = 0;
         let collected = tokio::task::spawn_blocking(move || unsafe { libc::waitpid(pid, &mut status, 0) }).await.unwrap();
@@ -2388,7 +2519,8 @@ mod tests {
             End::Unseen(why) => assert!(why.contains("no longer told to end"), "{why}"),
             End::Seen(exit) => panic!("a wait that failed was taken for the process's end: {exit:?}"),
         }
-        assert!(process.unwatched, "after a wait that failed the process would still be signalled by its id");
         process.kill();
+        drop(process);
+        assert_eq!(LISTED.load(Ordering::SeqCst), 0, "a process whose id may not be its own any more was looked up by that id, to be told to end");
     }
 }
