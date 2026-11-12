@@ -221,7 +221,8 @@ pub struct Wires {
 
 /// How long the reading of the process's error output is waited for once
 /// the process has ended: its last words are usually its reason. (Something
-/// it started can hold that output open; then what was read so far is it.)
+/// it started can hold that output open; then what was read so far is it,
+/// and the reading is ended.)
 const LAST_WORDS_WITHIN: Duration = Duration::from_millis(300);
 
 /// The real process.
@@ -263,10 +264,13 @@ impl Process for Child {
                     return End::Unseen(format!("{unseen}; it is no longer told to end, for its id may be another process's by now"));
                 }
             };
-            // Its last words are usually its reason: the reading of them gets a moment.
-            if let Some(reading) = self.reading.as_mut() {
-                if tokio::time::timeout(LAST_WORDS_WITHIN, reading).await.is_ok() {
-                    self.reading = None;
+            // Its last words are usually its reason: the reading of them gets a moment. Then
+            // it is ended, not left behind: something the process started can hold that
+            // output open for good.
+            if let Some(mut reading) = self.reading.take() {
+                if tokio::time::timeout(LAST_WORDS_WITHIN, &mut reading).await.is_err() {
+                    reading.abort();
+                    let _ = reading.await;
                 }
             }
             let said = self.said_last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
@@ -279,6 +283,9 @@ impl Process for Child {
 impl Drop for Child {
     fn drop(&mut self) {
         self.kill();
+        if let Some(reading) = self.reading.take() {
+            reading.abort();
+        }
     }
 }
 
@@ -2200,10 +2207,26 @@ mod tests {
 
     /// A process's last words are usually its reason, and they can be read
     /// a moment after its end is seen: that moment is waited for. But no
-    /// longer: something it started can hold its error output open.
+    /// longer: something it started can hold its error output open. The
+    /// reading is then ended, not left behind; and so it is when a process
+    /// nobody holds is let go of.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_end_of_a_process_waits_a_moment_for_its_last_words_and_no_longer() {
+        /// Says when the reading it belongs to is no more.
+        struct Over(Arc<AtomicBool>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let never_ending = |over: &Arc<AtomicBool>| {
+            let held = Over(Arc::clone(over));
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            })
+        };
         let gone_at_once = || crate::process::tokio_command("/bin/sh").args(["-c", "exit 3"]).spawn().expect("a shell");
         // What it wrote is read a little after it has gone.
         let said_last = Arc::new(Mutex::new(Vec::new()));
@@ -2216,13 +2239,20 @@ mod tests {
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!((exit.how.as_str(), exit.last_words), ("it exited with code 3", Some(LastWords("the reason it went".to_string()))));
 
-        // Its error output never closes: what was read so far is what there is, soon.
-        let said_last = Arc::new(Mutex::new(b"so far".to_vec()));
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(tokio::spawn(std::future::pending())), unwatched: false };
+        // Its error output never closes: what was read so far is what there is, soon, and the reading is ended.
+        let (said_last, reading_over) = (Arc::new(Mutex::new(b"so far".to_vec())), Arc::new(AtomicBool::new(false)));
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(never_ending(&reading_over)), unwatched: false };
         let asked = std::time::Instant::now();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!(exit.last_words, Some(LastWords("so far".to_string())));
         assert!(asked.elapsed() < Duration::from_secs(2), "the end of a process waited {:?} for its error output", asked.elapsed());
+        assert!(reading_over.load(Ordering::SeqCst), "the reading of its error output was left behind when its time was up");
+
+        // A process nobody holds: its reading goes with it.
+        let reading_over = Arc::new(AtomicBool::new(false));
+        let process = Child { child: gone_at_once(), said_last: Arc::default(), reading: Some(never_ending(&reading_over)), unwatched: false };
+        drop(process);
+        until("the reading of a process nobody holds has ended", || reading_over.load(Ordering::SeqCst)).await;
     }
 
     /// A process that takes longer to end than the host allows for it: the
