@@ -68,6 +68,15 @@ impl RepoReads {
 
     #[cfg(unix)]
     fn open_from(directory: &File, relative: &Path) -> Result<File> {
+        Self::walk(directory, relative)?
+            .map_err(|_| anyhow::anyhow!("helper read refused (missing, inaccessible or symlink): {}", relative.display()))
+    }
+
+    /// The walk under [`Self::open_from`]. The inner error is what the
+    /// system said of the first part that could not be opened: a caller
+    /// that has to tell "no such file" from a refusal reads it there.
+    #[cfg(unix)]
+    fn walk(directory: &File, relative: &Path) -> Result<std::io::Result<File>> {
         use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
         let mut current = directory.try_clone()?;
         let parts: Vec<_> = relative.components().filter_map(|p| if let Component::Normal(n)=p {Some(n)} else {None}).collect();
@@ -78,10 +87,13 @@ impl RepoReads {
             // The parent descriptor pins each directory even if a path is
             // renamed concurrently. No component may be a symlink.
             let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
-            ensure!(fd >= 0, "helper read refused (missing, inaccessible or symlink): {}", relative.display());
+            if fd < 0 {
+                // Read before anything else can change what the system last said.
+                return Ok(Err(std::io::Error::last_os_error()));
+            }
             current = unsafe { File::from_raw_fd(fd) };
         }
-        Ok(current)
+        Ok(Ok(current))
     }
 
     #[cfg(not(unix))]
@@ -151,6 +163,30 @@ impl RepoReads {
         }
         #[cfg(not(unix))]
         anyhow::bail!("descriptor-relative helper reads unavailable")
+    }
+
+    /// The whole of one regular file, as its bytes are: read through the
+    /// same pinned walk as every other read here (no symlink on the way,
+    /// the exclusion asked first), with nothing decoded, cut or left out.
+    /// `None` when there is no such file: a part of the path does not
+    /// exist. A file over `most` bytes is refused: a part of a file is no
+    /// snapshot of it. For a caller that needs one read to stand for both
+    /// what it shows and what it later compares against; the bounded line
+    /// tools above are unchanged.
+    #[cfg(unix)]
+    pub fn snapshot(&self, raw: &str, most: usize) -> Result<Option<Vec<u8>>> {
+        let path = self.relative(raw)?;
+        ensure!(!self.excluded(&path), "that path is a credential-class or hidden file");
+        let file = match Self::walk(&self.directory, &path)? {
+            Ok(file) => file,
+            Err(none) if none.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(refused) => anyhow::bail!("a symlink is on the way, or it cannot be opened ({refused})"),
+        };
+        ensure!(file.metadata()?.is_file(), "it is not a regular file");
+        let mut bytes = Vec::new();
+        file.take(most as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= most, "it is over {most} bytes, and is not read in part");
+        Ok(Some(bytes))
     }
 
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {
@@ -245,6 +281,46 @@ pub fn tool_specs() -> Value {
 #[cfg(all(test,unix))]
 mod tests {
     use super::*;
+    /// A snapshot is the file's own bytes, whole, through the pinned walk:
+    /// line ends and a missing last one as they are, no symlink on the way,
+    /// nothing the exclusion names, no directory, and no part of a file
+    /// that is over the cap.
+    #[test]
+    fn a_snapshot_is_the_whole_file_as_it_is_or_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let raw = b"first\r\nsecond \xc3\xa9\n\nlast, with no line end";
+        std::fs::write(root.join("notes/a.md"), raw).unwrap();
+        std::fs::write(root.join("notes/hidden.md"), "not for agents").unwrap();
+        std::fs::write(t.path().join("outside"), "private").unwrap();
+        std::os::unix::fs::symlink(t.path().join("outside"), root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(t.path(), root.join("way-out")).unwrap();
+        let r = RepoReads::new(&root).unwrap().with_exclusion(std::sync::Arc::new(|p: &Path| p.ends_with("hidden.md")));
+        assert_eq!(r.snapshot("notes/a.md", 1024).unwrap().as_deref(), Some(raw.as_slice()));
+        assert_eq!(r.snapshot("./notes/a.md", raw.len()).unwrap().as_deref(), Some(raw.as_slice()), "a file of exactly the cap is whole");
+        // No such file, also when a folder on the way is not there: said as that, and as nothing else.
+        for none in ["notes/none.md", "nowhere/a.md", "none.md"] {
+            assert_eq!(r.snapshot(none, 1024).unwrap(), None, "{none}");
+        }
+        // A file where a folder is asked for is no missing file.
+        for refused in ["escape", "way-out/outside", "../outside", "notes/hidden.md", "notes", "notes/a.md/deeper"] {
+            assert!(r.snapshot(refused, 1024).is_err(), "{refused}");
+        }
+        let over = r.snapshot("notes/a.md", raw.len() - 1).unwrap_err();
+        assert!(format!("{over:#}").contains("over"), "{over:#}");
+        // Something that is no regular file is no file to read: it is refused, not read as an empty one.
+        let fifo = std::ffi::CString::new(root.join("notes/pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let refused = r.snapshot("notes/pipe", 1024).unwrap_err();
+        assert!(format!("{refused:#}").contains("not a regular file"), "{refused:#}");
+        // What the older tools say of a path that cannot be opened is what they said before.
+        for (path, said) in [("notes/none.md", "helper read refused (missing, inaccessible or symlink): notes/none.md"), ("escape", "helper read refused (missing, inaccessible or symlink): escape")] {
+            let refusal = r.call("repo_read", &json!({"path": path})).unwrap_err();
+            assert_eq!(refusal.to_string(), said);
+        }
+    }
+
     #[test]
     fn read_list_and_search_stay_inside_pinned_repository() {
         let t=tempfile::tempdir().unwrap(); let root=t.path().join("repo"); std::fs::create_dir(&root).unwrap();
