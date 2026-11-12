@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor, act, within } from "@testing-librar
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { resetHideGuards, runHideGuards } from "../lib/hideGuards";
 import { CAPTION_HOLD_MS, captionParts, MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -64,6 +64,7 @@ let track = makeTrack();
 
 beforeEach(() => {
   resetMeetingFormStashes();
+  resetHideGuards();
   mockInvoke.mockReset();
   listeners.clear();
   FakePC.last = null;
@@ -435,56 +436,103 @@ describe("MeetingDialog", () => {
     expect(track.stopped).toBe(true);
   });
 
-  // The window is hidden to the menu bar (the app's opt-in preference): that
-  // is a close of this dialog too. A meeting does not go on, with its
-  // microphone, behind a window that is not there.
-  it("pauses a live meeting, and asks to be closed, when the window is hidden to the menu bar", async () => {
+  // The window is to be hidden to the menu bar (the app's opt-in preference):
+  // the app asks first, and hides the window only when the page's hide guards
+  // have run (`lib/hideGuards.ts`). The dialog's guard is a close of the
+  // dialog: a meeting does not go on, with its microphone, behind a window
+  // that is not there. (Finding 1202ec95.)
+  const shown = (onClose: () => void, open = true) => (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MeetingDialog sessionId="s1" open={open} onClose={onClose} />
+    </QueryClientProvider>
+  );
+
+  it("pauses a live meeting and lets go of its microphone before the window may be hidden", async () => {
     const onClose = vi.fn();
     backend({});
-    render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <MeetingDialog sessionId="s1" open onClose={onClose} />
-      </QueryClientProvider>,
-    );
+    render(shown(onClose));
     await clickStart();
     await screen.findByText("Live · Listening");
     const attempt = callsOf("meeting_start")[0].attempt;
     expect(track.stopped).toBe(false);
-    act(() => listeners.get("menu-bar:hidden")?.({ payload: null }));
-    // Paused by the dialog itself, whatever its owner does with the asking to close.
-    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
-    expect(callsOf("meeting_end")).toHaveLength(0);
+    await act(() => runHideGuards());
+    // By the time the guards are done: the microphone is let go of and the pause is asked for,
+    // whatever the dialog's owner does with the asking to close.
     expect(track.stopped).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt });
+    expect(callsOf("meeting_end")).toHaveLength(0);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  // Its owner hands it a new `onClose` at every render. The subscription does not
-  // follow that: taken down and put up again each time, it could miss the event.
-  it("listens for the window's hiding once, however often it is rendered", async () => {
+  it("holds the window until a microphone that was being asked for has been let go of", async () => {
+    let give!: (s: unknown) => void;
+    const asked = new Promise((res) => {
+      give = res;
+    });
     backend({});
-    vi.mocked(listen).mockClear();
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const shown = (n: number) => (
-      <QueryClientProvider client={client}>
-        <MeetingDialog sessionId="s1" open onClose={() => void n} />
-      </QueryClientProvider>
-    );
-    const { rerender } = render(shown(0));
-    for (const n of [1, 2, 3]) rerender(shown(n));
-    await screen.findByRole("button", { name: "Start meeting" });
-    expect(vi.mocked(listen).mock.calls.filter(([name]) => name === "menu-bar:hidden")).toHaveLength(1);
+    getUserMedia().mockImplementationOnce(() => asked);
+    render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(getUserMedia()).toHaveBeenCalledTimes(1));
+    // The microphone is being asked for, and has not been given yet.
+    let done = false;
+    let run!: Promise<void>;
+    act(() => {
+      run = runHideGuards().then(() => {
+        done = true;
+      });
+    });
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(done).toBe(false);
+    // It is given now, to a meeting that was left: it is let go of at once, and only then are the guards done.
+    const late = makeTrack();
+    await act(async () => {
+      give(stream(late));
+      await run;
+    });
+    expect(done).toBe(true);
+    expect(late.stopped).toBe(true);
   });
 
-  it("asks for nothing when the window is hidden while no meeting dialog is open", async () => {
+  it("asks for no microphone once the window may be hidden, for a meeting that was still being started", async () => {
+    const starts = manualStarts();
+    backend({ start: starts.start });
+    render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(starts.pending).toHaveLength(1));
+    // The start has not answered yet: nothing is being asked of the microphone, so the guards are done at once.
+    await act(() => runHideGuards());
+    // The request was withdrawn at once. It answers now, to a meeting that was left: its
+    // own run is ended, and no microphone is asked for.
+    await act(async () => {
+      starts.pending[0].resolve({ run_id: 2, meeting_no: 2 });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(callsOf("meeting_end").map((call) => call.runId)).toEqual([null, 2]);
+    expect(getUserMedia()).not.toHaveBeenCalled();
+  });
+
+  // Its owner hands it a new `onClose` at every render: the dialog's one guard does not
+  // follow that. One guard while it is there, none once it is gone.
+  it("has one guard while it is mounted, however often it is rendered, and none afterwards", async () => {
     const onClose = vi.fn();
     backend({});
-    render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <MeetingDialog sessionId="s1" open={false} onClose={onClose} />
-      </QueryClientProvider>,
-    );
-    await waitFor(() => expect(listeners.has("menu-bar:hidden")).toBe(true));
-    act(() => listeners.get("menu-bar:hidden")?.({ payload: null }));
+    const { rerender, unmount } = render(shown(() => onClose(0)));
+    for (const n of [1, 2, 3]) rerender(shown(() => onClose(n)));
+    await screen.findByRole("button", { name: "Start meeting" });
+    await act(() => runHideGuards());
+    // Once, and through the close function it was handed last.
+    expect(onClose.mock.calls).toEqual([[3]]);
+    unmount();
+    await act(() => runHideGuards());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for nothing when the window is to be hidden while no meeting dialog is open", async () => {
+    const onClose = vi.fn();
+    backend({});
+    render(shown(onClose, false));
+    await act(() => runHideGuards());
     expect(onClose).not.toHaveBeenCalled();
     expect(callsOf("meeting_pause")).toHaveLength(0);
   });
