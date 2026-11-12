@@ -24,7 +24,10 @@
 //! **Nothing is lost by reading.** Front matter lines this module has no name
 //! for, text before the first section, sections it does not know, line
 //! endings: all are kept as written, and `parse(text).render() == text` for
-//! every file that parses. A change touches only what it names.
+//! every file that parses. A change touches only what it names. A section
+//! that is added is put in at one place, and what stands before it is given
+//! only what it lacks (a line end, a blank line, the closing of a code fence
+//! left open): nothing that is there is taken away.
 //!
 //! **A file that does not parse is never rewritten.** `parse` says why, and
 //! the caller shows that instead of guessing.
@@ -346,8 +349,10 @@ impl TaskFile {
         }
     }
 
-    /// Make what comes before section `at` end with one blank line, so a
-    /// section can be added there. A code fence left open is closed first.
+    /// Make room for a section before section `at`: what comes before it
+    /// is given what it lacks to end with a blank line, after the closing of
+    /// a code fence it left open. Nothing that is there is taken away or
+    /// changed: blanks at a line's end and blank lines stay as they are.
     fn make_room_before(&mut self, at: usize) {
         let eol = self.eol();
         let mut fence = None;
@@ -356,16 +361,28 @@ impl TaskFile {
         let closing = fence.map(|open| open.mark.to_string().repeat(open.len));
 
         let spaced = |piece: &str| {
-            let mut content = piece.trim_end().to_string();
+            let mut content = piece.to_string();
             if let Some(closing) = &closing {
-                content.push_str(eol);
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push_str(eol);
+                }
                 content.push_str(closing);
+                content.push_str(eol);
             }
+            // Nothing there: the line above (a heading, or the front matter's end) gets its blank line.
             if content.is_empty() {
-                eol.to_string()
-            } else {
-                format!("{content}{eol}{eol}")
+                return eol.to_string();
             }
+            if !content.ends_with('\n') {
+                content.push_str(eol);
+            }
+            let ended = content.strip_suffix('\n').unwrap_or(&content);
+            let ended = ended.strip_suffix('\r').unwrap_or(ended);
+            let last_line_is_blank = ended.rsplit('\n').next().unwrap_or_default().trim().is_empty();
+            if !last_line_is_blank {
+                content.push_str(eol);
+            }
+            content
         };
         match at.checked_sub(1) {
             Some(previous) => {
@@ -745,6 +762,62 @@ mod tests {
         let reread = TaskFile::parse(&task.render()).unwrap();
         assert_eq!(reread.section_names(), ["Brief", "Log"]);
         assert_eq!(reread.log(), "- a");
+    }
+
+    /// `after` is `before` with one piece put in at one place: every byte
+    /// `before` had is still there, in its order.
+    fn put_in_at_one_place(before: &str, after: &str) -> bool {
+        let (before, after) = (before.as_bytes(), after.as_bytes());
+        let head = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let tail = before[head..].iter().rev().zip(after[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+        after.len() > before.len() && head + tail == before.len()
+    }
+
+    /// A section that is added moves nothing that is there (EYES-2's
+    /// `61ce0ee5`): the blanks at a line's end, the blank lines and the line
+    /// ends before it stay as they are, and what is added stands in one
+    /// place. What goes before the new heading is only what it needs to
+    /// stand on a line of its own after a blank one, and the closing of a
+    /// code fence that was left open.
+    #[test]
+    fn a_section_that_is_added_moves_nothing_that_is_there() {
+        for before in [
+            // Blanks at the end of a line, and more blank lines than one.
+            "---\ntask: 5\n---\n\n## Brief\n\nb  \n\n\n\n## Log\n\n- a\n",
+            // No blank line before the log.
+            "---\ntask: 5\n---\n\n## Brief\n\nb\n## Log\n\n- a\n",
+            // No log, and blanks at the end of the last line.
+            "---\ntask: 5\n---\n\n## Brief\n\nb\t \n",
+            "---\ntask: 5\n---\n\n## Brief\n\nb   ",
+            // A blank line of blanks only.
+            "---\ntask: 5\n---\n\n## Brief\n\nb\n   \n## Log\n",
+            // The file's own line ends.
+            "---\r\ntask: 5\r\n---\r\n\r\n## Brief\r\n\r\nb \r\n\r\n\r\n## Log\r\n",
+            // A code fence left open, with blank lines after it.
+            "---\ntask: 5\n---\n\n## Brief\n\n```\nopen  \n\n\n## Log\n\n- a\n",
+            // No section at all, and text before any.
+            "---\ntask: 5\n---\nno blank line, then blanks   \n\n\n",
+        ] {
+            let mut task = TaskFile::parse(before).unwrap();
+            task.set_section("Decisions", "- d");
+            let after = task.render();
+            assert!(put_in_at_one_place(before, &after), "something that was there moved:\n{before:?}\n{after:?}");
+            let reread = TaskFile::parse(&after).unwrap();
+            assert_eq!(reread.decisions(), "- d", "{after:?}");
+            assert_eq!(reread.section_names().iter().filter(|name| name.as_str() == "Decisions").count(), 1, "{after:?}");
+            // The new heading stands after a blank line.
+            let at = after.find("## Decisions").unwrap();
+            let above: Vec<&str> = after[..at].lines().collect();
+            assert!(above.last().is_some_and(|line| line.trim().is_empty()), "no blank line above the new section: {after:?}");
+        }
+        // A log that is added, the same.
+        for before in ["---\ntask: 5\n---\n\n## Brief\n\nb  \n\n\n", "---\ntask: 5\n---\n\n## Brief\n\nb \t", "---\ntask: 5\n---\n\n## Brief\n\n```\nopen\n\n"] {
+            let mut task = TaskFile::parse(before).unwrap();
+            task.append_log("T", "you", "first");
+            let after = task.render();
+            assert!(put_in_at_one_place(before, &after), "something that was there moved:\n{before:?}\n{after:?}");
+            assert_eq!(TaskFile::parse(&after).unwrap().log(), "- T · you · first");
+        }
     }
 
     #[test]

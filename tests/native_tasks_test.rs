@@ -893,3 +893,20 @@ async fn a_revision_is_refused_for_a_file_that_holds_a_credentials_shape() {
     f.tasks.log(task, Actor::User, "noted").await.unwrap();
     assert!(!f.on_disk("001-export.md").contains(&token) && f.on_disk("001-export.md").contains("the deploy key is [redacted: "), "{}", f.on_disk("001-export.md"));
 }
+
+/// A revision that names a section the file does not have adds it, and moves
+/// nothing that is there (EYES-2's `61ce0ee5`): the brief it did not name
+/// keeps the blanks at its line's end and its blank lines.
+#[tokio::test]
+async fn a_revision_that_adds_a_missing_section_moves_nothing_that_is_there() {
+    let f = fixture().await;
+    let bare = "---\ntask: 1\ntitle: Fix the export button\n---\n\n## Brief\n\nMake it download a CSV.  \n\n\n\n## Log\n\n- 2026-11-11T10:00Z · you · agreed\n";
+    f.put("001-export.md", bare);
+    f.look().await;
+    let task = f.id(1).await;
+    let (read, text) = f.read_whole(task).await;
+    assert_eq!((read.decisions.as_str(), text.as_str()), ("", bare));
+    let revised = f.tasks.revise(task, &read.path, &text, Revision { brief: None, decisions: Some("- CSV, not XLSX.") }, Actor::Driver).await.unwrap();
+    assert!(matches!(revised, Revised::Saved(_)), "{revised:?}");
+    assert_eq!(f.on_disk("001-export.md"), bare.replace("\n\n\n\n## Log", "\n\n\n\n## Decisions\n\n- CSV, not XLSX.\n\n## Log"), "something that was there moved");
+}
