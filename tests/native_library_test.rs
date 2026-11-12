@@ -429,6 +429,45 @@ async fn the_driver_writes_no_file_it_may_not_read() {
     assert!(f.on_disk("tasks/002-b.md").ends_with("A line of the Driver's."));
 }
 
+/// The project's library by its files' names and what the index says each
+/// is about: this project's rows and no other's, without the files an agent
+/// may not see, and with every recognised credential out of a description.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_librarys_files_are_named_with_what_the_index_says_of_them() {
+    let f = fixture().await;
+    let token = token();
+    f.storage.upsert_project("other", "other", None, None, None).await.unwrap();
+    for (project, path, about) in [
+        (PROJECT, "notes/b.md", "How the export is built"),
+        (PROJECT, "notes/a.md", "Decisions about the CSV"),
+        (PROJECT, "notes/key.md", &format!("Deploys with {token} since March")[..]),
+        (PROJECT, "notes/private.md", "The user's own diary"),
+        (PROJECT, "env/prod.env", "Production settings"),
+        (PROJECT, "notes/.ssh/config", "Hosts"),
+        ("other", "notes/theirs.md", "Another project's plan"),
+        ("_globals", "tasks.md", "Everyone's tasks"),
+    ] {
+        f.storage.upsert_cl_index(project, path, about, None).await.unwrap();
+    }
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "notes/private.md", false).await.unwrap());
+
+    let described = f.library.described(PROJECT).await.unwrap();
+    let listed: Vec<(&str, &str)> = described.iter().map(|file| (file.path.as_str(), file.about.as_str())).collect();
+    assert_eq!(listed[..2], [("notes/a.md", "Decisions about the CSV"), ("notes/b.md", "How the export is built")], "{listed:?}");
+    assert_eq!(listed.len(), 3, "a file that is not this project's, or not for an agent's eyes, is named: {listed:?}");
+    assert!(listed[2].0 == "notes/key.md" && listed[2].1.starts_with("Deploys with [redacted: ") && listed[2].1.ends_with(" since March") && free_of(&token, listed[2].1), "{listed:?}");
+
+    // The rule of the moment: a file the user lets agents see again is named again.
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "notes/private.md", true).await.unwrap());
+    assert_eq!(f.library.described(PROJECT).await.unwrap().len(), 4);
+    // The other project's are its own; the shared part of the library is no project's.
+    let theirs = f.library.described("other").await.unwrap();
+    assert_eq!(theirs.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["notes/theirs.md"]);
+    assert!(f.library.described("_globals").await.is_err() && f.library.described("").await.is_err());
+    assert!(f.library.described("nobody").await.unwrap().is_empty());
+}
+
 /// The counterexample of finding a67b0d9a, and its mirror. Neither writer has
 /// written this file whole before its stale save, so nothing in the library's
 /// history could serve as a base for it.

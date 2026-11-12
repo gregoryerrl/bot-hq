@@ -93,6 +93,16 @@ pub struct Shown {
     pub altered: bool,
 }
 
+/// A file of a project's library by its name, with what the library's index
+/// says it is about: see [`Library::described`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Described {
+    pub path: String,
+    /// The index's description, with everything of a recognised
+    /// credential's shape taken out of the whole of it.
+    pub about: String,
+}
+
 /// One line a search found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
@@ -553,6 +563,29 @@ impl Library {
     /// Not to be kept: it is the rule of this moment.
     pub async fn refuses(&self, project: &str) -> Result<Refuses> {
         Ok(Refuses(self.refusal(project).await?))
+    }
+
+    /// The project's library by its files' names, each with what the index
+    /// says it is about, in the order of their paths: this project's rows
+    /// and no other's, and none that an agent may not see (a credential-class
+    /// path, a file the user hid), by the rule of this moment.
+    ///
+    /// This asks the index, not the folder: a description is what the index
+    /// holds, and no proof that the file is still there or still says so.
+    pub async fn described(&self, project: &str) -> Result<Vec<Described>> {
+        self.root(project).await?;
+        let mut rows = self.bridge.cl_index_search(Some(project), None).await.context("reading the library's index")?;
+        // The index was asked for this project. A row of another is not passed on, whatever it answered.
+        rows.retain(|row| row.project_id == project);
+        let hidden: HashSet<PathBuf> = rows.iter().filter(|row| !row.agent_visible).map(|row| PathBuf::from(&row.file_path)).collect();
+        let refused = cl_exclusion(hidden);
+        let mut files: Vec<Described> = rows
+            .into_iter()
+            .filter(|row| clean_rel(&row.file_path).is_ok_and(|path| !refused(&path)))
+            .map(|row| Described { about: safe(&row.description), path: row.file_path })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
     }
 
     /// The whole text of a library file as it is, or `None` when it does not
