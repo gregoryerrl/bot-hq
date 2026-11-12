@@ -1389,11 +1389,11 @@ impl Runner {
     }
 
     /// Stop the task's session at once, so that its waiting message can be
-    /// delivered now. The user's alone. Not while the task's view is open:
-    /// nothing is stopped then.
+    /// delivered now. The user's alone. Not while the task is on hold or its
+    /// view is open: nothing is stopped then.
     pub async fn deliver_now(&self, task_id: i64, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
-        self.task(task_id).await?;
+        let task = self.task(task_id).await?;
         let op = match self.users_only(task_id, "deliver_now", by).await? {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
@@ -1406,10 +1406,16 @@ impl Runner {
         if waiting == 0 {
             return self.finish(op, Some(run.id), State::Failed, "nothing_waiting", "no message is waiting to be delivered").await;
         }
-        // While the task's view is open no message is sent with a wake. So
-        // this is asked before the session is stopped, not only before it
-        // would be woken: a session that was stopped for a message which
-        // then could not go would be left stopped for nothing.
+        // A task on hold is sent nothing with a wake, and neither is one
+        // whose view is open. So both are asked before the session is
+        // stopped, not only before it would be woken: a session that was
+        // stopped for a message which then could not go would be left
+        // stopped for nothing. And asking for a delivery is not the word
+        // that takes a hold off.
+        if task.hold {
+            let text = "the task is on hold, and nothing is sent to its session meanwhile. Nothing was stopped. Take the hold off first";
+            return self.finish(op, Some(run.id), State::Failed, "held", text).await;
+        }
         if run.attached {
             let text = "the task's session is open in a view, and no message is sent to it with a wake meanwhile. Nothing was stopped. Close the view first, or say it in the view";
             return self.finish(op, Some(run.id), State::Failed, "open_in_a_view", text).await;
@@ -3204,6 +3210,10 @@ mod tests {
         for report in [w.runner.stop(w.task, Actor::User).await.unwrap(), w.runner.remove(w.task, Actor::User, None).await.unwrap()] {
             assert_eq!(word(&report), (State::Failed, "not_the_runs_own"), "{report:?}");
         }
+        // The stop that was asked for holds the task, though it could not be
+        // made; and a "deliver now" of a task on hold is refused for that
+        // alone. The hold is taken off, so that the short id is what refuses.
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
         w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "not_the_runs_own"));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
@@ -5321,6 +5331,26 @@ mod tests {
         assert_eq!(w.fake.calls(), [] as [String; 0], "the session was stopped for a message that could not be delivered");
         // The view's client leaves: now it is delivered.
         w.client_left().await;
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
+    /// The same holds for a task that is on hold: nothing is sent to it by
+    /// itself, so the stop would leave its session stopped and nothing
+    /// delivered. It is refused before anything is stopped, and asking for a
+    /// delivery takes no hold off.
+    #[tokio::test]
+    async fn deliver_now_stops_nothing_while_the_task_is_on_hold() {
+        let w = started().await;
+        w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "held"), "{report:?}");
+        assert_eq!(w.fake.calls(), [] as [String; 0], "the session was stopped for a message that could not be delivered");
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "asking for a delivery took the hold off");
+        assert_eq!(w.states().await, ["queued 0"], "the message no longer waits");
+        // The hold is taken off: now it is delivered.
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"));
     }
 
