@@ -1,4 +1,5 @@
-//! The Driver's tools against the parts the app runs them with: a real
+//! The Driver's tools, and what it is told of bot-hq's records (the digest
+//! and its summary file), against the parts the app runs them with: a real
 //! bridge, storage and library folder (a git repository, as the user's is),
 //! the native area behind its owner, its runner and its database. Only
 //! Claude Code is a stand-in. The tools' own tests cover what they cut and
@@ -20,6 +21,7 @@ use bot_hq::native::checkout::Checkouts;
 use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
 use bot_hq::native::db::NativeDb;
 use bot_hq::native::driver::host::{ToolAnswer, ToolCall, Tools};
+use bot_hq::native::driver::memory::{self, Digest};
 use bot_hq::native::driver::tools::{Area, DriverTools, NAMES};
 use bot_hq::native::handle::Standing;
 use bot_hq::native::library::{Library, BOUNDARIES_FILE};
@@ -909,4 +911,89 @@ async fn once_the_app_is_closing_the_tools_refuse_in_the_areas_words() {
         let why = refused(&w.tools, tool, arguments).await;
         assert!(why.contains("bot-hq is closing"), "{tool}: {why}");
     }
+}
+
+/// One entry of a digest, read as the JSON it is.
+fn entry(digest: &Digest, key: &str) -> Value {
+    let entry = digest.entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("no entry {key}"));
+    assert!(entry.value.len() <= memory::ENTRY_BYTES && !entry.value.contains('<') && !entry.value.contains('\n'), "{key}: {}", entry.value);
+    serde_json::from_str(&entry.value).unwrap_or_else(|unreadable| panic!("{key} is no JSON ({unreadable})"))
+}
+
+/// The digest, made of what the project really holds: its tasks without the
+/// title of one the user hid, its library's files by name with what the
+/// index says of them and none an agent may not see, and the end of the
+/// Driver's summary file, which says of itself whether it is there, hidden
+/// or unreadable. A note of the day is added to that file under bot-hq's
+/// date, as the Driver's, and what the library said of the write is passed
+/// on. With the area closing, the digest is still made and says so.
+#[tokio::test]
+async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not_read() {
+    let w = world().await;
+    let token = token();
+    let open = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let private = a_task(&w, "A private plan", "Not for agents.").await;
+    w.put("notes/decisions.md", "# Decisions\n");
+    w.put("notes/diary.md", "private\n");
+    w.put("env/prod.env", "X=1\n");
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    w.storage.upsert_cl_index(PROJECT, "notes/decisions.md", &format!("What was decided with {token} and why"), None).await.unwrap();
+    for hidden in ["notes/diary.md", "tasks/002-a-private-plan.md"] {
+        assert!(w.storage.set_cl_agent_visibility(PROJECT, hidden, false).await.unwrap());
+    }
+    let at = "2026-11-12T23:00:00.000Z";
+    let made = || memory::digest(PROJECT, &*w.handle, &w.library, Ok(Vec::new()), at, 1);
+
+    let digest = made().await;
+    assert_eq!(digest.entries.iter().map(|entry| entry.key).collect::<Vec<_>>(), memory::KEYS);
+    let project = entry(&digest, "bot_hq_project");
+    assert_eq!((project["state"].as_str(), project["project"].as_str(), project["tasks_in_all"].as_u64(), project["read_at"].as_str()), (Some("read"), Some(PROJECT), Some(2), Some(at)), "{project}");
+    let tasks = entry(&digest, "bot_hq_tasks");
+    assert_eq!(tasks["tasks"], json!([{"task": open, "number": 1, "status": "idea", "title": "Fix the export button"}, {"task": private, "number": 2, "status": "idea", "hidden": true}]), "{tasks}");
+    let files = entry(&digest, "bot_hq_library");
+    let listed = files["files"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "a task's file, a hidden file or a credential file is named: {files}");
+    assert!(listed[0]["path"] == "notes/decisions.md" && listed[0]["about"].as_str().is_some_and(|about| about.starts_with("What was decided with [redacted: ") && free_of(&token, about)), "{files}");
+    assert!(entry(&digest, "bot_hq_summary")["state"].as_str().is_some_and(|state| state.starts_with("none: there is no such file")));
+    assert!(entry(&digest, "bot_hq_turns")["state"].as_str().is_some_and(|state| state.starts_with("none: ")));
+
+    // A note of the day, twice: each call adds a section under the date it is given.
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+    let said = memory::write_daily_summary(&w.library, PROJECT, day, "  Planned two tasks.\n").await.unwrap();
+    assert!(said.contains("driver/summary.md") && w.history()[0].contains("native-driver"), "{said} / {:?}", w.history());
+    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.");
+    memory::write_daily_summary(&w.library, PROJECT, day.succ_opt().unwrap(), "One shipped.").await.unwrap();
+    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.\n\n## 2026-11-13 (UTC, bot-hq's clock)\n\nOne shipped.");
+    assert!(memory::write_daily_summary(&w.library, PROJECT, day, "  \n").await.is_err(), "a note of nothing was written");
+    let summary = entry(&made().await, "bot_hq_summary");
+    assert!(summary["state"] == "read" && summary["text"].as_str().is_some_and(|text| text.starts_with("## 2026-11-12") && text.ends_with("One shipped.")), "{summary}");
+
+    // Hidden by the user: withheld, and said so. Replaced by a link: unreadable, and said so.
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "driver/summary.md", false).await.unwrap());
+    let summary = entry(&made().await, "bot_hq_summary");
+    assert!(summary["state"].as_str().is_some_and(|state| state.starts_with("withheld: ")) && summary.get("text").is_none(), "{summary}");
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "driver/summary.md", true).await.unwrap());
+    fs::remove_file(w.root(PROJECT).join("driver/summary.md")).unwrap();
+    std::os::unix::fs::symlink(w.root(PROJECT).join("notes/decisions.md"), w.root(PROJECT).join("driver/summary.md")).unwrap();
+    let summary = entry(&made().await, "bot_hq_summary");
+    assert!(summary["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ")) && summary.get("text").is_none(), "{summary}");
+
+    // A write that was saved while the index could not follow says so.
+    for change in ["INSERT", "UPDATE"] {
+        sqlx::query(&format!("CREATE TRIGGER no_index_{change} BEFORE {change} ON cl_index BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END")).execute(w.storage.pool()).await.unwrap();
+    }
+    fs::remove_file(w.root(PROJECT).join("driver/summary.md")).unwrap();
+    let said = memory::write_daily_summary(&w.library, PROJECT, day, "Saved all the same.").await.expect("a note that was saved was reported as not made");
+    assert!(bot_hq::native::library::not_indexed(&said) && w.on_disk("driver/summary.md").ends_with("Saved all the same."), "{said}");
+
+    // The area is closing: the digest is still made, of what can still be read, and says what could not.
+    let handle = w.handle.clone();
+    assert!(matches!(handle.shut_down(Duration::from_secs(5)).await, Ok(bot_hq::native::handle::Ended::Clean(_))));
+    let digest = made().await;
+    assert_eq!(digest.entries.len(), 5);
+    for key in ["bot_hq_project", "bot_hq_tasks"] {
+        let value = entry(&digest, key);
+        assert!(value["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ") && state.contains("closing")) && value.get("tasks").is_none(), "{key}: {value}");
+    }
+    assert_eq!(entry(&digest, "bot_hq_library")["state"], "read");
 }

@@ -2724,8 +2724,9 @@ stands beside the sessions described above and changes nothing of them: it
 has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
 hook of its own. Slice 2, the project Driver on Codex, is being built in
 `src/native/driver/` (what becomes of Codex's requests, one start of its
-process, its tools); nothing starts a Driver yet, so none of it is reached
-from the app.
+process, its tools, its fixed instructions and the digest of bot-hq's
+records it is told at a turn); nothing starts a Driver yet, so none of it
+is reached from the app.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
