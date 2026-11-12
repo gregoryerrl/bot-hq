@@ -123,7 +123,7 @@ pub fn not_indexed(said: &str) -> bool {
 
 /// What to tell whoever saved a file whose account says [`not_indexed`].
 pub const NOT_INDEXED_ADVICE: &str =
-    "It is saved. The library's index did not take it up, so a search of the library does not find it yet. Have the library's folder read again (a rescan); do not save it a second time.";
+    "It is saved. The library's index did not take it up, so a search of the library may be stale: it may miss the file, or show what it held before. Have the library's folder read again (a rescan); do not save it a second time.";
 
 /// Whether a write was refused because the file is not as its writer saw it.
 /// The file is untouched; read it again and redo the change.
@@ -441,7 +441,9 @@ mod tests {
         }
         // Any other refusal stays a refusal.
         assert!(made(Err(anyhow::anyhow!("write conflict: 'tasks/001-a.md' has changed"))).is_err());
-        assert!(NOT_INDEXED_ADVICE.contains("do not save it a second time"));
+        // What to do about it: read the folder again, never save again. And no more is said of
+        // the search than is known: it may be behind, it need not find nothing.
+        assert!(NOT_INDEXED_ADVICE.contains("do not save it a second time") && NOT_INDEXED_ADVICE.contains("may be stale") && !NOT_INDEXED_ADVICE.contains("does not find"), "{NOT_INDEXED_ADVICE}");
     }
 
     /// The bridge's word about the library's last push, as the area passes

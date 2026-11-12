@@ -62,6 +62,10 @@ pub struct ReportView {
 pub struct LogLineView {
     /// Whether the line is in the task's file.
     pub written: bool,
+    /// The library's own account of the write, whole, when the line was
+    /// written: what was changed, whether it was versioned and under which
+    /// snapshot, and what did not follow.
+    pub account: Option<String>,
     /// Why it is not, when it is not. It is not tried again by itself: a
     /// write that broke off may have landed.
     pub why_not: Option<String>,
@@ -76,6 +80,11 @@ pub struct CreatedView {
     pub task: i64,
     pub number: i64,
     pub path: String,
+    /// The library's own account of the write, whole: what was written,
+    /// whether it was versioned and under which snapshot, and what did not
+    /// follow. The last push of the library says nothing about this file;
+    /// this does.
+    pub account: String,
     /// Set when the task's file was saved and the library's index did not
     /// take it up: what to do about it.
     pub warning: Option<String>,
@@ -238,14 +247,14 @@ fn index_warning(said: &str) -> Option<String> {
 
 fn log_line(logged: Logged) -> LogLineView {
     match logged {
-        Logged::Written(said) => LogLineView { written: true, why_not: None, warning: index_warning(&said) },
-        Logged::NotWritten(why) => LogLineView { written: false, why_not: Some(why), warning: None },
+        Logged::Written(said) => LogLineView { written: true, warning: index_warning(&said), account: Some(said), why_not: None },
+        Logged::NotWritten(why) => LogLineView { written: false, account: None, why_not: Some(why), warning: None },
     }
 }
 
 impl From<Created> for CreatedView {
     fn from(made: Created) -> Self {
-        Self { task: made.task, number: made.number, path: made.path, warning: index_warning(&made.said) }
+        Self { task: made.task, number: made.number, path: made.path, warning: index_warning(&made.said), account: made.said }
     }
 }
 
@@ -569,21 +578,24 @@ mod tests {
     #[test]
     fn a_saved_file_the_index_missed_is_saved_with_a_warning_beside_it() {
         let mark = "written but NOT indexed";
-        let plain = "created 'tasks/001-a.md' (12 lines)".to_string();
-        let missed = format!("{mark}: created 'tasks/001-a.md'. Indexing failed: no room.");
+        // The library's own account of a write says more than whether the index followed: here,
+        // that the write could not be versioned. It is passed on whole.
+        let plain = "created 'tasks/001-a.md' (12 lines) — NO SNAPSHOT TAKEN (git is not there): the write is on disk but unversioned".to_string();
+        let missed = format!("{mark}: created 'tasks/001-a.md' — snapshot 1a2b3c4. Indexing failed: the index is locked.");
         assert_eq!(index_warning(&plain), None);
         assert_eq!(index_warning(&missed).as_deref(), Some(library::NOT_INDEXED_ADVICE));
 
         let made = CreatedView::from(Created { task: 7, number: 3, path: "tasks/003-a.md".into(), said: missed.clone() });
-        assert_eq!(serde_json::to_value(&made).unwrap(), json!({"task": 7, "number": 3, "path": "tasks/003-a.md", "warning": library::NOT_INDEXED_ADVICE}));
-        assert_eq!(CreatedView::from(Created { task: 7, number: 3, path: "tasks/003-a.md".into(), said: plain.clone() }).warning, None);
+        assert_eq!(serde_json::to_value(&made).unwrap(), json!({"task": 7, "number": 3, "path": "tasks/003-a.md", "account": missed, "warning": library::NOT_INDEXED_ADVICE}));
+        let unversioned = CreatedView::from(Created { task: 7, number: 3, path: "tasks/003-a.md".into(), said: plain.clone() });
+        assert_eq!((unversioned.account.as_str(), unversioned.warning), (plain.as_str(), None));
 
-        assert_eq!(log_line(Logged::Written(plain)), LogLineView { written: true, why_not: None, warning: None });
-        assert_eq!(log_line(Logged::Written(missed)), LogLineView { written: true, why_not: None, warning: Some(library::NOT_INDEXED_ADVICE.into()) });
-        assert_eq!(log_line(Logged::NotWritten("the file has changed".into())), LogLineView { written: false, why_not: Some("the file has changed".into()), warning: None });
+        assert_eq!(log_line(Logged::Written(plain.clone())), LogLineView { written: true, account: Some(plain), why_not: None, warning: None });
+        assert_eq!(log_line(Logged::Written(missed.clone())), LogLineView { written: true, account: Some(missed), why_not: None, warning: Some(library::NOT_INDEXED_ADVICE.into()) });
+        assert_eq!(log_line(Logged::NotWritten("the file has changed".into())), LogLineView { written: false, account: None, why_not: Some("the file has changed".into()), warning: None });
 
         let marked = MarkedView::from(Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("no".into())) });
-        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "why_not": "no", "warning": null}}));
+        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}}));
         assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None }).log, None);
 
         let started = StartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
