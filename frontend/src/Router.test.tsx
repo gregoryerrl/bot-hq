@@ -1,6 +1,7 @@
 import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { routes } from "./Router";
+import { ProjectPlanner } from "./app/ProjectPlanner";
 import { Projects } from "./app/Projects";
 
 // The screens load xterm (through the terminal pane), which needs a canvas.
@@ -17,5 +18,6 @@ const screenAt = (path: string) =>
 describe("the route table", () => {
   it("leads to the planner's screens", () => {
     expect(screenAt("projects")).toBe(Projects);
+    expect(screenAt("projects/:project")).toBe(ProjectPlanner);
   });
 });

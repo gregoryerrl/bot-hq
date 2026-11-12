@@ -6,6 +6,7 @@ import { Settings } from "./app/Settings";
 import { ContextLibrary } from "./app/ContextLibrary";
 import { PluginManager } from "./app/PluginManager";
 import { PluginPanel } from "./app/PluginPanel";
+import { ProjectPlanner } from "./app/ProjectPlanner";
 import { Projects } from "./app/Projects";
 
 /** The route table: the shell, and the screen each path under it leads to. */
@@ -23,6 +24,7 @@ export const routes: RouteObject[] = [
       // The project planner (native tasks): the projects, one project's
       // tasks, one task.
       { path: "projects", element: <Projects /> },
+      { path: "projects/:project", element: <ProjectPlanner /> },
     ],
   },
 ];

@@ -1,0 +1,386 @@
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { ProjectPlanner } from "./ProjectPlanner";
+import { Providers } from "../Providers";
+import type { Board, NativeHealthView, RunView, TaskView } from "../lib/bindings";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
+
+const ready: NativeHealthView = {
+  standing: "ready",
+  note: null,
+  watcher: { looked_at: "2026-11-12T01:00:00Z", list_readable: true, trouble: null },
+  library_push: null,
+  late_end: null,
+};
+
+function run(over: Partial<RunView> = {}): RunView {
+  return {
+    id: 1,
+    name: "bothq-pilot-1-a1b2",
+    session: "2db186c2-0000-4000-8000-000000000001",
+    short: "2db186c2",
+    sight: "working",
+    waiting_for: null,
+    last_seen_at: "2026-11-12T01:00:00Z",
+    attached: false,
+    last_line: "Reading the README.",
+    asking: null,
+    started_at: "2026-11-12T00:00:00Z",
+    ended_at: null,
+    worktree_path: null,
+    branch: null,
+    base_commit: null,
+    waiting: 0,
+    waits_because: null,
+    on_their_way: 0,
+    uncertain: 0,
+    copies: 0,
+    ...over,
+  };
+}
+
+function task(over: Partial<TaskView> = {}): TaskView {
+  return {
+    id: 10,
+    number: 1,
+    title: "Tidy the README",
+    file_path: "tasks/0001-tidy-the-readme.md",
+    status: "agreed",
+    status_by: "user",
+    status_at: "2026-11-12T00:00:00Z",
+    hold: false,
+    problem: null,
+    undecided: 0,
+    unsettled: [],
+    run: null,
+    ...over,
+  };
+}
+
+const board = (tasks: TaskView[]): Board => ({
+  project: {
+    project: "pilot",
+    user_repo: "/r",
+    checkout_path: "/c",
+    remote_url: "u",
+    git_rule: "Never merge.",
+    max_running: 2,
+    tasks: tasks.length,
+    running: tasks.filter((t) => t.run).length,
+  },
+  tasks,
+});
+
+/** What each command answers with; a function is called with the command's arguments. */
+function answers(table: Record<string, unknown>) {
+  mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === "get_session_runtime") return [];
+    if (!(cmd in table)) throw { kind: "Internal", message: `no answer for ${cmd}` };
+    const answer = table[cmd];
+    return typeof answer === "function" ? (answer as (a: unknown) => unknown)(args) : answer;
+  });
+}
+const asked = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd).map(([, args]) => args);
+
+/** Where the router stands, and what a navigation carried. */
+function Where() {
+  const location = useLocation();
+  return <div data-testid="where">{`${location.pathname} ${JSON.stringify(location.state)}`}</div>;
+}
+
+function renderPlanner() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/projects/pilot"]}>
+        <Routes>
+          <Route path="projects/:project" element={<ProjectPlanner />} />
+          <Route path="projects/:project/tasks/:task" element={<Where />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+  mockListen.mockReset();
+  mockListen.mockImplementation(async () => () => {});
+});
+
+describe("ProjectPlanner", () => {
+  it("lists the tasks by status, each with what its session was last seen doing", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 1, number: 1, title: "An idea", status: "idea" }),
+        task({
+          id: 2,
+          number: 2,
+          title: "Tidy the README",
+          status: "running",
+          run: run({ sight: "waiting", waiting_for: "permission prompt", waiting: 1, asking: JSON.stringify({ asked: [{ question: "Which name?", options: ["one", "two"] }] }) }),
+        }),
+        task({ id: 3, number: 3, title: "Agreed and waiting", status: "agreed" }),
+      ]),
+    });
+    renderPlanner();
+    const inProgress = await screen.findByRole("region", { name: "In progress" });
+    expect(screen.getAllByRole("region").map((r) => r.getAttribute("aria-label"))).toEqual(["In progress", "Agreed", "Ideas"]);
+    const row = within(inProgress).getByTestId("task-2");
+    // Its status says "In progress"; what the session is doing is said beside it, from what was seen.
+    expect(within(row).getByText("Waiting for you")).toBeTruthy();
+    expect(within(row).getByText("Reading the README.")).toBeTruthy();
+    expect(within(row).getByText(/It asks: Which name\?/)).toBeTruthy();
+    expect(within(row).getByText("1 message waits")).toBeTruthy();
+    expect(asked("native_tasks")).toEqual([{ project: "pilot" }]);
+  });
+
+  it("offers each task what can be asked of it now", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 1, number: 1, status: "idea" }),
+        task({ id: 2, number: 2, status: "agreed" }),
+        task({ id: 3, number: 3, status: "running", run: run({ waiting: 1 }) }),
+        task({ id: 4, number: 4, status: "running", hold: true, run: run({ id: 4, sight: "no_process", waiting: 1 }) }),
+      ]),
+    });
+    renderPlanner();
+    const buttons = async (n: number) =>
+      within(await screen.findByTestId(`task-${n}`))
+        .queryAllByRole("button")
+        .map((b) => b.textContent);
+    expect(await buttons(1)).toEqual(["Agree"]);
+    expect(await buttons(2)).toEqual(["Start"]);
+    expect(await buttons(3)).toEqual(["Terminal", "Message…", "Deliver now", "Hold", "Stop"]);
+    // On hold and asleep: no "deliver now" (nothing is sent to it), no stop (nothing runs).
+    expect(await buttons(4)).toEqual(["Terminal", "Message…", "Take the hold off"]);
+    expect(within(screen.getByTestId("task-4")).getByText("on hold")).toBeTruthy();
+  });
+
+  it("asks before it delivers now, and does nothing when the answer is no", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([task({ id: 3, number: 3, status: "running", run: run({ waiting: 1 }) })]),
+      native_task_deliver_now: { op: 9, run: 1, state: "succeeded", code: "woke", text: "the session was woken with it." },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Deliver now" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/This stops the session in the middle of what it is doing/)).toBeTruthy();
+    expect(asked("native_task_deliver_now")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(asked("native_task_deliver_now")).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Deliver now" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Deliver now" }));
+    await waitFor(() => expect(asked("native_task_deliver_now")).toEqual([{ task: 3 }]));
+    // The answer is shown as it came: its state in a word, its code, its own words.
+    const outcome = await screen.findByTestId("planner-outcome");
+    expect(within(outcome).getByText("Deliver now: done")).toBeTruthy();
+    expect(within(outcome).getByText("woke")).toBeTruthy();
+    expect(within(outcome).getByText("the session was woken with it.")).toBeTruthy();
+  });
+
+  it("asks before it stops a session, and before it gives up what is not known", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({
+          id: 3,
+          number: 3,
+          status: "running",
+          run: run(),
+          unsettled: [{ op: 5, kind: "resume", state: "unknown", run: 1, started_at: "2026-11-12T00:30:00Z" }],
+        }),
+      ]),
+      native_task_stop: { op: 9, run: 1, state: "failed", code: "not_run", text: "the stop could not be run. The task is on hold." },
+      native_task_release: { op: 10, run: 1, state: "succeeded", code: "released", text: "what was begun and not settled was given up." },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(asked("native_task_stop")).toEqual([]);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(asked("native_task_stop")).toEqual([{ task: 3 }]));
+    // A stop that failed promises nothing about what was left: its own words say it.
+    expect(await screen.findByText("Stop: not done")).toBeTruthy();
+    expect(screen.getByText("the stop could not be run. The task is on hold.")).toBeTruthy();
+
+    expect(screen.getByText(/A wake of its session was begun, and what became of it is not known/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Give it up" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/It is no proof/)).toBeTruthy();
+    expect(asked("native_task_release")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Give it up" }));
+    await waitFor(() => expect(asked("native_task_release")).toEqual([{ task: 3 }]));
+  });
+
+  it("starts, agrees, holds and looks without asking twice, and shows each answer", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 1, number: 1, status: "idea" }),
+        task({ id: 2, number: 2, status: "agreed" }),
+        task({ id: 3, number: 3, status: "running", run: run() }),
+      ]),
+      native_task_set_status: { status: "agreed", log: { written: true, account: "wrote tasks/0001.md", why_not: null, warning: null } },
+      native_task_start: {
+        report: { op: 4, run: 2, state: "failed", code: "at_capacity", text: "2 tasks of `pilot` are running; its limit is 2" },
+        log: null,
+        left_over: null,
+      },
+      native_task_hold: null,
+      native_project_look: { problems: [{ path: "tasks/0009-x.md", why: "it has no `## Brief`" }], complete: true },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Agree" }));
+    expect(await screen.findByText("The task is agreed now")).toBeTruthy();
+    expect(asked("native_task_set_status")).toEqual([{ task: 1, status: "agreed" }]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(await screen.findByText("Start: not done")).toBeTruthy();
+    expect(screen.getByText("at_capacity")).toBeTruthy();
+    expect(asked("native_task_start")).toEqual([{ task: 2 }]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(await screen.findByText("The task is on hold")).toBeTruthy();
+    expect(asked("native_task_hold")).toEqual([{ task: 3, on: true }]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Look at the task files again" }));
+    expect(await screen.findByText("tasks/0009-x.md: it has no `## Brief`")).toBeTruthy();
+    expect(asked("native_project_look")).toEqual([{ project: "pilot" }]);
+  });
+
+  it("carries a click on a task's terminal to the task's page", async () => {
+    answers({ native_health: ready, native_tasks: board([task({ id: 3, number: 3, status: "running", run: run() })]) });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+    expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true}');
+  });
+
+  it("makes a task from a title, where it comes from and a brief", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([]),
+      native_task_create: { task: 4, number: 7, path: "tasks/0007-x.md", account: "wrote tasks/0007-x.md (snapshot 9f8e7d6)", warning: null },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    const dialog = await screen.findByRole("dialog");
+    const make = within(dialog).getByRole("button", { name: "Make it" }) as HTMLButtonElement;
+    expect(make.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Tidy the README" } });
+    fireEvent.change(within(dialog).getByLabelText(/Brief/), { target: { value: "Make it shorter." } });
+    fireEvent.click(make);
+    await waitFor(() =>
+      expect(asked("native_task_create")).toEqual([{ project: "pilot", title: "Tidy the README", source: null, brief: "Make it shorter." }]),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("Task 7 was made, as an idea")).toBeTruthy();
+    expect(screen.getByText("wrote tasks/0007-x.md (snapshot 9f8e7d6)")).toBeTruthy();
+  });
+
+  it("keeps the new task's words when it could not be made, and says why", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([]),
+      native_task_create: () => Promise.reject({ kind: "Internal", message: "tasks/0003-x.md cannot be read: which numbers are taken cannot be told" }),
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Tidy the README" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Make it" }));
+    expect(await within(dialog).findByText("New task: it could not be asked")).toBeTruthy();
+    expect(within(dialog).getByText(/which numbers are taken cannot be told/)).toBeTruthy();
+    expect((within(dialog).getByLabelText("Title") as HTMLInputElement).value).toBe("Tidy the README");
+  });
+
+  it("sends a session a message, and says that it is saved whatever became of sending it on", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([task({ id: 3, number: 3, status: "running", run: run() })]),
+      native_task_follow_up: {
+        tag: "bhq-fu-aaaa",
+        report: { op: null, run: 1, state: "unknown", code: "saved_not_sent_on", text: "whether it was sent on is not known" },
+      },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Message…" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("The message"), { target: { value: "Also update the README." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(asked("native_task_follow_up")).toEqual([{ task: 3, text: "Also update the README." }]));
+    expect(await screen.findByText("The message is saved (bhq-fu-aaaa)")).toBeTruthy();
+    expect(screen.getByText("It is saved under that name: do not send it a second time.")).toBeTruthy();
+  });
+
+  it("saves what the project's tasks are told about git", async () => {
+    answers({ native_health: ready, native_tasks: board([]), native_project_set_git_rule: null });
+    renderPlanner();
+    const rule = (await screen.findByLabelText("What its tasks are told about git")) as HTMLTextAreaElement;
+    expect(rule.value).toBe("Never merge.");
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(rule, { target: { value: "" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(asked("native_project_set_git_rule")).toEqual([{ project: "pilot", rule: "" }]));
+    expect(await screen.findByText("Its tasks are told nothing about git now")).toBeTruthy();
+  });
+
+  it("says so, and reads nothing, while the planner is not ready", async () => {
+    answers({ native_health: { ...ready, standing: "starting", watcher: null } });
+    renderPlanner();
+    expect(await screen.findByText("The planner is starting")).toBeTruthy();
+    expect(asked("native_tasks")).toEqual([]);
+  });
+});
+
+// The planner asks for nothing again by itself: it reads again when the
+// backend says that something changed. Rendered inside the real `Providers`,
+// so the wire from the event to this screen's read is what is tested.
+describe("ProjectPlanner — `native:changed`", () => {
+  it("reads the project's tasks again when the backend says something changed", async () => {
+    const handlers = new Map<string, (payload: unknown) => void>();
+    mockListen.mockImplementation(async (name, cb) => {
+      handlers.set(name as string, (payload) => (cb as (e: { payload: unknown }) => void)({ payload }));
+      return () => {};
+    });
+    let tasks = [task({ id: 2, number: 2, status: "agreed" })];
+    answers({ native_health: ready, native_tasks: () => board(tasks) });
+    render(
+      <Providers>
+        <MemoryRouter initialEntries={["/projects/pilot"]}>
+          <Routes>
+            <Route path="projects/:project" element={<ProjectPlanner />} />
+          </Routes>
+        </MemoryRouter>
+      </Providers>,
+    );
+    expect(await screen.findByRole("region", { name: "Agreed" })).toBeTruthy();
+    expect(asked("native_tasks")).toHaveLength(1);
+
+    tasks = [task({ id: 2, number: 2, status: "running", run: run() })];
+    await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
+    handlers.get("native:changed")!({ project: "pilot" });
+    expect(await screen.findByRole("region", { name: "In progress" })).toBeTruthy();
+    expect(asked("native_tasks")).toHaveLength(2);
+    // Where the planner stands is read again too: a change of that is said the same way.
+    expect(asked("native_health").length).toBeGreaterThanOrEqual(2);
+  });
+});
