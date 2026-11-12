@@ -535,10 +535,11 @@ impl Native {
         report
     }
 
-    /// Open the task's session in a terminal: see [`Views::open`]. The
-    /// user's alone: nothing of a view is for the Driver.
-    pub async fn view_open(&self, task: i64, app: Option<tauri::AppHandle>) -> anyhow::Result<Result<Opened, Report>> {
-        let opened = self.views.open(task, app).await;
+    /// Open the task's session in a terminal: see [`Views::open`]. `of` is
+    /// the run it was asked for of, passed on as it is. The user's alone:
+    /// nothing of a view is for the Driver.
+    pub async fn view_open(&self, task: i64, of: Option<i64>, app: Option<tauri::AppHandle>) -> anyhow::Result<Result<Opened, Report>> {
+        let opened = self.views.open(task, of, app).await;
         self.changed_task(task).await;
         opened
     }
@@ -917,7 +918,7 @@ mod tests {
         let reads = w.list.reads.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(w.list.reads.load(Ordering::SeqCst), reads, "the watcher went on looking after the area's end");
-        let refused = area.view_open(1, None).await.err().expect("a view was opened after the area's end");
+        let refused = area.view_open(1, None, None).await.err().expect("a view was opened after the area's end");
         assert!(format!("{refused:#}").contains("closing"), "{refused:#}");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
@@ -1223,6 +1224,8 @@ mod tests {
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a deliver-now: {refused:?}");
         let refused = area.release(task, Some(another), Actor::User).await.unwrap();
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a giving up: {refused:?}");
+        let unopened = area.view_open(task, Some(another), None).await.unwrap().expect_err("a terminal was opened for an asking of another run");
+        assert_eq!((unopened.state, unopened.code, said(&mut changes)), (State::Nothing, "run_changed", vec![pilot.clone()]), "an opening: {unopened:?}");
         let unsaved = area.follow_up(task, Some(another), "For the session I saw.", Actor::User).await;
         assert!(unsaved.as_ref().is_err_and(|why| format!("{why:#}").contains("not saved")), "{unsaved:?}");
         assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the message that was not saved");
@@ -1349,7 +1352,7 @@ mod tests {
         area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
         let pilot = Changed { project: Some("pilot".into()) };
         let mut changes = area.changes();
-        let opened = area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        let opened = area.view_open(task, None, None).await.unwrap().expect("the task's view opens");
         assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told that the task's view was opened");
         let pid_file = native_dir(&w.local()).join("checkouts/pid");
         eventually("the client is there", || pid_file.is_file()).await;
@@ -1391,7 +1394,7 @@ mod tests {
         area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
         let pilot = Changed { project: Some("pilot".into()) };
         let mut changes = area.changes();
-        area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        area.view_open(task, None, None).await.unwrap().expect("the task's view opens");
         let mut told = Vec::new();
         while told.len() < 2 {
             match tokio::time::timeout(Duration::from_secs(5), changes.recv()).await {
@@ -1466,7 +1469,7 @@ mod tests {
             }
         });
         *area.before_a_view_end_is_passed_on.lock().unwrap() = Some(pause);
-        area.view_open(task, None).await.unwrap().expect("the task's view opens");
+        area.view_open(task, None, None).await.unwrap().expect("the task's view opens");
         eventually("the worker is passing the view's end on", || reached.load(Ordering::SeqCst) == 1).await;
 
         let not_yet = area.end(Instant::now() + Duration::from_millis(300)).await.expect_err("the area was called ended while its worker was still at work");

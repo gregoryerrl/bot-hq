@@ -252,7 +252,13 @@ impl Views {
     /// still runs is shown again; otherwise the client is started, if the
     /// runner allows it now. `Ok(Err(report))` is the runner's refusal, or a
     /// terminal that could not be made.
-    pub async fn open(self: &Arc<Self>, task: i64, app: Option<tauri::AppHandle>) -> Result<Result<Opened, Report>> {
+    ///
+    /// `of` is the run the opening was asked for of, passed on to the runner
+    /// as it is ([`Runner::open_view`]): when the task has another run by
+    /// then, nothing of that one is shown or started. (The end of the task's
+    /// last client, when it is not written down yet, is written first all
+    /// the same: that has happened, whatever is asked now.)
+    pub async fn open(self: &Arc<Self>, task: i64, of: Option<i64>, app: Option<tauri::AppHandle>) -> Result<Result<Opened, Report>> {
         // Counted twice, before anything is asked of the runner, and neither
         // count is waited for. One is this call's, whole: what the runner
         // writes for a terminal that could not be made comes after the
@@ -281,7 +287,7 @@ impl Views {
             }
             Ok(terminal)
         };
-        let viewed = self.runner.open_view(task, there, attach, |run, terminal| self.shown(task, run, terminal)).await?;
+        let viewed = self.runner.open_view(task, of, there, attach, |run, terminal| self.shown(task, run, terminal)).await?;
         Ok(viewed.map(|viewed| {
             let (view, terminal) = viewed.terminal;
             let shown = terminal.shown();
@@ -554,7 +560,7 @@ mod tests {
     use crate::native::claude_cli::{ClaudeCli, CliReply, Limits, Ran, KEPT_VARIABLES};
     use crate::native::db::NativeDb;
     use crate::native::followups::FollowUps;
-    use crate::native::runner::{Places, Waits};
+    use crate::native::runner::{Places, State, Waits};
     use futures::future::BoxFuture;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
@@ -763,7 +769,7 @@ mod tests {
         }
 
         async fn open(&self) -> Opened {
-            self.views.open(1, None).await.unwrap().expect("refused")
+            self.views.open(1, None, None).await.unwrap().expect("refused")
         }
 
         /// End the stand-in client [`UNMOVED`] from outside, by the process id it wrote down itself.
@@ -864,6 +870,32 @@ mod tests {
         assert!(w.views.close(1, second.view).await.unwrap());
     }
 
+    /// Advisory 0a721892. The run a view was asked for of is passed on to
+    /// the runner as it is, and the runner opens nothing of another run: no
+    /// client is started, and a terminal that is there is not shown again
+    /// as the task's newest view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_that_was_asked_for_of_another_run_is_not_opened() {
+        let w = World::new("echo started >> ../starts; sleep 30").await;
+        w.shows(true);
+        // With no terminal there, none is made.
+        let refused = w.views.open(1, Some(8), None).await.unwrap().expect_err("a view was opened for an asking of another run");
+        assert_eq!((refused.state, refused.code), (State::Nothing, "run_changed"), "{refused:?}");
+        assert!(w.terminals.get_any(&key(1)).await.is_none(), "a terminal was made");
+        assert_eq!(w.record().await, on_record(0, &[]));
+        // Asked of the task's own run, it opens.
+        let opened = w.views.open(1, Some(1), None).await.unwrap().expect("refused");
+        assert_eq!((opened.run, opened.view), (1, 1));
+        eventually!(w.starts() == 1, "the client was not started");
+        // With that terminal there, an asking of another run does not show it as a newer view:
+        // the view that was opened is still the one whose close ends the terminal.
+        let refused = w.views.open(1, Some(8), None).await.unwrap().expect_err("a terminal was shown for an asking of another run");
+        assert_eq!((refused.state, refused.code), (State::Nothing, "run_changed"), "{refused:?}");
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        assert!(w.views.close(1, opened.view).await.unwrap(), "the view that was opened was no longer the task's newest");
+        assert_eq!(w.starts(), 1, "the client was started more than once");
+    }
+
     /// A close that names the view which was the newest when it was asked
     /// for, and is not any more when its turn comes, changes nothing.
     #[tokio::test(flavor = "multi_thread")]
@@ -885,7 +917,7 @@ mod tests {
         // Behind it, in this order: the task is opened again, and the first view's close arrives.
         let opening = tokio::spawn({
             let views = w.views.clone();
-            async move { views.open(1, None).await.unwrap().expect("refused") }
+            async move { views.open(1, None, None).await.unwrap().expect("refused") }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let closing = tokio::spawn({
@@ -997,7 +1029,7 @@ mod tests {
         let first = w.open().await;
         let term = w.terminals.get_live(&key(1)).await.unwrap();
         sqlx::query(NO_VIEW_WRITTEN).execute(w.db.pool()).await.unwrap();
-        assert!(w.views.open(1, None).await.is_err(), "a view that could not be written down was opened");
+        assert!(w.views.open(1, None, None).await.is_err(), "a view that could not be written down was opened");
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
         assert!(w.views.close(1, first.view).await.unwrap(), "the view that was open could no longer be closed");
         eventually!(term.is_dead(), "the terminal was not ended");
@@ -1104,7 +1136,7 @@ mod tests {
         eventually!(old.is_dead(), "the stand-in client did not end");
         tokio::time::sleep(Duration::from_millis(300)).await;
         *w.script.lock().unwrap() = "sleep 30";
-        assert!(w.views.open(1, None).await.is_err(), "a view was opened while the end of the task's last client could not be written down");
+        assert!(w.views.open(1, None, None).await.is_err(), "a view was opened while the end of the task's last client could not be written down");
         assert!(w.keeps(&old).await, "the terminal whose end is not written down yet was given up");
         assert_eq!(w.record().await, on_record(1, &["attach running"]));
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
@@ -1149,7 +1181,7 @@ mod tests {
         assert_eq!(term.exited_cleanly(), Some(false));
         assert!(w.terminals.get_any(&key(1)).await.is_none());
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
-        let refused = w.views.open(1, None).await.unwrap().expect_err("a second client was started beside an opening that is not known");
+        let refused = w.views.open(1, None, None).await.unwrap().expect_err("a second client was started beside an opening that is not known");
         assert_eq!(refused.code, "operation_unsettled", "{refused:?}");
         assert_eq!(w.record().await, on_record(0, &["attach unknown"]));
     }
@@ -1219,7 +1251,7 @@ mod tests {
             assert!(term.is_dead(), "`{script}`: a client was left running");
             assert!(w.terminals.get_any(&key(1)).await.is_none(), "`{script}`: a terminal was kept");
             assert_eq!(w.record().await, on_record(0, &[settled]), "`{script}`");
-            assert!(w.views.open(1, None).await.is_err(), "a view was opened by an app that is going away");
+            assert!(w.views.open(1, None, None).await.is_err(), "a view was opened by an app that is going away");
             assert!(w.views.close(1, 1).await.is_err(), "a view was closed by an app that had shut its views down");
         }
 
@@ -1258,7 +1290,7 @@ mod tests {
         *w.list.gate.lock().unwrap() = Some(gate.clone());
         let opening = tokio::spawn({
             let views = w.views.clone();
-            async move { views.open(1, None).await.unwrap() }
+            async move { views.open(1, None, None).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(w.views.shut_down(Duration::from_millis(200)).await, Err(StillEnding), "the shutting down did not wait for an opening that was under way");
@@ -1407,7 +1439,7 @@ mod tests {
         }));
         let opening = tokio::spawn({
             let views = w.views.clone();
-            async move { views.open(1, None).await.unwrap() }
+            async move { views.open(1, None, None).await.unwrap() }
         });
         // The opening is written down, and its client is being made. Now another writer takes
         // the database, and the making fails.

@@ -842,10 +842,11 @@ async nativeTaskHold(task: number, on: boolean) : Promise<Result<null, AppError>
 /**
  * Stop the task's session now, and wake it with its waiting message.
  * 
- * `run`, here and for a stop, a removal and a giving up: the run the user
- * confirmed this for. It is compared with the task's run once the request
- * has the task to itself; when that is another run, or none, nothing is
- * done and the answer's code is `run_changed`.
+ * `run`, here and for a stop, a removal, a giving up and a terminal's
+ * opening: the run the user asked this of, as the window showed it at the
+ * click. It is compared with the task's run once the request has the task
+ * to itself; when that is another run, or none, nothing is done and the
+ * answer's code is `run_changed`.
  */
 async nativeTaskDeliverNow(task: number, run: number | null) : Promise<Result<ReportView, AppError>> {
     try {
@@ -915,11 +916,13 @@ async nativeFollowUpCancel(tag: string) : Promise<Result<boolean, AppError>> {
 }
 },
 /**
- * Open the task's session in a terminal.
+ * Open the task's session in a terminal: the session of `run`, and of no
+ * other run the task may have by then (an opening can wake a session). The
+ * window always says which run: a click that names none opens nothing.
  */
-async nativeTaskViewOpen(task: number) : Promise<Result<ViewOpenView, AppError>> {
+async nativeTaskViewOpen(task: number, run: number) : Promise<Result<ViewOpenView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_view_open", { task }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_view_open", { task, run }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

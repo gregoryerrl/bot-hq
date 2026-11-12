@@ -576,10 +576,11 @@ pub async fn native_task_hold(native: tauri::State<'_, Arc<NativeHandle>>, task:
 
 /// Stop the task's session now, and wake it with its waiting message.
 ///
-/// `run`, here and for a stop, a removal and a giving up: the run the user
-/// confirmed this for. It is compared with the task's run once the request
-/// has the task to itself; when that is another run, or none, nothing is
-/// done and the answer's code is `run_changed`.
+/// `run`, here and for a stop, a removal, a giving up and a terminal's
+/// opening: the run the user asked this of, as the window showed it at the
+/// click. It is compared with the task's run once the request has the task
+/// to itself; when that is another run, or none, nothing is done and the
+/// answer's code is `run_changed`.
 #[tauri::command]
 #[specta::specta]
 pub async fn native_task_deliver_now(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>) -> Result<ReportView, AppError> {
@@ -631,12 +632,14 @@ pub async fn native_follow_up_cancel(native: tauri::State<'_, Arc<NativeHandle>>
     Ok(area.cancel(&tag, Actor::User).await?)
 }
 
-/// Open the task's session in a terminal.
+/// Open the task's session in a terminal: the session of `run`, and of no
+/// other run the task may have by then (an opening can wake a session). The
+/// window always says which run: a click that names none opens nothing.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_view_open(app: tauri::AppHandle, native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<ViewOpenView, AppError> {
+pub async fn native_task_view_open(app: tauri::AppHandle, native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: i64) -> Result<ViewOpenView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.view_open(task, Some(app)).await?.into())
+    Ok(area.view_open(task, Some(run), Some(app)).await?.into())
 }
 
 /// Close a view of the task. `false`: that view was not the task's newest,

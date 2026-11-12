@@ -1405,13 +1405,18 @@ impl Runner {
             return Ok(Err(self.finish(op, on, State::Failed, "users_only", "only you can ask for this").await?));
         }
         if let Some(asked) = another {
-            let now = match run {
-                Some(now) => format!("the task has another run now (run {now})"),
-                None => "the task has no run that is not over".to_string(),
-            };
-            return Ok(Err(self.finish(op, None, State::Failed, "run_changed", format!("this was asked of run {asked}, and {now}. Nothing was done")).await?));
+            return Ok(Err(self.finish(op, None, State::Failed, "run_changed", format!("this was asked of run {asked}, and {}. Nothing was done", Self::instead_of_it(run))).await?));
         }
         Ok(Ok(op))
+    }
+
+    /// What a task has in place of a run that something was asked of: `run`
+    /// is the one that is not over, when there is one.
+    fn instead_of_it(run: Option<i64>) -> String {
+        match run {
+            Some(now) => format!("the task has another run now (run {now})"),
+            None => "the task has no run that is not over".to_string(),
+        }
     }
 
     /// The task's run and its session, for an operation on the session itself.
@@ -1829,8 +1834,18 @@ impl Runner {
     /// gives is what the caller gets. A view that could not be written down
     /// is never made known, so the view that was open before stays the one.
     ///
+    /// `of` is the run the opening was asked for of: the one its asker was
+    /// shown at the click. An opening can wait for the task while its
+    /// session is removed and another is started, and would then show, or
+    /// wake, a session nobody asked to see. So the task's run is compared
+    /// with it once the task is this opening's own, before a terminal that
+    /// is there is shown again and before a client is started; for another
+    /// run nothing is opened, read from Claude Code or written (the refusal
+    /// is `run_changed`, like any other refusal of an opening on no
+    /// record). `None` asks for whichever run the task has.
+    ///
     /// `Ok(Err(report))` is a refusal, or a terminal that could not be made.
-    pub async fn open_view<M, T, L, LF, A, AF, P>(&self, task_id: i64, live: L, attach: A, publish: P) -> Result<Result<Viewed<T>, Report>>
+    pub async fn open_view<M, T, L, LF, A, AF, P>(&self, task_id: i64, of: Option<i64>, live: L, attach: A, publish: P) -> Result<Result<Viewed<T>, Report>>
     where
         L: FnOnce(i64) -> LF,
         LF: std::future::Future<Output = Option<M>>,
@@ -1841,7 +1856,14 @@ impl Runner {
         let _one = self.one_at_a_time(task_id).await;
         let task = self.task(task_id).await?;
         let refused = |code: &'static str, text: String| Ok(Err(Report::nothing(code, text)));
-        let Some(run) = self.live_run(task_id).await? else {
+        let run = self.live_run(task_id).await?;
+        // Asked for of one run, it opens nothing of another: looked at here,
+        // with the task this opening's own, and before either way is taken.
+        if let Some(asked) = of.filter(|asked| run.as_ref().map(|run| run.id) != Some(*asked)) {
+            let instead = Self::instead_of_it(run.map(|run| run.id));
+            return refused("run_changed", format!("this terminal was asked for of run {asked}, and {instead}. Nothing was opened"));
+        }
+        let Some(run) = run else {
             return refused("no_session", "the task has no run".into());
         };
         let Some(session) = run.session.clone() else {
@@ -2184,7 +2206,7 @@ mod tests {
     use serde_json::Value;
     use std::collections::VecDeque;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex as Kept;
 
     const SESSIONS: [&str; 4] = [
@@ -4471,11 +4493,17 @@ mod tests {
         /// runs; `made` is what becomes of making one. Returned with it:
         /// what whoever makes the terminal was asked for, if it was asked.
         async fn open_as(&self, runner: &Runner, task: i64, there: Option<&'static str>, made: Result<&'static str, &'static str>) -> (Opened, Option<Asked>) {
+            self.open_of(runner, task, None, there, made).await
+        }
+
+        /// The same, asked for of the run `of`, when that is said.
+        async fn open_of(&self, runner: &Runner, task: i64, of: Option<i64>, there: Option<&'static str>, made: Result<&'static str, &'static str>) -> (Opened, Option<Asked>) {
             let asked = Kept::new(None);
             let (noted, db) = (&asked, &self.db);
             let opened = runner
                 .open_view(
                     task,
+                    of,
                     |_| async move { there },
                     |run, short, cwd| async move {
                         let attached: i64 = sqlx::query_scalar("SELECT attached FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
@@ -4839,7 +4867,7 @@ mod tests {
                     gate.acquire().await.unwrap().forget();
                     Ok("a terminal")
                 };
-                runner.open_view(task, |_| async { None }, slow, |_, terminal| terminal).await.unwrap()
+                runner.open_view(task, None, |_| async { None }, slow, |_, terminal| terminal).await.unwrap()
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4888,7 +4916,7 @@ mod tests {
             w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
             Err::<&'static str, _>(anyhow::anyhow!("its output could not be read"))
         };
-        let report = w.runner.open_view(w.task, |_| async { None }, fails, |_, terminal| terminal).await.unwrap().expect_err("opened");
+        let report = w.runner.open_view(w.task, None, |_| async { None }, fails, |_, terminal| terminal).await.unwrap().expect_err("opened");
         assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
         assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
         // The watcher's asking: no wake. Another task: not into its place.
@@ -4913,7 +4941,7 @@ mod tests {
             w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
             Ok("a terminal")
         };
-        assert!(w.runner.open_view(w.task, |_| async { None }, made, |_, terminal| terminal).await.unwrap().is_ok());
+        assert!(w.runner.open_view(w.task, None, |_| async { None }, made, |_, terminal| terminal).await.unwrap().is_ok());
         w.client_was_ended().await;
         assert_eq!(w.ops().await[1], "attach user unknown outcome_unknown");
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
@@ -4955,7 +4983,7 @@ mod tests {
                 }
                 Ok("a terminal")
             };
-            let opened = w.runner.open_view(w.task, |_| async { None }, held_back, |_, terminal| terminal).await.unwrap();
+            let opened = w.runner.open_view(w.task, None, |_| async { None }, held_back, |_, terminal| terminal).await.unwrap();
             assert_eq!(w.ops().await[1], if terminal_fails { "attach user unknown outcome_unknown" } else { "attach user running " }, "a sighting of a session that was running already settled an opening");
             match opened {
                 Err(report) => assert_eq!((terminal_fails, word(&report)), (true, (State::Unknown, "outcome_unknown")), "{report:?}"),
@@ -5197,7 +5225,7 @@ mod tests {
             *asked.lock().unwrap() = true;
             Ok("a terminal")
         };
-        assert!(w.runner.open_view(w.task, |_| async { None }, made, |_, terminal| terminal).await.is_err(), "an opening that could not be written down was made");
+        assert!(w.runner.open_view(w.task, None, |_| async { None }, made, |_, terminal| terminal).await.is_err(), "an opening that could not be written down was made");
         assert!(!*asked.lock().unwrap(), "the client was started");
         assert_eq!((w.attached().await, w.ops().await.len()), (0, 1), "a part of an opening was left behind");
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
@@ -5221,7 +5249,7 @@ mod tests {
             *made_known.lock().unwrap() = true;
             terminal
         };
-        let shown_again = w.runner.open_view(w.task, |_| async { Some("the one that is there") }, |_, _, _| async { Ok("a new one") }, publish).await;
+        let shown_again = w.runner.open_view(w.task, None, |_| async { Some("the one that is there") }, |_, _, _| async { Ok("a new one") }, publish).await;
         assert!(shown_again.is_err(), "a view that could not be written down was opened");
         assert!(!*made_known.lock().unwrap(), "a view that could not be written down was made known");
     }
@@ -5283,7 +5311,7 @@ mod tests {
         w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
         sqlx::query(NO_END_WRITTEN).execute(w.db.pool()).await.unwrap();
         let fails = |_, _, _| async { Err::<&'static str, _>(anyhow::anyhow!("its output could not be read")) };
-        assert!(w.runner.open_view(w.task, |_| async { None }, fails, |_, terminal| terminal).await.is_err());
+        assert!(w.runner.open_view(w.task, None, |_| async { None }, fails, |_, terminal| terminal).await.is_err());
         assert_eq!((w.attached().await, w.ops().await[1].as_str()), (1, "attach user running "), "a part of the failure was written");
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "open_in_a_view"));
         sqlx::query("DROP TRIGGER no_view").execute(w.db.pool()).await.unwrap();
@@ -5704,6 +5732,101 @@ mod tests {
         assert_eq!(w.one::<i64>("SELECT id FROM runs WHERE ended_at IS NULL").await, 2, "the new run did not stay the task's");
         assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE run_id = 2 AND kind IN ('stop', 'release', 'deliver_now', 'remove')").await, 0);
         assert!(w.queue.for_run(2).await.unwrap().is_empty(), "a message that was written for the old run was saved for the new one");
+    }
+
+    /// Advisory 0a721892. A terminal is opened for the run its asker saw. An
+    /// opening can wake a session, so one that was asked for of a run that
+    /// is over opens nothing of the run the task has by then, in neither of
+    /// the two ways an opening goes: a terminal of the task's run that is
+    /// there is not shown (that would make it the task's newest view, and
+    /// mark the run as open in one), and no client is started (which may
+    /// wake the run's session).
+    #[tokio::test]
+    async fn a_terminal_that_was_asked_for_of_one_run_opens_nothing_of_another() {
+        let w = started().await;
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        // The task has no run now: the one that was asked of is over, and that is said.
+        let over = refusal(w.open_of(&w.runner, w.task, Some(1), Some("the one that is there"), Ok("a new one")).await);
+        assert_eq!(word(&over), (State::Nothing, "run_changed"), "{over:?}");
+        assert!(over.text.contains("run 1") && over.text.contains("no run that is not over"), "{}", over.text);
+        // Started again: run 2, whose session sleeps, so that a client would wake it.
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[1], Shown::NoProcess);
+        w.fake.calls.lock().unwrap().clear();
+        let as_it_stands = || async { (w.one::<i64>("SELECT attached FROM runs WHERE id = 2").await, w.ops().await) };
+        let before = as_it_stands().await;
+        assert_eq!(before.0, 0);
+
+        // Asked of run 1: with a terminal of the task's run there, and with none.
+        for there in [Some("the one that is there"), None] {
+            let refused = refusal(w.open_of(&w.runner, w.task, Some(1), there, Ok("a new one")).await);
+            assert_eq!(word(&refused), (State::Nothing, "run_changed"), "{there:?}: {refused:?}");
+            assert!(refused.text.contains("run 1") && refused.text.contains("run 2") && refused.text.contains("Nothing was opened"), "{}", refused.text);
+            assert_eq!(refused.run, None, "{there:?}: a refusal about a run that is over was put on the task's new run");
+            assert_eq!(as_it_stands().await, before, "{there:?}: something of the task's new run was changed");
+            assert_eq!(w.fake.calls(), [] as [String; 0], "{there:?}: something was asked of Claude Code");
+        }
+
+        // Asked of the run the task has, each way opens. The terminal that is there is shown, ...
+        let (shown, asked) = w.open_of(&w.runner, w.task, Some(2), Some("the one that is there"), Ok("a new one")).await;
+        let shown = shown.expect("refused");
+        assert_eq!((shown.run, shown.terminal, shown.op, asked), (2, "the one that is there", None, None));
+        assert_eq!(as_it_stands().await, (1, before.1.clone()));
+        w.queue.set_attached(2, false).await.unwrap();
+        // ... and with none there a client is started, which wakes the session.
+        let (made, asked) = w.open_of(&w.runner, w.task, Some(2), None, Ok("a new one")).await;
+        let made = made.expect("refused");
+        assert_eq!((made.run, made.terminal, made.wakes, asked.map(|asked| asked.run)), (2, "a new one", true, Some(2)));
+        assert_eq!(w.ops().await[before.1.len()..], ["attach user running "]);
+    }
+
+    /// The same, when the run changes while the opening waits for the task.
+    /// A removal is under way and holds the task; a start waits behind it;
+    /// and two openings that were asked for of the old run wait behind
+    /// both. One would find a terminal of the task's run there, the other
+    /// would start a client. When their turn comes the task has its new
+    /// run, and neither opens anything: which run the task has is asked once
+    /// the task is the opening's own, and before either way is taken.
+    #[tokio::test]
+    async fn an_opening_that_waited_while_the_run_changed_opens_nothing_of_the_new_run() {
+        let w = started().await;
+        let at_the_removal = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.remove_gate.lock().unwrap() = Some(at_the_removal.clone());
+        let removing = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.remove(task, Actor::User, None).await.unwrap() }
+        });
+        eventually!(w.ops().await.last().is_some_and(|op| op.starts_with("remove user running")), "the removal did not begin: {:?}", w.ops().await);
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let clients = Arc::new(AtomicUsize::new(0));
+        let opening = |there: Option<&'static str>| {
+            let (runner, task, clients) = (w.runner.clone(), w.task, clients.clone());
+            tokio::spawn(async move {
+                let made = move |_, _, _| async move {
+                    clients.fetch_add(1, Ordering::SeqCst);
+                    Ok("a new one")
+                };
+                runner.open_view(task, Some(1), move |_| async move { there }, made, |_, terminal| terminal).await.unwrap()
+            })
+        };
+        let (showing, making) = (opening(Some("the one that is there")), opening(None));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!starting.is_finished() && !showing.is_finished() && !making.is_finished(), "something did not wait for the removal");
+        at_the_removal.add_permits(1);
+        assert_eq!(word(&removing.await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(word(&starting.await.unwrap()), (State::Succeeded, "started"));
+        for opened in [showing.await.unwrap(), making.await.unwrap()] {
+            let refused = opened.expect_err("a terminal of the new run was opened for an asking of the old one");
+            assert_eq!(word(&refused), (State::Nothing, "run_changed"), "{refused:?}");
+        }
+        assert_eq!(clients.load(Ordering::SeqCst), 0, "a client was started for the new run");
+        assert_eq!(w.one::<i64>("SELECT id FROM runs WHERE ended_at IS NULL").await, 2, "the new run did not stay the task's");
+        assert_eq!(w.one::<i64>("SELECT attached FROM runs WHERE id = 2").await, 0, "the new run was marked as open in a view");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE kind = 'attach'").await, 0);
     }
 
     /// Finding 4ad4b7fa. The end of the view could not be written down: the
