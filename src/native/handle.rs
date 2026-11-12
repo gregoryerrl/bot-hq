@@ -231,6 +231,9 @@ pub struct Handle<A> {
     ended: watch::Sender<Option<Ended>>,
     /// What came of ending, afterwards, what the ending had to leave.
     late: Mutex<Option<Ended>>,
+    /// Counts the changes of where the area stands: see
+    /// [`Handle::standing_changes`].
+    stood: watch::Sender<u64>,
     begun: AtomicBool,
     /// Between the two steps of letting a command in, for the tests.
     #[cfg(test)]
@@ -246,6 +249,7 @@ impl<A: Ends> Handle<A> {
             handed: Mutex::default(),
             ended: watch::Sender::new(None),
             late: Mutex::default(),
+            stood: watch::Sender::new(0),
             begun: AtomicBool::new(false),
             #[cfg(test)]
             between_the_steps: Mutex::default(),
@@ -268,6 +272,15 @@ impl<A: Ends> Handle<A> {
     /// own word ([`Standing::Closed`]) is not changed by it.
     pub fn late_end(&self) -> Option<Ended> {
         self.late.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Told each time where the area stands changes: when its start is
+    /// through (it is up, or not available), when its end begins, and when
+    /// its end has said how it went. For whoever shows the area: a start
+    /// that fails leaves no area to say anything, and this still says it.
+    /// The number only counts; [`Self::standing`] says where it stands.
+    pub fn standing_changes(&self) -> watch::Receiver<u64> {
+        self.stood.subscribe()
     }
 
     /// Where the area stands.
@@ -315,12 +328,18 @@ impl<A: Ends> Handle<A> {
                 let mut phase = owner.phase();
                 let still_starting = matches!(*phase, Phase::Starting);
                 match built {
-                    Ok(area) if still_starting => *phase = Phase::Ready(Arc::new(area)),
+                    Ok(area) if still_starting => {
+                        *phase = Phase::Ready(Arc::new(area));
+                        owner.stood.send_modify(|changes| *changes += 1);
+                    }
                     // The app is closing, or has given up waiting for this start: what was
                     // built is the ending's to end. It takes it once this count is let go of,
                     // within its time or after it.
                     Ok(area) => *owner.handed() = Some(Arc::new(area)),
-                    Err(why) if still_starting => *phase = Phase::Unavailable(why),
+                    Err(why) if still_starting => {
+                        *phase = Phase::Unavailable(why);
+                        owner.stood.send_modify(|changes| *changes += 1);
+                    }
                     Err(_) => {}
                 }
             }
@@ -372,11 +391,16 @@ impl<A: Ends> Handle<A> {
             let mut phase = self.phase();
             if !matches!(*phase, Phase::Stopping | Phase::Stopped(_)) {
                 let was = std::mem::replace(&mut *phase, Phase::Stopping);
+                self.stood.send_modify(|changes| *changes += 1);
                 self.closing.send_replace(true);
                 let (owner, deadline) = (Arc::clone(self), Instant::now() + budget);
                 tokio::spawn(async move {
                     let (came, mut still_to_end) = owner.ending(was, deadline).await;
-                    *owner.phase() = Phase::Stopped(came.clone());
+                    {
+                        let mut phase = owner.phase();
+                        *phase = Phase::Stopped(came.clone());
+                        owner.stood.send_modify(|changes| *changes += 1);
+                    }
                     owner.ended.send_replace(Some(came));
                     // The time is up and that has been said: nobody waits any longer. What was
                     // still under way is waited for all the same, by this task and on nobody's
@@ -932,5 +956,28 @@ mod tests {
         let word = in_time("the exit", handle.see_out(Duration::from_millis(10))).await;
         assert!(!word.whole && word.text.contains("had not said how it went"), "{word:?}");
         assert_eq!(in_time("the first ending", first).await.unwrap(), Ok(clean()));
+    }
+
+    /// Whoever shows where the area stands is told each time that changes:
+    /// when its start is through, when its end begins, and when its end has
+    /// said how it went. A start that fails is said too: there is no area
+    /// then, and nothing else would say it.
+    #[tokio::test]
+    async fn every_change_of_where_the_area_stands_is_said() {
+        let handle = Handle::<Stand>::new();
+        let mut changes = handle.standing_changes();
+        assert_eq!(*changes.borrow_and_update(), 0);
+        handle.begin(|_| async { Ok(Stand::default()) });
+        in_time("the start is said", changes.changed()).await.unwrap();
+        assert_eq!((*changes.borrow_and_update(), handle.standing()), (1, Standing::Ready));
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(clean()));
+        // Its end began, and its end said how it went: two more.
+        assert_eq!((*changes.borrow_and_update(), handle.standing()), (3, Standing::Closed(clean())));
+
+        let handle = Handle::<Stand>::new();
+        let mut changes = handle.standing_changes();
+        handle.begin(|_| async { Err("its database could not be opened".to_string()) });
+        in_time("the start that failed is said", changes.changed()).await.unwrap();
+        assert_eq!((*changes.borrow_and_update(), handle.standing()), (1, Standing::Unavailable("its database could not be opened".into())));
     }
 }
