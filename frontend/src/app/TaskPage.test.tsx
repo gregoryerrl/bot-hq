@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -26,14 +26,25 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
   sendNotification: vi.fn(),
 }));
 // The pane itself has its own tests. Here it stands in as what the page gives
-// it: it asks for its opening once, as the real one does, and shows nothing.
+// it, and shows nothing. Like the real one it asks for its opening once, a
+// moment after it is mounted (the real one listens first), with the `open` it
+// holds by then, and not at all when it is gone by then. A test can hold that
+// moment back: `pane.listening`.
+const pane = vi.hoisted(() => ({ listening: null as Promise<void> | null }));
 vi.mock("../components/TerminalPane", async () => {
-  const { useEffect } = await import("react");
+  const { useEffect, useRef } = await import("react");
   return {
     TerminalPane: ({ open, label }: { open: () => Promise<unknown>; label: string }) => {
+      const openRef = useRef(open);
+      openRef.current = open;
       useEffect(() => {
-        open().catch(() => {});
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        let gone = false;
+        void (pane.listening ?? Promise.resolve()).then(() => {
+          if (!gone) openRef.current().catch(() => {});
+        });
+        return () => {
+          gone = true;
+        };
       }, []);
       return <div data-testid="terminal-pane" aria-label={label} />;
     },
@@ -168,8 +179,11 @@ function Carried() {
 }
 
 let qc: QueryClient;
-function renderPage(state?: unknown, pathname = "/projects/pilot/tasks/10") {
-  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+/** `kept`: what the window still holds of the task from an earlier look, with the app's own
+ *  rule for how long such a reading is not asked for again. */
+function renderPage(state?: unknown, pathname = "/projects/pilot/tasks/10", kept?: TaskPageView) {
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false, ...(kept ? { staleTime: 5_000 } : {}) } } });
+  if (kept) qc.setQueryData(["native_task_detail", { task: 10 }], { value: kept, issued: 0 });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[{ pathname, state }]}>
@@ -208,10 +222,14 @@ const opened = (over: Partial<Extract<ViewOpenView, { outcome: "opened" }>> = {}
 
 const report = (state: string, code: string, text: string, of: number | null = 1) => ({ op: 9, run: of, state, code, text });
 
+/** Let what was just answered be taken, when nothing on the page is to change by it. */
+const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
+
 beforeEach(() => {
   mockInvoke.mockReset();
   mockListen.mockReset();
   mockListen.mockImplementation(async () => () => {});
+  pane.listening = null;
 });
 
 describe("TaskPage — the task", () => {
@@ -629,16 +647,20 @@ describe("TaskPage — the session's terminal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open its terminal" }));
     expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
-    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10 }]));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
     expect(await screen.findByText("Opening it woke the session.")).toBeTruthy();
     expect(screen.getByText(/Leaving this page does not close it/)).toBeTruthy();
   });
 
   it("opens the terminal for a click that was carried from the project's list, and only once", async () => {
-    answers({ native_task_detail: page(task()), native_task_view_open: opened() });
-    renderPage({ terminal: true });
+    const opening = held<ViewOpenView>();
+    answers({ native_task_detail: page(task()), native_task_view_open: () => opening.promise });
+    renderPage({ terminal: true, run: 1 });
     expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
-    await waitFor(() => expect(asked("native_task_view_open")).toHaveLength(1));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    // The page's first reading was asked for after the click: it is the one that counts.
+    expect(asked("native_task_detail")).toHaveLength(1);
+    opening.give(opened());
     // What carried the click is used up: coming back to this place in the history (Back, a
     // reload) finds nothing to open a terminal for.
     await waitFor(() => expect(screen.getByTestId("carried").textContent).toBe("null"));
@@ -655,6 +677,222 @@ describe("TaskPage — the session's terminal", () => {
     expect(screen.getByTestId("carried").textContent).toBe('{"something":"else"}');
   });
 
+  // Advisory 0a721892. An opening can wake a session, so it is asked for of the run that was
+  // on the page at the click, and of no other: the backend refuses it when the task has
+  // another run by then. The pane asks a moment after it is mounted, and the task can have
+  // been read again in between: what is asked names the click's run all the same.
+  it("asks for the terminal of the run that was on the page at the click, whatever is read before the pane asks", async () => {
+    const listens = held<void>();
+    pane.listening = listens.promise;
+    let now = task();
+    const refused = report("nothing", "run_changed", "this terminal was asked for of run 1, and the task has another run now (run 2). Nothing was opened", null);
+    answers({ native_task_detail: () => page(now), native_task_view_open: { outcome: "refused", report: refused } });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    now = task({ run: run({ id: 2, name: "bothq-pilot-1-c3d4" }) });
+    await readAgain();
+    expect((await screen.findAllByText(/bothq-pilot-1-c3d4/)).length).toBeGreaterThan(0);
+    expect(asked("native_task_view_open")).toEqual([]);
+
+    listens.give();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText(/the task has another run now \(run 2\)\. Nothing was opened/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+  });
+
+  it("asks for a carried click's terminal of the run that was on the row, and shows the refusal when the task has another", async () => {
+    const refused = report("nothing", "run_changed", "this terminal was asked for of run 1, and the task has another run now (run 2). Nothing was opened", null);
+    answers({
+      native_task_detail: page(task({ run: run({ id: 2, name: "bothq-pilot-1-c3d4" }) })),
+      native_task_view_open: { outcome: "refused", report: refused },
+    });
+    renderPage({ terminal: true, run: 1 });
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText(/the task has another run now \(run 2\)\. Nothing was opened/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    expect(screen.getByRole("button", { name: "Open its terminal" })).toBeTruthy();
+    expect(screen.getByTestId("carried").textContent).toBe("null");
+  });
+
+  it("opens nothing for a carried click when the task has no session by then, and says so", async () => {
+    answers({ native_task_detail: page(task({ status: "agreed", run: null })), native_task_view_open: opened() });
+    renderPage({ terminal: true, run: 1 });
+    expect(await screen.findByText("The terminal was not opened")).toBeTruthy();
+    expect(screen.getByText(/The task has no session now/)).toBeTruthy();
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  it("opens nothing for a carried click that names no run", async () => {
+    answers({ native_task_detail: page(task()), native_task_view_open: opened() });
+    renderPage({ terminal: true });
+    expect(await screen.findByRole("button", { name: "Open its terminal" })).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("carried").textContent).toBe("null"));
+    expect(asked("native_task_view_open")).toEqual([]);
+    expect(screen.queryByTestId("planner-outcome")).toBeNull();
+  });
+
+  // The app keeps what it read of a task for a few seconds, and shows that first. A click that
+  // was carried here is newer than it: what was read before the click decides nothing, and
+  // the page asks for a reading of its own.
+  it("decides a carried click from a reading that was asked for after it, never from what the window still held", async () => {
+    answers({ native_task_detail: page(task()), native_task_view_open: opened() });
+    renderPage({ terminal: true, run: 1 }, undefined, page(task({ status: "agreed", run: null })));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(screen.queryByText("The terminal was not opened")).toBeNull();
+  });
+
+  it("reads nothing for a carried click while the planner is not ready, whatever the window still held", async () => {
+    answers({ native_health: { ...ready, standing: "unavailable", note: "this platform has no Unix sockets", watcher: null }, native_task_detail: page(task()) });
+    renderPage({ terminal: true, run: 1 }, undefined, page(task()));
+    expect(await screen.findByText("The planner is not available in this run of the app")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("carried").textContent).toBe("null"));
+    await settle();
+    expect(asked("native_task_detail")).toEqual([]);
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  // The one reading the page asks for by itself is one: when it fails, the page says what it
+  // says of any reading that failed, and asks for no further one.
+  it("asks for one reading of its own for a carried click, and for no more when that fails", async () => {
+    // The reading takes a moment to fail, as a real one does: the page is shown reading, and then not.
+    const fails = () => new Promise((_, refuse) => setTimeout(() => refuse({ kind: "Internal", message: "the database is locked" }), 5));
+    answers({ native_task_detail: fails, native_task_view_open: opened() });
+    renderPage({ terminal: true, run: 1 }, undefined, page(task()));
+    await waitFor(() => expect(asked("native_task_detail")).toHaveLength(1));
+    await settle();
+    await settle();
+    await settle();
+    expect(asked("native_task_detail")).toHaveLength(1);
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  it("does not read the task again by itself for a carried click when it could not be read", async () => {
+    answers({ native_task_detail: () => Promise.reject({ kind: "Internal", message: "the database is locked" }), native_task_view_open: opened() });
+    renderPage({ terminal: true, run: 1 });
+    expect(await screen.findByText(/the database is locked/)).toBeTruthy();
+    await settle();
+    expect(asked("native_task_detail")).toHaveLength(1);
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  // A terminal that was open when its session went is not the next session's: nothing opens
+  // a terminal but a click, and that click was for the session that is gone.
+  it("opens no terminal by itself for a session that comes after the one whose terminal was open", async () => {
+    let now = task();
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened() });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(screen.getByTestId("terminal-pane")).toBeTruthy();
+    // The session is removed: the task has none, and the terminal goes with it.
+    now = task({ status: "agreed", run: null });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    // The task is started again: its new session's terminal waits for a click of its own.
+    now = task({ run: run({ id: 2, name: "bothq-pilot-1-c3d4", sight: "no_process" }) });
+    await readAgain();
+    expect(await screen.findByRole("button", { name: "Open its terminal" })).toBeTruthy();
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    expect(screen.queryByTestId("terminal-pane")).toBeNull();
+    expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]);
+    fireEvent.click(screen.getByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }, { task: 10, run: 2 }]));
+  });
+
+  // An opening can take long: it waits its turn for the task, and by then its session can be
+  // gone. What it answers is its own pane's: a terminal that was opened after it is not taken
+  // away by its refusal, and does not take its answer for its own.
+  it.each([
+    ["refusal", { outcome: "refused", report: report("nothing", "run_changed", "this terminal was asked for of run 1, and the task has another run now (run 2). Nothing was opened", null) } as ViewOpenView],
+    ["answer", opened({ run: 1, view: 3, wakes: true })],
+  ])("does not let an earlier opening's late %s touch the terminal that was opened after it", async (_, late) => {
+    const first = held<ViewOpenView>();
+    const second = held<ViewOpenView>();
+    let now = task();
+    let openings = 0;
+    answers({
+      native_task_detail: () => page(now),
+      native_task_view_open: () => (++openings === 1 ? first.promise : second.promise),
+      native_task_view_close: true,
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    // While that opening waits, the session goes and another comes, whose terminal is asked for by a click of its own.
+    now = task({ status: "agreed", run: null });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    now = task({ run: run({ id: 2, name: "bothq-pilot-1-c3d4" }) });
+    await readAgain();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }, { task: 10, run: 2 }]));
+
+    first.give(late);
+    await settle();
+    expect(screen.getByTestId("terminal-pane")).toBeTruthy();
+    expect(screen.getByText("Opening…")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Close terminal" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText("Opening it woke the session.")).toBeNull();
+    expect(screen.queryByTestId("planner-outcome")).toBeNull();
+
+    // The second opening answers: that is this pane's, and its view is the one a close names.
+    second.give(opened({ run: 2, view: 8 }));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Close terminal" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Close terminal" }));
+    await waitFor(() => expect(asked("native_task_view_close")).toEqual([{ task: 10, view: 8 }]));
+  });
+
+  // A refusal that comes after its pane was put away, with no newer one asked for, is still said.
+  it("says an opening's refusal when its terminal was put away meanwhile and no other was asked for", async () => {
+    const opening = held<ViewOpenView>();
+    let now = task();
+    answers({ native_task_detail: () => page(now), native_task_view_open: () => opening.promise });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toHaveLength(1));
+    now = task({ status: "agreed", run: null });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    opening.give({ outcome: "refused", report: report("nothing", "run_changed", "this terminal was asked for of run 1, and the task has no run that is not over. Nothing was opened", null) });
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText(/the task has no run that is not over/)).toBeTruthy();
+  });
+
+  // The task's session was replaced between two readings: the pane still shows the earlier
+  // one's last screen. What the page offers then names the session it would open, and says
+  // when that opening wakes it.
+  it("says that the terminal it shows is an earlier session's, and opens the new session's only on a click that says so", async () => {
+    let now = task({ run: run({ attached: true }) });
+    answers({ native_task_detail: () => page(now), native_task_view_open: (args: unknown) => opened({ run: (args as { run: number }).run }) });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Show its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Close terminal" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText(/what you see is/)).toBeNull();
+    now = task({ run: run({ id: 2, name: "bothq-pilot-1-c3d4", sight: "no_process" }) });
+    await readAgain();
+    expect(await screen.findByText(/The task has another session now; what you see is the last screen of the earlier one's terminal/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open it again" })).toBeNull();
+    expect(screen.getByText("The session is asleep: opening its terminal wakes it.")).toBeTruthy();
+    expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]);
+    fireEvent.click(screen.getByRole("button", { name: "Open the new session's terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }, { task: 10, run: 2 }]));
+  });
+
+  it("opens a terminal again for the session that is on the page at that click", async () => {
+    answers({ native_task_detail: () => page(task({ run: run({ attached: false }) })), native_task_view_open: opened() });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open it again" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }, { task: 10, run: 1 }]));
+    // A session that is awake is not said to be woken.
+    expect(screen.queryByText("The session is asleep: opening its terminal wakes it.")).toBeNull();
+  });
+
   it("shows the runner's refusal, and no terminal, when the opening is refused", async () => {
     answers({
       native_task_detail: page(task()),
@@ -665,6 +903,16 @@ describe("TaskPage — the session's terminal", () => {
     expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
     expect(screen.getByText("operation_unsettled")).toBeTruthy();
     expect(screen.getByText(/Its terminal is not opened meanwhile/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    expect(screen.getByRole("button", { name: "Open its terminal" })).toBeTruthy();
+  });
+
+  it("says so, and shows no terminal, when the opening could not be asked for", async () => {
+    answers({ native_task_detail: page(task()), native_task_view_open: () => Promise.reject({ kind: "Internal", message: "the planner has gone away" }) });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByText("Open the terminal: it could not be asked")).toBeTruthy();
+    expect(screen.getByText(/the planner has gone away/)).toBeTruthy();
     await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
     expect(screen.getByRole("button", { name: "Open its terminal" })).toBeTruthy();
   });
@@ -1085,7 +1333,7 @@ describe("TaskPage — from one task to another", () => {
     answers({ native_task_detail: byTask, native_task_view_open: () => opening.promise });
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
-    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10 }]));
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
     expect(screen.getByTestId("terminal-pane")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("link", { name: "to task eleven" }));
@@ -1098,7 +1346,7 @@ describe("TaskPage — from one task to another", () => {
     await waitFor(() => expect(qc.isFetching()).toBe(0));
     expect(screen.queryByTestId("terminal-pane")).toBeNull();
     expect(screen.queryByText("Opening it woke the session.")).toBeNull();
-    expect(asked("native_task_view_open")).toEqual([{ task: 10 }]);
+    expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]);
   });
 
   it("does not show an answer that comes back after its task was left", async () => {

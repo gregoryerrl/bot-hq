@@ -92,8 +92,9 @@ function ProjectPlannerOf() {
       case "start":
         return void action.run("Start", () => invoke<TaskStartedView>("native_task_start", { task: task.id }), describeStarted);
       case "open":
-        // The click is carried to the task's page, which opens the terminal for it.
-        return navigate(taskPath(project, task.id), { state: { terminal: true } });
+        // The click is carried to the task's page, which opens the terminal for it: of the
+        // run this row showed, and of no other the task may have by then.
+        return navigate(taskPath(project, task.id), { state: { terminal: true, run: task.run?.id ?? null } });
       case "message":
         // The dialog shows the answer to what is asked from it, and no earlier one.
         action.dismiss();

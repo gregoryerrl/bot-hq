@@ -62,12 +62,15 @@ import { Textarea } from "../components/ui/Textarea";
 // the moment of the start, which can be newer than what is on this page.
 //
 // **The terminal.** Nothing opens it but a click: opening can start the
-// session's client, and that can wake a session that sleeps. Leaving the page
-// does not close it (its client stays, and the task's row says "terminal
-// open"); "Close terminal" does, and can take a few seconds. Whether the view
-// this page opened has ended is told from a reading that was ASKED FOR after
-// the opening had answered, never from how much time has passed
-// (`viewHasEnded`).
+// session's client, and that can wake a session that sleeps. So an opening is
+// asked for of the run that was on the page (or on the project's row) at the
+// click, and the backend opens no other run's; and a pane goes when the task
+// has no session, so that none is left to open a later session's terminal by
+// itself. Leaving the page does not close a terminal (its client stays, and
+// the task's row says "terminal open"); "Close terminal" does, and can take a
+// few seconds. Whether the view this page opened has ended is told from a
+// reading that was ASKED FOR after the opening had answered, never from how
+// much time has passed (`viewHasEnded`).
 // ============================================================================
 
 /** The view this page opened: the run it is of, its number, and the tick at
@@ -77,6 +80,16 @@ interface Opened {
   view: number;
   at: number;
   wakes: boolean;
+}
+
+/** The pane that is mounted. Each opening mounts a new one, with a number no
+ *  other pane of the page has (`n`), and is asked for of the run that was on
+ *  the page at its click (`run`). `opened` is what that opening answered, once
+ *  it has: an answer is its own pane's, and no other's. */
+interface Pane {
+  n: number;
+  run: number;
+  opened: Opened | null;
 }
 
 /**
@@ -111,13 +124,19 @@ function TaskPageOf() {
   const location = useLocation();
   const navigate = useNavigate();
   const { ready, notice } = usePlannerHealth();
-  const read = useStampedQuery<TaskPageView>("native_task_detail", { task }, { enabled: ready && Number.isInteger(task) });
+  const readable = ready && Number.isInteger(task);
+  const read = useStampedQuery<TaskPageView>("native_task_detail", { task }, { enabled: readable });
   const action = usePlannerAction();
   const [asking, setAsking] = useState<Asking | null>(null);
   const [text, setText] = useState("");
-  // The pane that is mounted (each opening mounts a new one), and what its opening answered.
-  const [pane, setPane] = useState<number | null>(null);
-  const [opened, setOpened] = useState<Opened | null>(null);
+  // The pane that is mounted, with what its opening answered; and how many panes this page has had.
+  const [pane, setPane] = useState<Pane | null>(null);
+  const opened = pane?.opened ?? null;
+  const panes = useRef(0);
+  // A click on the task's "Terminal" button in the project's list, carried here: the run that
+  // was on that row. And the tick at which this page was entered.
+  const [carried, setCarried] = useState<number | null>(null);
+  const [entered] = useState(tick);
   // Claude Code's refusal to remove a session whose work would be lost, with the word it asks for.
   const [refusal, setRefusal] = useState<{ run: number; word: string; said: string } | null>(null);
 
@@ -147,46 +166,89 @@ function TaskPageOf() {
     },
     [showOutcome],
   );
-  const openView = useCallback(async (): Promise<TerminalOpening> => {
-    let answer: ViewOpenView;
-    try {
-      answer = await invoke<ViewOpenView>("native_task_view_open", { task });
-    } catch (e) {
-      show({ tone: "error", headline: "Open the terminal: it could not be asked", code: null, lines: [errorMessage(e)] });
-      setPane(null);
-      throw e;
-    }
-    if (answer.outcome === "refused") {
-      show(describeReport("Open the terminal", answer.report));
-      setPane(null);
-      throw { message: answer.report.text };
-    }
-    setOpened({ run: answer.run, view: answer.view, at: tick(), wakes: answer.wakes });
-    // Everything the backend says about this opening may have been said, and read, before
-    // this answer came: such readings do not count. One is asked for now, so that a client
-    // that ended at once is seen without anything else having to happen.
-    void readAgain.current();
-    return { key: answer.key, snapshot_b64: answer.snapshot_b64, end: answer.end, terminal: answer.terminal };
-  }, [task, show]);
+  /**
+   * Ask for the terminal of pane `of`: of the session of its run. The request names that run,
+   * and the backend opens no other run's (an opening can wake a session).
+   *
+   * An opening can take long: it waits its turn for the task. What it answers is its own
+   * pane's. A pane that was opened after it is neither taken away by its refusal nor given
+   * its answer, and a refusal that is behind a newer asking is not put in front of the user.
+   */
+  const openView = useCallback(
+    async (of: { n: number; run: number }): Promise<TerminalOpening> => {
+      const behind = () => panes.current !== of.n;
+      const putAway = () => setPane((now) => (now?.n === of.n ? null : now));
+      let answer: ViewOpenView;
+      try {
+        answer = await invoke<ViewOpenView>("native_task_view_open", { task, run: of.run });
+      } catch (e) {
+        if (!behind()) show({ tone: "error", headline: "Open the terminal: it could not be asked", code: null, lines: [errorMessage(e)] });
+        putAway();
+        throw e;
+      }
+      if (answer.outcome === "refused") {
+        if (!behind()) show(describeReport("Open the terminal", answer.report));
+        putAway();
+        throw { message: answer.report.text };
+      }
+      const answered: Opened = { run: answer.run, view: answer.view, at: tick(), wakes: answer.wakes };
+      setPane((now) => (now?.n === of.n ? { ...now, opened: answered } : now));
+      // Everything the backend says about this opening may have been said, and read, before
+      // this answer came: such readings do not count. One is asked for now, so that a client
+      // that ended at once is seen without anything else having to happen.
+      void readAgain.current();
+      return { key: answer.key, snapshot_b64: answer.snapshot_b64, end: answer.end, terminal: answer.terminal };
+    },
+    [task, show],
+  );
 
-  const openTerminal = useCallback(() => {
-    setOpened(null);
-    setPane((n) => (n ?? 0) + 1);
+  /** A click that opens a terminal: of the session of run `of`, the one on the page at the click. */
+  const openTerminal = useCallback((of: number) => {
+    panes.current += 1;
+    setPane({ n: panes.current, run: of, opened: null });
   }, []);
-  const hideTerminal = () => {
-    setPane(null);
-    setOpened(null);
-  };
+  const hideTerminal = () => setPane(null);
 
-  // A click on the task's "Terminal" button in the project's list is carried here, once.
+  // A click on the task's "Terminal" button in the project's list is carried here, once, with
+  // the run that was on that row. It is taken out of the history at once.
   useEffect(() => {
-    if ((location.state as { terminal?: boolean } | null)?.terminal) {
-      navigate(location.pathname, { replace: true, state: null });
-      openTerminal();
-    }
+    const state = location.state as { terminal?: boolean; run?: unknown } | null;
+    if (!state?.terminal) return;
+    navigate(location.pathname, { replace: true, state: null });
+    if (typeof state.run === "number") setCarried(state.run);
     // Only when the page is entered.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // It is carried out on the first reading of the task that was asked for after this page was
+  // entered. What the window still held from an earlier look is older than the click and
+  // says nothing of now: then one reading is asked for, when none is on its way, and no
+  // second one. (A task that is being read, or could not be read, is the page's to say, as
+  // for any visit.) Then the terminal is asked for of the row's run, which the backend
+  // refuses for any other; and not at all when the task has no session.
+  const asksOnce = useRef(false);
+  const reading = read.data;
+  const fetching = read.isFetching;
+  useEffect(() => {
+    if (carried === null || !readable || reading === undefined) return;
+    if (reading.issued <= entered) {
+      if (!fetching && !asksOnce.current) {
+        asksOnce.current = true;
+        void readAgain.current();
+      }
+      return;
+    }
+    setCarried(null);
+    if (live !== null && live.session !== null) return openTerminal(carried);
+    show({ tone: "neutral", headline: "The terminal was not opened", code: null, lines: ["The task has no session now."] });
+  }, [carried, readable, reading, fetching, entered, live, openTerminal, show]);
+
+  // A terminal is its session's. When the task has no session to show one of, the pane goes
+  // with it: one that stayed would be mounted again, and ask for its opening again, as soon
+  // as the task has a session, and that would be a later one nobody clicked for.
+  useEffect(() => {
+    if (pane !== null && row !== null && (live === null || live.session === null)) setPane(null);
+  }, [pane, row, live]);
 
   // A refusal belongs to the run it was said of.
   useEffect(() => {
@@ -228,6 +290,7 @@ function TaskPageOf() {
       describeViewClose,
     );
     // Closed, or no longer this page's to close: either way this pane has nothing more to show.
+    // (Nothing can have opened another meanwhile: every button waits for this answer.)
     if (closed !== undefined) hideTerminal();
   };
 
@@ -485,7 +548,7 @@ function TaskPageOf() {
               <h3 className="mb-2 font-headline-md text-headline-md">Terminal</h3>
               {pane === null ? (
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" disabled={busy} onClick={openTerminal}>
+                  <Button size="sm" disabled={busy} onClick={() => openTerminal(live.id)}>
                     {live.attached ? "Show its terminal" : "Open its terminal"}
                   </Button>
                   <span className="font-code-sm text-code-sm text-muted">
@@ -506,12 +569,19 @@ function TaskPageOf() {
                     {opened?.wakes && <span className="font-code-sm text-code-sm text-warning">Opening it woke the session.</span>}
                     {ended && (
                       <>
+                        {/* What is opened from here is the session on the page now, and the
+                            words say so when that is not the one whose screen is shown. */}
                         <span className="font-code-sm text-code-sm text-warning">
-                          This terminal's client has ended; what you see is its last screen. The session itself is not stopped by that.
+                          {opened?.run === live.id
+                            ? "This terminal's client has ended; what you see is its last screen. The session itself is not stopped by that."
+                            : "The task has another session now; what you see is the last screen of the earlier one's terminal."}
                         </span>
-                        <Button size="sm" disabled={busy} onClick={openTerminal}>
-                          Open it again
+                        <Button size="sm" disabled={busy} onClick={() => openTerminal(live.id)}>
+                          {opened?.run === live.id ? "Open it again" : "Open the new session's terminal"}
                         </Button>
+                        {live.sight === "no_process" && (
+                          <span className="font-code-sm text-code-sm text-muted">The session is asleep: opening its terminal wakes it.</span>
+                        )}
                         <Button size="sm" variant="ghost" onClick={hideTerminal}>
                           Hide
                         </Button>
@@ -519,7 +589,7 @@ function TaskPageOf() {
                     )}
                   </div>
                   <div className="h-96 overflow-hidden rounded border border-outline-variant">
-                    <TerminalPane key={pane} open={openView} active label={`Terminal of task ${row.number}`} />
+                    <TerminalPane key={pane.n} open={() => openView(pane)} active label={`Terminal of task ${row.number}`} />
                   </div>
                   <p className="mt-1 font-code-sm text-code-sm text-muted">
                     Leaving this page does not close it. What you type here goes to the session as its user.

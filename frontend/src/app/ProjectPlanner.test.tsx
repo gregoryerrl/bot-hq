@@ -295,11 +295,13 @@ describe("ProjectPlanner", () => {
     expect(asked("native_project_look")).toEqual([{ project: "pilot" }]);
   });
 
-  it("carries a click on a task's terminal to the task's page", async () => {
-    answers({ native_health: ready, native_tasks: board([task({ id: 3, number: 3, status: "running", run: run() })]) });
+  // Advisory 0a721892. The click is for the session this row showed: its run goes with it,
+  // and the task's page asks for that run's terminal and no other's.
+  it("carries a click on a task's terminal to the task's page, with the run the row showed", async () => {
+    answers({ native_health: ready, native_tasks: board([task({ id: 3, number: 3, status: "running", run: run({ id: 41 }) })]) });
     renderPlanner();
     fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
-    expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true}');
+    expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true,"run":41}');
   });
 
   it("makes a task from a title, where it comes from and a brief", async () => {
