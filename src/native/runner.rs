@@ -5718,6 +5718,8 @@ mod tests {
         let writing = tokio::spawn(async move { runner.follow_up_of(task, Some(1), "For the session I saw.", Actor::User).await });
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!starting.is_finished() && !writing.is_finished() && asked_of_the_old_run.iter().all(|one| !one.is_finished()), "something did not wait for the removal");
+        // The removal that is under way goes on; a removal that came after it, were one made, would not wait here.
+        *w.fake.remove_gate.lock().unwrap() = None;
         at_the_removal.add_permits(1);
         assert_eq!(word(&removing.await.unwrap()), (State::Succeeded, "removed"));
         assert_eq!(word(&starting.await.unwrap()), (State::Succeeded, "started"));
