@@ -47,13 +47,16 @@ pub struct ReportView {
     /// The operation's row, when one was written.
     pub op: Option<i64>,
     pub run: Option<i64>,
-    /// `succeeded`; `failed` (nothing was left half done, and it can be
-    /// asked for again); `unknown` (what became of it is not known, and it
-    /// is not repeated by itself); or `nothing` (there was nothing to do).
+    /// `succeeded`; `failed` (it did not do what was asked); `unknown` (what
+    /// became of it is not known, and it is not repeated by itself); or
+    /// `nothing` (there was nothing to do). The word alone promises nothing
+    /// more: a stop that failed may have put the task on hold or closed its
+    /// view, and something that was given up may still arrive. What was
+    /// left, and whether asking again makes sense, is in `code` and `text`.
     pub state: String,
     /// One fixed word for the outcome.
     pub code: String,
-    /// The outcome in words.
+    /// The outcome in words. Shown as it is.
     pub text: String,
 }
 

@@ -116,7 +116,8 @@ fn exit_word(came: Result<Ended, NoWordYet>, late: Option<Ended>) -> ExitWord {
     let (mut whole, mut text) = match &came {
         Ok(Ended::Clean(notes)) => (true, format!("the native area has ended{}", left(notes))),
         Ok(Ended::Incomplete(why)) => (false, format!("not all of the native area is known to have ended: {why}")),
-        Err(NoWordYet) => (false, "the native area's end had not said how it went when the app's time for it was up; it goes on by itself".to_string()),
+        // Nothing is promised of what comes after: once the app has gone, nothing of it goes on.
+        Err(NoWordYet) => (false, "the native area's end had not said how it went when the app's time for it was up".to_string()),
     };
     match &late {
         None => {}
@@ -891,7 +892,7 @@ mod tests {
         let not_whole = exit_word(Ok(Ended::Incomplete("the watcher was still at work".into())), None);
         assert!(!not_whole.whole && not_whole.text.contains("not all of the native area is known to have ended") && not_whole.text.contains("the watcher was still at work"), "{not_whole:?}");
         let no_word = exit_word(Err(NoWordYet), None);
-        assert!(!no_word.whole && no_word.text.contains("had not said how it went"), "{no_word:?}");
+        assert!(!no_word.whole && no_word.text.contains("had not said how it went") && !no_word.text.contains("goes on"), "{no_word:?}");
 
         // What the ending had to leave was ended afterwards: by now all of it has ended.
         let later = exit_word(Ok(Ended::Incomplete("a command was still under way".into())), Some(Ended::Clean(vec![])));
