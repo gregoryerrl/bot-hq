@@ -22,10 +22,12 @@ import {
   GIVE_UP_WORDS,
   MARK_LABEL,
   SEND_AGAIN_WORDS,
+  STOP_WORDS,
   actionsFor,
   askingWords,
   describeCancel,
   describeFollowUp,
+  describeHold,
   describeMarked,
   describeReport,
   describeSentAgain,
@@ -106,7 +108,9 @@ export function TaskPage() {
 
   // The offer to throw work away stands under Claude Code's own words about
   // it, and under nothing else: whatever is asked or shown next takes it away.
-  const { run: runAction, show: showOutcome, dismiss: dismissOutcome } = action;
+  // (It is drawn inside the strip that shows those words, so it goes from
+  // sight with them when they are dismissed.)
+  const { run: runAction, show: showOutcome } = action;
   const run = useCallback(
     <T,>(what: string, call: () => Promise<T>, describe: (answer: T) => Outcome) => {
       setRefusal(null);
@@ -121,11 +125,6 @@ export function TaskPage() {
     },
     [showOutcome],
   );
-  const dismiss = () => {
-    setRefusal(null);
-    dismissOutcome();
-  };
-
   const openView = useCallback(async (): Promise<TerminalOpening> => {
     let answer: ViewOpenView;
     try {
@@ -177,16 +176,7 @@ export function TaskPage() {
     run(what, () => invoke<ReportView>(command, { task, ...args }), (r) => describeReport(what, r));
 
   const hold = (on: boolean) =>
-    run(
-      on ? "Hold" : "Take the hold off",
-      () => invoke<null>("native_task_hold", { task, on }),
-      (): Outcome => ({
-        tone: "success",
-        headline: on ? "The task is on hold" : "The hold is off",
-        code: null,
-        lines: [on ? "None of its messages is delivered until you take the hold off." : "Its messages are delivered again."],
-      }),
-    );
+    run(on ? "Hold" : "Take the hold off", () => invoke<null>("native_task_hold", { task, on }), () => describeHold(on));
 
   const closeTerminal = async () => {
     if (!opened) return;
@@ -237,7 +227,9 @@ export function TaskPage() {
     if (sent !== undefined) setText("");
   };
 
-  const back = `/projects/${encodeURIComponent(project)}`;
+  // The task says which project it is of; the address only says where the page was reached from.
+  const itsProject = detail?.project ?? project;
+  const back = `/projects/${encodeURIComponent(itsProject)}`;
   const actions = row ? actionsFor(row) : [];
   const unsettled = row ? unsettledNotes(row) : null;
   const busy = action.busy !== null;
@@ -252,7 +244,7 @@ export function TaskPage() {
           </Link>{" "}
           /{" "}
           <Link to={back} className="hover:underline">
-            {project}
+            {itsProject}
           </Link>
         </p>
         {row && (
@@ -272,6 +264,9 @@ export function TaskPage() {
         )}
       </header>
 
+      {!Number.isInteger(task) && (
+        <p className="mb-4 font-body-md text-body-md text-muted">This address names no task.</p>
+      )}
       {notice && (
         <div className="mb-4">
           <OutcomeStrip outcome={notice} />
@@ -279,7 +274,7 @@ export function TaskPage() {
       )}
       {action.outcome && (
         <div className="mb-4">
-          <OutcomeStrip outcome={action.outcome} onDismiss={dismiss}>
+          <OutcomeStrip outcome={action.outcome} onDismiss={action.dismiss}>
             {refusal && (
               <Button
                 size="sm"
@@ -564,13 +559,7 @@ export function TaskPage() {
 
 const ASKING: Record<Asking["kind"], { title: string; words: string; confirm: string; danger: boolean }> = {
   deliver_now: { title: "Deliver its message now?", words: DELIVER_NOW_WORDS, confirm: "Deliver now", danger: true },
-  stop: {
-    title: "Stop the task's session?",
-    words:
-      "The session is stopped; it can be woken again. The task is put on hold first: nothing is sent to it until you take the hold off, whatever becomes of the stop. Its terminal is closed with it.",
-    confirm: "Stop",
-    danger: true,
-  },
+  stop: { title: "Stop the task's session?", words: STOP_WORDS, confirm: "Stop", danger: true },
   give_up: { title: "Give up what is not settled?", words: GIVE_UP_WORDS, confirm: "Give it up", danger: false },
   give_up_under_way: {
     title: "Give up what is under way?",
@@ -660,10 +649,17 @@ function RunMessages({
           );
         })}
       </ol>
+      {/* A session beside the run's own may be doing the same work. What was written down of it
+          is the backend's own words; nothing of a copy is ever removed by bot-hq. */}
       {run.copies.map((copy) => (
-        <p key={copy.session} className="mt-1 break-words font-code-sm text-code-sm text-warning">
-          Another session was found beside its own: {copy.session}
-          {copy.note && ` — ${copy.note}`}
+        <p
+          key={copy.session}
+          className="mt-1 break-words font-code-sm text-code-sm text-warning"
+          data-testid={`copy-${copy.session}`}
+        >
+          Another session was found beside this one's own: {copy.session}
+          {copy.cwd && ` in ${copy.cwd}`}.{copy.note && ` ${copy.note}`}
+          {!copy.stopped_at && " bot-hq has not stopped it."}
         </p>
       ))}
     </div>

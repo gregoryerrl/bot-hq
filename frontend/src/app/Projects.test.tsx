@@ -87,6 +87,18 @@ describe("Projects", () => {
     expect(screen.queryByRole("button", { name: "Enable" })).toBeNull();
   });
 
+  it("says so when where the planner stands cannot be read, and reads nothing of it", async () => {
+    answers({
+      native_health: () => Promise.reject({ kind: "Internal", message: "the window cannot reach the app" }),
+      list_projects: [registered("pilot", "/r")],
+    });
+    renderProjects();
+    expect(await screen.findByText("Where the planner stands could not be read")).toBeTruthy();
+    expect(screen.getByText("the window cannot reach the app")).toBeTruthy();
+    expect(asked("native_projects")).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Enable" })).toBeNull();
+  });
+
   it("lists the enabled projects with what their numbers count, and offers the others", async () => {
     answers({
       native_health: ready,

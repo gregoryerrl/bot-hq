@@ -15,6 +15,7 @@ import {
   describeCancel,
   describeCreated,
   describeFollowUp,
+  describeHold,
   describeLook,
   describeMarked,
   describeReport,
@@ -588,9 +589,13 @@ describe("what a command answered with", () => {
       "Sending it on: not known. it is not known whether it went",
       "It is saved under that name: do not send it a second time.",
     ]);
-    expect(describeFollowUp({ tag: "t", report: report("failed", "copy_started", "a copy was started") }).lines[1]).toBe(
+    // Also when sending it on failed: the message is saved, so this is a warning and no error.
+    const failed = describeFollowUp({ tag: "t", report: report("failed", "copy_started", "a copy was started") });
+    expect(failed.tone).toBe("warning");
+    expect(failed.lines).toEqual([
+      "Sending it on: not done. a copy was started",
       "It is saved under that name: do not send it a second time.",
-    );
+    ]);
   });
 
   it("says what sending again came to", () => {
@@ -625,6 +630,21 @@ describe("what a command answered with", () => {
     });
   });
 
+  it("says what a hold, and its taking off, mean for the task's messages", () => {
+    expect(describeHold(true)).toEqual({
+      tone: "success",
+      headline: "The task is on hold",
+      code: null,
+      lines: ["None of its messages is delivered until you take the hold off."],
+    });
+    expect(describeHold(false)).toEqual({
+      tone: "success",
+      headline: "The hold is off",
+      code: null,
+      lines: ["Its messages are delivered again."],
+    });
+  });
+
   it("says what a drop, a close and a look came to", () => {
     expect(describeCancel(true)).toMatchObject({ tone: "success", headline: "The message was dropped" });
     expect(describeCancel(false)).toEqual({
@@ -645,6 +665,13 @@ describe("what a command answered with", () => {
       headline: "The task files were looked at",
       code: null,
       lines: ["Every file under tasks/ was read, and none has a problem."],
+    });
+    // A look that was not whole is no "all well", also when it found no problem.
+    expect(describeLook({ problems: [], complete: false })).toEqual({
+      tone: "warning",
+      headline: "The task files were looked at",
+      code: null,
+      lines: ["Not every file under tasks/ could be read: nothing is said to be gone, and no problem is cleared."],
     });
     expect(
       describeLook({ problems: [{ path: "tasks/0003-x.md", why: "it has no `## Brief`" }], complete: false }),

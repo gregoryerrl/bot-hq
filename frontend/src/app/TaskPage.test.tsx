@@ -3,7 +3,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { TaskPage } from "./TaskPage";
+import { Providers } from "../Providers";
 import type {
   MessageView,
   NativeHealthView,
@@ -17,6 +19,12 @@ import type {
 } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
 // The pane itself has its own tests. Here it stands in as what the page gives
 // it: it asks for its opening once, as the real one does, and shows nothing.
 vi.mock("../components/TerminalPane", async () => {
@@ -32,6 +40,7 @@ vi.mock("../components/TerminalPane", async () => {
   };
 });
 const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
 
 const ready: NativeHealthView = {
   standing: "ready",
@@ -133,6 +142,8 @@ function page(
 function answers(table: Record<string, unknown>) {
   mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "native_health" && !("native_health" in table)) return ready;
+    // What `Providers` reads once on mount, for the classic sessions' stores.
+    if (cmd === "get_session_runtime") return [];
     if (!(cmd in table)) throw { kind: "Internal", message: `no answer for ${cmd}` };
     const answer = table[cmd];
     return typeof answer === "function" ? (answer as (a: unknown) => unknown)(args) : answer;
@@ -157,11 +168,11 @@ function Carried() {
 }
 
 let qc: QueryClient;
-function renderPage(state?: unknown) {
+function renderPage(state?: unknown, pathname = "/projects/pilot/tasks/10") {
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={[{ pathname: "/projects/pilot/tasks/10", state }]}>
+      <MemoryRouter initialEntries={[{ pathname, state }]}>
         <Routes>
           <Route
             path="projects/:project/tasks/:task"
@@ -198,6 +209,8 @@ const report = (state: string, code: string, text: string, of: number | null = 1
 
 beforeEach(() => {
   mockInvoke.mockReset();
+  mockListen.mockReset();
+  mockListen.mockImplementation(async () => () => {});
 });
 
 describe("TaskPage — the task", () => {
@@ -227,6 +240,26 @@ describe("TaskPage — the task", () => {
     expect(await screen.findByText(/it has no front matter/)).toBeTruthy();
     expect(screen.queryByText("Brief")).toBeNull();
     expect(screen.getByText("Working")).toBeTruthy();
+  });
+
+  // The address names a project and a task; the task says which project it is of.
+  it("leads back to the project the task is of, whatever the address says", async () => {
+    const elsewhere = page(task());
+    elsewhere.detail.project = "other project";
+    answers({ native_task_detail: elsewhere });
+    renderPage(undefined, "/projects/pilot/tasks/10");
+    await screen.findByRole("heading", { name: /#1 Tidy the README/ });
+    const back = screen.getByRole("link", { name: "other project" });
+    expect(back.getAttribute("href")).toBe("/projects/other%20project");
+    expect(screen.queryByRole("link", { name: "pilot" })).toBeNull();
+  });
+
+  it("says so, and asks for nothing, when the address names no task", async () => {
+    answers({});
+    renderPage(undefined, "/projects/pilot/tasks/latest");
+    expect(await screen.findByText("This address names no task.")).toBeTruthy();
+    expect(asked("native_task_detail")).toEqual([]);
+    expect(screen.getByRole("link", { name: "pilot" }).getAttribute("href")).toBe("/projects/pilot");
   });
 
   it("says so, and offers to try again, when the task cannot be read", async () => {
@@ -278,6 +311,36 @@ describe("TaskPage — where the planner stands", () => {
     expect(await screen.findByText("The planner is not available in this run of the app")).toBeTruthy();
     expect(screen.getByText("this platform has no Unix sockets")).toBeTruthy();
     expect(asked("native_task_detail")).toEqual([]);
+  });
+});
+
+// The page asks for nothing again by itself: rendered inside the real
+// `Providers`, so the wire from the event to this page's read is what is tested.
+describe("TaskPage — `native:changed`", () => {
+  it("reads the task again when the backend says something changed", async () => {
+    const handlers = new Map<string, (payload: unknown) => void>();
+    mockListen.mockImplementation(async (name, cb) => {
+      handlers.set(name as string, (payload) => (cb as (e: { payload: unknown }) => void)({ payload }));
+      return () => {};
+    });
+    let current = task({ run: run({ sight: "working" }) });
+    answers({ native_task_detail: () => page(current) });
+    render(
+      <Providers>
+        <MemoryRouter initialEntries={["/projects/pilot/tasks/10"]}>
+          <Routes>
+            <Route path="projects/:project/tasks/:task" element={<TaskPage />} />
+          </Routes>
+        </MemoryRouter>
+      </Providers>,
+    );
+    expect(await screen.findByText("Working")).toBeTruthy();
+    expect(asked("native_task_detail")).toHaveLength(1);
+    current = task({ run: run({ sight: "no_process" }) });
+    await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
+    handlers.get("native:changed")!({ project: "pilot" });
+    expect(await screen.findByText("Asleep")).toBeTruthy();
+    expect(asked("native_task_detail")).toHaveLength(2);
   });
 });
 
@@ -414,6 +477,34 @@ describe("TaskPage — messages", () => {
     fireEvent.click(within(old).getByRole("button", { name: "Use its text for a new message" }));
     expect((screen.getByLabelText("A message for the session") as HTMLTextAreaElement).value).toBe("Use tabs.");
     expect(mockInvoke.mock.calls.length).toBe(before);
+  });
+
+  // A session beside the task's own may be doing the same work: it is shown with where it is,
+  // what was written down of it, and whether bot-hq stopped it.
+  it("shows a session that was found beside the task's own, with where it is and what was done to it", async () => {
+    const t = task({ run: run({ copies: 2 }) });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          {
+            run: t.run as RunView,
+            messages: [],
+            copies: [
+              { session: "9f8e7d6c-0000-4000-8000-00000000000a", cwd: "/c/.claude/worktrees/tidy", first_seen_at: "2026-11-12T00:50:00Z", stopped_at: null, note: "seen in Claude Code's list under the run's name" },
+              { session: "1a2b3c4d-0000-4000-8000-00000000000b", cwd: null, first_seen_at: "2026-11-12T00:51:00Z", stopped_at: "2026-11-12T00:52:00Z", note: "a wake of 2db186c2 started this copy, which got bhq-fu-aaaa. It was stopped, and nothing of it was removed." },
+            ],
+          },
+        ],
+      }),
+    });
+    renderPage();
+    const first = await screen.findByTestId("copy-9f8e7d6c-0000-4000-8000-00000000000a");
+    expect(first.textContent).toContain("9f8e7d6c-0000-4000-8000-00000000000a in /c/.claude/worktrees/tidy");
+    expect(first.textContent).toContain("seen in Claude Code's list under the run's name");
+    expect(first.textContent).toContain("bot-hq has not stopped it.");
+    const second = screen.getByTestId("copy-1a2b3c4d-0000-4000-8000-00000000000b");
+    expect(second.textContent).toContain("It was stopped, and nothing of it was removed.");
+    expect(second.textContent).not.toContain("bot-hq has not stopped it.");
   });
 
   it("drops a message only after it was asked", async () => {
@@ -605,6 +696,9 @@ describe("TaskPage — stopping, removing, giving up", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     const second = await screen.findByRole("dialog");
+    // What a stop means is said before it is asked for: the task is held, and its terminal closed.
+    expect(within(second).getByText(/The task is put on hold first/)).toBeTruthy();
+    expect(within(second).getByText(/Its terminal is closed with it/)).toBeTruthy();
     expect(asked("native_task_stop")).toEqual([]);
     fireEvent.click(within(second).getByRole("button", { name: "Stop" }));
     expect(await screen.findByText("Stop: done")).toBeTruthy();
@@ -696,8 +790,13 @@ describe("TaskPage — stopping, removing, giving up", () => {
   });
 
   // The offer to throw work away stands under Claude Code's own words about it, and under nothing else.
-  it("forgets a refusal once something else was asked, or its words were dismissed", async () => {
-    answers({ native_task_detail: page(task()), native_task_remove: report("failed", "refused_by_claude", refusal), native_task_hold: null });
+  it("forgets a refusal once something else was asked or answered", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_remove: report("failed", "refused_by_claude", refusal),
+      native_task_hold: null,
+      native_task_view_open: { outcome: "refused", report: report("nothing", "operation_unsettled", "a removal of the session is not settled") },
+    });
     renderPage();
     const refuse = async () => {
       fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
@@ -709,13 +808,16 @@ describe("TaskPage — stopping, removing, giving up", () => {
     expect(await screen.findByText("The task is on hold")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
 
+    // Also under an answer that no button of the strip's own asked for: the terminal's opening.
+    await refuse();
+    fireEvent.click(screen.getByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+
+    // And it goes from sight with its words.
     await refuse();
     fireEvent.click(screen.getByRole("button", { name: "dismiss" }));
-    await waitFor(() => expect(screen.queryByTestId("planner-outcome")).toBeNull());
-    // Nothing brings the offer back but Claude Code refusing again.
-    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
-    expect(await screen.findByText("The task is on hold")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull());
   });
 
   it("gives up what is not known of this session, after asking", async () => {

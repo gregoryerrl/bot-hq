@@ -16,10 +16,12 @@ import type {
 import {
   DELIVER_NOW_WORDS,
   GIVE_UP_WORDS,
+  STOP_WORDS,
   actionsFor,
   askingWords,
   describeCreated,
   describeFollowUp,
+  describeHold,
   describeLook,
   describeMarked,
   describeReport,
@@ -82,6 +84,8 @@ export function ProjectPlanner() {
         // The click is carried to the task's page, which opens the terminal for it.
         return navigate(taskPath(project, task.id), { state: { terminal: true } });
       case "message":
+        // The dialog shows the answer to what is asked from it, and no earlier one.
+        action.dismiss();
         return setMessaging(task);
       case "hold":
       case "unhold": {
@@ -89,12 +93,7 @@ export function ProjectPlanner() {
         return void action.run(
           on ? "Hold" : "Take the hold off",
           () => invoke<null>("native_task_hold", { task: task.id, on }),
-          (): Outcome => ({
-            tone: "success",
-            headline: on ? "The task is on hold" : "The hold is off",
-            code: null,
-            lines: [on ? "None of its messages is delivered until you take the hold off." : "Its messages are delivered again."],
-          }),
+          () => describeHold(on),
         );
       }
       case "deliver_now":
@@ -137,7 +136,15 @@ export function ProjectPlanner() {
               <Button size="sm" disabled={action.busy !== null} onClick={() => void look()}>
                 Look at the task files again
               </Button>
-              <Button size="sm" variant="primary" disabled={action.busy !== null} onClick={() => setCreating(true)}>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={action.busy !== null}
+                onClick={() => {
+                  action.dismiss();
+                  setCreating(true);
+                }}
+              >
                 New task
               </Button>
             </div>
@@ -212,7 +219,7 @@ export function ProjectPlanner() {
           asking?.kind === "deliver_now"
             ? DELIVER_NOW_WORDS
             : asking?.kind === "stop"
-              ? "The session is stopped; it can be woken again. The task is put on hold first: nothing is sent to it until you take the hold off, whatever becomes of the stop."
+              ? STOP_WORDS
               : GIVE_UP_WORDS
         }
         confirmLabel={asking?.kind === "deliver_now" ? "Deliver now" : asking?.kind === "stop" ? "Stop" : "Give it up"}

@@ -326,6 +326,10 @@ export function actionsFor(task: TaskView): TaskAction[] {
   return actions;
 }
 
+/** What a stop does, for whoever is about to ask for it. */
+export const STOP_WORDS =
+  "The session is stopped; it can be woken again. The task is put on hold first: nothing is sent to it until you take the hold off, whatever becomes of the stop. Its terminal is closed with it.";
+
 /** What "deliver now" does, for whoever is about to ask for it. */
 export const DELIVER_NOW_WORDS =
   "This stops the session in the middle of what it is doing: the turn it is in is cut off, and what that turn had not finished is not finished. Then the session is woken with the message that waits.";
@@ -487,6 +491,13 @@ export function describeSentAgain(again: SentAgainView): Outcome {
       "A wake that carried the old message and was given up can still arrive: the session may then be told the same thing twice.",
     ],
   };
+}
+
+/** A hold that was put on, or taken off. (The command answers with nothing: it either did it or is an error.) */
+export function describeHold(on: boolean): Outcome {
+  return on
+    ? { tone: "success", headline: "The task is on hold", code: null, lines: ["None of its messages is delivered until you take the hold off."] }
+    : { tone: "success", headline: "The hold is off", code: null, lines: ["Its messages are delivered again."] };
 }
 
 export function describeCancel(dropped: boolean): Outcome {

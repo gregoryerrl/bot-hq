@@ -215,6 +215,7 @@ describe("ProjectPlanner", () => {
     renderPlanner();
     fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
     expect(asked("native_task_stop")).toEqual([]);
+    expect(within(await screen.findByRole("dialog")).getByText(/The task is put on hold first/)).toBeTruthy();
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop" }));
     await waitFor(() => expect(asked("native_task_stop")).toEqual([{ task: 3 }]));
     // A stop that failed promises nothing about what was left: its own words say it.
@@ -293,6 +294,27 @@ describe("ProjectPlanner", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByText("Task 7 was made, as an idea")).toBeTruthy();
     expect(screen.getByText("wrote tasks/0007-x.md (snapshot 9f8e7d6)")).toBeTruthy();
+  });
+
+  // A dialog shows the answer to what is asked from it, and no earlier answer.
+  it("opens its dialogs without an earlier answer in them", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([task({ id: 3, number: 3, status: "running", run: run() })]),
+      native_task_hold: null,
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Hold" }));
+    expect(await screen.findByText("The task is on hold")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(within(await screen.findByRole("dialog")).queryByTestId("planner-outcome")).toBeNull();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(await screen.findByText("The task is on hold")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Message…" }));
+    expect(within(await screen.findByRole("dialog")).queryByTestId("planner-outcome")).toBeNull();
   });
 
   it("keeps the new task's words when it could not be made, and says why", async () => {
