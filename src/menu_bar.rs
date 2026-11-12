@@ -55,6 +55,8 @@ pub const MAIN_WINDOW: &str = "main";
 /// with the number of that asking (`{ "request": n }`). Nothing is hidden
 /// until the page has answered with that number: [`MenuBar::hide_ready`].
 pub const HIDING_EVENT: &str = "menu-bar:hiding";
+/// Said to the window's page when how the preference stands has changed.
+pub const CHANGED_EVENT: &str = "menu-bar:changed";
 /// How long the page has to answer an asking to hide the window. An answer
 /// that comes later hides nothing.
 pub const HIDE_WAIT: Duration = Duration::from_secs(5);
@@ -198,6 +200,9 @@ pub trait Os: Send + Sync + 'static {
     /// on, so that a showing that came meanwhile is not undone. `Ok(false)`:
     /// it was no longer wanted, and nothing was hidden.
     fn hide_window(&self, still_wanted: Box<dyn FnOnce() -> bool + Send>) -> BoxFuture<'_, Result<bool, String>>;
+    /// Tell whoever shows the preference that how it stands has changed.
+    /// Never waits.
+    fn changed(&self);
 }
 
 /// Where the preference is kept.
@@ -412,11 +417,13 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
     pub async fn set(&self, on: bool) -> Result<View, String> {
         let mut state = self.transition.lock().await;
         self.started(&mut state).await;
-        match on {
-            true => self.switch_on(&mut state).await?,
-            false => self.switch_off(&mut state).await?,
-        }
-        Ok(self.noted(&state))
+        let switched = match on {
+            true => self.switch_on(&mut state).await,
+            false => self.switch_off(&mut state).await,
+        };
+        // Noted however the switching went: the start it may have carried out stands.
+        let view = self.noted(&state);
+        switched.map(|()| view)
     }
 
     /// Read what is saved and put it into effect, if that has not been done.
@@ -525,7 +532,9 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
         mark_of(&(self.tasks)(), Utc::now(), &chrono::Local)
     }
 
-    /// Note how `state` stands, for [`Self::view`], and give it.
+    /// Note how `state` stands, for [`Self::view`], and give it. When that
+    /// is not what was noted last, whoever shows it is told: a reader that
+    /// came while a start or a switching was under way reads again.
     fn noted(&self, state: &State) -> View {
         let wanted = match state.wanted {
             Wanted::Off => "off",
@@ -533,7 +542,10 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
             Wanted::Unreadable(_) => "unreadable",
         };
         let view = View { wanted, effective: state.icon.is_some(), trouble: state.trouble.clone() };
-        *self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view.clone();
+        let was = std::mem::replace(&mut *self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), view.clone());
+        if was != view {
+            self.os.changed();
+        }
         view
     }
 }
@@ -649,7 +661,7 @@ pub mod os {
     use std::sync::{Arc, Mutex};
     use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
     use tauri::tray::TrayIconBuilder;
-    use tauri::{AppHandle, Manager};
+    use tauri::{AppHandle, Emitter, Manager};
 
     /// The menu's "Show bot-hq".
     pub const SHOW_ITEM: &str = "menu-bar-show";
@@ -812,6 +824,12 @@ pub mod os {
                 .await?
             })
         }
+
+        fn changed(&self) {
+            if let Err(failed) = self.app.emit(super::CHANGED_EVENT, ()) {
+                tracing::warn!("the window was not told that the menu bar preference had changed: {failed}");
+            }
+        }
     }
 }
 
@@ -848,6 +866,8 @@ mod tests {
         at_the_hide: Mutex<Option<Arc<Semaphore>>>,
         /// What the next hidings of the window come to. None left: it is hidden.
         hidings: Mutex<VecDeque<Result<(), String>>>,
+        /// How often it was said that how the preference stands has changed.
+        changes: AtomicU64,
         /// How often the window was asked to hide itself.
         hide_asks: AtomicU64,
     }
@@ -863,6 +883,10 @@ mod tests {
 
         fn marks_for(&self, generation: u64) -> usize {
             self.marks.lock().unwrap().iter().filter(|(of, _)| *of == generation).count()
+        }
+
+        fn changes(&self) -> u64 {
+            self.changes.load(Ordering::SeqCst)
         }
 
         /// How often the window was asked to hide itself.
@@ -934,6 +958,10 @@ mod tests {
                 self.hidden.store(true, Ordering::SeqCst);
                 Ok(true)
             })
+        }
+
+        fn changed(&self) {
+            self.changes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1484,6 +1512,44 @@ mod tests {
         let asked = w.bar.hiding();
         assert!(!w.bar.hide_ready(asked).await);
         assert!(!w.hidden());
+    }
+
+    /// Advisory 8e43a190. How the preference stands is said whenever it
+    /// changes, so that whoever read it while the start was still under way
+    /// reads it again. And a switching that fails after the start has put a
+    /// saved "on" into effect leaves what stands noted: it is on.
+    #[tokio::test]
+    async fn how_it_stands_is_said_when_it_changes_and_noted_when_a_switching_fails() {
+        let w = World::saved(Some("1"));
+        let at_the_icon = w.hold_the_icon();
+        let starting = tokio::spawn({
+            let bar = w.bar.clone();
+            async move { bar.start().await }
+        });
+        settle().await;
+        // A reader that comes now is told what stands now: nothing is in effect yet.
+        assert_eq!((w.bar.view(), w.os.changes()), (view("off", false), 0));
+        at_the_icon.add_permits(1);
+        assert_eq!(answer(starting).await, view("on", true));
+        assert_eq!((w.bar.view(), w.os.changes()), (view("on", true), 1), "nobody was told that it had come into effect");
+        // What does not change is not said again.
+        w.bar.set(true).await.unwrap();
+        assert_eq!(w.os.changes(), 1);
+        w.bar.set(false).await.unwrap();
+        assert_eq!(w.os.changes(), 2);
+
+        // The first thing asked of an owner is a switching off, of a saved "on", and the
+        // window cannot be shown: it is on, in effect, and that is what a reader is told.
+        let w = World::saved(Some("1"));
+        w.os.showings.lock().unwrap().push_back(Err("the window is gone".to_string()));
+        assert!(w.bar.set(false).await.is_err());
+        assert_eq!((w.bar.view(), w.os.changes(), w.bar.close_requested(MAIN_WINDOW)), (view("on", true), 1, CloseAction::Hide));
+        // A start whose icon could not be made is said too, with what is wrong.
+        let w = World::saved(Some("1"));
+        w.os.makings.lock().unwrap().push_back(Err("no status bar".to_string()));
+        let started = w.bar.start().await;
+        assert!(started.trouble.is_some());
+        assert_eq!((w.bar.view(), w.os.changes()), (started, 1));
     }
 
     /// An owner that is started a second time makes no second icon.
