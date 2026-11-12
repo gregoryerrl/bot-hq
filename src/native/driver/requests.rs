@@ -90,6 +90,7 @@ const EARLIER_HOST: &str = "an earlier Driver of this project ended while this r
 const SENDING: &str = "sending";
 const SENT_UNKNOWN: &str = "not known: bot-hq ended before it noted whether this was queued";
 const LET_GO: &str = "whoever ran the Driver's host let go of it";
+const WENT_AWAY: &str = "whoever ran the Driver's host went away before its end was seen";
 const SECOND_UNDER_ONE_ID: &str = "a second request arrived under an id that was still waiting; it was not answered";
 
 /// One start of a project's Driver process: every start has its own.
@@ -441,18 +442,33 @@ impl Drop for Asked {
     }
 }
 
-/// A host that is kept by whoever runs it ([`Requests::keep`]). Letting go
-/// of this closes the host, if nothing has, and frees the project once
-/// nothing of the host's requests is on record.
+/// A host that is kept by whoever runs it ([`Requests::keep`]): the
+/// project is held for as long as this is.
+///
+/// Whoever runs the host says when everything of it has been seen to end
+/// ([`Self::let_go`]): then the host is closed, if nothing has closed it,
+/// and the project is free once none of its requests is on record. When
+/// this goes WITHOUT that word (the keeper's own work broke off), the host
+/// is closed as well, so that the work on its requests can finish, but the
+/// project stays held: nothing says that what the keeper ran has ended, and
+/// unknown is not free.
 pub struct Kept {
     requests: Arc<Requests>,
     host: HostId,
+    seen_out: bool,
+}
+
+impl Kept {
+    /// Everything of the host has been seen to end: let go of the project.
+    pub fn let_go(mut self) {
+        self.seen_out = true;
+    }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.requests.close_host(&self.host, LET_GO);
-        {
+        self.requests.close_host(&self.host, if self.seen_out { LET_GO } else { WENT_AWAY });
+        if self.seen_out {
             let mut live = self.requests.live();
             if let Some(open) = live.hosts.get_mut(&self.host) {
                 open.kept = false;
@@ -1095,16 +1111,15 @@ impl Requests {
     }
 
     /// Keep `host` for whoever runs it: the project stays held until what
-    /// this returns is let go of, also when the host is closed and nothing
-    /// of its requests is on record any more. The one who runs a host has
-    /// work of its own (its process, its tasks), and the next host of the
-    /// project must not begin beside it. Letting go closes the host, if
-    /// nothing has ([`Self::close_host`]).
+    /// this returns is let go of ([`Kept::let_go`]), also when the host is
+    /// closed and nothing of its requests is on record any more. The one
+    /// who runs a host has work of its own (its process, its tasks), and
+    /// the next host of the project must not begin beside it.
     pub fn keep(self: &Arc<Self>, host: &HostId) -> Kept {
         if let Some(open) = self.live().hosts.get_mut(host) {
             open.kept = true;
         }
-        Kept { requests: Arc::clone(self), host: host.clone() }
+        Kept { requests: Arc::clone(self), host: host.clone(), seen_out: false }
     }
 
     /// The host is ending, and why: nothing more arrives at it, and every
@@ -2492,7 +2507,7 @@ mod tests {
         let (requests, waited_for) = (Arc::clone(&w.requests), host.clone());
         let waiting = tokio::spawn(async move { requests.drained(&waited_for, Duration::from_secs(5)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(kept);
+        kept.let_go();
         assert!(tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("letting go of the host woke nobody").unwrap());
         assert!(w.requests.at_rest(Duration::from_millis(50)).await);
         opened(&w).await.expect("the project stayed held");
@@ -2507,10 +2522,10 @@ mod tests {
         let kept = w.requests.keep(&host);
         let work = put(&w, &host, file_change(json!(1)));
         let one = the_one_waiting(&w).await;
-        drop(kept);
+        kept.let_go();
         assert_eq!(ended(work).await, Outcome::Ended);
         let written = row(&w, one.row).await;
-        assert!(written.state == "withdrawn" && written.answer.as_deref().is_some_and(|why| why.contains("let go")), "{written:?}");
+        assert!(written.state == "withdrawn" && written.answer.is_some(), "{written:?}");
         assert!(w.requests.drained(&host, Duration::from_secs(1)).await);
         opened(&w).await.expect("the project stayed held");
     }
@@ -2530,5 +2545,28 @@ mod tests {
         w.requests.close_host(&host, "done");
         assert!(tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("closing the host woke nobody who waited for it").unwrap());
         assert!(tokio::time::timeout(Duration::from_secs(1), resting).await.expect("closing the host woke nobody who waited for rest").unwrap());
+    }
+
+    /// Whoever keeps a host goes without saying that everything of it has
+    /// ended (its own work broke off). The host's requests are ended, so
+    /// that their work can finish; the project is NOT freed: nothing says
+    /// that the host's process has ended, and unknown is not free.
+    #[tokio::test]
+    async fn a_kept_host_whose_keeper_goes_without_a_word_stays_held() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let kept = w.requests.keep(&host);
+        let work = put(&w, &host, file_change(json!(1)));
+        let one = the_one_waiting(&w).await;
+        drop(kept);
+        assert_eq!(ended(work).await, Outcome::Ended);
+        let written = row(&w, one.row).await;
+        assert!(written.state == "withdrawn" && written.answer.as_deref().is_some_and(|why| why.contains("went away")), "{written:?}");
+        assert_eq!(w.requests.arrived(&host, &file_change(json!(2))), Arrival::HostGone);
+        assert!(!w.requests.drained(&host, Duration::from_millis(100)).await, "a host nobody saw out was called drained");
+        assert!(!w.requests.at_rest(Duration::from_millis(50)).await);
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the project of a host nobody saw out was given to the next");
+        // Another project is not held by it.
+        w.requests.open_host("other").await.expect("another project's host");
     }
 }

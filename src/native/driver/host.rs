@@ -10,12 +10,15 @@
 //! refused ([`check_home`]): its hooks file would put every tool call of the
 //! Driver to bot-hq's gate.
 //!
-//! **One owner.** Everything a start brings into being belongs to one task:
-//! the transport's two tasks, the process, the first steps, the work on
-//! every request. The handle ([`Host`]) can ask that task to end and wait for
-//! it; letting go of the handle asks too. Once the project is held, nothing
-//! is done in the future of whoever called [`Host::start`], so that future
-//! can be dropped at any moment and leaves nothing half-made.
+//! **One owner.** Everything a start brings into being belongs to one task
+//! (`own`): the project, the process, the transport's two tasks. The reading
+//! (the first steps with Codex, and everything Codex sends) is a task of its
+//! own that the owner watches, so that the reading's breaking off is seen
+//! and leads to the same end as anything else. The handle ([`Host`]) can ask
+//! for the end and wait for it; letting go of the handle asks too. Once the
+//! project is held, nothing is done in the future of whoever called
+//! [`Host::start`], so that future can be dropped at any moment and leaves
+//! nothing half-made.
 //!
 //! **The reader never waits.** Codex's lines are taken in the order they
 //! came. A request is noted at once ([`Requests::arrived`]) and worked on in
@@ -33,20 +36,28 @@
 //! ([`Host::broken_work`]).
 //!
 //! **The end, in this order:** nothing more arrives, and every open request
-//! is settled as ended ([`Requests::close_host`]); the process is ended,
-//! with what hangs under it, while its input is still open (a process that
-//! sees its input close can end by itself, and what it had started is then
-//! found no more); the transport is closed, which frees a send that waits
-//! behind a writer that is stalled; then the tasks are waited for, each
-//! writing down what became of its request. Whoever waits for the
-//! end sets one deadline for all of it ([`Host::shut_down`]) and is told
-//! when it ran out with something still under way. That work is not cut off
-//! for it: it stays the host's, and the end can be asked for again.
+//! is settled as ended ([`Requests::close_host`]); the process is told to
+//! end, with what hangs under it, while its input is still open (a process
+//! that sees its input close can end by itself, and what it had started is
+//! then found no more); the transport is closed, which frees a send that
+//! waits behind a writer that is stalled; then the process's end and the
+//! tasks are waited for, each task writing down what became of its request.
 //!
-//! **What the end does not reach.** The process is ended as a tree: itself
-//! and whatever hangs under it at that moment. A command of the Driver's
-//! shell that has left that tree (its parent ended) is not looked for, and
-//! when Codex ends by itself nothing under it is looked for at all.
+//! **The project is held until the process has been seen to end.** A look
+//! for its end that runs out, and a wait that fails, are not its end: the
+//! host says that it is held up ([`Status::Ending`]), tells the process
+//! again, and looks on. Whoever waits for the end sets one deadline for all
+//! of it ([`Host::shut_down`]) and is told when it ran out with something
+//! still under way. That is not cut off for it: it stays the host's, and
+//! the end can be asked for again. Should the owner itself break off,
+//! nothing saw the process end: the host is not called ended but lost
+//! ([`Status::Lost`]), and its project stays held.
+//!
+//! **What the end does not reach.** The process is told to end as a tree:
+//! itself and whatever hangs under it at that moment. No signal goes to its
+//! process group. A command of the Driver's shell that has left the tree
+//! (its parent ended) is not looked for, and when Codex ends by itself
+//! nothing under it is looked for at all.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -88,7 +99,8 @@ const OPT_OUT: [&str; 8] = [
 /// How much of what the process last wrote to its error output is kept.
 const LAST_WORDS: usize = 2_000;
 const LET_GO: &str = "the Driver's host was let go of";
-const BROKE_OFF: &str = "the host's own work broke off";
+const READING_BROKE_OFF: &str = "the host's reading of Codex broke off";
+const LOST: &str = "the host's own work broke off before its process was seen to end; the project stays held until bot-hq is started again";
 
 /// The command that starts the Driver's Codex, whole: nothing else of the
 /// app's reaches the process.
@@ -176,13 +188,23 @@ pub struct Exit {
     pub last_words: Option<LastWords>,
 }
 
+/// What was seen of the process's end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// It has ended.
+    Seen(Exit),
+    /// Whether it has ended could not be seen, and why. It is not taken to
+    /// have ended.
+    Unseen(String),
+}
+
 /// The Driver's Codex process, as its host needs it.
 pub trait Process: Send + 'static {
-    /// End the process and what hangs under it. Said again, or after its
-    /// end, it does nothing.
+    /// Tell the process and what hangs under it to end. Said again, it is
+    /// told again; after its end was seen, it does nothing.
     fn kill(&mut self);
-    /// Wait until the process has ended.
-    fn ended(&mut self) -> BoxFuture<'_, Exit>;
+    /// Wait until the process has ended, or until that cannot be seen.
+    fn ended(&mut self) -> BoxFuture<'_, End>;
 }
 
 /// A started process, what it writes and what it reads. The process comes
@@ -206,27 +228,40 @@ struct Child {
     said_last: Arc<Mutex<Vec<u8>>>,
     /// The reading of its error output, until that has been seen to end.
     reading: Option<tokio::task::JoinHandle<()>>,
+    /// A wait for it has failed: it may have been collected behind this
+    /// handle's back, and then its id is not its own any more.
+    unwatched: bool,
 }
 
 impl Process for Child {
     fn kill(&mut self) {
-        // While it has not been seen to end, its id is its own: an ended
-        // and collected process's id can be another process's by now.
-        if let Some(pid) = self.child.id() {
-            crate::process::kill_process_tree(pid);
+        // While its end has not been seen, its id is its own: the id of a process that
+        // has ended and been collected can be another process's by now. So nothing is
+        // signalled once its end was seen, and nothing once a wait for it has failed:
+        // that is what a wait says when something else has collected the process.
+        if self.unwatched {
+            return;
         }
+        let Some(pid) = self.child.id() else { return };
+        crate::process::kill_process_tree(pid);
         let _ = self.child.start_kill();
     }
 
-    fn ended(&mut self) -> BoxFuture<'_, Exit> {
+    fn ended(&mut self) -> BoxFuture<'_, End> {
         Box::pin(async move {
             let how = match self.child.wait().await {
                 Ok(status) => match status.code() {
                     Some(code) => format!("it exited with code {code}"),
                     None => format!("it was ended from outside ({status})"),
                 },
-                Err(unseen) => format!("its end could not be seen ({unseen})"),
+                // Not an end: whoever asked looks again. From here on the process is not
+                // signalled by its id any more (see `kill`).
+                Err(unseen) => {
+                    self.unwatched = true;
+                    return End::Unseen(format!("{unseen}; it is no longer told to end, for its id may be another process's by now"));
+                }
             };
+            // Its last words are usually its reason: the reading of them gets a moment.
             if let Some(reading) = self.reading.as_mut() {
                 if tokio::time::timeout(LAST_WORDS_WITHIN, reading).await.is_ok() {
                     self.reading = None;
@@ -234,7 +269,7 @@ impl Process for Child {
             }
             let said = self.said_last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             let said = String::from_utf8_lossy(&said).trim().to_string();
-            Exit { how, last_words: (!said.is_empty()).then_some(LastWords(said)) }
+            End::Seen(Exit { how, last_words: (!said.is_empty()).then_some(LastWords(said)) })
         })
     }
 }
@@ -293,7 +328,7 @@ pub fn spawn(launch: &Launch) -> Result<Wires> {
     };
     let said_last = Arc::new(Mutex::new(Vec::new()));
     let reading = tokio::spawn(keep_the_end(errors, Arc::clone(&said_last)));
-    Ok(Wires { process: Box::new(Child { child, said_last, reading: Some(reading) }), reader: Box::new(reader), writer: Box::new(writer) })
+    Ok(Wires { process: Box::new(Child { child, said_last, reading: Some(reading), unwatched: false }), reader: Box::new(reader), writer: Box::new(writer) })
 }
 
 /// One call of a tool, as Codex sent it.
@@ -433,7 +468,10 @@ async fn first_steps(client: &CodexClient, seed: &Seed) -> Result<Thread> {
 pub struct Limits {
     /// The first steps with Codex, all of them together.
     pub start: Duration,
-    /// From telling the process to end until its end is seen.
+    /// How long the process's end is looked for at a time, once it was told
+    /// to end. When that runs out the process is not taken to have ended:
+    /// the host says that it is held up, tells the process again, and looks
+    /// on.
     pub reap: Duration,
     /// After Codex's output has closed: how long its own end is waited for
     /// before it is ended from here (its own end says more than a closed
@@ -455,10 +493,16 @@ pub enum Status {
     /// The thread is there.
     Running(Thread),
     /// It is ending, and why. What it had under way is being seen out.
-    Ending { why: String },
-    /// It has ended: why, how its process ended, and what that last wrote
-    /// to its error output.
+    /// `held_up` says what its end still waits for, when that takes long:
+    /// its process has not been seen to end.
+    Ending { why: String, held_up: Option<String> },
+    /// It has ended, and its process was seen to end: why, how the process
+    /// ended, and what it last wrote to its error output.
     Ended { why: String, exit: String, last_words: Option<LastWords> },
+    /// The host's own work broke off before its end was seen. Its requests
+    /// are ended; whether its process has ended is not known, and the
+    /// project stays held until bot-hq is started again.
+    Lost { why: String },
 }
 
 /// What came of asking a host to end.
@@ -510,7 +554,7 @@ impl Works {
     }
 }
 
-/// What the host's own task works with.
+/// What the reading of Codex works with.
 struct Run {
     host: HostId,
     requests: Arc<Requests>,
@@ -519,21 +563,6 @@ struct Run {
     works: Arc<Works>,
     status: watch::Sender<Status>,
     notes: mpsc::UnboundedSender<Notification>,
-}
-
-/// However the host's own task ends, the host is said to have ended: a
-/// task that broke off before it could say so leaves no host that looks as
-/// if it were still starting or running.
-impl Drop for Run {
-    fn drop(&mut self) {
-        self.status.send_if_modified(|status| {
-            let unsaid = !matches!(status, Status::Ended { .. });
-            if unsaid {
-                *status = Status::Ended { why: BROKE_OFF.to_string(), exit: "its end was not seen".to_string(), last_words: None };
-            }
-            unsaid
-        });
-    }
 }
 
 impl Run {
@@ -616,12 +645,11 @@ impl Run {
     }
 }
 
-/// Why a host's reading ended, and how its process ended if that was seen.
+/// Why the reading ended, and what the owner does about the process then.
 struct Ending {
     why: String,
-    exit: Option<Exit>,
     /// Whether the process's own end is looked for, for a moment, before it
-    /// is ended from here: it says more than a closed pipe or a failed step.
+    /// is told to end: it says more than a closed pipe or a failed step.
     look_for_its_own_end: bool,
     /// Whether the process's own end, when it is seen, is the reason.
     its_own_end_is_why: bool,
@@ -630,108 +658,168 @@ struct Ending {
 impl Ending {
     /// bot-hq's own doing: asked to end, or given up.
     fn from_here(why: String) -> Self {
-        Self { why, exit: None, look_for_its_own_end: false, its_own_end_is_why: false }
+        Self { why, look_for_its_own_end: false, its_own_end_is_why: false }
     }
 }
 
-/// The host's own task: the first steps, the reading, and the end.
-///
-/// Should this task itself break off, what it holds is let go of in the
-/// reverse of the order it is named in below: the host is closed and the
-/// project let go of (`kept`), the process is ended (`process`), the
-/// transport is closed (`tasks`), and last the host is said to have ended
-/// (`me`). The tasks it had started end by themselves, and
-/// [`Host::shut_down`] waits for them.
-#[allow(clippy::too_many_arguments)]
-async fn run(
+/// The reading: the first steps with Codex, and everything Codex sends, in
+/// the order it came, until something ends it. What it returns is why.
+async fn read(
     me: Run,
     mut incoming: mpsc::UnboundedReceiver<OwnerIncoming>,
-    mut tasks: OwnerTasks,
-    mut process: Box<dyn Process>,
-    kept: Kept,
     mut stop: watch::Receiver<Option<String>>,
     seed: Seed,
-    limits: Limits,
-) {
-    let ending = {
-        let steps = first_steps(&me.client, &seed);
-        tokio::pin!(steps);
-        let too_long = tokio::time::sleep(limits.start);
-        tokio::pin!(too_long);
-        let mut exited = process.ended();
-        let mut started = false;
-        loop {
-            tokio::select! {
-                biased;
-                told = async { stop.wait_for(|why| why.is_some()).await.map(|why| why.clone()) } => {
-                    let why = match told {
-                        Ok(Some(why)) => why,
-                        _ => LET_GO.to_string(),
-                    };
-                    break Ending::from_here(why);
+    start_within: Duration,
+) -> Ending {
+    let steps = first_steps(&me.client, &seed);
+    tokio::pin!(steps);
+    let too_long = tokio::time::sleep(start_within);
+    tokio::pin!(too_long);
+    let mut started = false;
+    loop {
+        tokio::select! {
+            biased;
+            told = async { stop.wait_for(|why| why.is_some()).await.map(|why| why.clone()) } => {
+                let why = match told {
+                    Ok(Some(why)) => why,
+                    _ => LET_GO.to_string(),
+                };
+                break Ending::from_here(why);
+            }
+            stepped = &mut steps, if !started => match stepped {
+                Ok(thread) => {
+                    started = true;
+                    me.status.send_replace(Status::Running(thread));
                 }
-                stepped = &mut steps, if !started => match stepped {
-                    Ok(thread) => {
-                        started = true;
-                        me.status.send_replace(Status::Running(thread));
-                    }
-                    Err(failed) => break Ending { why: format!("the Driver could not be started: {failed:#}"), exit: None, look_for_its_own_end: true, its_own_end_is_why: false },
-                },
-                _ = &mut too_long, if !started => {
-                    let why = format!("the Driver could not be started: Codex did not get through its first steps within {} s", limits.start.as_secs());
-                    break Ending::from_here(why);
+                Err(failed) => break Ending { why: format!("the Driver could not be started: {failed:#}"), look_for_its_own_end: true, its_own_end_is_why: false },
+            },
+            _ = &mut too_long, if !started => {
+                break Ending::from_here(format!("the Driver could not be started: Codex did not get through its first steps within {} s", start_within.as_secs()));
+            }
+            next = incoming.recv() => match next {
+                Some(OwnerIncoming::Request(request)) => me.take(request),
+                Some(OwnerIncoming::Notification(note)) if note.method == RESOLVED => me.clear(&note.params),
+                Some(OwnerIncoming::Notification(note)) => {
+                    let _ = me.notes.send(note);
                 }
-                next = incoming.recv() => match next {
-                    Some(OwnerIncoming::Request(request)) => me.take(request),
-                    Some(OwnerIncoming::Notification(note)) if note.method == RESOLVED => me.clear(&note.params),
-                    Some(OwnerIncoming::Notification(note)) => {
-                        let _ = me.notes.send(note);
-                    }
-                    Some(OwnerIncoming::WriteFailed(failed)) => {
-                        break Ending { why: format!("nothing more could be written to Codex ({failed})"), exit: None, look_for_its_own_end: true, its_own_end_is_why: true };
-                    }
-                    Some(OwnerIncoming::Closed) | None => break Ending { why: "Codex closed its output".to_string(), exit: None, look_for_its_own_end: true, its_own_end_is_why: true },
-                },
-                exit = &mut exited => {
-                    break Ending { why: format!("the Driver's Codex process ended: {}", exit.how), exit: Some(exit), look_for_its_own_end: false, its_own_end_is_why: false };
+                Some(OwnerIncoming::WriteFailed(failed)) => {
+                    break Ending { why: format!("nothing more could be written to Codex ({failed})"), look_for_its_own_end: true, its_own_end_is_why: true };
                 }
+                Some(OwnerIncoming::Closed) | None => break Ending { why: "Codex closed its output".to_string(), look_for_its_own_end: true, its_own_end_is_why: true },
+            },
+        }
+    }
+}
+
+/// What the owner of a host says of it at the last.
+struct Owner {
+    host: HostId,
+    requests: Arc<Requests>,
+    works: Arc<Works>,
+    status: watch::Sender<Status>,
+}
+
+/// If the owner goes without having said that the host ended, the host is
+/// not called ended: nothing saw its process end.
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.status.send_if_modified(|status| {
+            let unsaid = !matches!(status, Status::Ended { .. });
+            if unsaid {
+                *status = Status::Lost { why: LOST.to_string() };
+            }
+            unsaid
+        });
+    }
+}
+
+/// The host's owner: it holds the project, the process and the transport,
+/// watches the reading, and sees the end out in its order. That order is
+/// gone through whatever ended the reading, its breaking off included. The
+/// project is let go of only when the process has been SEEN to end: a limit
+/// that ran out and a wait that failed are not an end.
+///
+/// Should the owner itself break off, what it holds is let go of in the
+/// reverse of the order it is named in below: the host is closed and the
+/// project stays held (`kept`, without its word that the host was seen
+/// out), the process is told to end (`process`), the transport is closed
+/// (`tasks`), and the host is said to be lost (`me`).
+async fn own(me: Owner, reading: BoxFuture<'static, Ending>, mut tasks: OwnerTasks, mut process: Box<dyn Process>, kept: Kept, limits: Limits) {
+    let mut reading = tokio::spawn(reading);
+    // Until the reading ends, or breaks off, or the process ends.
+    let (ending, mut end) = {
+        let mut gone = process.ended();
+        tokio::select! {
+            biased;
+            read = &mut reading => match read {
+                Ok(ending) => (ending, None),
+                Err(_) => (Ending::from_here(READING_BROKE_OFF.to_string()), None),
+            },
+            end = &mut gone => {
+                let why = match &end {
+                    End::Seen(exit) => format!("the Driver's Codex process ended: {}", exit.how),
+                    End::Unseen(unseen) => format!("the Driver's Codex process can no longer be watched ({unseen})"),
+                };
+                // What Codex had sent before it ended is still read, for a moment.
+                if tokio::time::timeout(limits.own_end, &mut reading).await.is_err() {
+                    reading.abort();
+                    let _ = (&mut reading).await;
+                }
+                (Ending::from_here(why), Some(end))
             }
         }
     };
-    let Ending { mut why, mut exit, look_for_its_own_end, its_own_end_is_why } = ending;
+    let Ending { mut why, look_for_its_own_end, its_own_end_is_why } = ending;
     // Nothing more arrives, and every request that is still open is settled as ended.
     me.requests.close_host(&me.host, &why);
-    if exit.is_none() && look_for_its_own_end {
+    if end.is_none() && look_for_its_own_end {
         if let Ok(own) = tokio::time::timeout(limits.own_end, process.ended()).await {
-            if its_own_end_is_why {
-                why = format!("the Driver's Codex process ended: {}", own.how);
+            if let (true, End::Seen(exit)) = (its_own_end_is_why, &own) {
+                why = format!("the Driver's Codex process ended: {}", exit.how);
             }
-            exit = Some(own);
+            end = Some(own);
         }
     }
-    me.status.send_replace(Status::Ending { why: why.clone() });
+    me.status.send_replace(Status::Ending { why: why.clone(), held_up: None });
+    let mut seen = match end {
+        Some(End::Seen(exit)) => Some(exit),
+        _ => None,
+    };
     // The process first, while it still holds what hangs under it: once its input closes it
     // may end by itself, and what it had started would be found no more.
-    if exit.is_none() {
+    if seen.is_none() {
         process.kill();
     }
     // A send that waits behind a stalled writer fails now, and its task can write its last state.
     tasks.close();
-    let reaped = async {
-        match exit {
-            Some(exit) => exit,
-            None => match tokio::time::timeout(limits.reap, process.ended()).await {
-                Ok(exit) => exit,
-                Err(_) => Exit { how: "it was told to end, and its end was not seen in time".to_string(), last_words: None },
-            },
+    let seeing = async {
+        if let Some(exit) = seen.take() {
+            return exit;
+        }
+        // Until its end is seen. When a look runs out, or fails, that is said, the process
+        // is told again, and the look goes on: however long, whoever waits for this end
+        // sets a deadline of their own.
+        loop {
+            let held_up = match tokio::time::timeout(limits.reap, process.ended()).await {
+                Ok(End::Seen(exit)) => return exit,
+                Ok(End::Unseen(unseen)) => {
+                    let held_up = format!("the end of its process could not be seen ({unseen})");
+                    me.status.send_replace(Status::Ending { why: why.clone(), held_up: Some(held_up.clone()) });
+                    tokio::time::sleep(limits.reap).await;
+                    held_up
+                }
+                Err(_) => "its process was told to end and has not been seen to end".to_string(),
+            };
+            me.status.send_replace(Status::Ending { why: why.clone(), held_up: Some(held_up) });
+            process.kill();
         }
     };
     // Each task writes down what became of its request and lets go of it. However long that
-    // takes: whoever waits for this end sets a deadline of their own, and this is not cut off for it.
-    let (exit, ()) = tokio::join!(reaped, me.works.none());
+    // takes: this is not cut off for anybody's deadline.
+    let (exit, ()) = tokio::join!(seeing, me.works.none());
     while !tasks.join(Duration::from_secs(1)).await {}
-    // The project is free from here: nothing of this host is under way.
-    drop(kept);
+    // The process was seen to end, and nothing of this host is under way: the project is free.
+    kept.let_go();
     me.status.send_replace(Status::Ended { why, exit: exit.how, last_words: exit.last_words });
 }
 
@@ -745,23 +833,33 @@ pub struct Host {
     stop: watch::Sender<Option<String>>,
     status: watch::Sender<Status>,
     notes: Option<mpsc::UnboundedReceiver<Notification>>,
-    run: Option<tokio::task::JoinHandle<()>>,
+    /// The owner's task, until it has been seen to end.
+    owner: Option<tokio::task::JoinHandle<()>>,
+    /// The owner broke off: nothing saw the process end.
+    lost: bool,
 }
 
 impl Host {
     /// Start a host for `project`: hold the project ([`Requests::open_host`]),
     /// start the process (`launch`, called only once the project is held),
-    /// and hand everything to the host's own task. Its first steps with
-    /// Codex are then under way: [`Self::ready`] waits for the thread.
+    /// and hand everything to the host's owner. Its first steps with Codex
+    /// are then under way: [`Self::ready`] waits for the thread.
     ///
     /// An `Err` leaves nothing behind. Whoever calls can go away at any
     /// moment: until the project is held nothing was made, and from then on
     /// nothing here waits.
     pub async fn start(requests: &Arc<Requests>, project: &str, launch: impl FnOnce() -> Result<Wires>, seed: Seed, limits: Limits) -> Result<Self> {
         let id = requests.open_host(project).await?;
-        // Kept from here: whatever becomes of this start, letting go of `kept` frees the project.
+        // Kept from here. (If `launch` breaks off instead of answering, the project stays
+        // held: nothing then says whether a process was started.)
         let kept = requests.keep(&id);
-        let wires = launch()?;
+        let wires = match launch() {
+            Ok(wires) => wires,
+            Err(failed) => {
+                kept.let_go();
+                return Err(failed);
+            }
+        };
         let (client, incoming, tasks) = CodexClient::start_for_owner(wires.reader, wires.writer);
         let client = Arc::new(client);
         let works = Arc::new(Works { under_way: watch::channel(0).0, broken: AtomicU64::new(0) });
@@ -777,8 +875,10 @@ impl Host {
             status: status.clone(),
             notes,
         };
-        let run = tokio::spawn(run(me, incoming, tasks, wires.process, kept, stopping, seed, limits));
-        Ok(Self { id, project: project.to_string(), requests: Arc::clone(requests), client, works, stop, status, notes: Some(passed_on), run: Some(run) })
+        let reading = Box::pin(read(me, incoming, stopping, seed, limits.start));
+        let owner = Owner { host: id.clone(), requests: Arc::clone(requests), works: Arc::clone(&works), status: status.clone() };
+        let owner = tokio::spawn(own(owner, reading, tasks, wires.process, kept, limits));
+        Ok(Self { id, project: project.to_string(), requests: Arc::clone(requests), client, works, stop, status, notes: Some(passed_on), owner: Some(owner), lost: false })
     }
 
     pub fn id(&self) -> &HostId {
@@ -794,8 +894,8 @@ impl Host {
     }
 
     /// The thread, once the first steps are through: `within` at most. An
-    /// `Err` says why there is none: the host is ending or has ended, or is
-    /// still starting.
+    /// `Err` says why there is none: the host is ending, has ended or is
+    /// lost, or is still starting.
     pub async fn ready(&self, within: Duration) -> Result<Thread> {
         let mut status = self.status.subscribe();
         let seen = tokio::time::timeout(within, status.wait_for(|status| !matches!(status, Status::Starting))).await;
@@ -804,7 +904,7 @@ impl Host {
             Ok(Err(_)) => bail!("the Driver's host is gone"),
             Ok(Ok(status)) => match &*status {
                 Status::Running(thread) => Ok(thread.clone()),
-                Status::Ending { why } | Status::Ended { why, .. } => bail!("{why}"),
+                Status::Ending { why, .. } | Status::Ended { why, .. } | Status::Lost { why } => bail!("{why}"),
                 Status::Starting => bail!("the Driver is still starting"),
             },
         }
@@ -829,7 +929,11 @@ impl Host {
         self.works.broken.load(Ordering::SeqCst)
     }
 
+    /// What of the host is still under way, in words.
     fn under_way(&self) -> String {
+        if let Status::Ending { held_up: Some(held_up), .. } = &*self.status.borrow() {
+            return held_up.clone();
+        }
         match self.works.count() {
             0 => "its own work has not ended".to_string(),
             1 => "one of its tasks has not ended".to_string(),
@@ -837,10 +941,12 @@ impl Host {
         }
     }
 
-    /// End the host, and wait until nothing of it is under way: `within` at
-    /// most, for all of it. The host's own task takes the word and ends in
-    /// its order ([`run`]). What is still under way when the time runs out
-    /// is not cut off; this can be asked again, and says `Over` once it is.
+    /// End the host, and wait until nothing of it is under way and its
+    /// process has been seen to end: `within` at most, for all of it. The
+    /// host's owner takes the word and ends in its order ([`own`]). What
+    /// is still under way when the time runs out is not cut off; this can
+    /// be asked again, and says `Over` once it is. For a host whose owner
+    /// broke off it is never over: nothing saw its process end.
     pub async fn shut_down(&mut self, why: &str, within: Duration) -> ShutDown {
         let until = Instant::now() + within;
         self.stop.send_if_modified(|told| {
@@ -850,23 +956,28 @@ impl Host {
             }
             first
         });
-        if let Some(run) = self.run.as_mut() {
-            match tokio::time::timeout_at(until, run).await {
+        if let Some(owner) = self.owner.as_mut() {
+            match tokio::time::timeout_at(until, owner).await {
                 Err(_) => return ShutDown::Incomplete(self.under_way()),
                 Ok(Ok(())) => {}
-                // The host's own task broke off. What it owned went with it (the host is closed,
-                // the process ended, the transport closed, and it is said to have ended); what
-                // it had started is waited for below.
+                // The owner broke off. What it held went with it (the host is closed, the
+                // process was told to end, the transport is closed), but nothing saw the
+                // process end. What it had started is waited for below.
                 Ok(Err(broke)) => {
                     let how = if broke.is_panic() { "panicked" } else { "was ended from outside" };
-                    tracing::error!("the Driver's host broke off: its own task {how}");
+                    tracing::error!("the owner of the Driver's host broke off: it {how}");
+                    self.lost = true;
                 }
             }
-            self.run = None;
+            self.owner = None;
         }
         if tokio::time::timeout_at(until, self.works.none()).await.is_err() {
             return ShutDown::Incomplete(self.under_way());
         }
+        if self.lost {
+            return ShutDown::Incomplete(LOST.to_string());
+        }
+        // By now this holds: it is asked so that `Over` is never said on an assumption.
         if !self.requests.drained(&self.id, until.saturating_duration_since(Instant::now())).await {
             return ShutDown::Incomplete("requests of it have not been let go of".to_string());
         }
@@ -877,7 +988,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -946,26 +1057,38 @@ mod tests {
             "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite", "networkAccess": false}, "cwd": "/repo", "reasoningEffort": "high"})
     }
 
+    /// What is seen of the stand-in's end: nothing yet; that it has ended, and
+    /// how; or, for whoever asks next, that it cannot be seen.
+    type Standing = Option<Result<String, String>>;
+
+    const KILLED: &str = "it was ended from outside (signal 9)";
+
     /// The test's stand-in for the process, and what the test sees of it.
     struct Stand {
-        ended: watch::Sender<Option<String>>,
-        /// It was told to end.
-        killed: Arc<AtomicBool>,
+        ended: watch::Sender<Standing>,
+        /// How often it was told to end.
+        kills: Arc<AtomicUsize>,
         /// It was let go of while it ran (and, as the real one, ended by that).
         let_go_alive: Arc<AtomicBool>,
         /// For the test of the end's order: how long ending it takes, where it notes whether
         /// its input had closed by then, and where that is read from.
         kill_takes: Option<(Duration, Arc<AtomicBool>, Arc<AtomicBool>)>,
-        /// How long after it was told to end it does end, when not at once.
+        /// How long after it was first told to end it does end, when not at once.
         dies_after: Option<Duration>,
+        /// How often, once it was told to end, its end cannot be seen before it can.
+        unseen_after_kill: usize,
+        /// Telling it to end breaks off.
+        kill_breaks: bool,
+        /// Its end is on its way.
+        dying: bool,
     }
 
     /// As the real one: a process nobody holds is ended.
     impl Drop for Stand {
         fn drop(&mut self) {
-            if self.ended.borrow().is_none() {
+            if !matches!(*self.ended.borrow(), Some(Ok(_))) {
                 self.let_go_alive.store(true, Ordering::SeqCst);
-                self.ended.send_replace(Some("it was ended from outside (signal 9)".to_string()));
+                self.ended.send_replace(Some(Ok(KILLED.to_string())));
             }
         }
     }
@@ -973,49 +1096,70 @@ mod tests {
     impl Process for Stand {
         /// As the real one: after its end it does nothing.
         fn kill(&mut self) {
-            if self.ended.borrow().is_some() {
+            if matches!(*self.ended.borrow(), Some(Ok(_))) {
                 return;
+            }
+            if self.kill_breaks {
+                panic!("telling the process to end broke off");
             }
             if let Some(in_the_way) = &self.kill_takes {
                 std::thread::sleep(in_the_way.0);
                 in_the_way.1.store(in_the_way.2.load(Ordering::SeqCst), Ordering::SeqCst);
             }
-            self.killed.store(true, Ordering::SeqCst);
-            let end = "it was ended from outside (signal 9)".to_string();
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            if std::mem::replace(&mut self.dying, true) {
+                return;
+            }
             match self.dies_after {
                 None => {
-                    self.ended.send_replace(Some(end));
+                    self.ended.send_replace(Some(Ok(KILLED.to_string())));
                 }
                 Some(later) => {
                     let ended = self.ended.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(later);
-                        ended.send_replace(Some(end));
+                        ended.send_replace(Some(Ok(KILLED.to_string())));
                     });
                 }
             }
         }
 
-        fn ended(&mut self) -> BoxFuture<'_, Exit> {
-            let mut ended = self.ended.subscribe();
+        fn ended(&mut self) -> BoxFuture<'_, End> {
+            let told = self.kills.load(Ordering::SeqCst) > 0;
+            let unseen_now = told && self.unseen_after_kill > 0;
+            if unseen_now {
+                self.unseen_after_kill -= 1;
+            }
+            let (mut standing, ended) = (self.ended.subscribe(), self.ended.clone());
             Box::pin(async move {
-                let how = ended.wait_for(|ended| ended.is_some()).await.map(|ended| ended.clone().unwrap_or_default()).unwrap_or_default();
-                Exit { how, last_words: None }
+                if unseen_now {
+                    return End::Unseen("the test's failed wait".to_string());
+                }
+                let seen = standing.wait_for(|standing| standing.is_some()).await.map(|standing| standing.clone()).ok().flatten();
+                match seen {
+                    Some(Ok(how)) => End::Seen(Exit { how, last_words: None }),
+                    Some(Err(why)) => {
+                        ended.send_replace(None);
+                        End::Unseen(why)
+                    }
+                    None => End::Unseen("the stand-in is gone".to_string()),
+                }
             })
         }
     }
 
     #[derive(Clone, Default)]
     struct Seen {
-        ended: Option<watch::Sender<Option<String>>>,
-        killed: Arc<AtomicBool>,
+        ended: Option<watch::Sender<Standing>>,
+        kills: Arc<AtomicUsize>,
         let_go_alive: Arc<AtomicBool>,
         launched: Arc<AtomicBool>,
     }
 
     impl Seen {
+        /// It was told to end.
         fn killed(&self) -> bool {
-            self.killed.load(Ordering::SeqCst)
+            self.kills.load(Ordering::SeqCst) > 0
         }
 
         fn let_go_alive(&self) -> bool {
@@ -1024,14 +1168,36 @@ mod tests {
 
         /// The process ends by itself.
         fn exits(&self, how: &str) {
-            self.ended.as_ref().expect("a stand-in process").send_replace(Some(how.to_string()));
+            self.ended.as_ref().expect("a stand-in process").send_replace(Some(Ok(how.to_string())));
+        }
+
+        /// Whoever watches the process is told, once, that its end cannot be seen.
+        fn cannot_be_watched(&self, why: &str) {
+            self.ended.as_ref().expect("a stand-in process").send_replace(Some(Err(why.to_string())));
         }
 
         /// A stand-in process that this sees.
         fn process(&mut self) -> Stand {
             let ended = watch::channel(None).0;
             self.ended = Some(ended.clone());
-            Stand { ended, killed: Arc::clone(&self.killed), let_go_alive: Arc::clone(&self.let_go_alive), kill_takes: None, dies_after: None }
+            Stand {
+                ended,
+                kills: Arc::clone(&self.kills),
+                let_go_alive: Arc::clone(&self.let_go_alive),
+                kill_takes: None,
+                dies_after: None,
+                unseen_after_kill: 0,
+                kill_breaks: false,
+                dying: false,
+            }
+        }
+    }
+
+    /// The end of a process that was seen to end.
+    fn seen(end: End) -> Exit {
+        match end {
+            End::Seen(exit) => exit,
+            End::Unseen(why) => panic!("its end was not seen: {why}"),
         }
     }
 
@@ -1065,12 +1231,16 @@ mod tests {
         limits: Limits,
         /// How long the process takes to end once it is told to, when not no time at all.
         dies_after: Option<Duration>,
+        /// How often, once it was told to end, the process's end cannot be seen before it can.
+        unseen_after_kill: usize,
+        /// Telling the process to end breaks off.
+        kill_breaks: bool,
     }
 
     impl Default for Setup {
         fn default() -> Self {
             let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
-            Self { room: 1 << 16, tools: None, limits, dies_after: None }
+            Self { room: 1 << 16, tools: None, limits, dies_after: None, unseen_after_kill: 0, kill_breaks: false }
         }
     }
 
@@ -1111,7 +1281,11 @@ mod tests {
         let requests = Requests::pacing(db.clone(), SHOWN_WITHIN);
         let slow = Arc::new(tokio::sync::Semaphore::new(0));
         let tools = setup.tools.unwrap_or_else(|| Arc::new(TestTools { slow: Arc::clone(&slow) }));
-        let (launch, codex, seen) = stand_in_with(setup.room, |process| process.dies_after = setup.dies_after);
+        let (launch, codex, seen) = stand_in_with(setup.room, |process| {
+            process.dies_after = setup.dies_after;
+            process.unseen_after_kill = setup.unseen_after_kill;
+            process.kill_breaks = setup.kill_breaks;
+        });
         let seed = Seed { cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools };
         let mut host = Host::start(&requests, PROJECT, launch, seed, setup.limits).await.expect("the host");
         let notes = host.notifications().expect("the host's notifications");
@@ -1749,7 +1923,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         process.kill();
-        let exit = tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("the process was not seen to end");
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("the process was not seen to end"));
         assert!(exit.how.contains("ended from outside"), "{exit:?}");
         let said = exit.last_words.expect("what it last wrote");
         assert!(said.0.ends_with("x last words") && said.0.len() <= LAST_WORDS && said.0.len() > LAST_WORDS - 16, "{} bytes kept", said.0.len());
@@ -1852,16 +2026,17 @@ mod tests {
         let (why, _) = ended(&w).await;
         assert!(why.contains("broke off"), "{why}");
         assert!(format!("{:#}", w.host.ready(Duration::from_millis(50)).await.unwrap_err()).contains("broke off"));
-        assert!(w.seen.let_go_alive(), "the process of a host that broke off was left running");
+        assert!(w.seen.killed() && !w.seen.let_go_alive(), "the process of a host whose reading broke off was not told to end in order");
         assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over);
         free(&w).await;
     }
 
-    /// The host's own task breaks off while a request's work is under way.
-    /// That work is not the broken task's to end, and it is still waited
-    /// for: a shutdown is not over before it has written its row.
+    /// The host's reading breaks off while a request's work is under way.
+    /// That work is still waited for: the host is not called ended, the
+    /// project is not freed, and a shutdown is not over, before it has
+    /// written its row.
     #[tokio::test]
-    async fn the_tasks_of_a_host_that_broke_off_are_still_waited_for() {
+    async fn the_tasks_of_a_host_whose_reading_broke_off_are_still_waited_for() {
         let mut w = begun(Setup { tools: Some(Arc::new(BrokenTools)), ..Setup::default() }).await;
         w.codex.answer("initialize", json!({})).await;
         assert_eq!(w.codex.hear().await["method"], "initialized");
@@ -1870,12 +2045,13 @@ mod tests {
         w.codex.say(approval(json!(7))).await;
         until("the request's work is under way", || w.host.works.count() == 1).await;
         w.codex.answer("account/read", signed_in_reply()).await;
-        let _ = ended(&w).await;
+        until("the process is told to end", || w.seen.killed()).await;
         match w.host.shut_down("done", Duration::from_millis(200)).await {
             ShutDown::Incomplete(what) => assert!(what.contains("task"), "{what}"),
             ShutDown::Over => panic!("a shutdown was called over while a task of the host was still under way"),
         }
-        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened beside a task of the one that broke off");
+        assert!(matches!(w.host.status(), Status::Ending { .. }), "{:?}", w.host.status());
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened beside a task of the one whose reading broke off");
         gate.add_permits(64);
         assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over);
         let written = rows(&w).await;
@@ -1952,7 +2128,7 @@ mod tests {
         };
         assert!(std::env::var_os("HOME").is_some(), "this test needs a variable of its own to look for");
         let mut wires = spawn(&launch).unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(5), wires.process.ended()).await.expect("the process was not seen to end");
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), wires.process.ended()).await.expect("the process was not seen to end"));
         assert_eq!(exit.how, "it exited with code 3");
         let said = exit.last_words.expect("its last words").0;
         let lines: Vec<&str> = said.lines().collect();
@@ -1974,8 +2150,8 @@ mod tests {
         }
         impl Process for Noted {
             fn kill(&mut self) {}
-            fn ended(&mut self) -> BoxFuture<'_, Exit> {
-                Box::pin(async { Exit { how: String::new(), last_words: None } })
+            fn ended(&mut self) -> BoxFuture<'_, End> {
+                Box::pin(async { End::Unseen(String::new()) })
             }
         }
         impl AsyncRead for Noted {
@@ -2018,16 +2194,153 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             read_late.lock().unwrap().extend_from_slice(b"the reason it went");
         });
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading) };
-        let exit = tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen");
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading), unwatched: false };
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!((exit.how.as_str(), exit.last_words), ("it exited with code 3", Some(LastWords("the reason it went".to_string()))));
 
         // Its error output never closes: what was read so far is what there is, soon.
         let said_last = Arc::new(Mutex::new(b"so far".to_vec()));
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(tokio::spawn(std::future::pending())) };
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(tokio::spawn(std::future::pending())), unwatched: false };
         let asked = std::time::Instant::now();
-        let exit = tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen");
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!(exit.last_words, Some(LastWords("so far".to_string())));
         assert!(asked.elapsed() < Duration::from_secs(2), "the end of a process waited {:?} for its error output", asked.elapsed());
+    }
+
+    /// A process that takes longer to end than the host allows for it: the
+    /// host is not called ended, the project is not freed, and a shutdown is
+    /// not over, until the process has been seen to end. Then all three.
+    #[tokio::test]
+    async fn a_process_that_is_slow_to_end_keeps_its_project_until_its_end_is_seen() {
+        let limits = Limits { reap: Duration::from_millis(150), ..Setup::default().limits };
+        let mut w = started(Setup { dies_after: Some(Duration::from_millis(900)), limits, ..Setup::default() }).await;
+        match w.host.shut_down("bot-hq is closing", Duration::from_millis(450)).await {
+            ShutDown::Incomplete(what) => assert!(what.contains("process") && what.contains("not been seen to end"), "{what}"),
+            ShutDown::Over => panic!("a shutdown was called over while the process had not been seen to end"),
+        }
+        match w.host.status() {
+            Status::Ending { held_up: Some(what), .. } => assert!(what.contains("not been seen to end"), "{what}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.seen.kills.load(Ordering::SeqCst) >= 2, "a process that did not end was not told again");
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened beside a process that was not seen to end");
+        assert_eq!(w.host.shut_down("bot-hq is closing", Duration::from_secs(3)).await, ShutDown::Over);
+        match w.host.status() {
+            Status::Ended { exit, .. } => assert_eq!(exit, KILLED),
+            other => panic!("{other:?}"),
+        }
+        free(&w).await;
+    }
+
+    /// The end of the process cannot be seen (the wait for it fails). That
+    /// is not taken for its end: the project stays held and a shutdown is
+    /// not over. When a later look does see it, the host ends.
+    #[tokio::test]
+    async fn a_process_whose_end_cannot_be_seen_keeps_its_project_until_it_can() {
+        let limits = Limits { reap: Duration::from_millis(150), ..Setup::default().limits };
+        let mut w = started(Setup { unseen_after_kill: 2, limits, ..Setup::default() }).await;
+        match w.host.shut_down("bot-hq is closing", Duration::from_millis(100)).await {
+            ShutDown::Incomplete(what) => assert!(what.contains("could not be seen"), "{what}"),
+            ShutDown::Over => panic!("a shutdown was called over though the process's end could not be seen"),
+        }
+        assert!(matches!(w.host.status(), Status::Ending { held_up: Some(_), .. }), "{:?}", w.host.status());
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened beside a process whose end was not seen");
+        assert_eq!(w.host.shut_down("bot-hq is closing", Duration::from_secs(3)).await, ShutDown::Over);
+        assert!(matches!(w.host.status(), Status::Ended { .. }));
+        free(&w).await;
+    }
+
+    /// While the host runs, its process can no longer be watched. The host
+    /// ends for that, tells the process to end, and is over only when the
+    /// end has been seen after all.
+    #[tokio::test]
+    async fn a_process_that_can_no_longer_be_watched_ends_the_host() {
+        let mut w = started(Setup::default()).await;
+        w.seen.cannot_be_watched("the wait for it failed");
+        let (why, exit) = ended(&w).await;
+        assert!(why.contains("can no longer be watched") && why.contains("the wait for it failed"), "{why}");
+        assert!(w.seen.killed(), "a process that could not be watched was left running");
+        assert_eq!(exit, KILLED);
+        assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over);
+        free(&w).await;
+    }
+
+    /// The host's reading breaks off while its process is slow to end. The
+    /// same end is gone through, in its order: the host is not called
+    /// ended, and the project is not freed, before the process has been
+    /// seen to end.
+    #[tokio::test]
+    async fn a_reading_that_breaks_off_is_seen_out_in_order_and_holds_the_project_until_the_process_has_ended() {
+        let mut w = begun(Setup { tools: Some(Arc::new(BrokenTools)), dies_after: Some(Duration::from_millis(600)), ..Setup::default() }).await;
+        w.codex.answer("initialize", json!({})).await;
+        assert_eq!(w.codex.hear().await["method"], "initialized");
+        w.codex.answer("account/read", signed_in_reply()).await;
+        until("the process is told to end", || w.seen.killed()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match w.host.status() {
+            Status::Ending { why, .. } => assert!(why.contains("broke off"), "{why}"),
+            other => panic!("a host whose process had not been seen to end was called {other:?}"),
+        }
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened while the process of one that broke off was still on its way out");
+        assert!(matches!(w.host.shut_down("done", Duration::from_millis(100)).await, ShutDown::Incomplete(_)));
+        assert_eq!(w.host.shut_down("done", Duration::from_secs(3)).await, ShutDown::Over);
+        let (why, exit) = ended(&w).await;
+        assert!(why.contains("broke off") && exit == KILLED, "{why} / {exit}");
+        free(&w).await;
+    }
+
+    /// The host's own owner breaks off (telling the process to end broke).
+    /// Nothing then says that the process has ended: the host is not called
+    /// ended, a shutdown is never over, and the project stays held. Its
+    /// requests are ended all the same, and their work is waited for.
+    #[tokio::test]
+    async fn a_host_whose_owner_breaks_off_is_not_called_ended_and_keeps_its_project() {
+        let mut w = started(Setup { kill_breaks: true, ..Setup::default() }).await;
+        w.codex.say(approval(json!(7))).await;
+        let one = the_one_waiting(&w).await;
+        w.requests.shown(one.row).unwrap();
+        // The request's last row is held: its work outlives the owner.
+        let gate = w.requests.hold_rows();
+        match w.host.shut_down("bot-hq is closing", Duration::from_millis(300)).await {
+            ShutDown::Incomplete(what) => assert!(what.contains("task"), "{what}"),
+            ShutDown::Over => panic!("a shutdown was called over while a task of a host nobody saw out was under way"),
+        }
+        match w.host.status() {
+            Status::Lost { why } => assert!(why.contains("broke off") && why.contains("stays held"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(format!("{:#}", w.host.ready(Duration::from_millis(50)).await.unwrap_err()).contains("broke off"));
+        assert!(w.seen.let_go_alive(), "the process of a host whose owner broke off was not even told to end");
+        gate.add_permits(64);
+        match w.host.shut_down("bot-hq is closing", Duration::from_secs(2)).await {
+            ShutDown::Incomplete(what) => assert!(what.contains("broke off"), "{what}"),
+            ShutDown::Over => panic!("a shutdown was called over though nothing saw the process end"),
+        }
+        let written = rows(&w).await;
+        assert_eq!((written[0].0.as_str(), written[0].1.as_str()), ("7", "withdrawn"));
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the project of a host nobody saw out was given to the next");
+        assert!(matches!(w.host.shut_down("again", Duration::from_millis(200)).await, ShutDown::Incomplete(_)), "asked again, a host nobody saw out was called over");
+    }
+
+    /// The wait for the real process fails (here: something else has
+    /// collected it). That is not taken for its end. And from then on the
+    /// process is not signalled by its id: that id may be another
+    /// process's by now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wait_that_fails_is_not_taken_for_the_process_end() {
+        let child = crate::process::tokio_command("/bin/sh").args(["-c", "exit 0"]).spawn().expect("a shell");
+        let pid = child.id().expect("its id") as i32;
+        let mut process = Child { child, said_last: Arc::default(), reading: None, unwatched: false };
+        // Collected behind the handle's back, once it has gone.
+        let mut status = 0;
+        let collected = tokio::task::spawn_blocking(move || unsafe { libc::waitpid(pid, &mut status, 0) }).await.unwrap();
+        assert_eq!(collected, pid, "the test could not collect the process itself");
+        match tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("the wait neither failed nor ended") {
+            End::Unseen(why) => assert!(why.contains("no longer told to end"), "{why}"),
+            End::Seen(exit) => panic!("a wait that failed was taken for the process's end: {exit:?}"),
+        }
+        assert!(process.unwatched, "after a wait that failed the process would still be signalled by its id");
+        process.kill();
     }
 }
