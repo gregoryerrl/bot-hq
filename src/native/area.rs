@@ -51,7 +51,7 @@ use crate::native::followups::HookServer;
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
-use crate::native::board::{self, Board, ProjectView, TaskDetail};
+use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Synced, Tasks};
 use crate::native::transcript;
 use crate::native::view::{self, Opened, Views};
@@ -348,7 +348,7 @@ impl Native {
 /// the request itself.
 impl Native {
     /// The projects that are enabled: see [`board::projects`].
-    pub async fn projects(&self) -> anyhow::Result<Vec<ProjectView>> {
+    pub async fn projects(&self) -> anyhow::Result<Vec<NativeProjectView>> {
         board::projects(&self.db).await
     }
 

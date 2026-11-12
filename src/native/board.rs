@@ -25,7 +25,7 @@ pub const OPS_SHOWN: i64 = 100;
 
 /// A project that is enabled for native tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct ProjectView {
+pub struct NativeProjectView {
     pub project: String,
     pub user_repo: String,
     pub checkout_path: String,
@@ -113,7 +113,7 @@ pub struct RunView {
 /// A project with its tasks, by number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct Board {
-    pub project: ProjectView,
+    pub project: NativeProjectView,
     pub tasks: Vec<TaskView>,
 }
 
@@ -226,8 +226,8 @@ impl Which<'_> {
     }
 }
 
-fn project_of(row: &SqliteRow) -> Result<ProjectView> {
-    Ok(ProjectView {
+fn project_of(row: &SqliteRow) -> Result<NativeProjectView> {
+    Ok(NativeProjectView {
         project: row.try_get("project")?,
         user_repo: row.try_get("user_repo")?,
         checkout_path: row.try_get("checkout_path")?,
@@ -311,7 +311,7 @@ async fn tasks_of(read: &mut SqliteConnection, which: Which<'_>) -> Result<Vec<(
 }
 
 /// Every project that is enabled, by name.
-pub async fn projects(db: &NativeDb) -> Result<Vec<ProjectView>> {
+pub async fn projects(db: &NativeDb) -> Result<Vec<NativeProjectView>> {
     sqlx::query(&format!("{PROJECTS} ORDER BY p.project")).fetch_all(db.pool()).await?.iter().map(project_of).collect()
 }
 

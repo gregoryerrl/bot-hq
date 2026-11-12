@@ -253,4 +253,26 @@ mod tests {
             assert!(body.contains(name), "the bindings do not hold {name}");
         }
     }
+
+    /// Every exported type lands in one TypeScript file under its bare name,
+    /// whatever Rust module it lives in. Two Rust types with one name are two
+    /// declarations of it there: the file no longer parses, and every frontend
+    /// test that loads it stops. The Rust build sees nothing wrong.
+    #[test]
+    fn the_bindings_declare_each_type_once() {
+        let out = std::env::temp_dir().join(format!("bot-hq-types-once-{}.ts", std::process::id()));
+        builder().export(typescript_config(), &out).expect("tauri-specta export must succeed");
+        let body = std::fs::read_to_string(&out).expect("read generated TS");
+        let _ = std::fs::remove_file(&out);
+        let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+        for line in body.lines() {
+            if let Some(rest) = line.strip_prefix("export type ") {
+                let name = rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                *seen.entry(name).or_default() += 1;
+            }
+        }
+        assert!(seen.len() > 100, "the export held {} types: was it read at all?", seen.len());
+        let twice: Vec<&str> = seen.iter().filter(|(_, n)| **n > 1).map(|(name, _)| *name).collect();
+        assert!(twice.is_empty(), "declared more than once in the bindings: {twice:?}");
+    }
 }

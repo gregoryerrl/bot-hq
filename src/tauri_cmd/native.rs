@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 
 use crate::core::AppState as CoreAppState;
 use crate::native::area::{Changed, Config, Native, NativeHandle, Started, TaskPage};
-use crate::native::board::{Board, ProjectView, TaskDetail};
+use crate::native::board::{Board, NativeProjectView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
 use crate::native::library::{self, Library, PushKind, PushSeen};
 use crate::native::runner::{Actor, Report, SentAgain, State};
@@ -104,7 +104,7 @@ pub struct MarkedView {
 
 /// What became of a start.
 #[derive(Debug, Clone, Serialize, Type, PartialEq, Eq)]
-pub struct StartedView {
+pub struct TaskStartedView {
     pub report: ReportView,
     /// `null` when no start was made.
     pub log: Option<LogLineView>,
@@ -268,7 +268,7 @@ impl From<Marked> for MarkedView {
     }
 }
 
-impl From<Started> for StartedView {
+impl From<Started> for TaskStartedView {
     fn from(started: Started) -> Self {
         Self { report: started.report.into(), log: started.logged.map(log_line), left_over: started.left_over }
     }
@@ -468,7 +468,7 @@ pub async fn native_health(native: tauri::State<'_, Arc<NativeHandle>>) -> Resul
 /// The projects that are enabled for native tasks.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_projects(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<Vec<ProjectView>, AppError> {
+pub async fn native_projects(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<Vec<NativeProjectView>, AppError> {
     let area = admitted(&native)?;
     Ok(area.projects().await?)
 }
@@ -538,7 +538,7 @@ pub async fn native_task_set_status(native: tauri::State<'_, Arc<NativeHandle>>,
 /// Start the task's session, from its file as it is now.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<StartedView, AppError> {
+pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<TaskStartedView, AppError> {
     let area = admitted(&native)?;
     Ok(area.start(task, Actor::User).await?.into())
 }
@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}}));
         assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None }).log, None);
 
-        let started = StartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
+        let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
         assert_eq!((started.report.code.as_str(), started.log.map(|log| log.written), started.left_over.as_deref()), ("started", Some(true), Some("a client has not ended")));
     }
 
