@@ -48,6 +48,8 @@ function answers(table: Record<string, unknown>) {
   mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
     // What `Providers` reads once on mount, for the classic sessions' stores.
     if (cmd === "get_session_runtime") return [];
+    // The menu bar's preference has its own tests: here it is not offered, unless a test says otherwise.
+    if (cmd === "menu_bar_get" && !("menu_bar_get" in table)) return { supported: false, wanted: "off", effective: false, trouble: null };
     if (!(cmd in table)) throw { kind: "Internal", message: `no answer for ${cmd}` };
     const answer = table[cmd];
     return typeof answer === "function" ? (answer as (a: unknown) => unknown)(args) : answer;
@@ -205,6 +207,37 @@ describe("Projects", () => {
 // The planner asks for nothing again by itself: it reads again when the
 // backend says that something changed. Rendered inside the real `Providers`,
 // so the wire from the event to this screen's reads is what is tested.
+describe("Projects — the menu bar's preference", () => {
+  const offered = { supported: true, wanted: "off", effective: false, trouble: null };
+  const name = "Keep bot-hq running in the menu bar when its window is closed";
+
+  it("offers to keep bot-hq in the menu bar, on a system that has the icon", async () => {
+    answers({ native_health: ready, native_projects: [pilot], list_projects: [], menu_bar_get: offered });
+    renderProjects();
+    expect(await screen.findByRole("checkbox", { name })).toBeTruthy();
+  });
+
+  // It is the app's preference, not the planner's: it is there whatever the planner's standing.
+  it("offers it also when the planner is not available", async () => {
+    answers({
+      native_health: { ...ready, standing: "unavailable", note: "its database could not be opened", watcher: null },
+      list_projects: [],
+      menu_bar_get: offered,
+    });
+    renderProjects();
+    expect(await screen.findByRole("checkbox", { name })).toBeTruthy();
+    expect(screen.getByText("The planner is not available in this run of the app")).toBeTruthy();
+  });
+
+  it("offers nothing of it where the app says it is not supported", async () => {
+    answers({ native_health: ready, native_projects: [pilot], list_projects: [] });
+    renderProjects();
+    expect(await screen.findByText("pilot")).toBeTruthy();
+    await waitFor(() => expect(asked("menu_bar_get")).toHaveLength(1));
+    expect(screen.queryByRole("checkbox", { name })).toBeNull();
+  });
+});
+
 describe("Projects — `native:changed`", () => {
   it("reads where the planner stands and its projects again when the backend says something changed", async () => {
     const handlers = new Map<string, (payload: unknown) => void>();

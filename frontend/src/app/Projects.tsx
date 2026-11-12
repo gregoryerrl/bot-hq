@@ -4,6 +4,7 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth } from "../hooks/usePlanner";
 import type { NativeProjectView, ProjectView } from "../lib/bindings";
 import { projectCounts, pushWords } from "../lib/nativeTasks";
+import { MenuBarPreference } from "../components/MenuBarPreference";
 import { OutcomeStrip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
@@ -147,6 +148,9 @@ export function Projects() {
           </span>
         </footer>
       )}
+
+      {/* The app's own preference, not the planner's: it is offered whatever the planner's standing. */}
+      <MenuBarPreference />
     </div>
   );
 }
