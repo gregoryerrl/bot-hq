@@ -464,6 +464,30 @@ impl ToolCall {
     }
 }
 
+/// Why `call` is not for this host's tools, when it is not.
+///
+/// bot-hq's tools act for the user's project, in the Driver's name. They
+/// answer only the conversation this host started: the thread its own
+/// `thread/start` was answered with, which is what the status holds. A
+/// thread is never learnt from a call or a notification. A sub-agent's
+/// thread has an id of its own, and reports to its parent. What Codex may do
+/// by itself (its shell, its own tools) is the user's Codex configuration
+/// and is not touched by this.
+fn not_the_hosts_own(status: &Status, call: &ToolCall) -> Option<String> {
+    const OWN_ONLY: &str = "bot-hq's tools answer only the Driver's own conversation";
+    let Status::Running(thread) = status else {
+        return Some(format!("{OWN_ONLY}, and that is not open now"));
+    };
+    if call.namespace.is_some() {
+        return Some(format!("{OWN_ONLY}, under no namespace: this call names one"));
+    }
+    match call.thread_id.as_deref() {
+        Some(named) if named == thread.id => None,
+        Some(_) => Some(format!("{OWN_ONLY}: this call is of another thread. A sub-agent reports to the conversation that started it")),
+        None => Some(format!("{OWN_ONLY}: this call names no thread")),
+    }
+}
+
 /// A tool's answer: whether the call did what it was for, and the text the
 /// model reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,9 +749,17 @@ impl Run {
                 let work: BoxFuture<'static, ()> = match request.method.as_str() {
                     TOOL_CALL => {
                         let tools = Arc::clone(&self.tools);
+                        let status = self.status.subscribe();
                         Box::pin(async move {
                             let answer = match ToolCall::read(&asked.params) {
-                                Ok(call) => tools.call(&call).await,
+                                Ok(call) => {
+                                    // Read in a statement of its own: what is borrowed of the status is let go of before the tools are waited for.
+                                    let refusal = not_the_hosts_own(&status.borrow(), &call);
+                                    match refusal {
+                                        Some(refusal) => ToolAnswer { success: false, text: refusal },
+                                        None => tools.call(&call).await,
+                                    }
+                                }
                                 Err(unreadable) => ToolAnswer { success: false, text: unreadable },
                             };
                             let result = json!({"success": answer.success, "contentItems": [{"type": "inputText", "text": answer.text}]});
@@ -1736,6 +1768,68 @@ mod tests {
         assert!(w.codex.hears_nothing().await);
         // A tool call leaves no row: it is not the user's to answer.
         assert!(rows(&w).await.is_empty());
+    }
+
+    /// Tools that count the calls that reach them.
+    struct CountingTools(Arc<AtomicUsize>);
+
+    impl Tools for CountingTools {
+        fn specs(&self) -> Value {
+            json!([{"type": "function", "name": "echo", "description": "Says its arguments back.", "inputSchema": {"type": "object"}}])
+        }
+
+        fn call<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolAnswer> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ToolAnswer { success: true, text: format!("{}: {}", call.tool, call.arguments) }
+            })
+        }
+    }
+
+    /// bot-hq's tools act for the user's project, and answer only the
+    /// conversation this host started: the thread its own `thread/start`
+    /// named. A call of another thread (a sub-agent's has one of its own), of
+    /// no thread, or under a namespace is refused as a call that failed, and
+    /// never reaches the tools. Which thread that is is learnt from the
+    /// start's answer alone: a call that names one before is refused too,
+    /// and teaches the host nothing.
+    #[tokio::test]
+    async fn a_tool_call_that_is_not_of_the_hosts_own_thread_never_reaches_the_tools() {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let mut w = begun(Setup { tools: Some(Arc::new(CountingTools(Arc::clone(&reached)))), ..Setup::default() }).await;
+        let refused = |answer: &Value, id: i64| {
+            assert_eq!((&answer["id"], &answer["result"]["success"]), (&json!(id), &json!(false)), "{answer}");
+            let said = answer["result"]["contentItems"][0]["text"].as_str().unwrap_or_default().to_string();
+            assert!(said.contains("the Driver's own conversation"), "{said}");
+        };
+
+        // Before the thread is there: also a call that names the thread that is to come.
+        let first = w.codex.hear().await;
+        assert_eq!(first["method"], "initialize");
+        w.codex.say(tool_call(json!(1), "echo", json!({}))).await;
+        refused(&w.codex.hear().await, 1);
+        w.codex.say(json!({"id": first["id"], "result": {"userAgent": "codex/0.163.0"}})).await;
+        assert_eq!(w.codex.hear().await["method"], "initialized");
+        w.codex.answer("account/read", signed_in_reply()).await;
+        w.codex.answer("thread/start", thread_reply()).await;
+        w.host.ready(Duration::from_secs(2)).await.expect("the thread");
+
+        for (id, params) in [
+            (2, json!({"threadId": "thread_of_a_sub_agent", "turnId": "turn_1", "callId": "call_2", "tool": "echo", "arguments": {}})),
+            (3, json!({"turnId": "turn_1", "callId": "call_3", "tool": "echo", "arguments": {}})),
+            (4, json!({"threadId": THREAD, "turnId": "turn_1", "callId": "call_4", "tool": "echo", "arguments": {}, "namespace": "other"})),
+        ] {
+            w.codex.say(json!({"id": id, "method": "item/tool/call", "params": params})).await;
+            refused(&w.codex.hear().await, id);
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "a call that was not of the Driver's own conversation reached the tools");
+
+        // The Driver's own call is answered by them; a namespace that is null is none.
+        w.codex.say(tool_call(json!(5), "echo", json!({"n": 1}))).await;
+        assert_eq!(w.codex.hear().await, json!({"id": 5, "result": tool_result(true, "echo: {\"n\":1}")}));
+        w.codex.say(json!({"id": 6, "method": "item/tool/call", "params": {"threadId": THREAD, "turnId": "turn_1", "callId": "call_6", "tool": "echo", "arguments": {}, "namespace": null}})).await;
+        assert_eq!(w.codex.hear().await["result"]["success"], true);
+        assert_eq!(reached.load(Ordering::SeqCst), 2);
     }
 
     /// A tool that takes its time holds nothing up: the call after it is
