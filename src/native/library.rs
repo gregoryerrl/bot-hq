@@ -15,10 +15,26 @@
 //!
 //! **Reads refuse what the meeting's reads refuse**: a credential-class name
 //! in any part of the path, and the files the user hid from agents
-//! (`meeting::tools::cl_exclusion`). They also refuse anything that is not a
-//! regular file inside the project's folder, and any path with a symlink on
-//! the way. What is read here can end up in front of the Driver or inside a
-//! task's brief, so every read takes the strict rule.
+//! (`meeting::tools::cl_exclusion`), as the index has them at that call. They
+//! also refuse anything that is not a regular file inside the project's
+//! folder, and any path with a symlink on the way. What is read here can end
+//! up in front of the Driver or inside a task's brief, so every read takes
+//! the strict rule.
+//!
+//! **A file is read through the pinned reader** (`agents::helper_reads`) on
+//! Unix: each part of the path is opened from its parent's own handle and
+//! never through a symlink, so a folder that is swapped for a link between a
+//! check and an open leads nowhere. One read gives the whole file or nothing:
+//! a file over the library's cap is refused, not read in part.
+//!
+//! **What the Driver is shown is made safe before anything is cut**
+//! ([`Library::shown`], [`Library::search`]): the whole text of a file has
+//! everything of a recognised credential's shape taken out of it first, and
+//! only then is a line, a window or a search's hit cut from it. A token that
+//! lies across a cut would otherwise leave a part of itself that no longer
+//! has its shape. The scanner knows the shapes of tokens and keys; an
+//! arbitrary password is not one of them. A search looks at the text as it
+//! is shown, so what was taken out cannot be searched for.
 //!
 //! **`driver-boundaries.md` is the user's.** It is read here and never
 //! written: not under that name in any letter case, and not through another
@@ -30,6 +46,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 
+#[cfg(unix)]
+use crate::agents::helper_reads::RepoReads;
 use crate::meeting::tools::cl_exclusion;
 use crate::signaling::LibraryPushKind;
 use crate::signaling::LibraryPushSeen;
@@ -41,6 +59,68 @@ pub const BOUNDARIES_FILE: &str = "driver-boundaries.md";
 
 /// The most a whole-file read returns; the library's own write cap.
 const MAX_READ_BYTES: u64 = 1_048_576;
+
+/// The most of a line a search shows: the stretch around what it found.
+#[cfg_attr(not(unix), allow(dead_code))]
+const HIT_CHARS: usize = 400;
+
+/// How much of that stretch lies before what was found.
+#[cfg_attr(not(unix), allow(dead_code))]
+const HIT_LEAD_CHARS: usize = 100;
+
+/// The most one search reads from disk.
+#[cfg(unix)]
+const SEARCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The longest text a search looks for, in bytes.
+const MAX_PATTERN_BYTES: usize = 1024;
+
+/// The read rule as the pinned reader takes it: `true` for a path that is
+/// not opened, listed or searched.
+type Rule = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// A library file as it may be put in front of the Driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// The whole text, with everything of a recognised credential's shape
+    /// taken out of it. Nothing was cut before that was done; whoever shows
+    /// a part of it cuts this text.
+    pub text: String,
+    /// Whether that took anything out. When it did not, `text` is the
+    /// file's own text, byte for byte, as [`Library::read`] gives it: what a
+    /// writer saw of the file ([`Seen::Text`]). An altered text is never
+    /// that.
+    pub altered: bool,
+}
+
+/// One line a search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub path: String,
+    /// The line's number in the text as it is shown ([`Shown::text`]): where
+    /// a credential that ran over several lines was taken out, the lines
+    /// after it count from there.
+    pub line: usize,
+    /// The line, or the stretch of a long one around what was found.
+    pub text: String,
+    /// Whether `text` is a part of its line only.
+    pub cut: bool,
+}
+
+/// What a look through a project's library came to: [`Library::search`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The files that were looked at, as library paths in order. Of a
+    /// listing: the files there are.
+    pub files: Vec<String>,
+    pub hits: Vec<Hit>,
+    /// Files that could not be looked at whole, each with why. Nothing of
+    /// them is shown.
+    pub left_out: Vec<(String, String)>,
+    /// Whether the look stopped before everything was looked at: the walk
+    /// ran into one of its bounds, or the hits that were asked for are full.
+    pub incomplete: bool,
+}
 
 /// Who is writing. The library's history names it on every snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,8 +289,142 @@ fn walk_inside(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(at))
 }
 
+/// `text` with everything of a recognised credential's shape taken out. The
+/// whole text is looked at: a caller cuts afterwards, never before.
+fn safe(text: &str) -> String {
+    crate::meeting::external::clip_chars(text, usize::MAX)
+}
+
+/// The pinned reader over a project's folder, with the read rule: see
+/// `agents::helper_reads`. `None`: the folder is not there.
+#[cfg(unix)]
+fn pinned(root: &Path, rule: Rule) -> Result<Option<RepoReads>> {
+    match root.canonicalize() {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening the library folder {}", root.display())),
+    }
+    let reads = RepoReads::new(root).with_context(|| format!("opening the library folder {}", root.display()))?;
+    Ok(Some(reads.with_exclusion(rule)))
+}
+
+/// The whole text of one file, from one pinned read: `None` when there is no
+/// such file. A refusal says why, without the path.
+#[cfg(unix)]
+fn text_of(reads: &RepoReads, key: &str) -> Result<Option<String>> {
+    let Some(bytes) = reads.snapshot(key, MAX_READ_BYTES as usize)? else {
+        return Ok(None);
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => bail!("it is not UTF-8 text"),
+    }
+}
+
 /// The whole text of the regular file `rel` under `root`; `None` when there is
 /// no such file. A symlink anywhere on the way is refused.
+fn read_whole(root: &Path, rel: &Path, rule: Rule) -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        let Some(reads) = pinned(root, rule)? else {
+            return Ok(None);
+        };
+        text_of(&reads, &as_key(rel)).with_context(|| format!("'{}' is refused", rel.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        // The pinned reader needs Unix: here each part is checked, then opened.
+        let _ = rule;
+        read_inside(root, rel)
+    }
+}
+
+/// A listed path as the library keys it: a walk from the folder itself
+/// yields `./notes/x.md`.
+#[cfg(unix)]
+fn listed_key(listed: &str) -> String {
+    let parts: PathBuf = Path::new(listed).components().filter(|part| matches!(part, Component::Normal(_))).collect();
+    as_key(&parts)
+}
+
+/// What to show of `line` for a search that found `wanted` (ASCII letters in
+/// lower case) in it: the whole line when it is short, else the stretch
+/// around the first place it was found. `None` when it is not there. The line
+/// is one of a text that is safe already: this is the cut that comes after.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn hit_in(line: &str, wanted: &str) -> Option<(String, bool)> {
+    // Lower-casing ASCII letters moves no byte, so the place found is a place in `line`.
+    let at = line.to_ascii_lowercase().find(wanted)?;
+    if line.chars().count() <= HIT_CHARS {
+        return Some((line.to_string(), false));
+    }
+    let from = line[..at].char_indices().rev().nth(HIT_LEAD_CHARS - 1).map_or(0, |(byte, _)| byte);
+    Some((line[from..].chars().take(HIT_CHARS).collect(), true))
+}
+
+/// [`Library::search`], on this thread.
+#[cfg(unix)]
+fn search_inside(root: &Path, dir: Option<&Path>, pattern: Option<&str>, most_hits: usize, rule: Rule) -> Result<Found> {
+    let Some(reads) = pinned(root, rule)? else {
+        return Ok(Found::default());
+    };
+    let from = dir.map_or_else(|| ".".to_string(), as_key);
+    // The reader's own walk: the rule is asked before anything is opened, no
+    // symlink is followed, and its bounds say when they ended it.
+    let listed = reads
+        .call("repo_list", &serde_json::json!({ "path": from }))
+        .with_context(|| format!("'{}' cannot be looked into", dir.map_or_else(|| "the library".to_string(), as_key)))?;
+    let paths: Vec<String> = listed["results"].as_array().into_iter().flatten().filter_map(|row| row["path"].as_str()).map(listed_key).collect();
+    let mut found = Found { incomplete: listed["truncated"].as_bool().unwrap_or(true), ..Found::default() };
+    let Some(pattern) = pattern else {
+        found.files = paths;
+        return Ok(found);
+    };
+    let wanted = pattern.to_ascii_lowercase();
+    let mut read = 0usize;
+    'files: for path in paths {
+        if read >= SEARCH_BYTES {
+            found.incomplete = true;
+            break;
+        }
+        let raw = match text_of(&reads, &path) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                found.left_out.push((path, "it was listed, and was not there when it was read".to_string()));
+                continue;
+            }
+            Err(why) => {
+                found.left_out.push((path, format!("{why:#}")));
+                continue;
+            }
+        };
+        read += raw.len();
+        // The whole text is made safe first; lines and hits are cut from that.
+        let text = safe(&raw);
+        found.files.push(path.clone());
+        for (at, line) in text.lines().enumerate() {
+            let Some((shown, cut)) = hit_in(line, &wanted) else {
+                continue;
+            };
+            if found.hits.len() >= most_hits {
+                found.incomplete = true;
+                break 'files;
+            }
+            found.hits.push(Hit { path: path.clone(), line: at + 1, text: shown, cut });
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(not(unix))]
+fn search_inside(_: &Path, _: Option<&Path>, _: Option<&str>, _: usize, _: Rule) -> Result<Found> {
+    bail!("the library cannot be searched on this system: its pinned reads need Unix")
+}
+
+/// The whole text of the regular file `rel` under `root`; `None` when there is
+/// no such file. A symlink anywhere on the way is refused. Each part is
+/// checked and then opened: where the pinned reader is not to be had.
+#[cfg(not(unix))]
 fn read_inside(root: &Path, rel: &Path) -> Result<Option<String>> {
     use std::io::Read;
     let Some(file) = walk_inside(root, rel)? else {
@@ -218,16 +432,7 @@ fn read_inside(root: &Path, rel: &Path) -> Result<Option<String>> {
     };
     let meta = std::fs::symlink_metadata(&file).with_context(|| format!("looking at '{}'", rel.display()))?;
     ensure!(meta.is_file(), "'{}' is not a regular file", rel.display());
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        // The walk above checked each part; this closes the gap between that
-        // check and the open for the file itself.
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let opened = options.open(&file).with_context(|| format!("opening '{}'", rel.display()))?;
+    let opened = std::fs::File::open(&file).with_context(|| format!("opening '{}'", rel.display()))?;
     let mut bytes = Vec::new();
     opened.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).with_context(|| format!("reading '{}'", rel.display()))?;
     ensure!(bytes.len() as u64 <= MAX_READ_BYTES, "'{}' is over the library's 1 MiB cap", rel.display());
@@ -314,16 +519,19 @@ impl Library {
     }
 
     /// The meeting's read rule for this project: credential-class names, and
-    /// the files the user hid from agents (as the index has them now).
-    async fn refusal(&self, project: &str) -> Result<impl Fn(&Path) -> bool> {
+    /// the files the user hid from agents, as the index has them now. It is
+    /// asked for at every call, and never kept: what the user hides a moment
+    /// later is not there for the next one.
+    async fn refusal(&self, project: &str) -> Result<Rule> {
         let rows = self.bridge.cl_index_search(Some(project), None).await.context("reading the library's index")?;
         let hidden: HashSet<PathBuf> =
             rows.into_iter().filter(|row| !row.agent_visible).map(|row| PathBuf::from(row.file_path)).collect();
-        let excluded = cl_exclusion(hidden);
-        Ok(move |path: &Path| excluded(path))
+        Ok(cl_exclusion(hidden))
     }
 
-    /// The whole text of a library file, or `None` when it does not exist.
+    /// The whole text of a library file as it is, or `None` when it does not
+    /// exist: what a save is compared with ([`Seen::Text`]). For the Driver's
+    /// eyes there is [`Self::shown`].
     pub async fn read(&self, project: &str, rel: &str) -> Result<Option<String>> {
         let rel = clean_rel(rel)?;
         let root = self.root(project).await?;
@@ -333,7 +541,55 @@ impl Library {
             "'{}' is not read: it is a credential-class file or one hidden from agents",
             rel.display()
         );
-        tokio::task::spawn_blocking(move || read_inside(&root, &rel)).await.context("the read did not finish")?
+        tokio::task::spawn_blocking(move || read_whole(&root, &rel, refused)).await.context("the read did not finish")?
+    }
+
+    /// A library file as the Driver may be shown it, or `None` when it does
+    /// not exist: the whole text of one read, with every recognised
+    /// credential taken out before anything of it is cut.
+    pub async fn shown(&self, project: &str, rel: &str) -> Result<Option<Shown>> {
+        let rel = clean_rel(rel)?;
+        let root = self.root(project).await?;
+        let refused = self.refusal(project).await?;
+        ensure!(
+            !refused(&rel),
+            "'{}' is not read: it is a credential-class file or one hidden from agents",
+            rel.display()
+        );
+        let shown = move || -> Result<Option<Shown>> {
+            Ok(read_whole(&root, &rel, refused)?.map(|raw| {
+                let text = safe(&raw);
+                let altered = text != raw;
+                Shown { text, altered }
+            }))
+        };
+        tokio::task::spawn_blocking(shown).await.context("the read did not finish")?
+    }
+
+    /// Look through the files under a library folder (the whole project's,
+    /// when no folder is named), its subfolders too. With a `pattern`: the
+    /// lines that hold that text, the case of ASCII letters aside, `most_hits`
+    /// of them at most. Without one: the files there are.
+    ///
+    /// Each file is read whole and made safe before a line of it is looked
+    /// at, so a hit is a line of the text as [`Self::shown`] gives it, and
+    /// what was taken out is not found. A file that cannot be read whole is
+    /// named in [`Found::left_out`] and not looked into.
+    pub async fn search(&self, project: &str, dir: Option<&str>, pattern: Option<&str>, most_hits: usize) -> Result<Found> {
+        let dir = dir.map(clean_rel).transpose()?;
+        if let Some(pattern) = pattern {
+            ensure!(!pattern.trim().is_empty(), "a search needs some text to look for");
+            ensure!(pattern.len() <= MAX_PATTERN_BYTES, "a search looks for {MAX_PATTERN_BYTES} bytes of text at most");
+        }
+        let root = self.root(project).await?;
+        let refused = self.refusal(project).await?;
+        if let Some(dir) = &dir {
+            ensure!(!refused(dir), "'{}' is not looked into: it is a credential-class or hidden place", dir.display());
+        }
+        let pattern = pattern.map(str::to_string);
+        tokio::task::spawn_blocking(move || search_inside(&root, dir.as_deref(), pattern.as_deref(), most_hits, refused))
+            .await
+            .context("the search did not finish")?
     }
 
     /// The readable files directly in a library folder (not its subfolders),
@@ -479,6 +735,11 @@ mod tests {
         }
     }
 
+    /// A rule that refuses nothing: the path rules are what these tests are about.
+    fn any() -> Rule {
+        Arc::new(|_: &Path| false)
+    }
+
     #[test]
     fn a_whole_file_is_read_only_from_inside_and_never_through_a_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -486,12 +747,17 @@ mod tests {
         fs::create_dir_all(root.join("tasks")).unwrap();
         fs::write(root.join("tasks/a.md"), "text\n").unwrap();
         fs::write(dir.path().join("outside.md"), "private\n").unwrap();
+        let read_inside = |root: &Path, rel: &Path| read_whole(root, rel, any());
 
         assert_eq!(read_inside(&root, Path::new("tasks/a.md")).unwrap().as_deref(), Some("text\n"));
         assert_eq!(read_inside(&root, Path::new("tasks/missing.md")).unwrap(), None);
         assert_eq!(read_inside(&root, Path::new("nowhere/a.md")).unwrap(), None);
         assert_eq!(read_inside(&dir.path().join("no-project"), Path::new("a.md")).unwrap(), None);
         assert!(read_inside(&root, Path::new("tasks")).is_err(), "a folder is not a file");
+        assert!(read_inside(&root, Path::new("tasks/a.md/deeper")).is_err(), "a file is no folder to look into");
+        // The rule is the reader's too: what it names is not opened, whoever asked first.
+        let refused = read_whole(&root, Path::new("tasks/a.md"), Arc::new(|path: &Path| path.ends_with("a.md"))).unwrap_err();
+        assert!(format!("{refused:#}").contains("'tasks/a.md' is refused"), "{refused:#}");
 
         #[cfg(unix)]
         {
@@ -509,6 +775,29 @@ mod tests {
         assert!(read_inside(&root, Path::new("big.md")).is_err(), "a file over the cap");
         fs::write(root.join("binary.md"), [0xff, 0xfe, 0x00]).unwrap();
         assert!(read_inside(&root, Path::new("binary.md")).is_err(), "a file that is not text");
+    }
+
+    /// A search shows a short line whole, and of a long one the stretch
+    /// around the first place it found: a hundred characters before it, four
+    /// hundred in all, cut between characters and never inside one.
+    #[test]
+    fn a_hit_is_its_line_or_the_stretch_of_a_long_one_around_what_was_found() {
+        assert_eq!(hit_in("a short line with a Needle in it", "needle"), Some(("a short line with a Needle in it".to_string(), false)));
+        assert_eq!(hit_in("nothing of the kind", "needle"), None);
+        // Exactly the most that is shown whole.
+        let just = format!("needle{}", "a".repeat(HIT_CHARS - 6));
+        assert_eq!(hit_in(&just, "needle"), Some((just.clone(), false)));
+        // Far into a long line, with letters of several bytes before and after.
+        let long = format!("{}needle{}", "\u{e9}".repeat(600), "\u{fc}".repeat(600));
+        let (shown, cut) = hit_in(&long, "needle").unwrap();
+        assert!(cut);
+        assert_eq!(shown, format!("{}needle{}", "\u{e9}".repeat(HIT_LEAD_CHARS), "\u{fc}".repeat(HIT_CHARS - HIT_LEAD_CHARS - 6)));
+        // Near the start of a long line: what is before it is all there is.
+        let early = format!("abc needle{}", "z".repeat(600));
+        let (shown, cut) = hit_in(&early, "needle").unwrap();
+        assert_eq!((shown.as_str(), cut), (&early[..HIT_CHARS], true));
+        // Letters outside ASCII are matched as they are written.
+        assert!(hit_in("\u{c9}t\u{e9}", "\u{e9}t\u{e9}").is_none() && hit_in("\u{e9}T\u{e9}", "\u{e9}t\u{e9}").is_some());
     }
 
     #[test]

@@ -42,15 +42,17 @@ const ALLOWED: &[&str] = &[
 ];
 /// For `library.rs` and no other file: the bridge, for the library's guarded
 /// write and its index; what the bridge keeps of the library's last push
-/// (two plain types, so that every kind of outcome is matched by name); and
-/// the rule the meeting's reads refuse by. All are single items, not
-/// modules. (`crate::signaling::bridge` itself is a private module and
-/// cannot be named from here; the types are re-exported.)
+/// (two plain types, so that every kind of outcome is matched by name); the
+/// rule the meeting's reads refuse by; and the pinned reader, for a whole
+/// file from one read and a walk that follows no symlink. All are single
+/// items, not modules. (`crate::signaling::bridge` itself is a private
+/// module and cannot be named from here; the types are re-exported.)
 const LIBRARY_ONLY: &[&str] = &[
     "crate::signaling::SignalingBridge",
     "crate::signaling::LibraryPushSeen",
     "crate::signaling::LibraryPushKind",
     "crate::meeting::tools::cl_exclusion",
+    "crate::agents::helper_reads::RepoReads",
 ];
 const LIBRARY_FILE: &str = "src/native/library.rs";
 
@@ -251,6 +253,7 @@ fn the_detector_catches_what_it_must() {
         "use crate::signaling::LibraryPushSeen;",
         "use crate::signaling::bridge::SignalingBridge;",
         "use crate::meeting::tools::cl_exclusion;",
+        "use crate::agents::helper_reads::RepoReads;",
         "use crate::meeting::runtime::command;",
         "use crate::meeting::webhooks::x;",
         "use crate::core;",
@@ -313,14 +316,15 @@ fn the_detector_catches_what_it_must() {
     assert!(!violations("src/native/driver/tools.rs", "use super::super::super::policy::hooks;").is_empty());
     assert!(!violations("src/native/driver/mod.rs", "use super::super::policy::hooks;").is_empty());
 
-    // The bridge, its record of the library's last push and the meeting's read
-    // rule are `library.rs`'s alone: those items, and nothing beside them in
-    // their modules.
+    // The bridge, its record of the library's last push, the meeting's read
+    // rule and the pinned reader are `library.rs`'s alone: those items, and
+    // nothing beside them in their modules.
     for item in [
         "use crate::signaling::SignalingBridge;",
         "use crate::signaling::LibraryPushSeen;",
         "use crate::signaling::LibraryPushKind;",
         "use crate::meeting::tools::cl_exclusion;",
+        "use crate::agents::helper_reads::RepoReads;",
     ] {
         assert!(violations(LIBRARY_FILE, item).is_empty(), "library.rs may use: {item}");
     }
@@ -331,6 +335,10 @@ fn the_detector_catches_what_it_must() {
         "use crate::meeting::tools::ToolContext;",
         "use crate::meeting::tools::{cl_exclusion, ToolContext};",
         "use crate::meeting::tools;",
+        "use crate::agents::helper_reads;",
+        "use crate::agents::helper_reads::tool_specs;",
+        "use crate::agents::helper_reads::{ExcludeFn, RepoReads};",
+        "use crate::agents::spawn::build_command;",
         "use crate::policy::hooks;",
     ] {
         assert!(!violations(LIBRARY_FILE, beside).is_empty(), "library.rs reached: {beside}");

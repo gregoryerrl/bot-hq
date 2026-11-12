@@ -183,6 +183,219 @@ async fn credential_files_and_hidden_files_are_not_read_or_listed() {
     assert_eq!(f.library.list(PROJECT, "tasks").await.unwrap(), ["tasks/001-a.md"]);
 }
 
+/// A token of a shape the scanner knows, made here so that this file holds none.
+#[cfg(unix)]
+fn token() -> String {
+    format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+}
+
+/// Whether `text` is free of the token: of its start, of its end, and of its middle.
+#[cfg(unix)]
+fn free_of(token: &str, text: &str) -> bool {
+    let n = token.len();
+    [&token[..8], &token[n / 2 - 4..n / 2 + 4], &token[n - 8..]].iter().all(|part| !text.contains(part))
+}
+
+/// The paths a search's hits are in, in order, each once.
+#[cfg(unix)]
+fn hit_paths(found: &library::Found) -> Vec<&str> {
+    let mut paths: Vec<&str> = found.hits.iter().map(|hit| hit.path.as_str()).collect();
+    paths.dedup();
+    paths
+}
+
+/// What the Driver is shown of a library file is the whole text with every
+/// recognised credential taken out of it BEFORE anything is cut: a token
+/// that lies across a cut leaves no part of itself on either side. (Finding
+/// d3fefe79: the older line tools cut a line at its 4,096th character and
+/// made safe what was left, which no longer had the token's shape.) The
+/// scanner knows the shapes of tokens; an arbitrary password is not one.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_driver_is_shown_of_a_file_has_its_credentials_taken_out_before_any_cut() {
+    let f = fixture().await;
+    let token = token();
+    fs::create_dir_all(f.root().join("notes")).unwrap();
+    // The token begins ten characters before the 4,096th of its line.
+    let long = format!("{}{token} after-the-long-one\nsecond line\n", "a".repeat(4086));
+    fs::write(f.root().join("notes/long.md"), &long).unwrap();
+    // A match at the start of a line, and the token across the end of what is shown around it.
+    let at_the_end = format!("needle-one {}{token} tail\n", "b".repeat(380));
+    fs::write(f.root().join("notes/end.md"), &at_the_end).unwrap();
+    // A match far into a line, and the token across the start of what is shown around it.
+    let at_the_start = format!("{}{token} {}needle-two{}\n", "x".repeat(350), "y".repeat(69), "z".repeat(100));
+    fs::write(f.root().join("notes/start.md"), &at_the_start).unwrap();
+    let plain = "first\r\nsecond \u{e9}\n\nlast, with no line end";
+    fs::write(f.root().join("notes/plain.md"), plain).unwrap();
+
+    let shown = f.library.shown(PROJECT, "notes/long.md").await.unwrap().expect("the file is there");
+    assert!(shown.altered, "a credential was taken out, and the text passes for the file's own");
+    assert!(free_of(&token, &shown.text), "a part of the credential is shown");
+    assert!(shown.text.ends_with("] after-the-long-one\nsecond line\n"), "what follows the credential went with it");
+    assert_eq!(shown.text.matches("[redacted: ").count(), 1);
+
+    // A file with nothing to take out is its own text, byte for byte: line ends, and no last one.
+    let own = f.library.shown(PROJECT, "notes/plain.md").await.unwrap().expect("the file is there");
+    assert_eq!((own.text.as_str(), own.altered), (plain, false));
+    assert_eq!(f.library.shown(PROJECT, "notes/none.md").await.unwrap(), None);
+    assert_eq!(f.library.shown(PROJECT, "nowhere/none.md").await.unwrap(), None);
+    // The user's own read is the file as it is: it is what a save is compared with.
+    assert_eq!(f.library.read(PROJECT, "notes/long.md").await.unwrap().as_deref(), Some(long.as_str()));
+
+    // A search shows the part of a long line around what it found, cut after the credential is out.
+    for (pattern, path) in [("AFTER-the-long-one", "notes/long.md"), ("needle-one", "notes/end.md"), ("Needle-Two", "notes/start.md")] {
+        let found = f.library.search(PROJECT, None, Some(pattern), 50).await.unwrap();
+        assert_eq!(hit_paths(&found), [path], "{pattern}: {found:?}");
+        let hit = &found.hits[0];
+        assert_eq!(hit.line, 1, "{pattern}");
+        assert!(hit.cut, "{pattern}: a part of a long line is shown as the whole of it");
+        assert!(hit.text.to_ascii_lowercase().contains(&pattern.to_ascii_lowercase()), "{pattern}: what was found is not in what is shown: {}", hit.text);
+        assert!(hit.text.chars().count() <= 400, "{pattern}: {} characters", hit.text.chars().count());
+        assert!(free_of(&token, &hit.text), "{pattern}: a part of the credential is shown: {}", hit.text);
+    }
+    // A short line is shown whole.
+    let found = f.library.search(PROJECT, Some("notes"), Some("second line"), 50).await.unwrap();
+    assert_eq!((found.hits.len(), found.hits[0].path.as_str(), found.hits[0].line, found.hits[0].text.as_str(), found.hits[0].cut), (1, "notes/long.md", 2, "second line", false));
+    // What was taken out cannot be searched for: a search is no way to learn a credential letter by letter.
+    for part in [&token[..8], &token[10..22], token.as_str()] {
+        let found = f.library.search(PROJECT, None, Some(part), 50).await.unwrap();
+        assert!(found.hits.is_empty(), "a search found a part of the credential: {found:?}");
+    }
+    // Every file was looked at, none was left out, and nothing stopped the search early.
+    let found = f.library.search(PROJECT, None, Some("no such text anywhere"), 50).await.unwrap();
+    assert_eq!((found.files.len(), found.left_out.len(), found.incomplete), (4, 0, false), "{found:?}");
+}
+
+/// A file that cannot be looked at whole is left out and named, never shown
+/// in part: one over the library's size cap, and one that is not text.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_cannot_be_looked_at_whole_is_left_out_and_named() {
+    let f = fixture().await;
+    let token = token();
+    fs::create_dir_all(f.root().join("notes")).unwrap();
+    // Over the cap by a little, with a token across the cap itself.
+    let big = format!("{}{token} needle past the cap\n", "c".repeat(1_048_576 - 10));
+    fs::write(f.root().join("notes/big.md"), &big).unwrap();
+    fs::write(f.root().join("notes/binary.md"), [b'n', b'e', b'e', b'd', b'l', b'e', 0xff, 0xfe]).unwrap();
+    fs::write(f.root().join("notes/small.md"), "a needle in reach\n").unwrap();
+
+    assert!(f.library.shown(PROJECT, "notes/big.md").await.is_err(), "a file over the cap was shown");
+    assert!(f.library.shown(PROJECT, "notes/binary.md").await.is_err(), "a file that is not text was shown");
+    let found = f.library.search(PROJECT, None, Some("needle"), 50).await.unwrap();
+    assert_eq!(hit_paths(&found), ["notes/small.md"], "{found:?}");
+    let left_out: Vec<&str> = found.left_out.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left_out, ["notes/big.md", "notes/binary.md"], "{found:?}");
+    assert!(found.left_out.iter().all(|(_, why)| !why.is_empty() && free_of(&token, why)), "{found:?}");
+    assert_eq!(found.files, ["notes/small.md"], "the files that were looked at");
+    // A listing names every file there is, also those a search leaves out.
+    let listed = f.library.search(PROJECT, None, None, 50).await.unwrap();
+    assert_eq!(listed.files, ["notes/big.md", "notes/binary.md", "notes/small.md"]);
+    assert!(listed.hits.is_empty() && listed.left_out.is_empty() && !listed.incomplete, "{listed:?}");
+    // A search stops at the hits it was asked for, and says that it stopped.
+    fs::write(f.root().join("notes/many.md"), "needle\n".repeat(30)).unwrap();
+    let some = f.library.search(PROJECT, None, Some("needle"), 5).await.unwrap();
+    assert_eq!((some.hits.len(), some.incomplete), (5, true), "{some:?}");
+    assert!(f.library.search(PROJECT, None, Some(""), 5).await.is_err(), "a search for nothing");
+}
+
+/// A search reads so much and no more: it stops, says that it stopped, and
+/// has looked at fewer files than there are.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_search_reads_so_much_and_says_when_it_stopped() {
+    let f = fixture().await;
+    fs::create_dir_all(f.root().join("notes")).unwrap();
+    for n in 0..10 {
+        fs::write(f.root().join(format!("notes/{n:02}.md")), format!("{}\n", "filler line\n".repeat(83_000))).unwrap();
+    }
+    fs::write(f.root().join("notes/zz-last.md"), "the needle at the very end\n").unwrap();
+    let found = f.library.search(PROJECT, None, Some("needle"), 50).await.unwrap();
+    assert!(found.incomplete && found.hits.is_empty(), "the search read past its bound: {} files, {} hits", found.files.len(), found.hits.len());
+    assert!(found.files.len() >= 8 && found.files.len() < 11, "{} files looked at", found.files.len());
+    // Named alone, the last file is searched.
+    let found = f.library.search(PROJECT, Some("notes/zz-last.md"), Some("needle"), 50).await.unwrap();
+    assert_eq!((hit_paths(&found), found.incomplete), (vec!["notes/zz-last.md"], false));
+}
+
+/// A folder that was replaced by a link leads nowhere: not for a file under
+/// it, not for a search, not for a listing. Nor does a file that is a link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_replaced_by_a_link_leads_the_driver_nowhere() {
+    let f = fixture().await;
+    fs::create_dir_all(f.root().join("notes")).unwrap();
+    fs::write(f.root().join("notes/a.md"), "inside needle\n").unwrap();
+    fs::write(f.root().join("top.md"), "top needle\n").unwrap();
+    let outside = f.dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("a.md"), "outside needle\n").unwrap();
+    assert_eq!(f.library.shown(PROJECT, "notes/a.md").await.unwrap().map(|shown| shown.text).as_deref(), Some("inside needle\n"));
+
+    fs::remove_dir_all(f.root().join("notes")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.root().join("notes")).unwrap();
+    std::os::unix::fs::symlink(outside.join("a.md"), f.root().join("alias.md")).unwrap();
+    for path in ["notes/a.md", "alias.md"] {
+        let refused = f.library.shown(PROJECT, path).await.expect_err("a link was followed");
+        assert!(format!("{refused:#}").contains("symlink"), "{path}: {refused:#}");
+        assert!(f.library.read(PROJECT, path).await.is_err(), "{path} was read through a link");
+    }
+    let found = f.library.search(PROJECT, None, Some("needle"), 50).await.unwrap();
+    assert_eq!(hit_paths(&found), ["top.md"], "{found:?}");
+    assert_eq!(f.library.search(PROJECT, None, None, 50).await.unwrap().files, ["top.md"]);
+    // A search or a listing that starts at the link itself is refused.
+    assert!(f.library.search(PROJECT, Some("notes"), Some("needle"), 50).await.is_err());
+    assert!(f.library.search(PROJECT, Some("notes"), None, 50).await.is_err());
+    // A project with no folder yet has nothing in it, and that is no failure.
+    f.storage.upsert_project("empty", "empty", None, None, None).await.unwrap();
+    assert_eq!(f.library.shown("empty", "notes/a.md").await.unwrap(), None);
+    assert_eq!(f.library.read("empty", "notes/a.md").await.unwrap(), None);
+    assert_eq!(f.library.search("empty", None, Some("needle"), 50).await.unwrap(), library::Found::default());
+}
+
+/// Credential files and the files the user hid from agents are not shown,
+/// not searched and not listed, and the rule is asked at every call: a file
+/// the user hides a moment later is no longer there for the next one.
+#[cfg(unix)]
+#[tokio::test]
+async fn hidden_and_credential_files_are_not_shown_searched_or_listed_at_any_call() {
+    let f = fixture().await;
+    f.create("tasks/001-a.md", &TaskFile::new(1, "A", None, "the open needle"), Writer::Planner).await;
+    f.create("tasks/002-b.md", &TaskFile::new(2, "B", None, "the private needle"), Writer::Planner).await;
+    fs::create_dir_all(f.root().join("env")).unwrap();
+    fs::create_dir_all(f.root().join("notes/.ssh")).unwrap();
+    fs::write(f.root().join("env/prod.env"), "DB_PASSWORD=hunter2-needle\n").unwrap();
+    fs::write(f.root().join("tasks/.env"), "TOKEN=needle\n").unwrap();
+    fs::write(f.root().join("notes/.ssh/id_rsa"), "needle key\n").unwrap();
+
+    // Before the user hides task 2 it is shown, found and listed.
+    assert!(f.library.shown(PROJECT, "tasks/002-b.md").await.unwrap().is_some());
+    let found = f.library.search(PROJECT, None, Some("needle"), 50).await.unwrap();
+    assert_eq!(hit_paths(&found), ["tasks/001-a.md", "tasks/002-b.md"], "{found:?}");
+    assert_eq!(f.library.search(PROJECT, None, None, 50).await.unwrap().files, ["tasks/001-a.md", "tasks/002-b.md"]);
+
+    // The user hides it in the Library tab: the very next call goes by that.
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "tasks/002-b.md", false).await.unwrap());
+    for path in ["env/prod.env", "tasks/.env", "notes/.ssh/id_rsa", "tasks/002-b.md", "TASKS/002-B.MD"] {
+        assert!(f.library.shown(PROJECT, path).await.is_err(), "{path} was shown");
+    }
+    for from in [None, Some("tasks"), Some("env")] {
+        let found = f.library.search(PROJECT, from, Some("needle"), 50).await.unwrap();
+        let expected: &[&str] = if from == Some("env") { &[] } else { &["tasks/001-a.md"] };
+        assert_eq!(hit_paths(&found), expected, "from {from:?}: {found:?}");
+        assert!(found.left_out.is_empty(), "a file that is not to be seen is named as left out: {found:?}");
+    }
+    assert_eq!(f.library.search(PROJECT, None, None, 50).await.unwrap().files, ["tasks/001-a.md"]);
+    for from in ["notes/.ssh", "tasks/.env", "tasks/002-b.md"] {
+        assert!(f.library.search(PROJECT, Some(from), None, 50).await.is_err(), "a listing started at {from}");
+    }
+
+    // And it is there again once the user lets agents see it.
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "tasks/002-b.md", true).await.unwrap());
+    assert!(f.library.shown(PROJECT, "tasks/002-b.md").await.unwrap().is_some());
+    assert_eq!(hit_paths(&f.library.search(PROJECT, None, Some("private needle"), 50).await.unwrap()), ["tasks/002-b.md"]);
+}
+
 /// The counterexample of finding a67b0d9a, and its mirror. Neither writer has
 /// written this file whole before its stale save, so nothing in the library's
 /// history could serve as a base for it.

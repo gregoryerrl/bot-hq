@@ -2730,8 +2730,10 @@ tables and the `driver` actor are there for it.
   `core::terminal`, the Codex client, the meeting's readers, the command
   error type). The ring, the policy layer, the roster and the participant
   connectors are off limits. `library.rs` alone touches the signaling bridge,
-  for the Context Library. The test reads the files as Rust tokens and fails
-  the suite on any other path.
+  for the Context Library, and the classic pinned reader
+  (`agents::helper_reads::RepoReads`), for reading its files with no symlink
+  on the way. The test reads the files as Rust tokens and fails the suite on
+  any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
   (schema 1). It is NOT a migration of the main database, so a build without

@@ -135,6 +135,6 @@ driver_requests(id INTEGER PRIMARY KEY, project TEXT NOT NULL, method TEXT NOT N
 
 **C7. The border as built (replaces the list in T1).** Each file under `src/native/` is read as Rust tokens.
 - Everywhere in the area: `crate::native`, `crate::process`, `crate::paths`, `crate::text`, `crate::core::terminal`, `crate::agents::codex::client`, `crate::meeting::{github,web,external,history,patch}`, `crate::tauri_cmd::error`.
-- In `library.rs` alone, as single items: `crate::signaling::SignalingBridge` (the bridge module itself is private and cannot be named) and `crate::meeting::tools::cl_exclusion` (the rule the meeting's reads refuse by).
+- In `library.rs` alone, as single items: `crate::signaling::SignalingBridge` (the bridge module itself is private and cannot be named), `crate::signaling::LibraryPushSeen` and `crate::signaling::LibraryPushKind` (what the bridge keeps of the library's last push), `crate::meeting::tools::cl_exclusion` (the rule the meeting's reads refuse by) and, since T18, `crate::agents::helper_reads::RepoReads` (the pinned reader, for a whole file from one read and a walk that follows no symlink).
 
 **C8. A task number two files carry is held by neither** (adds to T3, T10, T13). `taskfile::index` reports both files; the task has no brief to run from until the user removes or renumbers one. T10 refuses to start such a task.
