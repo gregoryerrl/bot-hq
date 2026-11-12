@@ -20,8 +20,13 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// Schema 1. Every statement is safe to run again on a database that has it.
 ///
 /// Until a build with this area has run on real data, schema 1 itself is
-/// still changed in place (last: `follow_ups.in_place_of`). From then on a
-/// change is a new version, with its own step from the one before.
+/// still changed in place (last: whose request a `driver_requests` row is,
+/// and its state `withdrawn`; no data folder had a native database then,
+/// looked for on 2026-11-12). From then on a change is a new version, with
+/// its own step from the one before.
+///
+/// A `driver_requests` row is named by its id from the window, so its id is
+/// never an earlier row's (`AUTOINCREMENT`): not after a deletion either.
 ///
 /// Stored task status is the user's (or the Driver's) word about a task:
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing
@@ -125,14 +130,21 @@ CREATE TABLE IF NOT EXISTS driver_turns (
 );
 
 CREATE TABLE IF NOT EXISTS driver_requests (
-    id          INTEGER PRIMARY KEY,
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
     project     TEXT NOT NULL,
+    host        TEXT NOT NULL,
+    native_id   TEXT NOT NULL,
+    thread_id   TEXT,
+    turn_id     TEXT,
+    item_id     TEXT,
     method      TEXT NOT NULL,
     body        TEXT NOT NULL,
     state       TEXT NOT NULL
-                CHECK (state IN ('pending','answered_by_user','refused_unattended','unsupported')),
+                CHECK (state IN ('pending','answered_by_user','refused_unattended','unsupported','withdrawn')),
     answer      TEXT,
+    sent        TEXT,
     created_at  TEXT NOT NULL,
+    shown_at    TEXT,
     answered_at TEXT
 );
 "#;
@@ -732,10 +744,10 @@ mod tests {
                 &["typed", "stop"],
             ),
             (
-                "INSERT INTO driver_requests (project, method, body, state, created_at)
-                 VALUES ('pilot', 'm', '{}', ?, 'now')",
-                &["pending", "answered_by_user", "refused_unattended", "unsupported"],
-                &["answered", "approved", "auto"],
+                "INSERT INTO driver_requests (project, host, native_id, method, body, state, created_at)
+                 VALUES ('pilot', 'h1', '7', 'm', '{}', ?, 'now')",
+                &["pending", "answered_by_user", "refused_unattended", "unsupported", "withdrawn"],
+                &["answered", "approved", "auto", "cleared"],
             ),
         ];
         assert_eq!(run_id, 1);
@@ -757,6 +769,26 @@ mod tests {
             .is_err(),
             "a follow-up from neither the user nor the Driver"
         );
+        // A Driver's request says which host it came to, and under which id of the wire.
+        for without in [
+            "INSERT INTO driver_requests (project, native_id, method, body, state, created_at) VALUES ('pilot', '7', 'm', '{}', 'pending', 'now')",
+            "INSERT INTO driver_requests (project, host, method, body, state, created_at) VALUES ('pilot', 'h1', 'm', '{}', 'pending', 'now')",
+        ] {
+            assert!(sqlx::query(without).execute(db.pool()).await.is_err(), "stored: {without}");
+        }
+    }
+
+    /// A request's row id is what the window names it by, so no row may ever
+    /// take the id of one that was there before: not after a deletion either.
+    #[tokio::test]
+    async fn a_drivers_request_never_takes_an_earlier_rows_id() {
+        let db = NativeDb::memory().await.unwrap();
+        let put = "INSERT INTO driver_requests (project, host, native_id, method, body, state, created_at) VALUES ('pilot', 'h1', '7', 'm', '{}', 'pending', 'now')";
+        let first = sqlx::query(put).execute(db.pool()).await.unwrap().last_insert_rowid();
+        let second = sqlx::query(put).execute(db.pool()).await.unwrap().last_insert_rowid();
+        sqlx::query("DELETE FROM driver_requests").execute(db.pool()).await.unwrap();
+        let third = sqlx::query(put).execute(db.pool()).await.unwrap().last_insert_rowid();
+        assert!(first < second && second < third, "{first} {second} {third}");
     }
 
     #[test]
