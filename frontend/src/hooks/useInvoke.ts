@@ -42,7 +42,8 @@ export function useTauriMutation<TResult, TArgs extends Record<string, unknown>>
   });
 }
 
-function mapError(err: unknown): AppError {
+/** A rejection of `invoke`, as the typed error the query hooks carry. */
+export function mapError(err: unknown): AppError {
   if (err && typeof err === "object" && "kind" in err) {
     return err as AppError;
   }

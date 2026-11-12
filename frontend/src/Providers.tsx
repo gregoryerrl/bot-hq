@@ -115,6 +115,14 @@ const CONFIGURATION_KEYS = [
   "get_general_policy", "get_project_policy", "get_session_policy",
   "get_tool_gate_keywords", "get_session_tool_gate",
 ] as const;
+// The project planner (native tasks). `native:changed` is said after the last
+// thing each of the planner's commands writes, when a session is seen to do
+// something else, when the library's last push has ended, and when where the
+// planner stands changes: it is the planner's one reason to read again, so
+// its screens ask for nothing again by themselves. The event names a project
+// when one is known; every planner read is refetched either way (only the
+// mounted ones are asked for, and a task's page is keyed by task, not project).
+const NATIVE_KEYS = ["native_health", "native_projects", "native_tasks", "native_task_detail"] as const;
 // Plugin registry: install / enable / disable / uninstall / crash all change
 // `list_installed_plugins`, which the tab row (Shell) and the manager panel
 // share as one cache entry. Round 8: the two components each carried their own
@@ -178,6 +186,7 @@ function GlobalEventSync() {
   );
   const onModel = useCallback(() => invalidate(MODEL_KEYS), [invalidate]);
   const onPlugin = useCallback(() => invalidate(PLUGIN_KEYS), [invalidate]);
+  const onNative = useCallback(() => invalidate(NATIVE_KEYS), [invalidate]);
   const onFindings = useCallback(() => invalidate(FINDINGS_KEYS), [invalidate]);
   const setHealth = useHealthStore((s) => s.setHealth);
   const setAttention = useHealthStore((s) => s.setAttention);
@@ -341,6 +350,7 @@ function GlobalEventSync() {
   useTauriEvent("plugin:state-changed", onPlugin, [onPlugin]);
   useTauriEvent("plugin:uninstalled", onPlugin, [onPlugin]);
   useTauriEvent("plugin:crashed", onPlugin, [onPlugin]);
+  useTauriEvent("native:changed", onNative, [onNative]);
 
   // Bug C: backfill the event-driven stores once on mount. The activity/health
   // events fire on transitions and can be missed during the respawn window

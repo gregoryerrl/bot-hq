@@ -185,6 +185,9 @@ export function Shell() {
             <NavLink to="/" end className={navLinkClass}>
               Dashboard
             </NavLink>
+            <NavLink to="/projects" className={navLinkClass}>
+              Projects
+            </NavLink>
             <NavLink to="/cl" className={navLinkClass}>
               Context Library
             </NavLink>

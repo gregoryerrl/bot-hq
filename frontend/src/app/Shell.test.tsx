@@ -57,6 +57,20 @@ describe("Shell — the diagnostics-ask mount", () => {
     expect(screen.getByRole("button", { name: "Enable" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "No thanks" })).toBeTruthy();
   });
+
+  // The planner is reached from the top bar, beside the classic dashboard.
+  it("links to the projects' planner", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <Shell />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const link = await screen.findByRole("link", { name: "Projects" });
+    expect(link.getAttribute("href")).toBe("/projects");
+  });
 });
 
 // The footer (the user's ask, 2026-09-25): the version and build commit where
