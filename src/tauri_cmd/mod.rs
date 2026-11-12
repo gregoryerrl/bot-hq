@@ -37,6 +37,7 @@ pub mod feedback;
 pub mod files;
 pub mod findings;
 pub mod meeting;
+pub mod menu_bar;
 pub mod messages;
 pub mod models;
 pub mod native;

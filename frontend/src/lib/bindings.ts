@@ -941,6 +941,31 @@ async nativeTaskViewClose(task: number, view: number) : Promise<Result<boolean, 
 }
 },
 /**
+ * How the preference "keep bot-hq running in the menu bar when its window
+ * is closed" stands.
+ */
+async menuBarGet() : Promise<Result<MenuBarView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("menu_bar_get") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Switch that preference on or off. The answer is how it stands
+ * afterwards; an error says what could not be done and what was left as it
+ * was.
+ */
+async menuBarSet(on: boolean) : Promise<Result<MenuBarView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("menu_bar_set", { on }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * `include_archived = false` is what a picker wants; `true` is what the tab's
  * own list wants, so an archived role can be brought back.
  */
@@ -2744,6 +2769,28 @@ home_claude_md: FileStat;
  * Number of `projects/<slug>/memory/` dirs with a MEMORY.md.
  */
 projects_with_memory: number; inheritance: Inheritance }
+/**
+ * How the preference "keep bot-hq in the menu bar" stands.
+ */
+export type MenuBarView = { 
+/**
+ * Whether this system has a menu-bar icon for bot-hq at all.
+ */
+supported: boolean; 
+/**
+ * `on`, `off` or `unreadable`: what is saved.
+ */
+wanted: string; 
+/**
+ * Whether closing the window hides it now. It does only while the icon
+ * is there.
+ */
+effective: boolean; 
+/**
+ * Why it is not in effect though it is wanted, or why what is saved
+ * could not be read.
+ */
+trouble: string | null }
 /**
  * A message for a run's session.
  */

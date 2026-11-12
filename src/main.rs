@@ -486,6 +486,12 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let bridge_for_subscriber = Arc::clone(&bridge_arc);
     let rt_for_setup = rt.clone();
     let (native_for_setup, native_for_exit, rt_for_exit) = (Arc::clone(&native), Arc::clone(&native), rt.clone());
+    // The menu-bar preference: its one owner is put in this slot at setup,
+    // on a system that has the icon. Empty, nothing of it has any effect.
+    let menu_bar = Arc::new(bot_hq::menu_bar::Slot::default());
+    let (menu_bar_for_close, menu_bar_for_setup, menu_bar_for_exit) = (Arc::clone(&menu_bar), Arc::clone(&menu_bar), Arc::clone(&menu_bar));
+    #[cfg(target_os = "macos")]
+    let (native_for_menu_bar, storage_for_menu_bar) = (Arc::clone(&native), Arc::clone(&storage_arc));
     let core_for_setup = Arc::clone(&core);
     let registry_for_setup = Arc::clone(&registry);
     let bridge_for_fs = Arc::clone(&bridge_arc);
@@ -572,7 +578,27 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&registry))
         .manage(Arc::clone(&native))
+        .manage(Arc::clone(&menu_bar))
         .invoke_handler(specta_builder.invoke_handler())
+        // Closing the main window hides it while the user keeps bot-hq in
+        // the menu bar, which is off unless they switched it on, and in
+        // effect only while its icon is there (`menu_bar`). Every other
+        // window, and the main one otherwise, closes as it always has.
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if menu_bar_for_close.close_requested(window.label()) == bot_hq::menu_bar::CloseAction::Hide {
+                    api.prevent_close();
+                    // Said before it is hidden: a meeting that is open in the window pauses,
+                    // as it does when its dialog is closed.
+                    if let Err(e) = window.emit(bot_hq::menu_bar::HIDDEN_EVENT, ()) {
+                        tracing::warn!(?e, "emit menu-bar:hidden failed");
+                    }
+                    if let Err(e) = window.hide() {
+                        tracing::warn!(?e, "the window could not be hidden to the menu bar");
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             // Tauri's setup runs on the OS main thread outside any Tokio
             // runtime context. spawn_subscriber + BatchEmitter::new both call
@@ -793,6 +819,23 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     Err(_) => tracing::warn!("boot: the control-event journal never reported its start; controllers holding an armed watch stay dormant until viewed"),
                 }
             });
+            // The menu bar: its owner, with the real icon and window behind
+            // it, reads what the user saved and puts it into effect. What
+            // the icon's menu asks for is heard once, here. macOS only for
+            // now; elsewhere the slot stays empty.
+            #[cfg(target_os = "macos")]
+            {
+                let os = Arc::new(bot_hq::menu_bar::os::TauriOs::new(app.handle().clone()));
+                let tasks = Arc::new(move || bot_hq::tauri_cmd::native::tasks_now(&native_for_menu_bar, |area| area.health()));
+                let owner = bot_hq::menu_bar::MenuBar::new(os, storage_for_menu_bar, tasks);
+                menu_bar_for_setup.fill(owner.clone());
+                app.on_menu_event(|app, event| bot_hq::menu_bar::os::on_menu_event(app, event.id().as_ref()));
+                tokio::spawn(async move {
+                    owner.start().await;
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &menu_bar_for_setup;
             // Native tasks: the area starts by itself on the runtime, and what
             // it says has changed is passed on to the window.
             let app_handle_for_native = app.handle().clone();
@@ -808,8 +851,23 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .expect("error while building tauri application")
         // What `run(context)` does itself is `build` and then this, with a
         // callback that does nothing. Ours sees the native area out at the
-        // loop's exit, on this thread, and leaves every other event alone.
-        .run(move |_app, event| {
+        // loop's exit, on this thread. One other event is its business: a
+        // click on the Dock's icon while no window is to be seen shows the
+        // main window that is there, whatever any preference says. That is
+        // also a way back to a window that was hidden to the menu bar.
+        .run(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = &event {
+                if let Err(why) = bot_hq::menu_bar::os::show_main(app) {
+                    tracing::warn!("the window could not be shown again: {why}");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
+            // The app is on its way out: no close is a hiding from here on.
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                menu_bar_for_exit.exiting();
+            }
             let _ = bot_hq::tauri_cmd::native::see_out_at_exit(&rt_for_exit, &native_for_exit, &event, bot_hq::tauri_cmd::native::EXIT_BUDGET);
         });
 
