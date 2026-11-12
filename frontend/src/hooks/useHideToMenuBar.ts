@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "./useTauriEvent";
-import { runHideGuards } from "../lib/hideGuards";
+import { answerHiding } from "../lib/hideGuards";
 
 /**
  * The page's side of hiding the window to the menu bar (`src/menu_bar.rs`).
@@ -16,10 +16,8 @@ import { runHideGuards } from "../lib/hideGuards";
  */
 export function useHideToMenuBar() {
   useTauriEvent<{ request: number }>("menu-bar:hiding", ({ request }) => {
-    runHideGuards()
-      .then(() => invoke<boolean>("menu_bar_hide_ready", { request }))
-      .catch((failed) => {
-        console.error("bot-hq's window is not hidden to the menu bar: something could not be put away first, or the app could not be told", failed);
-      });
+    answerHiding(() => invoke<boolean>("menu_bar_hide_ready", { request })).catch((failed) => {
+      console.error("bot-hq's window is not hidden to the menu bar: something could not be put away first, or the app could not be told", failed);
+    });
   });
 }

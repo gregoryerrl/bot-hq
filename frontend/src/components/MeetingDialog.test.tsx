@@ -1,8 +1,9 @@
+import { useLayoutEffect } from "react";
 import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { resetHideGuards, runHideGuards } from "../lib/hideGuards";
+import { answerHiding, resetHideGuards, runHideGuards } from "../lib/hideGuards";
 import { CAPTION_HOLD_MS, captionParts, MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -494,6 +495,144 @@ describe("MeetingDialog", () => {
     expect(late.stopped).toBe(true);
   });
 
+  // Finding a8ec526f. The dialog goes (another session is opened) while its microphone is
+  // still being asked for. Nothing can take that asking back, and no guard of the dialog
+  // is left: the page waits for it all the same, and lets go of what is given.
+  it("holds the window for a microphone that was being asked for by a dialog that has gone", async () => {
+    let give!: (s: unknown) => void;
+    backend({});
+    getUserMedia().mockImplementationOnce(() => new Promise((res) => (give = res)));
+    const { unmount } = render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(getUserMedia()).toHaveBeenCalledTimes(1));
+    unmount();
+    let done = false;
+    const run = runHideGuards().then(() => void (done = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false);
+    const late = makeTrack();
+    give(stream(late));
+    await run;
+    expect(late.stopped).toBe(true);
+  });
+
+  it("holds the window for every microphone that is being asked for, an earlier meeting's and a later one's", async () => {
+    const gives: Array<(s: unknown) => void> = [];
+    backend({});
+    getUserMedia().mockImplementation(() => new Promise((res) => gives.push(res)));
+    const first = render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(gives).toHaveLength(1));
+    first.unmount();
+    render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(gives).toHaveLength(2));
+    let done = false;
+    let run!: Promise<void>;
+    act(() => {
+      run = runHideGuards().then(() => void (done = true));
+    });
+    const [a, b] = [makeTrack(), makeTrack()];
+    await act(async () => {
+      gives[1](stream(b));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(done).toBe(false);
+    await act(async () => {
+      gives[0](stream(a));
+      await run;
+    });
+    expect([a.stopped, b.stopped]).toEqual([true, true]);
+  });
+
+  // Finding 441f1592. From the app's asking to the app's word on the page's answer, no meeting
+  // is started: the window would go with its microphone. First while an earlier meeting's
+  // microphone, which its dialog's guard could not take back, still holds the window; then
+  // while the app is being answered.
+  it("starts no meeting while the window is being hidden, and says why", async () => {
+    let give!: (s: unknown) => void;
+    let told!: () => void;
+    let answered = 0;
+    backend({});
+    getUserMedia().mockImplementationOnce(() => new Promise((res) => (give = res)));
+    render(shown(() => {}));
+    await clickStart();
+    await waitFor(() => expect(getUserMedia()).toHaveBeenCalledTimes(1));
+    let answering!: Promise<void>;
+    act(() => {
+      answering = answerHiding(() => {
+        answered += 1;
+        return new Promise<void>((res) => (told = res));
+      });
+    });
+    // The guard has paused the first meeting. Its microphone is still being asked for.
+    await clickStart();
+    expect(await screen.findByText(/The window is being hidden to the menu bar/)).toBeInTheDocument();
+    expect([callsOf("meeting_start").length, getUserMedia().mock.calls.length, answered]).toEqual([1, 1, 0]);
+    // That microphone is given, and let go of: only now is the app answered.
+    const late = makeTrack();
+    await act(async () => {
+      give(stream(late));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect([late.stopped, answered]).toEqual([true, 1]);
+    // The app has not said its word yet: still no meeting.
+    fireEvent.click(screen.getByRole("button", { name: "Start meeting" }));
+    expect([callsOf("meeting_start").length, getUserMedia().mock.calls.length]).toEqual([1, 1]);
+    // It has: a meeting can be started again.
+    await act(async () => {
+      told();
+      await answering;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start meeting" }));
+    await waitFor(() => expect(callsOf("meeting_start")).toHaveLength(2));
+  });
+
+  // The same finding, for a start that was let in before the app's asking and comes to its
+  // microphone during it. Its dialog's guard would have put it away; here that guard is taken
+  // away by hand, as if it had not acted (a dialog its owner has just closed, before the
+  // dialog itself has caught up). The microphone step holds the rule by itself.
+  it("asks for no microphone while the window is being hidden, for a start that nothing had put away", async () => {
+    let oriented!: (v: unknown) => void;
+    let told!: () => void;
+    // The sound the click started (jsdom has none of its own): it is let go of too.
+    const soundClosed = vi.fn(() => Promise.resolve());
+    const page = window as unknown as { AudioContext?: unknown };
+    page.AudioContext = class {
+      resume = () => Promise.resolve();
+      close = soundClosed;
+    };
+    try {
+      backend({ orient: () => new Promise((res) => (oriented = res)) });
+      render(shown(() => {}));
+      await clickStart();
+      await waitFor(() => expect(callsOf("meeting_orient")).toHaveLength(1));
+      resetHideGuards();
+      let answering!: Promise<void>;
+      act(() => {
+        answering = answerHiding(() => new Promise<void>((res) => (told = res)));
+      });
+      await act(async () => {
+        oriented({ status: "complete", checks: 4, briefing_chars: 900, gaps: [] });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(getUserMedia()).not.toHaveBeenCalled();
+      // Its meeting is paused, as by a close of the dialog, and the dialog says why.
+      expect(callsOf("meeting_pause").map((call) => call.runId)).toEqual([2]);
+      expect(callsOf("meeting_end")).toHaveLength(0);
+      expect(screen.getByText(/was paused before its microphone was asked for/)).toBeInTheDocument();
+      expect(screen.queryByText(/Preparing/)).toBeNull();
+      expect(soundClosed).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        told();
+        await answering;
+      });
+      expect(getUserMedia()).not.toHaveBeenCalled();
+    } finally {
+      delete page.AudioContext;
+    }
+  });
+
   it("asks for no microphone once the window may be hidden, for a meeting that was still being started", async () => {
     const starts = manualStarts();
     backend({ start: starts.start });
@@ -510,6 +649,30 @@ describe("MeetingDialog", () => {
     });
     expect(callsOf("meeting_end").map((call) => call.runId)).toEqual([null, 2]);
     expect(getUserMedia()).not.toHaveBeenCalled();
+  });
+
+  // Its owner has just closed the dialog, and the dialog has not caught up yet: it pauses its
+  // meeting in an effect, which runs a moment after what its owner did. The app's asking can
+  // fall into that moment. (Here it does, every time: the owner asks the guards from a layout
+  // effect, which runs before the dialog's own.) The guard puts the microphone away itself.
+  it("lets go of a live microphone itself when its owner has only just closed the dialog", async () => {
+    let stoppedAtTheGuards: boolean | null = null;
+    function Owner({ open }: { open: boolean }) {
+      useLayoutEffect(() => {
+        if (open) return;
+        void runHideGuards();
+        stoppedAtTheGuards = track.stopped;
+      }, [open]);
+      return shown(() => {}, open);
+    }
+    backend({});
+    const { rerender } = render(<Owner open />);
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    expect(track.stopped).toBe(false);
+    rerender(<Owner open={false} />);
+    expect(stoppedAtTheGuards).toBe(true);
+    await waitFor(() => expect(callsOf("meeting_pause")).toHaveLength(1));
   });
 
   // Its owner hands it a new `onClose` at every render: the dialog's one guard does not

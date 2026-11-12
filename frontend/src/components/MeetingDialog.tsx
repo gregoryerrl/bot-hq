@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriEvent } from "../hooks/useTauriEvent";
-import { registerHideGuard } from "../lib/hideGuards";
+import { holdWindowFor, registerHideGuard, windowStays } from "../lib/hideGuards";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import {
   closeContext,
@@ -428,9 +428,6 @@ export function MeetingDialog({
   // number, which repeats across sessions.
   const attemptRef = useRef<Attempt | null>(null);
   const linkRef = useRef<MeetingLink | null>(null);
-  // A microphone that is being asked for right now, with its cleanup when the meeting was
-  // left meanwhile: what the window's hiding waits for (see the hide guard below).
-  const mediaRef = useRef<Promise<MeetingLink | null> | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   // The current request's meter and sampling timers; cleared by teardown.
   const timersRef = useRef<number[]>([]);
@@ -596,12 +593,15 @@ export function MeetingDialog({
   }, [open]);
   // The window is to be hidden to the menu bar (the app's opt-in preference,
   // `src/menu_bar.rs`). The app asks first, and hides the window only when
-  // the page's hide guards have run (`lib/hideGuards.ts`). This is the
-  // dialog's guard: a close of the dialog. A meeting does not go on, with its
-  // microphone, behind a window that is not there. The dialog pauses it
-  // itself, whatever its owner does next, asks to be closed as a click on its
-  // own close does, and is done only when a microphone that was being asked
-  // for at that moment has been given and let go of.
+  // the page has answered (`lib/hideGuards.ts`). This is the dialog's guard:
+  // a close of the dialog. A meeting does not go on, with its microphone,
+  // behind a window that is not there. The dialog pauses it itself, whatever
+  // its owner does next, and asks to be closed as a click on its own close
+  // does. It pauses whether or not it is open: an owner that has only just
+  // closed it is ahead of the effect above, and the app's asking can fall in
+  // between. A microphone that is being asked for at that moment is not this
+  // guard's to wait for: the page keeps the window for it (`holdWindowFor`
+  // in `begin`), also when this dialog has gone by then.
   //
   // Registered once: what it acts on is read when it runs, through a ref. (Its
   // owner hands a new `onClose` at every render; a guard that followed that
@@ -610,15 +610,10 @@ export function MeetingDialog({
   atHiding.current = { open, onClose, teardown };
   useEffect(
     () =>
-      registerHideGuard(async () => {
+      registerHideGuard(() => {
         const now = atHiding.current;
-        const media = mediaRef.current;
-        if (now.open) {
-          now.teardown("pause");
-          now.onClose();
-        }
-        // What it comes to is the meeting's own business; that it is over is this guard's.
-        if (media) await media.catch(() => {});
+        now.teardown("pause");
+        if (now.open) now.onClose();
       }),
     [],
   );
@@ -659,6 +654,12 @@ export function MeetingDialog({
 
   /** Start a new meeting, or resume the paused one (`resume`). */
   const begin = async (resume: { runId: number; epoch: number } | null) => {
+    // Not while the window is being hidden to the menu bar: what was put away for that stays
+    // put away. ("When that is over": the window has gone and is back, or it has stayed.)
+    if (!windowStays()) {
+      setError("The window is being hidden to the menu bar. Start the meeting when that is over.");
+      return;
+    }
     setError(null);
     setDeep(false);
     depthOpRef.current = null;
@@ -730,20 +731,24 @@ export function MeetingDialog({
           `The meeting's preparation is incomplete (${(oriented.gaps ?? []).join("; ") || "it did not finish"}), so it continues with only what it found. End the meeting and start again to retry.`,
         );
       }
-      // The microphone is asked for in here. Tracked whole, with what is done when the
-      // meeting was left meanwhile: whoever hides the window waits for exactly this.
-      const acquiring = (async () => {
+      // The microphone is asked for in here, through the page. It keeps the window for the
+      // whole of it, with what is done when the meeting was left meanwhile, and whatever
+      // becomes of this dialog: closing or leaving it cannot take the browser's asking back.
+      const asking = holdWindowFor(async () => {
         const opened = await openLink(audio, ctx);
         if (mine()) return opened;
         closeLink(opened, null);
         return null;
-      })();
-      mediaRef.current = acquiring;
-      try {
-        link = await acquiring;
-      } finally {
-        if (mediaRef.current === acquiring) mediaRef.current = null;
+      });
+      if (!asking) {
+        // The window is being hidden, and nothing had put this start away: no microphone
+        // now. Its meeting is paused, as by a close of the dialog.
+        closeContext(ctx);
+        teardown("pause");
+        setError("The window is being hidden to the menu bar, so this meeting was paused before its microphone was asked for. Resume it when that is over.");
+        return;
       }
+      link = await asking;
       // Left while the microphone was being asked for: it was let go of above.
       if (!link) return;
       linkRef.current = link;
