@@ -554,12 +554,9 @@ describe("TaskPage — messages", () => {
   // With no session there is no box to put a text into: the answer does not say there is.
   it("says that there is no session to write to when a message is handed back to a task without one", async () => {
     const over = run({ id: 7, name: "bothq-pilot-1-0000", ended_at: "2026-11-11T20:00:00Z" });
-    answers({
-      native_task_detail: page(task({ run: null, undecided: 1 }), {
-        runs: [{ run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" }), message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [] }],
-      }),
-      native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." },
-    });
+    const messages = [message({ tag: "old", text: "Use tabs.", state: "uncertain" }), message({ tag: "never", text: "And spaces.", state: "queued" })];
+    let now = page(task({ run: null, undecided: 1 }), { runs: [{ run: over, messages, copies: [] }] });
+    answers({ native_task_detail: () => now, native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." } });
     renderPage();
     fireEvent.click(within(await screen.findByTestId("message-old")).getByRole("button", { name: "Send again…" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Send again" }));
@@ -567,6 +564,11 @@ describe("TaskPage — messages", () => {
     expect(screen.getByText(/the task has no session now to write a new message to/)).toBeTruthy();
     expect(screen.queryByText(/Its text is in the message box/)).toBeNull();
     expect(within(screen.getByTestId("message-never")).queryByRole("button", { name: "Use its text for a new message" })).toBeNull();
+    // The text was not kept for a box that is not there: a session that comes later finds its box empty.
+    const live = run({ id: 8, name: "bothq-pilot-1-c3d4" });
+    now = page(task({ run: live }), { runs: [{ run: live, messages: [], copies: [] }, { run: over, messages, copies: [] }] });
+    await readAgain();
+    expect(((await screen.findByLabelText("A message for the session")) as HTMLTextAreaElement).value).toBe("");
   });
 
   it("offers the text of a message that never left for a new one, and asks nothing of the backend for it", async () => {
