@@ -245,7 +245,9 @@ pub struct Wires {
 /// and the reading is ended.)
 const LAST_WORDS_WITHIN: Duration = Duration::from_millis(300);
 
-/// The real process.
+/// The real process, and the only thing that ends it: when it is told to
+/// ([`Process::kill`]) and when it is let go of. The library's own handle is
+/// started without its "end the process when I am dropped" ([`command`]).
 struct Child {
     child: tokio::process::Child,
     said_last: Arc<Mutex<Vec<u8>>>,
@@ -389,14 +391,17 @@ async fn keep_the_end(mut from: impl AsyncRead + Unpin, into: Arc<Mutex<Vec<u8>>
     }
 }
 
-/// Start the process of `launch`, unless its home is one the Driver must
-/// not run under ([`check_home`]): in a process group of its own (a signal
-/// aimed at bot-hq's group does not reach it; it is ended in order instead),
-/// with its three streams as pipes. Letting go of what this returns ends
-/// the process.
-pub fn spawn(launch: &Launch) -> Result<Wires> {
+/// The command of `launch`, as it is started: its whole environment, its
+/// folder, its three streams as pipes, and a process group of its own (a
+/// signal aimed at bot-hq's group does not reach it; it is ended in order
+/// instead).
+///
+/// The library is NOT told to end the process when its handle is let go of
+/// (`kill_on_drop`): [`Child`] alone decides that. The library would signal
+/// the process id it has kept, also after a wait for the process has failed,
+/// when that id may be another process's.
+fn command(launch: &Launch) -> tokio::process::Command {
     use std::process::Stdio;
-    check_home(&launch.home)?;
     let mut cmd = crate::process::tokio_command(&launch.program);
     cmd.args(&launch.args)
         .current_dir(&launch.cwd)
@@ -404,21 +409,27 @@ pub fn spawn(launch: &Launch) -> Result<Wires> {
         .envs(launch.env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().with_context(|| format!("starting {} in {}", Path::new(&launch.program).display(), launch.cwd.display()))?;
-    let (writer, reader, errors) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+    cmd
+}
+
+/// Start the process of `launch`, unless its home is one the Driver must
+/// not run under ([`check_home`]). Letting go of what this returns ends the
+/// process.
+pub fn spawn(launch: &Launch) -> Result<Wires> {
+    check_home(&launch.home)?;
+    let child = command(launch).spawn().with_context(|| format!("starting {} in {}", Path::new(&launch.program).display(), launch.cwd.display()))?;
+    // The process has its owner from here: whatever goes wrong below, letting go of it ends
+    // what was started.
+    let mut process = Child { child, said_last: Arc::default(), reading: None, list: under, tell: tell_to_end, told: None, unwatched: false };
+    let (writer, reader, errors) = match (process.child.stdin.take(), process.child.stdout.take(), process.child.stderr.take()) {
         (Some(writer), Some(reader), Some(errors)) => (writer, reader, errors),
-        _ => {
-            let _ = child.start_kill();
-            bail!("the Driver's Codex process was started without its three streams");
-        }
+        _ => bail!("the Driver's Codex process was started without its three streams"),
     };
-    let said_last = Arc::new(Mutex::new(Vec::new()));
-    let reading = tokio::spawn(keep_the_end(errors, Arc::clone(&said_last)));
-    Ok(Wires { process: Box::new(Child { child, said_last, reading: Some(reading), list: under, tell: tell_to_end, told: None, unwatched: false }), reader: Box::new(reader), writer: Box::new(writer) })
+    process.reading = Some(tokio::spawn(keep_the_end(errors, Arc::clone(&process.said_last))));
+    Ok(Wires { process: Box::new(process), reader: Box::new(reader), writer: Box::new(writer) })
 }
 
 /// One call of a tool, as Codex sent it.
@@ -2496,10 +2507,16 @@ mod tests {
         stays.kill().await.expect("the test's own process");
     }
 
+    /// A launch of the shell, for the tests of the real process.
+    #[cfg(unix)]
+    fn shell(script: &str, folder: &Path) -> Launch {
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], env: env_of(&[("PATH", "/usr/bin:/bin")]), cwd: folder.to_path_buf(), home: folder.to_path_buf() }
+    }
+
     /// The wait for the real process fails (here: something else has
     /// collected it). That is not taken for its end. And from then on the
     /// process is not signalled by its id: that id may be another
-    /// process's by now.
+    /// process's by now. (The process is started as the host starts it.)
     #[cfg(unix)]
     #[tokio::test]
     async fn a_wait_that_fails_is_not_taken_for_the_process_end() {
@@ -2508,7 +2525,8 @@ mod tests {
             LISTED.fetch_add(1, Ordering::SeqCst);
             under(pid)
         }
-        let child = crate::process::tokio_command("/bin/sh").args(["-c", "exit 0"]).spawn().expect("a shell");
+        let folder = tempfile::tempdir().unwrap();
+        let child = command(&shell("exit 0", folder.path())).spawn().expect("a shell");
         let pid = child.id().expect("its id") as i32;
         let mut process = Child { child, said_last: Arc::default(), reading: None, list: counting, tell: tell_to_end, told: None, unwatched: false };
         // Collected behind the handle's back, once it has gone.
@@ -2522,5 +2540,28 @@ mod tests {
         process.kill();
         drop(process);
         assert_eq!(LISTED.load(Ordering::SeqCst), 0, "a process whose id may not be its own any more was looked up by that id, to be told to end");
+    }
+
+    /// Nothing but the host's own adapter ends the process: the library the
+    /// process is started with does not end it by itself when its handle is
+    /// let go of. (It would do so by a process id it has kept, also after a
+    /// wait for the process has failed, when that id may be another
+    /// process's.) Shown on the command as the host starts it, with a
+    /// process of the test's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_hosts_own_adapter_ends_the_process() {
+        let folder = tempfile::tempdir().unwrap();
+        let cmd = command(&shell("sleep 300", folder.path()));
+        assert!(!cmd.get_kill_on_drop(), "the library is told to end the process when its handle is let go of");
+        let mut cmd = cmd;
+        let raw = cmd.spawn().expect("a shell");
+        let pid = raw.id().expect("its id") as i32;
+        drop(raw);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        // The test's own process: ended here, by the id that is still its own (nothing has collected it).
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(alive, "the library ended the process by itself when its handle was let go of");
     }
 }
