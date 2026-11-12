@@ -11,7 +11,8 @@ import { TerminalPane } from "../components/TerminalPane";
 // activation and kept mounted after, so the buffer survives tab switches.
 //
 // The shell is kept under the session's id: `terminal_open` makes or finds
-// it and returns its scrollback, and the pane does the rest (`TerminalPane`).
+// it and returns its scrollback with where that ends in the shell's output,
+// and the pane does the rest (`TerminalPane`).
 // ============================================================================
 
 export function SessionTerminalTab({
@@ -25,7 +26,7 @@ export function SessionTerminalTab({
 }) {
   const open = useCallback(async () => {
     const view = await invoke<TerminalOpenView>("terminal_open", { sessionId });
-    return { key: sessionId, snapshot_b64: view.snapshot_b64 };
+    return { key: sessionId, snapshot_b64: view.snapshot_b64, end: view.end, terminal: view.terminal };
   }, [sessionId]);
   // Keyed by the session: another session's shell is another pane.
   return <TerminalPane key={sessionId} open={open} knownKey={sessionId} active={active} label="Session terminal" />;

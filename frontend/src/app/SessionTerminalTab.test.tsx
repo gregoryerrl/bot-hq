@@ -44,10 +44,14 @@ vi.mock("@xterm/addon-webgl", () => ({
 const invokeMock = vi.fn((cmd: string, _args?: unknown) => {
   switch (cmd) {
     case "terminal_open":
+      // The snapshot says where it ends in the shell's output, and which
+      // terminal it is of: the events that follow are placed by both.
       return Promise.resolve({
         snapshot_b64: btoa("replayed-history"),
         cols: 120,
         rows: 30,
+        end: "replayed-history".length,
+        terminal: 1,
       });
     default:
       return Promise.resolve(null);
@@ -160,12 +164,12 @@ describe("SessionTerminalTab", () => {
     termInstance.write.mockClear();
 
     listeners["terminal:output"]({
-      payload: { session_id: "other", data: btoa("nope"), seq: 1 },
+      payload: { session_id: "other", data: btoa("nope"), seq: 1, start: 16, terminal: 2 },
     });
     expect(termInstance.write).not.toHaveBeenCalled();
 
     listeners["terminal:output"]({
-      payload: { session_id: "s1", data: btoa("live-chunk"), seq: 2 },
+      payload: { session_id: "s1", data: btoa("live-chunk"), seq: 2, start: 16, terminal: 1 },
     });
     await waitFor(() => expect(termInstance.write).toHaveBeenCalled());
     const written = termInstance.write.mock.calls[0][0] as Uint8Array;
