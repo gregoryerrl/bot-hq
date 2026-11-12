@@ -85,7 +85,10 @@ const PLAIN_DECISIONS: [&str; 4] = ["accept", "acceptForSession", "decline", "ca
 /// What is kept in place of an answer to a question that was marked secret.
 const NOT_KEPT: &str = "(not kept: the question was marked secret)";
 const CLEARED: &str = "Codex cleared the request before it was answered";
-const EARLIER_HOST: &str = "an earlier Driver of this project ended before this was answered";
+const EARLIER_HOST: &str = "an earlier Driver of this project ended while this request was open; what became of it is not on record";
+/// A row's `sent` from the moment its answer is on record until what came of sending it is.
+const SENDING: &str = "sending";
+const SENT_UNKNOWN: &str = "not known: bot-hq ended before it noted whether this was queued";
 const SECOND_UNDER_ONE_ID: &str = "a second request arrived under an id that was still waiting; it was not answered";
 
 /// One start of a project's Driver process: every start has its own.
@@ -345,6 +348,8 @@ struct Entry {
     method: String,
     body: Value,
     stage: Stage,
+    /// Until when it can be shown: set when it arrived, whenever its row comes.
+    show_by: Instant,
     row: Option<i64>,
     /// When the window said it was before the user.
     shown_at: Option<String>,
@@ -382,6 +387,38 @@ impl Live {
     }
 }
 
+/// An opening of a host: which of its two sides has come to its end.
+#[derive(Default)]
+struct Handover {
+    /// The opening's statement has settled.
+    settled: bool,
+    /// Whoever asked for the opening has gone without its answer.
+    asker_gone: bool,
+}
+
+/// The side of an opening that asked for it. When it goes without its
+/// answer, the project is let go of: at once when the statement has settled,
+/// and by the statement's own work otherwise.
+struct Asked {
+    requests: Arc<Requests>,
+    host: HostId,
+    handover: Arc<Mutex<Handover>>,
+    has_it: bool,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if self.has_it {
+            return;
+        }
+        let mut handover = self.handover.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        handover.asker_gone = true;
+        if handover.settled {
+            self.requests.live().hosts.remove(&self.host);
+        }
+    }
+}
+
 /// What a send to Codex came to, in a word for the row.
 fn sent_word(sent: &Result<()>) -> String {
     match sent {
@@ -404,6 +441,12 @@ pub struct Requests {
     /// How often the time to show a request has run out, over all requests.
     #[cfg(test)]
     times_up: std::sync::atomic::AtomicUsize,
+    /// Waited for by an opening's statement, when set.
+    #[cfg(test)]
+    before_opening: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Which write of a request's row fails, when set: `before` its answer is sent, or `after`.
+    #[cfg(test)]
+    failing_write: Mutex<Option<&'static str>>,
 }
 
 impl Requests {
@@ -422,6 +465,10 @@ impl Requests {
             before_a_row: Mutex::default(),
             #[cfg(test)]
             times_up: Default::default(),
+            #[cfg(test)]
+            before_opening: Mutex::default(),
+            #[cfg(test)]
+            failing_write: Mutex::default(),
         })
     }
 
@@ -444,6 +491,28 @@ impl Requests {
     #[cfg(not(test))]
     async fn gate(&self) {}
 
+    #[cfg(test)]
+    async fn opening_gate(&self) {
+        let gate = self.before_opening.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn opening_gate(&self) {}
+
+    /// Whether the test wants this write to fail.
+    #[cfg(test)]
+    fn fails(&self, which: &str) -> bool {
+        *self.failing_write.lock().unwrap() == Some(which)
+    }
+
+    #[cfg(not(test))]
+    fn fails(&self, _which: &str) -> bool {
+        false
+    }
+
     /// What changes, as it changes.
     pub fn changes(&self) -> broadcast::Receiver<Changed> {
         self.changes.subscribe()
@@ -455,7 +524,7 @@ impl Requests {
     /// earlier host of THIS project left as waiting are written as
     /// withdrawn: nobody can answer them any more. They stay the earlier
     /// host's.
-    pub async fn open_host(&self, project: &str) -> Result<HostId> {
+    pub async fn open_host(self: &Arc<Self>, project: &str) -> Result<HostId> {
         let host = HostId(uuid::Uuid::new_v4().simple().to_string());
         {
             let mut live = self.live();
@@ -464,18 +533,56 @@ impl Requests {
             }
             live.hosts.insert(host.clone(), Host { project: project.to_string(), closed: None });
         }
-        let retired = sqlx::query("UPDATE driver_requests SET state = 'withdrawn', answer = ?, answered_at = ? WHERE project = ? AND state = 'pending' AND host != ?")
+        // The project is held from here. The statement below runs as work of its own, so that
+        // whoever asked can go away: the project stays held until the statement has settled
+        // (a late one beside a newer host would withdraw that host's rows), and is let go of
+        // by whichever of the two is last, the statement or the one who asked.
+        let handover = Arc::new(Mutex::new(Handover::default()));
+        let mut asked = Asked { requests: Arc::clone(self), host: host.clone(), handover: Arc::clone(&handover), has_it: false };
+        let (said, word) = tokio::sync::oneshot::channel();
+        let (requests, opening, of) = (Arc::clone(self), host.clone(), project.to_string());
+        tokio::spawn(async move {
+            requests.opening_gate().await;
+            let came = requests.retire_earlier(&of, &opening).await;
+            {
+                let mut handover = handover.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                handover.settled = true;
+                if handover.asker_gone || came.is_err() {
+                    requests.live().hosts.remove(&opening);
+                }
+            }
+            let _ = said.send(came);
+        });
+        let came = word.await.context("the opening of the Driver's host broke off");
+        // It has its answer: the host is its own, or the statement has let go of the project.
+        asked.has_it = true;
+        came?.map(|()| host)
+    }
+
+    /// The rows an earlier host of `project` left open: nobody can answer
+    /// them any more. A row that still waited is withdrawn, and what is
+    /// written says that its outcome is not on record: a row that says
+    /// "waiting" is no proof that nothing was answered. A row whose answer
+    /// was on record and whose sending was not is left as answered, with
+    /// that said.
+    async fn retire_earlier(&self, project: &str, host: &HostId) -> Result<()> {
+        sqlx::query("UPDATE driver_requests SET state = 'withdrawn', answer = ?, answered_at = ? WHERE project = ? AND state = 'pending' AND host != ?")
             .bind(EARLIER_HOST)
             .bind(now())
             .bind(project)
             .bind(host.as_str())
             .execute(self.db.pool())
-            .await;
-        if let Err(failed) = retired {
-            self.live().hosts.remove(&host);
-            return Err(failed).context("withdrawing the requests an earlier Driver of the project left waiting");
-        }
-        Ok(host)
+            .await
+            .context("withdrawing the requests an earlier Driver of the project left open")?;
+        sqlx::query("UPDATE driver_requests SET sent = ? WHERE project = ? AND sent = ? AND host != ?")
+            .bind(SENT_UNKNOWN)
+            .bind(project)
+            .bind(SENDING)
+            .bind(host.as_str())
+            .execute(self.db.pool())
+            .await
+            .context("noting the answers of an earlier Driver whose sending is not on record")?;
+        Ok(())
     }
 
     /// Note a request that arrived, in the order it came and before the work
@@ -491,7 +598,7 @@ impl Requests {
         if live.entries.contains_key(&key) {
             return Arrival::Duplicate;
         }
-        let entry = Entry { project, method: request.method.clone(), body: request.params.clone(), stage: Stage::Arrived, row: None, shown_at: None, sent: None, tick: watch::channel(0).0 };
+        let entry = Entry { project, method: request.method.clone(), body: request.params.clone(), stage: Stage::Arrived, show_by: Instant::now() + self.shown_within, row: None, shown_at: None, sent: None, tick: watch::channel(0).0 };
         live.entries.insert(key, entry);
         Arrival::Registered
     }
@@ -536,7 +643,7 @@ impl Requests {
             entry.row = Some(row);
             let waits = match entry.stage {
                 Stage::Arrived => {
-                    let show_by = Instant::now() + self.shown_within;
+                    let show_by = entry.show_by;
                     entry.stage = Stage::Waiting { show_by };
                     Some((entry.tick.subscribe(), entry.project.clone(), show_by))
                 }
@@ -598,21 +705,29 @@ impl Requests {
             // Whoever took it answers for it, writes it down and lets go of it.
             Settled::Taken => return Outcome::Failed,
         };
-        let sent = match &answer {
-            Some(answer) => {
-                let word = sent_word(&reply.send(&request.id, answer).await);
-                if let Some(entry) = self.live().entries.get_mut(key) {
-                    entry.sent = Some(word.clone());
-                }
-                Some(word)
-            }
-            None => None,
+        let Some(answer) = answer else {
+            // Nothing is sent: one write, of its last state.
+            self.gate().await;
+            self.write_last(key, request, state, &kept, None).await;
+            self.finish(key);
+            return outcome;
         };
+        // What was decided is written down BEFORE it is sent, as "sending": if the write after
+        // the send fails, or bot-hq ends in between, the row still says what was decided, and
+        // nothing can later call the request unanswered. If this write fails, the answer is
+        // sent all the same, once: Codex waits for it, and the row then says nothing false
+        // (it stays open, and a later host calls its outcome not on record).
         self.gate().await;
-        self.write_last(key, request, state, &kept, sent.as_deref()).await;
+        self.write_last(key, request, state, &kept, Some(SENDING)).await;
+        let word = sent_word(&reply.send(&request.id, &answer).await);
+        if let Some(entry) = self.live().entries.get_mut(key) {
+            entry.sent = Some(word.clone());
+        }
+        self.gate().await;
+        self.write_sent(key, &word).await;
         self.finish(key);
         match outcome {
-            Outcome::Answered { .. } => Outcome::Answered { queued: sent.as_deref() == Some("queued") },
+            Outcome::Answered { .. } => Outcome::Answered { queued: word == "queued" },
             other => other,
         }
     }
@@ -649,6 +764,7 @@ impl Requests {
         }
         let sent = sent_word(&reply.send(&request.id, &ServerAnswer::Error { code: -32601, message: why.to_string() }).await);
         self.write_last(&key, request, "unsupported", why, Some(&sent)).await;
+        self.write_sent(&key, &sent).await;
         self.finish(&key);
         Outcome::Unsupported
     }
@@ -696,6 +812,9 @@ impl Requests {
             _ => ("unsupported", failed, told.or(already_sent)),
         };
         self.write_last(&key, request, state, &kept, sent.as_deref()).await;
+        if let Some(sent) = &sent {
+            self.write_sent(&key, sent).await;
+        }
         self.finish(&key);
         Outcome::Failed
     }
@@ -825,14 +944,16 @@ impl Requests {
         }
     }
 
-    /// Write a request's last state: into its row when it has one, as a row
-    /// of its own when it never waited.
+    /// Write a request's state as settled: into its row when it has one and
+    /// the row still says "waiting"; as a row of its own when it never
+    /// waited, which is the request's row from then on.
     async fn write_last(&self, key: &Key, request: &ServerRequest, state: &str, kept: &str, sent: Option<&str>) {
         let (row, shown_at) = match self.live().entries.get(key) {
             Some(entry) => (entry.row, entry.shown_at.clone()),
             None => (None, None),
         };
         let written = match row {
+            _ if self.fails("before") => Err(anyhow::anyhow!("the test's failing write")),
             Some(row) => sqlx::query("UPDATE driver_requests SET state = ?, answer = ?, sent = ?, shown_at = ?, answered_at = ? WHERE id = ? AND state = 'pending'")
                 .bind(state)
                 .bind(kept)
@@ -844,10 +965,31 @@ impl Requests {
                 .await
                 .map(|_| ())
                 .map_err(anyhow::Error::from),
-            None => self.insert(key, request, state, Some(kept), sent).await.map(|_| ()),
+            None => match self.insert(key, request, state, Some(kept), sent).await {
+                Ok(row) => {
+                    if let Some(entry) = self.live().entries.get_mut(key) {
+                        entry.row = Some(row);
+                    }
+                    Ok(())
+                }
+                Err(failed) => Err(failed),
+            },
         };
         if let Err(failed) = written {
             tracing::warn!(method = %request.method, state, "what became of a Driver's request could not be written down: {failed:#}");
+        }
+    }
+
+    /// Note what came of sending something for a request, in its row.
+    async fn write_sent(&self, key: &Key, sent: &str) {
+        let row = self.live().entries.get(key).and_then(|entry| entry.row);
+        let Some(row) = row else { return };
+        let written = match self.fails("after") {
+            true => Err(anyhow::anyhow!("the test's failing write")),
+            false => sqlx::query("UPDATE driver_requests SET sent = ? WHERE id = ?").bind(sent).bind(row).execute(self.db.pool()).await.map(|_| ()).map_err(anyhow::Error::from),
+        };
+        if let Err(failed) = written {
+            tracing::warn!("what came of sending an answer of a Driver's request could not be written down: {failed:#}");
         }
     }
 
@@ -1669,14 +1811,16 @@ mod tests {
         let work = put(&w, &host, request.clone());
         let one = the_one_waiting(&w).await;
         assert_eq!(w.requests.shown(one.row), Ok(()));
-        // Its last write is held back, and its work is ended while it waits there.
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        // The write before the send is let through; the one after it is held back, and the
+        // work is ended while it waits there.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
         *w.requests.before_a_row.lock().unwrap() = Some(Arc::clone(&gate));
         assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
         until("the answer went out", || w.sent.all().len() == 1).await;
         work.abort();
         let _ = work.await;
-        assert_eq!(row(&w, one.row).await.state, "pending");
+        let left = row(&w, one.row).await;
+        assert_eq!((left.state.as_str(), left.sent.as_deref()), ("answered_by_user", Some("sending")));
 
         assert_eq!(w.requests.task_failed(&host, &request, &*w.sent).await, Outcome::Failed);
         assert_eq!(w.sent.all(), [(json!(6), ServerAnswer::Result(accept()))], "something more was sent after the user's answer had gone out");
@@ -1775,6 +1919,120 @@ mod tests {
         for old in &all {
             assert_eq!(w.requests.answer(old.id, &accept()), Err(Refusal::NotWaiting));
         }
+    }
+
+    /// Whoever asked for a host goes away while the opening's statement is
+    /// still under way. The project is held until that statement has
+    /// settled, and is free afterwards: no host that nobody holds is left,
+    /// and the late statement touches nothing of the next host.
+    #[tokio::test]
+    async fn an_opening_that_is_given_up_frees_the_project_once_its_statement_has_settled() {
+        let w = world(SHOWN_WITHIN).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.requests.before_opening.lock().unwrap() = Some(Arc::clone(&gate));
+        let requests = Arc::clone(&w.requests);
+        let given_up = tokio::spawn(async move { requests.open_host(PROJECT).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        given_up.abort();
+        let _ = given_up.await;
+        // Its statement has not run yet: the project is still held.
+        let requests = Arc::clone(&w.requests);
+        let too_early = tokio::spawn(async move { requests.open_host(PROJECT).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::time::timeout(Duration::from_secs(2), too_early).await.unwrap().unwrap().is_err(), "a host was opened beside a statement that was still under way");
+
+        gate.add_permits(8);
+        let mut next = None;
+        for _ in 0..200 {
+            if let Ok(host) = w.requests.open_host(PROJECT).await {
+                next = Some(host);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let next = next.expect("the project stayed held by an opening nobody holds");
+        let work = put(&w, &next, file_change(json!(1)));
+        let one = the_one_waiting(&w).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(row(&w, one.row).await.state, "pending", "a late statement of the opening that was given up touched the next host's row");
+        assert_eq!(w.requests.shown(one.row), Ok(()));
+        assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
+        assert_eq!(ended(work).await, Outcome::Answered { queued: true });
+    }
+
+    /// What the user decided is on record before it is sent. The write
+    /// after the send fails, and bot-hq is started again: the row still says
+    /// that the user answered, says that it is not known whether the answer
+    /// was queued, and no later host calls it unanswered. Codex was sent the
+    /// answer once. A secret is still not kept.
+    #[tokio::test]
+    async fn an_answer_is_on_record_before_it_is_sent_and_is_never_called_unanswered_afterwards() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let asked = json!([{"id": "token", "header": "Token", "question": "The deploy token?", "isOther": true, "isSecret": true}]);
+        let work = put(&w, &host, questions(json!(5), asked));
+        let one = the_one_waiting(&w).await;
+        assert_eq!(w.requests.shown(one.row), Ok(()));
+        *w.requests.failing_write.lock().unwrap() = Some("after");
+        let answer = json!({"answers": {"token": {"answers": ["s3cr3t-value"]}}});
+        assert_eq!(w.requests.answer(one.row, &answer), Ok(()));
+        assert_eq!(ended(work).await, Outcome::Answered { queued: true });
+        assert_eq!(w.sent.all(), [(json!(5), ServerAnswer::Result(answer))]);
+        let left = row(&w, one.row).await;
+        assert_eq!((left.state.as_str(), left.sent.as_deref()), ("answered_by_user", Some("sending")));
+        assert!(!left.answer.as_deref().unwrap().contains("s3cr3t-value"));
+
+        // bot-hq is started again: other requests, the same database.
+        let later = Requests::pacing(w.db.clone(), SHOWN_WITHIN);
+        later.open_host(PROJECT).await.unwrap();
+        let read_again = row(&w, one.row).await;
+        assert_eq!(read_again.state, "answered_by_user", "an answer the user gave was written over");
+        assert!(read_again.sent.as_deref().is_some_and(|sent| sent.starts_with("not known")), "{read_again:?}");
+        assert!(!read_again.answer.as_deref().unwrap().contains("s3cr3t-value") && read_again.answer.as_deref().unwrap().contains("not kept"));
+        assert_eq!(w.sent.all().len(), 1, "something was sent again");
+    }
+
+    /// The decision cannot be written down before it is sent. It is sent
+    /// all the same, once. Its row then still says "waiting", and a later
+    /// host does not call it unanswered: it says that what became of it is
+    /// not on record.
+    #[tokio::test]
+    async fn a_decision_that_could_not_be_written_down_is_sent_once_and_not_called_unanswered() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let work = put(&w, &host, file_change(json!(1)));
+        let one = the_one_waiting(&w).await;
+        assert_eq!(w.requests.shown(one.row), Ok(()));
+        *w.requests.failing_write.lock().unwrap() = Some("before");
+        assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
+        assert_eq!(ended(work).await, Outcome::Answered { queued: true });
+        assert_eq!(w.sent.all(), [(json!(1), ServerAnswer::Result(accept()))]);
+        assert_eq!(row(&w, one.row).await.state, "pending");
+
+        let later = Requests::pacing(w.db.clone(), SHOWN_WITHIN);
+        later.open_host(PROJECT).await.unwrap();
+        let read_again = row(&w, one.row).await;
+        assert_eq!(read_again.state, "withdrawn");
+        let said = read_again.answer.unwrap();
+        assert!(said.contains("not on record") && !said.contains("before this was answered"), "{said}");
+        assert_eq!(w.sent.all().len(), 1);
+    }
+
+    /// The time to show a request runs from its arrival. A row that comes
+    /// late, when that time is up, gets no new time: the request is refused
+    /// as unattended at once.
+    #[tokio::test]
+    async fn a_row_that_comes_late_gets_no_new_time_to_be_shown() {
+        let w = world(Duration::from_millis(400)).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.requests.before_a_row.lock().unwrap() = Some(Arc::clone(&gate));
+        let work = put(&w, &host, file_change(json!(1)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        gate.add_permits(8);
+        let at = std::time::Instant::now();
+        assert_eq!(ended(work).await, Outcome::Unattended);
+        assert!(at.elapsed() < Duration::from_millis(250), "a row that came late was given a new time to be shown: {:?}", at.elapsed());
     }
 
     /// A project has one host at a time. The next can be opened once the
