@@ -154,6 +154,19 @@ describe("TerminalPane", () => {
     expect(written()).toEqual(["history"]);
   });
 
+  // Until the opening has said the terminal's key, output of every terminal is
+  // kept. Another terminal's piece can stand exactly where this one's next
+  // piece would: it is told apart by its key, never by its place.
+  it("writes nothing that was kept of another terminal before the opening answered", async () => {
+    const held = heldOpening();
+    render(<TerminalPane open={held.open} active label="Task terminal" />);
+    await waitFor(() => expect(held.open).toHaveBeenCalled());
+    output(7, "another task's", { key: "native:run:8" });
+    output(7, "its own");
+    held.answer(opening("history"));
+    await waitFor(() => expect(written()).toEqual(["history", "its own"]));
+  });
+
   // A piece that was waiting to be sent when the snapshot was taken can begin
   // before the snapshot's end and reach past it.
   it("writes a piece that spans the snapshot's end from that end on", async () => {
