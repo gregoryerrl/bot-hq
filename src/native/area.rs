@@ -55,7 +55,7 @@ use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
 use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
-use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Synced, Tasks};
+use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
 use crate::native::transcript;
 use crate::native::view::{self, Opened, Views};
 use crate::native::watch::{self, Watcher, Watching};
@@ -364,15 +364,38 @@ impl Native {
     /// One task for its page: see [`board::detail`], with the task's file as
     /// it is now ([`Tasks::read`]). `None`: there is no such task.
     pub async fn page(&self, task: i64) -> anyhow::Result<Option<TaskPage>> {
+        Ok(self.page_with_text(task).await?.map(|(page, _)| page))
+    }
+
+    /// [`Self::page`], with the file's own text beside it, from the one
+    /// read: for whoever may revise the task, and has to say what it saw of
+    /// the file ([`Self::revise`]). No text when the file is not shown.
+    pub async fn page_with_text(&self, task: i64) -> anyhow::Result<Option<(TaskPage, Option<String>)>> {
         let Some(detail) = board::detail(&self.db, task).await? else {
             return Ok(None);
         };
         // A file that cannot be shown does not take the rest of the page with it.
-        let (file, file_problem) = match self.tasks.read(task).await? {
-            Ok(file) => (Some(file), None),
-            Err(why) => (None, Some(why)),
+        let (file, file_problem, text) = match self.tasks.read_with_text(task).await? {
+            Ok((file, text)) => (Some(file), None, Some(text)),
+            Err(why) => (None, Some(why), None),
         };
-        Ok(Some(TaskPage { detail, file, file_problem }))
+        Ok(Some((TaskPage { detail, file, file_problem }, text)))
+    }
+
+    /// The project a task is of. `None`: there is no such task. Nothing of
+    /// the task is read for it but that: whoever acts for one project asks
+    /// this before it reads or changes anything of a task.
+    pub async fn whose(&self, task: i64) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?)
+    }
+
+    /// Replace whole sections of a task's file over the text its reviser
+    /// read: see [`Tasks::revise`].
+    pub async fn revise(&self, task: i64, seen_path: &str, seen: &str, change: Revision<'_>, by: Actor) -> anyhow::Result<Revised> {
+        let revised = self.tasks.revise(task, seen_path, seen, change, by).await;
+        // Also after a refusal: the look a revision makes may have changed the task's row.
+        self.changed_task(task).await;
+        revised
     }
 
     /// Make a project known to the area: its native checkout is made, and
@@ -1268,6 +1291,39 @@ mod tests {
         assert!(page.file.is_none() && page.file_problem.as_deref().is_some_and(|why| why.contains("is gone")), "{page:?}");
         assert_eq!(page.detail.task.id, task);
         assert_eq!(said(&mut changes), [] as [Changed; 0], "reading said that something had changed");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// Whoever may revise a task reads its page with the file's own text
+    /// beside it, from the one read; a task's project is told without
+    /// reading anything of the task; and a revision is said to whoever shows
+    /// the project, whatever became of it.
+    #[tokio::test]
+    async fn a_task_is_read_for_its_reviser_and_a_revision_is_said() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let mut changes = area.changes();
+
+        assert_eq!((area.whose(task).await.unwrap().as_deref(), area.whose(task + 99).await.unwrap()), (Some("pilot"), None));
+        assert_eq!(area.page_with_text(task + 99).await.unwrap(), None);
+        let (page, text) = area.page_with_text(task).await.unwrap().expect("the task is there");
+        assert_eq!(Some(&page), area.page(task).await.unwrap().as_ref(), "the reviser's page is another than the screen's");
+        assert_eq!(text.as_deref(), Some(w.shelf.get("tasks/001-export.md").as_str()));
+        assert_eq!(said(&mut changes), [] as [Changed; 0], "reading said that something had changed");
+
+        let change = crate::native::tasks::Revision { brief: Some("Make it download a CSV, with a header row."), decisions: None };
+        let revised = area.revise(task, "tasks/001-export.md", text.as_deref().unwrap(), change, Actor::Driver).await.unwrap();
+        assert!(matches!(revised, crate::native::tasks::Revised::Saved(_)), "{revised:?}");
+        assert!(w.shelf.get("tasks/001-export.md").contains("with a header row.") && w.shelf.writers.lock().unwrap().last() == Some(&Writer::Driver));
+        assert_eq!(said(&mut changes), [Changed { project: Some("pilot".into()) }]);
+        // Written from the read before the revision: refused, and said all the same (the look it made may have changed a row).
+        assert!(area.revise(task, "tasks/001-export.md", text.as_deref().unwrap(), change, Actor::Driver).await.is_err());
+        assert_eq!(said(&mut changes).len(), 1);
+        // The file is gone: the page is there, and there is no text to revise from.
+        w.shelf.files.lock().unwrap().remove("tasks/001-export.md");
+        let (page, text) = area.page_with_text(task).await.unwrap().expect("the task is there");
+        assert!(page.file.is_none() && page.file_problem.is_some() && text.is_none(), "{page:?}");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use bot_hq::native::db::NativeDb;
-use bot_hq::native::library::{Library, Seen, Writer};
+use bot_hq::native::library::{self, Library, Seen, Writer};
 use bot_hq::native::runner::Actor;
-use bot_hq::native::tasks::{AtLaunch, FileRead, Files, Logged, Marked, Synced, Tasks};
+use bot_hq::native::tasks::{AtLaunch, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
 use bot_hq::policy::ViolationsLog;
 use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
@@ -31,6 +31,8 @@ struct Meanwhile {
     /// Each waiting step is taken by one write, in order.
     before_a_write: Mutex<VecDeque<Step>>,
     writes: AtomicUsize,
+    /// How many files the task list has asked the library to read.
+    reads: AtomicUsize,
     listing_fails: AtomicBool,
     /// A file that is listed, and is not there when it is read.
     vanishing: Mutex<Option<String>>,
@@ -46,6 +48,7 @@ impl Files for Meanwhile {
 
     fn read<'a>(&'a self, project: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             if self.vanishing.lock().unwrap().as_deref() == Some(rel) {
                 return Ok(None);
             }
@@ -91,7 +94,7 @@ async fn fixture() -> Fixture {
     storage.upsert_project(PROJECT, PROJECT, None, None, None).await.unwrap();
     bridge.set_storage(storage.clone()).await;
     let db = NativeDb::memory().await.unwrap();
-    let files = Arc::new(Meanwhile { library: Library::new(bridge), before_a_write: Mutex::default(), writes: AtomicUsize::new(0), listing_fails: AtomicBool::new(false), vanishing: Mutex::default() });
+    let files = Arc::new(Meanwhile { library: Library::new(bridge), before_a_write: Mutex::default(), writes: AtomicUsize::new(0), reads: AtomicUsize::new(0), listing_fails: AtomicBool::new(false), vanishing: Mutex::default() });
     Fixture { tasks: Tasks::new(db.clone(), files.clone()), files, db, storage, dir }
 }
 
@@ -132,6 +135,11 @@ impl Fixture {
     /// How many writes the task list has asked the library for.
     fn writes(&self) -> usize {
         self.files.writes.load(Ordering::SeqCst)
+    }
+
+    /// How many reads of a file the task list has asked the library for.
+    fn reads(&self) -> usize {
+        self.files.reads.load(Ordering::SeqCst)
     }
 
     /// The status of task `number`, and who gave it.
@@ -704,3 +712,184 @@ async fn a_tasks_file_is_read_for_its_page() {
     assert!(f.tasks.read(99).await.is_err(), "a task that is not there has a page");
 }
 
+
+/// A task's file as an author with habits of their own writes it: a line in
+/// the front matter this app has no name for, text before the first section,
+/// and a section it does not know.
+const OWN_WAYS: &str = "---\ntask: 1\ntitle: Fix the export button\nowner: someone\n---\n\nA line before any section.\n\n## Brief\n\nMake it download a CSV.\n\n## Notes\n\nkept as they are\n\n## Decisions\n\n- CSV, not XLSX.\n\n## Log\n\n- 2026-11-11T10:00Z · you · agreed\n";
+
+impl Fixture {
+    /// The task's file as one read gives it: what was read out of it, and its own text.
+    async fn read_whole(&self, task: i64) -> (FileRead, String) {
+        self.tasks.read_with_text(task).await.unwrap().expect("the task's file is there")
+    }
+}
+
+/// A revision replaces whole sections of a task's file, the brief and the
+/// decisions, over the text its reviser read, and every other byte stays as
+/// it is. The library's history names who made it. Asking for what the file
+/// holds already writes nothing, and a revision that names nothing is none.
+#[tokio::test]
+async fn a_revision_replaces_whole_sections_and_keeps_every_other_byte() {
+    let f = fixture().await;
+    f.put("001-export.md", OWN_WAYS);
+    f.look().await;
+    let task = f.id(1).await;
+    let (read, text) = f.read_whole(task).await;
+    assert_eq!((read.path.as_str(), text.as_str(), read.brief.as_str()), ("tasks/001-export.md", OWN_WAYS, "Make it download a CSV."));
+    assert_eq!(f.tasks.read(task).await.unwrap(), Ok(read.clone()), "the page's read and the reviser's read differ");
+
+    let brief = Revision { brief: Some("Make it download a CSV,\nwith a header row."), decisions: None };
+    let reads = f.reads();
+    let revised = f.tasks.revise(task, &read.path, &text, brief, Actor::Driver).await.unwrap();
+    assert!(matches!(&revised, Revised::Saved(said) if !said.is_empty()), "{revised:?}");
+    // What the write is compared with is the text its reviser named: the file is read once, by the
+    // revision's own look, and not a second time for something newer to compare with.
+    assert_eq!(f.reads() - reads, 1, "a revision read the task's file again");
+    let with_header = OWN_WAYS.replace("Make it download a CSV.\n", "Make it download a CSV,\nwith a header row.\n");
+    assert_eq!(f.on_disk("001-export.md"), with_header, "something other than the brief moved");
+    assert!(f.last_snapshot().contains("native-driver"), "{}", f.last_snapshot());
+    assert_eq!((f.writes(), f.status(1).await), (1, ("idea".to_string(), None)), "a revision is no word about the task's status");
+
+    // Both sections at once, by the user this time.
+    let (read, text) = f.read_whole(task).await;
+    let both = Revision { brief: Some("  Export as CSV.  \n"), decisions: Some("- CSV, not XLSX.\n- A header row.") };
+    assert!(matches!(f.tasks.revise(task, &read.path, &text, both, Actor::User).await.unwrap(), Revised::Saved(_)));
+    let expected = with_header.replace("Make it download a CSV,\nwith a header row.\n", "Export as CSV.\n").replace("- CSV, not XLSX.\n", "- CSV, not XLSX.\n- A header row.\n");
+    assert_eq!(f.on_disk("001-export.md"), expected);
+    assert!(f.last_snapshot().contains("native-planner"), "{}", f.last_snapshot());
+
+    // What the file holds already is not written again; a revision that names nothing is refused.
+    let (read, text) = f.read_whole(task).await;
+    assert_eq!(f.tasks.revise(task, &read.path, &text, both, Actor::Driver).await.unwrap(), Revised::Unchanged);
+    assert!(f.tasks.revise(task, &read.path, &text, Revision::default(), Actor::Driver).await.is_err(), "a revision that names nothing was made");
+    assert!(f.tasks.revise(999, &read.path, &text, both, Actor::Driver).await.is_err(), "a task that is not there was revised");
+    assert_eq!((f.writes(), f.on_disk("001-export.md")), (2, expected.clone()));
+
+    // The library's guard against losing more than half of a file is not the Driver's to waive.
+    let long = Revision { brief: Some(&"A long brief the user and the Driver agreed on.\n".repeat(40)), decisions: None };
+    f.tasks.revise(task, &read.path, &text, long, Actor::User).await.unwrap();
+    let (read, text) = f.read_whole(task).await;
+    let short = Revision { brief: Some("gone"), decisions: None };
+    let refused = f.tasks.revise(task, &read.path, &text, short, Actor::Driver).await.expect_err("the Driver cut a task's file down to a fraction");
+    assert!(!library::is_conflict(&refused), "{refused:#}");
+    assert_eq!(f.on_disk("001-export.md"), text);
+    assert!(matches!(f.tasks.revise(task, &read.path, &text, short, Actor::User).await.unwrap(), Revised::Saved(_)));
+}
+
+/// Finding 137c504f, at the task list: a revision is bound to the read it was
+/// written from. One read; the user edits the file; a second read sees the
+/// edit. The revision written from the first read is refused, whatever the
+/// second one saw, and nothing is tried again from a newer text. An edit that
+/// lands between the reviser's own look and its write is caught by the
+/// library, once.
+#[tokio::test]
+async fn a_revision_written_from_an_older_read_is_refused_and_not_tried_again() {
+    let f = fixture().await;
+    f.put("001-export.md", OWN_WAYS);
+    f.look().await;
+    let task = f.id(1).await;
+    let (first, first_text) = f.read_whole(task).await;
+
+    // The user adds a decision by hand.
+    let by_hand = OWN_WAYS.replace("- CSV, not XLSX.\n", "- CSV, not XLSX.\n- Semicolons, for the German office.\n");
+    f.put("001-export.md", &by_hand);
+    // A second read sees it. It need not have reached whoever writes from the first.
+    let (second, second_text) = f.read_whole(task).await;
+    assert_eq!(second_text, by_hand);
+
+    let late = Revision { brief: None, decisions: Some("- XLSX after all.") };
+    let refused = f.tasks.revise(task, &first.path, &first_text, late, Actor::Driver).await.expect_err("a revision from an older read replaced the user's edit");
+    assert!(format!("{refused:#}").contains("read the task again"), "{refused:#}");
+    assert_eq!((f.on_disk("001-export.md"), f.writes()), (by_hand.clone(), 0), "the user's edit was written over, or a write was asked for");
+
+    // Written from the read that saw the edit, it lands.
+    let kept = Revision { brief: None, decisions: Some("- CSV, not XLSX.\n- Semicolons, for the German office.\n- A header row.") };
+    assert!(matches!(f.tasks.revise(task, &second.path, &second_text, kept, Actor::Driver).await.unwrap(), Revised::Saved(_)));
+    let (third, third_text) = f.read_whole(task).await;
+    assert!(third.decisions.ends_with("- A header row.") && third.decisions.contains("German office"), "{third:?}");
+
+    // An edit between the reviser's own look and its write.
+    let (path, last_minute) = (f.folder().join("001-export.md"), third_text.replace("Fix the export button", "Mend the export button"));
+    let put = last_minute.clone();
+    f.before_the_next_write(move || {
+        fs::write(&path, &put).unwrap();
+        None
+    });
+    let refused = f.tasks.revise(task, &third.path, &third_text, Revision { brief: Some("Another brief."), decisions: None }, Actor::Driver).await.expect_err("an edit made a moment before the write was written over");
+    assert!(library::is_conflict(&refused), "{refused:#}");
+    assert_eq!((f.on_disk("001-export.md"), f.writes()), (last_minute, 2), "the edit was written over, or the write was tried a second time");
+}
+
+/// A revision is only for the file that is certainly the task's, at the path
+/// its reviser read: not after a rename, not while two files carry the
+/// task's number, not while a file under `tasks/` cannot be read, and not
+/// when the file carries another number now. Nothing is written in any of
+/// these, and once things are in order it lands.
+#[tokio::test]
+async fn a_revision_is_only_for_the_file_that_is_certainly_the_tasks() {
+    let f = fixture().await;
+    f.put("001-export.md", OWN_WAYS);
+    f.put("002-login.md", file(2, "Speed up the login"));
+    f.look().await;
+    let task = f.id(1).await;
+    let (read, text) = f.read_whole(task).await;
+    let change = Revision { brief: Some("Another brief."), decisions: None };
+    let refusal = |refused: anyhow::Result<Revised>, what: &str| format!("{:#}", refused.expect_err(what));
+
+    // A file under `tasks/` cannot be read: it may carry the task's number.
+    f.put("003-broken.md", [0xff, 0xfe, 0x00, 0xff]);
+    let said = refusal(f.tasks.revise(task, &read.path, &text, change, Actor::Driver).await, "a task was revised while a file that may be its own could not be read");
+    assert!(said.contains("cannot be read") && said.contains("tasks/003-broken.md"), "{said}");
+    f.take_away("003-broken.md");
+
+    // Renamed since: the path that was read is no longer the task's file.
+    fs::rename(f.folder().join("001-export.md"), f.folder().join("001-csv.md")).unwrap();
+    let said = refusal(f.tasks.revise(task, &read.path, &text, change, Actor::Driver).await, "a renamed file was revised under the name it had");
+    assert!(said.contains("tasks/001-csv.md") && said.contains("read the task again"), "{said}");
+    fs::rename(f.folder().join("001-csv.md"), f.folder().join("001-export.md")).unwrap();
+
+    // Two files carry its number.
+    f.put("001-copy.md", OWN_WAYS);
+    let said = refusal(f.tasks.revise(task, &read.path, &text, change, Actor::Driver).await, "one of two files with the task's number was revised");
+    assert!(said.contains("two files carry task 1"), "{said}");
+    f.take_away("001-copy.md");
+
+    // The file carries another task's number now.
+    f.put("001-export.md", OWN_WAYS.replace("task: 1", "task: 9"));
+    let said = refusal(f.tasks.revise(task, &read.path, &text, change, Actor::Driver).await, "another task's file was revised");
+    assert!(said.contains("its file is gone"), "{said}");
+    f.put("001-export.md", OWN_WAYS);
+
+    assert_eq!((f.writes(), f.on_disk("001-export.md")), (0, OWN_WAYS.to_string()), "a refused revision wrote something");
+    assert!(matches!(f.tasks.revise(task, &read.path, &text, change, Actor::Driver).await.unwrap(), Revised::Saved(_)));
+    assert_eq!(f.on_disk("001-export.md"), OWN_WAYS.replace("Make it download a CSV.", "Another brief."));
+}
+
+/// The library takes what has a credential's shape out of everything that is
+/// written through it. A revision of a file that holds such a text would
+/// therefore change more than the sections it names, in a place its reviser
+/// may never have been shown: it is refused, whoever asks, and the file
+/// stays as it is. (A line for the task's log is written all the same, and
+/// the library then takes the text out: that is how it stood before, and is
+/// said here so that it is known.)
+#[tokio::test]
+async fn a_revision_is_refused_for_a_file_that_holds_a_credentials_shape() {
+    let f = fixture().await;
+    let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let with_token = OWN_WAYS.replace("kept as they are\n", &format!("the deploy key is {token}\n"));
+    f.put("001-export.md", &with_token);
+    f.look().await;
+    let task = f.id(1).await;
+    let (read, text) = f.read_whole(task).await;
+    assert_eq!(text, with_token);
+    for by in [Actor::Driver, Actor::User] {
+        let refused = f.tasks.revise(task, &read.path, &text, Revision { brief: Some("Another brief."), decisions: None }, by).await.expect_err("a revision changed a place it did not name");
+        let said = format!("{refused:#}");
+        assert!(said.contains("credential") && !said.contains(&token[..12]), "{said}");
+    }
+    assert_eq!((f.on_disk("001-export.md"), f.writes()), (with_token.clone(), 0));
+    // A line for the log is written, as before, and the library takes the text out of the file.
+    f.tasks.log(task, Actor::User, "noted").await.unwrap();
+    assert!(!f.on_disk("001-export.md").contains(&token) && f.on_disk("001-export.md").contains("the deploy key is [redacted: "), "{}", f.on_disk("001-export.md"));
+}

@@ -29,6 +29,20 @@
 //! the file as a look at that moment read it, and saved only over exactly
 //! that text.
 //!
+//! **A revision is bound to the read it was written from**
+//! ([`Tasks::revise`]). It replaces whole sections of the task's file (the
+//! brief, the decisions) over exactly the text one read gave
+//! ([`Tasks::read_with_text`]), and only when a whole look made now finds
+//! that text, at that path, in the one file that carries the task's number.
+//! Every other byte of the file stays. A revision written from an older read
+//! is refused, and nothing is tried again from a newer text: whoever wrote it
+//! has not seen what it would replace. A file that holds something of a
+//! credential's shape is not revised at all ([`holds_a_credential`]): the
+//! library takes such text out of everything written through it, and that
+//! would change a place the revision did not name. (A line for the log is
+//! still written into such a file, and the library then takes the text out:
+//! every write through the library does.)
+//!
 //! One look, or one change, at a time in a project.
 
 use std::collections::{BTreeMap, HashMap};
@@ -74,6 +88,23 @@ pub struct Created {
     pub path: String,
     /// What the library said of the write: shown as it is.
     pub said: String,
+}
+
+/// The sections of a task's file a revision replaces, each whole. `None`
+/// leaves a section as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Revision<'a> {
+    pub brief: Option<&'a str>,
+    pub decisions: Option<&'a str>,
+}
+
+/// What became of a revision: see [`Tasks::revise`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revised {
+    /// The file holds it. What the library said of the write, shown as it is.
+    Saved(String),
+    /// The file holds what was asked for already: nothing was written.
+    Unchanged,
 }
 
 /// What the task list needs of the project's library. [`Library`] is it.
@@ -176,6 +207,13 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
         text.push_str(&format!("\n\nGit rule for this project: {rule}"));
     }
     text
+}
+
+/// Whether a task file's text holds something the library would take out of
+/// it on the next write through it: a recognised credential's shape. The
+/// scanner knows the shapes of tokens and keys, and no arbitrary password.
+pub fn holds_a_credential(text: &str) -> bool {
+    crate::meeting::external::clip_chars(text, usize::MAX) != text
 }
 
 /// Under whose name the library keeps what `by` writes.
@@ -305,6 +343,13 @@ impl Tasks {
     /// another task's number now. A look at the project's task files puts
     /// the task's row right.
     pub async fn read(&self, task: i64) -> Result<Result<FileRead, String>> {
+        Ok(self.read_with_text(task).await?.map(|(file, _)| file))
+    }
+
+    /// [`Self::read`], with the file's own text beside what was read out of
+    /// it: both from the one read. For whoever may revise the task, and has
+    /// to say what it saw of the file ([`Self::revise`]).
+    pub async fn read_with_text(&self, task: i64) -> Result<Result<(FileRead, String), String>> {
         let row: Option<(String, i64, String)> = sqlx::query_as("SELECT project, number, file_path FROM tasks WHERE id = ?").bind(task).fetch_optional(self.db.pool()).await?;
         let (project, number, path) = row.with_context(|| format!("there is no task {task}"))?;
         let again = "Look at the project's task files again";
@@ -320,7 +365,56 @@ impl Tasks {
         if file.number() != number {
             return Ok(Err(format!("{path} carries task {} now, and this is task {number}. {again}", file.number())));
         }
-        Ok(Ok(FileRead { path, source: file.source().map(str::to_string), brief: file.brief().to_string(), decisions: file.decisions().to_string(), log: file.log().to_string() }))
+        let read = FileRead { path, source: file.source().map(str::to_string), brief: file.brief().to_string(), decisions: file.decisions().to_string(), log: file.log().to_string() };
+        Ok(Ok((read, text)))
+    }
+
+    /// Replace whole sections of the task's file: its brief, its decisions.
+    ///
+    /// `seen_path` and `seen` say what the reviser was shown of the file: the
+    /// path and the whole text of one read ([`Self::read_with_text`]). The
+    /// file is revised only when a whole look made now finds the task's
+    /// number carried by one file alone, at that path, holding exactly that
+    /// text; and the library compares it once more with the file as it is
+    /// when the write lands. Every byte outside the named sections stays;
+    /// a file in which the library would change one on the way (it holds a
+    /// credential's shape) is refused for that.
+    ///
+    /// A refusal changes nothing, and nothing is tried again from a newer
+    /// text: the reviser has not seen what it would replace. It reads the
+    /// task again and redoes its change. The task's status and its log are
+    /// not a revision's to touch; the library's history names who made it.
+    pub async fn revise(&self, task: i64, seen_path: &str, seen: &str, change: Revision<'_>, by: Actor) -> Result<Revised> {
+        anyhow::ensure!(change.brief.is_some() || change.decisions.is_some(), "a revision names what it changes: the brief, the decisions, or both");
+        let (project, number) = self.row(task).await?;
+        let _one = self.one_at_a_time(&project).await;
+        let looked = self.sync_looked(&project).await?;
+        // As for a start: a file that was missed may carry the task's number.
+        anyhow::ensure!(looked.found.complete, "task {number} is not revised while a file under `{FOLDER}/` cannot be read, because that file may carry its number: {}", looked.missed());
+        let problem: Option<String> = sqlx::query_scalar("SELECT problem FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await?;
+        if let Some(problem) = problem {
+            anyhow::bail!("task {number} is not revised: {problem}");
+        }
+        let read = looked.files.get(&number).with_context(|| format!("no file under `{FOLDER}/` carries task {number}"))?;
+        anyhow::ensure!(read.path == seen_path, "the file of task {number} is {} now, and what was read was {seen_path}: read the task again", read.path);
+        anyhow::ensure!(read.text == seen, "{} has changed since it was read for this revision: read the task again, and redo the change over what it holds now", read.path);
+        // The library would take it out on the way, in a place this revision does not name.
+        anyhow::ensure!(!holds_a_credential(seen), "{} holds something of a credential's shape, which the library takes out of whatever is written through it: a revision would change more than it names. The file is the user's to edit", read.path);
+        // From here on `read.file` is what `seen` parses to: the look read that very text.
+        let mut revised = read.file.clone();
+        if let Some(brief) = change.brief {
+            revised.set_section("Brief", brief);
+        }
+        if let Some(decisions) = change.decisions {
+            revised.set_section("Decisions", decisions);
+        }
+        let text = revised.render();
+        if text == seen {
+            return Ok(Revised::Unchanged);
+        }
+        // Over exactly what was read. A refusal is passed on as it is: no second try.
+        let said = self.library.write(&project, &read.path, &text, Seen::Text(seen), writer_of(by)).await?;
+        Ok(Revised::Saved(said))
     }
 
     /// Say what the task is now: an `idea`, `agreed`, `done` or `dropped`.
