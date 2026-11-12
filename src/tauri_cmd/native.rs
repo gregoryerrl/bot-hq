@@ -31,10 +31,10 @@ use specta::Type;
 use tokio::sync::broadcast;
 
 use crate::core::AppState as CoreAppState;
-use crate::native::area::{Changed, Native, NativeHandle, Started, TaskPage};
+use crate::native::area::{Changed, Config, Native, NativeHandle, Started, TaskPage};
 use crate::native::board::{Board, ProjectView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
-use crate::native::library::{self, PushKind, PushSeen};
+use crate::native::library::{self, Library, PushKind, PushSeen};
 use crate::native::runner::{Actor, Report, SentAgain, State};
 use crate::native::tasks::{Created, FileRead, Logged, Marked, Synced};
 use crate::native::view::Opened;
@@ -371,6 +371,42 @@ pub fn forward_changes(mut changes: broadcast::Receiver<Changed>, emit: impl Fn(
             }
         }
     })
+}
+
+/// Pass each change of where the area stands on to the window, as a change
+/// "of any project": the window reads the area's health again. This is how
+/// a start that failed reaches the window, which has no area to hear from.
+/// It holds the receiver only, and ends when the area's owner is gone.
+pub fn forward_standing(mut changes: tokio::sync::watch::Receiver<u64>, emit: impl Fn(NativeChanged) + Send + 'static) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            emit(NativeChanged { project: None });
+        }
+    })
+}
+
+/// Start the native area with the app, on the runtime this is called in.
+/// The area's own start runs by itself and is counted by its owner; what
+/// the area says has changed, and each change of where it stands, are
+/// passed on through `emit`. Neither passing on holds the area: each holds
+/// a receiver, and ends with what it listens to.
+pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn(NativeChanged) + Send + Sync + 'static) {
+    let emit = Arc::new(emit);
+    forward_standing(native.standing_changes(), {
+        let emit = Arc::clone(&emit);
+        move |change| emit(change)
+    });
+    let (local_dir, bridge, terminals) = (core.paths.local_dir.clone(), Arc::clone(&core.bridge), Arc::clone(&core.terminals));
+    native.begin(move |wanted| async move {
+        let exe = std::env::current_exe().map_err(|failed| format!("where the bot-hq program is could not be told: {failed}"))?;
+        let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
+        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals), wanted.clone()).await?;
+        // Not for an app that is closing meanwhile: what was built is then the closing's to end.
+        if wanted.still() {
+            forward_changes(area.changes(), move |change| emit(change));
+        }
+        Ok(area)
+    });
 }
 
 /// How long the app's exit gives the native area to end.
@@ -799,5 +835,29 @@ mod tests {
         let on_signal = rt.block_on(see_out_on_signal(&native, Duration::from_secs(2)));
         assert_eq!((on_signal, ended.load(Ordering::SeqCst)), (word, 1), "a signal after the exit ended the area a second time, or said something else");
         assert_eq!(EXIT_BUDGET, Duration::from_secs(6));
+    }
+
+    /// Each change of where the area stands is passed on to the window as a
+    /// change of no project in particular, and the passing on ends when the
+    /// area's owner is gone.
+    #[tokio::test]
+    async fn each_change_of_where_the_area_stands_is_passed_on_to_the_window() {
+        let (stood, changes) = tokio::sync::watch::channel(0u64);
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let passing_on = forward_standing(changes, {
+            let heard = Arc::clone(&heard);
+            move |change| heard.lock().unwrap().push(change)
+        });
+        for count in 1..=2u64 {
+            stood.send_modify(|changes| *changes += 1);
+            let began = std::time::Instant::now();
+            while heard.lock().unwrap().len() < count as usize {
+                assert!(began.elapsed() < Duration::from_secs(5), "a change of where the area stands was not passed on");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(*heard.lock().unwrap(), [NativeChanged { project: None }, NativeChanged { project: None }]);
+        drop(stood);
+        tokio::time::timeout(Duration::from_secs(5), passing_on).await.expect("the passing on went on after the owner was gone").unwrap();
     }
 }

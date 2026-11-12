@@ -336,12 +336,18 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // reaper hook installed above — capture first, then reap + print.
     bot_hq::core::telemetry::install_panic_capture(&paths.local_dir);
 
+    // The native area's owner: there before anything can end the app, so that
+    // every way out sees the area out. The area itself is started in `setup`.
+    let native = bot_hq::native::handle::Handle::<bot_hq::native::area::Native>::new();
+
     // Shutdown-signal handler. When killed from outside (SIGTERM from
     // launchd, SIGINT from terminal, SIGHUP on session disconnect), Tauri's
     // main-thread event loop never returns, so the panic-hook + signal-task
     // PID reapers are the only ways the claude-code children get killed.
     #[cfg(unix)]
-    rt.spawn(async {
+    let native_for_signal = Arc::clone(&native);
+    #[cfg(unix)]
+    rt.spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         let mut sigint = signal(SignalKind::interrupt()).ok();
@@ -357,6 +363,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         }
         tracing::warn!("shutdown signal received; reaping children");
         bot_hq::agents::spawn::reap_all_children();
+        // This is a task of the runtime: the area's end is awaited here, never blocked on.
+        bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
         std::process::exit(0);
     });
 
@@ -365,7 +373,9 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // kill-children-on-parent-exit semantics, so the reap walk matters just
     // as much here as on unix.
     #[cfg(windows)]
-    rt.spawn(async {
+    let native_for_signal = Arc::clone(&native);
+    #[cfg(windows)]
+    rt.spawn(async move {
         use tokio::signal::windows;
         let mut ctrl_c = windows::ctrl_c().ok();
         let mut ctrl_close = windows::ctrl_close().ok();
@@ -381,6 +391,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         }
         tracing::warn!("shutdown signal received; reaping children");
         bot_hq::agents::spawn::reap_all_children();
+        // This is a task of the runtime: the area's end is awaited here, never blocked on.
+        bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
         std::process::exit(0);
     });
 
@@ -473,6 +485,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let storage_for_subscriber = Arc::clone(&storage_arc);
     let bridge_for_subscriber = Arc::clone(&bridge_arc);
     let rt_for_setup = rt.clone();
+    let (native_for_setup, native_for_exit, rt_for_exit) = (Arc::clone(&native), Arc::clone(&native), rt.clone());
     let core_for_setup = Arc::clone(&core);
     let registry_for_setup = Arc::clone(&registry);
     let bridge_for_fs = Arc::clone(&bridge_arc);
@@ -558,6 +571,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .manage(Arc::clone(&bridge_arc))
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&registry))
+        .manage(Arc::clone(&native))
         .invoke_handler(specta_builder.invoke_handler())
         .setup(move |app| {
             // Tauri's setup runs on the OS main thread outside any Tokio
@@ -779,13 +793,29 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     Err(_) => tracing::warn!("boot: the control-event journal never reported its start; controllers holding an armed watch stay dormant until viewed"),
                 }
             });
+            // Native tasks: the area starts by itself on the runtime, and what
+            // it says has changed is passed on to the window.
+            let app_handle_for_native = app.handle().clone();
+            bot_hq::tauri_cmd::native::start(&native_for_setup, &core_for_setup, move |change| {
+                if let Err(e) = app_handle_for_native.emit(tauri_events::NativeChanged::EVENT_NAME, &change) {
+                    tracing::warn!(?e, "emit native:changed failed");
+                }
+            });
             tracing::info!("Tauri setup complete; webview launching");
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        // What `run(context)` does itself is `build` and then this, with a
+        // callback that does nothing. Ours sees the native area out at the
+        // loop's exit, on this thread, and leaves every other event alone.
+        .run(move |_app, event| {
+            let _ = bot_hq::tauri_cmd::native::see_out_at_exit(&rt_for_exit, &native_for_exit, &event, bot_hq::tauri_cmd::native::EXIT_BUDGET);
+        });
 
-    // After Tauri returns (window closed), drop everything in order.
+    // The loop above does not come back: the process exits from inside it.
+    // What has to be ended at exit is ended in its callback. These lines
+    // keep the runtime and the app's state alive until then.
     drop(core);
     drop(runtime);
     Ok(())
