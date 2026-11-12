@@ -371,3 +371,25 @@ async fn the_native_checkout_finds_the_hooks_the_policy_layer_installs() {
     found.sort();
     assert_eq!(found, installed, "the native checkout does not find the hooks the policy layer installs: the marker is written down in both, and has changed in one");
 }
+
+/// The other fact the area shares with the classic connectors without
+/// naming them: what marks a Codex home as one bot-hq manages for its
+/// participants. The area may not name `crate::agents::codex::home`, so
+/// `src/native/driver/host.rs` writes that mark down a second time. The
+/// hooks file the participant connector itself writes has to be one the
+/// Driver's home check refuses: under such a home every tool call of the
+/// Driver would be put to bot-hq's gate.
+#[test]
+fn the_drivers_home_check_refuses_the_home_the_participant_connector_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (managed, own) = (dir.path().join("codex-bot-hq"), dir.path().join("codex"));
+    fs::create_dir_all(&own).unwrap();
+    bot_hq::native::driver::host::check_home(&own).expect("a home the connector has written nothing into");
+
+    let written = bot_hq::agents::codex::home::write_hooks_json(&managed, Path::new("/Applications/bot-hq"), Path::new("/Users/someone/.bot-hq")).unwrap();
+    assert_eq!(written, managed.join("hooks.json"));
+    let refused = bot_hq::native::driver::host::check_home(&managed).expect_err(
+        "the Driver's home check passes the home the participant connector writes: the mark is written down in both, and has changed in one",
+    );
+    assert!(format!("{refused:#}").contains("manages"), "{refused:#}");
+}

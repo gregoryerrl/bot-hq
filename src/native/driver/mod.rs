@@ -3,7 +3,10 @@
 //! `docs/plans/2026-11-10-native-tasks-and-driver.md`).
 //!
 //! Built so far: what becomes of the requests Codex puts to its host
-//! ([`requests`]). The process and its conversation, the Driver's tools, its
-//! instructions and its screen follow.
+//! ([`requests`]), and one start of the Driver's process with its
+//! conversation ([`host`]). Nothing starts a host yet: the Driver's tools,
+//! its instructions and its screen follow, and with the screen whoever keeps
+//! the hosts and ends them with the area.
 
+pub mod host;
 pub mod requests;

@@ -498,6 +498,9 @@ pub struct Requests {
     /// Where an opening's own work breaks off, when set: `before` its statement begins, or `inside` it.
     #[cfg(test)]
     breaking_opening: Mutex<Option<&'static str>>,
+    /// Whether saying that a request's work failed breaks off as well.
+    #[cfg(test)]
+    breaking_repairs: std::sync::atomic::AtomicBool,
 }
 
 impl Requests {
@@ -522,6 +525,8 @@ impl Requests {
             failing_write: Mutex::default(),
             #[cfg(test)]
             breaking_opening: Mutex::default(),
+            #[cfg(test)]
+            breaking_repairs: Default::default(),
         })
     }
 
@@ -564,6 +569,22 @@ impl Requests {
     #[cfg(not(test))]
     fn fails(&self, _which: &str) -> bool {
         false
+    }
+
+    /// For the tests of whoever uses these requests: hold every row write of a request's own
+    /// work until the returned gate is given permits.
+    #[cfg(test)]
+    pub(crate) fn hold_rows(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.before_a_row.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// For the tests of whoever uses these requests: from now on, saying that a request's
+    /// work failed ([`Self::task_failed`]) breaks off as well.
+    #[cfg(test)]
+    pub(crate) fn break_repairs(&self) {
+        self.breaking_repairs.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The test's broken opening: its work breaks off here, when the test says so.
@@ -968,6 +989,10 @@ impl Requests {
     /// an answer in the user's name. What happened is written down, and the
     /// request is let go of. Said again, it does nothing.
     pub async fn task_failed(&self, host: &HostId, request: &ServerRequest, reply: &dyn Reply) -> Outcome {
+        #[cfg(test)]
+        if self.breaking_repairs.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("the test's broken repair");
+        }
         let key = key_of(host, &request.id);
         let (was, already_sent) = {
             let mut live = self.live();
