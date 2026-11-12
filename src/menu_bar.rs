@@ -51,8 +51,13 @@ use std::time::Duration;
 pub const PREF_KEY: &str = "keep_in_menu_bar";
 /// The window whose close can be a hiding. No other window's ever is.
 pub const MAIN_WINDOW: &str = "main";
-/// Said to the window's page when its window is hidden to the menu bar.
-pub const HIDDEN_EVENT: &str = "menu-bar:hidden";
+/// Said to the window's page when a close of its window is to be a hiding,
+/// with the number of that asking (`{ "request": n }`). Nothing is hidden
+/// until the page has answered with that number: [`MenuBar::hide_ready`].
+pub const HIDING_EVENT: &str = "menu-bar:hiding";
+/// How long the page has to answer an asking to hide the window. An answer
+/// that comes later hides nothing.
+pub const HIDE_WAIT: Duration = Duration::from_secs(5);
 /// How old the last check may be before the icon warns. The watcher looks
 /// every 15 seconds when nothing is going on. A warning, not a proof that
 /// the watcher has stopped.
@@ -178,7 +183,9 @@ pub trait Os: Send + Sync + 'static {
     /// Make the icon `generation` with its menu, showing `mark`. `Err`: it
     /// could not be made, and nothing of it is left.
     fn make_icon(&self, generation: u64, mark: Mark) -> BoxFuture<'_, Result<(), String>>;
-    /// Take the icon `generation` away, if it is there.
+    /// Take the icon `generation` away, if it is there. Whether it went is
+    /// not said: the real one logs it when its task could not be handed to
+    /// the main thread, and the icon is then still there.
     fn remove_icon(&self, generation: u64) -> BoxFuture<'_, ()>;
     /// Show the main window that is there, and bring it to the front. `Ok`
     /// only when it is shown.
@@ -186,6 +193,11 @@ pub trait Os: Send + Sync + 'static {
     /// Have the icon `generation` show `mark`, when that icon is still the
     /// one that is there by the time this is carried out.
     fn post_mark(&self, generation: u64, mark: Mark);
+    /// Hide the main window, if `still_wanted` says so at the moment of
+    /// hiding: it is asked on the thread the window's own events come in
+    /// on, so that a showing that came meanwhile is not undone. `Ok(false)`:
+    /// it was no longer wanted, and nothing was hidden.
+    fn hide_window(&self, still_wanted: Box<dyn FnOnce() -> bool + Send>) -> BoxFuture<'_, Result<bool, String>>;
 }
 
 /// Where the preference is kept.
@@ -234,6 +246,9 @@ pub trait Switch: Send + Sync {
     fn close_requested(&self, window: &str) -> CloseAction;
     /// The app is on its way out: from now on no close is a hiding.
     fn exiting(&self);
+    fn hiding(&self) -> u64;
+    fn cancel_hiding(&self);
+    fn hide_ready(&self, request: u64) -> BoxFuture<'_, bool>;
 }
 
 /// The icon that is there.
@@ -267,9 +282,15 @@ pub struct MenuBar<O: Os, P: Prefs> {
     transition: tokio::sync::Mutex<State>,
     /// Whether a close of the main window hides it. With `exiting`, all a
     /// close reads.
-    hides: AtomicBool,
+    hides: Arc<AtomicBool>,
     /// The app is on its way out. Never taken back.
-    exiting: AtomicBool,
+    exiting: Arc<AtomicBool>,
+    /// The asking to hide the window that is outstanding: its number, and
+    /// until when its answer counts. Held for a moment only, never across
+    /// a wait.
+    asking: Arc<Mutex<Option<(u64, tokio::time::Instant)>>>,
+    /// How many askings there were: the next one's number is one more.
+    askings: AtomicU64,
     /// How many icons were made: the next one's number is one more.
     made: AtomicU64,
     /// What [`Self::view`] gives: as the last transition left it.
@@ -283,8 +304,10 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
             prefs,
             tasks,
             transition: tokio::sync::Mutex::new(State { started: false, wanted: Wanted::Off, icon: None, trouble: None }),
-            hides: AtomicBool::new(false),
-            exiting: AtomicBool::new(false),
+            hides: Arc::default(),
+            exiting: Arc::default(),
+            asking: Arc::default(),
+            askings: AtomicU64::new(0),
             made: AtomicU64::new(0),
             shown: Mutex::new(View { wanted: "off", effective: false, trouble: None }),
         })
@@ -303,6 +326,69 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
     /// for nothing.
     pub fn exiting(&self) {
         self.exiting.store(true, Ordering::SeqCst);
+    }
+
+    /// A close of the main window is to be a hiding. **Nothing is hidden
+    /// yet:** the page is asked first, because something of it may have to
+    /// be put away before its window goes (a meeting, with its microphone),
+    /// and saying so to the page does not show that the page has done it.
+    /// This gives the asking its number, which the page's answer has to
+    /// name ([`Self::hide_ready`]), and replaces an asking that was still
+    /// outstanding. Waits for nothing.
+    pub fn hiding(&self) -> u64 {
+        let request = self.askings.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.asking() = Some((request, tokio::time::Instant::now() + HIDE_WAIT));
+        request
+    }
+
+    /// Nothing is hidden for the asking that is outstanding: it could not
+    /// be said to the page, or the window was asked to show itself, or the
+    /// hiding has ended. An answer that comes afterwards is an answer to
+    /// nothing. Waits for nothing.
+    pub fn cancel_hiding(&self) {
+        *self.asking() = None;
+    }
+
+    /// The page's answer to the asking `request`: what must not go on
+    /// behind a hidden window has been put away. The window is hidden when
+    /// that asking is still the outstanding one, was answered within
+    /// [`HIDE_WAIT`], and closing is still a hiding; whether all of that
+    /// still holds is asked once more at the moment of hiding itself.
+    /// `true`: the window was hidden.
+    pub async fn hide_ready(&self, request: u64) -> bool {
+        {
+            let mut asking = self.asking();
+            match *asking {
+                Some((asked, until)) if asked == request && tokio::time::Instant::now() <= until => {}
+                // Too late: it is taken back. Another asking's is left as it is.
+                Some((asked, _)) if asked == request => {
+                    *asking = None;
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        let (asking, hides, exiting) = (Arc::clone(&self.asking), Arc::clone(&self.hides), Arc::clone(&self.exiting));
+        let still_wanted = Box::new(move || {
+            // Taken here, so that it hides once and no answer after it does.
+            let mut asking = asking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mine = matches!(*asking, Some((asked, _)) if asked == request);
+            if mine {
+                *asking = None;
+            }
+            mine && hides.load(Ordering::SeqCst) && !exiting.load(Ordering::SeqCst)
+        });
+        match self.os.hide_window(still_wanted).await {
+            Ok(hidden) => hidden,
+            Err(why) => {
+                tracing::warn!("the window could not be hidden to the menu bar: {why}");
+                false
+            }
+        }
+    }
+
+    fn asking(&self) -> std::sync::MutexGuard<'_, Option<(u64, tokio::time::Instant)>> {
+        self.asking.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// As the last transition left it.
@@ -385,6 +471,7 @@ impl<O: Os, P: Prefs> MenuBar<O, P> {
             return Ok(());
         }
         self.hides.store(false, Ordering::SeqCst);
+        self.cancel_hiding();
         if let Err(why) = self.os.show_window().await {
             self.hides.store(true, Ordering::SeqCst);
             return Err(format!("The window could not be shown, so the menu bar's icon stays, and this stays switched on: {why}"));
@@ -467,6 +554,18 @@ impl<O: Os, P: Prefs> Switch for MenuBar<O, P> {
     fn exiting(&self) {
         MenuBar::exiting(self)
     }
+
+    fn hiding(&self) -> u64 {
+        MenuBar::hiding(self)
+    }
+
+    fn cancel_hiding(&self) {
+        MenuBar::cancel_hiding(self)
+    }
+
+    fn hide_ready(&self, request: u64) -> BoxFuture<'_, bool> {
+        Box::pin(MenuBar::hide_ready(self, request))
+    }
 }
 
 /// Where the app keeps its one owner, for the window's commands and the
@@ -505,6 +604,32 @@ impl Slot {
         self.exiting.store(true, Ordering::SeqCst);
         if let Some(owner) = self.get() {
             owner.exiting();
+        }
+    }
+
+    /// A close is to be a hiding: the number the page is to answer with.
+    /// `None` when there is nothing to ask for. Waits for nothing.
+    pub fn hiding(&self) -> Option<u64> {
+        match (self.exiting.load(Ordering::SeqCst), self.get()) {
+            (false, Some(owner)) => Some(owner.hiding()),
+            _ => None,
+        }
+    }
+
+    /// Nothing is hidden for the asking that is outstanding. Waits for
+    /// nothing.
+    pub fn cancel_hiding(&self) {
+        if let Some(owner) = self.get() {
+            owner.cancel_hiding();
+        }
+    }
+
+    /// The page's answer to the asking `request`. `true`: the window was
+    /// hidden. (On the app's way out the owner hides nothing.)
+    pub async fn hide_ready(&self, request: u64) -> bool {
+        match self.get() {
+            Some(owner) => owner.hide_ready(request).await,
+            None => false,
         }
     }
 }
@@ -584,6 +709,10 @@ pub mod os {
     pub fn on_menu_event(app: &AppHandle, item: &str) {
         match item {
             SHOW_ITEM => {
+                // The window is wanted: an asking to hide it that is still out is taken back.
+                if let Some(slot) = app.try_state::<Arc<super::Slot>>() {
+                    slot.cancel_hiding();
+                }
                 if let Err(why) = show_main(app) {
                     tracing::warn!("the window could not be shown from the menu bar: {why}");
                 }
@@ -668,6 +797,21 @@ pub mod os {
                 }
             });
         }
+
+        fn hide_window(&self, still_wanted: Box<dyn FnOnce() -> bool + Send>) -> BoxFuture<'_, Result<bool, String>> {
+            Box::pin(async move {
+                self.on_main(move |app, _| {
+                    // Asked here, on the thread a showing comes in on: one that came meanwhile is not undone.
+                    if !still_wanted() {
+                        return Ok(false);
+                    }
+                    let window = app.get_webview_window(MAIN_WINDOW).ok_or("the app's main window is not there")?;
+                    window.hide().map_err(|failed| failed.to_string())?;
+                    Ok(true)
+                })
+                .await?
+            })
+        }
     }
 }
 
@@ -700,6 +844,12 @@ mod tests {
         hidden: AtomicBool,
         /// Every mark that was posted, with the icon it was for.
         marks: Mutex<Vec<(u64, Mark)>>,
+        /// While set: a hiding of the window waits here for a permit, before it asks whether it is still wanted.
+        at_the_hide: Mutex<Option<Arc<Semaphore>>>,
+        /// What the next hidings of the window come to. None left: it is hidden.
+        hidings: Mutex<VecDeque<Result<(), String>>>,
+        /// How often the window was asked to hide itself.
+        hide_asks: AtomicU64,
     }
 
     impl FakeOs {
@@ -713,6 +863,11 @@ mod tests {
 
         fn marks_for(&self, generation: u64) -> usize {
             self.marks.lock().unwrap().iter().filter(|(of, _)| *of == generation).count()
+        }
+
+        /// How often the window was asked to hide itself.
+        fn hides(&self) -> u64 {
+            self.hide_asks.load(Ordering::SeqCst)
         }
     }
 
@@ -763,6 +918,22 @@ mod tests {
 
         fn post_mark(&self, generation: u64, mark: Mark) {
             self.marks.lock().unwrap().push((generation, mark));
+        }
+
+        fn hide_window(&self, still_wanted: Box<dyn FnOnce() -> bool + Send>) -> BoxFuture<'_, Result<bool, String>> {
+            Box::pin(async move {
+                self.hide_asks.fetch_add(1, Ordering::SeqCst);
+                let gate = self.at_the_hide.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if !still_wanted() {
+                    return Ok(false);
+                }
+                self.hidings.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
+                self.hidden.store(true, Ordering::SeqCst);
+                Ok(true)
+            })
         }
     }
 
@@ -818,11 +989,13 @@ mod tests {
             Self { os, prefs, bar }
         }
 
-        /// The user closes `window`, and the app does what it is told to.
-        fn close(&self, window: &str) -> CloseAction {
+        /// The user closes `window`. What that is to be is said; and when it is to be a hiding,
+        /// the page is asked and answers at once, as a page with nothing to put away does.
+        async fn close(&self, window: &str) -> CloseAction {
             let action = self.bar.close_requested(window);
             if action == CloseAction::Hide {
-                self.os.hidden.store(true, Ordering::SeqCst);
+                let asked = self.bar.hiding();
+                assert!(self.bar.hide_ready(asked).await, "the page answered, and the window was not hidden");
             }
             action
         }
@@ -880,13 +1053,13 @@ mod tests {
         let w = World::new();
         assert_eq!(w.bar.close_requested(MAIN_WINDOW), CloseAction::LetClose, "before the start");
         assert_eq!(w.bar.start().await, view("off", false));
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose);
         assert_eq!((w.os.asked(), w.written(), w.os.icon()), (vec![], vec![], None));
         // Whatever is saved that is not the one word for "on" is off too.
         for saved in ["0", "", "yes", "true", " 1"] {
             let w = World::saved(Some(saved));
             assert_eq!(w.bar.start().await, view("off", false), "{saved:?}");
-            assert_eq!((w.close(MAIN_WINDOW), w.os.asked()), (CloseAction::LetClose, vec![]), "{saved:?}");
+            assert_eq!((w.close(MAIN_WINDOW).await, w.os.asked()), (CloseAction::LetClose, vec![]), "{saved:?}");
         }
     }
 
@@ -901,15 +1074,15 @@ mod tests {
         let switching = w.switching(true);
         settle().await;
         assert_eq!(w.os.asked(), ["make 1"]);
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose, "the window was hidden before its icon was there");
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose, "the window was hidden before its icon was there");
         assert_eq!((w.written(), w.bar.view()), (vec![], view("off", false)));
 
         at_the_icon.add_permits(1);
         assert_eq!(answer(switching).await, Ok(view("on", true)));
         assert_eq!((w.os.asked(), w.written(), w.os.icon()), (vec!["make 1".to_string()], vec!["1"], Some(1)));
         // Only the main window's close is a hiding.
-        assert_eq!(w.close("search-3"), CloseAction::LetClose);
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::Hide);
+        assert_eq!(w.close("search-3").await, CloseAction::LetClose);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::Hide);
         assert!(w.hidden());
         assert_eq!(w.bar.view(), view("on", true));
     }
@@ -925,17 +1098,17 @@ mod tests {
         let at_the_icon = w.hold_the_icon();
         let switching = w.switching(true);
         settle().await;
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose);
         at_the_icon.add_permits(1);
         let refused = answer(switching).await.expect_err("it was switched on without an icon");
         assert!(refused.contains("could not be made") && refused.contains("the system gave no status item") && refused.contains("Nothing was changed"), "{refused}");
         assert_eq!((w.written(), w.os.icon(), w.os.asked()), (vec![], None, vec!["make 1".to_string()]));
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose);
         assert_eq!(w.bar.view(), view("off", false));
         // Asked again, with a system that makes it: on, with a number of its own.
         *w.os.at_the_icon.lock().unwrap() = None;
         assert_eq!(w.bar.set(true).await, Ok(view("on", true)));
-        assert_eq!((w.os.icon(), w.close(MAIN_WINDOW)), (Some(2), CloseAction::Hide));
+        assert_eq!((w.os.icon(), w.close(MAIN_WINDOW).await), (Some(2), CloseAction::Hide));
     }
 
     /// The icon is there, and the preference cannot be saved: the icon this
@@ -949,7 +1122,7 @@ mod tests {
         let refused = w.bar.set(true).await.expect_err("it was switched on without being saved");
         assert!(refused.contains("could not be saved") && refused.contains("the database is locked"), "{refused}");
         assert_eq!(w.os.asked(), ["make 1", "remove 1"]);
-        assert_eq!((w.written(), w.os.icon(), w.close(MAIN_WINDOW)), (vec![], None, CloseAction::LetClose));
+        assert_eq!((w.written(), w.os.icon(), w.close(MAIN_WINDOW).await), (vec![], None, CloseAction::LetClose));
         assert_eq!(w.bar.view(), view("off", false));
     }
 
@@ -961,7 +1134,7 @@ mod tests {
         let w = World::new();
         w.bar.start().await;
         w.bar.set(true).await.unwrap();
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::Hide);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::Hide);
         let at_the_show = w.hold_the_show();
         let switching = w.switching(false);
         settle().await;
@@ -975,7 +1148,7 @@ mod tests {
         assert_eq!(answer(switching).await, Ok(view("off", false)));
         assert_eq!(w.os.asked(), ["make 1", "show", "remove 1"]);
         assert_eq!((w.hidden(), w.os.icon(), w.written()), (false, None, vec!["1", "0"]));
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose);
     }
 
     /// The window cannot be shown: its icon stays, with the hiding, as the
@@ -985,13 +1158,13 @@ mod tests {
         let w = World::new();
         w.bar.start().await;
         w.bar.set(true).await.unwrap();
-        w.close(MAIN_WINDOW);
+        w.close(MAIN_WINDOW).await;
         w.os.showings.lock().unwrap().push_back(Err("the window is gone".to_string()));
         let refused = w.bar.set(false).await.expect_err("it was switched off with its window hidden");
         assert!(refused.contains("could not be shown") && refused.contains("the window is gone") && refused.contains("stays"), "{refused}");
         assert_eq!((w.os.asked(), w.os.icon(), w.written()), (vec!["make 1".to_string(), "show".to_string()], Some(1), vec!["1"]));
         assert!(w.hidden(), "the stand-in showed a window it was told not to");
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::Hide);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::Hide);
         assert_eq!(w.bar.view(), view("on", true));
         // Asked again, with a window that can be shown: off.
         assert_eq!(w.bar.set(false).await, Ok(view("off", false)));
@@ -1009,7 +1182,7 @@ mod tests {
         let refused = w.bar.set(false).await.expect_err("it was switched off without being saved");
         assert!(refused.contains("could not be saved") && refused.contains("the disk is full") && refused.contains("still on"), "{refused}");
         assert_eq!((w.os.asked(), w.os.icon(), w.written()), (vec!["make 1".to_string(), "show".to_string()], Some(1), vec!["1"]));
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::Hide);
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::Hide);
         assert_eq!(w.bar.view(), view("on", true));
     }
 
@@ -1030,7 +1203,7 @@ mod tests {
         at_the_icon.add_permits(1);
         assert_eq!((answer(on).await, answer(off).await), (Ok(view("on", true)), Ok(view("off", false))));
         assert_eq!((w.os.asked(), w.written()), (vec!["make 1".to_string(), "show".to_string(), "remove 1".to_string()], vec!["1", "0"]));
-        assert_eq!((w.os.icon(), w.close(MAIN_WINDOW), w.bar.view()), (None, CloseAction::LetClose, view("off", false)));
+        assert_eq!((w.os.icon(), w.close(MAIN_WINDOW).await, w.bar.view()), (None, CloseAction::LetClose, view("off", false)));
 
         // Off first, on behind it.
         *w.os.at_the_icon.lock().unwrap() = None;
@@ -1044,7 +1217,7 @@ mod tests {
         at_the_show.add_permits(1);
         assert_eq!((answer(off).await, answer(on).await), (Ok(view("off", false)), Ok(view("on", true))));
         assert_eq!(w.os.asked()[3..], ["make 2", "show", "remove 2", "make 3"]);
-        assert_eq!((w.os.icon(), w.written(), w.close(MAIN_WINDOW)), (Some(3), vec!["1", "0", "1", "0", "1"], CloseAction::Hide));
+        assert_eq!((w.os.icon(), w.written(), w.close(MAIN_WINDOW).await), (Some(3), vec!["1", "0", "1", "0", "1"], CloseAction::Hide));
     }
 
     /// Asked for what is so already, nothing is done: no second icon, no
@@ -1073,19 +1246,19 @@ mod tests {
             async move { bar.start().await }
         });
         settle().await;
-        assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose, "the window was hidden before its icon was there");
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::LetClose, "the window was hidden before its icon was there");
         at_the_icon.add_permits(1);
         assert_eq!(answer(starting).await, view("on", true));
-        assert_eq!((w.os.asked(), w.written(), w.close(MAIN_WINDOW)), (vec!["make 1".to_string()], vec![], CloseAction::Hide));
+        assert_eq!((w.os.asked(), w.written(), w.close(MAIN_WINDOW).await), (vec!["make 1".to_string()], vec![], CloseAction::Hide));
 
         let w = World::saved(Some("1"));
         w.os.makings.lock().unwrap().push_back(Err("no status bar".to_string()));
         let started = w.bar.start().await;
         assert_eq!((started.wanted, started.effective), ("on", false));
         assert!(started.trouble.as_deref().is_some_and(|why| why.contains("could not be made") && why.contains("no status bar") && why.contains("ends the app")), "{started:?}");
-        assert_eq!((w.close(MAIN_WINDOW), w.written()), (CloseAction::LetClose, vec![]));
+        assert_eq!((w.close(MAIN_WINDOW).await, w.written()), (CloseAction::LetClose, vec![]));
         assert_eq!(w.bar.set(true).await, Ok(view("on", true)));
-        assert_eq!((w.os.asked(), w.os.icon(), w.close(MAIN_WINDOW)), (vec!["make 1".to_string(), "make 2".to_string()], Some(2), CloseAction::Hide));
+        assert_eq!((w.os.asked(), w.os.icon(), w.close(MAIN_WINDOW).await), (vec!["make 1".to_string(), "make 2".to_string()], Some(2), CloseAction::Hide));
         assert_eq!(w.written(), [] as [&str; 0], "what was saved already was saved again");
         // And switched off from that state, with no icon there: only what is saved changes.
         let w = World::saved(Some("1"));
@@ -1122,6 +1295,19 @@ mod tests {
         assert_eq!(slot.get().unwrap().set(true).await, Ok(view("on", true)));
         assert_eq!((slot.close_requested(MAIN_WINDOW), slot.close_requested("search-3"), slot.get().unwrap().view()), (CloseAction::Hide, CloseAction::LetClose, view("on", true)));
         assert_eq!(w.os.asked(), ["make 1"]);
+        // An asking to hide the window, its answer, and its taking back go through to the owner.
+        let asked = slot.hiding().expect("nothing was asked");
+        assert!(slot.hide_ready(asked).await);
+        assert!(w.hidden());
+        w.os.hidden.store(false, Ordering::SeqCst);
+        let again = slot.hiding().expect("nothing was asked");
+        slot.cancel_hiding();
+        assert!(!slot.hide_ready(again).await);
+        assert!(!w.hidden());
+        // An empty slot has nothing to ask, and no answer hides anything.
+        let empty = Slot::default();
+        assert_eq!((empty.hiding(), empty.hide_ready(1).await), (None, false));
+        empty.cancel_hiding();
     }
 
     /// Once the app is on its way out, no close is a hiding: not while it
@@ -1148,14 +1334,156 @@ mod tests {
         assert!(slot.fill(other.bar.clone()));
         other.bar.set(true).await.unwrap();
         assert_eq!(slot.close_requested(MAIN_WINDOW), CloseAction::Hide);
+        let asked = slot.hiding().expect("nothing was asked");
         slot.exiting();
         assert_eq!((slot.close_requested(MAIN_WINDOW), other.bar.close_requested(MAIN_WINDOW)), (CloseAction::LetClose, CloseAction::LetClose));
+        // Nothing is asked on the way out, and what was asked before is answered to nothing.
+        assert_eq!((slot.hiding(), slot.hide_ready(asked).await, other.bar.hide_ready(asked).await, other.hidden()), (None, false, false, false));
         // ... and it holds for an owner that is put in afterwards.
         let (slot, late) = (Slot::default(), World::new());
         slot.exiting();
         assert!(slot.fill(late.bar.clone()));
         late.bar.set(true).await.unwrap();
         assert_eq!((late.bar.close_requested(MAIN_WINDOW), slot.close_requested(MAIN_WINDOW)), (CloseAction::Hide, CloseAction::LetClose));
+    }
+
+    /// Finding 1202ec95. A close that is to be a hiding hides nothing by
+    /// itself. The page is asked, under a number, and the window is hidden
+    /// when the page answers with that number: once.
+    #[tokio::test]
+    async fn the_window_is_hidden_only_when_the_page_has_answered() {
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        assert_eq!(w.bar.close_requested(MAIN_WINDOW), CloseAction::Hide);
+        let asked = w.bar.hiding();
+        assert!(asked > 0);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0), "the window was hidden before the page had answered");
+        // An answer that names another asking hides nothing.
+        assert!(!w.bar.hide_ready(asked + 1).await);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0));
+        assert!(w.bar.hide_ready(asked).await);
+        assert_eq!((w.hidden(), w.os.hides()), (true, 1));
+        // The same answer a second time is an answer to nothing.
+        w.os.hidden.store(false, Ordering::SeqCst);
+        assert!(!w.bar.hide_ready(asked).await);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 1));
+    }
+
+    /// A page that never answers, or answers too late, hides nothing: a
+    /// window whose page may still be listening stays where it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_does_not_answer_in_time_hides_nothing() {
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let asked = w.bar.hiding();
+        tokio::time::sleep(HIDE_WAIT + Duration::from_millis(1)).await;
+        assert!(!w.bar.hide_ready(asked).await, "a late answer hid the window");
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0));
+        // Within its time, to the last moment, it does.
+        let asked = w.bar.hiding();
+        tokio::time::sleep(HIDE_WAIT).await;
+        assert!(w.bar.hide_ready(asked).await);
+        assert!(w.hidden());
+    }
+
+    /// An answer to an older asking hides nothing: a second close asks anew,
+    /// and only its own answer counts.
+    #[tokio::test]
+    async fn an_answer_to_an_older_asking_hides_nothing() {
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let (first, second) = (w.bar.hiding(), w.bar.hiding());
+        assert_ne!(first, second);
+        assert!(!w.bar.hide_ready(first).await);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0));
+        assert!(w.bar.hide_ready(second).await);
+        assert!(w.hidden());
+    }
+
+    /// The asking is taken back by whatever shows the window or ends the
+    /// hiding: "Show" and a click on the Dock, a saying that failed, a
+    /// switching off, and the app's way out. An answer that comes
+    /// afterwards hides nothing.
+    #[tokio::test]
+    async fn an_asking_that_was_taken_back_hides_nothing() {
+        // Taken back as "Show", the Dock, and a saying that failed do it.
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let asked = w.bar.hiding();
+        w.bar.cancel_hiding();
+        assert!(!w.bar.hide_ready(asked).await);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0));
+        // And the next close asks anew, and is answered.
+        assert_eq!(w.close(MAIN_WINDOW).await, CloseAction::Hide);
+        assert!(w.hidden());
+
+        // A switching off.
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let asked = w.bar.hiding();
+        w.bar.set(false).await.unwrap();
+        assert!(!w.bar.hide_ready(asked).await);
+        assert_eq!((w.hidden(), w.os.hides()), (false, 0));
+
+        // A switching off that failed: it is still on, and a close hides again, but the
+        // asking from before it is not answered any more.
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let asked = w.bar.hiding();
+        w.os.showings.lock().unwrap().push_back(Err("the window is gone".to_string()));
+        assert!(w.bar.set(false).await.is_err());
+        assert!(!w.bar.hide_ready(asked).await, "an asking from before a switching off was answered");
+        assert_eq!((w.hidden(), w.bar.close_requested(MAIN_WINDOW)), (false, CloseAction::Hide));
+
+        // The app's way out: what was asked before it, and what is asked after it.
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let asked = w.bar.hiding();
+        w.bar.exiting();
+        assert!(!w.bar.hide_ready(asked).await);
+        let after = w.bar.hiding();
+        assert!(!w.bar.hide_ready(after).await);
+        assert!(!w.hidden());
+
+        // And an owner for which closing is no hiding hides nothing, whatever it is asked.
+        let w = World::new();
+        w.bar.start().await;
+        let asked = w.bar.hiding();
+        assert!(!w.bar.hide_ready(asked).await);
+        assert!(!w.hidden());
+    }
+
+    /// The window is shown again between the page's answer and the hiding
+    /// itself: it stays shown. Whether the hiding is still wanted is asked
+    /// at the moment of hiding.
+    #[tokio::test]
+    async fn a_showing_between_the_answer_and_the_hiding_leaves_the_window_shown() {
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        let at_the_hide = Arc::new(Semaphore::new(0));
+        *w.os.at_the_hide.lock().unwrap() = Some(at_the_hide.clone());
+        let asked = w.bar.hiding();
+        let answering = tokio::spawn({
+            let bar = w.bar.clone();
+            async move { bar.hide_ready(asked).await }
+        });
+        settle().await;
+        assert_eq!(w.os.hides(), 1, "the hiding was not under way");
+        w.bar.cancel_hiding();
+        at_the_hide.add_permits(1);
+        assert!(!answer(answering).await);
+        assert!(!w.hidden(), "a window that was shown again was hidden after all");
+    }
+
+    /// A window that could not be hidden is said as not hidden.
+    #[tokio::test]
+    async fn a_window_that_could_not_be_hidden_is_not_said_to_be() {
+        let w = World::new();
+        w.bar.set(true).await.unwrap();
+        w.os.hidings.lock().unwrap().push_back(Err("the window is gone".to_string()));
+        let asked = w.bar.hiding();
+        assert!(!w.bar.hide_ready(asked).await);
+        assert!(!w.hidden());
     }
 
     /// An owner that is started a second time makes no second icon.
@@ -1206,7 +1534,7 @@ mod tests {
         let started = w.bar.start().await;
         assert_eq!((started.wanted, started.effective), ("unreadable", false));
         assert!(started.trouble.as_deref().is_some_and(|why| why.contains("could not be read") && why.contains("the database is locked")), "{started:?}");
-        assert_eq!((w.close(MAIN_WINDOW), w.os.asked()), (CloseAction::LetClose, vec![]));
+        assert_eq!((w.close(MAIN_WINDOW).await, w.os.asked()), (CloseAction::LetClose, vec![]));
         assert_eq!(w.bar.set(false).await, Ok(view("off", false)));
         assert_eq!(w.written(), ["0"]);
         assert_eq!(w.bar.set(true).await, Ok(view("on", true)));

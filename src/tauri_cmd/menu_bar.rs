@@ -67,6 +67,16 @@ pub async fn menu_bar_set(slot: tauri::State<'_, Arc<Slot>>, on: bool) -> Result
     switch(&slot, on).await
 }
 
+/// The page's answer to an asking to hide its window (`menu-bar:hiding`,
+/// with a number): everything that must not go on behind a hidden window is
+/// put away. `true`: the window was hidden. `false`: it was not, because the
+/// answer came too late, or to an asking that was taken back or replaced.
+#[tauri::command]
+#[specta::specta]
+pub async fn menu_bar_hide_ready(slot: tauri::State<'_, Arc<Slot>>, request: u64) -> Result<bool, AppError> {
+    Ok(slot.hide_ready(request).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +87,8 @@ mod tests {
     /// An owner that notes what it is asked, and answers as it is told to.
     struct Told {
         asked: Mutex<Vec<bool>>,
+        /// The askings to hide the window that were answered through the door.
+        answered: Mutex<Vec<u64>>,
         refuses: Option<&'static str>,
     }
 
@@ -99,6 +111,18 @@ mod tests {
         }
 
         fn exiting(&self) {}
+
+        fn hiding(&self) -> u64 {
+            0
+        }
+
+        fn cancel_hiding(&self) {}
+
+        fn hide_ready(&self, request: u64) -> BoxFuture<'_, bool> {
+            self.answered.lock().unwrap().push(request);
+            let hidden = self.refuses.is_none();
+            Box::pin(async move { hidden })
+        }
     }
 
     /// With no owner in the app's slot the preference is not supported, and
@@ -121,15 +145,18 @@ mod tests {
     #[tokio::test]
     async fn the_doors_pass_on_what_the_owner_says() {
         let slot = Slot::default();
-        let owner = Arc::new(Told { asked: Mutex::default(), refuses: None });
+        let owner = Arc::new(Told { asked: Mutex::default(), answered: Mutex::default(), refuses: None });
         assert!(slot.fill(owner.clone()));
         assert_eq!(stands(&slot), MenuBarView { supported: true, wanted: "on".into(), effective: false, trouble: Some("its icon could not be made".into()) });
         assert_eq!(switch(&slot, true).await.unwrap(), MenuBarView { supported: true, wanted: "on".into(), effective: true, trouble: None });
         assert_eq!(switch(&slot, false).await.unwrap(), MenuBarView { supported: true, wanted: "off".into(), effective: false, trouble: None });
         assert_eq!(*owner.asked.lock().unwrap(), [true, false]);
+        // The page's answer to an asking to hide the window reaches the owner, with its number.
+        assert!(slot.hide_ready(7).await);
+        assert_eq!(*owner.answered.lock().unwrap(), [7]);
 
         let slot = Slot::default();
-        assert!(slot.fill(Arc::new(Told { asked: Mutex::default(), refuses: Some("The window could not be shown, so the menu bar's icon stays") })));
+        assert!(slot.fill(Arc::new(Told { asked: Mutex::default(), answered: Mutex::default(), refuses: Some("The window could not be shown, so the menu bar's icon stays") })));
         match switch(&slot, false).await {
             Err(AppError::Internal(why)) => assert_eq!(why, "The window could not be shown, so the menu bar's icon stays"),
             other => panic!("{other:?}"),

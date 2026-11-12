@@ -113,6 +113,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_task_view_close,
         menu_bar::menu_bar_get,
         menu_bar::menu_bar_set,
+        menu_bar::menu_bar_hide_ready,
         // Agent configs
         // Roles tab (rc3 D8: the Roles tab owns the default model)
         roles::list_roles,

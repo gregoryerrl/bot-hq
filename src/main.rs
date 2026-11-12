@@ -339,13 +339,18 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // The native area's owner: there before anything can end the app, so that
     // every way out sees the area out. The area itself is started in `setup`.
     let native = bot_hq::native::handle::Handle::<bot_hq::native::area::Native>::new();
+    // The menu-bar preference: its one owner is put in this slot at setup,
+    // on a system that has the icon. Empty, nothing of it has any effect.
+    // There before anything can end the app too: every way out says so to
+    // the slot first, so that no close is turned into a hiding.
+    let menu_bar = Arc::new(bot_hq::menu_bar::Slot::default());
 
     // Shutdown-signal handler. When killed from outside (SIGTERM from
     // launchd, SIGINT from terminal, SIGHUP on session disconnect), Tauri's
     // main-thread event loop never returns, so the panic-hook + signal-task
     // PID reapers are the only ways the claude-code children get killed.
     #[cfg(unix)]
-    let native_for_signal = Arc::clone(&native);
+    let (native_for_signal, menu_bar_for_signal) = (Arc::clone(&native), Arc::clone(&menu_bar));
     #[cfg(unix)]
     rt.spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
@@ -362,6 +367,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             }
         }
         tracing::warn!("shutdown signal received; reaping children");
+        // The app is on its way out: no close is a hiding from here on.
+        menu_bar_for_signal.exiting();
         bot_hq::agents::spawn::reap_all_children();
         // This is a task of the runtime: the area's end is awaited here, never blocked on.
         bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
@@ -373,7 +380,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // kill-children-on-parent-exit semantics, so the reap walk matters just
     // as much here as on unix.
     #[cfg(windows)]
-    let native_for_signal = Arc::clone(&native);
+    let (native_for_signal, menu_bar_for_signal) = (Arc::clone(&native), Arc::clone(&menu_bar));
     #[cfg(windows)]
     rt.spawn(async move {
         use tokio::signal::windows;
@@ -390,6 +397,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             }
         }
         tracing::warn!("shutdown signal received; reaping children");
+        // The app is on its way out: no close is a hiding from here on.
+        menu_bar_for_signal.exiting();
         bot_hq::agents::spawn::reap_all_children();
         // This is a task of the runtime: the area's end is awaited here, never blocked on.
         bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
@@ -486,9 +495,6 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let bridge_for_subscriber = Arc::clone(&bridge_arc);
     let rt_for_setup = rt.clone();
     let (native_for_setup, native_for_exit, rt_for_exit) = (Arc::clone(&native), Arc::clone(&native), rt.clone());
-    // The menu-bar preference: its one owner is put in this slot at setup,
-    // on a system that has the icon. Empty, nothing of it has any effect.
-    let menu_bar = Arc::new(bot_hq::menu_bar::Slot::default());
     let (menu_bar_for_close, menu_bar_for_setup, menu_bar_for_exit) = (Arc::clone(&menu_bar), Arc::clone(&menu_bar), Arc::clone(&menu_bar));
     #[cfg(target_os = "macos")]
     let (native_for_menu_bar, storage_for_menu_bar) = (Arc::clone(&native), Arc::clone(&storage_arc));
@@ -580,21 +586,26 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .manage(Arc::clone(&native))
         .manage(Arc::clone(&menu_bar))
         .invoke_handler(specta_builder.invoke_handler())
-        // Closing the main window hides it while the user keeps bot-hq in
-        // the menu bar, which is off unless they switched it on, and in
+        // Closing the main window is a hiding while the user keeps bot-hq
+        // in the menu bar, which is off unless they switched it on, and in
         // effect only while its icon is there (`menu_bar`). Every other
         // window, and the main one otherwise, closes as it always has.
+        //
+        // Nothing is hidden here. The close is held back and the page is
+        // asked, under a number: a meeting may be open in it, with its
+        // microphone. The window goes when the page has answered that what
+        // must not go on behind a hidden window is put away
+        // (`menu_bar_hide_ready`), and stays when the page could not be
+        // asked or does not answer in time.
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if menu_bar_for_close.close_requested(window.label()) == bot_hq::menu_bar::CloseAction::Hide {
                     api.prevent_close();
-                    // Said before it is hidden: a meeting that is open in the window pauses,
-                    // as it does when its dialog is closed.
-                    if let Err(e) = window.emit(bot_hq::menu_bar::HIDDEN_EVENT, ()) {
-                        tracing::warn!(?e, "emit menu-bar:hidden failed");
-                    }
-                    if let Err(e) = window.hide() {
-                        tracing::warn!(?e, "the window could not be hidden to the menu bar");
+                    if let Some(request) = menu_bar_for_close.hiding() {
+                        if let Err(e) = window.emit(bot_hq::menu_bar::HIDING_EVENT, serde_json::json!({ "request": request })) {
+                            menu_bar_for_close.cancel_hiding();
+                            tracing::warn!(?e, "the page could not be asked before its window is hidden; the window stays");
+                        }
                     }
                 }
             }
@@ -858,6 +869,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .run(move |app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = &event {
+                // The window is wanted: an asking to hide it that is still out is taken back.
+                menu_bar_for_exit.cancel_hiding();
                 if let Err(why) = bot_hq::menu_bar::os::show_main(app) {
                     tracing::warn!("the window could not be shown again: {why}");
                 }

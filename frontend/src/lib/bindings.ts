@@ -966,6 +966,20 @@ async menuBarSet(on: boolean) : Promise<Result<MenuBarView, AppError>> {
 }
 },
 /**
+ * The page's answer to an asking to hide its window (`menu-bar:hiding`,
+ * with a number): everything that must not go on behind a hidden window is
+ * put away. `true`: the window was hidden. `false`: it was not, because the
+ * answer came too late, or to an asking that was taken back or replaced.
+ */
+async menuBarHideReady(request: number) : Promise<Result<boolean, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("menu_bar_hide_ready", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * `include_archived = false` is what a picker wants; `true` is what the tab's
  * own list wants, so an archived role can be brought back.
  */
