@@ -73,6 +73,19 @@ impl AwaitingUser {
     pub const EVENT_NAME: &'static str = "session:awaiting_user";
 }
 
+/// Emitted when something of the native area may have changed: whoever
+/// shows it reads again. `project` is `null` when it is not known which
+/// project it was in, or when it was in none (the area's own standing, the
+/// library's last push).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct NativeChanged {
+    pub project: Option<String>,
+}
+
+impl NativeChanged {
+    pub const EVENT_NAME: &'static str = "native:changed";
+}
+
 /// Emitted when a parked choice resolves (user picked, or agent withdrew).
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
 pub struct ChoiceResolvedEvent {

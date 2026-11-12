@@ -9,6 +9,7 @@
 //! - [`messages`] — chronological chat fetch
 //! - [`roles`] — Roles tab: role templates + their default model (rc3 D8)
 //! - [`models`] — saved-model registry + default-model app setting
+//! - [`native`] — native tasks: a project's tasks, their sessions and views (the planner)
 //! - [`cl`] — Context Library index + folder search, audit, rescan
 //! - [`claude_config`] — Claude Config surface (global + per-role overrides)
 //! - [`tray`] — the pending tray: questions, approvals, resolve, staged responses
@@ -38,6 +39,7 @@ pub mod findings;
 pub mod meeting;
 pub mod messages;
 pub mod models;
+pub mod native;
 pub mod notifications;
 pub mod participant_changes;
 pub mod plugin_api;

@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, feedback, files, findings, meeting, messages, models, notifications,
+    claude_config, cl, docs, feedback, files, findings, meeting, messages, models, native, notifications,
     participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, tray,
     updates,
 };
@@ -88,6 +88,28 @@ pub fn builder() -> Builder<tauri::Wry> {
         meeting::meeting_end,
         terminal::terminal_input,
         terminal::terminal_resize,
+        // Native tasks (the planner): a project's tasks, their sessions and
+        // views. A view is typed into through the terminal commands above.
+        native::native_health,
+        native::native_projects,
+        native::native_project_enable,
+        native::native_project_set_git_rule,
+        native::native_project_look,
+        native::native_tasks,
+        native::native_task_create,
+        native::native_task_detail,
+        native::native_task_set_status,
+        native::native_task_start,
+        native::native_task_follow_up,
+        native::native_task_hold,
+        native::native_task_deliver_now,
+        native::native_task_stop,
+        native::native_task_remove,
+        native::native_task_release,
+        native::native_follow_up_send_again,
+        native::native_follow_up_cancel,
+        native::native_task_view_open,
+        native::native_task_view_close,
         // Agent configs
         // Roles tab (rc3 D8: the Roles tab owns the default model)
         roles::list_roles,
@@ -226,5 +248,9 @@ mod tests {
         assert!(body.contains("createSession") || body.contains("create_session"));
         assert!(body.contains("clWriteFile") || body.contains("cl_write_file"));
         assert!(body.contains("clRetrievalStats") || body.contains("cl_retrieval_stats"));
+        // The planner's commands, and the shapes they answer with.
+        for name in ["nativeHealth", "nativeTasks", "nativeTaskStart", "nativeFollowUpSendAgain", "nativeTaskViewOpen", "NativeHealthView", "SentAgainView", "TaskPageView", "Board"] {
+            assert!(body.contains(name), "the bindings do not hold {name}");
+        }
     }
 }
