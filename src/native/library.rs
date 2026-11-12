@@ -264,6 +264,26 @@ fn as_key(rel: &Path) -> String {
     rel.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
+/// A library path as the library keys it: relative, with forward slashes,
+/// and no `.` or `..` in it. Two spellings of one path have one key. (Letter
+/// case is kept: whether `Notes.md` and `notes.md` are one file is the file
+/// system's to say.)
+pub fn key(rel: &str) -> Result<String> {
+    Ok(as_key(&clean_rel(rel)?))
+}
+
+/// The read rule of one moment, for whoever has several paths to ask about:
+/// see [`Library::refuses`].
+pub struct Refuses(Rule);
+
+impl Refuses {
+    /// Whether `rel` is not for an agent's eyes: a credential-class path, a
+    /// file the user hid, or no library path at all.
+    pub fn path(&self, rel: &str) -> bool {
+        clean_rel(rel).map_or(true, |rel| (self.0)(&rel))
+    }
+}
+
 /// Where `rel` is under `root`, walking one part at a time and refusing a
 /// symlink at any of them. `None` when the root or a part does not exist.
 fn walk_inside(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
@@ -527,6 +547,12 @@ impl Library {
         let hidden: HashSet<PathBuf> =
             rows.into_iter().filter(|row| !row.agent_visible).map(|row| PathBuf::from(row.file_path)).collect();
         Ok(cl_exclusion(hidden))
+    }
+
+    /// The read rule as it stands now, to ask about several paths at once.
+    /// Not to be kept: it is the rule of this moment.
+    pub async fn refuses(&self, project: &str) -> Result<Refuses> {
+        Ok(Refuses(self.refusal(project).await?))
     }
 
     /// The whole text of a library file as it is, or `None` when it does not

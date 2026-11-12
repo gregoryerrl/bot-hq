@@ -2722,8 +2722,10 @@ agent of its own here. A task is a Claude Code background session, and
 everything done to one is a `claude` command a person could type. The area
 stands beside the sessions described above and changes nothing of them: it
 has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
-hook of its own. Slice 2, the project Driver on Codex, is not built; its two
-tables and the `driver` actor are there for it.
+hook of its own. Slice 2, the project Driver on Codex, is being built in
+`src/native/driver/` (what becomes of Codex's requests, one start of its
+process, its tools); nothing starts a Driver yet, so none of it is reached
+from the app.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,

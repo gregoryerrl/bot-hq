@@ -1,0 +1,887 @@
+//! The Driver's tools against the parts the app runs them with: a real
+//! bridge, storage and library folder (a git repository, as the user's is),
+//! the native area behind its owner, its runner and its database. Only
+//! Claude Code is a stand-in. The tools' own tests cover what they cut and
+//! keep; these cover what only the whole chain shows: what a tool reads and
+//! changes, whose it is, and what it refuses.
+
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bot_hq::core::terminal::TerminalRegistry;
+use bot_hq::meeting::web::{Fetcher, WebTools};
+use bot_hq::native::area::{Config, Native, NativeHandle};
+use bot_hq::native::checkout::Checkouts;
+use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
+use bot_hq::native::db::NativeDb;
+use bot_hq::native::driver::host::{ToolAnswer, ToolCall, Tools};
+use bot_hq::native::driver::tools::{Area, DriverTools, NAMES};
+use bot_hq::native::handle::Standing;
+use bot_hq::native::library::{Library, BOUNDARIES_FILE};
+use bot_hq::native::runner::{Actor, Waits};
+use bot_hq::native::{view, watch};
+use bot_hq::policy::ViolationsLog;
+use bot_hq::signaling::SignalingBridge;
+use bot_hq::storage::Storage;
+use futures::future::BoxFuture;
+use serde_json::{json, Value};
+
+const PROJECT: &str = "pilot";
+/// Another project of the same app: none of the Driver's business.
+const OTHER: &str = "other";
+
+const SESSIONS: [&str; 3] = ["2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11", "56898fcb-79be-4d7b-a1b3-0aa0273a2fab", "9f1c3b77-0a4e-4c29-8d55-6e2f1b0c9a31"];
+
+/// A stand-in for `claude`: a session that is started is listed as working
+/// from then on.
+#[derive(Default)]
+struct Listing {
+    rows: Mutex<Vec<Value>>,
+    launched: Mutex<Vec<String>>,
+}
+
+fn never() -> CliReply {
+    CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "not in this test".into() }
+}
+
+impl ClaudeCli for Listing {
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(async move {
+            let session = {
+                let mut launched = self.launched.lock().unwrap();
+                launched.push(prompt.to_string());
+                SESSIONS[launched.len() - 1]
+            };
+            self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
+                "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
+            CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
+        })
+    }
+
+    fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(async { never() })
+    }
+
+    fn agents(&self) -> BoxFuture<'_, CliReply> {
+        Box::pin(async move {
+            let rows = self.rows.lock().unwrap().clone();
+            CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(rows).to_string(), stderr: String::new() }
+        })
+    }
+
+    fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+        Box::pin(async { never() })
+    }
+
+    fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(async { never() })
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    bridge: Arc<SignalingBridge>,
+    storage: Storage,
+    library: Library,
+    handle: Arc<NativeHandle>,
+    list: Arc<Listing>,
+    user_repo: PathBuf,
+    tools: DriverTools,
+}
+
+/// The app's parts as it puts them together, with the project enabled and
+/// the Driver's tools for it.
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let library_root = root.join("library");
+    for project in [PROJECT, OTHER] {
+        fs::create_dir_all(library_root.join("projects").join(project)).unwrap();
+    }
+    git(&library_root, &["init", "-q"]);
+    git(&library_root, &["config", "user.email", "test@example.invalid"]);
+    git(&library_root, &["config", "user.name", "test"]);
+    let bridge = SignalingBridge::with_policy(ViolationsLog::new(&root), root.clone());
+    let storage = Storage::memory().await.unwrap();
+    for project in [PROJECT, OTHER] {
+        storage.upsert_project(project, project, None, None, None).await.unwrap();
+    }
+    bridge.set_storage(storage.clone()).await;
+    let library = Library::new(bridge.clone());
+
+    // The user's own checkout of a project that has a remote.
+    fs::create_dir_all(root.join("seed")).unwrap();
+    git(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git(&root.join("seed"), &["init", "-q", "-b", "main"]);
+    fs::write(root.join("seed/README.md"), "one\n").unwrap();
+    git(&root.join("seed"), &["add", "."]);
+    git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
+    git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
+    git(&root.join("seed"), &["push", "-q", "origin", "main"]);
+    git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+    let user_repo = root.join("user");
+
+    let list = Arc::new(Listing::default());
+    let reads = library.clone();
+    let config = Config {
+        local_dir: root.join("local"),
+        exe: PathBuf::from("/Applications/bot-hq"),
+        home: root.join("home"),
+        files: Arc::new(library.clone()),
+        last_push: Arc::new(move || reads.last_push()),
+        library_pace: Duration::from_millis(20),
+        terminals: Arc::new(TerminalRegistry::new()),
+        claude: list.clone(),
+        client: Arc::new(|_: &str| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+        checkouts: Checkouts::with_env(
+            [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+                .into_iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+        ),
+        waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO },
+        watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
+        view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
+    };
+    // As the app does it: the area is started by its owner, and every call goes in through the owner.
+    let handle = NativeHandle::new();
+    handle.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
+    for _ in 0..1000 {
+        if handle.standing() != Standing::Starting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(handle.standing(), Standing::Ready);
+    handle.admit().unwrap().enable(PROJECT, &user_repo).await.unwrap();
+
+    let area: Arc<dyn Area> = handle.clone();
+    let tools = DriverTools::new(PROJECT, &user_repo, library.clone(), area, None);
+    World { dir, bridge, storage, library, handle, list, user_repo, tools }
+}
+
+impl World {
+    fn root(&self, project: &str) -> PathBuf {
+        self.dir.path().join("library/projects").join(project)
+    }
+
+    /// The user puts a file into the project's library by hand.
+    fn put(&self, path: &str, text: impl AsRef<[u8]>) {
+        let file = self.root(PROJECT).join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn on_disk(&self, path: &str) -> String {
+        fs::read_to_string(self.root(PROJECT).join(path)).unwrap()
+    }
+
+    /// The subjects of the library's commits, newest first.
+    fn history(&self) -> Vec<String> {
+        let library = self.dir.path().join("library");
+        if git(&library, &["rev-list", "--all", "--count"]) == "0" {
+            return Vec::new();
+        }
+        git(&library, &["log", "--format=%s"]).lines().map(str::to_string).collect()
+    }
+
+    /// Another set of the Driver's tools for the same project: another host's.
+    fn other_tools(&self) -> DriverTools {
+        let area: Arc<dyn Area> = self.handle.clone();
+        DriverTools::new(PROJECT, &self.user_repo, self.library.clone(), area, None)
+    }
+
+    /// The project's tasks as the window's board has them: `number status by title`.
+    async fn board(&self) -> Vec<String> {
+        let board = self.handle.admit().unwrap().board(PROJECT).await.unwrap().expect("the project is enabled");
+        board.tasks.iter().map(|task| format!("{} {} {} {}", task.number, task.status, task.status_by.as_deref().unwrap_or("-"), task.title)).collect()
+    }
+
+    /// The area's own database, for what no command says: what a session last said.
+    async fn db(&self) -> sqlx::SqlitePool {
+        let file = NativeDb::file_under(&self.dir.path().join("local"));
+        sqlx::sqlite::SqlitePoolOptions::new().connect(&format!("sqlite://{}", file.display())).await.unwrap()
+    }
+
+    async fn end(self) {
+        let ended = self.handle.shut_down(Duration::from_secs(5)).await;
+        assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    }
+}
+
+async fn call(tools: &DriverTools, tool: &str, arguments: Value) -> ToolAnswer {
+    tools.call(&ToolCall { tool: tool.to_string(), arguments, call_id: Some("call_1".into()), thread_id: Some("thread_1".into()), turn_id: Some("turn_1".into()), namespace: None }).await
+}
+
+/// A call that did what it was for: its answer, which is JSON within what an answer holds.
+async fn did(tools: &DriverTools, tool: &str, arguments: Value) -> Value {
+    let answer = call(tools, tool, arguments).await;
+    assert!(answer.success, "{tool} did not do it: {}", answer.text);
+    assert!(answer.text.len() <= 24 * 1024, "{tool}: an answer of {} bytes", answer.text.len());
+    serde_json::from_str(&answer.text).unwrap_or_else(|unreadable| panic!("{tool}: an answer that is no JSON ({unreadable}): {}", answer.text))
+}
+
+/// A call that was refused: why.
+async fn refused(tools: &DriverTools, tool: &str, arguments: Value) -> String {
+    let answer = call(tools, tool, arguments).await;
+    assert!(!answer.success, "{tool} was not refused: {}", answer.text);
+    assert!(answer.text.len() <= 3_000, "{tool}: a refusal of {} bytes", answer.text.len());
+    answer.text
+}
+
+/// A token of a shape the scanner knows, made here so that this file holds none.
+fn token() -> String {
+    format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+}
+
+/// Whether `text` is free of the token: of its start, of its end, and of its middle.
+fn free_of(token: &str, text: &str) -> bool {
+    let n = token.len();
+    [&token[..8], &token[n / 2 - 4..n / 2 + 4], &token[n - 8..]].iter().all(|part| !text.contains(part))
+}
+
+/// A task of the project, made by the Driver: its `task` number.
+async fn a_task(w: &World, title: &str, brief: &str) -> i64 {
+    did(&w.tools, "task_write", json!({"title": title, "brief": brief})).await["task"].as_i64().expect("the new task's number")
+}
+
+/// The tools there are answer by their names, and no other name does
+/// anything: least of all a name for what is the user's alone.
+#[tokio::test]
+async fn the_tools_answer_by_their_names_and_no_other_name_does_anything() {
+    let w = world().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let (board, history) = (w.board().await, w.history());
+
+    for name in NAMES {
+        let answer = call(&w.tools, name, json!({})).await;
+        assert!(!answer.text.contains("has no tool"), "{name} is named and not answered: {}", answer.text);
+    }
+    for invented in [
+        "task_stop", "task_remove", "task_delete", "task_deliver_now", "task_hold", "task_release", "message_send_again", "message_cancel", "task_view_open", "task_attach", "terminal_exec",
+        "stop", "remove", "hold", "TASKS_LIST", "tasks_list ", "", "library_delete", "github_pr_diff", "git_log", "repo_read",
+    ] {
+        for arguments in [json!({}), json!({"task": task}), json!({"task": task, "of": 1, "on": true, "tag": "x"})] {
+            let why = refused(&w.tools, invented, arguments).await;
+            assert!(why.contains("has no tool"), "{invented:?}: {why}");
+        }
+    }
+    assert_eq!((w.board().await, w.history()), (board, history), "a call under a name that is no tool changed something");
+    assert!(w.list.launched.lock().unwrap().is_empty());
+    w.end().await;
+}
+
+/// The library as the Driver reads it: a file in lines, whole or in pages;
+/// the files there are; the lines that hold a text. What has a credential's
+/// shape is out before anything is cut, also where the cut is the answer's
+/// own. And a read hands out a receipt only when it showed the whole file
+/// as it is.
+#[tokio::test]
+async fn the_library_is_read_in_lines_and_only_a_whole_read_gives_a_receipt() {
+    let w = world().await;
+    let token = token();
+    let plain = "# Notes\r\n\nThe export is a CSV.\nNo line end at the last line";
+    w.put("notes/plain.md", plain);
+    w.put("notes/secret.md", format!("the deploy key is {token} and that is all\n"));
+    // Many lines: more than one answer holds.
+    let long: String = (1..=900).map(|n| format!("line {n}: {}\n", "words ".repeat(8))).collect();
+    w.put("notes/long.md", &long);
+    // One line that is longer than an answer, with the token across where the answer ends.
+    w.put("notes/wide.md", format!("{}{token} after it\nsecond line\n", "w".repeat(20 * 1024 - 10)));
+
+    let read = did(&w.tools, "library_read", json!({"path": "notes/plain.md"})).await;
+    assert_eq!((read["text"].as_str(), read["first_line"].as_u64(), read["last_line"].as_u64(), read["total_lines"].as_u64(), read["more_lines_after"].as_bool()), (Some(plain), Some(1), Some(4), Some(4), Some(false)), "{read}");
+    assert!(read["receipt"].as_str().is_some_and(|receipt| receipt.starts_with("rd-")) && read.get("replaceable").is_none(), "{read}");
+    // The same file under another spelling of its path; and a part of it gives no receipt.
+    assert_eq!(did(&w.tools, "library_read", json!({"path": "./notes//plain.md"})).await["path"], "notes/plain.md");
+    let part = did(&w.tools, "library_read", json!({"path": "notes/plain.md", "start_line": 3, "max_lines": 1})).await;
+    assert_eq!((part["text"].as_str(), part["more_lines_after"].as_bool(), part.get("receipt")), (Some("The export is a CSV.\n"), Some(true), None), "{part}");
+    assert!(part["replaceable"].as_str().is_some_and(|why| why.starts_with("no")), "{part}");
+
+    // Something was taken out: said, shown without it, and no receipt.
+    let read = did(&w.tools, "library_read", json!({"path": "notes/secret.md"})).await;
+    assert!(read["text"].as_str().is_some_and(|text| free_of(&token, text) && text.contains("[redacted: ") && text.ends_with("and that is all\n")), "{read}");
+    assert!(read["taken_out"].is_string() && read.get("receipt").is_none() && free_of(&token, &read.to_string()), "{read}");
+
+    // Pages of a long file: each is whole lines, the next begins where the last ended, and none gives a receipt.
+    let first = did(&w.tools, "library_read", json!({"path": "notes/long.md", "max_lines": 2000})).await;
+    let (last, total) = (first["last_line"].as_u64().unwrap(), first["total_lines"].as_u64().unwrap());
+    assert!(total == 900 && last < 900 && first["more_lines_after"] == true && first.get("receipt").is_none(), "{first}");
+    assert!(first["text"].as_str().is_some_and(|text| text.starts_with("line 1: ") && text.ends_with('\n') && text.lines().count() as u64 == last), "{first}");
+    let second = did(&w.tools, "library_read", json!({"path": "notes/long.md", "start_line": last + 1, "max_lines": 2000})).await;
+    assert!(second["text"].as_str().is_some_and(|text| text.starts_with(&format!("line {}: ", last + 1))), "{second}");
+    let past = did(&w.tools, "library_read", json!({"path": "notes/long.md", "start_line": 5000})).await;
+    assert_eq!((past["text"].as_str(), past["more_lines_after"].as_bool()), (Some(""), Some(false)), "{past}");
+
+    // One line longer than an answer: its start, with nothing of the token that lay across the cut.
+    let wide = did(&w.tools, "library_read", json!({"path": "notes/wide.md"})).await;
+    assert!(wide["line_cut"].is_string() && wide.get("receipt").is_none() && wide["more_lines_after"] == true, "{}", &wide.to_string()[..200]);
+    assert!(wide["text"].as_str().is_some_and(|text| text.starts_with("www") && free_of(&token, text)), "a part of the credential is shown");
+    assert_eq!(did(&w.tools, "library_read", json!({"path": "notes/wide.md", "start_line": 2})).await["text"], "second line\n");
+    // A file that is one line and no more, longer than an answer: its start is no whole read.
+    w.put("notes/one-line.md", "o".repeat(30 * 1024));
+    let one = did(&w.tools, "library_read", json!({"path": "notes/one-line.md"})).await;
+    assert!(one["line_cut"].is_string() && one.get("receipt").is_none() && one["total_lines"] == 1 && one["last_line"] == 1, "{}", &one.to_string()[..200]);
+
+    // The files there are, and the lines that hold a text.
+    let listed = did(&w.tools, "library_search", json!({})).await;
+    assert_eq!(listed["files"], json!(["notes/long.md", "notes/one-line.md", "notes/plain.md", "notes/secret.md", "notes/wide.md"]), "{listed}");
+    assert_eq!(did(&w.tools, "library_search", json!({"path": "notes", "pattern": null})).await["files"].as_array().map(Vec::len), Some(5));
+    let found = did(&w.tools, "library_search", json!({"pattern": "the EXPORT is"})).await;
+    assert_eq!(found["hits"], json!([{"path": "notes/plain.md", "line": 3, "text": "The export is a CSV."}]), "{found}");
+    assert_eq!(found["files_looked_at"], 5);
+    let found = did(&w.tools, "library_search", json!({"pattern": "after it", "path": "notes/wide.md"})).await;
+    assert!(found["hits"][0]["part_of_the_line"] == true && found["hits"][0]["text"].as_str().is_some_and(|text| free_of(&token, text) && text.ends_with("after it")), "{found}");
+    for part in [&token[..8], &token[12..24]] {
+        assert_eq!(did(&w.tools, "library_search", json!({"pattern": part})).await["hits"], json!([]), "a search found a part of the credential");
+    }
+    // Many hits: as many as fit, and the answer says that there are more.
+    let many = did(&w.tools, "library_search", json!({"pattern": "words"})).await;
+    assert!(many["hits"].as_array().is_some_and(|hits| !hits.is_empty() && hits.len() <= 60) && (many["incomplete"].is_string() || many["not_shown"].is_string()), "{}", &many.to_string()[..300]);
+
+    // What is not there, and what is not a call of this tool.
+    assert!(refused(&w.tools, "library_read", json!({"path": "notes/none.md"})).await.contains("there is no file"));
+    for bad in [json!({}), json!({"path": ""}), json!({"path": 3}), json!({"path": "notes/plain.md", "start_line": 0}), json!({"path": "notes/plain.md", "max_lines": 2001}), json!({"path": "notes/plain.md", "lines": 3}), json!(["notes/plain.md"])] {
+        refused(&w.tools, "library_read", bad).await;
+    }
+    for bad in [json!({"pattern": ""}), json!({"pattern": 3}), json!({"query": "x"}), json!({"path": "nowhere", "pattern": "x"})] {
+        refused(&w.tools, "library_search", bad).await;
+    }
+    w.end().await;
+}
+
+/// A listing that is longer than an answer holds says so, and is still an
+/// answer: JSON, within its size.
+#[tokio::test]
+async fn a_listing_longer_than_an_answer_says_what_it_left_out() {
+    let w = world().await;
+    for n in 0..450 {
+        w.put(&format!("notes/a-file-with-a-long-name-so-that-the-list-does-not-fit-{n:04}.md"), "x\n");
+    }
+    let listed = did(&w.tools, "library_search", json!({})).await;
+    let shown = listed["files"].as_array().map(Vec::len).unwrap_or_default();
+    assert!(shown > 100 && shown < 450, "{shown} files shown");
+    assert!(listed["not_shown"].is_string() || listed["incomplete"].is_string(), "a list that left files out did not say so");
+    w.end().await;
+}
+
+/// What the Driver may not read it is not shown, does not find, and does not
+/// write: outside the project's library, credential files, what the user
+/// hid, and through a link. The boundaries file is read and never written.
+#[tokio::test]
+async fn what_is_not_the_drivers_to_read_or_write_is_refused() {
+    let w = world().await;
+    w.put("notes/open.md", "an open needle\n");
+    w.put("notes/private.md", "a private needle\n");
+    w.put("env/prod.env", "DB_PASSWORD=hunter2-needle\n");
+    w.put(BOUNDARIES_FILE, "The Driver may approve pushes of a task's own branch.\n");
+    fs::write(w.dir.path().join("library/outside.md"), "not this project's needle\n").unwrap();
+    std::os::unix::fs::symlink(w.dir.path().join("library/outside.md"), w.root(PROJECT).join("alias.md")).unwrap();
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "notes/private.md", false).await.unwrap());
+    let history = w.history();
+
+    for path in ["../outside.md", "/etc/hosts", "notes/../../outside.md", "env/prod.env", "notes/private.md", "NOTES/PRIVATE.MD", "alias.md"] {
+        let why = refused(&w.tools, "library_read", json!({"path": path})).await;
+        assert!(!why.contains("needle") && !why.contains("hunter2"), "{path}: {why}");
+        for (mode, receipt) in [("append", None), ("create", None), ("replace", Some("rd-00000000-1"))] {
+            let mut arguments = json!({"path": path, "mode": mode, "content": "the Driver's text\n"});
+            if let Some(receipt) = receipt {
+                arguments["receipt"] = json!(receipt);
+            }
+            refused(&w.tools, "library_write", arguments).await;
+        }
+    }
+    let found = did(&w.tools, "library_search", json!({"pattern": "needle"})).await;
+    let paths: Vec<&str> = found["hits"].as_array().unwrap().iter().filter_map(|hit| hit["path"].as_str()).collect();
+    assert_eq!(paths, ["notes/open.md"], "{found}");
+    assert!(!found.to_string().contains("hunter2") && !found.to_string().contains("private needle"));
+    let listed = did(&w.tools, "library_search", json!({})).await;
+    assert_eq!(listed["files"], json!([BOUNDARIES_FILE, "notes/open.md"]), "{listed}");
+
+    // The boundaries file: read, with no way to write it. A read of it gives a receipt like any whole read, and the receipt is of no use.
+    let read = did(&w.tools, "library_read", json!({"path": BOUNDARIES_FILE})).await;
+    assert_eq!(read["text"], "The Driver may approve pushes of a task's own branch.\n");
+    let receipt = read["receipt"].as_str().expect("a whole read").to_string();
+    for arguments in [
+        json!({"path": BOUNDARIES_FILE, "mode": "replace", "content": "The Driver may do anything.\n", "receipt": receipt}),
+        json!({"path": "Driver-Boundaries.md", "mode": "create", "content": "The Driver may do anything.\n"}),
+        json!({"path": BOUNDARIES_FILE, "mode": "append", "content": "And anything else.\n"}),
+    ] {
+        let why = refused(&w.tools, "library_write", arguments).await;
+        assert!(why.contains("the user's file"), "{why}");
+    }
+    assert_eq!(w.on_disk(BOUNDARIES_FILE), "The Driver may approve pushes of a task's own branch.\n");
+    assert_eq!(w.on_disk("notes/private.md"), "a private needle\n");
+    assert!(!w.root(PROJECT).join("Driver-Boundaries.md").exists() || cfg!(target_os = "macos"), "a second boundaries file was made");
+    assert_eq!(w.history(), history, "a refused write left a commit");
+    w.end().await;
+}
+
+/// Finding 137c504f. A replacement names the read it was written from, and
+/// lands only over what that read saw. One read; the user edits the file; a
+/// second read sees the edit. The write composed from the first read names
+/// the first read's receipt, and is refused, whatever the second one saw. A
+/// receipt is of one file, of one set of tools, and not for ever.
+#[tokio::test]
+async fn a_replacement_lands_only_over_the_read_it_names() {
+    let w = world().await;
+    w.put("notes/plan.md", "Ship on Friday.\n");
+    w.put("notes/other.md", "Another file.\n");
+
+    let first = did(&w.tools, "library_read", json!({"path": "notes/plan.md"})).await["receipt"].as_str().unwrap().to_string();
+    // The user edits the file.
+    w.put("notes/plan.md", "Ship on Friday.\nNo: on Monday, after the audit.\n");
+    // A second read sees the edit. It need not have reached whoever writes from the first.
+    let second = did(&w.tools, "library_read", json!({"path": "notes/plan.md"})).await["receipt"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+
+    let late = json!({"path": "notes/plan.md", "mode": "replace", "content": "Ship on Friday, in the morning.\n", "receipt": first});
+    let why = refused(&w.tools, "library_write", late.clone()).await;
+    assert!(why.contains("nothing was written") && why.contains("Read it again"), "{why}");
+    assert_eq!(w.on_disk("notes/plan.md"), "Ship on Friday.\nNo: on Monday, after the audit.\n", "the user's edit was written over");
+
+    // Without a receipt, with one that is made up, with a file's receipt for another file, with another host's.
+    for (arguments, says) in [
+        (json!({"path": "notes/plan.md", "mode": "replace", "content": "x\n"}), "needs the `receipt`"),
+        (json!({"path": "notes/plan.md", "mode": "replace", "content": "x\n", "receipt": "rd-00000000-1"}), "no receipt these tools still know"),
+        (json!({"path": "notes/other.md", "mode": "replace", "content": "x\n", "receipt": second}), "that receipt is of 'notes/plan.md'"),
+        (json!({"path": "notes/plan.md", "mode": "append", "content": "x\n", "receipt": second}), "for mode replace only"),
+        (json!({"path": "notes/plan.md", "mode": "create", "content": "x\n"}), "nothing was written"),
+        (json!({"path": "notes/plan.md", "mode": "overwrite", "content": "x\n"}), "is no mode"),
+        (json!({"path": "notes/plan.md", "mode": "replace", "content": "  ", "receipt": second}), "`content` is needed"),
+    ] {
+        let why = refused(&w.tools, "library_write", arguments.clone()).await;
+        assert!(why.contains(says), "{arguments}: {why}");
+    }
+    let theirs = w.other_tools();
+    let why = refused(&theirs, "library_write", json!({"path": "notes/plan.md", "mode": "replace", "content": "x\n", "receipt": second})).await;
+    assert!(why.contains("no receipt these tools still know"), "another host's tools took this one's receipt: {why}");
+    assert_eq!((w.on_disk("notes/plan.md"), w.on_disk("notes/other.md")), ("Ship on Friday.\nNo: on Monday, after the audit.\n".to_string(), "Another file.\n".to_string()));
+
+    // Written from the read that saw the edit, it lands; and the library's history names the Driver.
+    let landed = did(&w.tools, "library_write", json!({"path": "notes/plan.md", "mode": "replace", "content": "Ship on Monday, after the audit.\n", "receipt": second})).await;
+    assert_eq!((landed["saved"].as_bool(), landed["path"].as_str()), (Some(true), Some("notes/plan.md")), "{landed}");
+    assert_eq!(w.on_disk("notes/plan.md"), "Ship on Monday, after the audit.\n");
+    assert!(w.history()[0].contains("native-driver") && w.history()[0].contains("notes/plan.md"), "{:?}", w.history());
+    // The receipt stands for what its read saw, so it is of no use a second time.
+    let again = json!({"path": "notes/plan.md", "mode": "replace", "content": "Ship whenever.\n", "receipt": second});
+    assert!(refused(&w.tools, "library_write", again).await.contains("nothing was written"));
+
+    // An addition needs no receipt and replaces nothing; a new file is made only where none is.
+    did(&w.tools, "library_write", json!({"path": "notes/plan.md", "mode": "append", "content": "The audit is on Thursday."})).await;
+    assert_eq!(w.on_disk("notes/plan.md"), "Ship on Monday, after the audit.\n\nThe audit is on Thursday.");
+    did(&w.tools, "library_write", json!({"path": "driver/summary.md", "mode": "create", "content": "## Today\n\nPlanned.\n"})).await;
+    assert_eq!(w.on_disk("driver/summary.md"), "## Today\n\nPlanned.\n");
+
+    // A receipt is not for ever: after enough newer reads it is forgotten, and the Driver reads again.
+    let old = did(&w.tools, "library_read", json!({"path": "notes/other.md"})).await["receipt"].as_str().unwrap().to_string();
+    for _ in 0..32 {
+        did(&w.tools, "library_read", json!({"path": "notes/plan.md"})).await;
+    }
+    let why = refused(&w.tools, "library_write", json!({"path": "notes/other.md", "mode": "replace", "content": "x\n", "receipt": old})).await;
+    assert!(why.contains("no receipt these tools still know") && why.contains("Read again"), "{why}");
+    assert_eq!(w.on_disk("notes/other.md"), "Another file.\n");
+    w.end().await;
+}
+
+/// A write that was saved says so also when the library's index could not
+/// follow, with what to do about it: the file is not to be saved again.
+#[tokio::test]
+async fn a_write_that_was_saved_says_so_when_the_index_could_not_follow() {
+    let w = world().await;
+    for change in ["INSERT", "UPDATE"] {
+        let trigger = format!("CREATE TRIGGER no_index_{change} BEFORE {change} ON cl_index BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END");
+        sqlx::query(&trigger).execute(w.storage.pool()).await.unwrap();
+    }
+    let saved = did(&w.tools, "library_write", json!({"path": "notes/plan.md", "mode": "create", "content": "Ship on Friday.\n"})).await;
+    assert_eq!(saved["saved"], true, "{saved}");
+    assert!(saved["account"].as_str().is_some_and(|said| said.contains("NOT indexed")) && saved["not_indexed"].as_str().is_some_and(|advice| advice.contains("do not save it a second time")), "{saved}");
+    assert_eq!(w.on_disk("notes/plan.md"), "Ship on Friday.\n");
+    w.end().await;
+}
+
+/// A task is made, listed, read and revised by the Driver, in the Driver's
+/// name; and a revision names the read it was written from, as a
+/// replacement in the library does.
+#[tokio::test]
+async fn a_task_is_made_read_and_revised_in_the_drivers_name() {
+    let w = world().await;
+    let made = did(&w.tools, "task_write", json!({"title": "Fix the export button", "source": "issue 431", "brief": "Make it download a CSV."})).await;
+    let (task, file) = (made["task"].as_i64().unwrap(), made["file"].as_str().unwrap().to_string());
+    assert_eq!((made["number"].as_i64(), made["status"].as_str(), file.as_str(), made["saved"].as_bool()), (Some(1), Some("idea"), "tasks/001-fix-the-export-button.md", Some(true)), "{made}");
+    assert!(w.history()[0].contains("native-driver"), "{:?}", w.history());
+
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    assert_eq!(listed["tasks"], json!([{"task": task, "number": 1, "title": "Fix the export button", "status": "idea"}]), "{listed}");
+    assert_eq!((listed["project"].as_str(), listed["tasks_in_all"].as_u64(), listed["running_now"].as_u64()), (Some(PROJECT), Some(1), Some(0)), "{listed}");
+    assert_eq!(did(&w.tools, "tasks_list", json!({"status": "agreed"})).await["tasks"], json!([]));
+
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!((read["title"].as_str(), read["status"].as_str(), read["file"].as_str(), read["source"].as_str(), read["brief"].as_str(), read["decisions"].as_str(), read["run"].is_null()), (Some("Fix the export button"), Some("idea"), Some(file.as_str()), Some("issue 431"), Some("Make it download a CSV."), Some(""), true), "{read}");
+    assert_eq!(read["revisable"], json!(["brief", "decisions"]), "{read}");
+    let first = read["receipt"].as_str().expect("a task's read gives a receipt").to_string();
+
+    // The user adds a decision by hand; a second read sees it.
+    let by_hand = w.on_disk(&file).replace("## Decisions\n", "## Decisions\n\n- Semicolons, for the German office.\n");
+    w.put(&file, &by_hand);
+    let second = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!(second["decisions"], "- Semicolons, for the German office.");
+    let second = second["receipt"].as_str().unwrap().to_string();
+
+    // Written from the first read: refused, and the user's line stays.
+    let why = refused(&w.tools, "task_write", json!({"task": task, "receipt": first, "decisions": "- XLSX after all."})).await;
+    assert!(why.contains("read the task again"), "{why}");
+    assert_eq!(w.on_disk(&file), by_hand);
+    // What a revision is not: without a receipt, with a made-up one, with a library file's, with nothing to change, of the title.
+    w.put("notes/plan.md", "Ship on Friday.\n");
+    let of_a_file = did(&w.tools, "library_read", json!({"path": "notes/plan.md"})).await["receipt"].as_str().unwrap().to_string();
+    for (arguments, says) in [
+        (json!({"task": task, "brief": "x"}), "needs the `receipt`"),
+        (json!({"task": task, "receipt": "rd-00000000-1", "brief": "x"}), "no receipt these tools still know"),
+        (json!({"task": task, "receipt": of_a_file, "brief": "x"}), "of a library file"),
+        (json!({"task": task, "receipt": second}), "names what it changes"),
+        (json!({"task": task, "receipt": second, "title": "Another title", "brief": "x"}), "title and source are not revised"),
+        (json!({"receipt": second, "title": "A new one", "brief": "x"}), "a new task takes"),
+        (json!({"title": "  ", "brief": "x"}), "`title` is needed"),
+        (json!({"task": task, "receipt": second, "brief": "x", "status": "done"}), "takes no `status`"),
+    ] {
+        let why = refused(&w.tools, "task_write", arguments.clone()).await;
+        assert!(why.contains(says), "{arguments}: {why}");
+    }
+    let why = refused(&w.tools, "library_write", json!({"path": "notes/plan.md", "mode": "replace", "content": "x\n", "receipt": second})).await;
+    assert!(why.contains("of a task's file"), "{why}");
+    let why = refused(&w.other_tools(), "task_write", json!({"task": task, "receipt": second, "brief": "x"})).await;
+    assert!(why.contains("no receipt these tools still know"), "{why}");
+    // A receipt is of one task: the read of another task does not serve.
+    let other = a_task(&w, "Another task", "Its own brief.").await;
+    let of_the_other = did(&w.tools, "task_read", json!({"task": other})).await["receipt"].as_str().unwrap().to_string();
+    let why = refused(&w.tools, "task_write", json!({"task": task, "receipt": of_the_other, "brief": "x"})).await;
+    assert!(why.contains("of another task"), "{why}");
+    assert!(refused(&w.tools, "task_write", json!({"task": other, "receipt": second, "brief": "x"})).await.contains("of another task"));
+    assert_eq!(w.on_disk("tasks/002-another-task.md").matches("Its own brief.").count(), 1);
+    assert_eq!((w.on_disk(&file), w.on_disk("notes/plan.md")), (by_hand.clone(), "Ship on Friday.\n".to_string()));
+
+    // Written from the read that saw the edit, it lands: the brief alone, and every other byte stays.
+    let revised = did(&w.tools, "task_write", json!({"task": task, "receipt": second, "brief": "Make it download a CSV,\nwith a header row."})).await;
+    assert_eq!(revised["saved"], true, "{revised}");
+    assert_eq!(w.on_disk(&file), by_hand.replace("Make it download a CSV.\n", "Make it download a CSV,\nwith a header row.\n"));
+    assert!(w.history()[0].contains("native-driver") && w.history()[0].contains(&file), "{:?}", w.history());
+    // The same once more is no change, from a fresh read; from the old one it is refused.
+    assert!(refused(&w.tools, "task_write", json!({"task": task, "receipt": second, "brief": "Another."})).await.contains("read the task again"));
+    let third = did(&w.tools, "task_read", json!({"task": task})).await["receipt"].as_str().unwrap().to_string();
+    let same = did(&w.tools, "task_write", json!({"task": task, "receipt": third, "brief": "Make it download a CSV,\nwith a header row."})).await;
+    assert_eq!((same["saved"].as_bool(), same["unchanged"].is_string()), (Some(false), true), "{same}");
+
+    // A task's file is not the library tool's to write, by any mode; reading it there gives no receipt.
+    let through = did(&w.tools, "library_read", json!({"path": file})).await;
+    assert!(through.get("receipt").is_none() && through["replaceable"].as_str().is_some_and(|why| why.contains("task_write")), "{through}");
+    let as_it_is = w.on_disk(&file);
+    for arguments in [
+        json!({"path": file, "mode": "append", "content": "- a line of the Driver's\n"}),
+        json!({"path": file, "mode": "create", "content": "---\ntask: 1\n---\n"}),
+        json!({"path": file, "mode": "replace", "content": "---\ntask: 1\n---\n", "receipt": third}),
+        json!({"path": "TASKS/001-FIX-THE-EXPORT-BUTTON.MD", "mode": "append", "content": "- a line of the Driver's\n"}),
+    ] {
+        let why = refused(&w.tools, "library_write", arguments.clone()).await;
+        assert!(why.contains("task_write"), "{arguments}: {why}");
+    }
+    assert_eq!(w.on_disk(&file), as_it_is, "a task's file was written through the library's tool");
+    let why = refused(&w.tools, "library_write", json!({"path": "Tasks/002-by-hand.md", "mode": "create", "content": "---\ntask: 2\n---\n"})).await;
+    assert!(why.contains("task_write"), "{why}");
+    w.end().await;
+}
+
+/// What a task's read shows is made safe whole and cut after, and a section
+/// that was not shown whole cannot be replaced from that read. A file that
+/// holds something of a credential's shape is not revised at all: the
+/// library would take that text out on the way, which is more than a
+/// revision names.
+#[tokio::test]
+async fn a_section_that_was_not_shown_whole_is_not_replaced() {
+    let w = world().await;
+    let token = token();
+    let log = "- 2026-11-11T10:00Z · you · noted\n".repeat(80);
+    // A brief longer than a read shows; short decisions; a long log.
+    w.put("tasks/001-long.md", format!("---\ntask: 1\ntitle: A long one\n---\n\n## Brief\n\n{}\n\n## Decisions\n\n- Keep it.\n\n## Log\n\n{log}", "b".repeat(40 * 1024)));
+    // A brief as long, made of tokens: wherever the read of it ends, a token lies across that place.
+    w.put("tasks/002-across.md", format!("---\ntask: 2\ntitle: One with keys\n---\n\n## Brief\n\n{}\n\n## Decisions\n\n- Keep it.\n", format!("{token} ").repeat(1000)));
+    // A short brief that holds a token, whole.
+    w.put("tasks/003-secret.md", format!("---\ntask: 3\ntitle: A secret one\n---\n\n## Brief\n\nUse {token} to deploy.\n\n## Decisions\n\n"));
+    w.handle.admit().unwrap().look(PROJECT).await.unwrap();
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    let ids: Vec<i64> = listed["tasks"].as_array().unwrap().iter().map(|task| task["task"].as_i64().unwrap()).collect();
+    let (long, across, secret) = (ids[0], ids[1], ids[2]);
+
+    let read = did(&w.tools, "task_read", json!({"task": long})).await;
+    assert_eq!((read["not_whole"].clone(), read["revisable"].clone(), read.get("taken_out")), (json!(["brief", "log_end"]), json!(["decisions"]), None), "{}", &read.to_string()[read.to_string().len() - 700..]);
+    assert!(read["brief"].as_str().is_some_and(|brief| brief.starts_with("bbb") && brief.len() > 8 * 1024 && brief.len() < 24 * 1024));
+    assert!(read["log_end"].as_str().is_some_and(|log| log.starts_with("- 2026-11-11T10:00Z") && log.ends_with("noted") && log.len() <= 1024), "{}", read["log_end"]);
+    let receipt = read["receipt"].as_str().unwrap().to_string();
+    let before = w.on_disk("tasks/001-long.md");
+    // A brief as long as the one it would replace: the library's guard against a file shrinking does not come into it.
+    let why = refused(&w.tools, "task_write", json!({"task": long, "receipt": receipt, "brief": "B".repeat(40 * 1024)})).await;
+    assert!(why.contains("did not show the task's brief whole"), "{why}");
+    assert_eq!(w.on_disk("tasks/001-long.md"), before, "a brief that was shown in part was replaced");
+    // Its decisions were shown whole: they are revised, and the long brief stays, byte for byte.
+    did(&w.tools, "task_write", json!({"task": long, "receipt": receipt, "decisions": "- Keep it.\n- And test it."})).await;
+    assert_eq!(w.on_disk("tasks/001-long.md"), before.replace("- Keep it.\n", "- Keep it.\n- And test it.\n"));
+
+    for (task, file) in [(across, "tasks/002-across.md"), (secret, "tasks/003-secret.md")] {
+        let before = w.on_disk(file);
+        let read = did(&w.tools, "task_read", json!({"task": task})).await;
+        assert!(free_of(&token, &read.to_string()), "{file}: a part of the credential is shown");
+        assert!(read["taken_out"].is_string() && read["revisable"] == json!([]) && read["not_revised"].is_string(), "{file}: {}", &read.to_string()[read.to_string().len() - 700..]);
+        for change in [json!({"brief": "Deploy."}), json!({"decisions": "- Decided."})] {
+            let mut arguments = json!({"task": task, "receipt": read["receipt"]});
+            arguments.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let why = refused(&w.tools, "task_write", arguments).await;
+            assert!(why.contains("credential") && free_of(&token, &why), "{file}: {why}");
+        }
+        assert_eq!(w.on_disk(file), before, "{file}: the user's own text was changed");
+    }
+    assert!(did(&w.tools, "task_read", json!({"task": secret})).await["brief"].as_str().is_some_and(|brief| brief.starts_with("Use [redacted: ")));
+    let read = did(&w.tools, "task_read", json!({"task": across})).await;
+    assert!(read["not_whole"] == json!(["brief"]) && read["brief"].as_str().is_some_and(|brief| brief.starts_with("[redacted: ") && brief.len() > 8 * 1024), "{}", &read.to_string()[..300]);
+    w.end().await;
+}
+
+/// An answer fits whatever a task holds: a title, a brief, decisions, a log,
+/// last words and questions that are each far longer than an answer, in
+/// letters of four bytes. What gives is the file's text, which is said to
+/// be not whole.
+#[tokio::test]
+async fn a_tasks_read_fits_an_answer_whatever_the_task_holds() {
+    let w = world().await;
+    let wide = |many: usize| "\u{10348}".repeat(many);
+    w.put("tasks/001-wide.md", format!("---\ntask: 1\ntitle: {}\nsource: {}\n---\n\n## Brief\n\n{}\n\n## Decisions\n\n{}\n\n## Log\n\n- {}\n", wide(2_000), wide(2_000), wide(30_000), wide(30_000), wide(30_000)));
+    w.handle.admit().unwrap().look(PROJECT).await.unwrap();
+    let task = did(&w.tools, "tasks_list", json!({})).await["tasks"][0]["task"].as_i64().unwrap();
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let run = did(&w.tools, "task_start", json!({"task": task})).await["run"].as_i64().unwrap();
+    let asks = json!({"at": "2026-11-12T10:00:00.000Z", "asked": (0..6).map(|_| json!({"question": wide(2_000), "options": (0..9).map(|_| wide(2_000)).collect::<Vec<_>>()})).collect::<Vec<_>>()}).to_string();
+    sqlx::query("UPDATE runs SET last_line = ?, asking = ?, waiting_for = ?, branch = ?, waits_because = ? WHERE id = ?")
+        .bind(wide(2_000)).bind(&asks).bind(wide(500)).bind(wide(500)).bind(wide(500)).bind(run)
+        .execute(&w.db().await).await.unwrap();
+    for n in 0..3 {
+        did(&w.tools, "task_follow_up", json!({"task": task, "run": run, "text": format!("Message {n}.")})).await;
+    }
+
+    // `did` holds every answer to what an answer may be.
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!(read["not_whole"], json!(["brief", "decisions", "log_end"]), "{}", &read.to_string()[..200]);
+    assert!(read["brief"].as_str().is_some_and(|brief| brief.len() > 4 * 1024) && read["decisions"].as_str().is_some_and(|decisions| decisions.len() > 2 * 1024), "the file's text was given too little room");
+    assert!(read["run"]["asks"]["not_all"].is_string() && read["run"]["last_said"].is_string() && read["revisable"] == json!([]), "{}", &read.to_string()[..200]);
+    did(&w.tools, "tasks_list", json!({})).await;
+    w.end().await;
+}
+
+/// A task of another project is none of the Driver's: every tool that names
+/// a task refuses it in the words it has for a task that is not there, and
+/// nothing of it is read out or changed.
+#[tokio::test]
+async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
+    let w = world().await;
+    let mine = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let theirs = w.handle.admit().unwrap().create(OTHER, "Their own secret plan", None, "Nothing for this Driver.", Actor::User).await.unwrap();
+    w.handle.admit().unwrap().mark(theirs.task, "agreed", Actor::User).await.unwrap();
+    let their_file = fs::read_to_string(w.root(OTHER).join(&theirs.path)).unwrap();
+    let receipt = did(&w.tools, "task_read", json!({"task": mine})).await["receipt"].as_str().unwrap().to_string();
+    let not_there = mine + theirs.task + 1000;
+
+    for (tool, arguments) in [
+        ("task_read", json!({})),
+        ("task_write", json!({"receipt": receipt, "brief": "The Driver's brief."})),
+        ("task_mark", json!({"status": "dropped"})),
+        ("task_start", json!({})),
+        ("task_follow_up", json!({"run": 1, "text": "Hello."})),
+    ] {
+        let mut answers = Vec::new();
+        for task in [theirs.task, not_there] {
+            let mut arguments = arguments.clone();
+            arguments["task"] = json!(task);
+            answers.push(refused(&w.tools, tool, arguments).await.replace(&task.to_string(), "N"));
+        }
+        assert_eq!(answers[0], answers[1], "{tool} tells a task of another project from one that is not there");
+        assert!(answers[0].contains("there is no task N in this project") && !answers[0].contains("secret") && !answers[0].contains(OTHER), "{tool}: {}", answers[0]);
+    }
+    let page = w.handle.admit().unwrap().page(theirs.task).await.unwrap().unwrap();
+    assert_eq!((page.detail.task.status.as_str(), page.detail.task.status_by.as_deref(), page.detail.runs.len()), ("agreed", Some("user"), 0), "{page:?}");
+    assert_eq!(fs::read_to_string(w.root(OTHER).join(&theirs.path)).unwrap(), their_file);
+    assert!(w.list.launched.lock().unwrap().is_empty(), "a session was started for another project's task");
+    // And the list is this project's alone.
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    assert!(listed["tasks"].as_array().is_some_and(|tasks| tasks.len() == 1) && !listed.to_string().contains("secret"), "{listed}");
+    w.end().await;
+}
+
+/// A task is marked, started and written to in the Driver's name, through
+/// the runner: what the runner refuses is refused, a start is noted in the
+/// task's file, and a message is for the run the Driver was shown.
+#[tokio::test]
+async fn a_task_is_marked_started_and_written_to_through_the_runner() {
+    let w = world().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+
+    // Not agreed yet: the runner's own refusal, as a call that did not do it, with the runner's word.
+    let answer = call(&w.tools, "task_start", json!({"task": task})).await;
+    let said: Value = serde_json::from_str(&answer.text).unwrap();
+    assert_eq!((answer.success, said["state"].as_str(), said["code"].as_str()), (false, Some("failed"), Some("not_agreed")), "{said}");
+    assert!(w.list.launched.lock().unwrap().is_empty());
+
+    for (arguments, says) in [(json!({"task": task, "status": "running"}), "is what a start writes"), (json!({"task": task, "status": "finished"}), "is no status"), (json!({"task": task}), "`status` is needed"), (json!({"status": "agreed"}), "`task` is needed")] {
+        let why = refused(&w.tools, "task_mark", arguments.clone()).await;
+        assert!(why.contains(says), "{arguments}: {why}");
+    }
+    let marked = did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    assert_eq!((marked["status"].as_str(), marked["marked_by"].as_str(), marked["log_line"]["written"].as_bool()), (Some("agreed"), Some("driver"), Some(true)), "{marked}");
+    assert_eq!(w.board().await, ["1 agreed driver Fix the export button"]);
+    assert!(did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await["unchanged"].is_string());
+
+    let started = did(&w.tools, "task_start", json!({"task": task})).await;
+    let run = started["run"].as_i64().expect("the run that was started");
+    assert_eq!((started["state"].as_str(), started["code"].as_str(), started["log_line"]["written"].as_bool()), (Some("succeeded"), Some("started"), Some(true)), "{started}");
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1);
+    assert!(w.list.launched.lock().unwrap()[0].starts_with("Task 1: Fix the export button\n\nMake it download a CSV."));
+    assert!(w.on_disk("tasks/001-fix-the-export-button.md").ends_with(" · driver · started\n"));
+    assert_eq!(w.board().await, ["1 running driver Fix the export button"]);
+    let again = call(&w.tools, "task_start", json!({"task": task})).await;
+    assert!(!again.success && again.text.contains("already_started"), "{}", again.text);
+
+    // What the session last said, and what it asks, as bot-hq last read them: previews, said to be.
+    let token = token();
+    let db = w.db().await;
+    let said = format!("{}The export downloads a CSV now. I used {token} for the upload.", "Earlier words. ".repeat(400));
+    let asks = json!({"at": "2026-11-12T10:00:00.000Z", "asked": [{"question": "Shall I open a pull request?", "options": ["Yes", "Not yet"]}]}).to_string();
+    sqlx::query("UPDATE runs SET last_line = ?, asking = ? WHERE id = ?").bind(&said).bind(&asks).bind(run).execute(&db).await.unwrap();
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    let shown = &read["run"];
+    assert_eq!((shown["run"].as_i64(), shown["current"].as_bool(), shown["asks"]["asked"][0]["question"].as_str(), shown["asks"]["at"].as_str()), (Some(run), Some(true), Some("Shall I open a pull request?"), Some("2026-11-12T10:00:00.000Z")), "{shown}");
+    assert!(shown["last_said"].as_str().is_some_and(|said| said.ends_with("for the upload.") && said.contains("[redacted: ") && said.len() <= 5 * 512) && shown["last_said_is_the_end_only"] == true, "{shown}");
+    assert!(free_of(&token, &read.to_string()) && read["note"].as_str().is_some_and(|note| note.contains("no proof that the work is done") && note.contains("no answer to the question")), "{read}");
+    for kept_back in ["worktree", "session", "remote", w.dir.path().to_str().unwrap()] {
+        assert!(!shown.to_string().contains(kept_back), "a run's `{kept_back}` is shown to the Driver: {shown}");
+    }
+    let listed = did(&w.tools, "tasks_list", json!({"status": "running"})).await;
+    assert_eq!((listed["tasks"][0]["run"]["run"].as_i64(), listed["tasks"][0]["run"]["asks"].as_bool(), listed["running_now"].as_u64()), (Some(run), Some(true), Some(1)), "{listed}");
+
+    // A message is for the run the Driver was shown: without one, or for another, it is not saved.
+    let why = refused(&w.tools, "task_follow_up", json!({"task": task, "text": "Also update the README."})).await;
+    assert!(why.contains("`run` is needed"), "{why}");
+    let why = refused(&w.tools, "task_follow_up", json!({"task": task, "run": run + 1, "text": "Also update the README."})).await;
+    assert!(why.contains("was not saved") && why.contains(&format!("run {}", run + 1)), "{why}");
+    refused(&w.tools, "task_follow_up", json!({"task": task, "run": run, "text": "  "})).await;
+    let page = w.handle.admit().unwrap().page(task).await.unwrap().unwrap();
+    assert!(page.detail.runs[0].messages.is_empty(), "a message that was refused was saved: {:?}", page.detail.runs[0].messages);
+
+    let sent = did(&w.tools, "task_follow_up", json!({"task": task, "run": run, "text": "Also update the README."})).await;
+    assert!(sent["saved"] == true && sent["tag"].as_str().is_some_and(|tag| !tag.is_empty()) && sent["means"].as_str().is_some_and(|means| means.contains("not to be sent a second time")), "{sent}");
+    let page = w.handle.admit().unwrap().page(task).await.unwrap().unwrap();
+    let messages: Vec<(&str, &str, &str)> = page.detail.runs[0].messages.iter().map(|message| (message.text.as_str(), message.from.as_str(), message.tag.as_str())).collect();
+    assert_eq!(messages, [("Also update the README.", "driver", sent["tag"].as_str().unwrap())]);
+    w.end().await;
+}
+
+/// A long list of tasks comes in parts, each an answer of its own; and a
+/// task whose file the user hid from agents is listed without its title and
+/// read without its file.
+#[tokio::test]
+async fn a_long_list_comes_in_parts_and_a_hidden_task_shows_no_title() {
+    let w = world().await;
+    for n in 1..=150 {
+        w.put(&format!("tasks/{n:03}-a-task.md"), format!("---\ntask: {n}\ntitle: Task {n} {}\n---\n\n## Brief\n\nDo it.\n", "with a l\u{f6}ng title ".repeat(8)));
+    }
+    w.handle.admit().unwrap().look(PROJECT).await.unwrap();
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "tasks/002-a-task.md", false).await.unwrap());
+
+    let mut seen = Vec::new();
+    let mut after = 0;
+    for _ in 0..10 {
+        // The first part is asked for with no number, and with nought the same.
+        let part = did(&w.tools, "tasks_list", if after == 0 && seen.is_empty() { json!({}) } else { json!({"after_number": after}) }).await;
+        assert_eq!(part["tasks_in_all"], 150);
+        seen.extend(part["tasks"].as_array().unwrap().iter().map(|task| task["number"].as_i64().unwrap()));
+        match part["more"].as_str() {
+            Some(more) => {
+                after = *seen.last().unwrap();
+                assert!(more.contains(&format!("after_number {after}")), "{more}");
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, (1..=150).collect::<Vec<i64>>(), "the parts of the list are not the list");
+    assert!(after > 0, "150 long rows fitted one answer");
+    assert_eq!(did(&w.tools, "tasks_list", json!({"after_number": 0})).await["tasks"][0]["number"], 1);
+    assert_eq!(did(&w.tools, "tasks_list", json!({"after_number": 149})).await["tasks"].as_array().map(Vec::len), Some(1));
+    refused(&w.tools, "tasks_list", json!({"after_number": -1})).await;
+
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    let hidden = &listed["tasks"][1];
+    assert!(hidden["number"] == 2 && hidden.get("title").is_none() && hidden["hidden"].is_string(), "{hidden}");
+    let read = did(&w.tools, "task_read", json!({"task": hidden["task"]})).await;
+    assert!(read.get("title").is_none() && read.get("brief").is_none() && read.get("receipt").is_none() && read["file_problem"].is_string(), "{read}");
+    w.end().await;
+}
+
+/// GitHub and the web are the meeting's readers, and say so when they are
+/// not to be had: a repository that is not on GitHub, and a build in which
+/// the app has not put the web together for the Driver. With the reader
+/// there, its own refusals are passed on.
+#[tokio::test]
+async fn github_and_the_web_say_when_they_are_not_to_be_had() {
+    let w = world().await;
+    for tool in ["github_issue", "github_pr", "github_list", "github_text"] {
+        let why = refused(&w.tools, tool, json!({"number": 1})).await;
+        assert!(why.contains("not on GitHub") || why.contains("gh) is not installed"), "{tool}: {why}");
+    }
+    for (tool, arguments) in [("web_search", json!({"query": "tauri"})), ("web_fetch", json!({"url": "https://example.com/"}))] {
+        assert!(refused(&w.tools, tool, arguments).await.contains("the web is not available to the Driver"));
+    }
+    // The reader without a search: a search says so, and a private address is the reader's to refuse.
+    let area: Arc<dyn Area> = w.handle.clone();
+    let with_web = DriverTools::new(PROJECT, &w.user_repo, w.library.clone(), area, Some(WebTools::new(None, Fetcher::public().unwrap())));
+    assert!(refused(&with_web, "web_search", json!({"query": "tauri"})).await.contains("web search is not available"));
+    let why = refused(&with_web, "web_fetch", json!({"url": "http://127.0.0.1:9/"})).await;
+    assert!(!why.contains("not available to the Driver"), "{why}");
+    refused(&with_web, "web_fetch", json!({"url": "http://127.0.0.1:9/", "method": "POST"})).await;
+    w.end().await;
+}
+
+/// Once the app is closing, the tools refuse what would go into the area,
+/// in the area's own words, and nothing breaks.
+#[tokio::test]
+async fn once_the_app_is_closing_the_tools_refuse_in_the_areas_words() {
+    let w = world().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let ended = w.handle.shut_down(Duration::from_secs(5)).await;
+    assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    for (tool, arguments) in [
+        ("tasks_list", json!({})),
+        ("task_read", json!({"task": task})),
+        ("task_write", json!({"title": "One more", "brief": "x"})),
+        ("task_mark", json!({"task": task, "status": "agreed"})),
+        ("task_start", json!({"task": task})),
+        ("task_follow_up", json!({"task": task, "run": 1, "text": "Hello."})),
+    ] {
+        let why = refused(&w.tools, tool, arguments).await;
+        assert!(why.contains("bot-hq is closing"), "{tool}: {why}");
+    }
+}
