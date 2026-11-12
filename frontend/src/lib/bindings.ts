@@ -680,6 +680,22 @@ async terminalResize(sessionId: string, cols: number, rows: number) : Promise<Re
 }
 },
 /**
+ * The terminal that is kept under `session_id` (a session's id, or the key
+ * of a task's own terminal), as it is now: what `terminal_open` answers
+ * with, for a terminal that is there already. Nothing is made, started or
+ * written to; a terminal whose program has ended is still read. A window
+ * asks for this when a piece of the terminal's output did not reach it, and
+ * shows the terminal anew from the answer.
+ */
+async terminalSnapshot(sessionId: string) : Promise<Result<TerminalOpenView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("terminal_snapshot", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Where the native area stands: whether it is there, how its watcher is
  * doing, and what the library's last push came to. Always answered, also
  * while the area is starting, unavailable or closing.
@@ -3809,7 +3825,19 @@ export type TerminalOpenView = {
  * Base64 of the retained scrollback — replayed into xterm on mount so a
  * re-opened tab (or re-opened session view) shows recent history.
  */
-snapshot_b64: string; cols: number; rows: number }
+snapshot_b64: string; cols: number; rows: number; 
+/**
+ * Where the snapshot ends in the terminal's output: the count of bytes
+ * a `terminal:output` event's `start` is given in. Output that begins
+ * before it is in the snapshot up to here.
+ */
+end: number; 
+/**
+ * Which terminal this is, among all the app has made in this run. A
+ * terminal that takes another's place under the same key has a greater
+ * number and counts its output from 0 again.
+ */
+terminal: number }
 /**
  * One line of a meeting transcript.
  */
@@ -3872,7 +3900,7 @@ export type ValidateResult = { ok: boolean; message: string }
 /**
  * What became of opening a task's session in a terminal.
  */
-export type ViewOpenView = { outcome: "opened"; key: string; run: number; view: number; snapshot_b64: string; cols: number; rows: number; wakes: boolean } | 
+export type ViewOpenView = { outcome: "opened"; key: string; run: number; view: number; snapshot_b64: string; end: number; terminal: number; cols: number; rows: number; wakes: boolean } | 
 /**
  * The runner's refusal, or what it wrote for a terminal that could not
  * be made.

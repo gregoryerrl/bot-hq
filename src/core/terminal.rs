@@ -37,6 +37,94 @@ const DEFAULT_ROWS: u16 = 30;
 /// Tauri event name (no dots — Tauri 2 rejects them, see tauri_events/types).
 pub const TERMINAL_OUTPUT_EVENT: &str = "terminal:output";
 
+/// How many terminals this run of the app has made. Each gets the next
+/// number ([`SessionTerminal::id`]), so of two terminals that were kept under
+/// one key the later one has the greater number.
+static TERMINALS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// A piece of a terminal's output, as it is sent to the window.
+///
+/// `start` is where `bytes` begin in the terminal's output: the same count
+/// of bytes a showing's `end` is given in ([`Shown`]). Pieces of one
+/// terminal follow each other without a gap, and a piece that was waiting
+/// to be sent when a showing was taken begins before that showing's end. So
+/// a window that opens while output flows can tell what it has already,
+/// what is new, and whether it missed something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The session's id, or the key of a terminal that is no session's shell.
+    pub key: String,
+    /// Which terminal: see [`SessionTerminal::id`].
+    pub terminal: u64,
+    pub start: u64,
+    pub bytes: Vec<u8>,
+    pub seq: u64,
+}
+
+/// Where a terminal's output is sent, piece by piece.
+pub type Sink = Arc<dyn Fn(Output) + Send + Sync>;
+
+/// The sink of the app's window: each piece is one `terminal:output` event
+/// (`data` is the bytes in base64).
+fn window_sink(app: tauri::AppHandle) -> Sink {
+    Arc::new(move |out: Output| {
+        use base64::Engine as _;
+        use tauri::Emitter as _;
+        let payload = serde_json::json!({
+            "session_id": out.key,
+            "data": base64::engine::general_purpose::STANDARD.encode(&out.bytes),
+            "seq": out.seq,
+            "start": out.start,
+            "terminal": out.terminal,
+        });
+        if let Err(e) = app.emit(TERMINAL_OUTPUT_EVENT, payload) {
+            tracing::warn!(?e, "terminal:output emit failed");
+        }
+    })
+}
+
+/// Output that waits to be sent on: `bytes` begin at `start` of the
+/// terminal's output.
+#[derive(Debug, Default)]
+struct Pending {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl Pending {
+    /// Add what was read at `at` of the terminal's output. Reads follow each
+    /// other, so only the first of a batch says where the batch begins.
+    fn push(&mut self, at: u64, data: &[u8]) {
+        if self.bytes.is_empty() {
+            self.start = at;
+        }
+        self.bytes.extend_from_slice(data);
+    }
+
+    /// Everything that waits, with where it begins. `None` when nothing does.
+    fn take(&mut self) -> Option<(u64, Vec<u8>)> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        Some((self.start, std::mem::take(&mut self.bytes)))
+    }
+}
+
+/// What a window is given to show a terminal from now on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// Everything that is kept of the terminal's output.
+    pub snapshot: Vec<u8>,
+    /// Where `snapshot` ends in the terminal's output: read together with
+    /// it, so every [`Output`] that begins before `end` is in the snapshot
+    /// up to `end`, and nothing from `end` on is.
+    pub end: u64,
+    /// Which terminal: see [`SessionTerminal::id`].
+    pub terminal: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 // ---------------------------------------------------------------------------
 // Scrollback
 // ---------------------------------------------------------------------------
@@ -102,6 +190,8 @@ impl Scrollback {
 /// command layer, the reader thread, and (batch 5) the MCP tool handlers.
 pub struct SessionTerminal {
     pub session_id: String,
+    /// See [`Self::id`].
+    id: u64,
     scrollback: StdMutex<Scrollback>,
     /// Notified on every scrollback append AND on child exit — waiters must
     /// re-check state, not assume new bytes.
@@ -181,7 +271,14 @@ impl SessionTerminal {
         cwd: Option<PathBuf>,
         app: Option<tauri::AppHandle>,
     ) -> Result<Arc<Self>> {
-        Self::spawn_as(session_id, cmd, cwd, app, true)
+        Self::spawn_as(session_id, cmd, cwd, app.map(window_sink), true)
+    }
+
+    /// [`Self::spawn`], with its output sent to `sink` in place of the
+    /// app's window.
+    #[cfg(test)]
+    pub(crate) fn spawn_watched(session_id: &str, cmd: CommandBuilder, cwd: Option<PathBuf>, sink: Sink) -> Result<Arc<Self>> {
+        Self::spawn_as(session_id, cmd, cwd, Some(sink), true)
     }
 
     /// A terminal that runs `cmd` and is not a session's shell: a native
@@ -191,7 +288,7 @@ impl SessionTerminal {
     /// that `cmd` would pass on is taken off: what is typed in it commits
     /// and pushes as nobody's session. Everything else is [`Self::spawn`].
     pub fn spawn_command(key: &str, cmd: CommandBuilder, cwd: Option<PathBuf>, app: Option<tauri::AppHandle>) -> Result<Arc<Self>> {
-        Self::spawn_as(key, cmd, cwd, app, false)
+        Self::spawn_as(key, cmd, cwd, app.map(window_sink), false)
     }
 
     /// `session_id` is the session's id, or the key of a terminal that is no
@@ -200,7 +297,7 @@ impl SessionTerminal {
         session_id: &str,
         mut cmd: CommandBuilder,
         cwd: Option<PathBuf>,
-        app: Option<tauri::AppHandle>,
+        sink: Option<Sink>,
         a_sessions_shell: bool,
     ) -> Result<Arc<Self>> {
         let pty = native_pty_system();
@@ -256,6 +353,7 @@ impl SessionTerminal {
 
         let term = Arc::new(Self {
             session_id: session_id.to_string(),
+            id: TERMINALS_MADE.fetch_add(1, Ordering::Relaxed) + 1,
             scrollback: StdMutex::new(Scrollback::new(SCROLLBACK_CAP)),
             output_notify: Notify::new(),
             writer: StdMutex::new(writer),
@@ -273,35 +371,26 @@ impl SessionTerminal {
         // Emit coalescer: reader thread pushes into `pending`, this task
         // drains every EMIT_FLUSH_MS while output flows. Skipped entirely in
         // headless (test) mode.
-        let pending: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let pending: Arc<StdMutex<Pending>> = Arc::new(StdMutex::new(Pending::default()));
         let emit_notify = Arc::new(Notify::new());
-        if let Some(app) = app {
+        if let Some(sink) = sink {
             let pending = Arc::clone(&pending);
             let emit_notify = Arc::clone(&emit_notify);
             let term = Arc::clone(&term);
             tokio::spawn(async move {
-                use base64::Engine as _;
-                use tauri::Emitter as _;
                 loop {
                     emit_notify.notified().await;
                     // Coalesce whatever else lands inside the window.
                     tokio::time::sleep(std::time::Duration::from_millis(EMIT_FLUSH_MS)).await;
-                    let chunk: Vec<u8> = std::mem::take(&mut *pending.lock().unwrap());
-                    if chunk.is_empty() {
+                    let waiting = pending.lock().unwrap().take();
+                    let Some((start, bytes)) = waiting else {
                         if term.dead.load(Ordering::Relaxed) {
                             break;
                         }
                         continue;
-                    }
-                    let payload = serde_json::json!({
-                        "session_id": term.session_id,
-                        "data": base64::engine::general_purpose::STANDARD.encode(&chunk),
-                        "seq": term.emit_seq.fetch_add(1, Ordering::Relaxed),
-                    });
-                    if let Err(e) = app.emit(TERMINAL_OUTPUT_EVENT, payload) {
-                        tracing::warn!(?e, "terminal:output emit failed");
-                    }
-                    if term.dead.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
+                    };
+                    sink(Output { key: term.session_id.clone(), terminal: term.id, start, bytes, seq: term.emit_seq.fetch_add(1, Ordering::Relaxed) });
+                    if term.dead.load(Ordering::Relaxed) && pending.lock().unwrap().bytes.is_empty() {
                         break;
                     }
                 }
@@ -328,8 +417,8 @@ impl SessionTerminal {
                         match reader.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                term.scrollback.lock().unwrap().append(&buf[..n]);
-                                pending.lock().unwrap().extend_from_slice(&buf[..n]);
+                                let at = term.keep(&buf[..n]);
+                                pending.lock().unwrap().push(at, &buf[..n]);
                                 term.output_notify.notify_waiters();
                                 emit_notify.notify_one();
                             }
@@ -346,8 +435,8 @@ impl SessionTerminal {
                     };
                     term.end.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).exited = Some(exited_with_0);
                     let exit_note = b"\r\n[process exited]\r\n";
-                    term.scrollback.lock().unwrap().append(exit_note);
-                    pending.lock().unwrap().extend_from_slice(exit_note);
+                    let at = term.keep(exit_note);
+                    pending.lock().unwrap().push(at, exit_note);
                     term.dead.store(true, Ordering::Relaxed);
                     term.output_notify.notify_waiters();
                     emit_notify.notify_one();
@@ -360,6 +449,35 @@ impl SessionTerminal {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// Which terminal this is, among all that this run of the app has made.
+    /// A terminal that takes another's place under the same key (a shell
+    /// that is started again, a task's view that is opened again) has a
+    /// greater number, and counts its output from 0 again: a window tells by
+    /// the number which terminal a piece of output is of.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Keep `data` as the next bytes of the terminal's output, and say where
+    /// they begin in it. Only the reader thread calls this, one read after
+    /// the other.
+    fn keep(&self, data: &[u8]) -> u64 {
+        let mut kept = self.scrollback.lock().unwrap();
+        let at = kept.end_offset();
+        kept.append(data);
+        at
+    }
+
+    /// What a window needs to show this terminal from now on: what is kept
+    /// of its output and where that ends, read under one lock.
+    pub fn shown(&self) -> Shown {
+        let (snapshot, end) = {
+            let kept = self.scrollback.lock().unwrap();
+            (kept.snapshot(), kept.end_offset())
+        };
+        Shown { snapshot, end, terminal: self.id, cols: self.cols.load(Ordering::Relaxed), rows: self.rows.load(Ordering::Relaxed) }
     }
 
     /// How the terminal's program ended: `None` until its end is on record.
@@ -844,6 +962,83 @@ mod tests {
         assert_eq!(sb.snapshot(), b"efgh");
         assert_eq!(sb.end_offset(), 8);
         assert_eq!(sb.since(0), b"efgh");
+    }
+
+    #[test]
+    fn what_waits_to_be_sent_keeps_where_it_begins() {
+        let mut pending = Pending::default();
+        assert_eq!(pending.take(), None);
+        pending.push(10, b"ab");
+        // A later read of the same batch does not move where the batch begins.
+        pending.push(12, b"c");
+        assert_eq!(pending.take(), Some((10, b"abc".to_vec())));
+        assert_eq!(pending.take(), None);
+        pending.push(13, b"d");
+        assert_eq!(pending.take(), Some((13, b"d".to_vec())));
+    }
+
+    /// **What a window is sent and what it is shown on opening are one
+    /// stream** (finding 79133474). Output is kept for a later showing before
+    /// it is sent on, so a window that opens while output flows is sent bytes
+    /// its showing already holds. Each piece says where it begins and each
+    /// showing where it ends, in one count of the terminal's bytes: that is
+    /// what lets the window drop what it has and notice what it missed.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sent_output_and_a_showing_are_places_in_one_stream() {
+        let (tx, rx) = std::sync::mpsc::channel::<Output>();
+        let sink: Sink = Arc::new(move |out| {
+            let _ = tx.send(out);
+        });
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'one'; sleep 0.3; printf 'two'; sleep 0.3; printf 'three'");
+        let term = SessionTerminal::spawn_watched("test-session", cmd, None, sink).expect("pty spawn");
+
+        // A showing taken while output flows, and one at the end.
+        assert!(wait_for(&term, |t| t.current_offset() >= 3, 5_000).await, "the first word never came");
+        let early = term.shown();
+        assert!(wait_for(&term, |t| t.is_dead(), 5_000).await, "the script never ended");
+        let last = term.shown();
+        assert!(early.end >= 3 && early.end < last.end, "the first showing was not taken while output flowed: {} of {}", early.end, last.end);
+
+        // Every piece that was sent, up to the end of the output.
+        let mut sent: Vec<Output> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sent.iter().map(|out| out.bytes.len() as u64).sum::<u64>() < last.end && std::time::Instant::now() < deadline {
+            if let Ok(out) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                sent.push(out);
+            }
+        }
+        let mut whole: Vec<u8> = Vec::new();
+        for (nth, out) in sent.iter().enumerate() {
+            assert_eq!((out.key.as_str(), out.terminal, out.seq), ("test-session", term.id(), nth as u64));
+            assert_eq!(out.start, whole.len() as u64, "piece {nth} does not begin where the one before it ended");
+            whole.extend_from_slice(&out.bytes);
+        }
+        assert_eq!(whole.len() as u64, last.end, "not all of the output was sent");
+        assert!(sent.len() >= 2, "the output came as one piece: nothing was sent while it flowed");
+        let said = String::from_utf8_lossy(&whole);
+        assert!(said.starts_with("onetwothree") && said.contains("[process exited]"), "{said:?}");
+
+        // A showing is the stream up to its end: nothing more, nothing less.
+        for shown in [&early, &last] {
+            assert_eq!(shown.terminal, term.id());
+            assert_eq!(shown.snapshot, whole[..shown.end as usize], "a showing is not the stream up to its end");
+        }
+        // And so a piece that was sent after the early showing was taken can
+        // be told from what that showing holds: by where it begins.
+        assert!(sent.iter().any(|out| out.start + out.bytes.len() as u64 > early.end), "nothing was sent past the early showing");
+    }
+
+    /// A window tells two terminals that were kept under one key apart by
+    /// their numbers, and takes the greater one for the later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_that_is_made_later_has_a_greater_number() {
+        let first = spawn_shell(script::EXIT_OK);
+        let second = spawn_shell(script::EXIT_OK);
+        assert!(first.id() >= 1 && second.id() > first.id(), "{} then {}", first.id(), second.id());
+        assert_eq!((first.shown().terminal, second.shown().terminal), (first.id(), second.id()));
     }
 
     /// Spawn helper for PTY tests: a real shell running one command.

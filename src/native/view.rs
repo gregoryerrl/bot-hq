@@ -153,6 +153,12 @@ pub struct Opened {
     pub view: u64,
     /// What the terminal has printed so far, and its size.
     pub snapshot: Vec<u8>,
+    /// Where `snapshot` ends in the terminal's output, and which terminal
+    /// it is of: with these a window joins the snapshot and the output
+    /// that follows it without showing a byte twice or missing one
+    /// (`core::terminal::Shown`).
+    pub end: u64,
+    pub terminal: u64,
     pub cols: u16,
     pub rows: u16,
     /// The session had no process: opening it wakes it.
@@ -278,8 +284,8 @@ impl Views {
         let viewed = self.runner.open_view(task, there, attach, |run, terminal| self.shown(task, run, terminal)).await?;
         Ok(viewed.map(|viewed| {
             let (view, terminal) = viewed.terminal;
-            let (snapshot, cols, rows) = terminal.open_view();
-            Opened { key: key(viewed.run), run: viewed.run, view, snapshot, cols, rows, wakes: viewed.wakes }
+            let shown = terminal.shown();
+            Opened { key: key(viewed.run), run: viewed.run, view, snapshot: shown.snapshot, end: shown.end, terminal: shown.terminal, cols: shown.cols, rows: shown.rows, wakes: viewed.wakes }
         }))
     }
 
@@ -809,6 +815,9 @@ mod tests {
         assert_eq!((opened.cols, opened.rows), (120, 30));
         let term = w.terminals.get_live("native:run:1").await.expect("no terminal under the view's key");
         assert_eq!(term.session_id, "native:run:1", "its output is not sent under its key");
+        // The opening says which terminal it shows, and where what it shows of it ends: a new
+        // terminal's output is counted from 0, so that is the length of the snapshot.
+        assert_eq!((opened.terminal, opened.end), (term.id(), opened.snapshot.len() as u64));
         assert_eq!(w.attached().await, 1);
         let wanted = format!("client of 2db186c2 in {}", w.checkout().canonicalize().unwrap().display());
         eventually!(printed(&term).contains(&wanted), "the client did not run as it should: {:?}", printed(&term));

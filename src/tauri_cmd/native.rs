@@ -182,6 +182,12 @@ pub enum ViewOpenView {
         view: u64,
         /// Base64 of what the terminal has printed so far.
         snapshot_b64: String,
+        /// Where the snapshot ends in the terminal's output: the count of
+        /// bytes a `terminal:output` event's `start` is given in.
+        end: u64,
+        /// Which terminal this is, among all the app has made in this run:
+        /// what a `terminal:output` event's `terminal` names.
+        terminal: u64,
         cols: u16,
         rows: u16,
         /// The session had no process: opening it has woken it.
@@ -309,6 +315,8 @@ impl From<Result<Opened, Report>> for ViewOpenView {
                 run: opened.run,
                 view: opened.view,
                 snapshot_b64: base64::engine::general_purpose::STANDARD.encode(opened.snapshot),
+                end: opened.end,
+                terminal: opened.terminal,
                 cols: opened.cols,
                 rows: opened.rows,
                 wakes: opened.wakes,
@@ -690,8 +698,13 @@ mod tests {
         let over = SentAgainView::from(SentAgain::RunOver { text: "Use tabs.".into() });
         assert_eq!(serde_json::to_value(&over).unwrap(), json!({"outcome": "run_over", "text": "Use tabs."}));
 
-        let opened = ViewOpenView::from(Ok(Opened { key: "native-run-2".into(), run: 2, view: 5, snapshot: b"ready\n".to_vec(), cols: 80, rows: 24, wakes: true }));
-        assert_eq!(serde_json::to_value(&opened).unwrap(), json!({"outcome": "opened", "key": "native-run-2", "run": 2, "view": 5, "snapshot_b64": "cmVhZHkK", "cols": 80, "rows": 24, "wakes": true}));
+        // An opening passes on where its snapshot ends and which terminal it is of: the window
+        // needs both to join the snapshot with the output that follows it.
+        let opened = ViewOpenView::from(Ok(Opened { key: "native-run-2".into(), run: 2, view: 5, snapshot: b"ready\n".to_vec(), end: 4102, terminal: 9, cols: 80, rows: 24, wakes: true }));
+        assert_eq!(
+            serde_json::to_value(&opened).unwrap(),
+            json!({"outcome": "opened", "key": "native-run-2", "run": 2, "view": 5, "snapshot_b64": "cmVhZHkK", "end": 4102, "terminal": 9, "cols": 80, "rows": 24, "wakes": true})
+        );
         let refused = ViewOpenView::from(Err(report(State::Failed, "at_capacity")));
         assert_eq!(serde_json::to_value(&refused).unwrap()["outcome"], json!("refused"));
         assert_eq!(serde_json::to_value(&refused).unwrap()["report"]["state"], json!("failed"));

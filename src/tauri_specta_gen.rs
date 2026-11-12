@@ -88,6 +88,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         meeting::meeting_end,
         terminal::terminal_input,
         terminal::terminal_resize,
+        terminal::terminal_snapshot,
         // Native tasks (the planner): a project's tasks, their sessions and
         // views. A view is typed into through the terminal commands above.
         native::native_health,
