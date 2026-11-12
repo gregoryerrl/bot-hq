@@ -469,7 +469,11 @@ fn report(report: &Report) -> Map<String, Value> {
 /// A run as the Driver is shown it: its identity, whether it is the task's
 /// current one, when it was last looked at, and the previews of what its
 /// session last said and asks. No path, no session id, no remote.
-fn run_shown(run: &RunView) -> Value {
+///
+/// Of a task whose file is not for an agent's eyes (`hidden`), only what
+/// bot-hq itself records of the run is shown: what the session said and
+/// asks, and the name of its branch, can quote the task.
+fn run_shown(run: &RunView, hidden: bool) -> Value {
     let mut shown = Map::new();
     shown.insert("run".into(), json!(run.id));
     shown.insert("current".into(), json!(run.ended_at.is_none()));
@@ -478,16 +482,20 @@ fn run_shown(run: &RunView) -> Value {
     shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
     put(&mut shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
     put(&mut shown, "last_seen_at", run.last_seen_at.clone().map(Value::String));
-    put(&mut shown, "branch", run.branch.as_deref().map(|branch| json!(short(branch, TITLE_BYTES))));
-    if let Some(said) = run.last_line.as_deref().filter(|said| !said.is_empty()) {
-        // Kept safe where it was read; made safe once more here, whole, before it is cut.
-        let said = field_end(said, SAID_BYTES);
-        shown.insert("last_said".into(), json!(said.text));
-        if said.cut {
-            shown.insert("last_said_is_the_end_only".into(), json!(true));
+    if hidden {
+        shown.insert("withheld".into(), json!("What this session said and asks is not shown: the task's file is not for an agent's eyes."));
+    } else {
+        put(&mut shown, "branch", run.branch.as_deref().map(|branch| json!(short(branch, TITLE_BYTES))));
+        if let Some(said) = run.last_line.as_deref().filter(|said| !said.is_empty()) {
+            // Kept safe where it was read; made safe once more here, whole, before it is cut.
+            let said = field_end(said, SAID_BYTES);
+            shown.insert("last_said".into(), json!(said.text));
+            if said.cut {
+                shown.insert("last_said_is_the_end_only".into(), json!(true));
+            }
         }
+        put(&mut shown, "asks", run.asking.as_deref().and_then(asks_shown));
     }
-    put(&mut shown, "asks", run.asking.as_deref().and_then(asks_shown));
     for (name, count) in [("messages_waiting", run.waiting), ("messages_on_their_way", run.on_their_way), ("messages_never_seen_to_arrive", run.uncertain)] {
         if count > 0 {
             shown.insert(name.into(), json!(count));
@@ -521,7 +529,10 @@ fn asks_shown(kept: &str) -> Option<Value> {
     Some(shown)
 }
 
-/// One task as a list shows it.
+/// One task as a list shows it. Of a task whose file is not for an agent's
+/// eyes (`hidden`): its number, its status and what bot-hq records of its
+/// run, and nothing that is the file's (its title; a problem's words, which
+/// name the file).
 fn row_shown(task: &TaskView, hidden: bool) -> Value {
     let mut row = Map::new();
     row.insert("task".into(), json!(task.id));
@@ -537,7 +548,7 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     if task.hold {
         row.insert("hold".into(), json!(true));
     }
-    put(&mut row, "problem", task.problem.as_deref().map(|problem| json!(short(problem, PATH_BYTES))));
+    put(&mut row, "problem", task.problem.as_deref().map(|problem| if hidden { json!("there is a problem with the task's file") } else { json!(short(problem, PATH_BYTES)) }));
     if task.undecided > 0 {
         row.insert("messages_never_seen_to_arrive".into(), json!(task.undecided));
     }
@@ -819,12 +830,14 @@ impl DriverTools {
             _ => Map::new(),
         };
         answer.remove("run");
-        answer.insert("file".into(), json!(short(&view.file_path, PATH_BYTES)));
+        if !hidden {
+            answer.insert("file".into(), json!(short(&view.file_path, PATH_BYTES)));
+        }
         // The run that is not over, or else the newest that is.
         let run = view.run.as_ref().or_else(|| page.detail.runs.first().map(|run| &run.run));
         match run {
             Some(run) => {
-                answer.insert("run".into(), run_shown(run));
+                answer.insert("run".into(), run_shown(run, hidden));
                 if page.detail.runs.len() > 1 {
                     answer.insert("runs_in_all".into(), json!(page.detail.runs.len()));
                 }

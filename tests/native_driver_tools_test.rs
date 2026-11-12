@@ -791,6 +791,31 @@ async fn a_task_is_marked_started_and_written_to_through_the_runner() {
     let page = w.handle.admit().unwrap().page(task).await.unwrap().unwrap();
     assert!(page.detail.runs[0].messages.is_empty(), "a message that was refused was saved: {:?}", page.detail.runs[0].messages);
 
+    // The user hides the task's file from agents: what its session said and asks is the task's
+    // content too, and is no longer shown. What bot-hq itself records of the run still is.
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "tasks/001-fix-the-export-button.md", false).await.unwrap());
+    let hidden = did(&w.tools, "task_read", json!({"task": task})).await;
+    let shown = &hidden["run"];
+    assert_eq!((shown["run"].as_i64(), shown["current"].as_bool(), shown["sight"].is_string(), shown["withheld"].is_string()), (Some(run), Some(true), true, true), "{shown}");
+    for content in ["last_said", "last_said_is_the_end_only", "asks", "branch"] {
+        assert!(shown.get(content).is_none(), "a hidden task's `{content}` is shown: {shown}");
+    }
+    for content in ["title", "file", "brief", "decisions", "log_end", "receipt"] {
+        assert!(hidden.get(content).is_none(), "a hidden task's `{content}` is shown: {hidden}");
+    }
+    assert!(!hidden.to_string().contains("pull request") && !hidden.to_string().contains("export") && hidden["file_problem"].is_string(), "{hidden}");
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    assert!(!listed.to_string().contains("export") && listed["tasks"][0]["hidden"].is_string() && listed["tasks"][0]["run"]["run"] == run, "{listed}");
+    // A problem's words name the task's file: of a hidden task only that there is one is said.
+    sqlx::query("UPDATE tasks SET problem = 'two files carry task 1: tasks/001-copy.md, tasks/001-fix-the-export-button.md' WHERE id = ?").bind(task).execute(&db).await.unwrap();
+    for (tool, arguments) in [("tasks_list", json!({})), ("task_read", json!({"task": task}))] {
+        let said = did(&w.tools, tool, arguments).await.to_string();
+        assert!(said.contains("there is a problem with the task's file") && !said.contains("export") && !said.contains("001-copy"), "{tool}: {said}");
+    }
+    sqlx::query("UPDATE tasks SET problem = NULL WHERE id = ?").bind(task).execute(&db).await.unwrap();
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "tasks/001-fix-the-export-button.md", true).await.unwrap());
+    assert!(did(&w.tools, "task_read", json!({"task": task})).await["run"]["last_said"].is_string());
+
     let sent = did(&w.tools, "task_follow_up", json!({"task": task, "run": run, "text": "Also update the README."})).await;
     assert!(sent["saved"] == true && sent["tag"].as_str().is_some_and(|tag| !tag.is_empty()) && sent["means"].as_str().is_some_and(|means| means.contains("not to be sent a second time")), "{sent}");
     let page = w.handle.admit().unwrap().page(task).await.unwrap().unwrap();
