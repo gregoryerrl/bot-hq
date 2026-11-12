@@ -415,6 +415,7 @@ impl Drop for Asked {
         handover.asker_gone = true;
         if handover.settled {
             self.requests.live().hosts.remove(&self.host);
+            self.requests.left.send_modify(|moved| *moved += 1);
         }
     }
 }
@@ -447,6 +448,9 @@ pub struct Requests {
     /// Which write of a request's row fails, when set: `before` its answer is sent, or `after`.
     #[cfg(test)]
     failing_write: Mutex<Option<&'static str>>,
+    /// Where an opening's own work breaks off, when set: `before` its statement begins, or `inside` it.
+    #[cfg(test)]
+    breaking_opening: Mutex<Option<&'static str>>,
 }
 
 impl Requests {
@@ -469,6 +473,8 @@ impl Requests {
             before_opening: Mutex::default(),
             #[cfg(test)]
             failing_write: Mutex::default(),
+            #[cfg(test)]
+            breaking_opening: Mutex::default(),
         })
     }
 
@@ -513,6 +519,17 @@ impl Requests {
         false
     }
 
+    /// The test's broken opening: its work breaks off here, when the test says so.
+    #[cfg(test)]
+    fn opening_breaks(&self, at: &str) {
+        if *self.breaking_opening.lock().unwrap() == Some(at) {
+            panic!("the test's broken opening ({at})");
+        }
+    }
+
+    #[cfg(not(test))]
+    fn opening_breaks(&self, _at: &str) {}
+
     /// What changes, as it changes.
     pub fn changes(&self) -> broadcast::Receiver<Changed> {
         self.changes.subscribe()
@@ -524,6 +541,11 @@ impl Requests {
     /// earlier host of THIS project left as waiting are written as
     /// withdrawn: nobody can answer them any more. They stay the earlier
     /// host's.
+    ///
+    /// Whoever asks can go away at any moment, and the opening's own work
+    /// can break off: in neither case does the project stay held, and in
+    /// neither is it let go of while a statement of the opening could still
+    /// change a row ([`Self::retire_earlier`]).
     pub async fn open_host(self: &Arc<Self>, project: &str) -> Result<HostId> {
         let host = HostId(uuid::Uuid::new_v4().simple().to_string());
         {
@@ -534,29 +556,51 @@ impl Requests {
             live.hosts.insert(host.clone(), Host { project: project.to_string(), closed: None });
         }
         // The project is held from here. The statement below runs as work of its own, so that
-        // whoever asked can go away: the project stays held until the statement has settled
+        // whoever asked can go away: the project stays held until the statement is over
         // (a late one beside a newer host would withdraw that host's rows), and is let go of
-        // by whichever of the two is last, the statement or the one who asked.
+        // by whichever of the two is last, the opening's work or the one who asked.
         let handover = Arc::new(Mutex::new(Handover::default()));
         let mut asked = Asked { requests: Arc::clone(self), host: host.clone(), handover: Arc::clone(&handover), has_it: false };
         let (said, word) = tokio::sync::oneshot::channel();
         let (requests, opening, of) = (Arc::clone(self), host.clone(), project.to_string());
         tokio::spawn(async move {
-            requests.opening_gate().await;
-            let came = requests.retire_earlier(&of, &opening).await;
+            // The statement is a task of its own, so that its breaking off is seen here and
+            // not only by its silence. It is over when that task has ended, however it ended:
+            // what it had not committed is undone by its transaction's own end.
+            let statement = {
+                let (requests, opening, of) = (Arc::clone(&requests), opening.clone(), of.clone());
+                tokio::spawn(async move {
+                    requests.opening_gate().await;
+                    requests.opening_breaks("before");
+                    requests.retire_earlier(&of, &opening).await
+                })
+            };
+            let came = match statement.await {
+                Ok(came) => came,
+                Err(broke) => Err(anyhow::anyhow!("the opening of the Driver's host broke off before it was done ({broke})")),
+            };
             {
                 let mut handover = handover.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 handover.settled = true;
                 if handover.asker_gone || came.is_err() {
                     requests.live().hosts.remove(&opening);
+                    requests.left.send_modify(|moved| *moved += 1);
                 }
             }
             let _ = said.send(came);
         });
-        let came = word.await.context("the opening of the Driver's host broke off");
-        // It has its answer: the host is its own, or the statement has let go of the project.
+        let came = match word.await {
+            Ok(came) => came,
+            // The opening's work ended without a word. Nothing of it says that its statement
+            // is over, so the project stays held: unknown is not free.
+            Err(_) => {
+                asked.has_it = true;
+                bail!("the opening of the Driver's host broke off without a word; the Driver of {project} cannot be started until bot-hq is started again");
+            }
+        };
+        // It has its answer: the host is its own, or the opening's work has let go of the project.
         asked.has_it = true;
-        came?.map(|()| host)
+        came.map(|()| host)
     }
 
     /// The rows an earlier host of `project` left open: nobody can answer
@@ -565,13 +609,19 @@ impl Requests {
     /// "waiting" is no proof that nothing was answered. A row whose answer
     /// was on record and whose sending was not is left as answered, with
     /// that said.
+    ///
+    /// In one transaction, so that a statement of it that is given up
+    /// half-way changes nothing: when the work on it breaks off, the
+    /// transaction's own end undoes what was not committed, and nothing of
+    /// it can land later, beside a newer host of the project.
     async fn retire_earlier(&self, project: &str, host: &HostId) -> Result<()> {
+        let mut both = self.db.pool().begin().await.context("beginning to retire what an earlier Driver of the project left open")?;
         sqlx::query("UPDATE driver_requests SET state = 'withdrawn', answer = ?, answered_at = ? WHERE project = ? AND state = 'pending' AND host != ?")
             .bind(EARLIER_HOST)
             .bind(now())
             .bind(project)
             .bind(host.as_str())
-            .execute(self.db.pool())
+            .execute(&mut *both)
             .await
             .context("withdrawing the requests an earlier Driver of the project left open")?;
         sqlx::query("UPDATE driver_requests SET sent = ? WHERE project = ? AND sent = ? AND host != ?")
@@ -579,9 +629,11 @@ impl Requests {
             .bind(project)
             .bind(SENDING)
             .bind(host.as_str())
-            .execute(self.db.pool())
+            .execute(&mut *both)
             .await
             .context("noting the answers of an earlier Driver whose sending is not on record")?;
+        self.opening_breaks("inside");
+        both.commit().await.context("keeping what was retired of an earlier Driver of the project")?;
         Ok(())
     }
 
@@ -608,6 +660,27 @@ impl Requests {
     /// proof that what an answer chose was done.
     pub fn resolved(&self, host: &HostId, native_id: &Value) {
         self.live().settle(&key_of(host, native_id), Settled::Cleared);
+    }
+
+    /// Wait until nothing of these requests can still write, `within` at
+    /// most: no host is open, closing or being opened, and no request is on
+    /// record. `false`: not in that time. (A project is held from the
+    /// moment an opening begins until its statement is over, so this also
+    /// covers an opening whose asker went away.)
+    pub async fn at_rest(&self, within: Duration) -> bool {
+        let mut left = self.left.subscribe();
+        let until = Instant::now() + within;
+        loop {
+            {
+                let live = self.live();
+                if live.hosts.is_empty() && live.entries.is_empty() {
+                    return true;
+                }
+            }
+            if tokio::time::timeout_at(until, left.changed()).await.is_err() {
+                return false;
+            }
+        }
     }
 
     /// The whole of a request that is the user's to answer: its row, the
@@ -2059,5 +2132,116 @@ mod tests {
         assert!(w.requests.drained(&first, Duration::from_secs(2)).await);
         let next = w.requests.open_host(PROJECT).await.expect("the next host");
         assert_ne!(next, first);
+    }
+
+    /// An earlier host's row that still waits, and one whose answer was on
+    /// record while its sending was not.
+    async fn two_rows_of_an_earlier_host(w: &World) {
+        for (state, sent) in [("pending", None), ("answered_by_user", Some("sending"))] {
+            sqlx::query("INSERT INTO driver_requests (project, host, native_id, method, body, state, sent, created_at) VALUES (?, 'earlier', '1', ?, '{}', ?, ?, 'then')")
+                .bind(PROJECT)
+                .bind(COMMAND)
+                .bind(state)
+                .bind(sent)
+                .execute(w.db.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn opened(w: &World) -> Result<HostId> {
+        tokio::time::timeout(Duration::from_secs(5), w.requests.open_host(PROJECT)).await.expect("the opening never answered")
+    }
+
+
+    /// The opening's own work breaks off before its statement begins.
+    /// Whoever asked is told so, and the project is free again: nothing of
+    /// that opening can still touch the database.
+    #[tokio::test]
+    async fn an_opening_whose_work_breaks_before_its_statement_frees_the_project() {
+        let w = world(SHOWN_WITHIN).await;
+        two_rows_of_an_earlier_host(&w).await;
+        *w.requests.breaking_opening.lock().unwrap() = Some("before");
+        let why = format!("{:#}", opened(&w).await.expect_err("an opening whose work broke gave a host"));
+        assert!(why.contains("broke off"), "{why}");
+        assert_eq!(rows(&w).await.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["pending", "answered_by_user"]);
+
+        *w.requests.breaking_opening.lock().unwrap() = None;
+        let host = opened(&w).await.expect("the project stayed held by an opening whose work broke");
+        assert_eq!(rows(&w).await[0].state, "withdrawn");
+        let work = put(&w, &host, file_change(json!(1)));
+        let one = the_one_waiting(&w).await;
+        assert_eq!(w.requests.shown(one.row), Ok(()));
+        assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
+        assert_eq!(ended(work).await, Outcome::Answered { queued: true });
+    }
+
+    /// The same, when whoever asked has gone as well: neither side is left
+    /// to free the project, and it is freed all the same.
+    #[tokio::test]
+    async fn an_opening_that_is_given_up_and_whose_work_breaks_frees_the_project() {
+        let w = world(SHOWN_WITHIN).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.requests.before_opening.lock().unwrap() = Some(Arc::clone(&gate));
+        *w.requests.breaking_opening.lock().unwrap() = Some("before");
+        let requests = Arc::clone(&w.requests);
+        let given_up = tokio::spawn(async move { requests.open_host(PROJECT).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        given_up.abort();
+        let _ = given_up.await;
+        gate.add_permits(8);
+        assert!(w.requests.at_rest(Duration::from_secs(2)).await, "the opening's work is still under way");
+        *w.requests.breaking_opening.lock().unwrap() = None;
+        opened(&w).await.expect("the project stayed held by an opening nobody holds and whose work broke");
+    }
+
+    /// The opening's work breaks off in the middle of its statement. What
+    /// the statement had changed is undone, so nothing of it can land later,
+    /// beside a newer host; the project is free, and the next opening does
+    /// the whole of it.
+    #[tokio::test]
+    async fn an_opening_that_breaks_in_its_statement_changes_nothing_and_frees_the_project() {
+        let w = world(SHOWN_WITHIN).await;
+        two_rows_of_an_earlier_host(&w).await;
+        *w.requests.breaking_opening.lock().unwrap() = Some("inside");
+        assert!(opened(&w).await.is_err(), "an opening whose statement broke gave a host");
+        let left = rows(&w).await;
+        assert_eq!(left.iter().map(|r| (r.state.as_str(), r.sent.as_deref())).collect::<Vec<_>>(), [("pending", None), ("answered_by_user", Some("sending"))],
+            "a statement that broke off half-way changed something");
+
+        *w.requests.breaking_opening.lock().unwrap() = None;
+        opened(&w).await.expect("the project stayed held by an opening whose statement broke");
+        let after = rows(&w).await;
+        assert_eq!(after[0].state, "withdrawn");
+        assert!(after[1].state == "answered_by_user" && after[1].sent.as_deref().is_some_and(|sent| sent.starts_with("not known")), "{:?}", after[1]);
+    }
+
+    /// The broker is at rest when nothing of it can still write: no opening
+    /// is under way, and no request is on record.
+    #[tokio::test]
+    async fn the_broker_is_at_rest_only_when_no_opening_and_no_request_is_under_way() {
+        let w = world(SHOWN_WITHIN).await;
+        assert!(w.requests.at_rest(Duration::from_millis(50)).await);
+        // An opening that was given up, its statement still to run.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.requests.before_opening.lock().unwrap() = Some(Arc::clone(&gate));
+        let requests = Arc::clone(&w.requests);
+        let given_up = tokio::spawn(async move { requests.open_host(PROJECT).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        given_up.abort();
+        let _ = given_up.await;
+        assert!(!w.requests.at_rest(Duration::from_millis(100)).await, "an opening's statement was still to run");
+        gate.add_permits(8);
+        assert!(w.requests.at_rest(Duration::from_secs(2)).await);
+        *w.requests.before_opening.lock().unwrap() = None;
+
+        // A request on record.
+        let host = opened(&w).await.unwrap();
+        let work = put(&w, &host, file_change(json!(1)));
+        let _ = the_one_waiting(&w).await;
+        assert!(!w.requests.at_rest(Duration::from_millis(100)).await, "a request was still on record");
+        w.requests.close_host(&host, "done");
+        assert_eq!(ended(work).await, Outcome::Ended);
+        assert!(w.requests.at_rest(Duration::from_secs(2)).await);
     }
 }
