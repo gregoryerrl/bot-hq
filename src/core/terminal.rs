@@ -1009,7 +1009,9 @@ mod tests {
         });
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
-        cmd.arg("printf 'one'; sleep 0.3; printf 'two'; sleep 0.3; printf 'three'");
+        // It is quiet for a while before it ends, so that the note of its end is sent as a piece
+        // of its own: a piece that follows others in one batch takes its place from the first.
+        cmd.arg("printf 'one'; sleep 0.3; printf 'two'; sleep 0.3; printf 'three'; sleep 1");
         let term = SessionTerminal::spawn_watched("test-session", cmd, None, sink).expect("pty spawn");
 
         // A showing taken while output flows, and one at the end.
@@ -1035,6 +1037,11 @@ mod tests {
         }
         assert_eq!(whole.len() as u64, last.end, "not all of the output was sent");
         assert!(sent.len() >= 2, "the output came as one piece: nothing was sent while it flowed");
+        assert_eq!(
+            String::from_utf8_lossy(&sent.last().unwrap().bytes),
+            "\r\n[process exited]\r\n",
+            "the note of the end did not come as a piece of its own: where it begins was not tested"
+        );
         let said = String::from_utf8_lossy(&whole);
         assert!(said.starts_with("onetwothree") && said.contains("[process exited]"), "{said:?}");
 
