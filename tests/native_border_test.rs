@@ -336,3 +336,38 @@ fn the_detector_catches_what_it_must() {
         assert!(!violations(LIBRARY_FILE, beside).is_empty(), "library.rs reached: {beside}");
     }
 }
+
+/// The one fact the area shares with the policy layer without naming it:
+/// the marker in a git hook that the policy layer installed. The area may
+/// not name `crate::policy`, so `src/native/checkout.rs` writes the marker
+/// down a second time, and nothing but this keeps the two together. Hooks
+/// installed by the policy layer itself have to be the hooks the native
+/// checkout finds, and so refuses to work beside.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_native_checkout_finds_the_hooks_the_policy_layer_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data, home) = (dir.path().join("repo"), dir.path().join("data"), dir.path().join("home"));
+    for made in [&repo, &data, &home] {
+        fs::create_dir_all(made).unwrap();
+    }
+    // Git as nobody's: no global or system configuration can move the hooks elsewhere.
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap()),
+        ("HOME".into(), home.clone().into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+    ];
+    let init = std::process::Command::new("git").current_dir(&repo).args(["init", "-q"]).env_clear().envs(env.iter().cloned()).output().expect("git runs");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let report = bot_hq::policy::hooks::install_hooks(&repo, &data, Some("pilot")).unwrap();
+    let mut installed = report.installed.clone();
+    installed.sort();
+    assert!(!installed.is_empty(), "the policy layer installed no hook: {report:?}");
+
+    let found = bot_hq::native::checkout::Checkouts::with_env(env).managed_hooks(&repo).await.unwrap();
+    let mut found: Vec<String> = found.iter().map(|hook| hook.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    found.sort();
+    assert_eq!(found, installed, "the native checkout does not find the hooks the policy layer installs: the marker is written down in both, and has changed in one");
+}
