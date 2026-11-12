@@ -854,6 +854,13 @@ mod tests {
         }
     }
 
+    /// What something that was set going answered. A test waits for that a
+    /// few seconds and no longer: an owner that would wait for good (for an
+    /// icon nobody lets through) fails its test, and does not hang it.
+    async fn answer<T>(going: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), going).await.expect("it never answered").unwrap()
+    }
+
     /// Give whatever was spawned its turn, until it waits for something.
     async fn settle() {
         for _ in 0..20 {
@@ -898,7 +905,7 @@ mod tests {
         assert_eq!((w.written(), w.bar.view()), (vec![], view("off", false)));
 
         at_the_icon.add_permits(1);
-        assert_eq!(switching.await.unwrap(), Ok(view("on", true)));
+        assert_eq!(answer(switching).await, Ok(view("on", true)));
         assert_eq!((w.os.asked(), w.written(), w.os.icon()), (vec!["make 1".to_string()], vec!["1"], Some(1)));
         // Only the main window's close is a hiding.
         assert_eq!(w.close("search-3"), CloseAction::LetClose);
@@ -920,7 +927,7 @@ mod tests {
         settle().await;
         assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
         at_the_icon.add_permits(1);
-        let refused = switching.await.unwrap().expect_err("it was switched on without an icon");
+        let refused = answer(switching).await.expect_err("it was switched on without an icon");
         assert!(refused.contains("could not be made") && refused.contains("the system gave no status item") && refused.contains("Nothing was changed"), "{refused}");
         assert_eq!((w.written(), w.os.icon(), w.os.asked()), (vec![], None, vec!["make 1".to_string()]));
         assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
@@ -965,7 +972,7 @@ mod tests {
         assert!(w.hidden());
 
         at_the_show.add_permits(1);
-        assert_eq!(switching.await.unwrap(), Ok(view("off", false)));
+        assert_eq!(answer(switching).await, Ok(view("off", false)));
         assert_eq!(w.os.asked(), ["make 1", "show", "remove 1"]);
         assert_eq!((w.hidden(), w.os.icon(), w.written()), (false, None, vec!["1", "0"]));
         assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose);
@@ -1021,7 +1028,7 @@ mod tests {
         settle().await;
         assert_eq!(w.os.asked(), ["make 1"], "the second switching did not wait for the first");
         at_the_icon.add_permits(1);
-        assert_eq!((on.await.unwrap(), off.await.unwrap()), (Ok(view("on", true)), Ok(view("off", false))));
+        assert_eq!((answer(on).await, answer(off).await), (Ok(view("on", true)), Ok(view("off", false))));
         assert_eq!((w.os.asked(), w.written()), (vec!["make 1".to_string(), "show".to_string(), "remove 1".to_string()], vec!["1", "0"]));
         assert_eq!((w.os.icon(), w.close(MAIN_WINDOW), w.bar.view()), (None, CloseAction::LetClose, view("off", false)));
 
@@ -1035,7 +1042,7 @@ mod tests {
         settle().await;
         assert_eq!(w.os.asked().last().map(String::as_str), Some("show"));
         at_the_show.add_permits(1);
-        assert_eq!((off.await.unwrap(), on.await.unwrap()), (Ok(view("off", false)), Ok(view("on", true))));
+        assert_eq!((answer(off).await, answer(on).await), (Ok(view("off", false)), Ok(view("on", true))));
         assert_eq!(w.os.asked()[3..], ["make 2", "show", "remove 2", "make 3"]);
         assert_eq!((w.os.icon(), w.written(), w.close(MAIN_WINDOW)), (Some(3), vec!["1", "0", "1", "0", "1"], CloseAction::Hide));
     }
@@ -1068,7 +1075,7 @@ mod tests {
         settle().await;
         assert_eq!(w.close(MAIN_WINDOW), CloseAction::LetClose, "the window was hidden before its icon was there");
         at_the_icon.add_permits(1);
-        assert_eq!(starting.await.unwrap(), view("on", true));
+        assert_eq!(answer(starting).await, view("on", true));
         assert_eq!((w.os.asked(), w.written(), w.close(MAIN_WINDOW)), (vec!["make 1".to_string()], vec![], CloseAction::Hide));
 
         let w = World::saved(Some("1"));
@@ -1223,7 +1230,7 @@ mod tests {
         tokio::time::sleep(UPDATE_EVERY * 3).await;
         assert_eq!((w.os.asked().last().map(String::as_str), w.os.marks_for(1)), (Some("remove 1"), posted), "a line was posted for an icon that was being taken away");
         at_the_removal.add_permits(1);
-        switching.await.unwrap().unwrap();
+        answer(switching).await.unwrap();
         *w.os.at_the_removal.lock().unwrap() = None;
         tokio::time::sleep(UPDATE_EVERY * 4).await;
         assert_eq!(w.os.marks_for(1), posted, "a line was posted for an icon that is gone");
