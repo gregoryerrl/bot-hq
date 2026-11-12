@@ -8,6 +8,8 @@
 
 **Tech Stack:** Rust (tokio, sqlx-sqlite, portable_pty), the `claude` and `codex` CLIs, React + TypeScript, vitest.
 
+**After the build:** what was built is described in `ARCHITECTURE.md` (§Native tasks, §The menu bar) and placed in `CODEBASE.md` (area O). Where they and this plan differ, the plan is history and they are what the code does.
+
 **Where the design lives:** the design, its measurements and the review record are in the planning session's documents, not in this repository. Where "corrections after review" and a task disagree, the corrections win.
 
 ---
@@ -85,6 +87,7 @@ Whether project settings loaded at start still apply after the task moves into i
 - `accepted` needs the native record, not just a tag somewhere in the text. Turn-end route: the transcript row Claude Code writes for hook feedback (the user-type row beginning "Stop hook feedback:") carrying this message's tag, in THIS run's session, after the claim time. Resume route: the resumed prompt's own user row carrying the tag, same conditions. The reader follows the transcript when it is relocated (the hook's `transcript_path` first, then the search by session id) and treats a partial last line as not yet readable.
 - `uncertain`: a claim with no native record after the bounded wait (turn ended and 60 s passed, or the app restarted with the claim open, or the transcript is unreadable). bot-hq does nothing further on its own. The planner shows it as "may or may not have reached the task", with the text, and two user buttons: send again (a NEW message with a new tag) or drop.
 - Automatic re-offer happens only on affirmative non-delivery evidence: the hook arm reported that it printed nothing (socket reply never delivered), or the resume command exited with an error before starting a session and the registry shows no new process for that session.
+  - *Superseded in review, and not what was built:* the second case. A wake that ran and ended with an error proves nothing, whatever the registry shows, for the session may have taken the prompt first. As built, a wake's message goes back to the queue only when the command was never run, or when Claude Code refused the folder before anything started; otherwise its claim stands, and the session's own record or the user settles it.
 - Added tests: accepted before the transcript shows it (delayed visibility) → stays claimed, then accepted, never re-sent; crash after native acceptance and before the host recorded it → accepted on restart from the transcript; resume racing a turn-end claim → exactly one route holds the claim; partial, unreadable and relocated transcripts → uncertain, never re-sent; affirmative non-delivery → re-offered once.
 
 **C2. The Driver answers Codex's own requests explicitly and keeps the user's Codex settings (EYES-2 f2cfe67f).** Replaces the request handling and the `approvalPolicy` line in T17.

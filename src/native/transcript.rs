@@ -44,7 +44,11 @@
 //! Otherwise it is read from its start. A change made
 //! in place, without changing the length, further back than that stretch is
 //! not noticed by a look. So nothing is concluded from a receipt's absence
-//! without [`receipt_in_whole_file`], which reads the file from its start.
+//! by a reading that went on from an earlier one: whoever has to believe an
+//! absence reads anew from the file's start. The watcher does, a bounded
+//! part at a look (`watch.rs`). [`receipt_in_whole_file`] does it in one go,
+//! for a caller that can read a whole file at once; nothing but this file's
+//! tests calls it at present.
 //!
 //! The row shapes are those recorded from Claude Code 2.1.322.
 

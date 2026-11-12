@@ -1,4 +1,7 @@
-//! Follow-ups: messages for a running task, each delivered once.
+//! Follow-ups: messages for a running task. Each is claimed durably before
+//! it leaves, and is never sent a second time on a guess. Whether it arrived
+//! is not decided here: Claude Code's own record of the session says, and
+//! when that cannot be told the user decides.
 //!
 //! A follow-up waits here until one of two routes can carry it: the task's
 //! turn-end hook, or a wake of a session that has no process. Whichever route
@@ -15,11 +18,15 @@
 //!                                        by the user ("send again")
 //! ```
 //!
-//! **Only one thing sends a claimed message back to the queue:** the hook's
-//! own report that it never began to write it, and only once per message. A
-//! reply that could not be written, a report that never came, a report of
-//! `printed` or `unknown`: none of these proves the task did not get it, so
-//! the claim stands and the transcript, or the user, settles it.
+//! **Only proof that nothing left sends a claimed message back to the
+//! queue, and only once per message** ([`FollowUps::not_delivered`]). For a
+//! turn's end that is the hook's own report that it never began to write
+//! it. For a wake it is the runner's word that the command was never run,
+//! or that Claude Code refused the folder before anything started. A reply
+//! that could not be written, a report that never came, a report of
+//! `printed` or `unknown`, a wake that ran and ended with an error: none of
+//! these proves the task did not get it, so the claim stands and the
+//! transcript, or the user, settles it.
 //!
 //! **A late word about an earlier offer changes nothing.** Each claim has a
 //! number, and "not delivered" and "uncertain" act only on the offer they

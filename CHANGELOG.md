@@ -18,20 +18,22 @@ Claude Code background session for an agreed task, with the task's brief and
 your own local Claude Code settings for the project. The planner shows what
 each session was last seen doing (working, idle, waiting for you, asleep,
 gone, not known) and when, the end of what it last said, and what it asks. A
-message to a running task is delivered once, at the end of the session's
-turn or by waking a session that sleeps. You can put a task on hold, have a
-message delivered now (that stops the session first, and asks before it
-does), send again or drop a message that was never seen to arrive, stop a
-session, and remove one; work that was not pushed is thrown away only on a
-second, explicit asking, under Claude Code's own words. A task's page shows
-its session's own terminal (`claude attach`), its messages, its file, and
-everything that was asked of it with its outcome. Every answer is shown as
-it came; an outcome that is not known is said to be not known, and nothing
-is repeated on a guess. What you ask of a session is asked of that session,
-and of no later one. The classic sessions are unchanged: no existing hook,
-policy or session behaviour changes, and the planner keeps a database of its
-own, so an earlier build still starts on the same data. Not on Windows yet.
-The project Driver is not in this slice.
+message to a running task is handed to its session at the end of the
+session's turn, or by waking a session that sleeps, and is never sent a
+second time on a guess: whether it arrived is read from Claude Code's own
+record, and when that cannot be told, you decide. You can put a task on
+hold, have a message delivered now (that stops the session first, and asks
+before it does), send again or drop a message that was never seen to arrive,
+stop a session, and remove one; work that was not pushed is thrown away only
+on a second, explicit asking, under Claude Code's own words. A task's page
+shows its session's own terminal (`claude attach`), its messages, its file,
+and everything that was asked of it with its outcome. Every answer is shown
+as it came; an outcome that is not known is said to be not known, and
+nothing is repeated on a guess. What you ask of a session is asked of that
+session, and of no later one. The classic sessions are unchanged: no
+existing hook, policy or session behaviour changes, and the planner keeps a
+database of its own, so an earlier build still starts on the same data. Not
+on Windows yet. The project Driver is not in this slice.
 
 **Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
 at the foot of the Projects screen keeps bot-hq running, with an icon in the

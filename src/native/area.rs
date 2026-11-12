@@ -27,8 +27,11 @@
 //! is seen to have ended); the hook's server; the views, whose clients are
 //! seen out and written down; and only then the database. Each waits for
 //! its own work that is under way, within the one deadline. The first that
-//! has not ended in time stops the ending there, and the database stays
-//! open: something may still read it or write to it.
+//! has not ended in time stops the ending there, before the database is
+//! closed: something may still read it or write to it. (That is this file's
+//! part. Whoever set the deadline can run out of time during the close
+//! itself, so an ending it calls incomplete is no proof that the database
+//! is open: see [`crate::native::handle::Ended`].)
 //!
 //! Who may call in, and when, is not this file's business: see
 //! [`crate::native::handle`].

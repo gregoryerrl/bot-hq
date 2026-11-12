@@ -2735,8 +2735,9 @@ tables and the `driver` actor are there for it.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
   (schema 1). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file stamped by another build is refused
-  as it is, and the area is unavailable in that run of the app. Tables:
+  the area boots on the same data. A file at a schema version this build
+  does not read is refused as it is, and the area is unavailable in that run
+  of the app (another build that reads the same version opens it). Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
   slice 2 `driver_turns` and `driver_requests`. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
@@ -2752,10 +2753,17 @@ tables and the `driver` actor are there for it.
   app left is put right, then the hook's server listens, then the worker that
   passes changes on, then the watcher looks. `Ends::end` ends in the reverse
   order (watcher, that worker, hook server, views, database), each within the
-  one deadline; a part that has not ended in time stops the ending there and
-  the database stays open. The app sees the area out at every way out:
+  one deadline. A part that has not ended in time stops the ending there,
+  before the database is closed, and the ending is `Ended::Incomplete`,
+  never clean. `Incomplete` is no proof that the database is still open: the
+  time can also run out while it is being closed. What an ending had to
+  leave is still the owner's: it waits, on nobody's time, for whatever was
+  under way, and asks the area to end once more when nobody is in it, for as
+  long as the runtime lives. The app sees the area out at every way out:
   `RunEvent::Exit` (`see_out_at_exit`) and both signal handlers
-  (`see_out_on_signal`), within `EXIT_BUDGET` (6 s). **Unix only for now:**
+  (`see_out_on_signal`). Each gives the ending `EXIT_BUDGET` (6 s) and waits
+  250 ms more for its word; then the process goes, with whatever is left.
+  **Unix only for now:**
   elsewhere `bring_up` says the area is unavailable (the hook reaches the app
   over a Unix socket), and the planner's screens say so.
 - **A project is enabled into a checkout of its own** (`checkout.rs`,
@@ -2836,9 +2844,13 @@ tables and the `driver` actor are there for it.
     task first. A removal that Claude Code refuses because work would be lost
     is shown in Claude Code's own words, and `--discard-unpushed` is passed
     only on a second, explicit asking, with the token those words name.
-  - **A request is asked of one run.** Every request about a session names
-    the run it was asked of (`of`); the runner compares it once it has the
-    task to itself and does nothing for another run (`run_changed`).
+  - **A request can be bound to the run it was asked of** (`of`). What the
+    window asks about a session carries the run that was on the screen: the
+    opening of a terminal always, and a message, a stop, a "deliver now", a
+    removal and a giving up whenever the screen showed one. The runner
+    compares it once it has the task to itself, and does nothing for another
+    run (`run_changed`). A request that names no run is for the run the task
+    has then.
 - **Launch settings and the turn-end hook.** A task is started with a settings
   file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
   their checkout, whole, plus one `Stop` hook after any of their own. Nothing
@@ -2848,16 +2860,27 @@ tables and the `driver` actor are there for it.
   end it asks the app over the Unix socket (`HookServer`) whether a follow-up
   waits. If one does, it prints the `Stop` hook's "do not stop" answer with
   the follow-up as the reason, and the session carries on in the same
-  process. Every failure prints nothing and exits 0. It reports back
-  `printed`, `not_printed` (only when it never began to write) or `unknown`.
+  process. A failure before it writes (no app, no socket, a refusal, a slow
+  or unreadable answer) prints nothing; a failure while it writes may have
+  printed part or all of the answer. The exit code is always 0. It reports
+  back `printed`, `not_printed` (only when it never began to write) or
+  `unknown` (a write was tried and failed).
   Limits: the app answers within `TURN_END_WAIT` (20 s), the hook waits
   `ANSWER_WAIT` (25 s), Claude Code's own limit for it is 30 s.
-- **A follow-up is delivered once** (`followups.rs`): `queued → claimed →
-  accepted | uncertain`, or `cancelled` by the user. Two routes carry one: a
-  turn's end through the hook, or a wake of a session that has no process.
-  Whichever takes it claims it first, in one statement, before anything
-  leaves. Only the hook's own "not printed" sends a message back to the
-  queue, once (`MAX_OFFERS`). Messages go out in the order they were written.
+- **A follow-up is never sent a second time on a guess** (`followups.rs`):
+  `queued → claimed → accepted | uncertain`, or `cancelled` by the user. Two
+  routes carry one: a turn's end through the hook, or a wake of a session
+  that has no process. Whichever takes it claims it first, durably, in one
+  statement, before anything leaves, and neither route offers a claimed
+  message again. A claim goes back to the queue only on proof that nothing
+  left, and only once per message (`MAX_OFFERS`): the hook's own "not
+  printed", a wake whose command was never run, or one that Claude Code
+  refused before anything started (`NotTrusted`). This is a promise about
+  what bot-hq sends, not about what arrives. Whether a message arrived is
+  read from Claude Code's record (below); when that cannot be told, the
+  message is `uncertain` and the user decides. Among the messages that still
+  wait, the oldest goes first, and one that is sent again waits in the place
+  of the one it replaces (`in_place_of`); a message that has left has left.
   Nothing is claimed while the task is on hold, while its session is open in
   a task's terminal, or while a wake, a stop, a removal or a "deliver now" of
   the session is under way or unsettled. "Deliver now" (the user's) stops the
@@ -2868,22 +2891,29 @@ tables and the `driver` actor are there for it.
 - **A receipt comes from Claude Code's own transcript** (`transcript.rs`, read
   and never written): a `user` row of the run's own session, in its main
   line, dated at or after the claim, in the shape Claude Code gives a `Stop`
-  hook's reason or a wake's prompt. The words alone are no receipt. A
-  message's absence is believed only after the file has been read once more
-  from its start (`receipt_in_whole_file`).
+  hook's reason or a wake's prompt. The words alone are no receipt. The
+  record is read on from where the last look stopped (`Follow`). That is
+  evidence and not proof, so a message's absence is never concluded from
+  such a reading alone: see the watcher.
 - **The watcher** (`watch.rs`) observes and never decides: a look every 3 s
   while something is going on and every 15 s when all is quiet (`Pace`), at
   the list and at each session's record. It writes down what changed
   (`runs.sight`, what the session waits for, where it works, what it last
   said, what it asks), accepts a message whose receipt it finds, and calls
-  one uncertain only late: the turn that could have carried it is over, a
-  minute has passed, and a whole re-reading did not show it. It asks the
-  runner to send a waiting message on or to look again for a start's
-  session; the runner decides by its own rules. A session listed under a
-  run's name with another id is written to `copies` and left alone. Its
-  health (`Watcher::health`: when the last look ended, whether it could read
-  the list, why it failed) is what `native_health` and the menu bar's line
-  show.
+  one `uncertain` only late. Three things have to hold: the turn that could
+  have carried it is over, as seen at a later look than the one that first
+  found it gone; a minute has passed since (`Pace::doubt`); and the record,
+  read anew from its start after that (`Record::begin_anew`, a bounded part
+  at a look), did not show it. Two deliberate limits: a message that was
+  already gone when this watcher first looked needs no newly seen turn's
+  end, and a record that cannot be found or read for the whole minute makes
+  the message uncertain without that reading. Nothing is sent again from
+  here. It asks the runner to send a waiting message on or to look again for
+  a start's session; the runner decides by its own rules. A session listed
+  under a run's name with another id is written to `copies` and left alone.
+  Its health (`Watcher::health`: when the last look ended, whether it could
+  read the list, why it failed) is what `native_health` and the menu bar's
+  line show.
 - **A task's terminal** (`view.rs`) is `claude attach <short id>` in one of
   the app's terminals, under the key `native:run:<run>`
   (`TerminalRegistry::ensure_command`: no session's shell can have that key,
