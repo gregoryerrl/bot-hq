@@ -8,6 +8,7 @@ import { PluginManager } from "./app/PluginManager";
 import { PluginPanel } from "./app/PluginPanel";
 import { ProjectPlanner } from "./app/ProjectPlanner";
 import { Projects } from "./app/Projects";
+import { TaskPage } from "./app/TaskPage";
 
 /** The route table: the shell, and the screen each path under it leads to. */
 export const routes: RouteObject[] = [
@@ -25,6 +26,7 @@ export const routes: RouteObject[] = [
       // tasks, one task.
       { path: "projects", element: <Projects /> },
       { path: "projects/:project", element: <ProjectPlanner /> },
+      { path: "projects/:project/tasks/:task", element: <TaskPage /> },
     ],
   },
 ];

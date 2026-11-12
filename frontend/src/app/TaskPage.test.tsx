@@ -1,0 +1,755 @@
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { TaskPage } from "./TaskPage";
+import type {
+  MessageView,
+  NativeHealthView,
+  OpView,
+  RunDetail,
+  RunView,
+  TaskPageView,
+  TaskView,
+  UnsettledView,
+  ViewOpenView,
+} from "../lib/bindings";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+// The pane itself has its own tests. Here it stands in as what the page gives
+// it: it asks for its opening once, as the real one does, and shows nothing.
+vi.mock("../components/TerminalPane", async () => {
+  const { useEffect } = await import("react");
+  return {
+    TerminalPane: ({ open, label }: { open: () => Promise<unknown>; label: string }) => {
+      useEffect(() => {
+        open().catch(() => {});
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
+      return <div data-testid="terminal-pane" aria-label={label} />;
+    },
+  };
+});
+const mockInvoke = vi.mocked(invoke);
+
+const ready: NativeHealthView = {
+  standing: "ready",
+  note: null,
+  watcher: { looked_at: "2026-11-12T01:00:00Z", list_readable: true, trouble: null },
+  library_push: null,
+  late_end: null,
+};
+
+function run(over: Partial<RunView> = {}): RunView {
+  return {
+    id: 1,
+    name: "bothq-pilot-1-a1b2",
+    session: "2db186c2-0000-4000-8000-000000000001",
+    short: "2db186c2",
+    sight: "working",
+    waiting_for: null,
+    last_seen_at: "2026-11-12T01:00:00Z",
+    attached: false,
+    last_line: "Reading the README.",
+    asking: null,
+    started_at: "2026-11-12T00:00:00Z",
+    ended_at: null,
+    worktree_path: "/c/.claude/worktrees/tidy",
+    branch: "tidy",
+    base_commit: null,
+    waiting: 0,
+    waits_because: null,
+    on_their_way: 0,
+    uncertain: 0,
+    copies: 0,
+    ...over,
+  };
+}
+
+function task(over: Partial<TaskView> = {}): TaskView {
+  return {
+    id: 10,
+    number: 1,
+    title: "Tidy the README",
+    file_path: "tasks/0001-tidy-the-readme.md",
+    status: "running",
+    status_by: "user",
+    status_at: "2026-11-12T00:00:00Z",
+    hold: false,
+    problem: null,
+    undecided: 0,
+    unsettled: [],
+    run: run(),
+    ...over,
+  };
+}
+
+function message(over: Partial<MessageView> = {}): MessageView {
+  return {
+    tag: "bhq-fu-aaaa",
+    text: "Also update the README.",
+    from: "user",
+    state: "queued",
+    route: null,
+    offers: 0,
+    created_at: "2026-11-12T00:40:00Z",
+    claimed_at: null,
+    accepted_at: null,
+    sent_again: false,
+    ...over,
+  };
+}
+
+const unsettled = (kind: string, state: string, of: number | null = 1): UnsettledView => ({
+  op: 5,
+  kind,
+  state,
+  run: of,
+  started_at: "2026-11-12T00:30:00Z",
+});
+
+/** A task's page: the task, its runs (the task's own run first, when it has one), and its file. */
+function page(
+  t: TaskView,
+  over: { runs?: RunDetail[]; ops?: OpView[]; file?: TaskPageView["file"]; file_problem?: string | null } = {},
+): TaskPageView {
+  return {
+    detail: {
+      project: "pilot",
+      task: t,
+      runs: over.runs ?? (t.run ? [{ run: t.run, messages: [], copies: [] }] : []),
+      ops: over.ops ?? [],
+    },
+    file:
+      over.file === undefined
+        ? { path: t.file_path, source: "https://example.com/issue/7", brief: "Make the README **shorter**.", decisions: "", log: "- started" }
+        : over.file,
+    file_problem: over.file_problem ?? null,
+  };
+}
+
+/** What each command answers with; a function is called with the command's arguments. */
+function answers(table: Record<string, unknown>) {
+  mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === "native_health" && !("native_health" in table)) return ready;
+    if (!(cmd in table)) throw { kind: "Internal", message: `no answer for ${cmd}` };
+    const answer = table[cmd];
+    return typeof answer === "function" ? (answer as (a: unknown) => unknown)(args) : answer;
+  });
+}
+const asked = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd).map(([, args]) => args);
+
+/** An answer the test gives when it chooses to. */
+function held<T>() {
+  let give!: (value: T) => void;
+  let refuse!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    give = res;
+    refuse = rej;
+  });
+  return { promise, give, refuse };
+}
+
+/** What the page's place in the history carries. */
+function Carried() {
+  return <div data-testid="carried">{JSON.stringify(useLocation().state)}</div>;
+}
+
+let qc: QueryClient;
+function renderPage(state?: unknown) {
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[{ pathname: "/projects/pilot/tasks/10", state }]}>
+        <Routes>
+          <Route
+            path="projects/:project/tasks/:task"
+            element={
+              <>
+                <TaskPage />
+                <Carried />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+/** Read the task again, as a change said by the backend would. */
+const readAgain = () => qc.invalidateQueries({ queryKey: ["native_task_detail"] });
+
+const opened = (over: Partial<Extract<ViewOpenView, { outcome: "opened" }>> = {}): ViewOpenView => ({
+  outcome: "opened",
+  key: "native:run:1",
+  run: 1,
+  view: 3,
+  snapshot_b64: "",
+  end: 0,
+  terminal: 4,
+  cols: 120,
+  rows: 30,
+  wakes: false,
+  ...over,
+});
+
+const report = (state: string, code: string, text: string, of: number | null = 1) => ({ op: 9, run: of, state, code, text });
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+});
+
+describe("TaskPage — the task", () => {
+  it("shows the task's file as it is now, and what its session was last seen doing", async () => {
+    answers({ native_task_detail: page(task({ run: run({ sight: "waiting", waiting_for: "permission prompt" }) })) });
+    renderPage();
+    expect(await screen.findByRole("heading", { name: /#1 Tidy the README/ })).toBeTruthy();
+    expect(screen.getByText("In progress")).toBeTruthy();
+    expect(screen.getByText("Waiting for you")).toBeTruthy();
+    expect(screen.getByText("Reading the README.")).toBeTruthy();
+    // The file: where it comes from, its brief (as markdown), its log.
+    expect(screen.getByText("From: https://example.com/issue/7")).toBeTruthy();
+    expect(screen.getByText("shorter").tagName).toBe("STRONG");
+    expect(screen.getByText("started")).toBeTruthy();
+    expect(screen.getByText("None is noted.")).toBeTruthy();
+    expect(asked("native_task_detail")).toEqual([{ task: 10 }]);
+  });
+
+  it("says what is wrong with the task's file in the file's place, and still shows the rest", async () => {
+    answers({
+      native_task_detail: page(task({ problem: "tasks/0001-tidy-the-readme.md is not a task file" }), {
+        file: null,
+        file_problem: "tasks/0001-tidy-the-readme.md is not a task file: it has no front matter. Look at the project's task files again",
+      }),
+    });
+    renderPage();
+    expect(await screen.findByText(/it has no front matter/)).toBeTruthy();
+    expect(screen.queryByText("Brief")).toBeNull();
+    expect(screen.getByText("Working")).toBeTruthy();
+  });
+
+  it("says so, and offers to try again, when the task cannot be read", async () => {
+    let fail = true;
+    answers({ native_task_detail: () => (fail ? Promise.reject({ kind: "Internal", message: "database is locked" }) : page(task())) });
+    renderPage();
+    expect(await screen.findByText("The task could not be read")).toBeTruthy();
+    expect(screen.getByText("database is locked")).toBeTruthy();
+    expect(asked("native_task_detail")).toHaveLength(1);
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", { name: /#1 Tidy the README/ })).toBeTruthy();
+  });
+
+  // A status is somebody's word: one said by mistake is taken back without touching the session.
+  it("lets a task that was marked done be reopened while its session remains", async () => {
+    answers({
+      native_task_detail: page(task({ status: "done" })),
+      native_task_set_status: { status: "agreed", log: { written: true, account: "wrote tasks/0001.md", why_not: null, warning: null } },
+    });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to an idea", "Agree", "Drop"]);
+    fireEvent.click(within(status).getByRole("button", { name: "Agree" }));
+    await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "agreed" }]));
+    expect(await screen.findByText("The task is agreed now")).toBeTruthy();
+    // Nothing of the session was asked for.
+    expect(mockInvoke.mock.calls.map(([c]) => c).filter((c) => /stop|remove|hold/.test(c))).toEqual([]);
+  });
+
+  it("starts a task that has no session, and shows what the start answered", async () => {
+    answers({
+      native_task_detail: page(task({ status: "agreed", run: null })),
+      native_task_start: { report: report("failed", "checkout_in_use", "task 2 is still in the project's checkout itself", null), log: null, left_over: null },
+    });
+    renderPage();
+    expect(await screen.findByText("The task has no session that is not over.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start its session" }));
+    expect(await screen.findByText("Start: not done")).toBeTruthy();
+    expect(screen.getByText("checkout_in_use")).toBeTruthy();
+    expect(asked("native_task_start")).toEqual([{ task: 10 }]);
+  });
+});
+
+describe("TaskPage — messages", () => {
+  it("sends the session a message, empties the box, and says that it is saved", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_follow_up: { tag: "bhq-fu-bbbb", report: report("nothing", "session_alive", "it goes at the session's next turn end") },
+    });
+    renderPage();
+    const box = (await screen.findByLabelText("A message for the session")) as HTMLTextAreaElement;
+    const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(box, { target: { value: "Also update the README." } });
+    fireEvent.click(send);
+    await waitFor(() => expect(asked("native_task_follow_up")).toEqual([{ task: 10, text: "Also update the README." }]));
+    expect(await screen.findByText("The message is saved (bhq-fu-bbbb)")).toBeTruthy();
+    await waitFor(() => expect(box.value).toBe(""));
+  });
+
+  it("keeps the words in the box when the message could not be asked for", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_follow_up: () => Promise.reject({ kind: "Internal", message: "task 10 has no session to send a follow-up to" }),
+    });
+    renderPage();
+    const box = (await screen.findByLabelText("A message for the session")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "Also update the README." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Message: it could not be asked")).toBeTruthy();
+    expect(box.value).toBe("Also update the README.");
+  });
+
+  // A message is for a session: the runner takes none for a run that has none yet.
+  it("offers no message box to a task whose run has no session", async () => {
+    answers({ native_task_detail: page(task({ run: run({ session: null, short: null, sight: "unknown" }) })) });
+    renderPage();
+    expect(await screen.findByText("A message is for a session: this task has none to send it to.")).toBeTruthy();
+    expect(screen.queryByLabelText("A message for the session")).toBeNull();
+  });
+
+  it("lists a session's messages in the order they stand in line, each with where it stands", async () => {
+    const t = task({ run: run({ waiting: 1, uncertain: 1 }), undecided: 1 });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          {
+            run: t.run as RunView,
+            messages: [
+              message({ tag: "m1", text: "First.", state: "accepted" }),
+              message({ tag: "m2", text: "Second.", state: "uncertain", sent_again: true }),
+              message({ tag: "m3", text: "Third.", state: "queued", from: "driver" }),
+            ],
+            copies: [],
+          },
+        ],
+      }),
+    });
+    renderPage();
+    await screen.findByTestId("message-m1");
+    expect(screen.getAllByTestId(/^message-/).map((m) => m.getAttribute("data-testid"))).toEqual(["message-m1", "message-m2", "message-m3"]);
+    expect(within(screen.getByTestId("message-m1")).getByText("Arrived")).toBeTruthy();
+    expect(within(screen.getByTestId("message-m1")).queryAllByRole("button")).toEqual([]);
+    const second = screen.getByTestId("message-m2");
+    expect(within(second).getByText("Never seen to arrive")).toBeTruthy();
+    expect(within(second).getByText(/sent again/)).toBeTruthy();
+    expect(within(second).getAllByRole("button").map((b) => b.textContent)).toEqual(["Send again…", "Drop…"]);
+    const third = screen.getByTestId("message-m3");
+    expect(within(third).getByText("Waits")).toBeTruthy();
+    expect(within(third).getByText(/The Driver/)).toBeTruthy();
+    expect(within(third).getAllByRole("button").map((b) => b.textContent)).toEqual(["Drop…"]);
+  });
+
+  it("asks before it sends a message again, and says that the session may be told twice", async () => {
+    const t = task({ run: run({ uncertain: 1 }), undecided: 1 });
+    answers({
+      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m2", state: "uncertain" })], copies: [] }] }),
+      native_follow_up_send_again: { outcome: "queued", tag: "bhq-fu-cccc", report: report("nothing", "session_alive", "it goes at the next turn end") },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Send again…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/the session may then be told the same thing twice/)).toBeTruthy();
+    expect(within(dialog).getByText("Also update the README.")).toBeTruthy();
+    expect(asked("native_follow_up_send_again")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(asked("native_follow_up_send_again")).toEqual([{ tag: "m2" }]));
+    expect(await screen.findByText("Sent again: it waits as bhq-fu-cccc, in the old message's place")).toBeTruthy();
+    // The saved message's own warning stays on the page after the dialog.
+    expect(screen.getByText(/A wake that carried the old message and was given up can still arrive/)).toBeTruthy();
+  });
+
+  // Finding e1a8eeef, the visible half: a message of a run that is over is
+  // still the user's to decide, and nobody sends it on for that run.
+  it("shows an earlier session's messages, and hands a message's text back when its run is over", async () => {
+    const t = task({ undecided: 1 });
+    const over = run({ id: 7, name: "bothq-pilot-1-0000", ended_at: "2026-11-11T20:00:00Z" });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          { run: t.run as RunView, messages: [], copies: [] },
+          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" })], copies: [] },
+        ],
+      }),
+      native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." },
+    });
+    renderPage();
+    const old = await screen.findByTestId("message-old");
+    expect(screen.getByText(/An earlier session/)).toBeTruthy();
+    expect(within(old).getByText(/its run is over/)).toBeTruthy();
+    fireEvent.click(within(old).getByRole("button", { name: "Send again…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Send again" }));
+    expect(await screen.findByText("Not sent again: the run it was for is over")).toBeTruthy();
+    // Its text is in the box, for a new message to the session the task has now. Nothing was sent.
+    await waitFor(() => expect((screen.getByLabelText("A message for the session") as HTMLTextAreaElement).value).toBe("Use tabs."));
+    expect(asked("native_task_follow_up")).toEqual([]);
+  });
+
+  it("offers the text of a message that never left for a new one, and asks nothing of the backend for it", async () => {
+    const t = task();
+    const over = run({ id: 7, name: "bothq-pilot-1-0000", ended_at: "2026-11-11T20:00:00Z" });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          { run: t.run as RunView, messages: [], copies: [] },
+          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "queued" })], copies: [] },
+        ],
+      }),
+    });
+    renderPage();
+    const old = await screen.findByTestId("message-old");
+    expect(within(old).getByText("Never left")).toBeTruthy();
+    const before = mockInvoke.mock.calls.length;
+    fireEvent.click(within(old).getByRole("button", { name: "Use its text for a new message" }));
+    expect((screen.getByLabelText("A message for the session") as HTMLTextAreaElement).value).toBe("Use tabs.");
+    expect(mockInvoke.mock.calls.length).toBe(before);
+  });
+
+  it("drops a message only after it was asked", async () => {
+    const t = task({ run: run({ waiting: 1 }) });
+    answers({
+      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m3" })], copies: [] }] }),
+      native_follow_up_cancel: true,
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Drop…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(asked("native_follow_up_cancel")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(asked("native_follow_up_cancel")).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Drop…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Drop it" }));
+    await waitFor(() => expect(asked("native_follow_up_cancel")).toEqual([{ tag: "m3" }]));
+    expect(await screen.findByText("The message was dropped")).toBeTruthy();
+  });
+});
+
+describe("TaskPage — the session's terminal", () => {
+  it("opens the terminal only on a click, and says before that opening it wakes a session that sleeps", async () => {
+    answers({ native_task_detail: page(task({ run: run({ sight: "no_process" }) })), native_task_view_open: opened({ wakes: true }) });
+    renderPage();
+    expect(await screen.findByText("The session is asleep: opening its terminal wakes it.")).toBeTruthy();
+    expect(screen.queryByTestId("terminal-pane")).toBeNull();
+    expect(asked("native_task_view_open")).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10 }]));
+    expect(await screen.findByText("Opening it woke the session.")).toBeTruthy();
+    expect(screen.getByText(/Leaving this page does not close it/)).toBeTruthy();
+  });
+
+  it("opens the terminal for a click that was carried from the project's list, and only once", async () => {
+    answers({ native_task_detail: page(task()), native_task_view_open: opened() });
+    renderPage({ terminal: true });
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toHaveLength(1));
+    // What carried the click is used up: coming back to this place in the history (Back, a
+    // reload) finds nothing to open a terminal for.
+    await waitFor(() => expect(screen.getByTestId("carried").textContent).toBe("null"));
+    await readAgain();
+    await waitFor(() => expect(asked("native_task_detail").length).toBeGreaterThanOrEqual(2));
+    expect(asked("native_task_view_open")).toHaveLength(1);
+  });
+
+  it("opens no terminal for a page that was entered without that click", async () => {
+    answers({ native_task_detail: page(task()), native_task_view_open: opened() });
+    renderPage({ something: "else" });
+    expect(await screen.findByRole("button", { name: "Open its terminal" })).toBeTruthy();
+    expect(asked("native_task_view_open")).toEqual([]);
+    expect(screen.getByTestId("carried").textContent).toBe('{"something":"else"}');
+  });
+
+  it("shows the runner's refusal, and no terminal, when the opening is refused", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_view_open: { outcome: "refused", report: report("nothing", "operation_unsettled", "a stop of the session is not settled. Its terminal is not opened meanwhile") },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText("operation_unsettled")).toBeTruthy();
+    expect(screen.getByText(/Its terminal is not opened meanwhile/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+    expect(screen.getByRole("button", { name: "Open its terminal" })).toBeTruthy();
+  });
+
+  it("says that a terminal which is open in a view is shown again, and how it is closed", async () => {
+    answers({ native_task_detail: page(task({ run: run({ attached: true }) })), native_task_view_open: opened() });
+    renderPage();
+    expect(await screen.findByRole("button", { name: "Show its terminal" })).toBeTruthy();
+    expect(screen.getByText("Its terminal is open in a view: it is shown again, and closed from there.")).toBeTruthy();
+  });
+
+  // Advisory b36dd193. Whether the view this page opened has ended is told
+  // from a reading that was ASKED FOR after the opening had answered. One
+  // that was asked for before it, and comes back late, says nothing.
+  it("says that its terminal has ended only from a reading that was asked for after the opening answered", async () => {
+    const opening = held<ViewOpenView>();
+    const late = held<TaskPageView>();
+    let reads = 0;
+    answers({
+      native_task_detail: () => {
+        reads += 1;
+        if (reads === 1) return page(task());
+        if (reads === 2) return late.promise;
+        return page(task({ run: run({ attached: false }) }));
+      },
+      native_task_view_open: () => opening.promise,
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toHaveLength(1));
+    // While the opening is on its way the page says so, and has nothing to close yet.
+    expect(await screen.findByText("Opening…")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Close terminal" }) as HTMLButtonElement).disabled).toBe(true);
+    // A reading is asked for while the opening is on its way...
+    void readAgain();
+    await waitFor(() => expect(reads).toBe(2));
+    // ...the opening answers...
+    opening.give(opened());
+    await waitFor(() => expect((screen.getByRole("button", { name: "Close terminal" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText("Opening…")).toBeNull();
+    // ...and the reading comes back afterwards, showing no open view: it is from before the opening.
+    late.give(page(task({ run: run({ attached: false }) })));
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    expect(screen.queryByText(/This terminal's client has ended/)).toBeNull();
+
+    // A reading asked for now shows the same thing, and it counts: the client ended at once.
+    await readAgain();
+    expect(await screen.findByText(/This terminal's client has ended; what you see is its last screen/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open it again" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+  });
+
+  it("does not say that its terminal has ended while a later reading shows it open", async () => {
+    let attached = false;
+    answers({
+      native_task_detail: () => page(task({ run: run({ attached }) })),
+      native_task_view_open: () => {
+        attached = true;
+        return opened();
+      },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    await waitFor(() => expect(asked("native_task_view_open")).toHaveLength(1));
+    await readAgain();
+    await waitFor(() => expect(screen.getAllByText("terminal open").length).toBeGreaterThan(0));
+    expect(screen.queryByText(/This terminal's client has ended/)).toBeNull();
+  });
+
+  it("closes the terminal when asked, saying that it takes a moment", async () => {
+    const closing = held<boolean>();
+    answers({ native_task_detail: page(task()), native_task_view_open: opened({ view: 3 }), native_task_view_close: () => closing.promise });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    const close = await screen.findByRole("button", { name: "Close terminal" });
+    await waitFor(() => expect((close as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(close);
+    expect(await screen.findByRole("button", { name: "Closing… (this can take a few seconds)" })).toBeTruthy();
+    expect(asked("native_task_view_close")).toEqual([{ task: 10, view: 3 }]);
+    closing.give(true);
+    expect(await screen.findByText("The terminal was closed")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+  });
+
+  it("keeps the terminal when it could not be closed, and says why", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_view_open: opened(),
+      native_task_view_close: () => Promise.reject({ kind: "Internal", message: "its client has not ended; the same close can be asked for again" }),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    const close = await screen.findByRole("button", { name: "Close terminal" });
+    await waitFor(() => expect((close as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(close);
+    expect(await screen.findByText("Close the terminal: it could not be asked")).toBeTruthy();
+    expect(screen.getByText(/its client has not ended/)).toBeTruthy();
+    expect(screen.getByTestId("terminal-pane")).toBeTruthy();
+  });
+});
+
+describe("TaskPage — stopping, removing, giving up", () => {
+  const refusal =
+    "kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+
+  it("asks before it stops a session or delivers now", async () => {
+    answers({
+      native_task_detail: page(task({ run: run({ waiting: 1 }) })),
+      native_task_stop: report("succeeded", "stopped", "session 2db186c2 was stopped. The task is on hold."),
+      native_task_deliver_now: report("failed", "still_running", "session 2db186c2 was told to stop and still shows a process"),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Deliver now" }));
+    const first = await screen.findByRole("dialog");
+    expect(within(first).getByText(/This stops the session in the middle of what it is doing/)).toBeTruthy();
+    expect(asked("native_task_deliver_now")).toEqual([]);
+    fireEvent.click(within(first).getByRole("button", { name: "Deliver now" }));
+    expect(await screen.findByText("Deliver now: not done")).toBeTruthy();
+    expect(asked("native_task_deliver_now")).toEqual([{ task: 10 }]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    const second = await screen.findByRole("dialog");
+    expect(asked("native_task_stop")).toEqual([]);
+    fireEvent.click(within(second).getByRole("button", { name: "Stop" }));
+    expect(await screen.findByText("Stop: done")).toBeTruthy();
+    expect(asked("native_task_stop")).toEqual([{ task: 10 }]);
+  });
+
+  it("asks before it removes a session, without the word that throws work away, and passes Claude Code's refusal on whole", async () => {
+    answers({ native_task_detail: page(task()), native_task_remove: report("failed", "refused_by_claude", refusal) });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Work that was not pushed is not thrown away by this/)).toBeTruthy();
+    expect(asked("native_task_remove")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(asked("native_task_remove")).toEqual([{ task: 10, discard: null }]));
+    const outcome = await screen.findByTestId("planner-outcome");
+    expect(within(outcome).getByText("Remove: not done")).toBeTruthy();
+    expect(within(outcome).getByText("refused_by_claude")).toBeTruthy();
+    // Its own words, with their line breaks.
+    expect(outcome.textContent).toContain("1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.");
+    expect(within(outcome).getByRole("button", { name: "Remove it and throw that work away…" })).toBeTruthy();
+  });
+
+  it("throws work away only on a second, explicit asking, with the word Claude Code printed", async () => {
+    let removals = 0;
+    answers({
+      native_task_detail: page(task()),
+      native_task_remove: () => {
+        removals += 1;
+        return removals === 1 ? report("failed", "refused_by_claude", refusal) : report("succeeded", "removed", "session 2db186c2 was removed.");
+      },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove it and throw that work away…" }));
+    // The second asking shows what would be lost, in Claude Code's own words, and has sent nothing yet.
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("1 unpushed commit on “a-task”");
+    expect(within(dialog).getByText(/It cannot be brought back/)).toBeTruthy();
+    expect(asked("native_task_remove")).toHaveLength(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Throw it away and remove" }));
+    await waitFor(() => expect(asked("native_task_remove")).toEqual([{ task: 10, discard: null }, { task: 10, discard: "abc1234@a-task" }]));
+    expect(await screen.findByText("Remove, and throw the work away: done")).toBeTruthy();
+    // The word is used up with the removal it was for.
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+  });
+
+  it("offers no throwing away for a refusal that names no word", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_remove: report("failed", "refused_by_claude", "kept 56898fcb — The worktree has uncommitted changes. Deleting it would lose them."),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Remove: not done")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+  });
+
+  // The word belongs to the session it was said of.
+  it("forgets a refusal when the task's session is another one by then", async () => {
+    let current = task();
+    answers({ native_task_detail: () => page(current), native_task_remove: report("failed", "refused_by_claude", refusal) });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByRole("button", { name: "Remove it and throw that work away…" })).toBeTruthy();
+    current = task({ run: run({ id: 2, name: "bothq-pilot-1-ffff" }) });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull());
+  });
+
+  // The offer to throw work away stands under Claude Code's own words about it, and under nothing else.
+  it("forgets a refusal once something else was asked, or its words were dismissed", async () => {
+    answers({ native_task_detail: page(task()), native_task_remove: report("failed", "refused_by_claude", refusal), native_task_hold: null });
+    renderPage();
+    const refuse = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+      fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
+      expect(await screen.findByRole("button", { name: "Remove it and throw that work away…" })).toBeTruthy();
+    };
+    await refuse();
+    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(await screen.findByText("The task is on hold")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+
+    await refuse();
+    fireEvent.click(screen.getByRole("button", { name: "dismiss" }));
+    await waitFor(() => expect(screen.queryByTestId("planner-outcome")).toBeNull());
+    // Nothing brings the offer back but Claude Code refusing again.
+    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(await screen.findByText("The task is on hold")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+  });
+
+  it("gives up what is not known of this session, after asking", async () => {
+    answers({
+      native_task_detail: page(task({ unsettled: [unsettled("resume", "unknown")] })),
+      native_task_release: report("succeeded", "released", "what was begun for this session and not settled was given up."),
+    });
+    renderPage();
+    expect(await screen.findByText(/A wake of its session was begun, and what became of it is not known/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Give it up" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/It is no proof/)).toBeTruthy();
+    expect(asked("native_task_release")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Give it up" }));
+    await waitFor(() => expect(asked("native_task_release")).toEqual([{ task: 10 }]));
+    expect(await screen.findByText("Give it up: done")).toBeTruthy();
+  });
+
+  // Something that is under way on record may have been cut off: it stays
+  // under way for good, and giving it up on purpose is the way out.
+  it("offers a deliberate way out of something that never ends", async () => {
+    answers({
+      native_task_detail: page(task({ unsettled: [unsettled("stop", "running")] })),
+      native_task_release: report("failed", "nothing_to_release", "the task has nothing that was begun and is not settled"),
+    });
+    renderPage();
+    expect(await screen.findByText("A stop is under way.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Give it up" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "It never ends? Give it up" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/It may simply be at work still: then this waits for it, and finds nothing to give up/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Give it up" }));
+    await waitFor(() => expect(asked("native_task_release")).toEqual([{ task: 10 }]));
+    expect(await screen.findByText("Give it up: not done")).toBeTruthy();
+  });
+
+  // Finding c4783a84: giving up acts on this session; what an earlier one left is history.
+  it("says that an earlier session left something unsettled, and offers no giving up for it", async () => {
+    answers({
+      native_task_detail: page(task({ run: run({ id: 2, attached: true }), unsettled: [unsettled("attach", "unknown", 1), unsettled("attach", "running", 2)] }), {
+        ops: [{ id: 5, kind: "attach", by: "user", state: "unknown", outcome: null, run: 1, started_at: "2026-11-11T20:00:00Z", finished_at: null }],
+      }),
+    });
+    renderPage();
+    expect(await screen.findByText(/1 thing that was begun for an earlier session was never settled/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Give it up" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "It never ends? Give it up" })).toBeNull();
+    // It is in the history, as it stands.
+    expect(screen.getByText(/What was asked for this task \(1, the newest first\)/)).toBeTruthy();
+  });
+
+  it("takes a hold off, and puts one on", async () => {
+    let current = task({ hold: true });
+    answers({ native_task_detail: () => page(current), native_task_hold: null });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Take the hold off" }));
+    await waitFor(() => expect(asked("native_task_hold")).toEqual([{ task: 10, on: false }]));
+    expect(await screen.findByText("The hold is off")).toBeTruthy();
+    current = task({ hold: false });
+    await readAgain();
+    fireEvent.click(await screen.findByRole("button", { name: "Hold" }));
+    await waitFor(() => expect(asked("native_task_hold")).toEqual([{ task: 10, on: false }, { task: 10, on: true }]));
+  });
+});

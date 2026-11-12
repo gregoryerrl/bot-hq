@@ -1,0 +1,713 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { errorMessage } from "../hooks/useInvoke";
+import { usePlannerAction, usePlannerHealth, useStampedQuery } from "../hooks/usePlanner";
+import type {
+  FollowUpView,
+  MarkedView,
+  MessageView,
+  OpView,
+  ReportView,
+  RunDetail,
+  SentAgainView,
+  TaskPageView,
+  TaskStartedView,
+  TaskView,
+  ViewOpenView,
+} from "../lib/bindings";
+import {
+  DELIVER_NOW_WORDS,
+  GIVE_UP_UNDER_WAY_WORDS,
+  GIVE_UP_WORDS,
+  MARK_LABEL,
+  SEND_AGAIN_WORDS,
+  actionsFor,
+  askingWords,
+  describeCancel,
+  describeFollowUp,
+  describeMarked,
+  describeReport,
+  describeSentAgain,
+  describeStarted,
+  describeViewClose,
+  discardWord,
+  fromWord,
+  marksFor,
+  messageNotes,
+  messageWords,
+  statusWord,
+  tick,
+  unsettledNotes,
+  viewHasEnded,
+  type Outcome,
+} from "../lib/nativeTasks";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { Markdown } from "../components/Markdown";
+import { NoteLines, OutcomeStrip, SightChip } from "../components/PlannerParts";
+import { RelativeTime } from "../components/RelativeTime";
+import { TerminalPane, type TerminalOpening } from "../components/TerminalPane";
+import { Button } from "../components/ui/Button";
+import { Chip } from "../components/ui/Chip";
+import { Textarea } from "../components/ui/Textarea";
+
+// ============================================================================
+// TaskPage — one task: its file as it is in the library now, its session as
+// it was last seen, its messages in the order they stand in line, its
+// session's own terminal, and what was asked for it.
+//
+// What is shown is read; what a session is started from is the task's file at
+// the moment of the start, which can be newer than what is on this page.
+//
+// **The terminal.** Nothing opens it but a click: opening can start the
+// session's client, and that can wake a session that sleeps. Leaving the page
+// does not close it (its client stays, and the task's row says "terminal
+// open"); "Close terminal" does, and can take a few seconds. Whether the view
+// this page opened has ended is told from a reading that was ASKED FOR after
+// the opening had answered, never from how much time has passed
+// (`viewHasEnded`).
+// ============================================================================
+
+/** The view this page opened: the run it is of, its number, and the tick at
+ *  which the opening's answer was taken. */
+interface Opened {
+  run: number;
+  view: number;
+  at: number;
+  wakes: boolean;
+}
+
+/** What is asked for before it is done. */
+type Asking =
+  | { kind: "deliver_now" | "stop" | "give_up" | "give_up_under_way" | "remove" }
+  | { kind: "discard"; run: number | null; word: string; said: string }
+  | { kind: "send_again" | "drop"; message: MessageView };
+
+export function TaskPage() {
+  const { project = "", task: taskParam = "" } = useParams<{ project: string; task: string }>();
+  const task = Number(taskParam);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { ready, notice } = usePlannerHealth();
+  const read = useStampedQuery<TaskPageView>("native_task_detail", { task }, { enabled: ready && Number.isInteger(task) });
+  const action = usePlannerAction();
+  const [asking, setAsking] = useState<Asking | null>(null);
+  const [text, setText] = useState("");
+  // The pane that is mounted (each opening mounts a new one), and what its opening answered.
+  const [pane, setPane] = useState<number | null>(null);
+  const [opened, setOpened] = useState<Opened | null>(null);
+  // Claude Code's refusal to remove a session whose work would be lost, with the word it asks for.
+  const [refusal, setRefusal] = useState<{ run: number | null; word: string; said: string } | null>(null);
+
+  const page = read.data?.value ?? null;
+  const detail = page?.detail ?? null;
+  const row: TaskView | null = detail?.task ?? null;
+  const live = row?.run ?? null;
+
+  // The offer to throw work away stands under Claude Code's own words about
+  // it, and under nothing else: whatever is asked or shown next takes it away.
+  const { run: runAction, show: showOutcome, dismiss: dismissOutcome } = action;
+  const run = useCallback(
+    <T,>(what: string, call: () => Promise<T>, describe: (answer: T) => Outcome) => {
+      setRefusal(null);
+      return runAction(what, call, describe);
+    },
+    [runAction],
+  );
+  const show = useCallback(
+    (outcome: Outcome) => {
+      setRefusal(null);
+      showOutcome(outcome);
+    },
+    [showOutcome],
+  );
+  const dismiss = () => {
+    setRefusal(null);
+    dismissOutcome();
+  };
+
+  const openView = useCallback(async (): Promise<TerminalOpening> => {
+    let answer: ViewOpenView;
+    try {
+      answer = await invoke<ViewOpenView>("native_task_view_open", { task });
+    } catch (e) {
+      show({ tone: "error", headline: "Open the terminal: it could not be asked", code: null, lines: [errorMessage(e)] });
+      setPane(null);
+      throw e;
+    }
+    if (answer.outcome === "refused") {
+      show(describeReport("Open the terminal", answer.report));
+      setPane(null);
+      throw { message: answer.report.text };
+    }
+    setOpened({ run: answer.run, view: answer.view, at: tick(), wakes: answer.wakes });
+    return { key: answer.key, snapshot_b64: answer.snapshot_b64, end: answer.end, terminal: answer.terminal };
+  }, [task, show]);
+
+  const openTerminal = useCallback(() => {
+    setOpened(null);
+    setPane((n) => (n ?? 0) + 1);
+  }, []);
+  const hideTerminal = () => {
+    setPane(null);
+    setOpened(null);
+  };
+
+  // A click on the task's "Terminal" button in the project's list is carried here, once.
+  useEffect(() => {
+    if ((location.state as { terminal?: boolean } | null)?.terminal) {
+      navigate(location.pathname, { replace: true, state: null });
+      openTerminal();
+    }
+    // Only when the page is entered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A refusal belongs to the run it was said of.
+  useEffect(() => {
+    if (refusal && row && (row.run?.id ?? null) !== refusal.run) setRefusal(null);
+  }, [refusal, row]);
+
+  const ended =
+    opened !== null &&
+    read.data !== undefined &&
+    viewHasEnded(opened, { issued: read.data.issued, run: live?.id ?? null, attached: live?.attached ?? false });
+
+  const report = (what: string, command: string, args: Record<string, unknown> = {}) =>
+    run(what, () => invoke<ReportView>(command, { task, ...args }), (r) => describeReport(what, r));
+
+  const hold = (on: boolean) =>
+    run(
+      on ? "Hold" : "Take the hold off",
+      () => invoke<null>("native_task_hold", { task, on }),
+      (): Outcome => ({
+        tone: "success",
+        headline: on ? "The task is on hold" : "The hold is off",
+        code: null,
+        lines: [on ? "None of its messages is delivered until you take the hold off." : "Its messages are delivered again."],
+      }),
+    );
+
+  const closeTerminal = async () => {
+    if (!opened) return;
+    const closed = await run(
+      "Close the terminal",
+      () => invoke<boolean>("native_task_view_close", { task, view: opened.view }),
+      describeViewClose,
+    );
+    // Closed, or no longer this page's to close: either way this pane has nothing more to show.
+    if (closed !== undefined) hideTerminal();
+  };
+
+  const remove = async (discard: string | null) => {
+    const said = await report(discard === null ? "Remove" : "Remove, and throw the work away", "native_task_remove", { discard });
+    const word = said && said.code === "refused_by_claude" ? discardWord(said.text) : null;
+    setRefusal(said && word ? { run: said.run, word, said: said.text } : null);
+  };
+
+  const confirmed = () => {
+    const what = asking;
+    setAsking(null);
+    if (!what) return;
+    switch (what.kind) {
+      case "deliver_now":
+        return void report("Deliver now", "native_task_deliver_now");
+      case "stop":
+        return void report("Stop", "native_task_stop");
+      case "give_up":
+      case "give_up_under_way":
+        return void report("Give it up", "native_task_release");
+      case "remove":
+        return void remove(null);
+      case "discard":
+        return void remove(what.word);
+      case "drop":
+        return void run("Drop the message", () => invoke<boolean>("native_follow_up_cancel", { tag: what.message.tag }), describeCancel);
+      case "send_again":
+        return void run("Send again", () => invoke<SentAgainView>("native_follow_up_send_again", { tag: what.message.tag }), describeSentAgain)
+          .then((again) => {
+            // The run it was for is over: its text is handed back, for a new message.
+            if (again?.outcome === "run_over") setText(again.text);
+          });
+    }
+  };
+
+  const send = async () => {
+    const sent = await run("Message", () => invoke<FollowUpView>("native_task_follow_up", { task, text }), describeFollowUp);
+    if (sent !== undefined) setText("");
+  };
+
+  const back = `/projects/${encodeURIComponent(project)}`;
+  const actions = row ? actionsFor(row) : [];
+  const unsettled = row ? unsettledNotes(row) : null;
+  const busy = action.busy !== null;
+  const closing = action.busy === "Close the terminal";
+
+  return (
+    <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
+      <header className="mb-4">
+        <p className="font-code-sm text-code-sm text-on-surface-variant">
+          <Link to="/projects" className="hover:underline">
+            Projects
+          </Link>{" "}
+          /{" "}
+          <Link to={back} className="hover:underline">
+            {project}
+          </Link>
+        </p>
+        {row && (
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <h2 className="min-w-0 break-words font-headline-lg text-headline-lg">
+              <span className="text-on-surface-variant">#{row.number}</span> {row.title}
+            </h2>
+            <Chip tone={statusWord(row.status).tone} className="cursor-default">
+              {statusWord(row.status).label}
+            </Chip>
+            {row.hold && (
+              <Chip tone="warning" className="cursor-default">
+                on hold
+              </Chip>
+            )}
+          </div>
+        )}
+      </header>
+
+      {notice && (
+        <div className="mb-4">
+          <OutcomeStrip outcome={notice} />
+        </div>
+      )}
+      {action.outcome && (
+        <div className="mb-4">
+          <OutcomeStrip outcome={action.outcome} onDismiss={dismiss}>
+            {refusal && (
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={busy}
+                onClick={() => setAsking({ kind: "discard", ...refusal })}
+              >
+                Remove it and throw that work away…
+              </Button>
+            )}
+          </OutcomeStrip>
+        </div>
+      )}
+      {ready && read.isError && (
+        <div className="mb-4">
+          <OutcomeStrip outcome={{ tone: "error", headline: "The task could not be read", code: null, lines: [read.error.message] }}>
+            <Button size="sm" onClick={() => void read.refetch()}>
+              Try again
+            </Button>
+          </OutcomeStrip>
+        </div>
+      )}
+
+      {row && page && detail && unsettled && (
+        <>
+          {row.problem && <p className="mb-4 break-words font-body-md text-body-md text-error">{row.problem}</p>}
+
+          <section className="mb-6" aria-label="The task's status">
+            <div className="flex flex-wrap items-center gap-2">
+              {actions.includes("start") && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() => void run("Start", () => invoke<TaskStartedView>("native_task_start", { task }), describeStarted)}
+                >
+                  Start its session
+                </Button>
+              )}
+              {marksFor(row).map((status) => (
+                <Button
+                  key={status}
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void run("Mark", () => invoke<MarkedView>("native_task_set_status", { task, status }), describeMarked)}
+                >
+                  {MARK_LABEL[status] ?? status}
+                </Button>
+              ))}
+            </div>
+            <p className="mt-1 font-code-sm text-code-sm text-muted">
+              A status is somebody's word about the task. It starts and stops nothing: a session that runs keeps running.
+            </p>
+          </section>
+
+          <section className="mb-6" aria-label="The task's session">
+            <h3 className="mb-2 font-headline-md text-headline-md">Session</h3>
+            {!live && <p className="font-body-md text-body-md text-muted">The task has no session that is not over.</p>}
+            {live && (
+              <div className="rounded border border-outline-variant bg-surface px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <SightChip run={live} />
+                  {live.attached && (
+                    <Chip tone="tertiary" className="cursor-default">
+                      terminal open
+                    </Chip>
+                  )}
+                  <span className="font-code-sm text-code-sm text-on-surface-variant">
+                    {live.name}
+                    {live.short && ` · ${live.short}`}
+                    {live.last_seen_at && (
+                      <>
+                        {" · seen "}
+                        <RelativeTime iso={live.last_seen_at} fallback="at a time that cannot be read" />
+                      </>
+                    )}
+                  </span>
+                </div>
+                {live.waiting_for && live.sight !== "waiting" && (
+                  <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{live.waiting_for}</p>
+                )}
+                {live.last_line && (
+                  <p className="mt-1 whitespace-pre-wrap break-words font-code-sm text-code-sm text-on-surface">{live.last_line}</p>
+                )}
+                {askingWords(live.asking).map((one, i) => (
+                  <p key={i} className="mt-1 break-words font-body-md text-body-md text-warning">
+                    It asks: {one.question}
+                    {one.options.length > 0 && <span className="text-on-surface-variant"> ({one.options.join(" · ")})</span>}
+                  </p>
+                ))}
+                {(live.worktree_path || live.branch) && (
+                  <p className="mt-1 break-words font-code-sm text-code-sm text-muted">
+                    {live.branch && `branch ${live.branch}`}
+                    {live.branch && live.worktree_path && " · "}
+                    {live.worktree_path}
+                  </p>
+                )}
+                <NoteLines notes={[...messageNotes(row), ...unsettled.notes]} className="mt-1" />
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {actions.includes("deliver_now") && (
+                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "deliver_now" })}>
+                      Deliver now
+                    </Button>
+                  )}
+                  {actions.includes("hold") && (
+                    <Button size="sm" disabled={busy} onClick={() => void hold(true)}>
+                      Hold
+                    </Button>
+                  )}
+                  {actions.includes("stop") && (
+                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "stop" })}>
+                      Stop
+                    </Button>
+                  )}
+                  {actions.includes("remove") && (
+                    <Button size="sm" tone="error" disabled={busy} onClick={() => setAsking({ kind: "remove" })}>
+                      Remove its session…
+                    </Button>
+                  )}
+                  {actions.includes("give_up") && (
+                    <Button size="sm" disabled={busy} onClick={() => setAsking({ kind: "give_up" })}>
+                      Give it up
+                    </Button>
+                  )}
+                  {!actions.includes("give_up") && unsettled.underWay && (
+                    <Button variant="link" className="font-code-sm text-code-sm" disabled={busy} onClick={() => setAsking({ kind: "give_up_under_way" })}>
+                      It never ends? Give it up
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+            {actions.includes("unhold") && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button size="sm" disabled={busy} onClick={() => void hold(false)}>
+                  Take the hold off
+                </Button>
+                <span className="font-code-sm text-code-sm text-muted">While the task is on hold none of its messages is delivered.</span>
+              </div>
+            )}
+            {unsettled.earlier > 0 && (
+              <p className="mt-2 font-code-sm text-code-sm text-on-surface-variant">
+                {unsettled.earlier === 1 ? "1 thing that was begun for an earlier session was" : `${unsettled.earlier} things that were begun for an earlier session were`}{" "}
+                never settled. Nothing can be done about that from here, and it keeps nothing of this session back: it is in the history below.
+              </p>
+            )}
+          </section>
+
+          {live && live.session !== null && (
+            <section className="mb-6" aria-label="The session's terminal">
+              <h3 className="mb-2 font-headline-md text-headline-md">Terminal</h3>
+              {pane === null ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button size="sm" disabled={busy} onClick={openTerminal}>
+                    {live.attached ? "Show its terminal" : "Open its terminal"}
+                  </Button>
+                  <span className="font-code-sm text-code-sm text-muted">
+                    {live.attached
+                      ? "Its terminal is open in a view: it is shown again, and closed from there."
+                      : live.sight === "no_process"
+                        ? "The session is asleep: opening its terminal wakes it."
+                        : "Its own terminal client, in a terminal of this app."}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <Button size="sm" disabled={busy || opened === null} onClick={() => void closeTerminal()}>
+                      {closing ? "Closing… (this can take a few seconds)" : "Close terminal"}
+                    </Button>
+                    {opened === null && <span className="font-code-sm text-code-sm text-on-surface-variant">Opening…</span>}
+                    {opened?.wakes && <span className="font-code-sm text-code-sm text-warning">Opening it woke the session.</span>}
+                    {ended && (
+                      <>
+                        <span className="font-code-sm text-code-sm text-warning">
+                          This terminal's client has ended; what you see is its last screen. The session itself is not stopped by that.
+                        </span>
+                        <Button size="sm" disabled={busy} onClick={openTerminal}>
+                          Open it again
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={hideTerminal}>
+                          Hide
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  <div className="h-96 overflow-hidden rounded border border-outline-variant">
+                    <TerminalPane key={pane} open={openView} active label={`Terminal of task ${row.number}`} />
+                  </div>
+                  <p className="mt-1 font-code-sm text-code-sm text-muted">
+                    Leaving this page does not close it. What you type here goes to the session as its user.
+                  </p>
+                </>
+              )}
+            </section>
+          )}
+
+          <section className="mb-6" aria-label="Messages">
+            <h3 className="mb-2 font-headline-md text-headline-md">Messages</h3>
+            {actions.includes("message") ? (
+              <div>
+                <Textarea aria-label="A message for the session" rows={3} value={text} onChange={(e) => setText(e.target.value)} />
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button size="sm" variant="primary" disabled={busy || text.trim() === ""} onClick={() => void send()}>
+                    Send
+                  </Button>
+                  <span className="font-code-sm text-code-sm text-muted">
+                    It is saved first. A session that is asleep is woken with it; one that is running is given it when its turn ends.
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="font-body-md text-body-md text-muted">A message is for a session: this task has none to send it to.</p>
+            )}
+            {detail.runs.map((one) => (
+              <RunMessages
+                key={one.run.id}
+                run={one}
+                isLive={one.run.id === live?.id}
+                busy={busy}
+                onAsk={setAsking}
+                onReuse={setText}
+              />
+            ))}
+          </section>
+
+          <section className="mb-6" aria-label="The task's file">
+            <h3 className="mb-2 font-headline-md text-headline-md">The task's file</h3>
+            <p className="mb-2 break-words font-code-sm text-code-sm text-muted">
+              {row.file_path} · read from the library just now. A session is started from the file as it is at that moment.
+            </p>
+            {page.file_problem && <p className="break-words font-body-md text-body-md text-error">{page.file_problem}</p>}
+            {page.file && (
+              <div className="space-y-3">
+                {page.file.source && (
+                  <p className="break-words font-code-sm text-code-sm text-on-surface-variant">From: {page.file.source}</p>
+                )}
+                <FilePart heading="Brief" body={page.file.brief} empty="It has no brief yet: a session cannot be started with nothing to do." />
+                <FilePart heading="Decisions" body={page.file.decisions} empty="None is noted." />
+                <FilePart heading="Log" body={page.file.log} empty="Nothing is noted yet." />
+              </div>
+            )}
+          </section>
+
+          <History ops={detail.ops} />
+        </>
+      )}
+
+      <ConfirmDialog
+        open={asking !== null}
+        title={asking ? ASKING[asking.kind].title : ""}
+        message={
+          asking?.kind === "discard" ? (
+            <>
+              <p className="mb-2">Claude Code kept the session, and said why:</p>
+              <pre className="mb-2 whitespace-pre-wrap break-words rounded bg-surface-container-high px-2 py-1 font-code-sm text-code-sm">
+                {asking.said}
+              </pre>
+              <p>Removing it now throws that work away. It cannot be brought back.</p>
+            </>
+          ) : asking?.kind === "send_again" || asking?.kind === "drop" ? (
+            <>
+              <p className="mb-2">{ASKING[asking.kind].words}</p>
+              <pre className="whitespace-pre-wrap break-words rounded bg-surface-container-high px-2 py-1 font-code-sm text-code-sm">
+                {asking.message.text}
+              </pre>
+            </>
+          ) : asking ? (
+            ASKING[asking.kind].words
+          ) : (
+            ""
+          )
+        }
+        confirmLabel={asking ? ASKING[asking.kind].confirm : "Confirm"}
+        confirmVariant={asking && ASKING[asking.kind].danger ? "danger" : "primary"}
+        onConfirm={confirmed}
+        onCancel={() => setAsking(null)}
+      />
+    </div>
+  );
+}
+
+const ASKING: Record<Asking["kind"], { title: string; words: string; confirm: string; danger: boolean }> = {
+  deliver_now: { title: "Deliver its message now?", words: DELIVER_NOW_WORDS, confirm: "Deliver now", danger: true },
+  stop: {
+    title: "Stop the task's session?",
+    words:
+      "The session is stopped; it can be woken again. The task is put on hold first: nothing is sent to it until you take the hold off, whatever becomes of the stop. Its terminal is closed with it.",
+    confirm: "Stop",
+    danger: true,
+  },
+  give_up: { title: "Give up what is not settled?", words: GIVE_UP_WORDS, confirm: "Give it up", danger: false },
+  give_up_under_way: {
+    title: "Give up what is under way?",
+    words: `${GIVE_UP_UNDER_WAY_WORDS} ${GIVE_UP_WORDS}`,
+    confirm: "Give it up",
+    danger: false,
+  },
+  remove: {
+    title: "Remove the task's session?",
+    words:
+      "Its session is removed from Claude Code, with its worktree, and its terminal is closed. Work that was not pushed is not thrown away by this: Claude Code keeps the session then, and says what would be lost.",
+    confirm: "Remove",
+    danger: true,
+  },
+  discard: { title: "Remove it and throw the work away?", words: "", confirm: "Throw it away and remove", danger: true },
+  send_again: { title: "Send this message again?", words: SEND_AGAIN_WORDS, confirm: "Send again", danger: false },
+  drop: {
+    title: "Drop this message?",
+    words: "It is closed here and not sent. If it has left already and arrives after all, the session still reads it.",
+    confirm: "Drop it",
+    danger: true,
+  },
+};
+
+/** A run's messages, in the order they stand in line. */
+function RunMessages({
+  run,
+  isLive,
+  busy,
+  onAsk,
+  onReuse,
+}: {
+  run: RunDetail;
+  isLive: boolean;
+  busy: boolean;
+  onAsk: (asking: Asking) => void;
+  onReuse: (text: string) => void;
+}) {
+  if (run.messages.length === 0 && run.copies.length === 0) return null;
+  return (
+    <div className="mt-3">
+      <p className="font-code-sm text-code-sm text-on-surface-variant">
+        {isLive ? "This session" : "An earlier session"} · {run.run.name}
+        {!isLive && run.run.ended_at && (
+          <>
+            {" · over "}
+            <RelativeTime iso={run.run.ended_at} fallback="at a time that cannot be read" />
+          </>
+        )}
+      </p>
+      <ol className="mt-1 space-y-1">
+        {run.messages.map((message) => {
+          const words = messageWords(message, !isLive);
+          return (
+            <li key={message.tag} className="rounded border border-outline-variant px-3 py-2" data-testid={`message-${message.tag}`}>
+              <div className="flex flex-wrap items-center gap-2">
+                <Chip tone={words.tone} className="cursor-default">
+                  {words.label}
+                </Chip>
+                <span className="font-code-sm text-code-sm text-on-surface-variant">
+                  {fromWord(message.from)} · <RelativeTime iso={message.created_at} fallback="at a time that cannot be read" />
+                  {message.sent_again && " · sent again"}
+                  {words.detail && ` · ${words.detail}`}
+                </span>
+              </div>
+              <p className="mt-1 whitespace-pre-wrap break-words font-body-md text-body-md text-on-surface">{message.text}</p>
+              {(words.sendAgain || words.drop || words.reuse) && (
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  {words.sendAgain && (
+                    <Button size="sm" disabled={busy} onClick={() => onAsk({ kind: "send_again", message })}>
+                      Send again…
+                    </Button>
+                  )}
+                  {words.reuse && (
+                    <Button size="sm" onClick={() => onReuse(message.text)}>
+                      Use its text for a new message
+                    </Button>
+                  )}
+                  {words.drop && (
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAsk({ kind: "drop", message })}>
+                      Drop…
+                    </Button>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      {run.copies.map((copy) => (
+        <p key={copy.session} className="mt-1 break-words font-code-sm text-code-sm text-warning">
+          Another session was found beside its own: {copy.session}
+          {copy.note && ` — ${copy.note}`}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+function FilePart({ heading, body, empty }: { heading: string; body: string; empty: string }) {
+  return (
+    <div>
+      <h4 className="mb-1 font-label-caps text-label-caps text-on-surface-variant">{heading}</h4>
+      {body.trim() === "" ? (
+        <p className="font-body-md text-body-md text-muted">{empty}</p>
+      ) : (
+        <div className="rounded border border-outline-variant bg-surface px-3 py-2">
+          <Markdown>{body}</Markdown>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What was asked for the task, the newest first, each with what became of it. */
+function History({ ops }: { ops: OpView[] }) {
+  if (ops.length === 0) return null;
+  return (
+    <details className="mb-6 rounded border border-outline-variant px-3 py-2">
+      <summary className="cursor-pointer font-code-sm text-code-sm text-on-surface-variant">
+        What was asked for this task ({ops.length}, the newest first)
+      </summary>
+      <ul className="mt-2 space-y-1">
+        {ops.map((op) => (
+          <li key={op.id} className="break-words font-code-sm text-code-sm text-on-surface-variant">
+            <span className="text-on-surface">{op.kind}</span> · {fromWord(op.by)} · {op.state}
+            {op.run !== null && ` · run ${op.run}`}
+            {op.started_at && (
+              <>
+                {" · "}
+                <RelativeTime iso={op.started_at} fallback="at a time that cannot be read" />
+              </>
+            )}
+            {op.outcome && <span className="block whitespace-pre-wrap text-muted">{op.outcome}</span>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
