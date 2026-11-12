@@ -2,6 +2,7 @@ import { act, render, screen, fireEvent, waitFor } from "@testing-library/react"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { MenuBarPreference } from "./MenuBarPreference";
 import type { MenuBarView } from "../lib/bindings";
 
@@ -167,6 +168,37 @@ describe("MenuBarPreference", () => {
     await waitFor(() => expect(box().checked).toBe(true));
     expect(screen.getByText(/It is on:/)).toBeTruthy();
     expect(asked("menu_bar_get")).toHaveLength(2);
+  });
+
+  // Advisory 0bc4f533. The first reading can be on its way while the app says that it has
+  // changed. Asking again meanwhile is only handed the same reading: the change is counted,
+  // and read for once that reading is back.
+  it("reads again for a change that came while its first reading was on its way", async () => {
+    const first = held<MenuBarView>();
+    let reads = 0;
+    answers({ menu_bar_get: () => (++reads === 1 ? first.promise : stands({ wanted: "on", effective: true })) });
+    renderIt();
+    await waitFor(() => expect(reads).toBe(1));
+    act(() => listeners.get("menu-bar:changed")?.({ payload: null }));
+    first.give(stands());
+    await waitFor(() => expect(box().checked).toBe(true));
+    expect(reads).toBe(2);
+  });
+
+  // And it listens before it reads, so that no change falls between the two.
+  it("reads how it stands only once it is listening for changes", async () => {
+    const listens = held<void>();
+    vi.mocked(listen).mockImplementationOnce(((name: string, handler: (e: { payload: unknown }) => void) => {
+      listeners.set(name, handler);
+      return listens.promise.then(() => () => listeners.delete(name));
+    }) as never);
+    answers({ menu_bar_get: stands() });
+    renderIt();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(asked("menu_bar_get")).toEqual([]);
+    await act(async () => listens.give());
+    await waitFor(() => expect(asked("menu_bar_get")).toHaveLength(1));
+    expect(box().checked).toBe(false);
   });
 
   it("says so when how it stands cannot be asked", async () => {

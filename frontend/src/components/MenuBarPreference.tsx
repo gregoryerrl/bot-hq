@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
-import { useTauriEvent } from "../hooks/useTauriEvent";
+import { listen } from "@tauri-apps/api/event";
 import type { MenuBarView } from "../lib/bindings";
 import { OutcomeStrip } from "./PlannerParts";
 import { Button } from "./ui/Button";
@@ -21,15 +21,45 @@ import { Button } from "./ui/Button";
 const KEY = ["menu_bar_get", {}] as const;
 
 export function MenuBarPreference() {
-  const read = useTauriQuery<MenuBarView>("menu_bar_get", {});
+  // The app says when how the preference stands has changed (`menu-bar:changed`): what is
+  // read first can be from before a saved "on" came into effect. That word is listened for
+  // FIRST, and the preference is read only once the listener is there, so that no change
+  // falls between the two. A change that comes while a reading is on its way is counted,
+  // and read for when that reading is back: asking again meanwhile would only be handed
+  // the same reading.
+  const [listening, setListening] = useState(false);
+  const [changes, setChanges] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    let unlisten: (() => void) | undefined;
+    listen("menu-bar:changed", () => setChanges((n) => n + 1))
+      .then((un) => {
+        if (gone) return un();
+        unlisten = un;
+      })
+      .catch((failed) => console.error("the app's word that the menu bar preference changed cannot be heard", failed))
+      // Heard or not, it is read: once, at least.
+      .finally(() => {
+        if (!gone) setListening(true);
+      });
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  }, []);
+  const read = useTauriQuery<MenuBarView>("menu_bar_get", {}, { enabled: listening });
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
-  // What is read first can be from before the app had put a saved "on" into effect, or had
-  // found out that it cannot. The app says when how it stands has changed: it is read again.
   const readAgain = useRef(read.refetch);
   readAgain.current = read.refetch;
-  useTauriEvent<null>("menu-bar:changed", () => void readAgain.current());
+  const seen = useRef(0);
+  const fetching = read.isFetching;
+  useEffect(() => {
+    if (!listening || fetching || changes === seen.current) return;
+    seen.current = changes;
+    void readAgain.current();
+  }, [listening, fetching, changes]);
 
   if (read.isError) {
     return (
