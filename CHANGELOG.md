@@ -7,6 +7,44 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Project planner (native tasks), slice 1.** A **Projects** link in the top
+bar opens a planner per project, over Claude Code's own background sessions:
+bot-hq runs no agent of its own there. Enable a project and bot-hq keeps a
+checkout of its own for it, so your checkout and its git hooks are not
+touched. A task is a file in the project's Context Library
+(`tasks/<number>-<name>.md`: a brief, decisions, a log) with a status you
+give it (idea, agreed, in progress, done, dropped). **Start** launches one
+Claude Code background session for an agreed task, with the task's brief and
+your own local Claude Code settings for the project. The planner shows what
+each session was last seen doing (working, idle, waiting for you, asleep,
+gone, not known) and when, the end of what it last said, and what it asks. A
+message to a running task is delivered once, at the end of the session's
+turn or by waking a session that sleeps. You can put a task on hold, have a
+message delivered now (that stops the session first, and asks before it
+does), send again or drop a message that was never seen to arrive, stop a
+session, and remove one; work that was not pushed is thrown away only on a
+second, explicit asking, under Claude Code's own words. A task's page shows
+its session's own terminal (`claude attach`), its messages, its file, and
+everything that was asked of it with its outcome. Every answer is shown as
+it came; an outcome that is not known is said to be not known, and nothing
+is repeated on a guess. What you ask of a session is asked of that session,
+and of no later one. The classic sessions are unchanged: no existing hook,
+policy or session behaviour changes, and the planner keeps a database of its
+own, so an earlier build still starts on the same data. Not on Windows yet.
+The project Driver is not in this slice.
+
+**Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
+at the foot of the Projects screen keeps bot-hq running, with an icon in the
+menu bar, when its window is closed, so that tasks go on being checked and
+their messages delivered. The icon's menu says when tasks were last checked,
+as a clock time, and has **Show bot-hq** and **Quit bot-hq**; a warning mark
+stands beside the icon when tasks are not being checked. The window is
+hidden only once its page has put away what must not go on behind a hidden
+window: a voice meeting is paused and its microphone let go of first, and no
+meeting can be started while the window is being hidden. Quit is never
+turned into a hiding. While the preference is off nothing changes: closing
+the window ends bot-hq.
+
 **Session meeting (voice), slice 1.** A
 **Meeting** button on a session opens a dialog where you talk with a read-only
 voice assistant about that session's work. It runs Codex's realtime voice
@@ -202,6 +240,9 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- The session **Terminal** tab no longer shows text twice when it is opened
+  while output is flowing, and reads the terminal anew when a piece of its
+  output did not arrive. It shares one pane with the planner's task terminal.
 - A rejected push now tells the pushing agent the decision as it was made and
   who made it. The pre-push hook's reply carries the pick verbatim ("Reject —
   <reason>", the shape the card's reason field and a Driver's `answer` both

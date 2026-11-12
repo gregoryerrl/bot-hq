@@ -57,6 +57,13 @@ The user directs the work and owns the decisions; the app is the bridge
 between user and agents. Policy enforcement runs at two layers (MCP tool calls + git
 hooks). One MCP server runs in-process, for agent ↔ UI signaling.
 
+**Beside the sessions there is a second, separate area: the project planner**
+(`src/native/`, §Native tasks). It starts, follows and steers Claude Code's own
+background sessions, one per task, and runs no participant: no ring, no roster,
+no policy layer and no hook of the sessions applies to it, and it changes
+nothing of them. "Native" here means Claude Code's own sessions; it is not the
+deleted native agent loop above.
+
 **Stack:** Tauri v2 shell + React 18 frontend, Rust core on a tokio
 multi-thread runtime. Tauri owns the OS main thread.
 
@@ -1263,7 +1270,13 @@ against the same two-tier Tool-Gate keyword list the PreToolUse hook uses
 (session snapshot → global fallback, `tool_gate::resolve_keywords`) and
 refuses gate-matched commands with a route to `action_gate` — the terminal is
 not a gate bypass. The PTY is killed on `close_session`; scrollback is
-in-memory only (200 KB ring).
+in-memory only (200 KB ring). The window shows a terminal through one pane
+(`TerminalPane`), a session's shell and a native task's `claude attach` alike.
+A snapshot says where it ends in the terminal's output (`end`), a
+`terminal:output` event where it begins (`start`), and both name the terminal
+(`terminal`, a number per terminal made in this run of the app): the pane
+drops what its snapshot holds already, and reads the terminal anew
+(`terminal_snapshot`, which makes and starts nothing) when a piece is missing.
 
 **Review findings gate (reviewer sign-off).** `flag_finding` (alias `eyes_flag`) /
 `disposition_finding` / `check_open_findings` / `override_reviewer_block` /
@@ -2446,6 +2459,9 @@ Defaults (env-overridable via `BOT_HQ_DATA_DIR`):
 - **Screenshots:** `<data_dir>/.local/screenshots/`
 - **Session policy snapshot:** `<data_dir>/.local/session-policies/<sid>.yaml`
 - **Rendered handoff docs:** `<data_dir>/.local/handoffs/<sid>/<participant>.md`
+- **Native tasks (the planner's own state):** `<data_dir>/.local/native/` —
+  `native.db` (its own SQLite file, no migration of the main database),
+  `checkouts/<project>/`, `runs/<run>/settings.json`, `hook.sock`
 
 Top-level dirs are **sync boundaries**: `library/` = user content
 (cloud-syncable), `config/` = portable machine policy, `.local/` =
@@ -2695,6 +2711,258 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   (its process is abandoned at once), and Starts and Ends pass one lifecycle
   gate, so a replacement Start begins only after the earlier run has stopped
   and flushed.
+
+## Native tasks — the project planner (slice 1)
+
+A planner per project, over Claude Code's own background sessions
+(`src/native/`, `src/tauri_cmd/native.rs`, the screens `Projects`,
+`ProjectPlanner` and `TaskPage`; plan
+`docs/plans/2026-11-10-native-tasks-and-driver.md`). bot-hq runs no coding
+agent of its own here. A task is a Claude Code background session, and
+everything done to one is a `claude` command a person could type. The area
+stands beside the sessions described above and changes nothing of them: it
+has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
+hook of its own. Slice 2, the project Driver on Codex, is not built; its two
+tables and the `driver` actor are there for it.
+
+- **The border.** `src/native/` may name only the crate paths listed in
+  `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
+  `core::terminal`, the Codex client, the meeting's readers, the command
+  error type). The ring, the policy layer, the roster and the participant
+  connectors are off limits. `library.rs` alone touches the signaling bridge,
+  for the Context Library. The test reads the files as Rust tokens and fails
+  the suite on any other path.
+- **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
+  own SQLite file, created in place and stamped with `PRAGMA user_version`
+  (schema 1). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file stamped by another build is refused
+  as it is, and the area is unavailable in that run of the app. Tables:
+  `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
+  slice 2 `driver_turns` and `driver_requests`. Beside it:
+  `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
+  settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
+  `claude` is run for what belongs to no project).
+- **One owner for the area's life** (`handle.rs`, `Handle<Native>`). The
+  area's own start is counted like a command (`begin`). A command is let in
+  only while the area is up (`admit`; otherwise `NotNow::{Starting,
+  Unavailable, Closing}`), and keeps the area's end waiting until it has let
+  go. There is one ending (`shut_down(budget)`), whoever asks and however
+  often; it runs as a task of its own. `Native::bring_up` builds in a fixed
+  order: the database, the runner, the views, then what the last run of the
+  app left is put right, then the hook's server listens, then the worker that
+  passes changes on, then the watcher looks. `Ends::end` ends in the reverse
+  order (watcher, that worker, hook server, views, database), each within the
+  one deadline; a part that has not ended in time stops the ending there and
+  the database stays open. The app sees the area out at every way out:
+  `RunEvent::Exit` (`see_out_at_exit`) and both signal handlers
+  (`see_out_on_signal`), within `EXIT_BUDGET` (6 s). **Unix only for now:**
+  elsewhere `bring_up` says the area is unavailable (the hook reaches the app
+  over a Unix socket), and the planner's screens say so.
+- **A project is enabled into a checkout of its own** (`checkout.rs`,
+  `native_project_enable`; the repository is read from the project's own
+  row). The user's checkout may carry the git hooks bot-hq installs for its
+  sessions, and those refuse a push that has no session behind it. Rather
+  than change a hook, each project gets a clone of its `origin` under
+  `checkouts/<project>/`, and the user's own checkout is never written to. A
+  checkout in which git would run a hook carrying bot-hq's managed marker is
+  refused (read through git itself, so `core.hooksPath` and a template
+  count). The native checkout is never reset, cleaned, stashed or switched to
+  another branch: `refresh` fetches, and moves the default branch only as a
+  fast-forward of a clean tree that writes over no file of the checkout's
+  own. Per project: `max_running` (3) and `git_rule`, what its tasks are told
+  about git (`DEFAULT_GIT_RULE` until the user says otherwise).
+- **A task is a file; its status is a row.** The file is
+  `tasks/<number>-<name>.md` in the project's Context Library: front matter
+  (`task:` is the identity, `title:`, `source:`), `## Brief`, `## Decisions`,
+  `## Log` (`taskfile.rs`; every byte it does not name is kept). A look
+  (`Tasks::sync`, `native_project_look`) makes rows from files: a new file is
+  an `idea`. A number two files carry, a file that no longer reads as a task
+  file and a file that is gone are the row's `problem`, and nothing is started
+  for it; only a look that read every file clears a problem. A status
+  (`idea`, `agreed`, `running`, `done`, `dropped`) is somebody's word about
+  the task (`status_by`): `set_status` and a start change it, what the
+  session does never does, and it starts and stops nothing. Library writes go
+  through the bridge's guarded write under the writer's own name (`planner`,
+  `driver`) and land only over exactly the text the writer last read
+  (`Seen`); reads refuse what the meeting's reads refuse; `driver-boundaries.md`
+  is never written.
+- **One module runs `claude`** (`claude_cli.rs`): `claude --bg -n <name>
+  --settings <file> -- <prompt>` starts a session, `claude --bg --resume <id>
+  -- <prompt>` wakes one, `claude agents --json --all` lists them, `claude
+  stop`, `claude rm` and (for a task's terminal) `claude attach`. The prompt
+  is always last, after `--`. The command gets `KEPT_VARIABLES` of the app's
+  environment and nothing bot-hq sets for its participants. It runs in a
+  process group of its own; one that overruns its time limit is killed alone,
+  never its group (the first `claude --bg` starts Claude Code's background
+  service, which owns the user's own sessions too); its output goes to files,
+  not pipes. A reply is evidence: `read_reply` knows the shapes recorded on
+  Claude Code 2.1.322 (`Backgrounded`, `Woke`, `Copy`, `NotTrusted`) and
+  calls everything else `Other`, and the list says what happened. The
+  feature is a research preview, which is why its commands and texts live in
+  this one file.
+- **Claude Code's list is the only word on whether a session has a process**
+  (`registry.rs`): `sight` is `working`, `idle`, `waiting`, `no_process`,
+  `gone` or `unknown`. What cannot be read is `unknown`, never stopped. "No
+  process" lets a session be woken, and waking one that is alive starts a
+  copy, so it is said only of the stopped row as recorded (full id, its short
+  id, a background session, state `done`, no process id, status or wait), and
+  only when no other entry of the list could contradict it. A row is a task's
+  by its session id alone: the list is everyone's.
+- **The runner** (`runner.rs`) makes every start, wake, stop and removal: one
+  operation on a task at a time, each written to `ops` before it runs (kinds
+  `start`, `resume`, `deliver_now`, `stop`, `remove`, `release`, `attach`;
+  states `queued`, `running`, `succeeded`, `failed`, `unknown`). A command
+  whose outcome is not known is never repeated on a guess: it stays
+  `unknown` until its own answer, the session's own record, or the user's
+  word settles it (`reconcile`; `release`, "give it up").
+  - **A start** is refused, with the reason written down, for a task with a
+    problem, one not agreed or already started, a project at its limit, a
+    list that cannot be read, a checkout another task still sits in, or one
+    that is not clean and current. Otherwise the run is written down under a
+    name no other session has (`bhq-<project>-t<number>-r<n>-<4 hex>`), its
+    settings file is written, the session is launched with the task's brief
+    as it is in its file at that moment plus the project's git rule
+    (`Tasks::brief_at_launch`), and the session is taken from the list by
+    that name. A start that was made keeps its run until it is seen, or the
+    user gives it up.
+  - **A wake** is made only when the list shows exactly "no process". A start,
+    a wake and the opening of a task's terminal are activations: one at a
+    time in a project, within `max_running`, and never into the checkout
+    itself while another task's session is there. After one, the list is
+    given a moment to catch up (`Waits`).
+  - **Only the user** stops a session, removes one, has a message delivered
+    now, puts a task on hold or takes it off, or gives an unsettled operation
+    up. The Driver's requests for these are refused in code. A stop holds the
+    task first. A removal that Claude Code refuses because work would be lost
+    is shown in Claude Code's own words, and `--discard-unpushed` is passed
+    only on a second, explicit asking, with the token those words name.
+  - **A request is asked of one run.** Every request about a session names
+    the run it was asked of (`of`); the runner compares it once it has the
+    task to itself and does nothing for another run (`run_changed`).
+- **Launch settings and the turn-end hook.** A task is started with a settings
+  file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
+  their checkout, whole, plus one `Stop` hook after any of their own. Nothing
+  is written into the repository or into the user's Claude Code settings.
+  The hook is the binary's own arm `bot-hq native-hook turn-end --socket <p>
+  --run <id>` (`hook.rs`; taken in `main.rs` before any window). At a turn's
+  end it asks the app over the Unix socket (`HookServer`) whether a follow-up
+  waits. If one does, it prints the `Stop` hook's "do not stop" answer with
+  the follow-up as the reason, and the session carries on in the same
+  process. Every failure prints nothing and exits 0. It reports back
+  `printed`, `not_printed` (only when it never began to write) or `unknown`.
+  Limits: the app answers within `TURN_END_WAIT` (20 s), the hook waits
+  `ANSWER_WAIT` (25 s), Claude Code's own limit for it is 30 s.
+- **A follow-up is delivered once** (`followups.rs`): `queued → claimed →
+  accepted | uncertain`, or `cancelled` by the user. Two routes carry one: a
+  turn's end through the hook, or a wake of a session that has no process.
+  Whichever takes it claims it first, in one statement, before anything
+  leaves. Only the hook's own "not printed" sends a message back to the
+  queue, once (`MAX_OFFERS`). Messages go out in the order they were written.
+  Nothing is claimed while the task is on hold, while its session is open in
+  a task's terminal, or while a wake, a stop, a removal or a "deliver now" of
+  the session is under way or unsettled. "Deliver now" (the user's) stops the
+  session, waits a bounded time for "no process", and wakes it with the
+  message. A message that was never seen to arrive can be sent again (a new
+  message, in the old one's place in line) or dropped. Text is at most
+  20,000 bytes; its mark in the session is `[follow-up fu-<12 hex> from …`.
+- **A receipt comes from Claude Code's own transcript** (`transcript.rs`, read
+  and never written): a `user` row of the run's own session, in its main
+  line, dated at or after the claim, in the shape Claude Code gives a `Stop`
+  hook's reason or a wake's prompt. The words alone are no receipt. A
+  message's absence is believed only after the file has been read once more
+  from its start (`receipt_in_whole_file`).
+- **The watcher** (`watch.rs`) observes and never decides: a look every 3 s
+  while something is going on and every 15 s when all is quiet (`Pace`), at
+  the list and at each session's record. It writes down what changed
+  (`runs.sight`, what the session waits for, where it works, what it last
+  said, what it asks), accepts a message whose receipt it finds, and calls
+  one uncertain only late: the turn that could have carried it is over, a
+  minute has passed, and a whole re-reading did not show it. It asks the
+  runner to send a waiting message on or to look again for a start's
+  session; the runner decides by its own rules. A session listed under a
+  run's name with another id is written to `copies` and left alone. Its
+  health (`Watcher::health`: when the last look ended, whether it could read
+  the list, why it failed) is what `native_health` and the menu bar's line
+  show.
+- **A task's terminal** (`view.rs`) is `claude attach <short id>` in one of
+  the app's terminals, under the key `native:run:<run>`
+  (`TerminalRegistry::ensure_command`: no session's shell can have that key,
+  the terminal gets the area's reduced environment and no
+  `BOT_HQ_SESSION_ID`). Attaching can wake a session, so an opening that
+  starts a client is an activation, written down as an `attach` operation,
+  and is made only of the run the click saw. It is typed into, resized and
+  read through the session terminal's own commands and events under that
+  key. Leaving the page does not close it; closing writes the client's own
+  key for leaving (`LEAVE_KEY`), and only the task's newest view closes its
+  terminal. A stop or a removal ends the view first.
+- **The window.** One `native_*` command for each thing the user can do, each
+  let in by the area's owner and bound to `Actor::User` there, whatever the
+  request says. What the screens read comes from the area's database alone,
+  each view in one read (`board.rs`); what a session is doing is what the
+  watcher last wrote, with its time. `native:changed {project}` tells the
+  screens to read again. Every answer is shown as it came: what was asked,
+  its outcome in one word, and the answer's own words. View logic is pure in
+  `frontend/src/lib/nativeTasks.ts`; a status ("In progress") and what the
+  session was last seen doing are two things on every screen.
+- **Not shown by a real run yet.** Every test uses a stand-in for `claude`
+  and for the window. The real commands through the real window, the real
+  `claude attach` in the pane, a real quit, and the first native start in a
+  real project are checks on an isolated copy of the app before the check-in
+  with the user. How long Claude Code's list lags behind a start or a wake is
+  not measured; the wait for it (`Waits::settle`, 15 s) is a guess.
+
+## The menu bar (an opt-in preference, macOS)
+
+`src/menu_bar.rs`, `src/tauri_cmd/menu_bar.rs`, the checkbox
+`MenuBarPreference` at the foot of the Projects screen. Off unless the user
+switches it on (`keep_in_menu_bar` in `app_settings`). While it is off, no
+icon is made and closing the window ends the app, as it always has. While it
+is on, closing the main window hides it and the app goes on: native tasks go
+on being checked and their messages delivered, and the classic sessions go
+on as they do behind a hidden window. On other systems the app's slot for
+the owner stays empty: the preference is "not supported", and a switching is
+refused with nothing saved.
+
+- **The rule: the window is never hidden without a working way back.** One
+  `MenuBar` owns the preference, the icon and its updater; start-up, a
+  switching on and a switching off are one at a time. On: the icon first,
+  then the save, and only then does a close hide the window. Off: the hiding
+  stops first, then the window is shown, then the save, and only then does
+  the icon go. A failure leaves the state that worked; nothing is undone by a
+  write. Once the app is on its way out (Quit, ⌘Q, a signal, any exit),
+  nothing is hidden any more: a Quit is never turned into a hiding.
+- **A close hides nothing by itself.** The app holds the close back, gives
+  the asking a number (`MenuBar::hiding`) and says `menu-bar:hiding
+  {request}` to the page. The window is hidden only when the page answers
+  with that number (`menu_bar_hide_ready`): the outstanding asking only,
+  within `HIDE_WAIT` (5 s), while closing is still a hiding, asked once more
+  on the main thread at the moment of hiding. "Show bot-hq", a switching off
+  and every click on the Dock (`RunEvent::Reopen`) take an asking back.
+- **The page answers when nothing is left that must not go on behind a hidden
+  window** (`frontend/src/lib/hideGuards.ts`, `hooks/useHideToMenuBar.ts`).
+  `answerHiding` runs the registered guards (a meeting dialog pauses its
+  meeting, open or only just closed), waits for all work that keeps the
+  window (`holdWindowFor`: every microphone that is being asked for, whatever
+  became of the dialog that asked), and only then answers. From the asking
+  until the app's word on the answer nothing that needs the window is
+  started: `holdWindowFor` starts nothing, and a meeting's Start and Resume
+  say so. A guard that fails means no answer, and the window stays. A
+  microphone question that is left unanswered keeps the window for as long.
+- **The icon's menu** has a line, "Show bot-hq" and "Quit bot-hq". The line
+  says when native tasks were last CHECKED, as a clock time, or why they are
+  not being checked (`mark_of`); it is no proof that a task runs. A "⚠"
+  stands beside the icon when the planner is not available, the last check
+  failed or could not read Claude Code's list, or it is older than a minute.
+  Everything of the icon is made, changed and let go of on the app's main
+  thread; the line's updater never waits for that thread, and each icon has
+  a number no other icon has.
+- **What the checkbox shows is what the app says** (`menu_bar_get`: `supported`,
+  `wanted`, `effective`, `trouble`). The app says `menu-bar:changed` whenever
+  what stands differs from what was last noted; the checkbox listens before
+  it reads, and reads anew at every mount.
+- **Not shown by a real run yet:** the icon, hiding on close, "Show", the Dock
+  click, Quit from the icon and a live meeting's microphone going off before
+  the window goes are behind stand-ins in the tests.
 
 ## Glossary
 

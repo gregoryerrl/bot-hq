@@ -1,6 +1,6 @@
 # bot-hq — Codebase Map
 
-**What this is.** The repository split into fourteen live AREAS (plus one recorded as REMOVED) so that
+**What this is.** The repository split into sixteen live AREAS (plus one recorded as REMOVED) so that
 exploring, studying, auditing or fixing bot-hq can happen one area at a time
 instead of hopping across the tree. For each area: what it does, its files and
 their roles, its entry points, its SEAMS (the joins that cross into other areas —
@@ -58,7 +58,7 @@ listed. `PINNED`/`UNPINNED` verdicts are as of HEAD `f8127b0` (2026-08-15); late
 | **L** FE — Context Library UI | the 2-pane CL explorer/editor, ContextManager, FileViewerDialog | `frontend/src/app/ContextLibrary*` | ARCHITECTURE §Context Library |
 | **M** Docs + repo hygiene | canonical docs, `docs/`, examples, packaging, deps | repo root, `docs/`, `examples/`, `packaging/`, `site/` | `CLAUDE.md` read order |
 | **N** Session meeting | the per-session voice meeting (slice 1): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
-| **O** Native tasks | the per-project planner over Claude Code's own background sessions, and the project Driver; behind an import border | `src/native/` | `docs/plans/2026-11-10-native-tasks-and-driver.md` |
+| **O** Native tasks | the per-project planner over Claude Code's own background sessions (slice 1; the project Driver, slice 2, is not built), behind an import border; and the opt-in menu bar preference | `src/native/`, `src/tauri_cmd/native.rs`, `src/menu_bar.rs`, FE `Projects`/`ProjectPlanner`/`TaskPage` | ARCHITECTURE §Native tasks, §The menu bar; `docs/plans/2026-11-10-native-tasks-and-driver.md` |
 
 Cross-cutting traces (the paths a request actually takes) are in §13; the seams
 table is §14.
@@ -926,9 +926,12 @@ false).
 
 **What it does.** The area the project planner is built in (plan:
 `docs/plans/2026-11-10-native-tasks-and-driver.md`). It starts, follows and
-steers Claude Code's own background sessions and hosts the project Driver; it
-runs no coding agent of its own. It is fenced: the crate paths it may name are
-the short list in the border test.
+steers Claude Code's own background sessions, one per task; it runs no coding
+agent of its own. Slice 2, not built yet, puts the project Driver here. It is
+fenced: the crate paths it may name are the short list in the border test.
+The menu bar preference (`src/menu_bar.rs`) is listed here too: it exists so
+that tasks go on being checked while the window is closed, and is otherwise
+the host shell's.
 
 | path | role | size |
 |---|---|---|
@@ -965,6 +968,14 @@ the short list in the border test.
 | `tests/native_hook_test.rs` | the BUILT binary's `native-hook` arm as Claude Code runs it (Unix): a follow-up printed as the `Stop` hook's answer and reported back; nothing printed and exit 0 with no app; and whatever follows `native-hook`, the binary is never the GUI (each run gets its own data directory, checked to be untouched) | S |
 | `tests/native_library_test.rs` | `src/native/library.rs` against a real bridge, storage and git-backed library folder: a task file written, indexed and named in the history; a renamed file still its task; the boundaries file never written; credential and hidden files neither read nor listed; a save from a stale copy refused whoever holds it (a writer's first save, the same writer's older copy, a hand edit, a rename, two saves at once); the shrink guard kept for the Driver | M |
 | `tests/native_border_test.rs` | reads each file under `src/native/` as Rust tokens (so comments and strings are not code): every `crate::` path must be on the allowed list (in `library.rs` alone also `crate::signaling::SignalingBridge`, the bridge's record of the library's last push `crate::signaling::{LibraryPushSeen, LibraryPushKind}`, and `crate::meeting::tools::cl_exclusion`, each named as a single item); a root-level group or glob, a `super` chain above the area, `crate as`, `extern crate`, `bot_hq::`, a `path = …` attribute key and `include!` are refused, as is a file that does not lex; a second test proves the detector on each form; a third ties the one fact the area shares with the policy layer without naming it, the marker of a managed git hook: hooks the policy layer itself installs are the hooks the native checkout finds (`MANAGED_MARKER` is written down in both) | M |
+
+**Entry points.** `main.rs`: the `native-hook` arm (`native::hook::run`, taken before any window) · `Handle::<Native>::new()` before the signal handlers · `tauri_cmd::native::start` at setup (the area starts by itself; `native:changed` is emitted from there) · `see_out_at_exit` at `RunEvent::Exit` and `see_out_on_signal` in both signal tasks. The window: a `native_*` command → `NativeHandle::admit` → a method of `Native` (`area.rs`: `projects`, `board`, `page`, `enable`, `set_git_rule`, `look`, `create`, `mark`, `start`, `follow_up`, `send_again`, `cancel`, `hold`, `deliver_now`, `stop`, `remove`, `release`, `view_open`, `view_close`). Claude Code: a task's `Stop` hook → `bot-hq native-hook turn-end` → `hook.sock` → `HookServer` → `FollowUps::turn_end`. By itself: `Watcher::run` → `tick` → `act` → `Runner::pump` / `Runner::look_again`. The menu bar: the app's `Slot`, filled at setup on macOS (`MenuBar::start`); the main window's `CloseRequested` → `Slot::close_requested` / `hiding`; `RunEvent::Reopen` → `menu_bar::reopened`; the icon's menu → `os::on_menu_event`; the window's `menu_bar_*` commands.
+
+**Seams.** The area names almost nothing outside itself (the border test's list), so its joins are few and each is a §14 row: the managed-hook marker it shares with the policy layer without naming it (#31); a task's terminal in the session terminals' registry, commands and events (#32); the library write through the bridge (#33); the area's end at each of the app's ways out (#34); the turn-end hook from Claude Code through the binary's arm to the claim (#35); hiding the window and the page's answer (#36); the command set and the window's `invoke` literals (#37). By design it has NO join with the ring, the roster, the policy layer or the Tool Gate.
+
+**Tests pin.** The border: every `crate::` path under `src/native/`, and the detector itself (`tests/native_border_test.rs`). The database: created twice without change, another build's file refused, one whole file left by `close` (`db.rs`). Task files: every byte kept, a renamed file still its task, a number carried twice held by neither (`taskfile.rs`, `tests/native_tasks_test.rs`); a save over a stale copy refused, the boundaries file never written, credential and hidden files neither read nor listed (`tests/native_library_test.rs`). The `claude` commands: the prompt after `--`, the kept variables, the recorded replies, a command over its limit killed alone (`claude_cli.rs`). The list: unreadable is unknown, "no process" only for the stopped row, an entry that could contradict takes it away (`registry.rs`). The runner: one operation on a task at a time, written down first; every refusal of a start; a lost launch reply found by the run's name; a wake only on "no process"; nothing repeated while an operation is unsettled; the Driver's stop, removal, "deliver now" and release refused; every request held to the run it was asked of, also after waiting (`runner.rs`). Follow-ups: one claim, in order, none while held, attached or unsettled; only "not printed" re-queues, once (`followups.rs`); the built binary's hook arm prints a follow-up, prints nothing without the app, and is never the GUI (`tests/native_hook_test.rs`). Receipts: by the row's shape and date, never by its words (`transcript.rs`). The watcher: what cannot be read changes nothing; a message called uncertain only late and after a whole re-reading; copies written down and left alone (`watch.rs`). Views: only the newest closes; a client that ends by itself; a stop ends the view first (`view.rs`); a command terminal never under a session's key and without the session variable (`core/terminal.rs`). The area's life: the start counted, commands let in only while up, one ending within its deadline, the order of building and ending, a start that the app's closing overtakes (`handle.rs`, `area.rs`). The window: view logic and which buttons show (`nativeTasks.test.ts`), each screen against a stand-in backend. The menu bar: the order of a switching on and off and what each failure leaves, the hide handshake, Quit never a hiding (`menu_bar.rs`); the page's side (`hideGuards.test.ts`, `useHideToMenuBar.test.ts`, `MeetingDialog.test.tsx`, `MenuBarPreference.test.tsx`). **Not pinned:** anything through the real window, the real `claude`, the real icon or a real quit (stand-ins everywhere; checks on an isolated copy before the check-in); the `main.rs` call sites of #34 and #36.
+
+**Recipes.** *Something new the user can do to a task:* the rule in `runner.rs` (or `tasks.rs`), a method of `Native` in `area.rs`, a `native_*` command in `tauri_cmd/native.rs` (let in by `admit`, bound to `Actor::User`), its line in `collect_commands!`, then `nativeTasks.ts` (`actionsFor` decides which button shows) and the screen. *A new `claude` command or reply:* only in `claude_cli.rs` (the argv builder, the reader of what it prints, the `ClaudeCli` trait and the tests' stand-in). *A new table or column:* `db.rs`; once a build with the area has run on real data, a new `user_version` with its own step, never a change in place. *A crate path the area does not name yet:* the list in `tests/native_border_test.rs` is the decision, not a formality: a new entry is a new join, and gets a §14 row. *Something to put away before the window is hidden:* `registerHideGuard` for what a component can stop at once, `holdWindowFor` for work that cannot be taken back.
 
 ---
 
@@ -1010,6 +1021,30 @@ the short list in the border test.
    → `check_plugin_grant` (catalog ∧ enabled ∧ consent) → `dispatch` → storage /
    `AppState` (ownership-fenced) → response; heartbeat sweep in `main.rs` →
    `plugin:crashed`.
+7. **A native task's start.** `ProjectPlanner` Start → `native_task_start`
+   (`src/tauri_cmd/native.rs`) → `NativeHandle::admit` → `Native::start`
+   (`src/native/area.rs`) → `Tasks::brief_at_launch` (a look at the task files,
+   the brief as it is, the project's git rule) → `Runner::start` (an `ops` row
+   first; its refusals; `Checkouts::refresh`; the `runs` row;
+   `launch::write_settings`; `ClaudeCli::launch`; the session taken from
+   `claude agents --json --all` by the run's name) → the status `running` and a
+   line in the task file's log → `native:changed` → the planner reads again
+   (`board.rs`).
+8. **A follow-up to a native task.** `native_task_follow_up` → `Native::follow_up`
+   → `Runner::follow_up_of` (`FollowUps::enqueue`, then `pump`: a wake only when
+   the list shows "no process"). Otherwise it waits for the session's next turn
+   end: Claude Code runs the task's `Stop` hook → `bot-hq native-hook turn-end`
+   (`src/native/hook.rs`) → `hook.sock` → `HookServer` → `FollowUps::turn_end`
+   (the claim, in one statement) → the hook prints it as the reason not to stop
+   and reports back. Later `Watcher::tick` reads the session's transcript
+   (`transcript::Follow`) → `FollowUps::accept`, or `mark_uncertain` when it is
+   not found in time.
+9. **Closing the window with the menu bar preference on.** `CloseRequested`
+   (`src/main.rs`) → `Slot::close_requested` says `Hide` → the close is held
+   back, `Slot::hiding` gives a number → `menu-bar:hiding {request}` →
+   `useHideToMenuBar` → `answerHiding` (`frontend/src/lib/hideGuards.ts`: the
+   guards, the kept work) → `menu_bar_hide_ready(request)` →
+   `MenuBar::hide_ready` → `Os::hide_window`, asked once more on the main thread.
 
 ---
 
@@ -1051,6 +1086,13 @@ half does not count. Details, evidence and the cheapest pins are in
 | 28 | mentions: picker → `parse_mention_slugs` → summons (J → B1) | `resolve_mentions` → `notify_ring_user_message(mentions)` | parser + ring PINNED; slug→id→ring hop UNPINNED |
 | 29 | capability set → MCP tool gate (A ↔ C1) | `required_for` (one map, four consumers) | DERIVED + PINNED |
 | 30 | boot orphan sweeps (G → F) | `halt_orphaned_busy_sessions`, `withdraw_pending_tray_for_closed_or_orphaned` | storage PINNED; main.rs call sites UNPINNED; predicate reads fail-open telemetry |
+| 31 | the managed-hook marker (E ↔ O) | `MANAGED_MARKER` in `src/policy/hooks.rs` ↔ `MANAGED_MARKER` in `src/native/checkout.rs` (written twice: the border forbids the area the policy layer's name) | PINNED (`the_native_checkout_finds_the_hooks_the_policy_layer_installs`, `tests/native_border_test.rs`) |
+| 32 | a task's terminal in the session terminals' registry (O → B2 → G → K) | `Views::open` → `TerminalRegistry::ensure_command` (key `native:run:<run>`) → `terminal:output` → `TerminalPane` | registry PINNED (a command terminal is refused a session's key and gets no session variable, `core/terminal.rs`; `view.rs`); the hop through the real window UNPINNED |
+| 33 | the native library write → the bridge's guarded CL write (O → C2 → F) | `src/native/library.rs` → `SignalingBridge` (conditional on what the writer last saw) | PINNED (`tests/native_library_test.rs`: a real bridge, storage and git-backed folder) |
+| 34 | the native area's end ↔ the app's ways out (O ↔ G) | `Handle::shut_down` ← `see_out_at_exit` (`RunEvent::Exit`), `see_out_on_signal` (both signal tasks) | the two helpers PINNED (`src/tauri_cmd/native.rs`); their `main.rs` call sites UNPINNED (a check on an isolated copy: quit, and the log's line) |
+| 35 | the turn-end hook: Claude Code → the binary's arm → the socket → the claim (O ↔ G) | `launch::stop_hook_command` → `main.rs` `native-hook` → `hook::run` → `HookServer` → `FollowUps::turn_end` | the command's text, the built binary's arm (`tests/native_hook_test.rs`), the server and the claim PINNED; that Claude Code runs the hook and takes its answer UNPINNED (measured by hand on 2.1.322) |
+| 36 | hiding the window ↔ the page's answer (G ↔ J/K) | `CloseRequested` → `Slot::hiding` → `menu-bar:hiding` → `useHideToMenuBar` → `answerHiding` → `menu_bar_hide_ready` → `MenuBar::hide_ready` | each half PINNED (`menu_bar.rs`; `hideGuards.test.ts`, `useHideToMenuBar.test.ts`, `MeetingDialog.test.tsx`); the event's name and the `main.rs` hop UNPINNED (as #27) |
+| 37 | `native_*` / `menu_bar_*` commands ↔ `collect_commands!` ↔ the window's `invoke` literals (G ↔ K) | `src/tauri_specta_gen.rs`; `usePlanner.ts` and the screens | the command set constructs (`src/tauri_cmd/native.rs`); otherwise UNPINNED, as #26 and #27 |
 
 ---
 

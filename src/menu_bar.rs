@@ -31,6 +31,17 @@
 //! [`Os::show_window`]) may then never return, and nothing the exit needs
 //! may wait for it in turn.
 //!
+//! **A close that is to be a hiding hides nothing by itself.** Saying
+//! something to the page is not the page having done it, and a meeting's
+//! microphone has to be let go of before its window goes. So the close is
+//! held back, the asking gets a number ([`MenuBar::hiding`]) and is said to
+//! the page, and the window is hidden only for the page's answer to that
+//! number ([`MenuBar::hide_ready`]): the asking that is still out, within
+//! [`HIDE_WAIT`], while closing is still a hiding and the app is not on its
+//! way out, asked once more on the main thread at the moment of hiding.
+//! Whatever wants the window takes the asking back
+//! ([`MenuBar::cancel_hiding`]; a click on the Dock, [`reopened`]).
+//!
 //! **The line in the icon's menu** says when the tasks were last checked,
 //! and why they are not, when they are not ([`mark_of`]). It is no proof
 //! that anything runs. Each icon has its own updater, which posts a new line
