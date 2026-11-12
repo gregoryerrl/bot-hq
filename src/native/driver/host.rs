@@ -27,12 +27,14 @@
 //! it names. No write to the database, no person, no tool and no send to
 //! Codex is waited for in that loop.
 //!
-//! **Every task is seen out.** The work on a request can break off (a
-//! panic). Then Codex is told that the host could not handle the request,
-//! unless something was sent for it already: never a decision, a grant or an
+//! **Every task is seen out, and no request is left without an answer by a
+//! host that goes on.** The work on a request can break off (a panic). Then
+//! Codex is told that the host could not handle the request, unless
+//! something was sent for it already: never a decision, a grant or an
 //! answer in the user's name ([`Requests::task_failed`]). If even that
-//! breaks, the request is let go of without a record, and that is noted
-//! ([`Requests::forget`]). How many tasks broke is counted
+//! breaks, nobody can answer for the request any more: it is let go of
+//! without a record, which is noted ([`Requests::forget`]), and the host
+//! ends, saying why. How many tasks broke is counted
 //! ([`Host::broken_work`]).
 //!
 //! **The end, in this order:** nothing more arrives, and every open request
@@ -563,15 +565,21 @@ struct Run {
     works: Arc<Works>,
     status: watch::Sender<Status>,
     notes: mpsc::UnboundedSender<Notification>,
+    /// For a task that can no longer answer for its request: the host ends for it.
+    cannot_go_on: mpsc::UnboundedSender<String>,
 }
 
 impl Run {
     /// Run `work` as a task of the host and see it out. When the work on a
     /// request breaks off, Codex is told that the host could not handle the
-    /// request; when that breaks too, the request is let go of.
+    /// request. When that breaks too, nobody can answer for the request any
+    /// more (whether something went out for it is not known, so nothing is
+    /// sent now): the request is let go of, and the host ends for it. A
+    /// host that cannot answer does not go on as if it could.
     fn supervise(&self, request: Option<ServerRequest>, work: BoxFuture<'static, ()>) {
         let counted = self.works.begin();
-        let (works, requests, client, host) = (Arc::clone(&self.works), Arc::clone(&self.requests), Arc::clone(&self.client), self.host.clone());
+        let (works, requests, client, host, cannot_go_on) =
+            (Arc::clone(&self.works), Arc::clone(&self.requests), Arc::clone(&self.client), self.host.clone(), self.cannot_go_on.clone());
         tokio::spawn(async move {
             let _counted = counted;
             let Err(broke) = tokio::spawn(work).await else { return };
@@ -591,6 +599,7 @@ impl Run {
             };
             if repair.await.is_err() {
                 requests.forget(&host, &request);
+                let _ = cannot_go_on.send(format!("the work on a request ({}) broke off and could not be answered for", request.method));
             }
         });
     }
@@ -656,7 +665,7 @@ struct Ending {
 }
 
 impl Ending {
-    /// bot-hq's own doing: asked to end, or given up.
+    /// bot-hq's own doing: asked to end, given up, or unable to go on.
     fn from_here(why: String) -> Self {
         Self { why, look_for_its_own_end: false, its_own_end_is_why: false }
     }
@@ -668,6 +677,7 @@ async fn read(
     me: Run,
     mut incoming: mpsc::UnboundedReceiver<OwnerIncoming>,
     mut stop: watch::Receiver<Option<String>>,
+    mut cannot_go_on: mpsc::UnboundedReceiver<String>,
     seed: Seed,
     start_within: Duration,
 ) -> Ending {
@@ -686,6 +696,7 @@ async fn read(
                 };
                 break Ending::from_here(why);
             }
+            Some(why) = cannot_go_on.recv() => break Ending::from_here(why),
             stepped = &mut steps, if !started => match stepped {
                 Ok(thread) => {
                     started = true;
@@ -866,6 +877,7 @@ impl Host {
         let (stop, stopping) = watch::channel(None);
         let status = watch::channel(Status::Starting).0;
         let (notes, passed_on) = mpsc::unbounded_channel();
+        let (cannot_go_on, could_not) = mpsc::unbounded_channel();
         let me = Run {
             host: id.clone(),
             requests: Arc::clone(requests),
@@ -874,8 +886,9 @@ impl Host {
             works: Arc::clone(&works),
             status: status.clone(),
             notes,
+            cannot_go_on,
         };
-        let reading = Box::pin(read(me, incoming, stopping, seed, limits.start));
+        let reading = Box::pin(read(me, incoming, stopping, could_not, seed, limits.start));
         let owner = Owner { host: id.clone(), requests: Arc::clone(requests), works: Arc::clone(&works), status: status.clone() };
         let owner = tokio::spawn(own(owner, reading, tasks, wires.process, kept, limits));
         Ok(Self { id, project: project.to_string(), requests: Arc::clone(requests), client, works, stop, status, notes: Some(passed_on), owner: Some(owner), lost: false })
@@ -2059,18 +2072,23 @@ mod tests {
         free(&w).await;
     }
 
-    /// The work on a request breaks off, and so does saying so. The
-    /// request is let go of without a record, which is noted, so that the
-    /// host can still end.
+    /// The work on a request breaks off, and so does saying so. Codex may
+    /// then wait for an answer that nobody can give any more (whether one
+    /// went out is not known, so none is sent now). The host does not go on
+    /// as if it were usable: it ends by itself, and says why. The request
+    /// is let go of without a record, which is noted.
     #[tokio::test]
-    async fn a_request_whose_work_and_whose_repair_both_break_is_let_go_of() {
+    async fn a_request_whose_work_and_whose_repair_both_break_ends_the_host() {
         let mut w = started(Setup::default()).await;
         w.requests.break_repairs();
         w.codex.say(tool_call(json!(1), "break", json!({}))).await;
-        until("the task has ended", || w.host.broken_work() == 1 && w.host.works.count() == 0).await;
-        assert!(w.codex.hears_nothing().await);
+        let (why, _) = ended(&w).await;
+        assert!(why.contains("could not be answered for") && why.contains("item/tool/call"), "{why}");
+        assert_eq!(w.host.broken_work(), 1);
+        assert!(w.seen.killed(), "the process of a host that could not answer was left running");
+        assert!(w.codex.hears_nothing().await, "something was sent for a request whose work and repair had both broken off");
         assert!(w.requests.trouble(PROJECT).is_some_and(|trouble| trouble.count == 1 && trouble.last.contains("broke off")), "{:?}", w.requests.trouble(PROJECT));
-        assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over, "a request nobody could answer for held the host");
+        // Nobody had to shut it down.
         free(&w).await;
     }
 
