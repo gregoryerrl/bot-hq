@@ -48,8 +48,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const listeners: Record<string, (e: { payload: unknown }) => void> = {};
+/** What the pane calls to stop listening for output. */
+const unlistened = vi.fn();
 /** How the subscription to the terminal's output answers: at once, unless a test holds it. */
-let listening: () => Promise<() => void> = () => Promise.resolve(() => {});
+let listening: () => Promise<() => void> = () => Promise.resolve(unlistened);
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((name: string, cb: (e: { payload: unknown }) => void) => {
     listeners[name] = cb;
@@ -67,7 +69,8 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", ResizeObserverStub);
   invokeMock.mockClear();
   snapshots = [];
-  listening = () => Promise.resolve(() => {});
+  listening = () => Promise.resolve(unlistened);
+  unlistened.mockClear();
   delete listeners["terminal:output"];
   termInstance.write.mockReset();
   termInstance.write.mockImplementation((_d: unknown, cb?: () => void) => cb?.());
@@ -124,9 +127,17 @@ describe("TerminalPane", () => {
     await Promise.resolve();
     expect(open).not.toHaveBeenCalled();
 
-    listens(() => {});
+    listens(unlistened);
     await waitFor(() => expect(written()).toEqual(["history"]));
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops listening when the pane is gone", async () => {
+    const view = render(<TerminalPane open={async () => opening("history")} active label="Task terminal" />);
+    await waitFor(() => expect(written()).toEqual(["history"]));
+    expect(unlistened).not.toHaveBeenCalled();
+    view.unmount();
+    expect(unlistened).toHaveBeenCalledTimes(1);
   });
 
   it("says so, and opens nothing, when its output cannot be listened to", async () => {
@@ -239,6 +250,13 @@ describe("TerminalPane", () => {
     expect(written()).toEqual(["history"]);
     answer(snapshot("historyabcdef"));
     await waitFor(() => expect(written()).toEqual(["history", "historyabcdef", "gh"]));
+    // One reading closed the hole: what arrived meanwhile asked for no reading of its own,
+    // and the pane follows the terminal on.
+    expect(commands("terminal_snapshot")).toHaveLength(1);
+    expect(termInstance.writeln).not.toHaveBeenCalled();
+    output(15, "ij");
+    expect(written().at(-1)).toBe("ij");
+    expect(unlistened).not.toHaveBeenCalled();
   });
 
   // Until the key is known the output of every terminal is kept, so what is
@@ -291,6 +309,8 @@ describe("TerminalPane", () => {
         "[bot-hq: this terminal can no longer be read (no terminal for native:run:7). What is shown above may be missing a piece.]",
       ),
     );
+    // It no longer listens for the terminal's output, and what still arrives is not written.
+    expect(unlistened).toHaveBeenCalledTimes(1);
     output(13, "more");
     expect(written()).toEqual(["history"]);
     expect(commands("terminal_snapshot")).toHaveLength(1);
@@ -308,6 +328,7 @@ describe("TerminalPane", () => {
       ),
     );
     expect(commands("terminal_snapshot")).toHaveLength(RESYNCS_IN_A_ROW_MAX);
+    expect(unlistened).toHaveBeenCalledTimes(1);
   });
 
   // Only readings in a row that close nothing count: a hole that was closed is over.
@@ -358,7 +379,8 @@ describe("TerminalPane", () => {
     await waitFor(() =>
       expect(termInstance.writeln).toHaveBeenCalledWith("[failed to open terminal: the task has no run]"),
     );
-    // Output of any key is still not this terminal's.
+    // Nothing is there to follow: it stops listening, and what still arrives is not written.
+    expect(unlistened).toHaveBeenCalledTimes(1);
     output(0, "stray");
     expect(written()).toEqual([]);
   });

@@ -179,9 +179,6 @@ export function TerminalPane({
     // so live chunks can't render ahead of the history they follow.
     let ready = false;
     let queue: (Chunk & { key: string })[] = [];
-    // An opening that failed, or a terminal that can no longer be followed:
-    // nothing more is written for it.
-    let failed = false;
     let resyncs = 0;
     // True while xterm parses a snapshot. xterm answers the terminal queries
     // it reads (device attributes `ESC[c`, cursor position `ESC[6n`, the OSC
@@ -194,10 +191,19 @@ export function TerminalPane({
     // from the snapshot's end on, so it is new, and is answered as usual.
     let replaying = false;
 
+    const stopListening = () => {
+      unlisten?.();
+      unlisten = undefined;
+    };
+
+    // An opening that failed, or a terminal that can no longer be followed:
+    // the pane says so, and stops listening. Nothing more is written for it
+    // (it is never made ready again; a piece that was already on its way is
+    // kept and let go with the pane).
     const fail = (line: string) => {
-      failed = true;
       ready = false;
       queue = [];
+      stopListening();
       term.writeln(line);
     };
 
@@ -267,7 +273,7 @@ export function TerminalPane({
     };
 
     const onOutput = (payload: OutputPayload) => {
-      if (disposed || failed) return;
+      if (disposed) return;
       if (key !== null && payload.session_id !== key) return;
       const chunk = {
         key: payload.session_id,
@@ -324,7 +330,7 @@ export function TerminalPane({
 
     return () => {
       disposed = true;
-      unlisten?.();
+      stopListening();
       dataSub.dispose();
       keySub.dispose();
       webglRef.current?.dispose();
