@@ -89,6 +89,7 @@ const EARLIER_HOST: &str = "an earlier Driver of this project ended while this r
 /// A row's `sent` from the moment its answer is on record until what came of sending it is.
 const SENDING: &str = "sending";
 const SENT_UNKNOWN: &str = "not known: bot-hq ended before it noted whether this was queued";
+const LET_GO: &str = "whoever ran the Driver's host let go of it";
 const SECOND_UNDER_ONE_ID: &str = "a second request arrived under an id that was still waiting; it was not answered";
 
 /// One start of a project's Driver process: every start has its own.
@@ -161,6 +162,15 @@ pub struct PendingView {
     pub shown: bool,
 }
 
+/// What of a project's requests could not be written down, or was let go
+/// of without a record: how often, and the last of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    pub count: u64,
+    pub last: String,
+    pub at: String,
+}
+
 /// Something of a project's requests changed: whoever shows them reads again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changed {
@@ -206,7 +216,13 @@ fn asked(body: &Value) -> Result<Vec<Question>, String> {
         if !ids.insert(id) {
             return Err("two of its questions have one id".to_string());
         }
-        let flag = |name: &str| one.get(name).and_then(Value::as_bool).unwrap_or(false);
+        // A mark that is left out is a no (its default). One that is neither yes nor no is not
+        // guessed at: a secret would be kept, or a free answer refused, on that guess.
+        let flag = |name: &str| match one.get(name) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(set)) => Ok(*set),
+            Some(_) => Err(format!("a question's {name} cannot be read")),
+        };
         let labels: Vec<String> = match one.get("options") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(options)) => {
@@ -214,9 +230,10 @@ fn asked(body: &Value) -> Result<Vec<Question>, String> {
             }
             Some(_) => return Err("a question's options cannot be read".to_string()),
         };
+        let (other, secret) = (flag("isOther")?, flag("isSecret")?);
         // Options bind only when there are some and nothing else may be said.
-        let one_of = (!labels.is_empty() && !flag("isOther")).then_some(labels);
-        questions.push(Question { id: id.to_string(), one_of, secret: flag("isSecret") });
+        let one_of = (!labels.is_empty() && !other).then_some(labels);
+        questions.push(Question { id: id.to_string(), one_of, secret });
     }
     Ok(questions)
 }
@@ -363,6 +380,8 @@ struct Host {
     project: String,
     /// Why it is closing, once it is.
     closed: Option<String>,
+    /// Whoever runs the host still has work of its own under way ([`Requests::keep`]).
+    kept: bool,
 }
 
 #[derive(Default)]
@@ -371,6 +390,8 @@ struct Live {
     entries: HashMap<Key, Entry>,
     /// The requests that wait, by their row.
     rows: HashMap<i64, Key>,
+    /// What could not be written down, by project.
+    troubles: HashMap<String, Trouble>,
 }
 
 impl Live {
@@ -417,6 +438,32 @@ impl Drop for Asked {
             self.requests.live().hosts.remove(&self.host);
             self.requests.left.send_modify(|moved| *moved += 1);
         }
+    }
+}
+
+/// A host that is kept by whoever runs it ([`Requests::keep`]). Letting go
+/// of this closes the host, if nothing has, and frees the project once
+/// nothing of the host's requests is on record.
+pub struct Kept {
+    requests: Arc<Requests>,
+    host: HostId,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.requests.close_host(&self.host, LET_GO);
+        {
+            let mut live = self.requests.live();
+            if let Some(open) = live.hosts.get_mut(&self.host) {
+                open.kept = false;
+            }
+            // Closed, by now. With none of its requests on record it is over; else the last
+            // of them to be let go of takes the host with it.
+            if !live.entries.keys().any(|key| key.0 == self.host) {
+                live.hosts.remove(&self.host);
+            }
+        }
+        self.requests.left.send_modify(|moved| *moved += 1);
     }
 }
 
@@ -553,7 +600,7 @@ impl Requests {
             if live.hosts.values().any(|earlier| earlier.project == project) {
                 bail!("the Driver of {project} has a host already, or its earlier one has not finished ending");
             }
-            live.hosts.insert(host.clone(), Host { project: project.to_string(), closed: None });
+            live.hosts.insert(host.clone(), Host { project: project.to_string(), closed: None, kept: false });
         }
         // The project is held from here. The statement below runs as work of its own, so that
         // whoever asked can go away: the project stays held until the statement is over
@@ -658,15 +705,55 @@ impl Requests {
     /// Codex's word that the request `native_id` is resolved. A request that
     /// is not settled is withdrawn; anything else is left as it is. It is no
     /// proof that what an answer chose was done.
-    pub fn resolved(&self, host: &HostId, native_id: &Value) {
-        self.live().settle(&key_of(host, native_id), Settled::Cleared);
+    ///
+    /// The word names the request by its id of the wire, and the thread it
+    /// belongs to (`thread`). When the request's own body names a thread as
+    /// well, the two have to be the same: Codex 0.163.0 announces a
+    /// resolution on the thread that issued the request. A word that names
+    /// another thread clears nothing, and that is noted. `true`: this
+    /// withdrew the request.
+    pub fn resolved(&self, host: &HostId, native_id: &Value, thread: Option<&str>) -> bool {
+        let key = key_of(host, native_id);
+        let another = {
+            let mut live = self.live();
+            let of_another = live.entries.get(&key).and_then(|entry| {
+                let its_own = entry.body.get("threadId").and_then(Value::as_str)?;
+                (thread.is_some_and(|named| named != its_own)).then(|| entry.project.clone())
+            });
+            match of_another {
+                Some(project) => project,
+                None => return live.settle(&key, Settled::Cleared),
+            }
+        };
+        self.note_trouble(&another, "Codex's word that a request is resolved named another thread than the request's own; nothing was cleared".to_string());
+        false
+    }
+
+    /// Note something of `project`'s requests that could not be written
+    /// down, or was let go of without a record, for whoever shows the
+    /// Driver's standing ([`Self::trouble`]). `what` holds no answer.
+    fn note_trouble(&self, project: &str, what: String) {
+        {
+            let mut live = self.live();
+            let count = live.troubles.get(project).map_or(0, |earlier| earlier.count) + 1;
+            live.troubles.insert(project.to_string(), Trouble { count, last: what, at: now() });
+        }
+        self.changed(project);
+    }
+
+    /// What of `project`'s requests could not be written down since bot-hq
+    /// started: `None` when there was nothing. A record that looks whole is
+    /// no proof while this says otherwise.
+    pub fn trouble(&self, project: &str) -> Option<Trouble> {
+        self.live().troubles.get(project).cloned()
     }
 
     /// Wait until nothing of these requests can still write, `within` at
     /// most: no host is open, closing or being opened, and no request is on
     /// record. `false`: not in that time. (A project is held from the
-    /// moment an opening begins until its statement is over, so this also
-    /// covers an opening whose asker went away.)
+    /// moment an opening begins until its statement is over, and by a host
+    /// until whoever runs it has let go of it, so this also covers an
+    /// opening whose asker went away.)
     pub async fn at_rest(&self, within: Duration) -> bool {
         let mut left = self.left.subscribe();
         let until = Instant::now() + within;
@@ -681,6 +768,24 @@ impl Requests {
                 return false;
             }
         }
+    }
+
+    /// Let go of a request whose work could not even say that it failed
+    /// ([`Self::task_failed`] broke off too), so that its host can end.
+    /// Nothing is sent and nothing is written: its row, if it has one, stays
+    /// as it is, and a later host of the project calls its outcome not on
+    /// record. That is noted. Said again, it does nothing.
+    pub fn forget(&self, host: &HostId, request: &ServerRequest) {
+        let key = key_of(host, &request.id);
+        let project = {
+            let mut live = self.live();
+            let project = live.entries.get(&key).map(|entry| entry.project.clone());
+            live.settle(&key, Settled::Taken);
+            project
+        };
+        let Some(project) = project else { return };
+        self.finish(&key);
+        self.note_trouble(&project, format!("the work on a request ({}) broke off and could not say so; what became of the request is not on record", request.method));
     }
 
     /// The whole of a request that is the user's to answer: its row, the
@@ -706,6 +811,9 @@ impl Requests {
             Ok(row) => row,
             Err(failed) => {
                 tracing::warn!(method = %request.method, "a Driver's request could not be written down, so it is not shown: {failed:#}");
+                if let Some(project) = self.live().entries.get(&key).map(|entry| entry.project.clone()) {
+                    self.note_trouble(&project, format!("a request ({}) could not be written down, so it was not shown: {failed:#}", request.method));
+                }
                 return self.task_failed(host, request, reply).await;
             }
         };
@@ -850,6 +958,7 @@ impl Requests {
         let Some(project) = project else { return };
         if let Err(failed) = self.insert_as(&project, host, request, "unsupported", Some(SECOND_UNDER_ONE_ID), None, None).await {
             tracing::warn!(method = %request.method, "a second request under a live id could not be written down: {failed:#}");
+            self.note_trouble(&project, format!("a second request under a live id ({}) could not be written down: {failed:#}", request.method));
         }
     }
 
@@ -960,35 +1069,55 @@ impl Requests {
         Ok(())
     }
 
+    /// Keep `host` for whoever runs it: the project stays held until what
+    /// this returns is let go of, also when the host is closed and nothing
+    /// of its requests is on record any more. The one who runs a host has
+    /// work of its own (its process, its tasks), and the next host of the
+    /// project must not begin beside it. Letting go closes the host, if
+    /// nothing has ([`Self::close_host`]).
+    pub fn keep(self: &Arc<Self>, host: &HostId) -> Kept {
+        if let Some(open) = self.live().hosts.get_mut(host) {
+            open.kept = true;
+        }
+        Kept { requests: Arc::clone(self), host: host.clone() }
+    }
+
     /// The host is ending, and why: nothing more arrives at it, and every
     /// request of it that is not settled is, as ended. Their own work writes
     /// that down and lets go of them ([`Self::drained`] waits for that).
     pub fn close_host(&self, host: &HostId, why: &str) {
-        let mut live = self.live();
-        match live.hosts.get_mut(host) {
-            Some(open) if open.closed.is_none() => open.closed = Some(why.to_string()),
-            _ => return,
+        {
+            let mut live = self.live();
+            let kept = match live.hosts.get_mut(host) {
+                Some(open) if open.closed.is_none() => {
+                    open.closed = Some(why.to_string());
+                    open.kept
+                }
+                _ => return,
+            };
+            let its: Vec<Key> = live.entries.keys().filter(|key| &key.0 == host).cloned().collect();
+            for key in &its {
+                live.settle(key, Settled::Ended(why.to_string()));
+            }
+            if its.is_empty() && !kept {
+                live.hosts.remove(host);
+            }
         }
-        let its: Vec<Key> = live.entries.keys().filter(|key| &key.0 == host).cloned().collect();
-        for key in &its {
-            live.settle(key, Settled::Ended(why.to_string()));
-        }
-        if its.is_empty() {
-            live.hosts.remove(host);
-        }
+        self.left.send_modify(|moved| *moved += 1);
     }
 
     /// Wait until `host` is closed and nothing of it is under way, `within`
     /// at most: every request of it has written its last state and was let
-    /// go of. `false`: not in that time, or the host is still open.
+    /// go of, and whoever kept it has let go of it. `false`: not in that
+    /// time, or the host is still open.
     pub async fn drained(&self, host: &HostId, within: Duration) -> bool {
         let mut left = self.left.subscribe();
         let until = Instant::now() + within;
         loop {
             {
                 let live = self.live();
-                let closed = live.hosts.get(host).is_none_or(|open| open.closed.is_some());
-                if closed && !live.entries.keys().any(|key| &key.0 == host) {
+                let over = live.hosts.get(host).is_none_or(|open| open.closed.is_some() && !open.kept);
+                if over && !live.entries.keys().any(|key| &key.0 == host) {
                     return true;
                 }
             }
@@ -1005,8 +1134,8 @@ impl Requests {
             let mut live = self.live();
             let Some(entry) = live.entries.remove(key) else { return };
             let waited = entry.row.is_some_and(|row| live.rows.remove(&row).is_some());
-            let host_is_closed = live.hosts.get(&key.0).is_some_and(|open| open.closed.is_some());
-            if host_is_closed && !live.entries.keys().any(|other| other.0 == key.0) {
+            let host_is_over = live.hosts.get(&key.0).is_some_and(|open| open.closed.is_some() && !open.kept);
+            if host_is_over && !live.entries.keys().any(|other| other.0 == key.0) {
                 live.hosts.remove(&key.0);
             }
             waited.then_some(entry.project)
@@ -1021,9 +1150,9 @@ impl Requests {
     /// the row still says "waiting"; as a row of its own when it never
     /// waited, which is the request's row from then on.
     async fn write_last(&self, key: &Key, request: &ServerRequest, state: &str, kept: &str, sent: Option<&str>) {
-        let (row, shown_at) = match self.live().entries.get(key) {
-            Some(entry) => (entry.row, entry.shown_at.clone()),
-            None => (None, None),
+        let (row, shown_at, project) = match self.live().entries.get(key) {
+            Some(entry) => (entry.row, entry.shown_at.clone(), Some(entry.project.clone())),
+            None => (None, None, None),
         };
         let written = match row {
             _ if self.fails("before") => Err(anyhow::anyhow!("the test's failing write")),
@@ -1050,12 +1179,18 @@ impl Requests {
         };
         if let Err(failed) = written {
             tracing::warn!(method = %request.method, state, "what became of a Driver's request could not be written down: {failed:#}");
+            if let Some(project) = project {
+                self.note_trouble(&project, format!("what became of a request ({}: {state}) could not be written down: {failed:#}", request.method));
+            }
         }
     }
 
     /// Note what came of sending something for a request, in its row.
     async fn write_sent(&self, key: &Key, sent: &str) {
-        let row = self.live().entries.get(key).and_then(|entry| entry.row);
+        let (row, project) = match self.live().entries.get(key) {
+            Some(entry) => (entry.row, entry.project.clone()),
+            None => return,
+        };
         let Some(row) = row else { return };
         let written = match self.fails("after") {
             true => Err(anyhow::anyhow!("the test's failing write")),
@@ -1063,6 +1198,7 @@ impl Requests {
         };
         if let Err(failed) = written {
             tracing::warn!("what came of sending an answer of a Driver's request could not be written down: {failed:#}");
+            self.note_trouble(&project, format!("whether an answer was queued for Codex could not be written down: {failed:#}"));
         }
     }
 
@@ -1301,6 +1437,7 @@ mod tests {
             ("answered_by_user", Some(r#"{"decision":"accept"}"#), Some("queued"), true)
         );
         assert!(w.requests.pending(PROJECT).is_empty());
+        assert_eq!(w.requests.trouble(PROJECT), None);
     }
 
     /// Nobody is shown the request in time: Codex is told so in so many
@@ -1369,18 +1506,18 @@ mod tests {
         let work = put(&w, &host, command(json!(7), "item_1", "git push", None));
         let one = the_one_waiting(&w).await;
         assert_eq!(w.requests.shown(one.row), Ok(()));
-        w.requests.resolved(&host, &json!("7"));
+        w.requests.resolved(&host, &json!("7"), Some("thr_1"));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(w.requests.pending(PROJECT).len(), 1, "a clearing of \"7\" took the request 7");
 
-        w.requests.resolved(&host, &json!(7));
+        w.requests.resolved(&host, &json!(7), Some("thr_1"));
         assert_eq!(ended(work).await, Outcome::Cleared);
         assert!(w.sent.all().is_empty(), "something was sent for a request Codex had cleared");
         let written = row(&w, one.row).await;
         assert_eq!((written.state.as_str(), written.sent.as_deref()), ("withdrawn", None));
         assert!(written.answer.as_deref().is_some_and(|why| why.contains("Codex cleared")), "{written:?}");
         assert_eq!(w.requests.answer(one.row, &accept()), Err(Refusal::NotWaiting));
-        w.requests.resolved(&host, &json!(7));
+        w.requests.resolved(&host, &json!(7), Some("thr_1"));
         assert!(w.sent.all().is_empty() && w.requests.pending(PROJECT).is_empty());
     }
 
@@ -1400,7 +1537,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rows(&w).await.is_empty() && w.requests.pending(PROJECT).is_empty());
 
-        w.requests.resolved(&host, &json!(7));
+        w.requests.resolved(&host, &json!(7), Some("thr_1"));
         // Its row is written now, and then its row's last state.
         gate.add_permits(1);
         until("its row", || w.requests.pending(PROJECT).is_empty() && gate.available_permits() == 0).await;
@@ -1424,7 +1561,7 @@ mod tests {
         let host = w.requests.open_host(PROJECT).await.unwrap();
         let request = command(json!("call-9"), "item_1", "git push", None);
         assert_eq!(w.requests.arrived(&host, &request), Arrival::Registered);
-        w.requests.resolved(&host, &json!("call-9"));
+        w.requests.resolved(&host, &json!("call-9"), Some("thr_1"));
         // Every write of a row would wait here, and only one is let through.
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         *w.requests.before_a_row.lock().unwrap() = Some(Arc::clone(&gate));
@@ -1511,7 +1648,7 @@ mod tests {
         assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
         assert_eq!(w.requests.answer(one.row, &json!({"decision": "decline"})), Err(Refusal::NotWaiting));
         // Nor does Codex's word that the request is resolved take the answer back.
-        w.requests.resolved(&host, &json!(3));
+        w.requests.resolved(&host, &json!(3), Some("thr_1"));
         assert_eq!(ended(work).await, Outcome::Answered { queued: true });
         assert_eq!(w.sent.all(), [(json!(3), ServerAnswer::Result(accept()))]);
         assert_eq!(row(&w, one.row).await.answer.as_deref(), Some(r#"{"decision":"accept"}"#));
@@ -1539,7 +1676,7 @@ mod tests {
             let (requests, at, cleared_host) = (Arc::clone(&w.requests), Arc::clone(&start), host.clone());
             let clear = std::thread::spawn(move || {
                 at.wait();
-                requests.resolved(&cleared_host, &json!(n));
+                requests.resolved(&cleared_host, &json!(n), Some("thr_1"));
             });
             let taken = click.join().unwrap();
             clear.join().unwrap();
@@ -1864,7 +2001,7 @@ mod tests {
         *w.requests.before_a_row.lock().unwrap() = Some(Arc::clone(&gate));
         let work = put(&w, &host, cleared.clone());
         tokio::time::sleep(Duration::from_millis(30)).await;
-        w.requests.resolved(&host, &json!(2));
+        w.requests.resolved(&host, &json!(2), Some("thr_1"));
         work.abort();
         let _ = work.await;
         assert_eq!(w.requests.task_failed(&host, &cleared, &*w.sent).await, Outcome::Failed);
@@ -1956,7 +2093,7 @@ mod tests {
         assert_eq!(w.sent.all(), [(json!(1), answer.clone())]);
 
         assert_eq!(w.requests.arrived(&host, &call(json!(2))), Arrival::Registered);
-        w.requests.resolved(&host, &json!(2));
+        w.requests.resolved(&host, &json!(2), Some("t"));
         assert!(!w.requests.reply_once(&host, &call(json!(2)), &*w.sent, answer.clone()).await);
         assert_eq!(w.sent.all().len(), 1);
         // Nothing of either is left with the host, and a tool call leaves no row.
@@ -2051,6 +2188,8 @@ mod tests {
         assert_eq!(w.requests.answer(one.row, &answer), Ok(()));
         assert_eq!(ended(work).await, Outcome::Answered { queued: true });
         assert_eq!(w.sent.all(), [(json!(5), ServerAnswer::Result(answer))]);
+        let trouble = w.requests.trouble(PROJECT).expect("a write that failed was not said");
+        assert!(trouble.count == 1 && !trouble.last.contains("s3cr3t-value"), "{trouble:?}");
         let left = row(&w, one.row).await;
         assert_eq!((left.state.as_str(), left.sent.as_deref()), ("answered_by_user", Some("sending")));
         assert!(!left.answer.as_deref().unwrap().contains("s3cr3t-value"));
@@ -2081,6 +2220,7 @@ mod tests {
         assert_eq!(ended(work).await, Outcome::Answered { queued: true });
         assert_eq!(w.sent.all(), [(json!(1), ServerAnswer::Result(accept()))]);
         assert_eq!(row(&w, one.row).await.state, "pending");
+        assert_eq!(w.requests.trouble(PROJECT).map(|trouble| trouble.count), Some(1), "a decision that could not be written down was not said");
 
         let later = Requests::pacing(w.db.clone(), SHOWN_WITHIN);
         later.open_host(PROJECT).await.unwrap();
@@ -2152,7 +2292,6 @@ mod tests {
     async fn opened(w: &World) -> Result<HostId> {
         tokio::time::timeout(Duration::from_secs(5), w.requests.open_host(PROJECT)).await.expect("the opening never answered")
     }
-
 
     /// The opening's own work breaks off before its statement begins.
     /// Whoever asked is told so, and the project is free again: nothing of
@@ -2243,5 +2382,128 @@ mod tests {
         w.requests.close_host(&host, "done");
         assert_eq!(ended(work).await, Outcome::Ended);
         assert!(w.requests.at_rest(Duration::from_secs(2)).await);
+    }
+
+    /// Codex's word that a request is resolved names the thread the request
+    /// belongs to. A word that names another thread clears nothing, and that
+    /// is said.
+    #[tokio::test]
+    async fn a_clearing_that_names_another_thread_clears_nothing() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let work = put(&w, &host, file_change(json!(4)));
+        let one = the_one_waiting(&w).await;
+        assert!(w.requests.trouble(PROJECT).is_none());
+        assert!(!w.requests.resolved(&host, &json!(4), Some("thr_other")));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(w.requests.pending(PROJECT).len(), 1, "a word about another thread cleared the request");
+        assert!(w.requests.trouble(PROJECT).is_some_and(|trouble| trouble.count == 1 && trouble.last.contains("thread")));
+        // Its own thread's word clears it; so does a word that names no thread.
+        assert!(w.requests.resolved(&host, &json!(4), Some("thr_1")));
+        assert_eq!(ended(work).await, Outcome::Cleared);
+        assert_eq!(row(&w, one.row).await.state, "withdrawn");
+        let again = put(&w, &host, file_change(json!(5)));
+        let _ = the_one_waiting(&w).await;
+        assert!(w.requests.resolved(&host, &json!(5), None));
+        assert_eq!(ended(again).await, Outcome::Cleared);
+    }
+
+    /// A question whose marks cannot be read is not put to the user: a mark
+    /// that is no yes or no is not taken for a no. (A secret would be kept,
+    /// or a free answer refused, on a guess.)
+    #[test]
+    fn a_question_whose_marks_cannot_be_read_is_not_put_to_the_user() {
+        for (mark, value) in [("isSecret", json!("true")), ("isSecret", json!(1)), ("isOther", json!("no")), ("isOther", json!([]))] {
+            let mut question = json!({"id": "q1", "header": "H", "question": "Q?"});
+            question[mark] = value.clone();
+            let why = answerable(QUESTIONS, &json!({"questions": [question]})).expect_err("a mark that cannot be read was taken for a no");
+            assert!(why.contains(mark), "{mark} = {value}: {why}");
+        }
+        // Left out, or null, they are a no: that is their default.
+        for value in [None, Some(Value::Null), Some(json!(false)), Some(json!(true))] {
+            let mut question = json!({"id": "q1", "header": "H", "question": "Q?"});
+            if let Some(value) = value {
+                question["isSecret"] = value.clone();
+                question["isOther"] = value;
+            }
+            assert_eq!(answerable(QUESTIONS, &json!({"questions": [question]})), Ok(()));
+        }
+    }
+
+    /// A request whose work could not even say that it failed is let go of,
+    /// so that its host can end; that is said, and nothing is written.
+    #[tokio::test]
+    async fn a_request_that_is_forgotten_lets_its_host_end() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let request = file_change(json!(1));
+        assert_eq!(w.requests.arrived(&host, &request), Arrival::Registered);
+        w.requests.close_host(&host, "ending");
+        assert!(!w.requests.drained(&host, Duration::from_millis(50)).await);
+        w.requests.forget(&host, &request);
+        assert!(w.requests.drained(&host, Duration::from_secs(1)).await);
+        assert!(w.requests.trouble(PROJECT).is_some_and(|trouble| trouble.count == 1));
+        assert!(rows(&w).await.is_empty());
+        // Said again, it does nothing.
+        w.requests.forget(&host, &request);
+        assert_eq!(w.requests.trouble(PROJECT).map(|trouble| trouble.count), Some(1));
+        opened(&w).await.expect("the project stayed held");
+    }
+
+    /// A host that is kept holds its project until whoever runs it lets go:
+    /// also when it is closed and none of its requests is on record. The
+    /// one who runs it still has its process and its tasks.
+    #[tokio::test]
+    async fn a_host_that_is_kept_holds_its_project_until_it_is_let_go_of() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let kept = w.requests.keep(&host);
+        w.requests.close_host(&host, "ending");
+        assert!(!w.requests.drained(&host, Duration::from_millis(50)).await, "a host that is still kept was called drained");
+        assert!(!w.requests.at_rest(Duration::from_millis(50)).await);
+        assert!(w.requests.open_host(PROJECT).await.is_err(), "the next host was opened beside one whose own work is not over");
+        assert_eq!(w.requests.arrived(&host, &file_change(json!(1))), Arrival::HostGone);
+        // Whoever waits for it is woken when it is let go of.
+        let (requests, waited_for) = (Arc::clone(&w.requests), host.clone());
+        let waiting = tokio::spawn(async move { requests.drained(&waited_for, Duration::from_secs(5)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(kept);
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("letting go of the host woke nobody").unwrap());
+        assert!(w.requests.at_rest(Duration::from_millis(50)).await);
+        opened(&w).await.expect("the project stayed held");
+    }
+
+    /// Letting go of a kept host that nothing has closed closes it: its
+    /// open request is withdrawn, and says why.
+    #[tokio::test]
+    async fn letting_go_of_a_kept_host_closes_it() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let kept = w.requests.keep(&host);
+        let work = put(&w, &host, file_change(json!(1)));
+        let one = the_one_waiting(&w).await;
+        drop(kept);
+        assert_eq!(ended(work).await, Outcome::Ended);
+        let written = row(&w, one.row).await;
+        assert!(written.state == "withdrawn" && written.answer.as_deref().is_some_and(|why| why.contains("let go")), "{written:?}");
+        assert!(w.requests.drained(&host, Duration::from_secs(1)).await);
+        opened(&w).await.expect("the project stayed held");
+    }
+
+    /// Closing a host wakes whoever waits for its end: they are not left
+    /// to their own time running out.
+    #[tokio::test]
+    async fn closing_a_host_wakes_whoever_waits_for_it() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let (requests, waited_for) = (Arc::clone(&w.requests), host.clone());
+        let waiting = tokio::spawn(async move { requests.drained(&waited_for, Duration::from_secs(30)).await });
+        let requests = Arc::clone(&w.requests);
+        let resting = tokio::spawn(async move { requests.at_rest(Duration::from_secs(30)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished() && !resting.is_finished());
+        w.requests.close_host(&host, "done");
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("closing the host woke nobody who waited for it").unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(1), resting).await.expect("closing the host woke nobody who waited for rest").unwrap());
     }
 }
