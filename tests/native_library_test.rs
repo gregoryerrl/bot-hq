@@ -396,6 +396,39 @@ async fn hidden_and_credential_files_are_not_shown_searched_or_listed_at_any_cal
     assert_eq!(hit_paths(&f.library.search(PROJECT, None, Some("private needle"), 50).await.unwrap()), ["tasks/002-b.md"]);
 }
 
+/// The Driver writes no file it may not read: not a credential-class path,
+/// and not a file the user hid from agents, by any of the three ways to
+/// write. (The bridge refuses every agent's write of a hidden file by
+/// itself; a credential-class name it does not judge.)
+#[tokio::test]
+async fn the_driver_writes_no_file_it_may_not_read() {
+    let f = fixture().await;
+    let private = TaskFile::new(2, "B", None, "the user's own");
+    f.create("tasks/002-b.md", &private, Writer::Planner).await;
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "tasks/002-b.md", false).await.unwrap());
+    let commits = f.history().len();
+
+    for path in ["env/prod.env", "tasks/.env", "notes/.ssh/config", "keys/deploy.pem", "tasks/002-b.md", "TASKS/002-B.MD"] {
+        for seen in [Seen::Nothing, Seen::Text(&private.render())] {
+            let refused = f.library.write(PROJECT, path, "the Driver's text\n", seen, Writer::Driver).await.expect_err("the Driver wrote a file it may not read");
+            assert!(!library::is_conflict(&refused), "{path}: refused as if the file had changed, which says that it is there: {refused:#}");
+            assert!(format!("{refused:#}").contains("may not read"), "{path}: {refused:#}");
+        }
+        let refused = f.library.append(PROJECT, path, "the Driver's line\n", Writer::Driver).await.expect_err("the Driver added to a file it may not read");
+        assert!(format!("{refused:#}").contains("may not read"), "{path}: {refused:#}");
+    }
+    assert_eq!(f.on_disk("tasks/002-b.md"), private.render());
+    for path in ["env/prod.env", "tasks/.env", "notes/.ssh/config", "keys/deploy.pem"] {
+        assert!(!f.root().join(path).exists(), "{path} was made");
+    }
+    assert_eq!(f.history().len(), commits, "a refused write left a commit");
+
+    // The Driver writes it again once the user lets agents see it.
+    assert!(f.storage.set_cl_agent_visibility(PROJECT, "tasks/002-b.md", true).await.unwrap());
+    f.library.append(PROJECT, "tasks/002-b.md", "A line of the Driver's.", Writer::Driver).await.unwrap();
+    assert!(f.on_disk("tasks/002-b.md").ends_with("A line of the Driver's."));
+}
+
 /// The counterexample of finding a67b0d9a, and its mirror. Neither writer has
 /// written this file whole before its stale save, so nothing in the library's
 /// history could serve as a base for it.

@@ -605,11 +605,21 @@ impl Library {
     }
 
     /// The checks every write passes before the bridge is asked: a clean path
-    /// inside a real project, and not the boundaries file. Returns the path as
-    /// the library keys it.
-    async fn writable(&self, project: &str, rel: &str) -> Result<String> {
+    /// inside a real project, and not the boundaries file. The Driver, beside
+    /// that, writes no file it may not read: it could not see what it
+    /// replaces or adds to, and a credential-class file in the library stops
+    /// the library's push. Returns the path as the library keys it.
+    async fn writable(&self, project: &str, rel: &str, by: Writer) -> Result<String> {
         let rel = clean_rel(rel)?;
         let root = self.root(project).await?;
+        if by == Writer::Driver {
+            let refused = self.refusal(project).await?;
+            ensure!(
+                !refused(&rel),
+                "'{}' is not written: it is a file the Driver may not read (a credential-class path, or one hidden from agents)",
+                rel.display()
+            );
+        }
         let target = rel.clone();
         let protected = tokio::task::spawn_blocking(move || leads_to_boundaries(&root, &target))
             .await
@@ -633,7 +643,7 @@ impl Library {
     /// the Driver keeps the bridge's guard against a replace that loses more
     /// than half of one.
     pub async fn write(&self, project: &str, rel: &str, content: &str, seen: Seen<'_>, by: Writer) -> Result<String> {
-        let path = self.writable(project, rel).await?;
+        let path = self.writable(project, rel, by).await?;
         let expected = match seen {
             Seen::Nothing => None,
             Seen::Text(text) => Some(text.to_string()),
@@ -658,7 +668,7 @@ impl Library {
     /// as it is at that moment, so an addition never replaces anything and
     /// needs no [`Seen`].
     pub async fn append(&self, project: &str, rel: &str, addition: &str, by: Writer) -> Result<String> {
-        let path = self.writable(project, rel).await?;
+        let path = self.writable(project, rel, by).await?;
         let outcome = self
             .bridge
             .cl_write_file(
