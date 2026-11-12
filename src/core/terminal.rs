@@ -64,20 +64,26 @@ pub struct Output {
 /// Where a terminal's output is sent, piece by piece.
 pub type Sink = Arc<dyn Fn(Output) + Send + Sync>;
 
-/// The sink of the app's window: each piece is one `terminal:output` event
-/// (`data` is the bytes in base64).
+/// A piece of output as the `terminal:output` event carries it (`data` is
+/// the bytes in base64). `session_id` is the terminal's key, whatever kind of
+/// terminal it is: the name is older than the terminals that are no
+/// session's.
+fn output_payload(out: &Output) -> serde_json::Value {
+    use base64::Engine as _;
+    serde_json::json!({
+        "session_id": out.key,
+        "data": base64::engine::general_purpose::STANDARD.encode(&out.bytes),
+        "seq": out.seq,
+        "start": out.start,
+        "terminal": out.terminal,
+    })
+}
+
+/// The sink of the app's window: each piece is one `terminal:output` event.
 fn window_sink(app: tauri::AppHandle) -> Sink {
     Arc::new(move |out: Output| {
-        use base64::Engine as _;
         use tauri::Emitter as _;
-        let payload = serde_json::json!({
-            "session_id": out.key,
-            "data": base64::engine::general_purpose::STANDARD.encode(&out.bytes),
-            "seq": out.seq,
-            "start": out.start,
-            "terminal": out.terminal,
-        });
-        if let Err(e) = app.emit(TERMINAL_OUTPUT_EVENT, payload) {
+        if let Err(e) = app.emit(TERMINAL_OUTPUT_EVENT, output_payload(&out)) {
             tracing::warn!(?e, "terminal:output emit failed");
         }
     })
@@ -962,6 +968,17 @@ mod tests {
         assert_eq!(sb.snapshot(), b"efgh");
         assert_eq!(sb.end_offset(), 8);
         assert_eq!(sb.since(0), b"efgh");
+    }
+
+    /// The window reads a piece's place and its terminal from the event
+    /// itself: without them it can only write every piece again.
+    #[test]
+    fn an_output_event_says_where_its_piece_begins_and_which_terminal_it_is_of() {
+        let out = Output { key: "native:run:7".into(), terminal: 4, start: 4102, bytes: b"ready\n".to_vec(), seq: 9 };
+        assert_eq!(
+            output_payload(&out),
+            serde_json::json!({"session_id": "native:run:7", "data": "cmVhZHkK", "seq": 9, "start": 4102, "terminal": 4})
+        );
     }
 
     #[test]

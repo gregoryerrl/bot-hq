@@ -821,8 +821,12 @@ mod tests {
         assert_eq!(w.attached().await, 1);
         let wanted = format!("client of 2db186c2 in {}", w.checkout().canonicalize().unwrap().display());
         eventually!(printed(&term).contains(&wanted), "the client did not run as it should: {:?}", printed(&term));
-        // What it has printed by then is what the next view of it starts from.
-        assert!(String::from_utf8_lossy(&w.open().await.snapshot).contains(&wanted));
+        // What it has printed by then is what the next view of it starts from, and that view
+        // says where its snapshot ends: at the count of what the terminal has printed.
+        let again = w.open().await;
+        assert!(String::from_utf8_lossy(&again.snapshot).contains(&wanted));
+        assert_eq!((again.terminal, again.end), (term.id(), again.snapshot.len() as u64));
+        assert!(again.end > 0, "the terminal had printed nothing: where its snapshot ends was not tested");
         assert!(w.views.close(1, 2).await.unwrap());
     }
 
