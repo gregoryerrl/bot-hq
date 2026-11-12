@@ -5648,10 +5648,11 @@ mod tests {
 
     /// The same, when the run changes while the request waits for the task.
     /// A removal is under way and holds the task; a start waits behind it;
-    /// and a stop that was confirmed for the old run waits behind both. When
-    /// its turn comes the task has its new run, and nothing of that is
-    /// touched. What the asker saw before the wait proves nothing: the run is
-    /// asked for once the task is the request's own.
+    /// and one of each thing that is asked of a run waits behind both, each
+    /// asked of the old run: a stop, a giving up, a "deliver now", a removal
+    /// and a message. When their turn comes the task has its new run, and
+    /// nothing of that is touched. What the asker saw before the wait proves
+    /// nothing: the run is asked for once the task is the request's own.
     #[tokio::test]
     async fn a_request_that_waited_while_the_run_changed_touches_nothing_of_the_new_run() {
         let w = started().await;
@@ -5667,26 +5668,42 @@ mod tests {
             async move { runner.start(task, "brief", Actor::User).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(60)).await;
-        let stopping = tokio::spawn({
-            let (runner, task) = (w.runner.clone(), w.task);
-            async move { runner.stop_of(task, Some(1), Actor::User).await.unwrap() }
-        });
-        let giving_up = tokio::spawn({
-            let (runner, task) = (w.runner.clone(), w.task);
-            async move { runner.release_of(task, Some(1), Actor::User).await.unwrap() }
-        });
+        let (runner, task) = (w.runner.clone(), w.task);
+        let asked_of_the_old_run = [
+            tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.stop_of(task, Some(1), Actor::User).await.unwrap() }
+            }),
+            tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.release_of(task, Some(1), Actor::User).await.unwrap() }
+            }),
+            tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.deliver_now_of(task, Some(1), Actor::User).await.unwrap() }
+            }),
+            tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.remove_of(task, Some(1), Actor::User, None).await.unwrap() }
+            }),
+        ];
+        let writing = tokio::spawn(async move { runner.follow_up_of(task, Some(1), "For the session I saw.", Actor::User).await });
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(!starting.is_finished() && !stopping.is_finished() && !giving_up.is_finished(), "something did not wait for the removal");
+        assert!(!starting.is_finished() && !writing.is_finished() && asked_of_the_old_run.iter().all(|one| !one.is_finished()), "something did not wait for the removal");
         at_the_removal.add_permits(1);
         assert_eq!(word(&removing.await.unwrap()), (State::Succeeded, "removed"));
         assert_eq!(word(&starting.await.unwrap()), (State::Succeeded, "started"));
-        for report in [stopping.await.unwrap(), giving_up.await.unwrap()] {
+        for one in asked_of_the_old_run {
+            let report = one.await.unwrap();
             assert_eq!(word(&report), (State::Failed, "run_changed"), "{report:?}");
         }
-        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "the new run's session was told to stop: {:?}", w.fake.commands());
+        let unsaved = writing.await.unwrap();
+        assert!(unsaved.as_ref().is_err_and(|why| format!("{why:#}").contains("not saved")), "{unsaved:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop") && !call.starts_with("remove") || call.contains(short(SESSIONS[0]))), "something was asked of the new run's session: {:?}", w.fake.commands());
         assert_eq!(w.hold().await, 0, "the task was put on hold for a stop that was asked of a run that is over");
         assert_eq!(w.one::<i64>("SELECT id FROM runs WHERE ended_at IS NULL").await, 2, "the new run did not stay the task's");
-        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE run_id = 2 AND kind IN ('stop', 'release')").await, 0);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE run_id = 2 AND kind IN ('stop', 'release', 'deliver_now', 'remove')").await, 0);
+        assert!(w.queue.for_run(2).await.unwrap().is_empty(), "a message that was written for the old run was saved for the new one");
     }
 
     /// Finding 4ad4b7fa. The end of the view could not be written down: the
