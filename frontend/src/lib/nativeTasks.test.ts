@@ -1,0 +1,745 @@
+import { describe, expect, it } from "vitest";
+import type {
+  LibraryPushView,
+  LogLineView,
+  MessageView,
+  NativeHealthView,
+  ReportView,
+  RunView,
+  TaskView,
+  UnsettledView,
+} from "./bindings";
+import {
+  actionsFor,
+  askingWords,
+  describeCancel,
+  describeCreated,
+  describeFollowUp,
+  describeLook,
+  describeMarked,
+  describeReport,
+  describeSentAgain,
+  describeStarted,
+  describeViewClose,
+  discardWord,
+  fromWord,
+  healthNotice,
+  marksFor,
+  messageNotes,
+  messageWords,
+  projectCounts,
+  pushWords,
+  sightWords,
+  statusWord,
+  tasksByStatus,
+  unsettledNotes,
+  viewHasEnded,
+  VIEW_SETTLE_MS,
+} from "./nativeTasks";
+
+function run(over: Partial<RunView> = {}): RunView {
+  return {
+    id: 1,
+    name: "bothq-pilot-1-a1b2",
+    session: "2db186c2-0000-4000-8000-000000000001",
+    short: "2db186c2",
+    sight: "working",
+    waiting_for: null,
+    last_seen_at: "2026-11-12T01:00:00Z",
+    attached: false,
+    last_line: null,
+    asking: null,
+    started_at: "2026-11-12T00:00:00Z",
+    ended_at: null,
+    worktree_path: null,
+    branch: null,
+    base_commit: null,
+    waiting: 0,
+    waits_because: null,
+    on_their_way: 0,
+    uncertain: 0,
+    copies: 0,
+    ...over,
+  };
+}
+
+function task(over: Partial<TaskView> = {}): TaskView {
+  return {
+    id: 10,
+    number: 1,
+    title: "Tidy the README",
+    file_path: "tasks/0001-tidy-the-readme.md",
+    status: "agreed",
+    status_by: "user",
+    status_at: "2026-11-12T00:00:00Z",
+    hold: false,
+    problem: null,
+    undecided: 0,
+    unsettled: [],
+    run: null,
+    ...over,
+  };
+}
+
+function unsettled(kind: string, state: string): UnsettledView {
+  return { op: 5, kind, state, run: 1, started_at: "2026-11-12T00:30:00Z" };
+}
+
+function report(state: string, code: string, text: string): ReportView {
+  return { op: 3, run: 1, state, code, text };
+}
+
+function message(over: Partial<MessageView> = {}): MessageView {
+  return {
+    tag: "bhq-fu-aaaa",
+    text: "Also update the README.",
+    from: "user",
+    state: "queued",
+    route: null,
+    offers: 0,
+    created_at: "2026-11-12T00:40:00Z",
+    claimed_at: null,
+    accepted_at: null,
+    sent_again: false,
+    ...over,
+  };
+}
+
+describe("a task's status", () => {
+  it("has a word of its own, and `running` is not said to be running", () => {
+    expect(statusWord("idea")).toEqual({ label: "Idea", tone: "neutral" });
+    expect(statusWord("agreed")).toEqual({ label: "Agreed", tone: "tertiary" });
+    // Somebody's word about the task (a start wrote it), never what its
+    // session is doing: that is said beside it, from what was seen.
+    expect(statusWord("running")).toEqual({ label: "In progress", tone: "primary" });
+    expect(statusWord("done")).toEqual({ label: "Done", tone: "success" });
+    expect(statusWord("dropped")).toEqual({ label: "Dropped", tone: "neutral" });
+    // A word this screen does not know is passed on as it is.
+    expect(statusWord("parked")).toEqual({ label: "parked", tone: "neutral" });
+  });
+
+  it("groups a project's tasks: in progress, agreed, ideas, done, dropped", () => {
+    const tasks = [
+      task({ id: 1, number: 1, status: "done" }),
+      task({ id: 2, number: 2, status: "idea" }),
+      task({ id: 3, number: 3, status: "running" }),
+      task({ id: 4, number: 4, status: "parked" }),
+      task({ id: 5, number: 5, status: "idea" }),
+      task({ id: 6, number: 6, status: "agreed" }),
+    ];
+    const groups = tasksByStatus(tasks);
+    expect(groups.map((g) => [g.status, g.heading, g.tasks.map((t) => t.number)])).toEqual([
+      ["running", "In progress", [3]],
+      ["agreed", "Agreed", [6]],
+      ["idea", "Ideas", [2, 5]],
+      ["done", "Done", [1]],
+      // No group is left out because its word is not known here.
+      ["parked", "parked", [4]],
+    ]);
+    expect(tasksByStatus([])).toEqual([]);
+  });
+});
+
+describe("what a session was last seen doing", () => {
+  it("is said in a word, with what Claude Code's list said beside it", () => {
+    expect(sightWords(run({ sight: "working" }))).toEqual({ label: "Working", tone: "primary", detail: null });
+    expect(sightWords(run({ sight: "idle" }))).toEqual({ label: "Idle", tone: "neutral", detail: "its turn has ended" });
+    expect(sightWords(run({ sight: "waiting", waiting_for: "permission prompt" }))).toEqual({
+      label: "Waiting for you",
+      tone: "warning",
+      detail: "permission prompt",
+    });
+    expect(sightWords(run({ sight: "waiting" })).detail).toBe("it waits for its user");
+    expect(sightWords(run({ sight: "no_process" }))).toEqual({
+      label: "Asleep",
+      tone: "neutral",
+      detail: "it has no process; a message, or opening its terminal, wakes it",
+    });
+    expect(sightWords(run({ sight: "gone" }))).toEqual({
+      label: "Gone",
+      tone: "error",
+      detail: "Claude Code no longer lists it",
+    });
+    expect(sightWords(run({ sight: "unknown" }))).toEqual({
+      label: "Not known",
+      tone: "warning",
+      detail: "what Claude Code's list shows of it could not be told",
+    });
+    expect(sightWords(run({ sight: "napping" }))).toEqual({ label: "napping", tone: "neutral", detail: null });
+  });
+
+  it("says that a run has no session yet, whatever its sight says", () => {
+    expect(sightWords(run({ session: null, short: null, sight: "unknown" }))).toEqual({
+      label: "No session yet",
+      tone: "neutral",
+      detail: "its start has not been seen to arrive",
+    });
+  });
+
+  it("reads what the session asks, and passes over what it cannot read", () => {
+    const asking = JSON.stringify({
+      at: "2026-11-12T01:00:00Z",
+      asked: [{ question: "Which name?", options: ["one", "two"] }, { question: "And the colour?" }],
+    });
+    expect(askingWords(asking)).toEqual([
+      { question: "Which name?", options: ["one", "two"] },
+      { question: "And the colour?", options: [] },
+    ]);
+    expect(askingWords(null)).toEqual([]);
+    expect(askingWords("not json")).toEqual([]);
+    expect(askingWords(JSON.stringify({ asked: "no list" }))).toEqual([]);
+    expect(askingWords(JSON.stringify({ asked: [{ options: ["a"] }, 7, null, { question: 3 }] }))).toEqual([]);
+    expect(askingWords(JSON.stringify({ asked: [{ question: "Q", options: ["a", 2, null] }] }))).toEqual([
+      { question: "Q", options: ["a"] },
+    ]);
+  });
+});
+
+describe("a task's messages, in a line of the list", () => {
+  it("counts what waits, what is on its way, and what was never seen to arrive", () => {
+    expect(messageNotes(task())).toEqual([]);
+    expect(messageNotes(task({ run: run() }))).toEqual([]);
+    expect(
+      messageNotes(
+        task({
+          undecided: 2,
+          run: run({ waiting: 1, waits_because: "held: the task is on hold", on_their_way: 3, copies: 1 }),
+        }),
+      ),
+    ).toEqual([
+      { tone: "neutral", text: "1 message waits (held: the task is on hold)" },
+      { tone: "neutral", text: "3 messages have left and are not yet seen to arrive" },
+      { tone: "warning", text: "2 messages were never seen to arrive: yours to send again or to drop" },
+      { tone: "warning", text: "1 other session was found beside its own" },
+    ]);
+    expect(messageNotes(task({ run: run({ waiting: 2, on_their_way: 1, copies: 2 }) }))).toEqual([
+      { tone: "neutral", text: "2 messages wait" },
+      { tone: "neutral", text: "1 message has left and is not yet seen to arrive" },
+      { tone: "warning", text: "2 other sessions were found beside its own" },
+    ]);
+    // Messages of a run that is over are still the user's to decide.
+    expect(messageNotes(task({ undecided: 1 }))).toEqual([
+      { tone: "warning", text: "1 message was never seen to arrive: yours to send again or to drop" },
+    ]);
+  });
+});
+
+describe("what was begun for a task and is not settled", () => {
+  it("says what is under way, and offers nothing to give up", () => {
+    const t = task({ run: run(), unsettled: [unsettled("stop", "running")] });
+    expect(unsettledNotes(t)).toEqual({
+      notes: [{ tone: "neutral", text: "A stop is under way." }],
+      canGiveUp: false,
+    });
+    for (const [kind, text] of [
+      ["start", "A start is under way."],
+      ["resume", "A wake of its session is under way."],
+      ["deliver_now", "A “deliver now” is under way."],
+      ["remove", "A removal is under way."],
+      ["release", "What was not settled is being given up."],
+      ["mystery", "Something that was begun for the task (mystery) is under way."],
+    ]) {
+      expect(unsettledNotes(task({ run: run(), unsettled: [unsettled(kind, "running")] })).notes[0].text).toBe(text);
+    }
+  });
+
+  // An opening stays open on record for as long as its client lives: that is
+  // a view that is open, and no trouble.
+  it("does not count an open view as something unsettled", () => {
+    const open = task({ run: run({ attached: true }), unsettled: [unsettled("attach", "running")] });
+    expect(unsettledNotes(open)).toEqual({ notes: [], canGiveUp: false });
+    // Begun, and its client not there yet (or gone, with that not written down yet).
+    const opening = task({ run: run({ attached: false }), unsettled: [unsettled("attach", "running")] });
+    expect(unsettledNotes(opening)).toEqual({
+      notes: [{ tone: "neutral", text: "Its terminal is being opened, or its client's end is being written down." }],
+      canGiveUp: false,
+    });
+  });
+
+  it("says what is not known of each, what that keeps from happening, and that it can be given up", () => {
+    const words: Record<string, string> = {
+      start:
+        "A start was begun, and what became of it is not known: its session may still appear. The task is not started a second time meanwhile.",
+      resume:
+        "A wake of its session was begun, and what became of it is not known: it may still arrive. The session is not woken again meanwhile, and no later message is given to it.",
+      deliver_now:
+        "A “deliver now” was begun, and what became of it is not known. Nothing is sent to the session meanwhile.",
+      stop: "A stop was begun, and what became of it is not known: it may still arrive. Nothing is sent to the session meanwhile.",
+      remove:
+        "A removal was begun, and what became of it is not known: it may still happen. Nothing is sent to the session meanwhile.",
+      attach:
+        "Its terminal was opened, and what became of that opening is not known: its client may still arrive. The session is not woken with a message meanwhile, and its terminal is not opened again.",
+      mystery: "Something that was begun for the task (mystery) is not settled: what became of it is not known.",
+    };
+    for (const [kind, text] of Object.entries(words)) {
+      // Also while the view is said to be open: an opening that is not known is not an open view.
+      const t = task({ run: run({ attached: true }), unsettled: [unsettled(kind, "unknown")] });
+      expect(unsettledNotes(t), kind).toEqual({ notes: [{ tone: "warning", text }], canGiveUp: true });
+    }
+    const both = task({ run: run(), unsettled: [unsettled("stop", "running"), unsettled("resume", "unknown")] });
+    expect(unsettledNotes(both).notes.map((n) => n.tone)).toEqual(["neutral", "warning"]);
+    expect(unsettledNotes(both).canGiveUp).toBe(true);
+    expect(unsettledNotes(task())).toEqual({ notes: [], canGiveUp: false });
+  });
+});
+
+describe("which buttons show", () => {
+  it("offers a start only to a task that is agreed, has no session and no problem", () => {
+    expect(actionsFor(task({ status: "agreed" }))).toEqual(["start"]);
+    // A task that was started before, and whose session is over, can be started again.
+    expect(actionsFor(task({ status: "running" }))).toEqual(["start"]);
+    expect(actionsFor(task({ status: "idea" }))).toEqual([]);
+    expect(actionsFor(task({ status: "done" }))).toEqual([]);
+    expect(actionsFor(task({ status: "dropped" }))).toEqual([]);
+    expect(actionsFor(task({ status: "agreed", problem: "tasks/0001.md is not a task file" }))).toEqual([]);
+    expect(actionsFor(task({ status: "running", run: run() }))).not.toContain("start");
+  });
+
+  it("offers a working session its terminal, a message, a hold, a stop and a removal", () => {
+    expect(actionsFor(task({ status: "running", run: run({ sight: "working" }) }))).toEqual([
+      "open",
+      "message",
+      "hold",
+      "stop",
+      "remove",
+    ]);
+  });
+
+  it("offers “deliver now” only when a message waits and it could go", () => {
+    const waiting = (over: Partial<RunView>, t: Partial<TaskView> = {}) =>
+      actionsFor(task({ status: "running", run: run({ waiting: 1, ...over }), ...t }));
+    expect(waiting({})).toEqual(["open", "message", "deliver_now", "hold", "stop", "remove"]);
+    expect(waiting({ waiting: 0 })).not.toContain("deliver_now");
+    // While the view is open nothing is sent with a wake: it is said in the view.
+    expect(waiting({ attached: true })).not.toContain("deliver_now");
+    // A task on hold is sent nothing: the hold is taken off first.
+    expect(waiting({}, { hold: true })).not.toContain("deliver_now");
+    expect(waiting({ session: null, short: null })).not.toContain("deliver_now");
+  });
+
+  it("offers the hold's taking off in the hold's place", () => {
+    const held = actionsFor(task({ status: "running", hold: true, run: run() }));
+    expect(held).toContain("unhold");
+    expect(held).not.toContain("hold");
+    // A hold outlives the session it was put on for.
+    expect(actionsFor(task({ status: "running", hold: true }))).toEqual(["start", "unhold"]);
+    expect(actionsFor(task({ status: "idea" }))).not.toContain("hold");
+  });
+
+  it("offers a stop only to a session that may be running", () => {
+    const of = (sight: string) => actionsFor(task({ status: "running", run: run({ sight }) }));
+    for (const sight of ["working", "idle", "waiting", "unknown"]) expect(of(sight), sight).toContain("stop");
+    for (const sight of ["no_process", "gone"]) expect(of(sight), sight).not.toContain("stop");
+  });
+
+  it("offers a run that has no session yet a message and a hold, and nothing of a session's", () => {
+    const starting = task({ status: "running", run: run({ session: null, short: null, sight: "unknown" }) });
+    expect(actionsFor(starting)).toEqual(["message", "hold"]);
+  });
+
+  it("offers to give up only what is not known", () => {
+    const of = (list: UnsettledView[]) => actionsFor(task({ status: "running", run: run(), unsettled: list }));
+    expect(of([unsettled("resume", "unknown")])).toContain("give_up");
+    expect(of([unsettled("stop", "running")])).not.toContain("give_up");
+    expect(of([unsettled("attach", "running")])).not.toContain("give_up");
+    expect(of([])).not.toContain("give_up");
+    // A start that is not known has a run and no session: giving it up is what frees the task.
+    const lost = task({
+      status: "running",
+      run: run({ session: null, short: null }),
+      unsettled: [unsettled("start", "unknown")],
+    });
+    expect(actionsFor(lost)).toEqual(["message", "hold", "give_up"]);
+  });
+
+  it("offers the statuses that can be said now", () => {
+    expect(marksFor(task({ status: "idea" }))).toEqual(["agreed", "done", "dropped"]);
+    expect(marksFor(task({ status: "agreed" }))).toEqual(["idea", "done", "dropped"]);
+    expect(marksFor(task({ status: "running" }))).toEqual(["idea", "agreed", "done", "dropped"]);
+    expect(marksFor(task({ status: "done" }))).toEqual(["idea", "agreed", "dropped"]);
+    // While its session is not over a task is not sent back to before its start.
+    expect(marksFor(task({ status: "running", run: run() }))).toEqual(["done", "dropped"]);
+    expect(marksFor(task({ status: "agreed", run: run() }))).toEqual(["done", "dropped"]);
+  });
+});
+
+describe("a message, in its place in line", () => {
+  it("says where it stands and what can be done with it", () => {
+    expect(messageWords(message({ state: "queued" }), false)).toEqual({
+      label: "Waits",
+      tone: "neutral",
+      detail: null,
+      sendAgain: false,
+      drop: true,
+      reuse: false,
+    });
+    expect(messageWords(message({ state: "claimed", route: "resume" }), false)).toEqual({
+      label: "On its way",
+      tone: "primary",
+      detail: "it left with a wake and is not yet seen to arrive",
+      sendAgain: false,
+      drop: false,
+      reuse: false,
+    });
+    expect(messageWords(message({ state: "claimed", route: "turn_end" }), false).detail).toBe(
+      "it left at the end of a turn and is not yet seen to arrive",
+    );
+    expect(messageWords(message({ state: "claimed", route: null }), false).detail).toBe(
+      "it left and is not yet seen to arrive",
+    );
+    expect(messageWords(message({ state: "accepted" }), false)).toMatchObject({
+      label: "Arrived",
+      tone: "success",
+      sendAgain: false,
+      drop: false,
+    });
+    expect(messageWords(message({ state: "uncertain" }), false)).toEqual({
+      label: "Never seen to arrive",
+      tone: "warning",
+      detail: "it left, and its arrival was never seen",
+      sendAgain: true,
+      drop: true,
+      reuse: false,
+    });
+    expect(messageWords(message({ state: "cancelled" }), false)).toMatchObject({
+      label: "Dropped",
+      tone: "neutral",
+      sendAgain: false,
+      drop: false,
+    });
+    expect(messageWords(message({ state: "lost" }), false)).toMatchObject({ label: "lost", sendAgain: false, drop: false });
+  });
+
+  it("says who a message is from", () => {
+    expect([fromWord("user"), fromWord("driver"), fromWord("somebody")]).toEqual(["You", "The Driver", "somebody"]);
+  });
+
+  // Nobody sends a message on for a run that is over.
+  it("says of a run that is over what its messages can still be used for", () => {
+    expect(messageWords(message({ state: "queued" }), true)).toEqual({
+      label: "Never left",
+      tone: "warning",
+      detail: "its run was over before it could go",
+      sendAgain: false,
+      drop: true,
+      reuse: true,
+    });
+    expect(messageWords(message({ state: "uncertain" }), true)).toEqual({
+      label: "Never seen to arrive",
+      tone: "warning",
+      detail: "it left, and its arrival was never seen; its run is over",
+      sendAgain: true,
+      drop: true,
+      reuse: false,
+    });
+    expect(messageWords(message({ state: "accepted" }), true)).toMatchObject({ sendAgain: false, drop: false, reuse: false });
+  });
+});
+
+describe("what a command answered with", () => {
+  it("shows a report's state, its code and its words as they are", () => {
+    expect(describeReport("Stop", report("succeeded", "stopped", "session 2db186c2 was stopped."))).toEqual({
+      tone: "success",
+      headline: "Stop: done",
+      code: "stopped",
+      lines: ["session 2db186c2 was stopped."],
+    });
+    // `failed` promises nothing about what was left: the words say it.
+    expect(describeReport("Stop", report("failed", "not_run", "the stop could not be run. The task is on hold."))).toEqual({
+      tone: "error",
+      headline: "Stop: not done",
+      code: "not_run",
+      lines: ["the stop could not be run. The task is on hold."],
+    });
+    expect(describeReport("Remove", report("unknown", "outcome_unknown", "whether it was removed is not known"))).toMatchObject({
+      tone: "warning",
+      headline: "Remove: not known",
+    });
+    expect(describeReport("Deliver now", report("nothing", "held", "the task is on hold"))).toMatchObject({
+      tone: "neutral",
+      headline: "Deliver now: nothing was done",
+    });
+    expect(describeReport("Stop", report("odd", "x", "y"))).toMatchObject({ tone: "neutral", headline: "Stop: odd" });
+  });
+
+  const written: LogLineView = { written: true, account: "wrote tasks/0001.md (snapshot 1a2b3c4)", why_not: null, warning: null };
+
+  it("says of a start what was started, what was noted, and what was left over", () => {
+    expect(
+      describeStarted({
+        report: report("succeeded", "started", "session 2db186c2 was started."),
+        log: written,
+        left_over: "a client of the last session has not ended",
+      }),
+    ).toEqual({
+      tone: "success",
+      headline: "Start: done",
+      code: "started",
+      lines: [
+        "session 2db186c2 was started.",
+        "The task's log: wrote tasks/0001.md (snapshot 1a2b3c4)",
+        "a client of the last session has not ended",
+      ],
+    });
+    // No start, no line.
+    expect(describeStarted({ report: report("failed", "not_agreed", "task 1 is `idea`"), log: null, left_over: null }).lines).toEqual([
+      "task 1 is `idea`",
+    ]);
+  });
+
+  it("says when a line for the task's log was not written, and that it is not tried again", () => {
+    const lost: LogLineView = { written: false, account: null, why_not: "the library could not be written", warning: null };
+    const started = describeStarted({ report: report("succeeded", "started", "started."), log: lost, left_over: null });
+    expect(started.lines).toEqual([
+      "started.",
+      "The line for the task's log was NOT written: the library could not be written. It is not tried again by itself: a write that broke off may have landed.",
+    ]);
+    // What was done is done: the start is not made to look failed, but the answer is not all green.
+    expect(started.tone).toBe("warning");
+  });
+
+  it("passes the library's own account of a write on, with its warning", () => {
+    const warned: LogLineView = {
+      written: true,
+      account: "written but NOT indexed: tasks/0001.md",
+      why_not: null,
+      warning: "It is saved. A search of the library may be stale; do not save it a second time.",
+    };
+    expect(describeMarked({ status: "done", log: warned })).toEqual({
+      tone: "warning",
+      headline: "The task is done now",
+      code: null,
+      lines: [
+        "The task's log: written but NOT indexed: tasks/0001.md",
+        "It is saved. A search of the library may be stale; do not save it a second time.",
+      ],
+    });
+    expect(describeMarked({ status: "agreed", log: written })).toMatchObject({ tone: "success", headline: "The task is agreed now" });
+    expect(describeMarked({ status: "idea", log: null })).toEqual({
+      tone: "neutral",
+      headline: "The task is an idea already",
+      code: null,
+      lines: ["Nothing was changed, and nothing was noted."],
+    });
+    expect(
+      describeCreated({ task: 4, number: 7, path: "tasks/0007-x.md", account: "wrote tasks/0007-x.md (snapshot 9f8e7d6)", warning: null }),
+    ).toEqual({
+      tone: "success",
+      headline: "Task 7 was made, as an idea",
+      code: null,
+      lines: ["wrote tasks/0007-x.md (snapshot 9f8e7d6)"],
+    });
+    expect(
+      describeCreated({ task: 4, number: 7, path: "tasks/0007-x.md", account: "written but NOT indexed", warning: "Have the library read again." }),
+    ).toMatchObject({ tone: "warning", lines: ["written but NOT indexed", "Have the library read again."] });
+  });
+
+  it("says that a message is saved, whatever became of sending it on", () => {
+    expect(describeFollowUp({ tag: "bhq-fu-aaaa", report: report("succeeded", "woke", "the session was woken with it.") })).toEqual({
+      tone: "success",
+      headline: "The message is saved (bhq-fu-aaaa)",
+      code: "woke",
+      lines: ["Sending it on: done. the session was woken with it."],
+    });
+    expect(describeFollowUp({ tag: "bhq-fu-aaaa", report: report("nothing", "session_alive", "it goes at the session's next turn end") })).toMatchObject({
+      tone: "neutral",
+      lines: ["Sending it on: nothing was done. it goes at the session's next turn end"],
+    });
+    const lost = describeFollowUp({ tag: "bhq-fu-aaaa", report: report("unknown", "saved_not_sent_on", "it is not known whether it went") });
+    expect(lost.tone).toBe("warning");
+    expect(lost.headline).toBe("The message is saved (bhq-fu-aaaa)");
+    expect(lost.lines).toEqual([
+      "Sending it on: not known. it is not known whether it went",
+      "It is saved under that name: do not send it a second time.",
+    ]);
+    expect(describeFollowUp({ tag: "t", report: report("failed", "copy_started", "a copy was started") }).lines[1]).toBe(
+      "It is saved under that name: do not send it a second time.",
+    );
+  });
+
+  it("says what sending again came to", () => {
+    expect(
+      describeSentAgain({ outcome: "queued", tag: "bhq-fu-bbbb", report: report("nothing", "session_alive", "it goes at the next turn end") }),
+    ).toEqual({
+      tone: "neutral",
+      headline: "Sent again: it waits as bhq-fu-bbbb, in the old message's place",
+      code: "session_alive",
+      lines: [
+        "Sending it on: nothing was done. it goes at the next turn end",
+        "A wake that carried the old message and was given up can still arrive: the session may then be told the same thing twice.",
+      ],
+    });
+    // The new message is saved whatever became of sending it on.
+    const lost = describeSentAgain({
+      outcome: "queued",
+      tag: "bhq-fu-bbbb",
+      report: report("unknown", "saved_not_sent_on", "it is not known whether it went"),
+    });
+    expect(lost.tone).toBe("warning");
+    expect(lost.lines).toEqual([
+      "Sending it on: not known. it is not known whether it went",
+      "It is saved under that name: do not send it a second time.",
+      "A wake that carried the old message and was given up can still arrive: the session may then be told the same thing twice.",
+    ]);
+    expect(describeSentAgain({ outcome: "run_over", text: "Also update the README." })).toEqual({
+      tone: "warning",
+      headline: "Not sent again: the run it was for is over",
+      code: null,
+      lines: ["Nothing was queued. Its text is in the message box, for a new message to the session the task has now."],
+    });
+  });
+
+  it("says what a drop, a close and a look came to", () => {
+    expect(describeCancel(true)).toMatchObject({ tone: "success", headline: "The message was dropped" });
+    expect(describeCancel(false)).toEqual({
+      tone: "neutral",
+      headline: "Nothing was dropped",
+      code: null,
+      lines: ["The message has left, has arrived, or was dropped before."],
+    });
+    expect(describeViewClose(true)).toMatchObject({ tone: "success", headline: "The terminal was closed" });
+    expect(describeViewClose(false)).toEqual({
+      tone: "neutral",
+      headline: "Nothing was closed",
+      code: null,
+      lines: ["That view was not the task's newest any more."],
+    });
+    expect(describeLook({ problems: [], complete: true })).toEqual({
+      tone: "success",
+      headline: "The task files were looked at",
+      code: null,
+      lines: ["Every file under tasks/ was read, and none has a problem."],
+    });
+    expect(
+      describeLook({ problems: [{ path: "tasks/0003-x.md", why: "it has no `## Brief`" }], complete: false }),
+    ).toEqual({
+      tone: "warning",
+      headline: "The task files were looked at",
+      code: null,
+      lines: [
+        "Not every file under tasks/ could be read: nothing is said to be gone, and no problem is cleared.",
+        "tasks/0003-x.md: it has no `## Brief`",
+      ],
+    });
+  });
+
+  it("finds the word Claude Code asks for before it throws work away", () => {
+    const refusal =
+      "kept 2db186c2 — its worktree is still at “/x/a-task”\n  1 unpushed commit on “a-task”. It exists on no remote, so deleting the worktree would lose it.\n  push it and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+    expect(discardWord(refusal)).toBe("abc1234@a-task");
+    expect(discardWord("kept 56898fcb — The worktree has uncommitted changes. Deleting it would lose them.")).toBeNull();
+    expect(discardWord("claude rm 2db186c2 --discard-unpushed")).toBeNull();
+  });
+});
+
+describe("where the planner stands", () => {
+  const ready: NativeHealthView = {
+    standing: "ready",
+    note: null,
+    watcher: { looked_at: "2026-11-12T01:00:00Z", list_readable: true, trouble: null },
+    library_push: null,
+    late_end: null,
+  };
+
+  it("says nothing while all is well", () => {
+    expect(healthNotice(ready)).toBeNull();
+    expect(healthNotice({ ...ready, watcher: { looked_at: null, list_readable: null, trouble: null } })).toBeNull();
+  });
+
+  it("says that it is starting, not available, or closing, with why", () => {
+    expect(healthNotice({ ...ready, standing: "starting", watcher: null })).toEqual({
+      tone: "neutral",
+      headline: "The planner is starting",
+      code: null,
+      lines: [],
+    });
+    expect(
+      healthNotice({ ...ready, standing: "unavailable", note: "its database could not be opened", watcher: null }),
+    ).toEqual({
+      tone: "error",
+      headline: "The planner is not available in this run of the app",
+      code: null,
+      lines: ["its database could not be opened"],
+    });
+    expect(healthNotice({ ...ready, standing: "closing", watcher: null })).toMatchObject({ headline: "The app is closing" });
+    expect(healthNotice({ ...ready, standing: "closed", note: "it ended whole", watcher: null })).toMatchObject({
+      headline: "The planner is closed",
+      lines: ["it ended whole"],
+    });
+    expect(healthNotice({ ...ready, standing: "odd", watcher: null })).toMatchObject({ headline: "The planner is odd" });
+  });
+
+  it("says when the watcher could not look", () => {
+    expect(healthNotice({ ...ready, watcher: { looked_at: null, list_readable: false, trouble: null } })).toEqual({
+      tone: "warning",
+      headline: "What the sessions are doing may be out of date",
+      code: null,
+      lines: ["Claude Code's list of sessions could not be read at the last look."],
+    });
+    expect(
+      healthNotice({ ...ready, late_end: "an earlier end left a client running", watcher: { looked_at: null, list_readable: true, trouble: "the watcher's last look failed: database is locked" } }),
+    ).toEqual({
+      tone: "warning",
+      headline: "What the sessions are doing may be out of date",
+      code: null,
+      lines: ["the watcher's last look failed: database is locked", "an earlier end left a client running"],
+    });
+  });
+
+  it("says what the whole library's last push came to, and that none is not “all pushed”", () => {
+    expect(pushWords(null)).toEqual({
+      tone: "neutral",
+      text: "No push of the library has been tried in this run of the app. That does not say that everything is pushed.",
+      at: null,
+      summary: null,
+    });
+    const push = (kind: string): LibraryPushView => ({ at: "2026-11-12T01:10:00Z", kind, summary: "main -> main" });
+    expect(pushWords(push("pushed"))).toEqual({
+      tone: "success",
+      text: "The library's last push went through.",
+      at: "2026-11-12T01:10:00Z",
+      summary: "main -> main",
+    });
+    expect(pushWords(push("up_to_date"))).toMatchObject({ tone: "success", text: "At the library's last push its remote had everything already." });
+    expect(pushWords(push("no_remote"))).toMatchObject({ tone: "neutral", text: "The library is kept on this computer only: it has no remote to push to." });
+    expect(pushWords(push("refused"))).toMatchObject({
+      tone: "error",
+      text: "The library's last push was refused: a credential-shaped file is tracked in it.",
+    });
+    expect(pushWords(push("failed"))).toMatchObject({ tone: "error", text: "The library's last push failed." });
+    expect(pushWords(push("broke"))).toMatchObject({ tone: "warning", text: "What became of the library's last push is not known." });
+    expect(pushWords(push("odd"))).toMatchObject({ tone: "neutral", text: "The library's last push: odd." });
+    expect(pushWords({ at: "x", kind: "pushed", summary: "" }).summary).toBeNull();
+  });
+
+  it("counts a project's tasks, and says what `running` counts", () => {
+    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1 };
+    expect(projectCounts(project)).toBe("3 tasks · 1 with a session that is not over · at most 2 at a time");
+    expect(projectCounts({ ...project, tasks: 1, running: 0, max_running: 1 })).toBe(
+      "1 task · none with a session that is not over · at most 1 at a time",
+    );
+  });
+});
+
+describe("whether a task's terminal has ended", () => {
+  const opened = 1_000_000;
+
+  it("is not said of a view that is open", () => {
+    expect(viewHasEnded({ attached: true, sawAttached: true, openedAtMs: opened, readAtMs: opened + 60_000 })).toBe(false);
+  });
+
+  // What is read just after the opening may be from before it.
+  it("is not said from a reading that may be older than the opening", () => {
+    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened - 5 })).toBe(false);
+    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened + VIEW_SETTLE_MS })).toBe(false);
+  });
+
+  it("is said once the view was seen open and is open no more", () => {
+    expect(viewHasEnded({ attached: false, sawAttached: true, openedAtMs: opened, readAtMs: opened + 10 })).toBe(true);
+  });
+
+  // A client that ended at once was never seen open.
+  it("is said of a view that was never seen open, once a reading is clearly newer than the opening", () => {
+    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened + VIEW_SETTLE_MS + 1 })).toBe(true);
+  });
+});

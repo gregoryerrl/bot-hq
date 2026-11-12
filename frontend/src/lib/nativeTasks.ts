@@ -1,0 +1,582 @@
+// The project planner's view logic: the words a task, its session and its
+// messages are shown with, which buttons a task is offered, and how a
+// command's answer is told. Pure (no React, no `invoke`), so every word and
+// every rule here is pinned by `nativeTasks.test.ts`.
+//
+// Two things hold throughout:
+//
+// - **What the backend says is passed on as it is.** A report's words, a
+//   reason a message waits, Claude Code's own refusal: none is reworded or
+//   summed up here, and a word this file does not know is shown raw rather
+//   than swallowed.
+// - **A button that shows is an offer, not a promise.** Whether something may
+//   be done is the runner's to decide when it is asked; what is read here was
+//   true when it was read. Only what could not go through anyway is left out.
+
+import type {
+  CreatedView,
+  FollowUpView,
+  LibraryPushView,
+  LogLineView,
+  LookView,
+  MarkedView,
+  MessageView,
+  NativeHealthView,
+  NativeProjectView,
+  ReportView,
+  RunView,
+  SentAgainView,
+  TaskStartedView,
+  TaskView,
+} from "./bindings";
+
+/** A chip's tone (the same words as `ui/Chip`'s, which this file does not
+ *  import: nothing under `lib/` reaches into the components). */
+export type Tone = "neutral" | "primary" | "secondary" | "tertiary" | "success" | "warning" | "error";
+
+export interface Worded {
+  label: string;
+  tone: Tone;
+}
+
+/** One line to show, with how loud it is. */
+export interface Note {
+  tone: Tone;
+  text: string;
+}
+
+/** What a command answered with, for the strip that shows it. */
+export interface Outcome {
+  tone: Tone;
+  headline: string;
+  /** The answer's one fixed word, when it has one: shown beside the headline. */
+  code: string | null;
+  lines: string[];
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+// ---------------------------------------------------------------------------
+// A task's status: somebody's word about it.
+// ---------------------------------------------------------------------------
+
+/**
+ * `running` is written by a start and says nothing of what the session is
+ * doing now (it may be asleep, or over), so it is not shown as "Running":
+ * what the session was last seen doing is said beside it (`sightWords`).
+ */
+const STATUS: Record<string, Worded & { heading: string }> = {
+  running: { label: "In progress", tone: "primary", heading: "In progress" },
+  agreed: { label: "Agreed", tone: "tertiary", heading: "Agreed" },
+  idea: { label: "Idea", tone: "neutral", heading: "Ideas" },
+  done: { label: "Done", tone: "success", heading: "Done" },
+  dropped: { label: "Dropped", tone: "neutral", heading: "Dropped" },
+};
+
+/** The order the planner lists its groups in. */
+export const STATUS_ORDER = ["running", "agreed", "idea", "done", "dropped"] as const;
+
+export function statusWord(status: string): Worded {
+  const known = STATUS[status];
+  return known ? { label: known.label, tone: known.tone } : { label: status, tone: "neutral" };
+}
+
+export interface TaskGroup {
+  status: string;
+  heading: string;
+  tasks: TaskView[];
+}
+
+/** A project's tasks by status, in the planner's order; within a status, in
+ *  the order they came in (by number). A status this file does not know gets
+ *  a group of its own at the end: no task is left out. */
+export function tasksByStatus(tasks: TaskView[]): TaskGroup[] {
+  const order: string[] = [...STATUS_ORDER];
+  for (const task of tasks) if (!order.includes(task.status)) order.push(task.status);
+  return order
+    .map((status) => ({
+      status,
+      heading: STATUS[status]?.heading ?? status,
+      tasks: tasks.filter((task) => task.status === status),
+    }))
+    .filter((group) => group.tasks.length > 0);
+}
+
+/** The statuses that can be said of the task now. While its session is not
+ *  over, a task is not sent back to before its start. */
+export function marksFor(task: TaskView): string[] {
+  return ["idea", "agreed", "done", "dropped"].filter(
+    (status) => status !== task.status && !(task.run !== null && (status === "idea" || status === "agreed")),
+  );
+}
+
+/** A mark's button. */
+export const MARK_LABEL: Record<string, string> = {
+  idea: "Back to an idea",
+  agreed: "Agree",
+  done: "Done",
+  dropped: "Drop",
+};
+
+// ---------------------------------------------------------------------------
+// What a session was last seen doing.
+// ---------------------------------------------------------------------------
+
+/** The run's session as Claude Code's list last showed it. */
+export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for">): Worded & { detail: string | null } {
+  if (run.session === null) {
+    return { label: "No session yet", tone: "neutral", detail: "its start has not been seen to arrive" };
+  }
+  switch (run.sight) {
+    case "working":
+      return { label: "Working", tone: "primary", detail: null };
+    case "idle":
+      return { label: "Idle", tone: "neutral", detail: "its turn has ended" };
+    case "waiting":
+      return { label: "Waiting for you", tone: "warning", detail: run.waiting_for || "it waits for its user" };
+    case "no_process":
+      return { label: "Asleep", tone: "neutral", detail: "it has no process; a message, or opening its terminal, wakes it" };
+    case "gone":
+      return { label: "Gone", tone: "error", detail: "Claude Code no longer lists it" };
+    case "unknown":
+      return { label: "Not known", tone: "warning", detail: "what Claude Code's list shows of it could not be told" };
+    default:
+      return { label: run.sight, tone: "neutral", detail: null };
+  }
+}
+
+export interface Asked {
+  question: string;
+  options: string[];
+}
+
+/** What the session asks its user, from the record bot-hq kept of it (JSON:
+ *  `{at, asked: [{question, options}]}`). What cannot be read is passed over. */
+export function askingWords(asking: string | null): Asked[] {
+  if (!asking) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(asking);
+  } catch {
+    return [];
+  }
+  const asked = (parsed as { asked?: unknown } | null)?.asked;
+  if (!Array.isArray(asked)) return [];
+  return asked.flatMap((one) => {
+    const question = (one as { question?: unknown } | null)?.question;
+    if (typeof question !== "string") return [];
+    const options = (one as { options?: unknown }).options;
+    return [{ question, options: Array.isArray(options) ? options.filter((o): o is string => typeof o === "string") : [] }];
+  });
+}
+
+// ---------------------------------------------------------------------------
+// A task's messages, for its line in the list.
+// ---------------------------------------------------------------------------
+
+/** What waits, what is on its way, what was never seen to arrive, and
+ *  sessions found beside the run's own. */
+export function messageNotes(task: TaskView): Note[] {
+  const notes: Note[] = [];
+  const run = task.run;
+  if (run && run.waiting > 0) {
+    const why = run.waits_because ? ` (${run.waits_because})` : "";
+    notes.push({ tone: "neutral", text: `${run.waiting === 1 ? "1 message waits" : `${run.waiting} messages wait`}${why}` });
+  }
+  if (run && run.on_their_way > 0) {
+    notes.push({
+      tone: "neutral",
+      text: `${run.on_their_way === 1 ? "1 message has left and is" : `${run.on_their_way} messages have left and are`} not yet seen to arrive`,
+    });
+  }
+  if (task.undecided > 0) {
+    notes.push({
+      tone: "warning",
+      text: `${task.undecided === 1 ? "1 message was" : `${task.undecided} messages were`} never seen to arrive: yours to send again or to drop`,
+    });
+  }
+  if (run && run.copies > 0) {
+    notes.push({
+      tone: "warning",
+      text: `${run.copies === 1 ? "1 other session was" : `${run.copies} other sessions were`} found beside its own`,
+    });
+  }
+  return notes;
+}
+
+// ---------------------------------------------------------------------------
+// What was begun for a task and is not settled.
+// ---------------------------------------------------------------------------
+
+const UNDER_WAY: Record<string, string> = {
+  start: "A start is under way.",
+  resume: "A wake of its session is under way.",
+  deliver_now: "A “deliver now” is under way.",
+  stop: "A stop is under way.",
+  remove: "A removal is under way.",
+  release: "What was not settled is being given up.",
+  attach: "Its terminal is being opened, or its client's end is being written down.",
+};
+
+const NOT_KNOWN: Record<string, string> = {
+  start:
+    "A start was begun, and what became of it is not known: its session may still appear. The task is not started a second time meanwhile.",
+  resume:
+    "A wake of its session was begun, and what became of it is not known: it may still arrive. The session is not woken again meanwhile, and no later message is given to it.",
+  deliver_now: "A “deliver now” was begun, and what became of it is not known. Nothing is sent to the session meanwhile.",
+  stop: "A stop was begun, and what became of it is not known: it may still arrive. Nothing is sent to the session meanwhile.",
+  remove: "A removal was begun, and what became of it is not known: it may still happen. Nothing is sent to the session meanwhile.",
+  attach:
+    "Its terminal was opened, and what became of that opening is not known: its client may still arrive. The session is not woken with a message meanwhile, and its terminal is not opened again.",
+};
+
+/**
+ * What is under way, and what has an outcome that is not known. Only the
+ * second can be given up. An opening stays open on record for as long as its
+ * client lives, so an opening that is under way while the view is open is
+ * the open view itself and is not listed.
+ */
+export function unsettledNotes(task: TaskView): { notes: Note[]; canGiveUp: boolean } {
+  const notes: Note[] = [];
+  let canGiveUp = false;
+  for (const one of task.unsettled) {
+    if (one.state === "unknown") {
+      canGiveUp = true;
+      notes.push({
+        tone: "warning",
+        text:
+          NOT_KNOWN[one.kind] ??
+          `Something that was begun for the task (${one.kind}) is not settled: what became of it is not known.`,
+      });
+    } else if (!(one.kind === "attach" && task.run?.attached)) {
+      notes.push({
+        tone: "neutral",
+        text: UNDER_WAY[one.kind] ?? `Something that was begun for the task (${one.kind}) is under way.`,
+      });
+    }
+  }
+  return { notes, canGiveUp };
+}
+
+/** What giving up means, for whoever is about to. */
+export const GIVE_UP_WORDS =
+  "Giving it up is your word that it did not happen. It is no proof: a command that was given up and arrives after all still does what it was sent to do. What a wake carried becomes yours to send again or to drop.";
+
+// ---------------------------------------------------------------------------
+// Which buttons show.
+// ---------------------------------------------------------------------------
+
+export type TaskAction = "start" | "open" | "message" | "deliver_now" | "hold" | "unhold" | "stop" | "remove" | "give_up";
+
+/** The sights a session may be running under: what a stop is offered for. */
+const MAY_RUN = ["working", "idle", "waiting", "unknown"];
+
+/**
+ * What the task is offered, in the order it is shown.
+ *
+ * - A start: no run that is not over, the status a start takes (`agreed`, or
+ *   `running` after an earlier session), and no problem with the file.
+ * - Its terminal, a stop, a removal: only a run that has its session.
+ * - "Deliver now": only when a message waits and could go. While the view is
+ *   open nothing is sent with a wake, and a task on hold is sent nothing, so
+ *   the session would be stopped for nothing.
+ * - Giving up: only something whose outcome is not known.
+ */
+export function actionsFor(task: TaskView): TaskAction[] {
+  const run = task.run;
+  const session = run !== null && run.session !== null;
+  const actions: TaskAction[] = [];
+  if (run === null && (task.status === "agreed" || task.status === "running") && !task.problem) actions.push("start");
+  if (session) actions.push("open");
+  if (run !== null) actions.push("message");
+  if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold) actions.push("deliver_now");
+  if (task.hold) actions.push("unhold");
+  else if (run !== null) actions.push("hold");
+  if (run !== null && session && MAY_RUN.includes(run.sight)) actions.push("stop");
+  if (session) actions.push("remove");
+  if (task.unsettled.some((one) => one.state === "unknown")) actions.push("give_up");
+  return actions;
+}
+
+/** What "deliver now" does, for whoever is about to ask for it. */
+export const DELIVER_NOW_WORDS =
+  "This stops the session in the middle of what it is doing: the turn it is in is cut off, and what that turn had not finished is not finished. Then the session is woken with the message that waits.";
+
+// ---------------------------------------------------------------------------
+// A message, in its place in line.
+// ---------------------------------------------------------------------------
+
+export interface MessageWords extends Worded {
+  detail: string | null;
+  /** Whether it can be sent again (its arrival was never seen). */
+  sendAgain: boolean;
+  /** Whether it can be dropped. */
+  drop: boolean;
+  /** Whether its text is offered for a new message: it never left, and
+   *  nobody sends it on for a run that is over. */
+  reuse: boolean;
+}
+
+/** Where a message stands. `runOver`: the run it is for has ended. */
+export function messageWords(message: Pick<MessageView, "state" | "route">, runOver: boolean): MessageWords {
+  const none = { detail: null, sendAgain: false, drop: false, reuse: false };
+  switch (message.state) {
+    case "queued":
+      return runOver
+        ? { label: "Never left", tone: "warning", detail: "its run was over before it could go", sendAgain: false, drop: true, reuse: true }
+        : { ...none, label: "Waits", tone: "neutral", drop: true };
+    case "claimed": {
+      const way = message.route === "resume" ? " with a wake" : message.route === "turn_end" ? " at the end of a turn" : "";
+      return { ...none, label: "On its way", tone: "primary", detail: `it left${way} and is not yet seen to arrive` };
+    }
+    case "accepted":
+      return { ...none, label: "Arrived", tone: "success" };
+    case "uncertain":
+      return {
+        label: "Never seen to arrive",
+        tone: "warning",
+        detail: `it left, and its arrival was never seen${runOver ? "; its run is over" : ""}`,
+        sendAgain: true,
+        drop: true,
+        reuse: false,
+      };
+    case "cancelled":
+      return { ...none, label: "Dropped", tone: "neutral" };
+    default:
+      return { ...none, label: message.state, tone: "neutral" };
+  }
+}
+
+/** Who a message is from. */
+export function fromWord(from: string): string {
+  return from === "user" ? "You" : from === "driver" ? "The Driver" : from;
+}
+
+/** What sending again can do, for whoever is about to. */
+export const SEND_AGAIN_WORDS =
+  "The old message is closed, and its text waits again as a new message in the old one's place. If a wake carried the old message and what came of that wake is not known, that wake is given up. A wake that was given up and arrives after all still wakes the session with the old message: the session may then be told the same thing twice.";
+
+// ---------------------------------------------------------------------------
+// What a command answered with.
+// ---------------------------------------------------------------------------
+
+const STATE_WORDS: Record<string, { word: string; tone: Tone }> = {
+  succeeded: { word: "done", tone: "success" },
+  // It did not do what was asked. The word promises nothing more: what was
+  // left, and whether asking again makes sense, is in the answer's own words.
+  failed: { word: "not done", tone: "error" },
+  unknown: { word: "not known", tone: "warning" },
+  nothing: { word: "nothing was done", tone: "neutral" },
+};
+
+const stateWords = (state: string) => STATE_WORDS[state] ?? { word: state, tone: "neutral" as Tone };
+
+/** A report: its state in a word, its code, and its words as they are. */
+export function describeReport(what: string, report: ReportView): Outcome {
+  const said = stateWords(report.state);
+  return { tone: said.tone, headline: `${what}: ${said.word}`, code: report.code, lines: [report.text] };
+}
+
+/** What became of a line for a task's log: the library's own account of the
+ *  write, or why there is none. `bad`: the answer is not all well. */
+function logLines(log: LogLineView): { lines: string[]; bad: boolean } {
+  if (!log.written) {
+    return {
+      lines: [
+        `The line for the task's log was NOT written: ${log.why_not ?? "no reason was given"}. It is not tried again by itself: a write that broke off may have landed.`,
+      ],
+      bad: true,
+    };
+  }
+  const lines = log.account ? [`The task's log: ${log.account}`] : [];
+  if (log.warning) lines.push(log.warning);
+  return { lines, bad: log.warning !== null };
+}
+
+export function describeStarted(started: TaskStartedView): Outcome {
+  const outcome = describeReport("Start", started.report);
+  if (started.log) {
+    const log = logLines(started.log);
+    outcome.lines.push(...log.lines);
+    // What was done is done; but the answer is not all well.
+    if (log.bad && outcome.tone === "success") outcome.tone = "warning";
+  }
+  if (started.left_over) outcome.lines.push(started.left_over);
+  return outcome;
+}
+
+const STATUS_SAID: Record<string, string> = { idea: "an idea", agreed: "agreed", done: "done", dropped: "dropped" };
+
+export function describeMarked(marked: MarkedView): Outcome {
+  const what = STATUS_SAID[marked.status] ?? marked.status;
+  if (marked.log === null) {
+    return { tone: "neutral", headline: `The task is ${what} already`, code: null, lines: ["Nothing was changed, and nothing was noted."] };
+  }
+  const log = logLines(marked.log);
+  return { tone: log.bad ? "warning" : "success", headline: `The task is ${what} now`, code: null, lines: log.lines };
+}
+
+export function describeCreated(created: CreatedView): Outcome {
+  return {
+    tone: created.warning ? "warning" : "success",
+    headline: `Task ${created.number} was made, as an idea`,
+    code: null,
+    lines: created.warning ? [created.account, created.warning] : [created.account],
+  };
+}
+
+/** What became of sending a saved message on. A message that is saved is told
+ *  as saved whatever this says, so nothing here is an error. */
+function sentOn(report: ReportView): { tone: Tone; lines: string[] } {
+  const said = stateWords(report.state);
+  const lines = [`Sending it on: ${said.word}. ${report.text}`];
+  const doubt = report.state === "failed" || report.state === "unknown";
+  if (doubt) lines.push("It is saved under that name: do not send it a second time.");
+  return { tone: doubt ? "warning" : said.tone, lines };
+}
+
+export function describeFollowUp(sent: FollowUpView): Outcome {
+  const on = sentOn(sent.report);
+  return { tone: on.tone, headline: `The message is saved (${sent.tag})`, code: sent.report.code, lines: on.lines };
+}
+
+export function describeSentAgain(again: SentAgainView): Outcome {
+  if (again.outcome === "run_over") {
+    return {
+      tone: "warning",
+      headline: "Not sent again: the run it was for is over",
+      code: null,
+      lines: ["Nothing was queued. Its text is in the message box, for a new message to the session the task has now."],
+    };
+  }
+  const on = sentOn(again.report);
+  return {
+    tone: on.tone,
+    headline: `Sent again: it waits as ${again.tag}, in the old message's place`,
+    code: again.report.code,
+    lines: [
+      ...on.lines,
+      "A wake that carried the old message and was given up can still arrive: the session may then be told the same thing twice.",
+    ],
+  };
+}
+
+export function describeCancel(dropped: boolean): Outcome {
+  return dropped
+    ? { tone: "success", headline: "The message was dropped", code: null, lines: [] }
+    : { tone: "neutral", headline: "Nothing was dropped", code: null, lines: ["The message has left, has arrived, or was dropped before."] };
+}
+
+export function describeViewClose(closed: boolean): Outcome {
+  return closed
+    ? { tone: "success", headline: "The terminal was closed", code: null, lines: [] }
+    : { tone: "neutral", headline: "Nothing was closed", code: null, lines: ["That view was not the task's newest any more."] };
+}
+
+export function describeLook(look: LookView): Outcome {
+  const lines: string[] = [];
+  if (!look.complete) {
+    lines.push("Not every file under tasks/ could be read: nothing is said to be gone, and no problem is cleared.");
+  }
+  for (const problem of look.problems) lines.push(`${problem.path}: ${problem.why}`);
+  if (lines.length === 0) lines.push("Every file under tasks/ was read, and none has a problem.");
+  return {
+    tone: look.complete && look.problems.length === 0 ? "success" : "warning",
+    headline: "The task files were looked at",
+    code: null,
+    lines,
+  };
+}
+
+/**
+ * The word Claude Code asks for before it throws work away, from its own
+ * refusal of a removal (`… claude rm <id> --discard-unpushed <word>`). It is
+ * given back only on the user's second, explicit asking; whether it is a word
+ * `claude rm` prints is the backend's to check.
+ */
+export function discardWord(refusal: string): string | null {
+  return /--discard-unpushed\s+(\S+)/.exec(refusal)?.[1] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Where the planner stands.
+// ---------------------------------------------------------------------------
+
+/** What to say above the planner, when something is to be said. */
+export function healthNotice(health: NativeHealthView): Outcome | null {
+  const noted = health.note ? [health.note] : [];
+  switch (health.standing) {
+    case "ready":
+      break;
+    case "starting":
+      return { tone: "neutral", headline: "The planner is starting", code: null, lines: [] };
+    case "unavailable":
+      return { tone: "error", headline: "The planner is not available in this run of the app", code: null, lines: noted };
+    case "closing":
+      return { tone: "neutral", headline: "The app is closing", code: null, lines: noted };
+    default:
+      return { tone: "neutral", headline: `The planner is ${health.standing}`, code: null, lines: noted };
+  }
+  const lines: string[] = [];
+  if (health.watcher?.list_readable === false) {
+    lines.push("Claude Code's list of sessions could not be read at the last look.");
+  }
+  if (health.watcher?.trouble) lines.push(health.watcher.trouble);
+  if (health.late_end) lines.push(health.late_end);
+  if (lines.length === 0) return null;
+  return { tone: "warning", headline: "What the sessions are doing may be out of date", code: null, lines };
+}
+
+const PUSH_WORDS: Record<string, Note> = {
+  pushed: { tone: "success", text: "The library's last push went through." },
+  up_to_date: { tone: "success", text: "At the library's last push its remote had everything already." },
+  no_remote: { tone: "neutral", text: "The library is kept on this computer only: it has no remote to push to." },
+  refused: { tone: "error", text: "The library's last push was refused: a credential-shaped file is tracked in it." },
+  failed: { tone: "error", text: "The library's last push failed." },
+  broke: { tone: "warning", text: "What became of the library's last push is not known." },
+};
+
+/**
+ * What the last push of the WHOLE library came to: of any project's write,
+ * and of the classic sessions' too. It says nothing about one file, and it is
+ * the latest attempt, not a list of all of them. No attempt in this run of
+ * the app is not "everything is pushed".
+ */
+export function pushWords(push: LibraryPushView | null): Note & { at: string | null; summary: string | null } {
+  if (push === null) {
+    return {
+      tone: "neutral",
+      text: "No push of the library has been tried in this run of the app. That does not say that everything is pushed.",
+      at: null,
+      summary: null,
+    };
+  }
+  const said = PUSH_WORDS[push.kind] ?? { tone: "neutral" as Tone, text: `The library's last push: ${push.kind}.` };
+  return { ...said, at: push.at, summary: push.summary || null };
+}
+
+/** A project's tasks in numbers. `running` counts tasks with a run that is
+ *  not over: not processes, and not what is free of the project's limit. */
+export function projectCounts(project: NativeProjectView): string {
+  const withSession = project.running === 0 ? "none" : String(project.running);
+  return `${plural(project.tasks, "task", "tasks")} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
+}
+
+// ---------------------------------------------------------------------------
+// A task's terminal.
+// ---------------------------------------------------------------------------
+
+/** How long after an opening a reading that shows no open view is still
+ *  taken to be older than the opening. */
+export const VIEW_SETTLE_MS = 3000;
+
+/**
+ * Whether the view this screen opened has ended. What is read just after an
+ * opening may be from before it, so "not open" counts only once the view was
+ * seen open, or once the reading is clearly newer than the opening (a client
+ * that ended at once is never seen open).
+ */
+export function viewHasEnded(o: { attached: boolean; sawAttached: boolean; openedAtMs: number; readAtMs: number }): boolean {
+  if (o.attached) return false;
+  return o.sawAttached || o.readAtMs - o.openedAtMs > VIEW_SETTLE_MS;
+}
