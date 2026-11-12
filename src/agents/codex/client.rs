@@ -9,6 +9,12 @@
 //! and reported to the driver as a notification-shaped event so the
 //! transcript shows it happened.
 //!
+//! One caller must not be answered for like that: an owner that puts such
+//! requests to its user. It brings its own handler AND its own answer for
+//! whatever the handler did not answer
+//! ([`CodexClient::start_with_concurrent_handler_and_failure`]); for it,
+//! [`answer_server_request`] is never called.
+//!
 //! The incoming stream is UNBOUNDED on purpose (EYES 4295ae7d): the reader
 //! task routes responses AND notifications in order, so a reader blocked on
 //! a full notification channel while the driver awaits a response is a
@@ -54,6 +60,11 @@ pub enum ServerAnswer {
 /// A connector-owned handler, never supplied by the model. Managed helpers
 /// use it for their bounded repository reads; ordinary participants use None.
 pub type ServerRequestHandler = Arc<dyn Fn(&str, &Value) -> Option<ServerAnswer> + Send + Sync>;
+
+/// What answers a server request its handler did not answer: the handler
+/// returned `None`, panicked, or its worker failed. Connector-owned, like the
+/// handler ([`CodexClient::start_with_concurrent_handler_and_failure`]).
+pub type FailureAnswer = Arc<dyn Fn(&str, &Value) -> ServerAnswer + Send + Sync>;
 
 /// Everything the server sends that the driver reads, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +163,33 @@ pub fn answer_server_request(method: &str, params: &Value) -> ServerAnswer {
     }
 }
 
+/// What answers a server request that no handler answered.
+#[derive(Clone)]
+enum Fallback {
+    /// [`answer_server_request`], called where it always was: what the three
+    /// older constructors do.
+    Legacy,
+    /// The owner's own answer, and never that function's.
+    Owner(FailureAnswer),
+}
+
+impl Fallback {
+    async fn answer(&self, method: &str, params: &Value) -> ServerAnswer {
+        match self {
+            Self::Legacy => answer_server_request(method, params),
+            Self::Owner(on_failure) => {
+                // In a worker of its own, like the handler: it may write
+                // something down. If it fails too, the request is still
+                // answered, with an error of this client's own.
+                let (on_failure, m, p) = (Arc::clone(on_failure), method.to_string(), params.clone());
+                tokio::task::spawn_blocking(move || on_failure(&m, &p))
+                    .await
+                    .unwrap_or_else(|_| ServerAnswer::Error { code: -32603, message: format!("the host could not answer {method}") })
+            }
+        }
+    }
+}
+
 /// The reply line to server request `id`.
 fn reply_line(id: &Value, answer: &ServerAnswer) -> String {
     match answer {
@@ -178,7 +216,7 @@ impl CodexClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start_inner(reader, writer, handler, false)
+        Self::start_inner(reader, writer, handler, false, Fallback::Legacy)
     }
 
     /// [`Self::start_with_handler`], but each server request the handler
@@ -193,10 +231,24 @@ impl CodexClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start_inner(reader, writer, Some(handler), true)
+        Self::start_inner(reader, writer, Some(handler), true, Fallback::Legacy)
     }
 
-    fn start_inner<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>, concurrent: bool) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    /// [`Self::start_with_concurrent_handler`], for an owner that answers
+    /// every server request itself, and in whose name nothing may be
+    /// answered by [`answer_server_request`]: that function declines an
+    /// approval, grants no permission and answers a question put to the user
+    /// with a text of its own. When `handler` returns `None`, panics, or its
+    /// worker fails, `on_failure` gives the answer instead.
+    pub fn start_with_concurrent_handler_and_failure<R, W>(reader: R, writer: W, handler: ServerRequestHandler, on_failure: FailureAnswer) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start_inner(reader, writer, Some(handler), true, Fallback::Owner(on_failure))
+    }
+
+    fn start_inner<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>, concurrent: bool, fallback: Fallback) -> (Self, mpsc::UnboundedReceiver<Incoming>)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -267,11 +319,14 @@ impl CodexClient {
                     (Some(id), Some(method)) if concurrent && handler.is_some() => {
                         let params = v.get("params").cloned().unwrap_or(Value::Null);
                         let handler = handler.clone().expect("checked");
-                        let (out, events) = (reader_out.clone(), in_tx.clone());
+                        let (out, events, fallback) = (reader_out.clone(), in_tx.clone(), fallback.clone());
                         tokio::spawn(async move {
                             let (m, p) = (method.clone(), params.clone());
                             let handled = tokio::task::spawn_blocking(move || handler(&m, &p)).await.ok().flatten();
-                            let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
+                            let answer = match handled {
+                                Some(answer) => answer,
+                                None => fallback.answer(&method, &params).await,
+                            };
                             let _ = out.send(reply_line(&id, &answer)).await;
                             let _ = events.send(Incoming::Answered(AnsweredRequest { method, params, answer }));
                         });
@@ -283,7 +338,10 @@ impl CodexClient {
                             let method = method.clone(); let params = params.clone();
                             tokio::task::spawn_blocking(move || handler(&method, &params)).await.ok().flatten()
                         } else { None };
-                        let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
+                        let answer = match handled {
+                            Some(answer) => answer,
+                            None => fallback.answer(&method, &params).await,
+                        };
                         let _ = reader_out.send(reply_line(&id, &answer)).await;
                         if in_tx.send(Incoming::Answered(AnsweredRequest { method, params, answer })).is_err() {
                             break;
@@ -499,6 +557,144 @@ mod tests {
         assert!(matches!(incoming.recv().await.unwrap(), Incoming::Notification(n) if n.method == "turn/started"));
         assert_eq!(server.read().await, json!({"id": 50, "result": {"slow": true}}));
         assert!(matches!(incoming.recv().await.unwrap(), Incoming::Answered(a) if a.method == "item/tool/call"));
+    }
+
+    /// A client whose owner answers for itself: `handler`, and `on_failure`
+    /// for what the handler did not answer.
+    fn owned(handler: ServerRequestHandler, on_failure: FailureAnswer) -> (CodexClient, mpsc::UnboundedReceiver<Incoming>, FakeServer) {
+        let (client_side, server_side) = tokio::io::duplex(1 << 16);
+        let (c_read, c_write) = tokio::io::split(client_side);
+        let (s_read, s_write) = tokio::io::split(server_side);
+        let (client, incoming) = CodexClient::start_with_concurrent_handler_and_failure(c_read, c_write, handler, on_failure);
+        (client, incoming, FakeServer { lines: BufReader::new(s_read).lines(), writer: s_write })
+    }
+
+    /// The owner's own word for a request it could not handle, and a note of
+    /// each time it was asked for.
+    fn could_not(asked: Arc<Mutex<Vec<String>>>) -> FailureAnswer {
+        Arc::new(move |method, _| {
+            asked.lock().unwrap().push(method.to_string());
+            ServerAnswer::Error { code: -32000, message: format!("the host could not handle {method}") }
+        })
+    }
+
+    /// The three requests the older fallback answers IN THE USER'S NAME, as
+    /// the server would send them.
+    fn asked_of_the_user() -> [(&'static str, Value); 3] {
+        [
+            ("item/tool/requestUserInput", json!({"questions": [{"id": "q1", "header": "Which?"}]})),
+            ("item/commandExecution/requestApproval", json!({"itemId": "x", "command": "git push"})),
+            ("item/permissions/requestApproval", json!({"permissions": ["network"]})),
+        ]
+    }
+
+    /// What the server read back must be an error and nothing else: with no
+    /// `result` there is no decision, no grant and no answer in the user's
+    /// place, and no byte of the older fallback's text for the user.
+    fn assert_nothing_was_answered_for_the_owner(reply: &Value, id: u64, method: &str) {
+        assert_eq!(reply["id"], id, "{method}");
+        let mut fields: Vec<&str> = reply.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["error", "id"], "{method}: {reply}");
+        assert!(!reply.to_string().contains(REQUEST_USER_INPUT_REDIRECT), "{method}: {reply}");
+    }
+
+    /// The owner's refusal, exactly.
+    fn assert_only_the_owners_refusal(reply: &Value, id: u64, method: &str) {
+        assert_nothing_was_answered_for_the_owner(reply, id, method);
+        assert_eq!(reply["error"], json!({"code": -32000, "message": format!("the host could not handle {method}")}), "{method}");
+    }
+
+    /// C5. An owner that answers for itself is never answered FOR: what its
+    /// handler leaves (it returns `None`) is answered by the owner's own
+    /// `on_failure`, and the server reads no decision, no grant and no text
+    /// in the user's place.
+    #[tokio::test]
+    async fn what_an_owners_handler_leaves_is_answered_by_the_owner_and_never_by_the_older_fallback() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let handler: ServerRequestHandler = Arc::new(|_, _| None);
+        let (_client, mut incoming, mut server) = owned(handler, could_not(Arc::clone(&asked)));
+        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
+            let id = 20 + n as u64;
+            server.write(json!({"id": id, "method": method, "params": params})).await;
+            let reply = server.read().await;
+            assert_only_the_owners_refusal(&reply, id, method);
+            match incoming.recv().await.unwrap() {
+                Incoming::Answered(a) => assert_eq!((a.method.as_str(), &a.answer), (method, &ServerAnswer::Error { code: -32000, message: format!("the host could not handle {method}") })),
+                other => panic!("{method}: {other:?}"),
+            }
+        }
+        assert_eq!(*asked.lock().unwrap(), ["item/tool/requestUserInput", "item/commandExecution/requestApproval", "item/permissions/requestApproval"]);
+    }
+
+    /// C5. The same when the handler does not return at all: it panics. Its
+    /// worker has failed, and the owner's `on_failure` answers. What the
+    /// handler does answer is still its own answer.
+    #[tokio::test]
+    async fn a_handler_that_panics_is_answered_for_by_its_owner() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let handler: ServerRequestHandler = Arc::new(|method, _| match method {
+            "item/tool/call" => Some(ServerAnswer::Result(json!({"success": true}))),
+            other => panic!("the handler broke on {other}"),
+        });
+        let (_client, _incoming, mut server) = owned(handler, could_not(Arc::clone(&asked)));
+        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
+            let id = 30 + n as u64;
+            server.write(json!({"id": id, "method": method, "params": params})).await;
+            assert_only_the_owners_refusal(&server.read().await, id, method);
+        }
+        server.write(json!({"id": 40, "method": "item/tool/call", "params": {"tool": "tasks_list"}})).await;
+        assert_eq!(server.read().await, json!({"id": 40, "result": {"success": true}}));
+        assert_eq!(asked.lock().unwrap().len(), 3, "the owner was asked for what its handler had answered");
+    }
+
+    /// C5. And when the owner's own answer fails too, the request is still
+    /// answered, with an error of the client's own: never left hanging, and
+    /// never handed to the older fallback.
+    #[tokio::test]
+    async fn an_owner_whose_own_answer_fails_is_still_not_answered_for() {
+        let handler: ServerRequestHandler = Arc::new(|_, _| None);
+        let on_failure: FailureAnswer = Arc::new(|method, _| panic!("the owner broke on {method}"));
+        let (_client, mut incoming, mut server) = owned(handler, on_failure);
+        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
+            let id = 50 + n as u64;
+            server.write(json!({"id": id, "method": method, "params": params})).await;
+            let reply = server.read().await;
+            assert_nothing_was_answered_for_the_owner(&reply, id, method);
+            assert_eq!(reply["error"], json!({"code": -32603, "message": format!("the host could not answer {method}")}), "{method}");
+            assert!(matches!(incoming.recv().await.unwrap(), Incoming::Answered(a) if a.method == method));
+        }
+    }
+
+    /// The three older constructors answer as they always have when no
+    /// handler takes a request: approvals declined, no permission granted, a
+    /// question to the user answered with the redirect. (Their callers, the
+    /// participants' connector, the helpers and the meeting, rely on it.)
+    #[tokio::test]
+    async fn the_older_constructors_still_fall_back_as_they_did() {
+        fn wired(which: usize) -> (CodexClient, mpsc::UnboundedReceiver<Incoming>, FakeServer) {
+            let (client_side, server_side) = tokio::io::duplex(1 << 16);
+            let (c_read, c_write) = tokio::io::split(client_side);
+            let (s_read, s_write) = tokio::io::split(server_side);
+            let leaves_it: ServerRequestHandler = Arc::new(|_, _| None);
+            let (client, incoming) = match which {
+                0 => CodexClient::start(c_read, c_write),
+                1 => CodexClient::start_with_handler(c_read, c_write, Some(leaves_it)),
+                _ => CodexClient::start_with_concurrent_handler(c_read, c_write, leaves_it),
+            };
+            (client, incoming, FakeServer { lines: BufReader::new(s_read).lines(), writer: s_write })
+        }
+        for which in 0..3 {
+            let (_client, _incoming, mut server) = wired(which);
+            server.write(json!({"id": 1, "method": "item/tool/requestUserInput", "params": {"questions": [{"id": "q1"}]}})).await;
+            assert_eq!(server.read().await["result"]["answers"]["q1"]["answers"][0], REQUEST_USER_INPUT_REDIRECT, "constructor {which}");
+            server.write(json!({"id": 2, "method": "item/commandExecution/requestApproval", "params": {}})).await;
+            assert_eq!(server.read().await, json!({"id": 2, "result": {"decision": "decline"}}), "constructor {which}");
+            server.write(json!({"id": 3, "method": "item/permissions/requestApproval", "params": {}})).await;
+            assert_eq!(server.read().await, json!({"id": 3, "result": {"permissions": [], "scope": "turn"}}), "constructor {which}");
+            server.write(json!({"id": 4, "method": "something/new", "params": {}})).await;
+            assert_eq!(server.read().await["error"]["code"], -32601, "constructor {which}");
+        }
     }
 
     #[tokio::test]
