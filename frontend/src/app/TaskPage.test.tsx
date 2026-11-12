@@ -379,6 +379,39 @@ describe("TaskPage — messages", () => {
     expect(asked("native_task_follow_up")).toEqual([{ task: 10, run: 1, text: "Also update the README." }]);
   });
 
+  // Finding d81540a3: while a message is on its way the box is locked, and so is every other
+  // way of putting text into it. What was added then would go with the box at the answer.
+  it("lets no text be put into the box while its message is being sent", async () => {
+    const sending = held<unknown>();
+    const t = task();
+    const over = run({ id: 7, name: "bothq-pilot-1-0000", ended_at: "2026-11-11T20:00:00Z" });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          { run: t.run as RunView, messages: [], copies: [] },
+          { run: over, messages: [message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [] },
+        ],
+      }),
+      native_task_follow_up: () => sending.promise,
+    });
+    renderPage();
+    const box = (await screen.findByLabelText("A message for the session")) as HTMLTextAreaElement;
+    const use = () => within(screen.getByTestId("message-never")).getByRole("button", { name: "Use its text for a new message" }) as HTMLButtonElement;
+    expect(use().disabled).toBe(false);
+    fireEvent.change(box, { target: { value: "Use tabs." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(box.disabled).toBe(true));
+    expect(use().disabled).toBe(true);
+    fireEvent.click(use());
+    expect(box.value).toBe("Use tabs.");
+    sending.give({ tag: "bhq-fu-bbbb", report: report("nothing", "session_alive", "it goes at the next turn end") });
+    await waitFor(() => expect(box.value).toBe(""));
+    // Once the message is saved, the text can be taken, and stays.
+    await waitFor(() => expect(use().disabled).toBe(false));
+    fireEvent.click(use());
+    expect(box.value).toBe("And spaces.");
+  });
+
   // A text that is handed back, or taken for a new message, is added to what the box holds.
   it("adds a text to the box without wiping what is being written there", async () => {
     const t = task({ undecided: 1 });

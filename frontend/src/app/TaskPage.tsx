@@ -703,7 +703,7 @@ function RunMessages({
                     </Button>
                   )}
                   {words.reuse && canReuse && (
-                    <Button size="sm" onClick={() => onReuse(message.text)}>
+                    <Button size="sm" disabled={busy} onClick={() => onReuse(message.text)}>
                       Use its text for a new message
                     </Button>
                   )}
