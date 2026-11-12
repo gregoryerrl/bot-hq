@@ -271,6 +271,16 @@ describe("TaskPage — the task", () => {
   });
 });
 
+describe("TaskPage — where the planner stands", () => {
+  it("says so, and reads nothing of the task, while the planner is not ready", async () => {
+    answers({ native_health: { ...ready, standing: "unavailable", note: "this platform has no Unix sockets", watcher: null } });
+    renderPage();
+    expect(await screen.findByText("The planner is not available in this run of the app")).toBeTruthy();
+    expect(screen.getByText("this platform has no Unix sockets")).toBeTruthy();
+    expect(asked("native_task_detail")).toEqual([]);
+  });
+});
+
 describe("TaskPage — messages", () => {
   it("sends the session a message, empties the box, and says that it is saved", async () => {
     answers({
@@ -652,6 +662,23 @@ describe("TaskPage — stopping, removing, giving up", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
     expect(await screen.findByText("Remove: not done")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
+  });
+
+  // An error can quote the command, with the word in it. Only Claude Code's refusal offers it.
+  it("offers no throwing away for an answer that is not Claude Code's refusal, though it names the word", async () => {
+    answers({
+      native_task_detail: page(task()),
+      native_task_remove: report(
+        "unknown",
+        "outcome_unknown",
+        "whether session 2db186c2 was removed is not known: it ended with an error that is no refusal known here (error: could not reach the service while running: claude rm 2db186c2 --discard-unpushed abc@def)",
+      ),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove its session…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Remove: not known")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Remove it and throw that work away…" })).toBeNull();
   });
 

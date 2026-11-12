@@ -164,6 +164,8 @@ describe("Projects", () => {
     renderProjects();
     expect(await screen.findByText("The projects could not be read")).toBeTruthy();
     expect(screen.getByText("database is locked")).toBeTruthy();
+    // An error is announced as one.
+    expect(screen.getByRole("alert").textContent).toContain("The projects could not be read");
     // It is not asked for again by itself.
     expect(asked("native_projects")).toHaveLength(1);
     fail = false;
