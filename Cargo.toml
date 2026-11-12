@@ -63,6 +63,12 @@ base64 = "0.22"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The menu-bar icon (an opt-in preference; `src/menu_bar.rs`). macOS only for
+# now: on Linux the tray loads a system library at run time, and its absence
+# is not something the app should find out by failing.
+[target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
 [target.'cfg(windows)'.dependencies]
 # Win32_System_Console + Win32_Storage_FileSystem: a CLI subcommand of the
 # GUI-subsystem release exe attaches to its parent's console (main.rs).
