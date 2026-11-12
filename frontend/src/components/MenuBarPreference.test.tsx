@@ -201,6 +201,30 @@ describe("MenuBarPreference", () => {
     expect(box().checked).toBe(false);
   });
 
+  // Advisory 3362e1d1. The app keeps what it has read for five seconds (`Providers`), and
+  // what it keeps outlives this checkbox. A change that came while the checkbox was not on
+  // the screen was heard by nobody, so on coming back it reads anew, however fresh what the
+  // window still holds is.
+  it("reads anew when it comes back to the screen, though what the window holds is still fresh", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5_000 } } });
+    const shown = () => (
+      <QueryClientProvider client={qc}>
+        <MenuBarPreference />
+      </QueryClientProvider>
+    );
+    let now = stands();
+    answers({ menu_bar_get: () => now });
+    const first = render(shown());
+    await waitFor(() => expect(box().checked).toBe(false));
+    first.unmount();
+    // A saved "on" comes into effect meanwhile. The app says so, and nobody is listening.
+    expect(listeners.has("menu-bar:changed")).toBe(false);
+    now = stands({ wanted: "on", effective: true });
+    render(shown());
+    await waitFor(() => expect(box().checked).toBe(true));
+    expect(asked("menu_bar_get")).toHaveLength(2);
+  });
+
   it("says so when how it stands cannot be asked", async () => {
     answers({ menu_bar_get: () => Promise.reject({ kind: "Internal", message: "the app is closing" }) });
     renderIt();

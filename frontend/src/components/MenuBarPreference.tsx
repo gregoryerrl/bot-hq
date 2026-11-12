@@ -27,6 +27,11 @@ export function MenuBarPreference() {
   // falls between the two. A change that comes while a reading is on its way is counted,
   // and read for when that reading is back: asking again meanwhile would only be handed
   // the same reading.
+  //
+  // And it is read ANEW once the listener is there, whatever the window still holds of an
+  // earlier reading (`staleTime: 0`; the app's own default keeps a reading for five
+  // seconds). What the window holds outlives this checkbox, and a change that came while
+  // the checkbox was not on the screen was heard by nobody.
   const [listening, setListening] = useState(false);
   const [changes, setChanges] = useState(0);
   useEffect(() => {
@@ -47,7 +52,7 @@ export function MenuBarPreference() {
       unlisten?.();
     };
   }, []);
-  const read = useTauriQuery<MenuBarView>("menu_bar_get", {}, { enabled: listening });
+  const read = useTauriQuery<MenuBarView>("menu_bar_get", {}, { enabled: listening, staleTime: 0 });
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
