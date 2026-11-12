@@ -101,6 +101,34 @@ impl fmt::Display for NotNow {
 
 impl std::error::Error for NotNow {}
 
+/// How the app's exit found the area's end, in words for the app's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitWord {
+    /// Whether all of the area is known to have ended by now.
+    pub whole: bool,
+    pub text: String,
+}
+
+/// The ending's word, and what came of ending afterwards what it had to
+/// leave, as the app's exit says them.
+fn exit_word(came: Result<Ended, NoWordYet>, late: Option<Ended>) -> ExitWord {
+    let left = |left: &[String]| if left.is_empty() { String::new() } else { format!(", and left as it was: {}", left.join("; ")) };
+    let (mut whole, mut text) = match &came {
+        Ok(Ended::Clean(notes)) => (true, format!("the native area has ended{}", left(notes))),
+        Ok(Ended::Incomplete(why)) => (false, format!("not all of the native area is known to have ended: {why}")),
+        Err(NoWordYet) => (false, "the native area's end had not said how it went when the app's time for it was up; it goes on by itself".to_string()),
+    };
+    match &late {
+        None => {}
+        Some(Ended::Clean(notes)) => {
+            whole = true;
+            text.push_str(&format!(". What it had to leave was ended afterwards{}", left(notes)));
+        }
+        Some(Ended::Incomplete(why)) => text.push_str(&format!(". What it had to leave was not ended afterwards either: {why}")),
+    }
+    ExitWord { whole, text }
+}
+
 /// Where the area stands, for whoever shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
@@ -321,6 +349,14 @@ impl<A: Ends> Handle<A> {
             (Phase::Unavailable(why), _) => Err(NotNow::Unavailable(why.clone())),
             _ => Err(NotNow::Closing),
         }
+    }
+
+    /// End the area as the app goes, within `budget`, and say in words how
+    /// that went: [`Self::shut_down`], with what a late end came to when
+    /// there has been one. For whoever ends the app, to put in its log.
+    pub async fn see_out(self: &Arc<Self>, budget: Duration) -> ExitWord {
+        let came = self.shut_down(budget).await;
+        exit_word(came, self.late_end())
     }
 
     /// End the area, within `budget` for all of it, and say how that went.
@@ -839,5 +875,61 @@ mod tests {
             assert_eq!(in_time("the ending", closing).await.unwrap(), Ok(clean()));
         }
         assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// What the app's exit puts in its log of the area's end: that it ended,
+    /// with what it left as it was; that not all of it is known to have
+    /// ended, and why; or that the end had not said how it went when the
+    /// app's time for it was up. And what came of ending afterwards what the
+    /// ending had to leave.
+    #[test]
+    fn the_apps_exit_says_in_words_how_the_areas_end_went() {
+        let ended = exit_word(Ok(Ended::Clean(vec![])), None);
+        assert_eq!(ended, ExitWord { whole: true, text: "the native area has ended".into() });
+        let left = exit_word(Ok(clean()), None);
+        assert!(left.whole && left.text.starts_with("the native area has ended") && left.text.contains(NOTE), "{left:?}");
+        let not_whole = exit_word(Ok(Ended::Incomplete("the watcher was still at work".into())), None);
+        assert!(!not_whole.whole && not_whole.text.contains("not all of the native area is known to have ended") && not_whole.text.contains("the watcher was still at work"), "{not_whole:?}");
+        let no_word = exit_word(Err(NoWordYet), None);
+        assert!(!no_word.whole && no_word.text.contains("had not said how it went"), "{no_word:?}");
+
+        // What the ending had to leave was ended afterwards: by now all of it has ended.
+        let later = exit_word(Ok(Ended::Incomplete("a command was still under way".into())), Some(Ended::Clean(vec![])));
+        assert!(later.whole && later.text.contains("a command was still under way") && later.text.contains("ended afterwards"), "{later:?}");
+        let later_left = exit_word(Err(NoWordYet), Some(clean()));
+        assert!(later_left.whole && later_left.text.contains("ended afterwards") && later_left.text.contains(NOTE), "{later_left:?}");
+        // Or it was not.
+        let never = exit_word(Ok(Ended::Incomplete("a command was still under way".into())), Some(Ended::Incomplete("its end broke off".into())));
+        assert!(!never.whole && never.text.contains("a command was still under way") && never.text.contains("its end broke off"), "{never:?}");
+    }
+
+    /// The app's exit ends the area through its owner, once, and says how
+    /// that went; asked a second time (a signal after the window's own
+    /// exit), it says the same.
+    #[tokio::test]
+    async fn the_apps_exit_ends_the_area_and_says_how_that_went() {
+        let (handle, ended) = up(Stand::default()).await;
+        let word = in_time("the exit", handle.see_out(Duration::from_secs(1))).await;
+        assert!(word.whole && word.text.contains(NOTE), "{word:?}");
+        assert_eq!((ended.load(Ordering::SeqCst), handle.standing()), (1, Standing::Closed(clean())));
+        assert_eq!(in_time("the exit, asked again", handle.see_out(Duration::from_secs(1))).await, word);
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "the area was ended a second time");
+
+        // An area that would not end: said, with why.
+        let (handle, _) = up(Stand { refuses: Some("the watcher was still at work"), ..Stand::default() }).await;
+        let word = in_time("the exit", handle.see_out(Duration::from_secs(1))).await;
+        assert!(!word.whole && word.text.contains("the watcher was still at work"), "{word:?}");
+
+        // An end that somebody else began with more time than this caller has: this caller's time
+        // is up before the end has said how it went.
+        let (handle, _) = up(Stand { takes: Duration::from_millis(900), ..Stand::default() }).await;
+        let first = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.shut_down(Duration::from_secs(5)).await }
+        });
+        eventually("the ending has begun", || handle.standing() == Standing::Closing).await;
+        let word = in_time("the exit", handle.see_out(Duration::from_millis(10))).await;
+        assert!(!word.whole && word.text.contains("had not said how it went"), "{word:?}");
+        assert_eq!(in_time("the first ending", first).await.unwrap(), Ok(clean()));
     }
 }
