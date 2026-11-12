@@ -197,6 +197,18 @@ fn cut(text: &str, most: usize) -> &str {
     &text[..end]
 }
 
+/// What is kept of a text the session wrote, for a row and for whoever
+/// reads the row (the planner, the Driver): what has a credential's shape
+/// is taken out of the WHOLE text first, and only then is it cut to `most`
+/// bytes. In the other order the first part of a credential that lies
+/// across the cut would stay, for what is left of it is no longer
+/// recognised. (Shapes that are recognised: a password in plain words is
+/// not one.) Receipts are not read from this: they are matched on the
+/// line as it was written.
+fn kept(text: &str, most: usize) -> String {
+    cut(&crate::meeting::external::clip_chars(text, usize::MAX), most).to_string()
+}
+
 /// The tag of the mark `text` begins with, when it begins with one.
 fn mark_at(text: &str) -> Option<&str> {
     let (tag, after) = text.strip_prefix(MARK_OPENS)?.split_once(' ')?;
@@ -216,9 +228,9 @@ fn asked_in(input: &serde_json::Value) -> Option<Vec<Asked>> {
         .iter()
         .take(8)
         .filter_map(|one| {
-            let question = cut(one.get("question")?.as_str()?, ASKED_BYTES).to_string();
+            let question = kept(one.get("question")?.as_str()?, ASKED_BYTES);
             let labels = one.get("options").and_then(|options| options.as_array()).into_iter().flatten();
-            let options = labels.take(16).filter_map(|option| Some(cut(option.get("label")?.as_str()?, ASKED_BYTES).to_string())).collect();
+            let options = labels.take(16).filter_map(|option| Some(kept(option.get("label")?.as_str()?, ASKED_BYTES))).collect();
             Some(Asked { question, options })
         })
         .collect();
@@ -343,7 +355,7 @@ impl Facts {
     fn said(&mut self, text: &str) {
         let text = text.trim();
         if !text.is_empty() {
-            self.last_said = Some(cut(text, LAST_SAID_BYTES).to_string());
+            self.last_said = Some(kept(text, LAST_SAID_BYTES));
         }
     }
 
@@ -1065,6 +1077,36 @@ mod tests {
         let cut = read(&[said_row(SESSION, "2026-11-10T07:04:10.000Z", &long)]);
         let kept = cut.last_said().unwrap();
         assert!(kept.len() <= LAST_SAID_BYTES && kept.len() > LAST_SAID_BYTES - 4 && long.starts_with(kept));
+    }
+
+    /// What is kept of a session's words is made safe BEFORE it is cut: a
+    /// credential that lies across the cut is taken out whole, and no part
+    /// of it is kept. (Taken out after the cut, its first part would stay:
+    /// what is left of it is no longer recognised.)
+    #[test]
+    fn a_credential_across_the_cut_of_what_is_kept_leaves_no_part_of_itself() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let (head, tail) = token.split_at(20);
+        // The last thing said: the token begins twenty bytes before the cut.
+        let said = format!("{}{token} and so on", "x".repeat(LAST_SAID_BYTES - 20));
+        let facts = read(&[said_row(SESSION, "2026-11-10T07:04:10.000Z", &said)]);
+        let kept = facts.last_said().unwrap();
+        assert!(!kept.contains(head) && !kept.contains(tail), "a part of a credential was kept of what the session said: …{}", &kept[kept.len().saturating_sub(60)..]);
+        assert!(kept.len() <= LAST_SAID_BYTES);
+        // A question, and an option of it.
+        let question = format!("{}{token}?", "q".repeat(ASKED_BYTES - 20));
+        let option = format!("{}{token}", "o".repeat(ASKED_BYTES - 20));
+        let facts = read(&[ask_row(SESSION, "2026-11-10T07:05:00.000Z", "toolu_ask", &question, &[&option, "plain"])]);
+        let asked = &facts.pending_question().expect("the question").asked[0];
+        for kept in [&asked.question, &asked.options[0]] {
+            assert!(!kept.contains(head) && !kept.contains(tail), "a part of a credential was kept of what the session asked: …{}", &kept[kept.len().saturating_sub(60)..]);
+            assert!(kept.len() <= ASKED_BYTES);
+        }
+        assert_eq!(asked.options[1], "plain");
+        // One that lies wholly before the cut is taken out too, and says so.
+        let facts = read(&[said_row(SESSION, "2026-11-10T07:06:00.000Z", &format!("the key is {token}, keep it"))]);
+        let kept = facts.last_said().unwrap();
+        assert!(kept.contains("[redacted") && !kept.contains(&token), "{kept}");
     }
 
     #[test]

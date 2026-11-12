@@ -1702,6 +1702,32 @@ mod tests {
         assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("two it is."));
     }
 
+    /// What the watcher writes down of a session's words is safe to show:
+    /// a credential that lies across the place where a long text is cut is
+    /// in the row neither whole nor in part. (The text is made safe whole,
+    /// before it is cut: `transcript::kept`.)
+    #[tokio::test]
+    async fn what_is_written_down_of_a_sessions_words_holds_no_part_of_a_credential() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let (head, tail) = token.split_at(20);
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // The last thing said: the credential begins twenty bytes before the cut at 8,192.
+        let long = format!("{}{token} and so on", "x".repeat(8 * 1024 - 20));
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), said_row(SESSIONS[0], EARLIER, &long)]);
+        assert_eq!(w.tick().await, [sight(1, "working"), said(1)]);
+        let last_line = w.of_run(1, "last_line").await.expect("what it last said");
+        assert!(!last_line.contains(head) && !last_line.contains(tail), "a part of a credential is in the run's last line");
+        // A question and an option: each with the credential twenty bytes before the cut at 2,048.
+        let question = format!("{}{token}?", "q".repeat(2 * 1024 - 20));
+        let option = format!("{}{token}", "o".repeat(2 * 1024 - 20));
+        w.writes(SESSIONS[0], &[ask_row(SESSIONS[0], EARLIER, "toolu_1", &question, &[&option, "plain"])]);
+        assert_eq!(w.tick().await, [said(1)]);
+        let asking = w.of_run(1, "asking").await.expect("what it asks");
+        assert!(!asking.contains(head) && !asking.contains(tail), "a part of a credential is in what the run is written down as asking");
+        assert!(asking.contains("plain"));
+    }
+
     /// Another file under the session's name, in another project's folder, newer than any written here.
     fn a_newer_file_elsewhere(w: &World, session: &str, rows: &[String]) {
         let elsewhere = w.projects.path().join("records").join("-somewhere-else");
