@@ -680,6 +680,239 @@ async terminalResize(sessionId: string, cols: number, rows: number) : Promise<Re
 }
 },
 /**
+ * Where the native area stands: whether it is there, how its watcher is
+ * doing, and what the library's last push came to. Always answered, also
+ * while the area is starting, unavailable or closing.
+ */
+async nativeHealth() : Promise<Result<NativeHealthView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_health") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The projects that are enabled for native tasks.
+ */
+async nativeProjects() : Promise<Result<NativeProjectView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_projects") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Enable a project for native tasks: its native checkout is made from the
+ * remote of the repository bot-hq keeps for the project. The repository is
+ * read from the project's own row, never taken from the request.
+ */
+async nativeProjectEnable(project: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_enable", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Say what a project's tasks are told about git. Nothing, when `rule` is
+ * blank.
+ */
+async nativeProjectSetGitRule(project: string, rule: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_set_git_rule", { project, rule }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Look at the project's task files again: a file under `tasks/` is a task
+ * by being there.
+ */
+async nativeProjectLook(project: string) : Promise<Result<LookView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_look", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A project's tasks as they stand.
+ */
+async nativeTasks(project: string) : Promise<Result<Board, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_tasks", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Make a new task in the project: its file, and its row as an idea.
+ */
+async nativeTaskCreate(project: string, title: string, source: string | null, brief: string) : Promise<Result<CreatedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_create", { project, title, source, brief }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One task for its page.
+ */
+async nativeTaskDetail(task: number) : Promise<Result<TaskPageView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_detail", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Say what a task is now: an `idea`, `agreed`, `done` or `dropped`.
+ */
+async nativeTaskSetStatus(task: number, status: string) : Promise<Result<MarkedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_set_status", { task, status }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Start the task's session, from its file as it is now.
+ */
+async nativeTaskStart(task: number) : Promise<Result<TaskStartedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_start", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Send the task's session a message. It is saved first; the answer says
+ * what became of sending it on.
+ */
+async nativeTaskFollowUp(task: number, text: string) : Promise<Result<FollowUpView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_follow_up", { task, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Put the task on hold, or take it off: while it is on hold none of its
+ * messages is delivered.
+ */
+async nativeTaskHold(task: number, on: boolean) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_hold", { task, on }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stop the task's session now, and wake it with its waiting message.
+ */
+async nativeTaskDeliverNow(task: number) : Promise<Result<ReportView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_deliver_now", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stop the task's session. The task is put on hold.
+ */
+async nativeTaskStop(task: number) : Promise<Result<ReportView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_stop", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Remove the task's session. `discard` is Claude Code's own word for
+ * throwing away work that was not pushed: given only on the user's second,
+ * explicit asking.
+ */
+async nativeTaskRemove(task: number, discard: string | null) : Promise<Result<ReportView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_remove", { task, discard }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Give up what was begun for the task and is not settled.
+ */
+async nativeTaskRelease(task: number) : Promise<Result<ReportView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_release", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Send again a message whose arrival was never seen.
+ */
+async nativeFollowUpSendAgain(tag: string) : Promise<Result<SentAgainView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_follow_up_send_again", { tag }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Drop a message that still waits, or whose arrival was never seen.
+ * `false`: nothing was dropped (it has left, has arrived, or was dropped
+ * before).
+ */
+async nativeFollowUpCancel(tag: string) : Promise<Result<boolean, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_follow_up_cancel", { tag }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Open the task's session in a terminal.
+ */
+async nativeTaskViewOpen(task: number) : Promise<Result<ViewOpenView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_view_open", { task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Close a view of the task. `false`: that view was not the task's newest,
+ * and nothing was closed.
+ */
+async nativeTaskViewClose(task: number, view: number) : Promise<Result<boolean, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_view_close", { task, view }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * `include_archived = false` is what a picker wants; `true` is what the tab's
  * own list wants, so an archived role can be brought back.
  */
@@ -1960,6 +2193,10 @@ export type AppError =
  */
 { kind: "Conflict"; message: string }
 /**
+ * A project with its tasks, by number.
+ */
+export type Board = { project: NativeProjectView; tasks: TaskView[] }
+/**
  * What build is running (the footer, 2026-09-25): the version, the commit it
  * was built from, and whether its program file changed since launch — which
  * on a source install means the git hooks already run newer code than the
@@ -2123,6 +2360,26 @@ reported_window: number | null;
  */
 verdict: string; created_at: string }
 /**
+ * A session that was found beside a run's own.
+ */
+export type CopyView = { session: string; cwd: string | null; first_seen_at: string | null; stopped_at: string | null; note: string | null }
+/**
+ * A task that was made.
+ */
+export type CreatedView = { task: number; number: number; path: string; 
+/**
+ * The library's own account of the write, whole: what was written,
+ * whether it was versioned and under which snapshot, and what did not
+ * follow. The last push of the library says nothing about this file;
+ * this does.
+ */
+account: string; 
+/**
+ * Set when the task's file was saved and the library's index did not
+ * take it up: what to do about it.
+ */
+warning: string | null }
+/**
  * Extra origins a plugin may request per CSP directive (v1: exactly these
  * four directives; explicit `https://host[:port]` origins only). Unknown
  * keys inside the JSON object are IGNORED at parse (so old installs stay
@@ -2174,6 +2431,10 @@ export type ExeState =
  */
 export type ExpectedDoc = { updated_at: string; body: string; last_writer: string | null }
 /**
+ * A file under `tasks/` that is no usable task file, or could not be read.
+ */
+export type FileProblemView = { path: string; why: string }
+/**
  * Stat for a single config file (present / path / size).
  */
 export type FileStat = { present: boolean; path: string; bytes: number }
@@ -2191,6 +2452,11 @@ raise_count: number;
  * True once EYES confirmed the resolution via `approve_finding`.
  */
 reviewer_approved: boolean }
+/**
+ * A message that was saved for a task's session, and what became of
+ * sending it on. The message is saved whatever `report` says.
+ */
+export type FollowUpView = { tag: string; report: ReportView }
 /**
  * Force-push gate.
  */
@@ -2283,9 +2549,62 @@ source_path: string | null;
  */
 manifest_drifted: boolean; installed_at: string }
 /**
+ * What the last attempt to push the WHOLE library to its remote came to,
+ * in this run of the app. It is the library's: of any project's write, and
+ * of the classic sessions' too. It says nothing about one file.
+ */
+export type LibraryPushView = { at: string; 
+/**
+ * `pushed`, `up_to_date`, `no_remote` (the library is kept on this
+ * computer only), `refused` (a credential-shaped file is tracked in
+ * it), `failed`, or `broke` (what became of the attempt is not known).
+ */
+kind: string; summary: string }
+/**
+ * What became of a line for a task's log.
+ */
+export type LogLineView = { 
+/**
+ * Whether the line is in the task's file.
+ */
+written: boolean; 
+/**
+ * The library's own account of the write, whole, when the line was
+ * written: what was changed, whether it was versioned and under which
+ * snapshot, and what did not follow.
+ */
+account: string | null; 
+/**
+ * Why it is not, when it is not. It is not tried again by itself: a
+ * write that broke off may have landed.
+ */
+why_not: string | null; 
+/**
+ * Set when the file was saved and the library's index did not take it
+ * up: what to do about it.
+ */
+warning: string | null }
+/**
+ * What a look at a project's task files found.
+ */
+export type LookView = { problems: FileProblemView[]; 
+/**
+ * Whether every file under `tasks/` was read. After a look that was not
+ * whole, nothing is said to be gone and no problem is cleared.
+ */
+complete: boolean }
+/**
  * A research turn that is running, and for how long.
  */
 export type LookupView = { turn: string; ms: number }
+/**
+ * A task's status after it was said, and what became of the line for it.
+ */
+export type MarkedView = { status: string; 
+/**
+ * `null` when the task had the status already: nothing was noted.
+ */
+log: LogLineView | null }
 /**
  * One MCP server visible to the user's claude-code, with the trap flagged.
  */
@@ -2398,6 +2717,27 @@ home_claude_md: FileStat;
  */
 projects_with_memory: number; inheritance: Inheritance }
 /**
+ * A message for a run's session.
+ */
+export type MessageView = { tag: string; text: string; 
+/**
+ * `user` or `driver`.
+ */
+from: string; 
+/**
+ * `queued`, `claimed`, `accepted`, `uncertain` or `cancelled`.
+ */
+state: string; 
+/**
+ * `turn_end` or `resume`: which way it last left.
+ */
+route: string | null; offers: number; created_at: string; claimed_at: string | null; accepted_at: string | null; 
+/**
+ * Whether this is an earlier message sent again (it stands right after
+ * the one it replaces).
+ */
+sent_again: boolean }
+/**
  * The dialog's microphone, as one word.
  */
 export type MicState = 
@@ -2459,6 +2799,44 @@ claude_config_dir: string | null;
  */
 runtime: string; favorite?: boolean }
 /**
+ * Where the native area stands, for whoever shows that it is at work.
+ */
+export type NativeHealthView = { 
+/**
+ * `starting`, `ready`, `unavailable`, `closing` or `closed`.
+ */
+standing: string; 
+/**
+ * Why the area is unavailable; or, once it is closed, how its end went.
+ */
+note: string | null; 
+/**
+ * `null` unless the area is ready.
+ */
+watcher: WatcherView | null; 
+/**
+ * `null` when no push has been tried in this run of the app (which is
+ * not "everything is pushed"), and when the area is not ready.
+ */
+library_push: LibraryPushView | null; 
+/**
+ * What came of an end that was finished after the app had stopped
+ * waiting for it, when there was one.
+ */
+late_end: string | null }
+/**
+ * A project that is enabled for native tasks.
+ */
+export type NativeProjectView = { project: string; user_repo: string; checkout_path: string; remote_url: string; 
+/**
+ * What its tasks are told about git. `null`: nothing.
+ */
+git_rule: string | null; max_running: number; tasks: number; 
+/**
+ * How many of its tasks have a run that is not over.
+ */
+running: number }
+/**
  * One draft of a meeting's notes, waiting for the user's Save.
  */
 export type NotesDraft = { draft_id: string; meeting_no: number; 
@@ -2484,6 +2862,18 @@ expected: ExpectedDoc | null;
  * Set by the Save that wrote it: a draft saves once.
  */
 saved_at: string | null }
+/**
+ * An operation: something that was asked for a task, and what became of it.
+ */
+export type OpView = { id: number; kind: string; 
+/**
+ * `user` or `driver`.
+ */
+by: string; 
+/**
+ * `queued`, `running`, `succeeded`, `failed` or `unknown`.
+ */
+state: string; outcome: string | null; run: number | null; started_at: string | null; finished_at: string | null }
 /**
  * One open session's halt, for the cross-session surfaces — the dashboard
  * cards and the header bell (the user, 2026-09-25: a halted session showed
@@ -2937,6 +3327,31 @@ export type PushGateMode =
  */
 "ask"
 /**
+ * What an operation did.
+ */
+export type ReportView = { 
+/**
+ * The operation's row, when one was written.
+ */
+op: number | null; run: number | null; 
+/**
+ * `succeeded`; `failed` (it did not do what was asked); `unknown` (what
+ * became of it is not known, and it is not repeated by itself); or
+ * `nothing` (there was nothing to do). The word alone promises nothing
+ * more: a stop that failed may have put the task on hold or closed its
+ * view, and something that was given up may still arrive. What was
+ * left, and whether asking again makes sense, is in `code` and `text`.
+ */
+state: string; 
+/**
+ * One fixed word for the outcome.
+ */
+code: string; 
+/**
+ * The outcome in words. Shown as it is.
+ */
+text: string }
+/**
  * Outcome of resolving a choice. `NeedsStaleConfirm` means the pick would run a
  * gated command whose requesting agent has moved on (client timeout / restart)
  * — nothing ran; the UI must confirm (the command may be invalid/destructive
@@ -2991,9 +3406,54 @@ default_model_id: string | null;
  */
 builtin: boolean; archived: boolean }
 /**
+ * A run with its messages, as they stand in line, and its copies.
+ */
+export type RunDetail = { run: RunView; messages: MessageView[]; copies: CopyView[] }
+/**
  * Where a meeting is in its life.
  */
 export type RunPhase = "starting" | "ready" | "connecting" | "live" | "ending"
+/**
+ * A run of a task: its session, as bot-hq last saw it.
+ */
+export type RunView = { id: number; name: string; session: string | null; short: string | null; 
+/**
+ * `working`, `idle`, `waiting`, `no_process`, `gone` or `unknown`: what
+ * Claude Code's list showed of the session when it was last read.
+ */
+sight: string; waiting_for: string | null; last_seen_at: string | null; 
+/**
+ * Whether the session is open in a task view.
+ */
+attached: boolean; 
+/**
+ * The end of what the session last said.
+ */
+last_line: string | null; 
+/**
+ * What the session asks its user, as it was read from its record (JSON).
+ */
+asking: string | null; started_at: string | null; ended_at: string | null; worktree_path: string | null; branch: string | null; base_commit: string | null; 
+/**
+ * Messages that wait to go.
+ */
+waiting: number; 
+/**
+ * Why the first of them has not gone. Only while one waits.
+ */
+waits_because: string | null; 
+/**
+ * Messages that have left and may yet be seen to arrive.
+ */
+on_their_way: number; 
+/**
+ * Messages that left and were never seen to arrive.
+ */
+uncertain: number; 
+/**
+ * Sessions that were found beside the run's own.
+ */
+copies: number }
 /**
  * What a Save did.
  */
@@ -3003,6 +3463,20 @@ export type SaveOutcome = { slug: string; saved_at: string;
  * was written.
  */
 already: boolean }
+/**
+ * What became of sending a message again.
+ */
+export type SentAgainView = 
+/**
+ * The old message is closed, and its text waits again under `tag`, in
+ * the old message's place. It is saved whatever `report` says.
+ */
+{ outcome: "queued"; tag: string; report: ReportView } | 
+/**
+ * The run the message was for is over: nothing was queued. Its text,
+ * for a new message to the session the task has now.
+ */
+{ outcome: "run_over"; text: string }
 /**
  * The service's data-channel events since the previous sample, by category.
  */
@@ -3263,6 +3737,72 @@ deep: boolean;
  * The lookup still running when a meeting is resumed.
  */
 lookup: LookupView | null }
+/**
+ * One task, whole.
+ */
+export type TaskDetail = { project: string; task: TaskView; 
+/**
+ * Every run of the task, the newest first.
+ */
+runs: RunDetail[]; 
+/**
+ * The newest operations of the task, the newest first: at most
+ * [`OPS_SHOWN`].
+ */
+ops: OpView[] }
+/**
+ * A task's file as it is now.
+ */
+export type TaskFileView = { path: string; source: string | null; brief: string; decisions: string; log: string }
+/**
+ * One task for its page: what the area's database holds of it, and its
+ * file as it is at this moment. The two are read one after the other; the
+ * file can be newer.
+ */
+export type TaskPageView = { detail: TaskDetail; file: TaskFileView | null; 
+/**
+ * Why the file is not shown, when it is not.
+ */
+file_problem: string | null }
+/**
+ * What became of a start.
+ */
+export type TaskStartedView = { report: ReportView; 
+/**
+ * `null` when no start was made.
+ */
+log: LogLineView | null; 
+/**
+ * A client in the view of the task's last session that has still not
+ * ended, in words.
+ */
+left_over: string | null }
+/**
+ * One task of a project.
+ */
+export type TaskView = { id: number; number: number; title: string; file_path: string; 
+/**
+ * `idea`, `agreed`, `running`, `done` or `dropped`: somebody's word about
+ * the task, never what its session is doing.
+ */
+status: string; status_by: string | null; status_at: string | null; hold: boolean; 
+/**
+ * What is wrong with the task's file, when something is.
+ */
+problem: string | null; 
+/**
+ * Messages of any run of the task, also of one that is over, that left
+ * and were never seen to arrive: the user's to send again or to drop.
+ */
+undecided: number; 
+/**
+ * What was begun for the task and is not settled, oldest first.
+ */
+unsettled: UnsettledView[]; 
+/**
+ * Its run that is not over, when it has one.
+ */
+run: RunView | null }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**
@@ -3299,6 +3839,19 @@ turn?: string | null;
  */
 ms?: number | null }
 /**
+ * Something that was begun for a task and is not settled: under way
+ * (`running`), or with an outcome that is not known (`unknown`).
+ */
+export type UnsettledView = { op: number; 
+/**
+ * `start`, `resume`, `deliver_now`, `stop`, `remove`, `release` or `attach`.
+ */
+kind: string; state: string; 
+/**
+ * The run it was begun for, once it has one.
+ */
+run: number | null; started_at: string | null }
+/**
  * Update status reported to the frontend. snake_case fields (mirrors the
  * `SessionInfo` return-type convention) — the React side reads these names.
  */
@@ -3316,6 +3869,15 @@ preview: string; bytes: number }
  * Outcome of a pre-flight model probe (B5).
  */
 export type ValidateResult = { ok: boolean; message: string }
+/**
+ * What became of opening a task's session in a terminal.
+ */
+export type ViewOpenView = { outcome: "opened"; key: string; run: number; view: number; snapshot_b64: string; cols: number; rows: number; wakes: boolean } | 
+/**
+ * The runner's refusal, or what it wrote for a terminal that could not
+ * be made.
+ */
+{ outcome: "refused"; report: ReportView }
 export type ViolationKind = 
 /**
  * `git push` intercepted by push_gate policy.
@@ -3366,6 +3928,15 @@ export type ViolationOutcome = "approved" | "denied" |
  */
 "detected"
 export type ViolationRecord = { ts: string; session_id: string; agent: string; kind: ViolationKind; action: string; outcome: ViolationOutcome; detail?: string | null }
+/**
+ * How the watcher is doing.
+ */
+export type WatcherView = { looked_at: string | null; 
+/**
+ * Whether its last look could read Claude Code's list. `null` when it
+ * had no reason to read it.
+ */
+list_readable: boolean | null; trouble: string | null }
 /**
  * One file, ready to render. Exactly one of `text` / `base64` is populated —
  * `text` for anything decodable as UTF-8, `base64` for images.
