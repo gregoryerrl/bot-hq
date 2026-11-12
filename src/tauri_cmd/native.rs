@@ -23,6 +23,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -32,7 +33,7 @@ use tokio::sync::broadcast;
 use crate::core::AppState as CoreAppState;
 use crate::native::area::{Changed, Native, NativeHandle, Started, TaskPage};
 use crate::native::board::{Board, ProjectView, TaskDetail};
-use crate::native::handle::{Admitted, Ended, Standing};
+use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
 use crate::native::library::{self, PushKind, PushSeen};
 use crate::native::runner::{Actor, Report, SentAgain, State};
 use crate::native::tasks::{Created, FileRead, Logged, Marked, Synced};
@@ -370,6 +371,44 @@ pub fn forward_changes(mut changes: broadcast::Receiver<Changed>, emit: impl Fn(
             }
         }
     })
+}
+
+/// How long the app's exit gives the native area to end.
+pub const EXIT_BUDGET: Duration = Duration::from_secs(6);
+
+/// What the app's event loop does with the area at one of its events: at
+/// `Exit`, and at nothing else, the area is seen out within `budget`, and
+/// how that went is put in the app's log. `None`: it was no exit, and
+/// nothing was done.
+///
+/// For the synchronous callback of the app's run only. It blocks on `rt`,
+/// which a task of the runtime itself must never do: whoever ends the app
+/// from such a task (a signal) awaits [`see_out_on_signal`].
+pub fn see_out_at_exit<A: Ends>(rt: &tokio::runtime::Handle, native: &Arc<Handle<A>>, event: &tauri::RunEvent, budget: Duration) -> Option<ExitWord> {
+    if !matches!(event, tauri::RunEvent::Exit) {
+        return None;
+    }
+    let word = rt.block_on(native.see_out(budget));
+    log_exit(&word);
+    Some(word)
+}
+
+/// The same, for a task of the runtime that ends the app on a signal:
+/// awaited there, on the same owner.
+pub async fn see_out_on_signal<A: Ends>(native: &Arc<Handle<A>>, budget: Duration) -> ExitWord {
+    let word = native.see_out(budget).await;
+    log_exit(&word);
+    word
+}
+
+/// How the area's end went, in the app's log: a warning unless all of it is
+/// known to have ended.
+fn log_exit(word: &ExitWord) {
+    if word.whole {
+        tracing::info!("{}", word.text);
+    } else {
+        tracing::warn!("{}", word.text);
+    }
 }
 
 /// Let a command in, or say why not.
@@ -713,5 +752,52 @@ mod tests {
 
         drop(said);
         tokio::time::timeout(std::time::Duration::from_secs(5), passing_on).await.expect("the passing on went on after the area was gone").unwrap();
+    }
+
+    /// An area that counts how often it was ended.
+    struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Ends for Counted {
+        fn end(&self, _deadline: tokio::time::Instant) -> futures::future::BoxFuture<'_, Result<Vec<String>, String>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// The app's exit, and no other event of its loop, sees the area out:
+    /// on the loop's own thread, through the runtime, within the budget. A
+    /// signal that ends the app awaits the same owner on the runtime, and
+    /// ends nothing a second time. (Here the loop's thread is this test's:
+    /// it is no task of the runtime.)
+    #[test]
+    fn the_apps_exit_and_no_other_event_sees_the_area_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let native = Handle::<Counted>::new();
+        {
+            let _in_the_runtime = rt.enter();
+            let ended = Arc::clone(&ended);
+            native.begin(move |_| async move { Ok(Counted(ended)) });
+        }
+        rt.block_on(async {
+            let began = std::time::Instant::now();
+            while native.standing() != Standing::Ready {
+                assert!(began.elapsed() < Duration::from_secs(5), "the area never came up");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        for event in [tauri::RunEvent::Ready, tauri::RunEvent::Resumed, tauri::RunEvent::MainEventsCleared] {
+            assert_eq!(see_out_at_exit(rt.handle(), &native, &event, Duration::from_secs(2)), None);
+        }
+        assert_eq!((ended.load(Ordering::SeqCst), native.standing()), (0, Standing::Ready), "something other than the exit ended the area");
+
+        let word = see_out_at_exit(rt.handle(), &native, &tauri::RunEvent::Exit, Duration::from_secs(2)).expect("the exit did not see the area out");
+        assert!(word.whole && word.text.contains("has ended"), "{word:?}");
+        assert_eq!((ended.load(Ordering::SeqCst), native.standing()), (1, Standing::Closed(Ended::Clean(vec![]))));
+
+        let on_signal = rt.block_on(see_out_on_signal(&native, Duration::from_secs(2)));
+        assert_eq!((on_signal, ended.load(Ordering::SeqCst)), (word, 1), "a signal after the exit ended the area a second time, or said something else");
+        assert_eq!(EXIT_BUDGET, Duration::from_secs(6));
     }
 }
