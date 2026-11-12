@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor, act, within } from "@testing-librar
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { CAPTION_HOLD_MS, captionParts, MeetingDialog, resetMeetingFormStashes } from "./MeetingDialog";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -432,6 +433,60 @@ describe("MeetingDialog", () => {
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
     expect(callsOf("meeting_end")).toHaveLength(0);
     expect(track.stopped).toBe(true);
+  });
+
+  // The window is hidden to the menu bar (the app's opt-in preference): that
+  // is a close of this dialog too. A meeting does not go on, with its
+  // microphone, behind a window that is not there.
+  it("pauses a live meeting, and asks to be closed, when the window is hidden to the menu bar", async () => {
+    const onClose = vi.fn();
+    backend({});
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MeetingDialog sessionId="s1" open onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    await clickStart();
+    await screen.findByText("Live · Listening");
+    const attempt = callsOf("meeting_start")[0].attempt;
+    expect(track.stopped).toBe(false);
+    act(() => listeners.get("menu-bar:hidden")?.({ payload: null }));
+    // Paused by the dialog itself, whatever its owner does with the asking to close.
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("meeting_pause", { sessionId: "s1", runId: 2, attempt }));
+    expect(callsOf("meeting_end")).toHaveLength(0);
+    expect(track.stopped).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  // Its owner hands it a new `onClose` at every render. The subscription does not
+  // follow that: taken down and put up again each time, it could miss the event.
+  it("listens for the window's hiding once, however often it is rendered", async () => {
+    backend({});
+    vi.mocked(listen).mockClear();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const shown = (n: number) => (
+      <QueryClientProvider client={client}>
+        <MeetingDialog sessionId="s1" open onClose={() => void n} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(shown(0));
+    for (const n of [1, 2, 3]) rerender(shown(n));
+    await screen.findByRole("button", { name: "Start meeting" });
+    expect(vi.mocked(listen).mock.calls.filter(([name]) => name === "menu-bar:hidden")).toHaveLength(1);
+  });
+
+  it("asks for nothing when the window is hidden while no meeting dialog is open", async () => {
+    const onClose = vi.fn();
+    backend({});
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MeetingDialog sessionId="s1" open={false} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(listeners.has("menu-bar:hidden")).toBe(true));
+    act(() => listeners.get("menu-bar:hidden")?.({ payload: null }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(callsOf("meeting_pause")).toHaveLength(0);
   });
 
   it("a reopened dialog resumes the paused meeting with a new request and shows what the voice was given", async () => {

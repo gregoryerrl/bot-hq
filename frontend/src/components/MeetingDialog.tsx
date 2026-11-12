@@ -590,6 +590,22 @@ export function MeetingDialog({
     if (!open) teardown("pause");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // The window was hidden to the menu bar (the app's opt-in preference,
+  // `src/menu_bar.rs`): that is a close of this dialog too. A meeting does
+  // not go on, with its microphone, behind a window that is not there. The
+  // dialog pauses it itself, whatever its owner does next, and then asks to
+  // be closed as a click on its own close does.
+  // Subscribed once: what it acts on is read at the event, through a ref. (Its
+  // owner hands a new `onClose` at every render; a subscription that followed
+  // that would be taken down and put up again each time.)
+  const atHiding = useRef({ open, onClose, teardown });
+  atHiding.current = { open, onClose, teardown };
+  useTauriEvent<null>("menu-bar:hidden", () => {
+    const now = atHiding.current;
+    if (!now.open) return;
+    now.teardown("pause");
+    now.onClose();
+  });
   // Leaving the session (or the view) pauses its meeting; the next session's
   // dialog starts clean (EYES-2 3412696c).
   useEffect(() => {
