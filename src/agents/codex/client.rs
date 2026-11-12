@@ -9,11 +9,12 @@
 //! and reported to the driver as a notification-shaped event so the
 //! transcript shows it happened.
 //!
-//! One caller must not be answered for like that: an owner that puts such
-//! requests to its user. It brings its own handler AND its own answer for
-//! whatever the handler did not answer
-//! ([`CodexClient::start_with_concurrent_handler_and_failure`]); for it,
-//! [`answer_server_request`] is never called.
+//! One kind of caller must not be answered for like that: an owner that puts
+//! such requests to its user. It takes the OWNER'S TRANSPORT
+//! ([`CodexClient::start_for_owner`]): every server request is handed to it
+//! as it came, with its envelope id, in the order the server sent things,
+//! and nothing is answered by this client. The owner answers with
+//! [`CodexClient::respond`], or not at all.
 //!
 //! The incoming stream is UNBOUNDED on purpose (EYES 4295ae7d): the reader
 //! task routes responses AND notifications in order, so a reader blocked on
@@ -61,10 +62,69 @@ pub enum ServerAnswer {
 /// use it for their bounded repository reads; ordinary participants use None.
 pub type ServerRequestHandler = Arc<dyn Fn(&str, &Value) -> Option<ServerAnswer> + Send + Sync>;
 
-/// What answers a server request its handler did not answer: the handler
-/// returned `None`, panicked, or its worker failed. Connector-owned, like the
-/// handler ([`CodexClient::start_with_concurrent_handler_and_failure`]).
-pub type FailureAnswer = Arc<dyn Fn(&str, &Value) -> ServerAnswer + Send + Sync>;
+/// A request the server waits on, as it came. `id` is the envelope's own, in
+/// its own JSON type (a number or a string): a reply names it, and so does
+/// the server's later word that the request is resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRequest {
+    pub id: Value,
+    pub method: String,
+    pub params: Value,
+}
+
+/// What an owner's transport hands its owner, in the order the server sent
+/// it ([`CodexClient::start_for_owner`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnerIncoming {
+    Notification(Notification),
+    /// A server request. Nothing has been answered for it.
+    Request(ServerRequest),
+    /// The writer could not write, and why: nothing more can be sent. The
+    /// reader may still deliver what the server sends.
+    WriteFailed(String),
+    /// The server's stream ended, or the transport was closed. Nothing
+    /// follows.
+    Closed,
+}
+
+/// Wait until an owner's transport is closed: [`OwnerTasks::close`] was
+/// called, or the `OwnerTasks` has been let go of (its end of this channel
+/// is gone). Either ends the transport's tasks.
+async fn closed(closing: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = closing.wait_for(|closed| *closed).await;
+}
+
+/// The two tasks of an owner's transport, and their end. Letting go of this
+/// closes the transport, as [`Self::close`] does: neither task is left
+/// behind.
+pub struct OwnerTasks {
+    close: tokio::sync::watch::Sender<bool>,
+    /// The reader and the writer, each until it has been seen to end.
+    running: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl OwnerTasks {
+    /// Close the transport. Nothing more is queued or written: a `respond`,
+    /// a `request` or a `notify` that waits for room in the queue fails at
+    /// once, a write that is stalled is given up, and the reader stops.
+    /// Said once or often, it is the same.
+    pub fn close(&self) {
+        self.close.send_replace(true);
+    }
+
+    /// Wait until both tasks have ended, `within` at most. `false`: one of
+    /// them has not ended in that time; it can be asked again.
+    pub async fn join(&mut self, within: Duration) -> bool {
+        let until = tokio::time::Instant::now() + within;
+        while let Some(task) = self.running.last_mut() {
+            if tokio::time::timeout_at(until, task).await.is_err() {
+                return false;
+            }
+            self.running.pop();
+        }
+        true
+    }
+}
 
 /// Everything the server sends that the driver reads, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,33 +223,6 @@ pub fn answer_server_request(method: &str, params: &Value) -> ServerAnswer {
     }
 }
 
-/// What answers a server request that no handler answered.
-#[derive(Clone)]
-enum Fallback {
-    /// [`answer_server_request`], called where it always was: what the three
-    /// older constructors do.
-    Legacy,
-    /// The owner's own answer, and never that function's.
-    Owner(FailureAnswer),
-}
-
-impl Fallback {
-    async fn answer(&self, method: &str, params: &Value) -> ServerAnswer {
-        match self {
-            Self::Legacy => answer_server_request(method, params),
-            Self::Owner(on_failure) => {
-                // In a worker of its own, like the handler: it may write
-                // something down. If it fails too, the request is still
-                // answered, with an error of this client's own.
-                let (on_failure, m, p) = (Arc::clone(on_failure), method.to_string(), params.clone());
-                tokio::task::spawn_blocking(move || on_failure(&m, &p))
-                    .await
-                    .unwrap_or_else(|_| ServerAnswer::Error { code: -32603, message: format!("the host could not answer {method}") })
-            }
-        }
-    }
-}
-
 /// The reply line to server request `id`.
 fn reply_line(id: &Value, answer: &ServerAnswer) -> String {
     match answer {
@@ -216,7 +249,7 @@ impl CodexClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start_inner(reader, writer, handler, false, Fallback::Legacy)
+        Self::start_inner(reader, writer, handler, false)
     }
 
     /// [`Self::start_with_handler`], but each server request the handler
@@ -231,24 +264,122 @@ impl CodexClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start_inner(reader, writer, Some(handler), true, Fallback::Legacy)
+        Self::start_inner(reader, writer, Some(handler), true)
     }
 
-    /// [`Self::start_with_concurrent_handler`], for an owner that answers
-    /// every server request itself, and in whose name nothing may be
-    /// answered by [`answer_server_request`]: that function declines an
-    /// approval, grants no permission and answers a question put to the user
-    /// with a text of its own. When `handler` returns `None`, panics, or its
-    /// worker fails, `on_failure` gives the answer instead.
-    pub fn start_with_concurrent_handler_and_failure<R, W>(reader: R, writer: W, handler: ServerRequestHandler, on_failure: FailureAnswer) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    /// The owner's transport: see the top of this file. Every server
+    /// request reaches the owner as [`OwnerIncoming::Request`], in the order
+    /// the server sent it among its notifications, and this client answers
+    /// none of them: [`answer_server_request`] is not on this path.
+    pub fn start_for_owner<R, W>(reader: R, writer: W) -> (Self, mpsc::UnboundedReceiver<OwnerIncoming>, OwnerTasks)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start_inner(reader, writer, Some(handler), true, Fallback::Owner(on_failure))
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+        let (events, owners) = mpsc::unbounded_channel::<OwnerIncoming>();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (close, closing) = tokio::sync::watch::channel(false);
+
+        // Writer: one line per message, flushed. It gives a write up when the
+        // transport is closed (a server that reads nothing would hold it for
+        // good), and tells the owner when a write fails. When it ends, by
+        // either, the queue is closed with it: an answer waiting for room
+        // fails, and so does every later one.
+        let (writer_events, mut writer_closing) = (events.clone(), closing.clone());
+        let writer = tokio::spawn(async move {
+            let mut writer = writer;
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    _ = closed(&mut writer_closing) => break,
+                    line = out_rx.recv() => match line {
+                        Some(line) => line,
+                        None => break,
+                    },
+                };
+                let wrote = tokio::select! {
+                    biased;
+                    _ = closed(&mut writer_closing) => break,
+                    wrote = async {
+                        writer.write_all(line.as_bytes()).await?;
+                        writer.write_all(b"\n").await?;
+                        writer.flush().await
+                    } => wrote,
+                };
+                if let Err(failed) = wrote {
+                    let _ = writer_events.send(OwnerIncoming::WriteFailed(failed.to_string()));
+                    break;
+                }
+            }
+        });
+
+        // Reader: every line to the owner, in order. Nothing is answered.
+        let (reader_pending, mut reader_closing) = (Arc::clone(&pending), closing);
+        let reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    _ = closed(&mut reader_closing) => break,
+                    line = lines.next_line() => match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) | Err(_) => break,
+                    },
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let v: Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!(%e, line = %line.chars().take(200).collect::<String>(), "codex: unparseable line");
+                        continue;
+                    }
+                };
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(|m| m.as_str()).map(str::to_string);
+                let params = || v.get("params").cloned().unwrap_or(Value::Null);
+                let passed = match (id, method) {
+                    // A response to one of the owner's own requests.
+                    (Some(id), None) => {
+                        let Some(id) = id.as_u64() else { continue };
+                        let waiter = reader_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                        if let Some(tx) = waiter {
+                            let outcome = match v.get("error") {
+                                Some(err) => Err(RpcError {
+                                    code: err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
+                                    message: err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error").to_string(),
+                                }),
+                                None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                            };
+                            let _ = tx.send(outcome);
+                        }
+                        continue;
+                    }
+                    // A server request: the owner's, with its id as it came.
+                    (Some(id), Some(method)) => OwnerIncoming::Request(ServerRequest { id, method, params: params() }),
+                    (None, Some(method)) => OwnerIncoming::Notification(Notification { method, params: params() }),
+                    (None, None) => continue,
+                };
+                if events.send(passed).is_err() {
+                    break;
+                }
+            }
+            // As the older reader does: every waiter is let go (its request
+            // fails as `Closed`), and the owner is told that nothing follows.
+            reader_pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            let _ = events.send(OwnerIncoming::Closed);
+        });
+
+        (
+            Self { out_tx, pending, next_id: AtomicU64::new(1), timeout: Duration::from_secs(60) },
+            owners,
+            OwnerTasks { close, running: vec![reader, writer] },
+        )
     }
 
-    fn start_inner<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>, concurrent: bool, fallback: Fallback) -> (Self, mpsc::UnboundedReceiver<Incoming>)
+    fn start_inner<R, W>(reader: R, writer: W, handler: Option<ServerRequestHandler>, concurrent: bool) -> (Self, mpsc::UnboundedReceiver<Incoming>)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -319,14 +450,11 @@ impl CodexClient {
                     (Some(id), Some(method)) if concurrent && handler.is_some() => {
                         let params = v.get("params").cloned().unwrap_or(Value::Null);
                         let handler = handler.clone().expect("checked");
-                        let (out, events, fallback) = (reader_out.clone(), in_tx.clone(), fallback.clone());
+                        let (out, events) = (reader_out.clone(), in_tx.clone());
                         tokio::spawn(async move {
                             let (m, p) = (method.clone(), params.clone());
                             let handled = tokio::task::spawn_blocking(move || handler(&m, &p)).await.ok().flatten();
-                            let answer = match handled {
-                                Some(answer) => answer,
-                                None => fallback.answer(&method, &params).await,
-                            };
+                            let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
                             let _ = out.send(reply_line(&id, &answer)).await;
                             let _ = events.send(Incoming::Answered(AnsweredRequest { method, params, answer }));
                         });
@@ -338,10 +466,7 @@ impl CodexClient {
                             let method = method.clone(); let params = params.clone();
                             tokio::task::spawn_blocking(move || handler(&method, &params)).await.ok().flatten()
                         } else { None };
-                        let answer = match handled {
-                            Some(answer) => answer,
-                            None => fallback.answer(&method, &params).await,
-                        };
+                        let answer = handled.unwrap_or_else(|| answer_server_request(&method, &params));
                         let _ = reader_out.send(reply_line(&id, &answer)).await;
                         if in_tx.send(Incoming::Answered(AnsweredRequest { method, params, answer })).is_err() {
                             break;
@@ -389,6 +514,14 @@ impl CodexClient {
                 Err(RequestFailure::Timeout { method: method.to_string(), after: self.timeout })
             }
         }
+    }
+
+    /// Queue the answer to the server request `id`, the id as it came
+    /// ([`ServerRequest::id`]). `Ok` says the reply was taken into the queue
+    /// for the writer: not that it was written, read, or acted on. `Err`: the
+    /// transport is closed, and nothing was queued.
+    pub async fn respond(&self, id: &Value, answer: &ServerAnswer) -> Result<()> {
+        self.out_tx.send(reply_line(id, answer)).await.map_err(|_| anyhow!("the answer was not queued: the app-server's stdin is closed"))
     }
 
     /// Send a notification (no response expected).
@@ -559,113 +692,6 @@ mod tests {
         assert!(matches!(incoming.recv().await.unwrap(), Incoming::Answered(a) if a.method == "item/tool/call"));
     }
 
-    /// A client whose owner answers for itself: `handler`, and `on_failure`
-    /// for what the handler did not answer.
-    fn owned(handler: ServerRequestHandler, on_failure: FailureAnswer) -> (CodexClient, mpsc::UnboundedReceiver<Incoming>, FakeServer) {
-        let (client_side, server_side) = tokio::io::duplex(1 << 16);
-        let (c_read, c_write) = tokio::io::split(client_side);
-        let (s_read, s_write) = tokio::io::split(server_side);
-        let (client, incoming) = CodexClient::start_with_concurrent_handler_and_failure(c_read, c_write, handler, on_failure);
-        (client, incoming, FakeServer { lines: BufReader::new(s_read).lines(), writer: s_write })
-    }
-
-    /// The owner's own word for a request it could not handle, and a note of
-    /// each time it was asked for.
-    fn could_not(asked: Arc<Mutex<Vec<String>>>) -> FailureAnswer {
-        Arc::new(move |method, _| {
-            asked.lock().unwrap().push(method.to_string());
-            ServerAnswer::Error { code: -32000, message: format!("the host could not handle {method}") }
-        })
-    }
-
-    /// The three requests the older fallback answers IN THE USER'S NAME, as
-    /// the server would send them.
-    fn asked_of_the_user() -> [(&'static str, Value); 3] {
-        [
-            ("item/tool/requestUserInput", json!({"questions": [{"id": "q1", "header": "Which?"}]})),
-            ("item/commandExecution/requestApproval", json!({"itemId": "x", "command": "git push"})),
-            ("item/permissions/requestApproval", json!({"permissions": ["network"]})),
-        ]
-    }
-
-    /// What the server read back must be an error and nothing else: with no
-    /// `result` there is no decision, no grant and no answer in the user's
-    /// place, and no byte of the older fallback's text for the user.
-    fn assert_nothing_was_answered_for_the_owner(reply: &Value, id: u64, method: &str) {
-        assert_eq!(reply["id"], id, "{method}");
-        let mut fields: Vec<&str> = reply.as_object().unwrap().keys().map(String::as_str).collect();
-        fields.sort_unstable();
-        assert_eq!(fields, ["error", "id"], "{method}: {reply}");
-        assert!(!reply.to_string().contains(REQUEST_USER_INPUT_REDIRECT), "{method}: {reply}");
-    }
-
-    /// The owner's refusal, exactly.
-    fn assert_only_the_owners_refusal(reply: &Value, id: u64, method: &str) {
-        assert_nothing_was_answered_for_the_owner(reply, id, method);
-        assert_eq!(reply["error"], json!({"code": -32000, "message": format!("the host could not handle {method}")}), "{method}");
-    }
-
-    /// C5. An owner that answers for itself is never answered FOR: what its
-    /// handler leaves (it returns `None`) is answered by the owner's own
-    /// `on_failure`, and the server reads no decision, no grant and no text
-    /// in the user's place.
-    #[tokio::test]
-    async fn what_an_owners_handler_leaves_is_answered_by_the_owner_and_never_by_the_older_fallback() {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let handler: ServerRequestHandler = Arc::new(|_, _| None);
-        let (_client, mut incoming, mut server) = owned(handler, could_not(Arc::clone(&asked)));
-        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
-            let id = 20 + n as u64;
-            server.write(json!({"id": id, "method": method, "params": params})).await;
-            let reply = server.read().await;
-            assert_only_the_owners_refusal(&reply, id, method);
-            match incoming.recv().await.unwrap() {
-                Incoming::Answered(a) => assert_eq!((a.method.as_str(), &a.answer), (method, &ServerAnswer::Error { code: -32000, message: format!("the host could not handle {method}") })),
-                other => panic!("{method}: {other:?}"),
-            }
-        }
-        assert_eq!(*asked.lock().unwrap(), ["item/tool/requestUserInput", "item/commandExecution/requestApproval", "item/permissions/requestApproval"]);
-    }
-
-    /// C5. The same when the handler does not return at all: it panics. Its
-    /// worker has failed, and the owner's `on_failure` answers. What the
-    /// handler does answer is still its own answer.
-    #[tokio::test]
-    async fn a_handler_that_panics_is_answered_for_by_its_owner() {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let handler: ServerRequestHandler = Arc::new(|method, _| match method {
-            "item/tool/call" => Some(ServerAnswer::Result(json!({"success": true}))),
-            other => panic!("the handler broke on {other}"),
-        });
-        let (_client, _incoming, mut server) = owned(handler, could_not(Arc::clone(&asked)));
-        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
-            let id = 30 + n as u64;
-            server.write(json!({"id": id, "method": method, "params": params})).await;
-            assert_only_the_owners_refusal(&server.read().await, id, method);
-        }
-        server.write(json!({"id": 40, "method": "item/tool/call", "params": {"tool": "tasks_list"}})).await;
-        assert_eq!(server.read().await, json!({"id": 40, "result": {"success": true}}));
-        assert_eq!(asked.lock().unwrap().len(), 3, "the owner was asked for what its handler had answered");
-    }
-
-    /// C5. And when the owner's own answer fails too, the request is still
-    /// answered, with an error of the client's own: never left hanging, and
-    /// never handed to the older fallback.
-    #[tokio::test]
-    async fn an_owner_whose_own_answer_fails_is_still_not_answered_for() {
-        let handler: ServerRequestHandler = Arc::new(|_, _| None);
-        let on_failure: FailureAnswer = Arc::new(|method, _| panic!("the owner broke on {method}"));
-        let (_client, mut incoming, mut server) = owned(handler, on_failure);
-        for (n, (method, params)) in asked_of_the_user().into_iter().enumerate() {
-            let id = 50 + n as u64;
-            server.write(json!({"id": id, "method": method, "params": params})).await;
-            let reply = server.read().await;
-            assert_nothing_was_answered_for_the_owner(&reply, id, method);
-            assert_eq!(reply["error"], json!({"code": -32603, "message": format!("the host could not answer {method}")}), "{method}");
-            assert!(matches!(incoming.recv().await.unwrap(), Incoming::Answered(a) if a.method == method));
-        }
-    }
-
     /// The three older constructors answer as they always have when no
     /// handler takes a request: approvals declined, no permission granted, a
     /// question to the user answered with the redirect. (Their callers, the
@@ -695,6 +721,196 @@ mod tests {
             server.write(json!({"id": 4, "method": "something/new", "params": {}})).await;
             assert_eq!(server.read().await["error"]["code"], -32601, "constructor {which}");
         }
+    }
+
+    /// The owner's transport over two pipes of their own, so that one can
+    /// fail or stall while the other lives: the client, what it hands its
+    /// owner, its tasks, what the server reads, and what the server writes.
+    #[allow(clippy::type_complexity)]
+    fn owners(room: usize) -> (
+        CodexClient,
+        mpsc::UnboundedReceiver<OwnerIncoming>,
+        OwnerTasks,
+        tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+    ) {
+        let (to_server, servers_in) = tokio::io::duplex(room);
+        let (servers_out, from_server) = tokio::io::duplex(1 << 16);
+        let (client, incoming, tasks) = CodexClient::start_for_owner(from_server, to_server);
+        (client, incoming, tasks, BufReader::new(servers_in).lines(), servers_out)
+    }
+
+    async fn says(server: &mut tokio::io::DuplexStream, v: Value) {
+        server.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        server.flush().await.unwrap();
+    }
+
+    /// The next line the server reads, or `None` when none comes in a
+    /// moment.
+    async fn reads(lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) -> Option<Value> {
+        match tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await {
+            Ok(Ok(Some(line))) => Some(serde_json::from_str(&line).unwrap()),
+            _ => None,
+        }
+    }
+
+    /// The owner's transport hands the owner every server request as it
+    /// came: its envelope id in its own JSON type, in the order the server
+    /// sent it among its notifications. And it answers none: not the three
+    /// the older fallback answers in the user's name, not one it does not
+    /// know. The owner's own answers go out under the id as it came.
+    #[tokio::test]
+    async fn an_owner_is_handed_every_server_request_as_it_came_and_none_is_answered_for_it() {
+        let (client, mut incoming, _tasks, mut read, mut server) = owners(1 << 16);
+        let questions = json!({"questions": [{"id": "q1", "header": "Which?", "question": "Which one?"}], "isBlocking": true, "itemId": "i1", "threadId": "t", "turnId": "u"});
+        says(&mut server, json!({"method": "turn/started", "params": {"turn": {"id": "u"}}})).await;
+        says(&mut server, json!({"id": 7, "method": "item/tool/requestUserInput", "params": questions})).await;
+        says(&mut server, json!({"id": "7", "method": "item/commandExecution/requestApproval", "params": {"itemId": "i1", "command": "git push"}})).await;
+        says(&mut server, json!({"method": "serverRequest/resolved", "params": {"threadId": "t", "requestId": 7}})).await;
+        says(&mut server, json!({"id": 9, "method": "item/permissions/requestApproval", "params": {"permissions": {"network": {"enabled": true}}}})).await;
+        says(&mut server, json!({"id": 10, "method": "something/new", "params": {}})).await;
+
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(tokio::time::timeout(Duration::from_secs(2), incoming.recv()).await.expect("the owner was handed less than the server sent").unwrap());
+        }
+        assert_eq!(got[0], OwnerIncoming::Notification(Notification { method: "turn/started".into(), params: json!({"turn": {"id": "u"}}) }));
+        assert_eq!(got[1], OwnerIncoming::Request(ServerRequest { id: json!(7), method: "item/tool/requestUserInput".into(), params: questions }));
+        assert_eq!(got[2], OwnerIncoming::Request(ServerRequest { id: json!("7"), method: "item/commandExecution/requestApproval".into(), params: json!({"itemId": "i1", "command": "git push"}) }));
+        assert_eq!(got[3], OwnerIncoming::Notification(Notification { method: "serverRequest/resolved".into(), params: json!({"threadId": "t", "requestId": 7}) }));
+        assert!(matches!(&got[4], OwnerIncoming::Request(r) if r.id == json!(9) && r.method == "item/permissions/requestApproval"));
+        assert!(matches!(&got[5], OwnerIncoming::Request(r) if r.id == json!(10) && r.method == "something/new"));
+        // Nothing was answered in the owner's place.
+        assert_eq!(reads(&mut read).await, None, "the server was answered, and the owner had answered nothing");
+
+        // The owner's own answers, under the ids as they came: the string and the number are two requests.
+        client.respond(&json!("7"), &ServerAnswer::Result(json!({"decision": "accept"}))).await.unwrap();
+        client.respond(&json!(7), &ServerAnswer::Error { code: -32000, message: "nobody was there".into() }).await.unwrap();
+        assert_eq!(reads(&mut read).await, Some(json!({"id": "7", "result": {"decision": "accept"}})));
+        assert_eq!(reads(&mut read).await, Some(json!({"id": 7, "error": {"code": -32000, "message": "nobody was there"}})));
+        assert_eq!(reads(&mut read).await, None);
+    }
+
+    /// The owner's own requests are answered as any client's are.
+    #[tokio::test]
+    async fn an_owners_own_request_gets_its_response() {
+        let (mut client, _incoming, _tasks, mut read, mut server) = owners(1 << 16);
+        client.timeout = Duration::from_secs(2);
+        let ask = tokio::spawn(async move { client.request("thread/start", json!({"cwd": "/repo"})).await });
+        let req = reads(&mut read).await.expect("the request");
+        assert_eq!((&req["method"], &req["params"]["cwd"]), (&json!("thread/start"), &json!("/repo")));
+        says(&mut server, json!({"id": req["id"], "result": {"thread": {"id": "thr_1"}}})).await;
+        assert_eq!(ask.await.unwrap().unwrap()["thread"]["id"], "thr_1");
+    }
+
+    /// A server that keeps its output open and reads nothing: the writer
+    /// stalls, the queue fills, and an answer waits for room. Closing the
+    /// transport frees that answer at once, ends both tasks, and takes
+    /// nothing more. (An ending that waited for every answer first would
+    /// wait for good.)
+    #[tokio::test]
+    async fn closing_an_owners_transport_frees_an_answer_that_waits_behind_a_stalled_writer() {
+        // Room for a handful of bytes, and nobody reads them.
+        let (client, mut incoming, mut tasks, _never_read, _server_keeps_its_output_open) = owners(16);
+        let client = Arc::new(client);
+        let answer = ServerAnswer::Result(json!({"text": "x".repeat(64)}));
+        // The writer takes one line and stalls in it; the queue behind it takes 256.
+        for n in 0..257u64 {
+            tokio::time::timeout(Duration::from_secs(2), client.respond(&json!(n), &answer)).await.expect("the queue had room").unwrap();
+        }
+        let (waits, answer_of_the_waiting) = (Arc::clone(&client), answer.clone());
+        let waiting = tokio::spawn(async move { waits.respond(&json!(999), &answer_of_the_waiting).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "an answer was taken though the queue was full");
+
+        tasks.close();
+        let freed = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("closing did not free the waiting answer").unwrap();
+        assert!(freed.is_err(), "an answer was called queued after the transport had closed");
+        assert!(tasks.join(Duration::from_secs(2)).await, "a task of the transport was left behind");
+        assert!(tasks.join(Duration::from_millis(10)).await, "asking again, once both had ended, did not say so");
+        assert!(client.respond(&json!(1000), &answer).await.is_err());
+        // The owner is told that nothing follows.
+        let mut last = None;
+        while let Ok(Some(one)) = tokio::time::timeout(Duration::from_millis(200), incoming.recv()).await {
+            last = Some(one);
+        }
+        assert_eq!(last, Some(OwnerIncoming::Closed));
+    }
+
+    /// A transport with nothing under way: closing it ends both tasks, the
+    /// writer too, which waits for something to write. Until it is closed,
+    /// asking whether both have ended says no, and can be asked again.
+    #[tokio::test]
+    async fn closing_an_idle_owners_transport_ends_both_tasks_and_not_before() {
+        let (client, _incoming, mut tasks, _read, _server) = owners(1 << 16);
+        assert!(!tasks.join(Duration::from_millis(50)).await, "the tasks were said to have ended, and nothing had closed them");
+        tasks.close();
+        assert!(tasks.join(Duration::from_secs(2)).await, "a task was left behind by the close");
+        assert!(client.respond(&json!(1), &ServerAnswer::Result(json!({}))).await.is_err(), "an answer was taken after both tasks had ended");
+    }
+
+    /// A writer that fails says so to the owner, though the server's own
+    /// stream is still open and has not ended: nothing more is taken to be
+    /// sent, and the owner can act on it.
+    #[tokio::test]
+    async fn a_writer_that_fails_tells_the_owner_while_the_servers_stream_is_still_open() {
+        let (client, mut incoming, _tasks, read, mut server) = owners(1 << 16);
+        // The server no longer reads; its own output stays open.
+        drop(read);
+        client.respond(&json!(1), &ServerAnswer::Result(json!({}))).await.unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(2), incoming.recv()).await.expect("the owner was not told").unwrap();
+        assert!(matches!(told, OwnerIncoming::WriteFailed(_)), "{told:?}");
+        // The reader still delivers.
+        says(&mut server, json!({"method": "turn/completed", "params": {}})).await;
+        assert!(matches!(incoming.recv().await.unwrap(), OwnerIncoming::Notification(n) if n.method == "turn/completed"));
+        // And nothing more is queued.
+        let mut refused = false;
+        for _ in 0..3 {
+            refused |= client.respond(&json!(2), &ServerAnswer::Result(json!({}))).await.is_err();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "answers were still taken after the writer had failed");
+    }
+
+    /// Letting go of the transport's tasks closes it, whoever still holds
+    /// the client and what it hands over: the owner is told that nothing
+    /// follows, and no answer is taken any more.
+    #[tokio::test]
+    async fn letting_go_of_an_owners_tasks_closes_its_transport() {
+        let (client, mut incoming, tasks, _read, _server) = owners(1 << 16);
+        drop(tasks);
+        let told = tokio::time::timeout(Duration::from_secs(2), incoming.recv()).await.expect("the transport stayed open").unwrap();
+        assert_eq!(told, OwnerIncoming::Closed);
+        let mut refused = false;
+        for _ in 0..50 {
+            if client.respond(&json!(1), &ServerAnswer::Result(json!({}))).await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "answers were still taken by a transport that was let go of");
+    }
+
+    /// Letting go of everything of an owner's transport leaves no task
+    /// behind: the server sees its input end, and its own output refused.
+    #[tokio::test]
+    async fn letting_go_of_an_owners_transport_ends_both_of_its_tasks() {
+        let (client, incoming, tasks, mut read, mut server) = owners(1 << 16);
+        drop((client, incoming, tasks));
+        // The writer has gone: the server's input ends.
+        let ended = tokio::time::timeout(Duration::from_secs(2), read.next_line()).await.expect("the server's input did not end");
+        assert!(matches!(ended, Ok(None)), "{ended:?}");
+        // The reader has gone: what the server writes is taken by nobody.
+        let mut refused = false;
+        for _ in 0..50 {
+            if server.write_all(b"{\"method\":\"turn/started\",\"params\":{}}\n").await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "the reader of a transport that was let go of still reads");
     }
 
     #[tokio::test]
