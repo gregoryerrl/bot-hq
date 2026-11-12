@@ -253,6 +253,8 @@ struct Child {
     said_last: Arc<Mutex<Vec<u8>>>,
     /// The reading of its error output, until that has been seen to end.
     reading: Option<tokio::task::JoinHandle<()>>,
+    /// Until when that reading is waited for, once the process's end was seen.
+    read_by: Option<Instant>,
     /// What lists the processes under one: `None` when they cannot be listed.
     list: fn(u32) -> Option<Vec<u32>>,
     /// What tells processes to end.
@@ -342,14 +344,18 @@ impl Process for Child {
                     return End::Unseen(format!("{unseen}; it is no longer told to end, for its id may be another process's by now"));
                 }
             };
-            // Its last words are usually its reason: the reading of them gets a moment. Then
-            // it is ended, not left behind: something the process started can hold that
-            // output open for good.
-            if let Some(mut reading) = self.reading.take() {
-                if tokio::time::timeout(LAST_WORDS_WITHIN, &mut reading).await.is_err() {
+            // Its last words are usually its reason: the reading of them gets a moment, once,
+            // from when the process's end was first seen. Then it is ended, not left behind:
+            // something the process started can hold that output open for good. The reading
+            // stays in `self` through every wait here, so that a look that is given up
+            // half-way leaves it to the next look, or to `drop`.
+            let read_by = *self.read_by.get_or_insert_with(|| Instant::now() + LAST_WORDS_WITHIN);
+            if let Some(reading) = self.reading.as_mut() {
+                if tokio::time::timeout_at(read_by, &mut *reading).await.is_err() {
                     reading.abort();
-                    let _ = reading.await;
+                    let _ = (&mut *reading).await;
                 }
+                self.reading = None;
             }
             let said = self.said_last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             let said = String::from_utf8_lossy(&said).trim().to_string();
@@ -423,7 +429,7 @@ pub fn spawn(launch: &Launch) -> Result<Wires> {
     let child = command(launch).spawn().with_context(|| format!("starting {} in {}", Path::new(&launch.program).display(), launch.cwd.display()))?;
     // The process has its owner from here: whatever goes wrong below, letting go of it ends
     // what was started.
-    let mut process = Child { child, said_last: Arc::default(), reading: None, list: under, tell: tell_to_end, told: None, unwatched: false };
+    let mut process = Child { child, said_last: Arc::default(), reading: None, read_by: None, list: under, tell: tell_to_end, told: None, unwatched: false };
     let (writer, reader, errors) = match (process.child.stdin.take(), process.child.stdout.take(), process.child.stderr.take()) {
         (Some(writer), Some(reader), Some(errors)) => (writer, reader, errors),
         _ => bail!("the Driver's Codex process was started without its three streams"),
@@ -2333,13 +2339,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             read_late.lock().unwrap().extend_from_slice(b"the reason it went");
         });
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading), list: under, tell: tell_to_end, told: None, unwatched: false };
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(reading), read_by: None, list: under, tell: tell_to_end, told: None, unwatched: false };
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!((exit.how.as_str(), exit.last_words), ("it exited with code 3", Some(LastWords("the reason it went".to_string()))));
 
         // Its error output never closes: what was read so far is what there is, soon, and the reading is ended.
         let (said_last, reading_over) = (Arc::new(Mutex::new(b"so far".to_vec())), Arc::new(AtomicBool::new(false)));
-        let mut process = Child { child: gone_at_once(), said_last, reading: Some(never_ending(&reading_over)), list: under, tell: tell_to_end, told: None, unwatched: false };
+        let mut process = Child { child: gone_at_once(), said_last, reading: Some(never_ending(&reading_over)), read_by: None, list: under, tell: tell_to_end, told: None, unwatched: false };
         let asked = std::time::Instant::now();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert_eq!(exit.last_words, Some(LastWords("so far".to_string())));
@@ -2348,7 +2354,7 @@ mod tests {
 
         // A process nobody holds: its reading goes with it.
         let reading_over = Arc::new(AtomicBool::new(false));
-        let process = Child { child: gone_at_once(), said_last: Arc::default(), reading: Some(never_ending(&reading_over)), list: under, tell: tell_to_end, told: None, unwatched: false };
+        let process = Child { child: gone_at_once(), said_last: Arc::default(), reading: Some(never_ending(&reading_over)), read_by: None, list: under, tell: tell_to_end, told: None, unwatched: false };
         drop(process);
         until("the reading of a process nobody holds has ended", || reading_over.load(Ordering::SeqCst)).await;
     }
@@ -2363,7 +2369,7 @@ mod tests {
             None
         }
         let child = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).spawn().expect("a shell");
-        let mut process = Child { child, said_last: Arc::default(), reading: None, list: cannot, tell: tell_to_end, told: None, unwatched: false };
+        let mut process = Child { child, said_last: Arc::default(), reading: None, read_by: None, list: cannot, tell: tell_to_end, told: None, unwatched: false };
         process.kill();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
         assert!(exit.how.contains("ended from outside"), "{exit:?}");
@@ -2499,7 +2505,7 @@ mod tests {
         let mut stays = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).kill_on_drop(true).spawn().expect("a shell");
         STAYS.store(stays.id().expect("its id") as usize, Ordering::SeqCst);
         let child = crate::process::tokio_command("/bin/sh").args(["-c", "sleep 300"]).spawn().expect("a shell");
-        let mut process = Child { child, said_last: Arc::default(), reading: None, list: the_one_that_stays, tell: tells_nobody, told: None, unwatched: false };
+        let mut process = Child { child, said_last: Arc::default(), reading: None, read_by: None, list: the_one_that_stays, tell: tells_nobody, told: None, unwatched: false };
         process.kill();
         process.kill();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
@@ -2528,7 +2534,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let child = command(&shell("exit 0", folder.path())).spawn().expect("a shell");
         let pid = child.id().expect("its id") as i32;
-        let mut process = Child { child, said_last: Arc::default(), reading: None, list: counting, tell: tell_to_end, told: None, unwatched: false };
+        let mut process = Child { child, said_last: Arc::default(), reading: None, read_by: None, list: counting, tell: tell_to_end, told: None, unwatched: false };
         // Collected behind the handle's back, once it has gone.
         let mut status = 0;
         let collected = tokio::task::spawn_blocking(move || unsafe { libc::waitpid(pid, &mut status, 0) }).await.unwrap();
@@ -2563,5 +2569,55 @@ mod tests {
         // The test's own process: ended here, by the id that is still its own (nothing has collected it).
         unsafe { libc::kill(pid, libc::SIGKILL) };
         assert!(alive, "the library ended the process by itself when its handle was let go of");
+    }
+
+    /// The look for the process's end is given up while it waits for the
+    /// reading of the error output (whoever asked stopped waiting). The
+    /// reading stays the process's own: it is ended when the look is taken
+    /// up again, and when the process is let go of.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_look_that_is_given_up_leaves_the_reading_with_the_process() {
+        struct Over(Arc<AtomicBool>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let never_ending = |over: &Arc<AtomicBool>| {
+            let held = Over(Arc::clone(over));
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            })
+        };
+        let folder = tempfile::tempdir().unwrap();
+        // A process that has gone and was seen to go, with a reading that never ends.
+        let gone = |reading_over: &Arc<AtomicBool>| {
+            let folder = folder.path().to_path_buf();
+            let reading = never_ending(reading_over);
+            async move {
+                let mut child = command(&shell("exit 3", &folder)).spawn().expect("a shell");
+                child.wait().await.expect("its end");
+                Child { child, said_last: Arc::new(Mutex::new(b"so far".to_vec())), reading: Some(reading), read_by: None, list: under, tell: tell_to_end, told: None, unwatched: false }
+            }
+        };
+
+        // Given up, then taken up again.
+        let reading_over = Arc::new(AtomicBool::new(false));
+        let mut process = gone(&reading_over).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), process.ended()).await.is_err(), "the look did not wait for the reading at all");
+        let asked = std::time::Instant::now();
+        let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("its end was not seen"));
+        assert_eq!((exit.how.as_str(), exit.last_words), ("it exited with code 3", Some(LastWords("so far".to_string()))));
+        assert!(reading_over.load(Ordering::SeqCst), "a look that was given up left the reading behind: the look after it could not end it");
+        assert!(asked.elapsed() < Duration::from_millis(280), "the look that was taken up again gave the reading its whole time anew: {:?}", asked.elapsed());
+
+        // Given up, then let go of.
+        let reading_over = Arc::new(AtomicBool::new(false));
+        let mut process = gone(&reading_over).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), process.ended()).await.is_err());
+        drop(process);
+        until("the reading of a process that was let go of has ended", || reading_over.load(Ordering::SeqCst)).await;
     }
 }
