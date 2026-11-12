@@ -471,9 +471,15 @@ impl Native {
         Ok(Started { report, logged, left_over })
     }
 
-    /// Send the task's session a message: see [`Runner::follow_up`].
-    pub async fn follow_up(&self, task: i64, text: &str, by: Actor) -> anyhow::Result<(String, Report)> {
-        let sent = self.runner.follow_up(task, text, by).await;
+    /// Send the task's session a message: see [`Runner::follow_up_of`].
+    ///
+    /// `of`, here and in the four operations below: the run the request was
+    /// made about, when its asker named one. It is passed on as it is, and
+    /// the runner compares it with the task's run once the task is the
+    /// request's own. A window passes the run it showed; `None` asks for
+    /// whichever run the task has.
+    pub async fn follow_up(&self, task: i64, of: Option<i64>, text: &str, by: Actor) -> anyhow::Result<(String, Report)> {
+        let sent = self.runner.follow_up_of(task, of, text, by).await;
         self.changed_task(task).await;
         sent
     }
@@ -501,30 +507,30 @@ impl Native {
         held
     }
 
-    /// See [`Runner::deliver_now`].
-    pub async fn deliver_now(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
-        let report = self.runner.deliver_now(task, by).await;
+    /// See [`Runner::deliver_now_of`].
+    pub async fn deliver_now(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.deliver_now_of(task, of, by).await;
         self.changed_task(task).await;
         report
     }
 
-    /// See [`Runner::stop`].
-    pub async fn stop(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
-        let report = self.runner.stop(task, by).await;
+    /// See [`Runner::stop_of`].
+    pub async fn stop(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.stop_of(task, of, by).await;
         self.changed_task(task).await;
         report
     }
 
-    /// See [`Runner::remove`].
-    pub async fn remove(&self, task: i64, by: Actor, discard: Option<&str>) -> anyhow::Result<Report> {
-        let report = self.runner.remove(task, by, discard).await;
+    /// See [`Runner::remove_of`].
+    pub async fn remove(&self, task: i64, of: Option<i64>, by: Actor, discard: Option<&str>) -> anyhow::Result<Report> {
+        let report = self.runner.remove_of(task, of, by, discard).await;
         self.changed_task(task).await;
         report
     }
 
-    /// See [`Runner::release`].
-    pub async fn release(&self, task: i64, by: Actor) -> anyhow::Result<Report> {
-        let report = self.runner.release(task, by).await;
+    /// See [`Runner::release_of`].
+    pub async fn release(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        let report = self.runner.release_of(task, of, by).await;
         self.changed_task(task).await;
         report
     }
@@ -1188,21 +1194,39 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks WHERE id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap(), 1);
         assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the hold");
 
-        let (tag, report) = area.follow_up(task, "Use tabs.", Actor::Driver).await.unwrap();
+        let (tag, report) = area.follow_up(task, None, "Use tabs.", Actor::Driver).await.unwrap();
         assert!(tag.starts_with("fu-") && report.code == "held", "{tag} {report:?}");
         assert_eq!(sqlx::query_scalar::<_, String>("SELECT from_actor FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(area.db.pool()).await.unwrap(), "driver");
         assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the message");
 
-        let refused = area.stop(task, Actor::Driver).await.unwrap();
+        let refused = area.stop(task, None, Actor::Driver).await.unwrap();
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a stop in the Driver's name: {refused:?}");
-        let refused = area.remove(task, Actor::Driver, None).await.unwrap();
+        let refused = area.remove(task, None, Actor::Driver, None).await.unwrap();
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a removal in the Driver's name: {refused:?}");
-        let refused = area.deliver_now(task, Actor::Driver).await.unwrap();
+        let refused = area.deliver_now(task, None, Actor::Driver).await.unwrap();
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a deliver-now in the Driver's name: {refused:?}");
-        let refused = area.release(task, Actor::Driver).await.unwrap();
+        let refused = area.release(task, None, Actor::Driver).await.unwrap();
         assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "users_only", vec![pilot.clone()]), "a giving up in the Driver's name: {refused:?}");
         // The user's own word is the runner's to carry out: here, there is nothing unsettled to give up.
-        assert_eq!(area.release(task, Actor::User).await.unwrap().code, "nothing_to_release");
+        assert_eq!(area.release(task, None, Actor::User).await.unwrap().code, "nothing_to_release");
+        let the_run: i64 = sqlx::query_scalar("SELECT id FROM runs WHERE task_id = ? AND ended_at IS NULL").bind(task).fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!(area.release(task, Some(the_run), Actor::User).await.unwrap().code, "nothing_to_release");
+        assert_eq!(said(&mut changes), [pilot.clone(), pilot.clone()]);
+        // Which run a request was made about is passed on as it is, and the runner refuses one
+        // that is not the task's any more. That is said like any other answer.
+        let another = the_run + 7;
+        let refused = area.stop(task, Some(another), Actor::User).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a stop: {refused:?}");
+        let refused = area.remove(task, Some(another), Actor::User, None).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a removal: {refused:?}");
+        let refused = area.deliver_now(task, Some(another), Actor::User).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a deliver-now: {refused:?}");
+        let refused = area.release(task, Some(another), Actor::User).await.unwrap();
+        assert_eq!((refused.state, refused.code, said(&mut changes)), (State::Failed, "run_changed", vec![pilot.clone()]), "a giving up: {refused:?}");
+        let unsaved = area.follow_up(task, Some(another), "For the session I saw.", Actor::User).await;
+        assert!(unsaved.as_ref().is_err_and(|why| format!("{why:#}").contains("not saved")), "{unsaved:?}");
+        assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the message that was not saved");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM follow_ups WHERE text = 'For the session I saw.'").fetch_one(area.db.pool()).await.unwrap(), 0);
 
         // A task the Driver makes and marks is the Driver's, in the library and on the row.
         let made = area.create("pilot", "A second one", None, "Do it.", Actor::Driver).await.unwrap();
@@ -1253,7 +1277,7 @@ mod tests {
         assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
         area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
         area.hold(task, true, Actor::User).await.unwrap();
-        let (tag, _) = area.follow_up(task, "Use tabs.", Actor::Driver).await.unwrap();
+        let (tag, _) = area.follow_up(task, None, "Use tabs.", Actor::Driver).await.unwrap();
         // As if it had left at a turn's end and was never seen to arrive.
         sqlx::query("UPDATE follow_ups SET state = 'uncertain', offers = 1, claim_route = 'turn_end', claimed_at = 'then' WHERE tag = ?").bind(&tag).execute(area.db.pool()).await.unwrap();
         let messages = || async { sqlx::query_as::<_, (String, String, String)>("SELECT tag, state, from_actor FROM follow_ups ORDER BY id").fetch_all(area.db.pool()).await.unwrap() };
@@ -1336,7 +1360,7 @@ mod tests {
         assert!(format!("{not_closed:#}").contains("has not ended"), "{not_closed:#}");
         assert_eq!(said(&mut changes), [pilot.clone(), pilot.clone()], "each asking to close a view is said once");
 
-        let removed = area.remove(task, Actor::User, None).await.unwrap();
+        let removed = area.remove(task, None, Actor::User, None).await.unwrap();
         assert_eq!((removed.state, removed.code), (State::Succeeded, "removed"), "{removed:?}");
         assert!(removed.text.contains("has not ended"), "{}", removed.text);
         assert_eq!(said(&mut changes), [pilot.clone()], "nobody was told of the removal");

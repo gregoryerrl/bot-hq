@@ -553,11 +553,15 @@ pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task
 
 /// Send the task's session a message. It is saved first; the answer says
 /// what became of sending it on.
+///
+/// `run` is the run whose session the message was written for: the one the
+/// window showed. When the task has another run by then, the message is not
+/// saved, and the answer is an error that says so.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_follow_up(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, text: String) -> Result<FollowUpView, AppError> {
+pub async fn native_task_follow_up(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>, text: String) -> Result<FollowUpView, AppError> {
     let area = admitted(&native)?;
-    let (tag, report) = area.follow_up(task, &text, Actor::User).await?;
+    let (tag, report) = area.follow_up(task, run, &text, Actor::User).await?;
     Ok(FollowUpView { tag, report: report.into() })
 }
 
@@ -571,19 +575,24 @@ pub async fn native_task_hold(native: tauri::State<'_, Arc<NativeHandle>>, task:
 }
 
 /// Stop the task's session now, and wake it with its waiting message.
+///
+/// `run`, here and for a stop, a removal and a giving up: the run the user
+/// confirmed this for. It is compared with the task's run once the request
+/// has the task to itself; when that is another run, or none, nothing is
+/// done and the answer's code is `run_changed`.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_deliver_now(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<ReportView, AppError> {
+pub async fn native_task_deliver_now(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>) -> Result<ReportView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.deliver_now(task, Actor::User).await?.into())
+    Ok(area.deliver_now(task, run, Actor::User).await?.into())
 }
 
 /// Stop the task's session. The task is put on hold.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_stop(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<ReportView, AppError> {
+pub async fn native_task_stop(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>) -> Result<ReportView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.stop(task, Actor::User).await?.into())
+    Ok(area.stop(task, run, Actor::User).await?.into())
 }
 
 /// Remove the task's session. `discard` is Claude Code's own word for
@@ -591,17 +600,17 @@ pub async fn native_task_stop(native: tauri::State<'_, Arc<NativeHandle>>, task:
 /// explicit asking.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_remove(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, discard: Option<String>) -> Result<ReportView, AppError> {
+pub async fn native_task_remove(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>, discard: Option<String>) -> Result<ReportView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.remove(task, Actor::User, discard.as_deref()).await?.into())
+    Ok(area.remove(task, run, Actor::User, discard.as_deref()).await?.into())
 }
 
 /// Give up what was begun for the task and is not settled.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_release(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<ReportView, AppError> {
+pub async fn native_task_release(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, run: Option<i64>) -> Result<ReportView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.release(task, Actor::User).await?.into())
+    Ok(area.release(task, run, Actor::User).await?.into())
 }
 
 /// Send again a message whose arrival was never seen.

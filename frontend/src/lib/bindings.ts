@@ -814,10 +814,14 @@ async nativeTaskStart(task: number) : Promise<Result<TaskStartedView, AppError>>
 /**
  * Send the task's session a message. It is saved first; the answer says
  * what became of sending it on.
+ * 
+ * `run` is the run whose session the message was written for: the one the
+ * window showed. When the task has another run by then, the message is not
+ * saved, and the answer is an error that says so.
  */
-async nativeTaskFollowUp(task: number, text: string) : Promise<Result<FollowUpView, AppError>> {
+async nativeTaskFollowUp(task: number, run: number | null, text: string) : Promise<Result<FollowUpView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_follow_up", { task, text }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_follow_up", { task, run, text }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -837,10 +841,15 @@ async nativeTaskHold(task: number, on: boolean) : Promise<Result<null, AppError>
 },
 /**
  * Stop the task's session now, and wake it with its waiting message.
+ * 
+ * `run`, here and for a stop, a removal and a giving up: the run the user
+ * confirmed this for. It is compared with the task's run once the request
+ * has the task to itself; when that is another run, or none, nothing is
+ * done and the answer's code is `run_changed`.
  */
-async nativeTaskDeliverNow(task: number) : Promise<Result<ReportView, AppError>> {
+async nativeTaskDeliverNow(task: number, run: number | null) : Promise<Result<ReportView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_deliver_now", { task }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_deliver_now", { task, run }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -849,9 +858,9 @@ async nativeTaskDeliverNow(task: number) : Promise<Result<ReportView, AppError>>
 /**
  * Stop the task's session. The task is put on hold.
  */
-async nativeTaskStop(task: number) : Promise<Result<ReportView, AppError>> {
+async nativeTaskStop(task: number, run: number | null) : Promise<Result<ReportView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_stop", { task }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_stop", { task, run }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -862,9 +871,9 @@ async nativeTaskStop(task: number) : Promise<Result<ReportView, AppError>> {
  * throwing away work that was not pushed: given only on the user's second,
  * explicit asking.
  */
-async nativeTaskRemove(task: number, discard: string | null) : Promise<Result<ReportView, AppError>> {
+async nativeTaskRemove(task: number, run: number | null, discard: string | null) : Promise<Result<ReportView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_remove", { task, discard }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_remove", { task, run, discard }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -873,9 +882,9 @@ async nativeTaskRemove(task: number, discard: string | null) : Promise<Result<Re
 /**
  * Give up what was begun for the task and is not settled.
  */
-async nativeTaskRelease(task: number) : Promise<Result<ReportView, AppError>> {
+async nativeTaskRelease(task: number, run: number | null) : Promise<Result<ReportView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_release", { task }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_release", { task, run }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

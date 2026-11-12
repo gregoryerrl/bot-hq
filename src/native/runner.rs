@@ -1008,9 +1008,21 @@ impl Runner {
     /// Queue a message for the task's session, and wake the session with it
     /// if it has no process. Returns the message's tag and what was done.
     pub async fn follow_up(&self, task_id: i64, text: &str, from: Actor) -> Result<(String, Report)> {
+        self.follow_up_of(task_id, None, text, from).await
+    }
+
+    /// [`Self::follow_up`], written for the run `of` when it names one. A
+    /// message is for the session its writer was shown: when the task has
+    /// another run by the time the task is this caller's own, the message is
+    /// not saved, and the error says so. (Nothing is on record for it: no
+    /// operation was begun.)
+    pub async fn follow_up_of(&self, task_id: i64, of: Option<i64>, text: &str, from: Actor) -> Result<(String, Report)> {
         let _one = self.one_at_a_time(task_id).await;
         let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
         let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
+        if let Some(asked) = of.filter(|asked| *asked != run.id) {
+            anyhow::bail!("this message was written for run {asked}, and the task has another run now (run {}). It was not saved", run.id);
+        }
         let tag = self.follow_ups.enqueue(run.id, text, from.sender()).await?;
         let report = self.pump_saved(task_id, run.id, &tag).await;
         Ok((tag, report))
@@ -1372,11 +1384,32 @@ impl Runner {
     }
 
     /// What only the user may ask for: written down, and refused for anyone else.
-    async fn users_only(&self, task_id: i64, kind: &'static str, by: Actor) -> Result<Result<i64, Report>> {
+    ///
+    /// `of` is the run the request was made about: the one its asker was
+    /// shown when they confirmed it. It is compared with the task's run here,
+    /// while the task is this caller's own and before anything else is
+    /// looked at or done. A request can wait for the task while its session
+    /// is removed and another is started: it is then about a session that is
+    /// gone, and nothing of the new one is its to hold, close, stop, remove
+    /// or give up. Such a request is on record as refused, under no run.
+    /// `None` asks for whichever run the task has.
+    async fn users_only(&self, task_id: i64, kind: &'static str, by: Actor, of: Option<i64>) -> Result<Result<i64, Report>> {
         let run = self.live_run(task_id).await?.map(|run| run.id);
-        let op = self.begin(task_id, run, kind, by.word(), json!({})).await?;
+        let another = of.filter(|asked| run != Some(*asked));
+        let (on, payload) = match another {
+            Some(asked) => (None, json!({ "of_run": asked })),
+            None => (run, json!({})),
+        };
+        let op = self.begin(task_id, on, kind, by.word(), payload).await?;
         if by != Actor::User {
-            return Ok(Err(self.finish(op, run, State::Failed, "users_only", "only you can ask for this").await?));
+            return Ok(Err(self.finish(op, on, State::Failed, "users_only", "only you can ask for this").await?));
+        }
+        if let Some(asked) = another {
+            let now = match run {
+                Some(now) => format!("the task has another run now (run {now})"),
+                None => "the task has no run that is not over".to_string(),
+            };
+            return Ok(Err(self.finish(op, None, State::Failed, "run_changed", format!("this was asked of run {asked}, and {now}. Nothing was done")).await?));
         }
         Ok(Ok(op))
     }
@@ -1392,9 +1425,15 @@ impl Runner {
     /// delivered now. The user's alone. Not while the task is on hold or its
     /// view is open: nothing is stopped then.
     pub async fn deliver_now(&self, task_id: i64, by: Actor) -> Result<Report> {
+        self.deliver_now_of(task_id, None, by).await
+    }
+
+    /// [`Self::deliver_now`], asked of the run `of` when it names one: see
+    /// [`Self::users_only`].
+    pub async fn deliver_now_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         let task = self.task(task_id).await?;
-        let op = match self.users_only(task_id, "deliver_now", by).await? {
+        let op = match self.users_only(task_id, "deliver_now", by, of).await? {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
         };
@@ -1484,9 +1523,16 @@ impl Runner {
     /// meanwhile. (What cannot be stopped anyway is found before, and leaves
     /// the view as it is.)
     pub async fn stop(&self, task_id: i64, by: Actor) -> Result<Report> {
+        self.stop_of(task_id, None, by).await
+    }
+
+    /// [`Self::stop`], asked of the run `of` when it names one: a stop that
+    /// was confirmed for a run that is not the task's any more holds
+    /// nothing, closes no view and stops nothing ([`Self::users_only`]).
+    pub async fn stop_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
-        let op = match self.users_only(task_id, "stop", by).await? {
+        let op = match self.users_only(task_id, "stop", by, of).await? {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
         };
@@ -1569,9 +1615,16 @@ impl Runner {
     /// decides what is done. (A session whose short id is not the run's own
     /// beyond doubt is refused before, and its view is left as it is.)
     pub async fn remove(&self, task_id: i64, by: Actor, discard: Option<&str>) -> Result<Report> {
+        self.remove_of(task_id, None, by, discard).await
+    }
+
+    /// [`Self::remove`], asked of the run `of` when it names one. The word
+    /// for throwing work away is Claude Code's about one session; given for
+    /// another, it is given to nothing ([`Self::users_only`]).
+    pub async fn remove_of(&self, task_id: i64, of: Option<i64>, by: Actor, discard: Option<&str>) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
-        let op = match self.users_only(task_id, "remove", by).await? {
+        let op = match self.users_only(task_id, "remove", by, of).await? {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
         };
@@ -1646,9 +1699,16 @@ impl Runner {
     /// A stop, a removal, a "deliver now" or an opening in a terminal that
     /// is not settled is given up with it.
     pub async fn release(&self, task_id: i64, by: Actor) -> Result<Report> {
+        self.release_of(task_id, None, by).await
+    }
+
+    /// [`Self::release`], asked of the run `of` when it names one: what was
+    /// given up on the user's word about one run is never another run's
+    /// ([`Self::users_only`]).
+    pub async fn release_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         self.task(task_id).await?;
-        let op = match self.users_only(task_id, "release", by).await? {
+        let op = match self.users_only(task_id, "release", by, of).await? {
             Ok(op) => op,
             Err(refused) => return Ok(refused),
         };
@@ -5527,6 +5587,106 @@ mod tests {
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
         assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
         assert_eq!((w.attached().await, w.ops().await[1].as_str()), (0, "attach user unknown outcome_unknown"));
+    }
+
+    /// Finding 3129c9dd. What the user confirms, they confirm about the
+    /// session they were shown. A request that names its run is refused when
+    /// that run is not the task's any more: before the hold, before the
+    /// view, before anything is run or given up.
+    #[tokio::test]
+    async fn what_was_asked_of_one_run_touches_nothing_of_another() {
+        let w = started().await;
+        // Run 1 is removed and the task started again: run 2, with a message that waits for it.
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.show(SESSIONS[1], Shown::Working);
+        w.queue.enqueue(2, "Also update the README.", Sender::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let as_it_stands = || async {
+            let messages: Vec<String> = w.queue.for_run(2).await.unwrap().iter().map(|m| format!("{} {}", m.state, m.offers)).collect();
+            (messages, w.hold().await, w.one::<i64>("SELECT id FROM runs WHERE ended_at IS NULL").await, w.attached().await)
+        };
+        let (before, written) = (as_it_stands().await, w.ops().await.len());
+        assert_eq!(before, (vec!["queued 0".to_string()], 0, 2, 0));
+
+        let asked_of_the_old_run = [
+            w.runner.stop_of(w.task, Some(1), Actor::User).await.unwrap(),
+            w.runner.deliver_now_of(w.task, Some(1), Actor::User).await.unwrap(),
+            w.runner.remove_of(w.task, Some(1), Actor::User, None).await.unwrap(),
+            w.runner.release_of(w.task, Some(1), Actor::User).await.unwrap(),
+        ];
+        for report in &asked_of_the_old_run {
+            assert_eq!(word(report), (State::Failed, "run_changed"), "{report:?}");
+            assert!(report.text.contains("run 1") && report.text.contains("run 2") && report.text.contains("Nothing was done"), "{}", report.text);
+            assert_eq!(report.run, None, "a refusal about a run that is over was put on the task's new run");
+        }
+        assert_eq!(w.fake.calls(), [] as [String; 0], "something was asked of Claude Code for a run that is not the task's any more");
+        assert_eq!(as_it_stands().await, before, "something of the task's new run was changed");
+        // Each request is on record as refused.
+        assert_eq!(w.ops().await[written..], ["stop user failed run_changed", "deliver_now user failed run_changed", "remove user failed run_changed", "release user failed run_changed"]);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE outcome LIKE 'run_changed%' AND run_id IS NOT NULL").await, 0);
+
+        // A message that was written for the old run is not saved for the new one.
+        let refused = w.runner.follow_up_of(w.task, Some(1), "For the session I saw.", Actor::User).await;
+        assert!(refused.as_ref().is_err_and(|why| format!("{why:#}").contains("another run") && format!("{why:#}").contains("not saved")), "{refused:?}");
+        assert_eq!(as_it_stands().await, before);
+
+        // Who may ask is still asked first: the Driver is told that, whatever run it names.
+        let driver = w.runner.stop_of(w.task, Some(1), Actor::Driver).await.unwrap();
+        assert_eq!(word(&driver), (State::Failed, "users_only"), "{driver:?}");
+
+        // Asked of the run the task has now, each does what it does.
+        let (_, sent) = w.runner.follow_up_of(w.task, Some(2), "For this one.", Actor::User).await.unwrap();
+        assert_eq!(sent.state, State::Nothing, "{sent:?}");
+        assert_eq!(word(&w.runner.stop_of(w.task, Some(2), Actor::User).await.unwrap()), (State::Succeeded, "stopped"));
+        assert_eq!(word(&w.runner.remove_of(w.task, Some(2), Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        // And a task with no run that is not over has no run to ask of.
+        let none = w.runner.release_of(w.task, Some(2), Actor::User).await.unwrap();
+        assert_eq!(word(&none), (State::Failed, "run_changed"), "{none:?}");
+        assert!(none.text.contains("no run that is not over"), "{}", none.text);
+    }
+
+    /// The same, when the run changes while the request waits for the task.
+    /// A removal is under way and holds the task; a start waits behind it;
+    /// and a stop that was confirmed for the old run waits behind both. When
+    /// its turn comes the task has its new run, and nothing of that is
+    /// touched. What the asker saw before the wait proves nothing: the run is
+    /// asked for once the task is the request's own.
+    #[tokio::test]
+    async fn a_request_that_waited_while_the_run_changed_touches_nothing_of_the_new_run() {
+        let w = started().await;
+        let at_the_removal = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.remove_gate.lock().unwrap() = Some(at_the_removal.clone());
+        let removing = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.remove(task, Actor::User, None).await.unwrap() }
+        });
+        eventually!(w.ops().await.last().is_some_and(|op| op.starts_with("remove user running")), "the removal did not begin: {:?}", w.ops().await);
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let stopping = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.stop_of(task, Some(1), Actor::User).await.unwrap() }
+        });
+        let giving_up = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.release_of(task, Some(1), Actor::User).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!starting.is_finished() && !stopping.is_finished() && !giving_up.is_finished(), "something did not wait for the removal");
+        at_the_removal.add_permits(1);
+        assert_eq!(word(&removing.await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!(word(&starting.await.unwrap()), (State::Succeeded, "started"));
+        for report in [stopping.await.unwrap(), giving_up.await.unwrap()] {
+            assert_eq!(word(&report), (State::Failed, "run_changed"), "{report:?}");
+        }
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop")), "the new run's session was told to stop: {:?}", w.fake.commands());
+        assert_eq!(w.hold().await, 0, "the task was put on hold for a stop that was asked of a run that is over");
+        assert_eq!(w.one::<i64>("SELECT id FROM runs WHERE ended_at IS NULL").await, 2, "the new run did not stay the task's");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE run_id = 2 AND kind IN ('stop', 'release')").await, 0);
     }
 
     /// Finding 4ad4b7fa. The end of the view could not be written down: the
