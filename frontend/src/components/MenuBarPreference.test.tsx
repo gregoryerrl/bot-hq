@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -6,6 +6,13 @@ import { MenuBarPreference } from "./MenuBarPreference";
 import type { MenuBarView } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const listeners = new Map<string, (e: { payload: unknown }) => void>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn((name: string, handler: (e: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => listeners.delete(name));
+  }),
+}));
 const mockInvoke = vi.mocked(invoke);
 
 const stands = (over: Partial<MenuBarView> = {}): MenuBarView => ({
@@ -50,6 +57,7 @@ const box = () => screen.getByRole("checkbox", { name: "Keep bot-hq running in t
 
 beforeEach(() => {
   mockInvoke.mockReset();
+  listeners.clear();
 });
 
 describe("MenuBarPreference", () => {
@@ -67,7 +75,7 @@ describe("MenuBarPreference", () => {
     await waitFor(() => expect(box().checked).toBe(false));
     // What changes, and what does not: the app goes on, a meeting does not, and Quit is where it is.
     expect(screen.getByText(/Closing the window then only hides it/)).toBeTruthy();
-    expect(screen.getByText(/A voice meeting that is open in the window is paused/)).toBeTruthy();
+    expect(screen.getByText(/A voice meeting that is open in the window is paused before the window is hidden/)).toBeTruthy();
     expect(screen.getByText(/While this is off, closing the window ends bot-hq, as it always has/)).toBeTruthy();
     expect(asked("menu_bar_set")).toEqual([]);
   });
@@ -144,6 +152,21 @@ describe("MenuBarPreference", () => {
     expect(await screen.findByText(trouble)).toBeTruthy();
     expect(box().checked).toBe(false);
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  // Advisory 8e43a190. What is read first can be from before the app had put a saved "on" into
+  // effect, or had found out that it cannot. The app says when how it stands has changed.
+  it("reads how it stands again when the app says that it has changed", async () => {
+    let now = stands();
+    answers({ menu_bar_get: () => now });
+    renderIt();
+    await waitFor(() => expect(box().checked).toBe(false));
+    now = stands({ wanted: "on", effective: true });
+    await waitFor(() => expect(listeners.has("menu-bar:changed")).toBe(true));
+    act(() => listeners.get("menu-bar:changed")?.({ payload: null }));
+    await waitFor(() => expect(box().checked).toBe(true));
+    expect(screen.getByText(/It is on:/)).toBeTruthy();
+    expect(asked("menu_bar_get")).toHaveLength(2);
   });
 
   it("says so when how it stands cannot be asked", async () => {

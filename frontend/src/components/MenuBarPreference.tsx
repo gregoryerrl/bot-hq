@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { MenuBarView } from "../lib/bindings";
 import { OutcomeStrip } from "./PlannerParts";
 import { Button } from "./ui/Button";
@@ -24,6 +25,11 @@ export function MenuBarPreference() {
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
+  // What is read first can be from before the app had put a saved "on" into effect, or had
+  // found out that it cannot. The app says when how it stands has changed: it is read again.
+  const readAgain = useRef(read.refetch);
+  readAgain.current = read.refetch;
+  useTauriEvent<null>("menu-bar:changed", () => void readAgain.current());
 
   if (read.isError) {
     return (
@@ -65,7 +71,7 @@ export function MenuBarPreference() {
       </label>
       <p className="mt-1 font-code-sm text-code-sm text-muted">
         Closing the window then only hides it: bot-hq goes on checking tasks and delivering their messages, and its sessions go on too. Its icon in the
-        menu bar says when tasks were last checked, and has "Show bot-hq" and "Quit bot-hq". A voice meeting that is open in the window is paused when
+        menu bar says when tasks were last checked, and has "Show bot-hq" and "Quit bot-hq". A voice meeting that is open in the window is paused before
         the window is hidden. While this is off, closing the window ends bot-hq, as it always has.
       </p>
       {view.effective && (
