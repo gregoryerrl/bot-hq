@@ -102,12 +102,12 @@ export function tasksByStatus(tasks: TaskView[]): TaskGroup[] {
     .filter((group) => group.tasks.length > 0);
 }
 
-/** The statuses that can be said of the task now. While its session is not
- *  over, a task is not sent back to before its start. */
+/** The statuses that can be said of the task now: every other one, whatever
+ *  its session is doing. A status is somebody's word about the task, and a
+ *  word said by mistake is taken back the same way (a task marked done while
+ *  its session remains is reopened without touching the session). */
 export function marksFor(task: TaskView): string[] {
-  return ["idea", "agreed", "done", "dropped"].filter(
-    (status) => status !== task.status && !(task.run !== null && (status === "idea" || status === "agreed")),
-  );
+  return ["idea", "agreed", "done", "dropped"].filter((status) => status !== task.status);
 }
 
 /** A mark's button. */
@@ -231,16 +231,34 @@ const NOT_KNOWN: Record<string, string> = {
 };
 
 /**
- * What is under way, and what has an outcome that is not known. Only the
- * second can be given up. An opening stays open on record for as long as its
- * client lives, so an opening that is under way while the view is open is
- * the open view itself and is not listed.
+ * What was begun for the task's run that is not over, and is not settled:
+ * what is under way, and what has an outcome that is not known.
+ *
+ * **Only that run's.** Giving up (`native_task_release`) acts on the run that
+ * is not over and on no other, so what an earlier run left unsettled is
+ * history (`earlier` counts it, the task's page lists it): it offers no
+ * giving up, which would give up something of the NEW run, and it is never
+ * taken for anything the new run shows.
+ *
+ * `canGiveUp`: something of the run has an outcome that is not known.
+ * `underWay`: something of the run is under way on record. That a command
+ * was begun does not say that anybody is still at it: one that was cut off
+ * stays under way for good, so it can be given up too, on purpose.
+ *
+ * An opening stays open on record for as long as its client lives, so an
+ * opening of the run that is under way while its view is open is the open
+ * view itself: it is not listed, and closing the view is what ends it.
  */
-export function unsettledNotes(task: TaskView): { notes: Note[]; canGiveUp: boolean } {
+export function unsettledNotes(task: TaskView): { notes: Note[]; canGiveUp: boolean; underWay: boolean; earlier: number } {
+  const live = task.run;
   const notes: Note[] = [];
   let canGiveUp = false;
+  let underWay = false;
+  let earlier = 0;
   for (const one of task.unsettled) {
-    if (one.state === "unknown") {
+    if (live === null || one.run !== live.id) {
+      earlier += 1;
+    } else if (one.state === "unknown") {
       canGiveUp = true;
       notes.push({
         tone: "warning",
@@ -248,19 +266,26 @@ export function unsettledNotes(task: TaskView): { notes: Note[]; canGiveUp: bool
           NOT_KNOWN[one.kind] ??
           `Something that was begun for the task (${one.kind}) is not settled: what became of it is not known.`,
       });
-    } else if (!(one.kind === "attach" && task.run?.attached)) {
+    } else if (!(one.kind === "attach" && live.attached)) {
+      underWay = true;
       notes.push({
         tone: "neutral",
         text: UNDER_WAY[one.kind] ?? `Something that was begun for the task (${one.kind}) is under way.`,
       });
     }
   }
-  return { notes, canGiveUp };
+  return { notes, canGiveUp, underWay, earlier };
 }
 
 /** What giving up means, for whoever is about to. */
 export const GIVE_UP_WORDS =
   "Giving it up is your word that it did not happen. It is no proof: a command that was given up and arrives after all still does what it was sent to do. What a wake carried becomes yours to send again or to drop.";
+
+/** The same, for something that is under way on record: it may just be at
+ *  work. The runner takes one thing at a time for a task, so a giving up
+ *  waits for whatever is really at work, and then finds nothing to give up. */
+export const GIVE_UP_UNDER_WAY_WORDS =
+  "It may simply be at work still: then this waits for it, and finds nothing to give up. If it was cut off, it stays under way on record for good, and giving it up is what frees the task.";
 
 // ---------------------------------------------------------------------------
 // Which buttons show.
@@ -276,11 +301,14 @@ const MAY_RUN = ["working", "idle", "waiting", "unknown"];
  *
  * - A start: no run that is not over, the status a start takes (`agreed`, or
  *   `running` after an earlier session), and no problem with the file.
- * - Its terminal, a stop, a removal: only a run that has its session.
+ * - Its terminal, a message, a stop, a removal: only a run that has its
+ *   session (the runner takes no message for a run that has none yet).
  * - "Deliver now": only when a message waits and could go. While the view is
  *   open nothing is sent with a wake, and a task on hold is sent nothing, so
  *   the session would be stopped for nothing.
- * - Giving up: only something whose outcome is not known.
+ * - Giving up: only when something of the run that is not over has an
+ *   outcome that is not known (`unsettledNotes`). What is merely under way
+ *   is given up from the task's page, on purpose.
  */
 export function actionsFor(task: TaskView): TaskAction[] {
   const run = task.run;
@@ -288,13 +316,13 @@ export function actionsFor(task: TaskView): TaskAction[] {
   const actions: TaskAction[] = [];
   if (run === null && (task.status === "agreed" || task.status === "running") && !task.problem) actions.push("start");
   if (session) actions.push("open");
-  if (run !== null) actions.push("message");
+  if (session) actions.push("message");
   if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold) actions.push("deliver_now");
   if (task.hold) actions.push("unhold");
   else if (run !== null) actions.push("hold");
   if (run !== null && session && MAY_RUN.includes(run.sight)) actions.push("stop");
   if (session) actions.push("remove");
-  if (task.unsettled.some((one) => one.state === "unknown")) actions.push("give_up");
+  if (unsettledNotes(task).canGiveUp) actions.push("give_up");
   return actions;
 }
 
@@ -566,17 +594,40 @@ export function projectCounts(project: NativeProjectView): string {
 // A task's terminal.
 // ---------------------------------------------------------------------------
 
-/** How long after an opening a reading that shows no open view is still
- *  taken to be older than the opening. */
-export const VIEW_SETTLE_MS = 3000;
+let ticks = 0;
 
 /**
- * Whether the view this screen opened has ended. What is read just after an
- * opening may be from before it, so "not open" counts only once the view was
- * seen open, or once the reading is clearly newer than the opening (a client
- * that ended at once is never seen open).
+ * The next number in the one order this window keeps of what it asks the
+ * backend for and of the answers it takes. A reading is stamped when it is
+ * ASKED FOR, an opening when its answer is taken: so "this reading was asked
+ * for after that opening had answered" is a comparison of two numbers, and
+ * neither the time a reading took nor the time that has passed since says
+ * anything.
  */
-export function viewHasEnded(o: { attached: boolean; sawAttached: boolean; openedAtMs: number; readAtMs: number }): boolean {
-  if (o.attached) return false;
-  return o.sawAttached || o.readAtMs - o.openedAtMs > VIEW_SETTLE_MS;
+export function tick(): number {
+  ticks += 1;
+  return ticks;
+}
+
+/**
+ * Whether the view this screen opened has ended.
+ *
+ * `opening`: the run whose terminal was opened, and the tick at which the
+ * opening's answer was taken. `read`: a reading of the task, the tick at
+ * which it was asked for, and what it shows.
+ *
+ * A reading that was asked for before the opening had answered may be from
+ * before the opening, however late it comes back: it says nothing. One that
+ * was asked for afterwards is from after the opening was written down, so it
+ * settles the matter at once: the view has ended when the task's run is
+ * another one by then (or over), or when the run is no longer open in a
+ * view. A client that ended at once is told the same way, without waiting.
+ */
+export function viewHasEnded(
+  opening: { run: number; at: number },
+  read: { issued: number; run: number | null; attached: boolean },
+): boolean {
+  if (read.issued <= opening.at) return false;
+  if (read.run !== opening.run) return true;
+  return !read.attached;
 }

@@ -33,8 +33,8 @@ import {
   statusWord,
   tasksByStatus,
   unsettledNotes,
+  tick,
   viewHasEnded,
-  VIEW_SETTLE_MS,
 } from "./nativeTasks";
 
 function run(over: Partial<RunView> = {}): RunView {
@@ -81,8 +81,9 @@ function task(over: Partial<TaskView> = {}): TaskView {
   };
 }
 
-function unsettled(kind: string, state: string): UnsettledView {
-  return { op: 5, kind, state, run: 1, started_at: "2026-11-12T00:30:00Z" };
+/** Something not settled that was begun for run `of` (the fixtures' live run is 1). */
+function unsettled(kind: string, state: string, of: number | null = 1): UnsettledView {
+  return { op: 5, kind, state, run: of, started_at: "2026-11-12T00:30:00Z" };
 }
 
 function report(state: string, code: string, text: string): ReportView {
@@ -225,11 +226,13 @@ describe("a task's messages, in a line of the list", () => {
 });
 
 describe("what was begun for a task and is not settled", () => {
-  it("says what is under way, and offers nothing to give up", () => {
+  it("says what is under way", () => {
     const t = task({ run: run(), unsettled: [unsettled("stop", "running")] });
     expect(unsettledNotes(t)).toEqual({
       notes: [{ tone: "neutral", text: "A stop is under way." }],
       canGiveUp: false,
+      underWay: true,
+      earlier: 0,
     });
     for (const [kind, text] of [
       ["start", "A start is under way."],
@@ -244,15 +247,17 @@ describe("what was begun for a task and is not settled", () => {
   });
 
   // An opening stays open on record for as long as its client lives: that is
-  // a view that is open, and no trouble.
-  it("does not count an open view as something unsettled", () => {
+  // a view that is open, and no trouble. Closing the view is what ends it.
+  it("does not count the open view of the task's own run as something unsettled", () => {
     const open = task({ run: run({ attached: true }), unsettled: [unsettled("attach", "running")] });
-    expect(unsettledNotes(open)).toEqual({ notes: [], canGiveUp: false });
+    expect(unsettledNotes(open)).toEqual({ notes: [], canGiveUp: false, underWay: false, earlier: 0 });
     // Begun, and its client not there yet (or gone, with that not written down yet).
     const opening = task({ run: run({ attached: false }), unsettled: [unsettled("attach", "running")] });
     expect(unsettledNotes(opening)).toEqual({
       notes: [{ tone: "neutral", text: "Its terminal is being opened, or its client's end is being written down." }],
       canGiveUp: false,
+      underWay: true,
+      earlier: 0,
     });
   });
 
@@ -274,12 +279,41 @@ describe("what was begun for a task and is not settled", () => {
     for (const [kind, text] of Object.entries(words)) {
       // Also while the view is said to be open: an opening that is not known is not an open view.
       const t = task({ run: run({ attached: true }), unsettled: [unsettled(kind, "unknown")] });
-      expect(unsettledNotes(t), kind).toEqual({ notes: [{ tone: "warning", text }], canGiveUp: true });
+      expect(unsettledNotes(t), kind).toEqual({ notes: [{ tone: "warning", text }], canGiveUp: true, underWay: false, earlier: 0 });
     }
     const both = task({ run: run(), unsettled: [unsettled("stop", "running"), unsettled("resume", "unknown")] });
     expect(unsettledNotes(both).notes.map((n) => n.tone)).toEqual(["neutral", "warning"]);
-    expect(unsettledNotes(both).canGiveUp).toBe(true);
-    expect(unsettledNotes(task())).toEqual({ notes: [], canGiveUp: false });
+    expect(unsettledNotes(both)).toMatchObject({ canGiveUp: true, underWay: true });
+    expect(unsettledNotes(task())).toEqual({ notes: [], canGiveUp: false, underWay: false, earlier: 0 });
+  });
+
+  // Finding c4783a84. Giving up acts on the task's run that is not over, and
+  // on no other: what an earlier run left unsettled is history, and must
+  // neither offer a giving up (it would give up something of the NEW run)
+  // nor hide or colour what the new run shows.
+  it("counts what an earlier run left unsettled as history, and never as the live run's", () => {
+    const t = task({
+      status: "running",
+      run: run({ id: 2, attached: true }),
+      unsettled: [unsettled("attach", "unknown", 1), unsettled("attach", "running", 2)],
+    });
+    expect(unsettledNotes(t)).toEqual({ notes: [], canGiveUp: false, underWay: false, earlier: 1 });
+    expect(actionsFor(t)).not.toContain("give_up");
+
+    // The other way round: an old opening that is still "under way" on record does not pass for
+    // the open view of the new run, and the new run's own trouble is still told.
+    const mixed = task({
+      status: "running",
+      run: run({ id: 2, attached: true }),
+      unsettled: [unsettled("attach", "running", 1), unsettled("resume", "unknown", 2), unsettled("stop", "unknown", null)],
+    });
+    expect(unsettledNotes(mixed)).toMatchObject({ canGiveUp: true, underWay: false, earlier: 2 });
+    expect(unsettledNotes(mixed).notes).toHaveLength(1);
+
+    // With no run that is not over, everything unsettled is history: there is nothing a giving up could act on.
+    const over = task({ status: "running", run: null, unsettled: [unsettled("resume", "unknown", 1)] });
+    expect(unsettledNotes(over)).toEqual({ notes: [], canGiveUp: false, underWay: false, earlier: 1 });
+    expect(actionsFor(over)).toEqual(["start"]);
   });
 });
 
@@ -332,9 +366,10 @@ describe("which buttons show", () => {
     for (const sight of ["no_process", "gone"]) expect(of(sight), sight).not.toContain("stop");
   });
 
-  it("offers a run that has no session yet a message and a hold, and nothing of a session's", () => {
+  // A message is for a session: the runner refuses one for a run that has none yet.
+  it("offers a run that has no session yet a hold, and nothing of a session's", () => {
     const starting = task({ status: "running", run: run({ session: null, short: null, sight: "unknown" }) });
-    expect(actionsFor(starting)).toEqual(["message", "hold"]);
+    expect(actionsFor(starting)).toEqual(["hold"]);
   });
 
   it("offers to give up only what is not known", () => {
@@ -349,17 +384,18 @@ describe("which buttons show", () => {
       run: run({ session: null, short: null }),
       unsettled: [unsettled("start", "unknown")],
     });
-    expect(actionsFor(lost)).toEqual(["message", "hold", "give_up"]);
+    expect(actionsFor(lost)).toEqual(["hold", "give_up"]);
   });
 
-  it("offers the statuses that can be said now", () => {
+  it("offers every other status, whatever the task's session is doing", () => {
     expect(marksFor(task({ status: "idea" }))).toEqual(["agreed", "done", "dropped"]);
     expect(marksFor(task({ status: "agreed" }))).toEqual(["idea", "done", "dropped"]);
     expect(marksFor(task({ status: "running" }))).toEqual(["idea", "agreed", "done", "dropped"]);
-    expect(marksFor(task({ status: "done" }))).toEqual(["idea", "agreed", "dropped"]);
-    // While its session is not over a task is not sent back to before its start.
-    expect(marksFor(task({ status: "running", run: run() }))).toEqual(["done", "dropped"]);
-    expect(marksFor(task({ status: "agreed", run: run() }))).toEqual(["done", "dropped"]);
+    expect(marksFor(task({ status: "dropped" }))).toEqual(["idea", "agreed", "done"]);
+    // A status is somebody's word about the task, and a word said by mistake can be taken back:
+    // a task marked done while its session remains is reopened without touching the session.
+    expect(marksFor(task({ status: "done", run: run() }))).toEqual(["idea", "agreed", "dropped"]);
+    expect(marksFor(task({ status: "running", run: run() }))).toEqual(["idea", "agreed", "done", "dropped"]);
   });
 });
 
@@ -722,24 +758,44 @@ describe("where the planner stands", () => {
 });
 
 describe("whether a task's terminal has ended", () => {
-  const opened = 1_000_000;
-
-  it("is not said of a view that is open", () => {
-    expect(viewHasEnded({ attached: true, sawAttached: true, openedAtMs: opened, readAtMs: opened + 60_000 })).toBe(false);
+  // Advisory b36dd193: a reading counts by WHEN IT WAS ASKED FOR, never by
+  // when it came back or by how much time has passed.
+  it("orders what is asked for, one after the other", () => {
+    const first = tick();
+    const second = tick();
+    expect(second).toBeGreaterThan(first);
   });
 
-  // What is read just after the opening may be from before it.
-  it("is not said from a reading that may be older than the opening", () => {
-    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened - 5 })).toBe(false);
-    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened + VIEW_SETTLE_MS })).toBe(false);
+  const opening = { run: 7, at: 10 };
+
+  it("is not said from a reading that was asked for before the opening answered, however late it comes back", () => {
+    expect(viewHasEnded(opening, { issued: 9, run: 7, attached: false })).toBe(false);
+    expect(viewHasEnded(opening, { issued: 10, run: 7, attached: false })).toBe(false);
+    // Also not when it shows another run, or none: it may be from before the task was started.
+    expect(viewHasEnded(opening, { issued: 9, run: null, attached: false })).toBe(false);
+    expect(viewHasEnded(opening, { issued: 9, run: 6, attached: true })).toBe(false);
   });
 
-  it("is said once the view was seen open and is open no more", () => {
-    expect(viewHasEnded({ attached: false, sawAttached: true, openedAtMs: opened, readAtMs: opened + 10 })).toBe(true);
+  it("is not said of a view that a later reading shows open", () => {
+    expect(viewHasEnded(opening, { issued: 11, run: 7, attached: true })).toBe(false);
   });
 
-  // A client that ended at once was never seen open.
-  it("is said of a view that was never seen open, once a reading is clearly newer than the opening", () => {
-    expect(viewHasEnded({ attached: false, sawAttached: false, openedAtMs: opened, readAtMs: opened + VIEW_SETTLE_MS + 1 })).toBe(true);
+  // A client that ended at once is never seen open: a reading asked for after
+  // the opening says so without any waiting.
+  it("is said as soon as a reading asked for after the opening shows the view closed", () => {
+    expect(viewHasEnded(opening, { issued: 11, run: 7, attached: false })).toBe(true);
+  });
+
+  it("is said when the task's run is another one by then, or over", () => {
+    expect(viewHasEnded(opening, { issued: 11, run: 8, attached: true })).toBe(true);
+    expect(viewHasEnded(opening, { issued: 11, run: null, attached: false })).toBe(true);
+  });
+
+  // An older reading that comes back after a newer one changes nothing: each is judged by its own
+  // asking, so the answer follows whichever reading is shown.
+  it("gives the same answer for a reading whenever it comes back", () => {
+    const before = { issued: 9, run: 7, attached: false };
+    const after = { issued: 12, run: 7, attached: true };
+    expect([viewHasEnded(opening, after), viewHasEnded(opening, before), viewHasEnded(opening, after)]).toEqual([false, false, false]);
   });
 });
