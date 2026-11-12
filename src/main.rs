@@ -868,11 +868,12 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         // also a way back to a window that was hidden to the menu bar.
         .run(move |app, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = &event {
-                // The window is wanted: an asking to hide it that is still out is taken back.
-                menu_bar_for_exit.cancel_hiding();
-                if let Err(why) = bot_hq::menu_bar::os::show_main(app) {
-                    tracing::warn!("the window could not be shown again: {why}");
+            if let tauri::RunEvent::Reopen { has_visible_windows, .. } = &event {
+                // The window is wanted: an asking to hide it is taken back, seen or not.
+                if bot_hq::menu_bar::reopened(&menu_bar_for_exit, *has_visible_windows) {
+                    if let Err(why) = bot_hq::menu_bar::os::show_main(app) {
+                        tracing::warn!("the window could not be shown again: {why}");
+                    }
                 }
             }
             #[cfg(not(target_os = "macos"))]

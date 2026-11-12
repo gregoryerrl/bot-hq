@@ -646,6 +646,15 @@ impl Slot {
     }
 }
 
+/// A click on the Dock's icon (`RunEvent::Reopen`). The window is wanted:
+/// an asking to hide it that is still out is taken back, whether or not a
+/// window is to be seen (while the page is being asked, the window still
+/// is). `true`: no window is to be seen, so the main one is to be shown.
+pub fn reopened(slot: &Slot, has_visible_windows: bool) -> bool {
+    slot.cancel_hiding();
+    !has_visible_windows
+}
+
 /// The real system's side, for macOS: the status item with its menu, and the
 /// main window.
 ///
@@ -1550,6 +1559,24 @@ mod tests {
         let started = w.bar.start().await;
         assert!(started.trouble.is_some());
         assert_eq!((w.bar.view(), w.os.changes()), (started, 1));
+    }
+
+    /// Advisory af93dbd4. A click on the Dock takes an asking back also
+    /// while the window is still to be seen, which it is for as long as
+    /// the page is being asked: the answer that comes afterwards hides
+    /// nothing. And it says whether the window is to be shown.
+    #[tokio::test]
+    async fn a_click_on_the_dock_takes_an_asking_back_whether_or_not_a_window_is_seen() {
+        for seen in [true, false] {
+            let (slot, w) = (Slot::default(), World::new());
+            assert!(slot.fill(w.bar.clone()));
+            w.bar.set(true).await.unwrap();
+            let asked = slot.hiding().expect("nothing was asked");
+            assert_eq!(reopened(&slot, seen), !seen);
+            assert!(!slot.hide_ready(asked).await, "seen {seen}: the window was hidden after a click on the Dock");
+            assert!(!w.hidden());
+        }
+        assert!(reopened(&Slot::default(), false));
     }
 
     /// An owner that is started a second time makes no second icon.
