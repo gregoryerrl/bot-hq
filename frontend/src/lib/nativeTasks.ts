@@ -472,13 +472,18 @@ export function describeFollowUp(sent: FollowUpView): Outcome {
   return { tone: on.tone, headline: `The message is saved (${sent.tag})`, code: sent.report.code, lines: on.lines };
 }
 
-export function describeSentAgain(again: SentAgainView): Outcome {
+/** `hasSession`: whether the task has a session now, and so a box to write a new message in. */
+export function describeSentAgain(again: SentAgainView, hasSession = true): Outcome {
   if (again.outcome === "run_over") {
     return {
       tone: "warning",
       headline: "Not sent again: the run it was for is over",
       code: null,
-      lines: ["Nothing was queued. Its text is in the message box, for a new message to the session the task has now."],
+      lines: [
+        hasSession
+          ? "Nothing was queued. Its text is in the message box, for a new message to the session the task has now."
+          : "Nothing was queued, and the task has no session now to write a new message to. Its text stays with the message it was.",
+      ],
     };
   }
   const on = sentOn(again.report);

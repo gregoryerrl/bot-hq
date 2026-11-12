@@ -166,6 +166,22 @@ describe("Projects", () => {
     expect(screen.getByText("This is the whole library's last push, of any project's write. It says nothing about one file.")).toBeTruthy();
   });
 
+  // An unreadable registry is not "no registered projects".
+  it("says so, and offers to try again, when the registered projects cannot be read", async () => {
+    let fail = true;
+    answers({
+      native_health: ready,
+      native_projects: [],
+      list_projects: () => (fail ? Promise.reject({ kind: "Internal", message: "the registry is locked" }) : [registered("other", "/r")]),
+    });
+    renderProjects();
+    expect(await screen.findByText("The registered projects could not be read")).toBeTruthy();
+    expect(screen.getByText("the registry is locked")).toBeTruthy();
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Enable" })).toBeTruthy();
+  });
+
   it("says so, and offers to try again, when the projects cannot be read", async () => {
     let fail = true;
     answers({

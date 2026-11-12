@@ -622,6 +622,9 @@ describe("what a command answered with", () => {
       "It is saved under that name: do not send it a second time.",
       "A wake that carried the old message and was given up can still arrive: the session may then be told the same thing twice.",
     ]);
+    expect(describeSentAgain({ outcome: "run_over", text: "x" }, false).lines).toEqual([
+      "Nothing was queued, and the task has no session now to write a new message to. Its text stays with the message it was.",
+    ]);
     expect(describeSentAgain({ outcome: "run_over", text: "Also update the README." })).toEqual({
       tone: "warning",
       headline: "Not sent again: the run it was for is over",

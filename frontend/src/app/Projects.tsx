@@ -72,6 +72,19 @@ export function Projects() {
         </div>
       )}
 
+      {/* An unreadable registry is not "no registered projects". */}
+      {registry.isError && (
+        <div className="mb-4">
+          <OutcomeStrip
+            outcome={{ tone: "error", headline: "The registered projects could not be read", code: null, lines: [registry.error.message] }}
+          >
+            <Button size="sm" onClick={() => void registry.refetch()}>
+              Try again
+            </Button>
+          </OutcomeStrip>
+        </div>
+      )}
+
       {ready && enabled.data && (
         <section className="mb-8 space-y-3" aria-label="Enabled projects">
           {enabled.data.length === 0 && (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { errorMessage } from "../hooks/useInvoke";
@@ -79,13 +79,33 @@ interface Opened {
   wakes: boolean;
 }
 
-/** What is asked for before it is done. */
+/**
+ * What is asked for before it is done. What is asked about a session names
+ * that session's run: the answer is given about the session that was shown,
+ * so the request carries its run, the backend refuses it for any other, and
+ * the asking itself goes when the task's session is another one by then.
+ */
 type Asking =
-  | { kind: "deliver_now" | "stop" | "give_up" | "give_up_under_way" | "remove" }
-  | { kind: "discard"; run: number | null; word: string; said: string }
+  | { kind: "deliver_now" | "stop" | "give_up" | "give_up_under_way" | "remove"; run: number }
+  | { kind: "discard"; run: number; word: string; said: string }
   | { kind: "send_again" | "drop"; message: MessageView };
 
+/**
+ * The page of the task its address names.
+ *
+ * The router keeps one page for this route and only changes what the address
+ * names, and React would keep the page's state with it: an asking, a draft,
+ * an open terminal and the answer to what was asked would all pass from one
+ * task to the next. So the page is keyed by its address: another task is
+ * another page, which starts with nothing. What the task that was left still
+ * waits for is answered to a page that is gone, and changes nothing here.
+ */
 export function TaskPage() {
+  const { project = "", task = "" } = useParams<{ project: string; task: string }>();
+  return <TaskPageOf key={`${project}/${task}`} />;
+}
+
+function TaskPageOf() {
   const { project = "", task: taskParam = "" } = useParams<{ project: string; task: string }>();
   const task = Number(taskParam);
   const location = useLocation();
@@ -99,8 +119,10 @@ export function TaskPage() {
   const [pane, setPane] = useState<number | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
   // Claude Code's refusal to remove a session whose work would be lost, with the word it asks for.
-  const [refusal, setRefusal] = useState<{ run: number | null; word: string; said: string } | null>(null);
+  const [refusal, setRefusal] = useState<{ run: number; word: string; said: string } | null>(null);
 
+  const readAgain = useRef(read.refetch);
+  readAgain.current = read.refetch;
   const page = read.data?.value ?? null;
   const detail = page?.detail ?? null;
   const row: TaskView | null = detail?.task ?? null;
@@ -140,6 +162,10 @@ export function TaskPage() {
       throw { message: answer.report.text };
     }
     setOpened({ run: answer.run, view: answer.view, at: tick(), wakes: answer.wakes });
+    // Everything the backend says about this opening may have been said, and read, before
+    // this answer came: such readings do not count. One is asked for now, so that a client
+    // that ended at once is seen without anything else having to happen.
+    void readAgain.current();
     return { key: answer.key, snapshot_b64: answer.snapshot_b64, end: answer.end, terminal: answer.terminal };
   }, [task, show]);
 
@@ -167,13 +193,29 @@ export function TaskPage() {
     if (refusal && row && (row.run?.id ?? null) !== refusal.run) setRefusal(null);
   }, [refusal, row]);
 
+  // And so does an asking: its words were about a session that is not the
+  // task's any more, so it is taken back, and said. (A page that is behind
+  // cannot know: then the request names the run, and the backend refuses it.)
+  useEffect(() => {
+    if (asking && "run" in asking && row && (row.run?.id ?? null) !== asking.run) {
+      setAsking(null);
+      show({
+        tone: "neutral",
+        headline: "Nothing was asked",
+        code: null,
+        lines: ["The task's session is another one than the one you were asked about. Look at it as it is now."],
+      });
+    }
+  }, [asking, row, show]);
+
   const ended =
     opened !== null &&
     read.data !== undefined &&
     viewHasEnded(opened, { issued: read.data.issued, run: live?.id ?? null, attached: live?.attached ?? false });
 
-  const report = (what: string, command: string, args: Record<string, unknown> = {}) =>
-    run(what, () => invoke<ReportView>(command, { task, ...args }), (r) => describeReport(what, r));
+  /** Ask something of the session of run `of`: the request names it, and is refused for another. */
+  const report = (what: string, command: string, of: number, args: Record<string, unknown> = {}) =>
+    run(what, () => invoke<ReportView>(command, { task, run: of, ...args }), (r) => describeReport(what, r));
 
   const hold = (on: boolean) =>
     run(on ? "Hold" : "Take the hold off", () => invoke<null>("native_task_hold", { task, on }), () => describeHold(on));
@@ -189,10 +231,11 @@ export function TaskPage() {
     if (closed !== undefined) hideTerminal();
   };
 
-  const remove = async (discard: string | null) => {
-    const said = await report(discard === null ? "Remove" : "Remove, and throw the work away", "native_task_remove", { discard });
+  const remove = async (of: number, discard: string | null) => {
+    const said = await report(discard === null ? "Remove" : "Remove, and throw the work away", "native_task_remove", of, { discard });
     const word = said && said.code === "refused_by_claude" ? discardWord(said.text) : null;
-    setRefusal(said && word ? { run: said.run, word, said: said.text } : null);
+    // The word is Claude Code's about the session that was asked about, and offered for that one only.
+    setRefusal(said && word ? { run: of, word, said: said.text } : null);
   };
 
   const confirmed = () => {
@@ -201,29 +244,41 @@ export function TaskPage() {
     if (!what) return;
     switch (what.kind) {
       case "deliver_now":
-        return void report("Deliver now", "native_task_deliver_now");
+        return void report("Deliver now", "native_task_deliver_now", what.run);
       case "stop":
-        return void report("Stop", "native_task_stop");
+        return void report("Stop", "native_task_stop", what.run);
       case "give_up":
       case "give_up_under_way":
-        return void report("Give it up", "native_task_release");
+        return void report("Give it up", "native_task_release", what.run);
       case "remove":
-        return void remove(null);
+        return void remove(what.run, null);
       case "discard":
-        return void remove(what.word);
+        return void remove(what.run, what.word);
       case "drop":
         return void run("Drop the message", () => invoke<boolean>("native_follow_up_cancel", { tag: what.message.tag }), describeCancel);
       case "send_again":
-        return void run("Send again", () => invoke<SentAgainView>("native_follow_up_send_again", { tag: what.message.tag }), describeSentAgain)
-          .then((again) => {
-            // The run it was for is over: its text is handed back, for a new message.
-            if (again?.outcome === "run_over") setText(again.text);
-          });
+        return void run(
+          "Send again",
+          () => invoke<SentAgainView>("native_follow_up_send_again", { tag: what.message.tag }),
+          (again) => describeSentAgain(again, canMessage),
+        ).then((again) => {
+          // The run it was for is over: its text is handed back, for a new message, when there
+          // is a session to write one to.
+          if (again?.outcome === "run_over" && canMessage) addToBox(again.text);
+        });
     }
   };
 
+  // A text for the box is added to what is being written there, never put in its place.
+  const addToBox = (more: string) => setText((now) => (now.trim() === "" ? more : `${now}\n\n${more}`));
+
   const send = async () => {
-    const sent = await run("Message", () => invoke<FollowUpView>("native_task_follow_up", { task, text }), describeFollowUp);
+    // Written for the session that is shown: the backend saves it for no other.
+    const sent = await run(
+      "Message",
+      () => invoke<FollowUpView>("native_task_follow_up", { task, run: live?.id ?? null, text }),
+      describeFollowUp,
+    );
     if (sent !== undefined) setText("");
   };
 
@@ -231,6 +286,8 @@ export function TaskPage() {
   const itsProject = detail?.project ?? project;
   const back = `/projects/${encodeURIComponent(itsProject)}`;
   const actions = row ? actionsFor(row) : [];
+  // Whether the task has a session a message can be written to: there is a box only then.
+  const canMessage = actions.includes("message");
   const unsettled = row ? unsettledNotes(row) : null;
   const busy = action.busy !== null;
   const closing = action.busy === "Close the terminal";
@@ -375,7 +432,7 @@ export function TaskPage() {
                 <NoteLines notes={[...messageNotes(row), ...unsettled.notes]} className="mt-1" />
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {actions.includes("deliver_now") && (
-                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "deliver_now" })}>
+                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "deliver_now", run: live.id })}>
                       Deliver now
                     </Button>
                   )}
@@ -385,22 +442,22 @@ export function TaskPage() {
                     </Button>
                   )}
                   {actions.includes("stop") && (
-                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "stop" })}>
+                    <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "stop", run: live.id })}>
                       Stop
                     </Button>
                   )}
                   {actions.includes("remove") && (
-                    <Button size="sm" tone="error" disabled={busy} onClick={() => setAsking({ kind: "remove" })}>
+                    <Button size="sm" tone="error" disabled={busy} onClick={() => setAsking({ kind: "remove", run: live.id })}>
                       Remove its session…
                     </Button>
                   )}
                   {actions.includes("give_up") && (
-                    <Button size="sm" disabled={busy} onClick={() => setAsking({ kind: "give_up" })}>
+                    <Button size="sm" disabled={busy} onClick={() => setAsking({ kind: "give_up", run: live.id })}>
                       Give it up
                     </Button>
                   )}
                   {!actions.includes("give_up") && unsettled.underWay && (
-                    <Button variant="link" className="font-code-sm text-code-sm" disabled={busy} onClick={() => setAsking({ kind: "give_up_under_way" })}>
+                    <Button variant="link" className="font-code-sm text-code-sm" disabled={busy} onClick={() => setAsking({ kind: "give_up_under_way", run: live.id })}>
                       It never ends? Give it up
                     </Button>
                   )}
@@ -476,7 +533,15 @@ export function TaskPage() {
             <h3 className="mb-2 font-headline-md text-headline-md">Messages</h3>
             {actions.includes("message") ? (
               <div>
-                <Textarea aria-label="A message for the session" rows={3} value={text} onChange={(e) => setText(e.target.value)} />
+                {/* Locked while its message is on its way: what is typed meanwhile was not sent, and
+                    would be wiped with the box when the answer comes. */}
+                <Textarea
+                  aria-label="A message for the session"
+                  rows={3}
+                  value={text}
+                  disabled={action.busy === "Message"}
+                  onChange={(e) => setText(e.target.value)}
+                />
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   <Button size="sm" variant="primary" disabled={busy || text.trim() === ""} onClick={() => void send()}>
                     Send
@@ -494,9 +559,10 @@ export function TaskPage() {
                 key={one.run.id}
                 run={one}
                 isLive={one.run.id === live?.id}
+                canReuse={canMessage}
                 busy={busy}
                 onAsk={setAsking}
-                onReuse={setText}
+                onReuse={addToBox}
               />
             ))}
           </section>
@@ -588,12 +654,15 @@ const ASKING: Record<Asking["kind"], { title: string; words: string; confirm: st
 function RunMessages({
   run,
   isLive,
+  canReuse,
   busy,
   onAsk,
   onReuse,
 }: {
   run: RunDetail;
   isLive: boolean;
+  /** Whether there is a message box a text could be put into. */
+  canReuse: boolean;
   busy: boolean;
   onAsk: (asking: Asking) => void;
   onReuse: (text: string) => void;
@@ -626,14 +695,14 @@ function RunMessages({
                 </span>
               </div>
               <p className="mt-1 whitespace-pre-wrap break-words font-body-md text-body-md text-on-surface">{message.text}</p>
-              {(words.sendAgain || words.drop || words.reuse) && (
+              {(words.sendAgain || words.drop || (words.reuse && canReuse)) && (
                 <div className="mt-1 flex flex-wrap items-center gap-2">
                   {words.sendAgain && (
                     <Button size="sm" disabled={busy} onClick={() => onAsk({ kind: "send_again", message })}>
                       Send again…
                     </Button>
                   )}
-                  {words.reuse && (
+                  {words.reuse && canReuse && (
                     <Button size="sm" onClick={() => onReuse(message.text)}>
                       Use its text for a new message
                     </Button>

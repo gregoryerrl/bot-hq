@@ -311,6 +311,9 @@ describe("TerminalPane", () => {
     );
     // It no longer listens for the terminal's output, and what still arrives is not written.
     expect(unlistened).toHaveBeenCalledTimes(1);
+    // Nor does it take input any more: a pane that cannot be read is not typed into blind.
+    (termInstance.onData.mock.calls[0][0] as (d: string) => void)("typed blind");
+    expect(commands("terminal_input")).toEqual([]);
     output(13, "more");
     expect(written()).toEqual(["history"]);
     expect(commands("terminal_snapshot")).toHaveLength(1);

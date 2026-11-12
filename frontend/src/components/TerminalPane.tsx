@@ -204,6 +204,9 @@ export function TerminalPane({
       ready = false;
       queue = [];
       stopListening();
+      // Nor is it typed into any more: a terminal that cannot be read is not written to blind.
+      key = null;
+      keyRef.current = null;
       term.writeln(line);
     };
 

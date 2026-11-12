@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
@@ -63,7 +63,17 @@ type RowAction = Exclude<TaskAction, "remove">;
 
 const taskPath = (project: string, task: number) => `/projects/${encodeURIComponent(project)}/tasks/${task}`;
 
+/**
+ * The planner of the project its address names. Keyed by the project: the
+ * router keeps one page for this route, and an asking, a draft or an answer
+ * of one project must not show, or act, under another (see `TaskPage`).
+ */
 export function ProjectPlanner() {
+  const { project = "" } = useParams<{ project: string }>();
+  return <ProjectPlannerOf key={project} />;
+}
+
+function ProjectPlannerOf() {
   const { project = "" } = useParams<{ project: string }>();
   const navigate = useNavigate();
   const { ready, notice } = usePlannerHealth();
@@ -73,8 +83,9 @@ export function ProjectPlanner() {
   const [messaging, setMessaging] = useState<TaskView | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
 
+  // What is asked about a session names its run: the one the row showed when it was asked.
   const report = (what: string, command: string, task: TaskView) =>
-    action.run(what, () => invoke<ReportView>(command, { task: task.id }), (r) => describeReport(what, r));
+    action.run(what, () => invoke<ReportView>(command, { task: task.id, run: task.run?.id ?? null }), (r) => describeReport(what, r));
 
   const act = (task: TaskView, what: RowAction) => {
     switch (what) {
@@ -117,6 +128,24 @@ export function ProjectPlanner() {
 
   const look = () =>
     action.run("Look at the task files", () => invoke<LookView>("native_project_look", { project }), describeLook);
+
+  // An asking is about the session its row showed. When the task's session is another one by
+  // then, the asking is taken back, and said.
+  const { show } = action;
+  const tasksNow = board.data?.tasks;
+  useEffect(() => {
+    if (!asking || !tasksNow) return;
+    const now = tasksNow.find((one) => one.id === asking.task.id);
+    if ((now?.run?.id ?? null) !== (asking.task.run?.id ?? null)) {
+      setAsking(null);
+      show({
+        tone: "neutral",
+        headline: "Nothing was asked",
+        code: null,
+        lines: ["The task's session is another one than the one you were asked about. Look at it as it is now."],
+      });
+    }
+  }, [asking, tasksNow, show]);
 
   const groups = tasksByStatus(board.data?.tasks ?? []);
 
@@ -177,7 +206,7 @@ export function ProjectPlanner() {
         </div>
       )}
 
-      {board.data && <GitRule key={board.data.project.git_rule ?? ""} project={project} rule={board.data.project.git_rule} action={action} />}
+      {board.data && <GitRule project={project} rule={board.data.project.git_rule} action={action} />}
 
       {board.data && groups.length === 0 && (
         <p className="font-body-md text-body-md text-muted">
@@ -335,8 +364,17 @@ type Action = ReturnType<typeof usePlannerAction>;
 
 /** What the project's tasks are told about git: nothing, when it is blank. */
 function GitRule({ project, rule, action }: { project: string; rule: string | null; action: Action }) {
-  const [draft, setDraft] = useState(rule ?? "");
-  const changed = draft !== (rule ?? "");
+  // The box follows the saved rule for as long as nothing is being written in it. Once
+  // something is, a change of the saved rule (a save from elsewhere, this save's own answer)
+  // leaves the draft alone: what was typed and not saved is never wiped.
+  const saved = rule ?? "";
+  const [draft, setDraft] = useState(saved);
+  const [base, setBase] = useState(saved);
+  if (saved !== base) {
+    setBase(saved);
+    if (draft === base) setDraft(saved);
+  }
+  const changed = draft !== saved;
   const save = () =>
     action.run(
       "Save the rule for git",
@@ -358,6 +396,7 @@ function GitRule({ project, rule, action }: { project: string; rule: string | nu
         className="mt-2"
         rows={3}
         value={draft}
+        disabled={action.busy !== null}
         onChange={(e) => setDraft(e.target.value)}
       />
       <div className="mt-2 flex items-center gap-2">
@@ -374,6 +413,8 @@ function NewTask({ project, action, onClose }: { project: string; action: Action
   const [title, setTitle] = useState("");
   const [source, setSource] = useState("");
   const [brief, setBrief] = useState("");
+  // What is typed while the answer is on its way was not sent, and would go with the dialog.
+  const locked = action.busy !== null;
   const create = async () => {
     const made = await action.run(
       "New task",
@@ -403,15 +444,15 @@ function NewTask({ project, action, onClose }: { project: string; action: Action
         {action.outcome && <OutcomeStrip outcome={action.outcome} onDismiss={action.dismiss} />}
         <label className="block font-code-sm text-code-sm text-on-surface-variant">
           Title
-          <Input className="mt-1" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
+          <Input className="mt-1" value={title} disabled={locked} onChange={(e) => setTitle(e.target.value)} autoFocus />
         </label>
         <label className="block font-code-sm text-code-sm text-on-surface-variant">
           Where it comes from (a link, an issue: optional)
-          <Input className="mt-1" value={source} onChange={(e) => setSource(e.target.value)} />
+          <Input className="mt-1" value={source} disabled={locked} onChange={(e) => setSource(e.target.value)} />
         </label>
         <label className="block font-code-sm text-code-sm text-on-surface-variant">
           Brief: what its session is started with
-          <Textarea className="mt-1" rows={10} value={brief} onChange={(e) => setBrief(e.target.value)} />
+          <Textarea className="mt-1" rows={10} value={brief} disabled={locked} onChange={(e) => setBrief(e.target.value)} />
         </label>
         <p className="font-code-sm text-code-sm text-muted">
           It is made as an idea: a file under tasks/ in the project's library. It can be started once it is agreed and
@@ -427,7 +468,7 @@ function MessageDialog({ task, action, onClose }: { task: TaskView; action: Acti
   const send = async () => {
     const sent = await action.run(
       "Message",
-      () => invoke<FollowUpView>("native_task_follow_up", { task: task.id, text }),
+      () => invoke<FollowUpView>("native_task_follow_up", { task: task.id, run: task.run?.id ?? null, text }),
       describeFollowUp,
     );
     if (sent !== undefined) onClose();
@@ -451,7 +492,14 @@ function MessageDialog({ task, action, onClose }: { task: TaskView; action: Acti
     >
       <div className="space-y-3">
         {action.outcome && <OutcomeStrip outcome={action.outcome} onDismiss={action.dismiss} />}
-        <Textarea aria-label="The message" rows={6} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
+        <Textarea
+          aria-label="The message"
+          rows={6}
+          value={text}
+          disabled={action.busy !== null}
+          onChange={(e) => setText(e.target.value)}
+          autoFocus
+        />
         <p className="font-code-sm text-code-sm text-muted">
           It is saved first. A session that is asleep is woken with it; one that is working gets it when its turn ends.
         </p>
