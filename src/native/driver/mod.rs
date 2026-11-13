@@ -8,8 +8,8 @@
 //! its fixed instructions ([`prompts`]), what it is told of bot-hq's
 //! records with a message ([`memory`]), and who keeps the projects'
 //! Drivers, hands the user's messages over and ends every conversation
-//! with the area ([`keep`]). No command of the window hands a message in
-//! yet: the Driver's screen follows.
+//! with the area ([`keep`]). The window's commands for a Driver are
+//! outside the area (`tauri_cmd/native_driver.rs`); its screen follows.
 
 pub mod host;
 pub mod keep;

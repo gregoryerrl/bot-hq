@@ -1,11 +1,12 @@
 //! The Driver's tools, what it is told of bot-hq's records (the digest and
-//! its summary file), and a conversation with it, against the parts the app
-//! runs them with: a real bridge, storage and library folder (a git
-//! repository, as the user's is), the native area behind its owner, its
-//! runner, its database and the keepers of its Drivers. Only Claude Code
-//! and Codex are stand-ins. The tools' own tests cover what they cut and
-//! keep; these cover what only the whole chain shows: what a tool reads and
-//! changes, whose it is, and what it refuses.
+//! its summary file), a conversation with it, and the window's commands for
+//! it, against the parts the app runs them with: a real bridge, storage and
+//! library folder (a git repository, as the user's is), the native area
+//! behind its owner, its runner, its database and the keepers of its
+//! Drivers. Only Claude Code and Codex are stand-ins, and the window's
+//! commands are called below Tauri's own layer. The tools' own tests cover
+//! what they cut and keep; these cover what only the whole chain shows:
+//! what a tool reads and changes, whose it is, and what it refuses.
 
 #![cfg(unix)]
 
@@ -23,7 +24,7 @@ use bot_hq::native::area::{Config, DriverSetup, Native, NativeHandle};
 use bot_hq::native::checkout::Checkouts;
 use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
 use bot_hq::native::db::NativeDb;
-use bot_hq::native::driver::host::{End, Exit, Limits, Process, ToolAnswer, ToolCall, Tools, UnderIt, Wires};
+use bot_hq::native::driver::host::{End, Exit, LastWords, Limits, Process, ToolAnswer, ToolCall, Tools, UnderIt, Wires};
 use bot_hq::native::driver::keep::{self, Delivery};
 use bot_hq::native::driver::memory::{self, Digest, Noted, Speaker};
 use bot_hq::native::driver::prompts;
@@ -35,6 +36,9 @@ use bot_hq::native::{view, watch};
 use bot_hq::policy::ViolationsLog;
 use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
+use bot_hq::tauri_cmd::native_driver;
+use bot_hq::tauri_cmd::AppError;
+use bot_hq::tauri_events::NativeDriverChanged;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
@@ -153,10 +157,12 @@ impl Codex {
     }
 }
 
-/// The stand-in for Codex's process: it ends when it is told to.
+/// The stand-in for Codex's process: it ends when it is told to, and has
+/// then written `last_words` to its error output, if any.
 struct Stand {
     ended: tokio::sync::watch::Sender<bool>,
     kills: Arc<AtomicUsize>,
+    last_words: Option<String>,
 }
 
 impl Process for Stand {
@@ -167,9 +173,10 @@ impl Process for Stand {
 
     fn ended(&mut self) -> BoxFuture<'_, End> {
         let mut ended = self.ended.subscribe();
+        let last_words = self.last_words.clone().map(LastWords);
         Box::pin(async move {
             match ended.wait_for(|ended| *ended).await {
-                Ok(_) => End::Seen(Exit { how: "it was ended from outside (signal 9)".to_string(), last_words: None, under_it: UnderIt::ToldToEnd { many: 0, still_there: 0 } }),
+                Ok(_) => End::Seen(Exit { how: "it was ended from outside (signal 9)".to_string(), last_words, under_it: UnderIt::ToldToEnd { many: 0, still_there: 0 } }),
                 Err(_) => End::Unseen("the stand-in is gone".to_string()),
             }
         })
@@ -308,11 +315,16 @@ impl World {
     /// Make a stand-in for Codex ready for the next start: what the test holds of it, and
     /// how often its process was told to end.
     fn codex(&self) -> (Codex, Arc<AtomicUsize>) {
+        self.codex_that_ends_saying(None)
+    }
+
+    /// The same, for a process that has written `last_words` to its error output when it ends.
+    fn codex_that_ends_saying(&self, last_words: Option<&str>) -> (Codex, Arc<AtomicUsize>) {
         use tokio::io::AsyncBufReadExt;
         let (to_codex, codex_hears) = tokio::io::duplex(1 << 16);
         let (codex_says, from_codex) = tokio::io::duplex(1 << 16);
         let kills = Arc::new(AtomicUsize::new(0));
-        let process = Stand { ended: tokio::sync::watch::Sender::new(false), kills: Arc::clone(&kills) };
+        let process = Stand { ended: tokio::sync::watch::Sender::new(false), kills: Arc::clone(&kills), last_words: last_words.map(str::to_string) };
         self.ready.lock().unwrap().push_back(Wires { process: Box::new(process), reader: Box::new(from_codex), writer: Box::new(to_codex) });
         (Codex { says: codex_says, hears: tokio::io::BufReader::new(codex_hears).lines() }, kills)
     }
@@ -1209,11 +1221,8 @@ async fn a_conversation_runs_through_the_apps_own_parts() {
     let w = world().await;
     a_task(&w, "Fix the export button", "Make it download a CSV.").await;
     let (mut codex, kills) = w.codex();
-    let said = {
-        // As a command of the window's: let in, and counted out again once it has its answer.
-        let area = w.handle.admit().unwrap();
-        area.drivers().unwrap().say(PROJECT, "r-1", None, "What is open?").await.expect("the first message")
-    };
+    // As a command of the window's: through the area's owner, which keeps nothing let in.
+    let said = w.handle.drivers().unwrap().say(PROJECT, "r-1", None, "What is open?").await.expect("the first message");
     assert!(!said.already);
 
     codex.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
@@ -1243,7 +1252,7 @@ async fn a_conversation_runs_through_the_apps_own_parts() {
     codex.say(json!({"method": "item/completed", "params": {"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "agentMessage", "id": "item-1", "text": "One task is open.", "phase": "final_answer"}}})).await;
     let mut turns = Vec::new();
     for _ in 0..600 {
-        turns = w.handle.admit().unwrap().drivers().unwrap().history(PROJECT, None).await.unwrap().0;
+        turns = w.handle.drivers().unwrap().history(PROJECT, None).await.unwrap().0;
         if turns.len() == 2 && turns[0].delivery == Some(Delivery::Submitted) {
             break;
         }
@@ -1251,7 +1260,7 @@ async fn a_conversation_runs_through_the_apps_own_parts() {
     }
     let told: Vec<(Speaker, &str, Option<Delivery>)> = turns.iter().map(|turn| (turn.from, turn.text.as_str(), turn.delivery)).collect();
     assert_eq!(told, [(Speaker::User, "What is open?", Some(Delivery::Submitted)), (Speaker::Driver, "One task is open.", None)]);
-    let status = w.handle.admit().unwrap().drivers().unwrap().status(PROJECT);
+    let status = w.handle.drivers().unwrap().status(PROJECT);
     assert!(matches!(&status.standing, keep::Standing::Running(thread) if thread.id == THREAD), "{:?}", status.standing);
     assert_eq!(status.conversation.as_deref(), Some(said.conversation.as_str()));
 
@@ -1302,10 +1311,7 @@ async fn the_apps_closing_word_ends_a_conversation_while_a_tool_call_is_still_in
     let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
     did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
     let (mut codex, kills) = w.codex();
-    let said = {
-        let area = w.handle.admit().unwrap();
-        area.drivers().unwrap().say(PROJECT, "r-1", None, "Start it.").await.expect("the first message")
-    };
+    let said = w.handle.drivers().unwrap().say(PROJECT, "r-1", None, "Start it.").await.expect("the first message");
     codex.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
     assert_eq!(codex.hear().await["method"], "initialized");
     codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
@@ -1346,3 +1352,167 @@ async fn the_apps_closing_word_ends_a_conversation_while_a_tool_call_is_still_in
     assert_eq!(w.list.launched.lock().unwrap().len(), 1);
     let _ = said;
 }
+
+/// What a command of the window's was refused with: the kind, and the words.
+fn conflict<T: std::fmt::Debug>(came: Result<T, AppError>) -> String {
+    match came {
+        Err(AppError::Conflict(said)) => said,
+        other => panic!("not refused as a conflict: {other:?}"),
+    }
+}
+
+fn invalid<T: std::fmt::Debug>(came: Result<T, AppError>) -> String {
+    match came {
+        Err(AppError::Validation(said)) => said,
+        other => panic!("not refused as invalid: {other:?}"),
+    }
+}
+
+/// Codex's first steps for a conversation, up to its thread.
+async fn first_steps(codex: &mut Codex, thread: &str) {
+    codex.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
+    assert_eq!(codex.hear().await["method"], "initialized");
+    codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
+    codex.answer("thread/start", json!({"thread": {"id": thread}, "model": "gpt-6-astra", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}})).await;
+}
+
+/// The Driver's status, once `holds` of it.
+async fn status_once(w: &World, what: &str, holds: impl Fn(&native_driver::DriverStatusView) -> bool) -> native_driver::DriverStatusView {
+    let mut last = None;
+    for _ in 0..600 {
+        let status = native_driver::status(&w.handle, PROJECT).await.expect("the Driver's status");
+        if holds(&status) {
+            return status;
+        }
+        last = Some(status);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the Driver's status never came to this: {what}; last: {last:?}");
+}
+
+/// A conversation with the Driver through the window's own commands, as the
+/// app puts them together. A message carries its own id: sent again it is
+/// the row that is there, and Codex is handed nothing twice. A request of
+/// Codex's is answered only by its row, only once it was said to be shown,
+/// and only with an answer it offers; what became of it is a record
+/// afterwards. A stop and an end do something only for the turn and the
+/// conversation they name. And the window is told of each change.
+#[tokio::test]
+async fn the_windows_commands_carry_a_conversation_with_the_driver() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    let heard: Arc<Mutex<Vec<NativeDriverChanged>>> = Arc::default();
+    native_driver::forward_driver_changes(w.handle.admit().unwrap().driver_changes().expect("the area keeps Drivers"), {
+        let heard = Arc::clone(&heard);
+        move |change| heard.lock().unwrap().push(change)
+    });
+
+    // Before anything was said: no conversation, no request, no record.
+    let nothing = native_driver::status(&w.handle, PROJECT).await.unwrap();
+    assert_eq!((nothing.standing.kind.as_str(), &nothing.conversation, nothing.requests.len(), nothing.records.len(), nothing.message_chars), ("absent", &None, 0, 0, 100_000));
+    assert_eq!(native_driver::history(&w.handle, PROJECT, None).await.unwrap(), native_driver::DriverHistoryView { turns: vec![], more: false });
+    // A word for a conversation where there is none does nothing, and starts nothing.
+    assert!(conflict(native_driver::end(&w.handle, PROJECT, "c-none").await).contains("no conversation"));
+    assert!(conflict(native_driver::interrupt(&w.handle, PROJECT, "c-none", "t1").await).contains("no conversation"));
+    assert_eq!(native_driver::last_words(&w.handle, PROJECT, "c-none").unwrap(), None);
+    assert!(w.started_in.lock().unwrap().is_empty());
+
+    // The first message begins the conversation, and starts Codex in the user's own checkout.
+    let (mut codex, kills) = w.codex_that_ends_saying(Some("codex: a last line on its error output"));
+    let said = native_driver::send(&w.handle, PROJECT, "r-1", None, "What is open?").await.expect("the first message");
+    assert_eq!((said.delivery.as_str(), said.already), ("waiting", false));
+    first_steps(&mut codex, THREAD).await;
+    let asked = codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+    assert_eq!(asked["input"][0]["text"], "What is open?");
+    let running = status_once(&w, "a turn runs", |status| status.turn.is_some()).await;
+    assert_eq!((running.standing.kind.as_str(), running.conversation.as_deref(), running.turn.as_ref().map(|turn| turn.id.as_str())), ("running", Some(said.conversation.as_str()), Some("t1")));
+    let thread = running.standing.thread.expect("the thread, as Codex reported it");
+    assert_eq!((thread.id.as_str(), thread.model.as_deref(), thread.approval_policy.as_deref(), thread.sandbox.as_deref()), (THREAD, Some("gpt-6-astra"), Some("on-request"), Some(r#"{"type":"workspaceWrite"}"#)));
+
+    // The same id with the same message again: the row that is there, and nothing more for Codex.
+    let again = native_driver::send(&w.handle, PROJECT, "r-1", None, "What is open?").await.expect("the same message again");
+    assert_eq!((again.turn, again.conversation.as_str(), again.delivery.as_str(), again.already), (said.turn, said.conversation.as_str(), "submitted", true));
+    // The same id for another message, a message for a conversation that is not there, and one
+    // that is to begin a conversation while one is there: each refused, and nothing saved.
+    assert!(conflict(native_driver::send(&w.handle, PROJECT, "r-1", None, "Something else.").await).contains("on record for another message"));
+    assert!(conflict(native_driver::send(&w.handle, PROJECT, "r-x", Some("c-none"), "Hello?").await).contains("has ended"));
+    assert!(conflict(native_driver::send(&w.handle, PROJECT, "r-y", None, "Hello?").await).contains("a conversation with the Driver is there"));
+    assert!(conflict(native_driver::send(&w.handle, PROJECT, "no id!", None, "Hello?").await).contains("no usable id"));
+
+    // A second message, for the conversation the user is looking at: the next thing Codex hears.
+    let second = native_driver::send(&w.handle, PROJECT, "r-2", Some(&said.conversation), "And then?").await.expect("the second message");
+    assert_eq!((second.conversation.as_str(), second.already), (said.conversation.as_str(), false));
+    let asked = codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+    assert_eq!(asked["input"][0]["text"], "And then?", "Codex was handed something else first: {asked}");
+
+    // Codex asks the user to approve a command.
+    let events_before = heard.lock().unwrap().len();
+    let request = json!({"threadId": THREAD, "turnId": "t1", "itemId": "item_9", "startedAtMs": 1_762_950_000_000u64, "command": "git push origin main", "cwd": "/repo",
+        "reason": "it reaches the remote", "availableDecisions": ["accept", "decline", "cancel"]});
+    codex.say(json!({"id": 41, "method": "item/commandExecution/requestApproval", "params": request})).await;
+    let waits = status_once(&w, "the request waits", |status| status.requests.len() == 1).await;
+    let one = waits.requests[0].clone();
+    assert_eq!((one.method.as_str(), serde_json::from_str::<Value>(&one.body_json).unwrap(), one.shown), ("item/commandExecution/requestApproval", request, false));
+    assert!(waits.records.is_empty(), "a request that waits was given as a record: {:?}", waits.records);
+    assert!(heard.lock().unwrap().len() > events_before, "the window was not told that a request waits");
+
+    // No answer counts before the window has said that the request is before the user.
+    assert!(conflict(native_driver::request_answer(&w.handle, one.row, r#"{"decision":"accept"}"#)).contains("not said to be before you"));
+    native_driver::request_shown(&w.handle, one.row).expect("the request is shown");
+    assert!(status_once(&w, "the request is shown", |status| status.requests.len() == 1 && status.requests[0].shown).await.records.is_empty());
+    // An answer that is no JSON, and one the request does not offer: nothing is sent, and it waits on.
+    assert!(invalid(native_driver::request_answer(&w.handle, one.row, "accept")).contains("not JSON"));
+    assert!(invalid(native_driver::request_answer(&w.handle, one.row, r#"{"decision":"acceptForSession"}"#)).contains("waits on"));
+    // The user's answer: Codex is sent it, under the request's own id, and nothing else.
+    native_driver::request_answer(&w.handle, one.row, r#"{"decision":"accept"}"#).expect("the user's answer");
+    assert_eq!(codex.hear().await, json!({"id": 41, "result": {"decision": "accept"}}));
+    let settled = status_once(&w, "the request is a record", |status| status.requests.is_empty() && status.records.len() == 1 && status.records[0].standing.contains("queued")).await;
+    let record = &settled.records[0];
+    assert_eq!((record.row, record.standing.as_str(), record.answer_json.as_deref(), &record.why), (one.row, "Answered by you; your answer was queued for Codex", Some(r#"{"decision":"accept"}"#), &None));
+    // A record is not a request: a second answer, and a late "shown", do nothing.
+    assert!(conflict(native_driver::request_answer(&w.handle, one.row, r#"{"decision":"decline"}"#)).contains("waits no more"));
+    assert!(conflict(native_driver::request_shown(&w.handle, one.row)).contains("waits no more"));
+
+    // Stop turn: only for the conversation and the turn that are there.
+    assert!(conflict(native_driver::interrupt(&w.handle, PROJECT, "c-none", "t1").await).contains("nothing was interrupted"));
+    assert!(conflict(native_driver::interrupt(&w.handle, PROJECT, &said.conversation, "t-other").await).contains("nothing was interrupted"));
+    native_driver::interrupt(&w.handle, PROJECT, &said.conversation, "t1").await.expect("the stop");
+    let stop = codex.answer("turn/interrupt", json!({})).await;
+    assert_eq!(stop, json!({"threadId": THREAD, "turnId": "t1"}));
+
+    // End conversation: only for the conversation that is there. Its process is told to end.
+    assert_eq!(native_driver::last_words(&w.handle, PROJECT, &said.conversation).unwrap(), None, "a running Driver has no last words");
+    assert!(conflict(native_driver::end(&w.handle, PROJECT, "c-none").await).contains("nothing was ended"));
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    native_driver::end(&w.handle, PROJECT, &said.conversation).await.expect("the end");
+    let ended = status_once(&w, "the conversation has ended", |status| status.standing.kind == "ended").await;
+    assert!(kills.load(Ordering::SeqCst) > 0, "the Driver's Codex was not told to end");
+    assert_eq!((ended.standing.why.as_deref(), ended.standing.exit.as_deref(), ended.standing.under_it.as_deref()), (Some("you ended the conversation"), Some("it was ended from outside (signal 9)"), Some("nothing was found under it")));
+    assert_eq!((ended.conversation.as_deref(), &ended.turn, &ended.standing.thread), (Some(said.conversation.as_str()), &None, &None));
+    // What Codex last wrote to its error output is in no view: only that it is there. It is
+    // given when it is asked for, for the conversation that is named, and for no other.
+    assert!(ended.has_last_words && !serde_json::to_string(&ended).unwrap().contains("a last line"), "{ended:?}");
+    assert_eq!(native_driver::last_words(&w.handle, PROJECT, &said.conversation).unwrap().as_deref(), Some("codex: a last line on its error output"));
+    assert_eq!(native_driver::last_words(&w.handle, PROJECT, "c-none").unwrap(), None);
+    assert_eq!(native_driver::last_words(&w.handle, OTHER, &said.conversation).unwrap(), None);
+
+    // What was said, as the history has it: both messages are the user's, and were submitted.
+    let page = native_driver::history(&w.handle, PROJECT, None).await.unwrap();
+    let told: Vec<(&str, &str, Option<&str>, bool, bool)> = page.turns.iter().map(|turn| (turn.from.as_str(), turn.text.as_str(), turn.delivery.as_deref(), turn.opened, turn.left)).collect();
+    assert_eq!(told, [("user", "What is open?", Some("submitted"), true, false), ("user", "And then?", Some("submitted"), false, false)]);
+    assert!(!page.more && page.turns.iter().all(|turn| turn.conversation.as_deref() == Some(said.conversation.as_str())));
+    assert_eq!(native_driver::history(&w.handle, PROJECT, Some(said.turn)).await.unwrap().turns.len(), 0);
+    // A message for the conversation that has ended is refused, and not saved.
+    assert!(conflict(native_driver::send(&w.handle, PROJECT, "r-3", Some(&said.conversation), "Still there?").await).contains("has ended"));
+    assert_eq!(native_driver::history(&w.handle, PROJECT, None).await.unwrap().turns.len(), 2);
+
+    // Every change the window was told of names this project.
+    let told = heard.lock().unwrap().clone();
+    assert!(!told.is_empty() && told.iter().all(|change| change.project.as_deref() == Some(PROJECT)), "{told:?}");
+    w.end().await;
+    // Once the app has closed, a command is refused in the area's own words.
+    let handle = NativeHandle::new();
+    let closed = native_driver::status(&handle, PROJECT).await.expect_err("an area that is not up answered");
+    assert!(matches!(&closed, AppError::Internal(said) if said.contains("starting")), "{closed:?}");
+}
+

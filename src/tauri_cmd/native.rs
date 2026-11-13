@@ -39,8 +39,10 @@ use crate::native::runner::{Actor, Report, SentAgain, State};
 use crate::native::tasks::{Created, FileRead, Logged, Marked, Synced};
 use crate::native::view::Opened;
 use crate::native::watch::Health;
+use crate::meeting::web::SearchFn;
 use crate::tauri_cmd::error::AppError;
-use crate::tauri_events::NativeChanged;
+use crate::tauri_cmd::native_driver::forward_driver_changes;
+use crate::tauri_events::{NativeChanged, NativeDriverChanged};
 
 /// What an operation did.
 #[derive(Debug, Clone, Serialize, Type, PartialEq, Eq)]
@@ -396,9 +398,19 @@ pub fn forward_standing(mut changes: tokio::sync::watch::Receiver<u64>, emit: im
 /// Start the native area with the app, on the runtime this is called in.
 /// The area's own start runs by itself and is counted by its owner; what
 /// the area says has changed, and each change of where it stands, are
-/// passed on through `emit`. Neither passing on holds the area: each holds
-/// a receiver, and ends with what it listens to.
-pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn(NativeChanged) + Send + Sync + 'static) {
+/// passed on through `emit`, and what changes of the projects' Drivers
+/// through `emit_driver`. No passing on holds the area: each holds a
+/// receiver, and ends with what it listens to.
+///
+/// `search` is the app's own web search, for the Drivers' `web_search`
+/// tool: without it that tool says that it is not to be had.
+pub fn start(
+    native: &Arc<NativeHandle>,
+    core: &Arc<CoreAppState>,
+    search: Option<SearchFn>,
+    emit: impl Fn(NativeChanged) + Send + Sync + 'static,
+    emit_driver: impl Fn(NativeDriverChanged) + Send + Sync + 'static,
+) {
     let emit = Arc::new(emit);
     forward_standing(native.standing_changes(), {
         let emit = Arc::clone(&emit);
@@ -411,10 +423,13 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
     native.begin(move |wanted| async move {
         let exe = std::env::current_exe().map_err(|failed| format!("where the bot-hq program is could not be told: {failed}"))?;
         let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
-        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals, owner, None), wanted.clone()).await?;
+        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals, owner, search), wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
         if wanted.still() {
             forward_changes(area.changes(), move |change| emit(change));
+            if let Some(changes) = area.driver_changes() {
+                forward_driver_changes(changes, emit_driver);
+            }
         }
         Ok(area)
     });

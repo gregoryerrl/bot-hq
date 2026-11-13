@@ -2726,8 +2726,9 @@ hook of its own. Slice 2, the project Driver on Codex, is being built in
 `src/native/driver/` (what becomes of Codex's requests, one start of its
 process, its tools, its fixed instructions, the digest of bot-hq's records
 it is told with a message, and the keepers of the projects' Drivers). A
-keeper starts a project's Driver on the first message for it; no command of
-the window hands a message in yet, so none of it is reached from the app.
+keeper starts a project's Driver on the first message for it. The window's
+commands for a Driver are there (`src/tauri_cmd/native_driver.rs`, below);
+no screen calls them yet, so none of it is reached from the app.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
@@ -2943,6 +2944,31 @@ the window hands a message in yet, so none of it is reached from the app.
   its outcome in one word, and the answer's own words. View logic is pure in
   `frontend/src/lib/nativeTasks.ts`; a status ("In progress") and what the
   session was last seen doing are two things on every screen.
+- **The Driver's commands.** Eight `native_driver_*` commands
+  (`src/tauri_cmd/native_driver.rs`), and the event `native:driver
+  {project}` for "read again" (it carries nothing of what changed). What
+  comes in through them is the user's: a message is saved as the user's,
+  and an answer goes to Codex as the user's answer.
+  - **No command stays let into the area while a keeper is waited for.**
+    Each takes hold of the Drivers through the area's owner
+    (`NativeHandle::drivers`), which counts it out again at once. A word
+    that was handed to a keeper is the keeper's work, and the area's end
+    waits for the keeper.
+  - **A word names what it is for.** A message carries the window's own id
+    for it and the conversation the user was looking at (or none, to begin
+    one); a stop names the conversation and the turn, an end the
+    conversation. The keeper checks each against what is there, and a
+    refusal comes back in its words.
+  - **Requests and records.** `native_driver_status` gives Codex's requests
+    that wait, from the live requests alone, and below them the newest rows
+    as records with what became of each (`Record::standing`: a row that says
+    it waits and that nothing holds is "not on record", never unanswered). A
+    request is answered by its row, only after the window has said that it
+    is before the user, and only with an answer the request allows.
+  - **What Codex last wrote to its error output** is in no view: it is
+    given by `native_driver_last_words`, for the conversation that is named.
+  - The app's own web search is handed in at the start
+    (`tauri_cmd::native::start`), for the Drivers' `web_search` tool.
 - **Not shown by a real run yet.** Every test uses a stand-in for `claude`
   and for the window. The real commands through the real window, the real
   `claude attach` in the pane, a real quit, and the first native start in a

@@ -941,6 +941,133 @@ async nativeTaskViewClose(task: number, view: number) : Promise<Result<boolean, 
 }
 },
 /**
+ * Send the project's Driver a message. It is saved first, as the user's,
+ * and handed to Codex by the project's keeper; the answer says what is on
+ * record of that so far.
+ * 
+ * `request` is the window's own id for this message (letters, digits, `-`
+ * and `_`, at most 64 bytes). The same id with the same text and target
+ * again is the same message: the answer is the row that is there
+ * (`already`), and nothing is handed to Codex a second time, also in a
+ * later run of the app. The same id with another text or target is
+ * refused. The window keeps the id with the text until it has an answer.
+ * 
+ * `conversation` is the conversation the user was looking at, or `null`
+ * when the message is to begin one. A message for a conversation that has
+ * ended is refused and not saved; so is a message that is to begin a
+ * conversation while one is there. The first message of a conversation
+ * starts the project's Driver: its Codex process, under the user's own
+ * Codex home, in the user's own checkout of the project.
+ */
+async nativeDriverSend(project: string, request: string, conversation: string | null, text: string) : Promise<Result<DriverSaidView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_send", { project, request, conversation, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A page of the turns saved for the project's Driver: the newest before
+ * the turn `before` (or the newest of all), oldest first, with whether
+ * there are older ones.
+ */
+async nativeDriverHistory(project: string, before: number | null) : Promise<Result<DriverHistoryView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_history", { project, before }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Where the project's Driver stands, what it did, the requests of Codex's
+ * that wait for the user, and the newest records of those that wait no
+ * more.
+ */
+async nativeDriverStatus(project: string) : Promise<Result<DriverStatusView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_status", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Say that the request `row` is before the user: drawn in the panel of its
+ * project, in a window that is to be seen. Only then does an answer to it
+ * count, and from then on it waits for the user, however long. The window
+ * says this for nothing it has not drawn where the user can see it: a
+ * request nobody was shown within ten seconds of its arrival is refused as
+ * unattended, and a word that comes later than that is refused here.
+ */
+async nativeDriverRequestShown(row: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_request_shown", { row }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user's answer to the request `row`, from their click on it:
+ * `answer_json` is the answer in the shape the request's kind takes
+ * (a decision, a grant of permissions with its scope, or the answers to
+ * its questions). It counts only for a request that waits and was said to
+ * be shown, and only when the request itself allows it; otherwise nothing
+ * is sent and the request waits on. The first answer settles a request.
+ */
+async nativeDriverRequestAnswer(row: number, answerJson: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_request_answer", { row, answerJson }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stop the turn: ask Codex to interrupt `turn` of `conversation`, as the
+ * window showed them. Nothing is done when that is not the turn that runs.
+ * An answer without an error says that Codex was asked; that the turn
+ * ended is said by the turn's own end, in what the Driver did. A command
+ * the Driver's shell had started may run on.
+ */
+async nativeDriverInterrupt(project: string, conversation: string, turn: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_interrupt", { project, conversation, turn }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * End the conversation: `conversation`'s Codex process is told to end,
+ * with what hangs under it. Nothing is done when that is not the
+ * conversation that is there. The next message begins a new conversation.
+ */
+async nativeDriverEnd(project: string, conversation: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_end", { project, conversation }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * What the Codex process of `conversation` last wrote to its error output,
+ * when it has ended and wrote something: `null` otherwise. It is Codex's
+ * own text and can hold anything; it is given to the user who asks for it,
+ * and is kept in memory only.
+ */
+async nativeDriverLastWords(project: string, conversation: string) : Promise<Result<string | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_last_words", { project, conversation }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * How the preference "keep bot-hq running in the menu bar when its window
  * is closed" stands.
  */
@@ -2472,6 +2599,256 @@ export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_t
  * classification per [`parse_diff_lines`].
  */
 export type DiffLine = { kind: string; text: string }
+/**
+ * One thing the Driver did, or that happened to its conversation. Kept in
+ * memory only, for this run of the app.
+ */
+export type DriverActivityView = { seq: number; at: string; 
+/**
+ * `tool`, `command`, `files`, `mcp`, `web_search`, `sub_agent` or `note`.
+ */
+kind: string; 
+/**
+ * Codex's own id of the item, when it is one.
+ */
+item: string | null; 
+/**
+ * Whether it is over: an item that Codex reported as started only is
+ * under way.
+ */
+over: boolean; 
+/**
+ * The newest saved turn there was when this was noted.
+ */
+after_turn: number | null; title: string; detail: string }
+/**
+ * A page of the saved turns, oldest first.
+ */
+export type DriverHistoryView = { turns: DriverTurnView[]; 
+/**
+ * There are older turns than these.
+ */
+more: boolean }
+/**
+ * What is written of a request that waits no more: a record. Nothing is
+ * answered through it.
+ */
+export type DriverRequestRecordView = { row: number; method: string; 
+/**
+ * The request's body as it was written down, as JSON text.
+ */
+body_json: string; 
+/**
+ * What became of it, in words, and only as far as it is written. That
+ * an answer was queued for Codex is not that Codex acted on it.
+ */
+standing: string; 
+/**
+ * What is kept of the user's answer, as JSON text: for a request the
+ * user answered, and for no other.
+ */
+answer_json: string | null; 
+/**
+ * Why it has no answer of the user's, as that was written down.
+ */
+why: string | null; at: string; answered_at: string | null }
+/**
+ * A request of Codex's that waits for the user: an approval, a grant or a
+ * question. It is answered by its row ([`native_driver_request_answer`]),
+ * and only once the window has said that it is before the user
+ * ([`native_driver_request_shown`]).
+ */
+export type DriverRequestView = { row: number; 
+/**
+ * Codex's own name of the request's kind.
+ */
+method: string; 
+/**
+ * The request's own body, exactly as Codex sent it, as JSON text.
+ */
+body_json: string; 
+/**
+ * The window has said that it is before the user.
+ */
+shown: boolean }
+/**
+ * A turn that Codex says is running.
+ */
+export type DriverRunningTurnView = { id: string; 
+/**
+ * When bot-hq learnt of it.
+ */
+since: string }
+/**
+ * A message that was taken in.
+ */
+export type DriverSaidView = { 
+/**
+ * Its row among the saved turns.
+ */
+turn: number; 
+/**
+ * The conversation it is for: the one that was named, or the one it began.
+ */
+conversation: string; 
+/**
+ * What is on record of handing it to Codex: `waiting`, `handing`,
+ * `submitted`, `not_sent` or `unknown`.
+ */
+delivery: string; 
+/**
+ * Its id was on record already. This is the row that was there, and
+ * nothing was handed over for it now.
+ */
+already: boolean }
+/**
+ * Where the project's Driver stands.
+ */
+export type DriverStandingView = { 
+/**
+ * `absent` (no conversation in this run of the app), `starting`,
+ * `running`, `ending`, `ended`, `not_started` (the last conversation
+ * could not be begun; no process of it is there) or `lost` (nothing
+ * saw its process end; the project's Driver takes no message until the
+ * app is started again).
+ */
+kind: string; 
+/**
+ * Why it is ending, ended, was not started or is lost.
+ */
+why: string | null; 
+/**
+ * What its end waits for, when that takes long.
+ */
+held_up: string | null; 
+/**
+ * How its process ended, once that was seen.
+ */
+exit: string | null; 
+/**
+ * What became of what hung under the process, once its end was seen.
+ */
+under_it: string | null; 
+/**
+ * The thread, while it runs.
+ */
+thread: DriverThreadView | null }
+/**
+ * A project's Driver, for its panel.
+ */
+export type DriverStatusView = { 
+/**
+ * The conversation that is there, or else the last one of this run of
+ * the app. A message, a stop and an end name it.
+ */
+conversation: string | null; standing: DriverStandingView; turn: DriverRunningTurnView | null; 
+/**
+ * The user's messages that are saved and not yet handed over.
+ */
+waiting: number; 
+/**
+ * The number each of the digest's records carries. It begins at 1 with
+ * a conversation and rises when Codex reports that it replaced the
+ * conversation's context.
+ */
+generation: number; 
+/**
+ * How many of the host's tasks broke off.
+ */
+broken_work: number; 
+/**
+ * What the Driver's keeper could not write down, or do.
+ */
+trouble: DriverTroubleView | null; 
+/**
+ * What of Codex's requests could not be written down.
+ */
+requests_trouble: DriverTroubleView | null; 
+/**
+ * What the Driver did, oldest first.
+ */
+activity: DriverActivityView[]; 
+/**
+ * How many older entries were let go of.
+ */
+activity_dropped: number; 
+/**
+ * How many of Codex's notifications named another thread than the
+ * conversation's: they are not the conversation.
+ */
+other_threads: number; 
+/**
+ * Whether what Codex last wrote to its error output is there to be
+ * asked for. The words themselves are in no view.
+ */
+has_last_words: boolean; 
+/**
+ * Codex's requests that wait for the user, oldest first.
+ */
+requests: DriverRequestView[]; 
+/**
+ * The newest requests that wait no more, newest first.
+ */
+records: DriverRequestRecordView[]; 
+/**
+ * Why no records are given, when they could not be read.
+ */
+records_problem: string | null; 
+/**
+ * The most characters one message has.
+ */
+message_chars: number }
+/**
+ * What Codex reported of the conversation's thread when it began. These
+ * are the user's own Codex settings: bot-hq set none of them. Each is as
+ * Codex gave it, a text as it is and anything else as JSON; `null` for
+ * what it did not report.
+ */
+export type DriverThreadView = { id: string; model: string | null; model_provider: string | null; approval_policy: string | null; approvals_reviewer: string | null; sandbox: string | null; cwd: string | null; reasoning_effort: string | null }
+/**
+ * What could not be written down, or done: how often since the app
+ * started, and the last of it.
+ */
+export type DriverTroubleView = { count: number; last: string; at: string }
+/**
+ * One saved turn of a conversation with the Driver.
+ */
+export type DriverTurnView = { id: number; at: string; 
+/**
+ * `user`, `driver`, `automated`, or `unknown` for a label this build
+ * does not know. Only `user` is something the user said.
+ */
+from: string; 
+/**
+ * `chat`, `voice`, `telegram`, `automated` or `unknown`.
+ */
+over: string; text: string; 
+/**
+ * The text is longer than a page shows.
+ */
+cut: boolean; conversation: string | null; 
+/**
+ * It began its conversation.
+ */
+opened: boolean; turn_id: string | null; 
+/**
+ * Codex's mark of the kind of a message of the Driver's: `commentary`,
+ * `partial_answer`, `final_answer`. `null`: no mark.
+ */
+phase: string | null; 
+/**
+ * For a message of the user's, what became of handing it to Codex:
+ * `waiting`, `handing`, `submitted`, `not_sent` or `unknown`.
+ * `submitted` says that Codex took the request for a turn, not that
+ * the Driver read the message.
+ */
+delivery: string | null; delivery_note: string | null; 
+/**
+ * It says `waiting` or `handing`, and nothing in this run of the app
+ * holds it: an earlier run left it so. A `waiting` one waits for
+ * nobody any more; of a `handing` one it is not known what became.
+ */
+left: boolean }
 export type EffortPair = { effort: string; ultracode: boolean }
 export type EffortStatus = { available: boolean; reason: string | null; current: EffortPair | null; ultracode_available: boolean }
 /**

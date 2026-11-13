@@ -379,9 +379,32 @@ impl Native {
     }
 
     /// The keepers of the projects' Drivers. An `Err` says that this area
-    /// keeps none.
-    pub fn drivers(&self) -> anyhow::Result<&Arc<Drivers>> {
+    /// keeps none. Only for the area itself: whoever is outside it asks the
+    /// area's owner ([`Handle::drivers`]), and so never stays let in while
+    /// a keeper is waited for.
+    pub(in crate::native) fn drivers(&self) -> anyhow::Result<&Arc<Drivers>> {
         self.drivers.as_ref().ok_or_else(|| anyhow::anyhow!("the projects' Drivers are not set up in this run of bot-hq"))
+    }
+
+    /// What changes of the projects' Drivers, as it changes: of a Driver
+    /// itself, and of the requests Codex puts to it. `None`: this area
+    /// keeps no Drivers.
+    pub fn driver_changes(&self) -> Option<(broadcast::Receiver<keep::Changed>, broadcast::Receiver<crate::native::driver::requests::Changed>)> {
+        self.drivers.as_ref().map(|drivers| (drivers.changes(), drivers.requests().changes()))
+    }
+}
+
+impl Handle<Native> {
+    /// The projects' Drivers, for one word of the window's. Whoever asks is
+    /// let in to take hold of them, and is counted out again before this
+    /// returns: nothing stays let in while a keeper is waited for. A word
+    /// that was handed to a keeper is the keeper's own work from then on,
+    /// and the area's end waits for the keeper ([`Drivers::end`]), not for
+    /// whoever asked. A word that comes after the door has shut is refused
+    /// there, in the Drivers' own words.
+    pub fn drivers(&self) -> anyhow::Result<Arc<Drivers>> {
+        let area = self.admit().map_err(|not_now| anyhow::anyhow!("{not_now}"))?;
+        Ok(Arc::clone(area.drivers()?))
     }
 }
 
@@ -1011,6 +1034,61 @@ mod tests {
         assert_eq!(saved, [("user".to_string(), "Hello.".to_string(), Some("submitted".to_string())), ("driver".to_string(), "Done.".to_string(), None)]);
         assert_eq!(said.turn, 1);
         again.close().await;
+    }
+
+    /// What the window takes hold of to ask a project's Driver keeps nothing
+    /// let in. A word that waits for its keeper is the keeper's to answer:
+    /// the app's closing goes on to the area's own end, which waits for that
+    /// keeper and names it. (Whoever stayed let in while it waited would
+    /// hold the whole ending at its first step, as a command still under
+    /// way: the first half shows that.) The word itself is answered once
+    /// the keeper's write is through, and then the area ends whole, late.
+    #[tokio::test]
+    async fn a_word_for_a_driver_that_waits_for_its_keeper_keeps_nothing_let_in() {
+        use crate::native::driver::keep::stand_in::TestWorld;
+        use crate::native::handle::{Ended, Standing};
+
+        /// How the app's closing goes while a message's saving is held:
+        /// with whoever sent the message staying let in, or not. With what
+        /// the message was answered, and what the late end came to.
+        async fn closing(stays_in: bool) -> (Ended, Result<keep::Said, keep::Refused>, Option<Ended>) {
+            let w = World::new();
+            let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
+            let config = Config { driver: Some(DriverSetup { world: Arc::new(TestWorld::default()), limits }), ..w.config() };
+            let handle = NativeHandle::new();
+            handle.begin(move |wanted| Native::bring_up(config, wanted));
+            eventually("the area is up", || handle.standing() == Standing::Ready).await;
+            {
+                let area = handle.admit().expect("the area is up");
+                sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'then')").execute(area.db.pool()).await.unwrap();
+            }
+            let drivers = handle.drivers().expect("the Drivers");
+            let gate = drivers.hold_writes();
+            let saying = {
+                let (handle, drivers) = (Arc::clone(&handle), Arc::clone(&drivers));
+                tokio::spawn(async move {
+                    let _let_in = stays_in.then(|| handle.admit().expect("the area is up"));
+                    drivers.say("pilot", "r-1", None, "Hello.").await
+                })
+            };
+            // The keeper has the word, and its first write waits at the test's gate.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!saying.is_finished(), "the message did not wait for its keeper");
+            let word = handle.shut_down(Duration::from_millis(300)).await.expect("the ending said nothing");
+            gate.add_permits(1_000);
+            let said = tokio::time::timeout(Duration::from_secs(2), saying).await.expect("the message was never answered").unwrap();
+            eventually("the late end", || handle.late_end().is_some()).await;
+            (word, said, handle.late_end())
+        }
+
+        let (stayed_in, _, _) = closing(true).await;
+        assert!(matches!(&stayed_in, Ended::Incomplete(why) if why.contains("a command")), "{stayed_in:?}");
+
+        let (word, said, late) = closing(false).await;
+        assert!(matches!(&word, Ended::Incomplete(why) if !why.contains("a command") && why.contains("the Driver of `pilot` had not ended")), "{word:?}");
+        // The keeper was told to close while the message's saving had not begun: it was not saved.
+        assert!(matches!(&said, Err(refused) if refused.0.contains("closing") && refused.0.contains("not saved")), "{said:?}");
+        assert_eq!(late, Some(Ended::Clean(vec![])));
     }
 
     /// An area that was started without Drivers says so to whoever asks for

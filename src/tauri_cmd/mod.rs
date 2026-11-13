@@ -10,6 +10,7 @@
 //! - [`roles`] — Roles tab: role templates + their default model (rc3 D8)
 //! - [`models`] — saved-model registry + default-model app setting
 //! - [`native`] — native tasks: a project's tasks, their sessions and views (the planner)
+//! - [`native_driver`] — a project's Driver: a message for it, what was said, Codex's requests to the user
 //! - [`cl`] — Context Library index + folder search, audit, rescan
 //! - [`claude_config`] — Claude Config surface (global + per-role overrides)
 //! - [`tray`] — the pending tray: questions, approvals, resolve, staged responses
@@ -41,6 +42,7 @@ pub mod menu_bar;
 pub mod messages;
 pub mod models;
 pub mod native;
+pub mod native_driver;
 pub mod notifications;
 pub mod participant_changes;
 pub mod plugin_api;
