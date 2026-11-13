@@ -120,6 +120,8 @@ const ACTIVITY_BYTES: usize = 256 * 1024;
 /// patch Codex reported for each. More than of any other entry: whoever is
 /// asked to approve a change reads it there.
 const PATCH_BYTES: usize = 12 * 1024;
+/// What a change that was cut ends with.
+const PATCH_CUT: &str = "(the rest of what Codex reported of this change is not kept here: it is longer than bot-hq keeps of one change)";
 /// How much of a reason that came from outside (Codex's own words, a
 /// failure's text) is kept.
 const WHY_BYTES: usize = 600;
@@ -422,6 +424,39 @@ pub struct TurnRow {
 /// handed over, no keeper holds its row, and its saving is not under way.
 fn left_by_all(delivery: Option<Delivery>, held: bool, being_saved: bool) -> bool {
     matches!(delivery, Some(Delivery::Waiting | Delivery::Handing)) && !held && !being_saved
+}
+
+/// A saved turn as the history reads it: id, channel, role, text, when,
+/// conversation, opened, turn, phase, delivery, its note, and the id of the
+/// user's message it is.
+type SavedTurn = (i64, String, String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// A page's rows (newest first, as they were read) as turns, oldest first:
+/// each with whether nobody holds it, from the rows a keeper holds (`held`)
+/// and the messages whose saving is under way (`saving`).
+fn page_of(rows: Vec<SavedTurn>, held: &HashMap<i64, String>, saving: &HashSet<String>) -> Vec<TurnRow> {
+    rows.into_iter()
+        .rev()
+        .map(|(id, channel, role, text, at, conversation, opened, turn_id, phase, delivery, delivery_note, request)| {
+            let delivery = delivery.as_deref().map(Delivery::read);
+            let cut = text.chars().count() > SHOWN_CHARS;
+            TurnRow {
+                id,
+                at,
+                from: Speaker::read(&role),
+                over: Channel::read(&channel),
+                text: if cut { text.chars().take(SHOWN_CHARS).collect() } else { text },
+                cut,
+                conversation,
+                opened: opened != 0,
+                turn_id,
+                phase,
+                left: left_by_all(delivery, held.contains_key(&id), request.as_ref().is_some_and(|request| saving.contains(request))),
+                delivery,
+                delivery_note,
+            }
+        })
+        .collect()
 }
 
 /// How a keeper's life ended.
@@ -811,7 +846,6 @@ fn activity_of(item: &Value) -> Option<(&'static str, String, String)> {
 /// a cut says that it is one. A file for which Codex gave no patch says so.
 /// Nothing is read from the folder: what is not reported is not shown.
 fn file_change(item: &Value, status: &str) -> (&'static str, String, String) {
-    const CUT: &str = "(the rest of what Codex reported of this change is not kept here: it is longer than bot-hq keeps of one change)";
     let Some(changes) = item.get("changes").and_then(Value::as_array) else {
         return ("files", "a change to files".to_string(), format!("status: {status}\n(what Codex reported of its files could not be read)"));
     };
@@ -827,13 +861,13 @@ fn file_change(item: &Value, status: &str) -> (&'static str, String, String) {
     let detail = match safe.len() <= PATCH_BYTES {
         true => safe,
         false => {
-            let mut end = PATCH_BYTES - CUT.len() - 1;
+            let mut end = PATCH_BYTES - PATCH_CUT.len() - 1;
             while !safe.is_char_boundary(end) {
                 end -= 1;
             }
             // At a line's end, when one is near.
             let end = safe[..end].rfind('\n').filter(|at| *at > end / 2).unwrap_or(end);
-            format!("{}\n{CUT}", &safe[..end])
+            format!("{}\n{PATCH_CUT}", &safe[..end])
         }
     };
     ("files", format!("a change to {} file(s)", changes.len()), detail)
@@ -2014,13 +2048,12 @@ impl Drivers {
     /// fails and gives no page. A message whose saving is under way counts
     /// as held from before the saving begins.
     pub async fn history(&self, project: &str, before: Option<i64>) -> Result<(Vec<TurnRow>, bool)> {
-        type Row = (i64, String, String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
         // What the project's keeper tells of what it holds; a project without a keeper has no holder.
         let holders = || self.keepers().get(project).map(|kept| Arc::clone(&kept.shown));
         let let_go = |shown: &Option<Arc<Mutex<Shown>>>| shown.as_ref().map_or(0, |shown| shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).let_go);
         for _ in 0..HISTORY_TRIES {
             let let_go_before = let_go(&holders());
-            let mut rows: Vec<Row> = sqlx::query_as(
+            let mut rows: Vec<SavedTurn> = sqlx::query_as(
                 "SELECT id, channel, role, text, created_at, conversation, opened, turn_id, phase, delivery, delivery_note, request
                  FROM driver_turns WHERE project = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
             )
@@ -2044,30 +2077,7 @@ impl Drivers {
                 }
                 None => (HashMap::new(), HashSet::new()),
             };
-            let turns = rows
-                .into_iter()
-                .rev()
-                .map(|(id, channel, role, text, at, conversation, opened, turn_id, phase, delivery, delivery_note, request)| {
-                    let delivery = delivery.as_deref().map(Delivery::read);
-                    let cut = text.chars().count() > SHOWN_CHARS;
-                    TurnRow {
-                        id,
-                        at,
-                        from: Speaker::read(&role),
-                        over: Channel::read(&channel),
-                        text: if cut { text.chars().take(SHOWN_CHARS).collect() } else { text },
-                        cut,
-                        conversation,
-                        opened: opened != 0,
-                        turn_id,
-                        phase,
-                        left: left_by_all(delivery, held.contains_key(&id), request.as_ref().is_some_and(|request| saving.contains(request))),
-                        delivery,
-                        delivery_note,
-                    }
-                })
-                .collect();
-            return Ok((turns, more));
+            return Ok((page_of(rows, &held, &saving), more));
         }
         anyhow::bail!("the Driver's saved turns changed while they were read, {HISTORY_TRIES} times over, so no page of them is given; the next reading may find them at rest")
     }
@@ -2772,8 +2782,10 @@ mod tests {
         let trouble = t.drivers.status(PROJECT).trouble.unwrap();
         assert!(trouble.count == 1 && trouble.last.contains("could not be written down"), "{trouble:?}");
         assert_eq!((t.drivers.status(PROJECT).waiting, row(&t.db, second.turn).await.0.as_deref()), (0, Some("handing")));
+        // This run's own keeper let go of it, with its row still saying that it was being handed
+        // over: it is told as held by nobody, which says nothing of an earlier run.
         let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
-        assert!(turns.iter().any(|turn| turn.id == second.turn && turn.left), "a row nobody holds was not told as left");
+        assert!(turns.iter().any(|turn| turn.id == second.turn && turn.left && turn.delivery == Some(Delivery::Handing)), "a row nobody holds was not told as left");
         // The turn Codex took it for runs all the same.
         until("the turn", || t.drivers.status(PROJECT).turn.is_some_and(|turn| turn.id == "t1")).await;
 
@@ -3348,19 +3360,22 @@ mod tests {
             "status: inProgress\n\nupdate /u/pilot/src/a.rs\n@@ -1 +1 @@\n-old line\n+new line\n\nupdate /u/pilot/old.txt (moved to /u/pilot/new.txt)\n(Codex reported no patch for it)\n\nadd /u/pilot/notes/b.md\n+hello\n\ndelete /u/pilot/gone.txt\n(Codex reported no patch for it)"
         );
 
-        // A patch longer than is kept, whose long last line is tokens end to end: wherever it
-        // is cut, a cut before it was made safe would halve one and leave its start. It is made
-        // safe whole first, then cut, and says that it was cut.
+        // A patch longer than is kept, on one long line, with a token lying across the place
+        // where a cut of the text as it came would fall: cut first, the token's first eight
+        // letters would be left. It is made safe whole first, then cut, and says that it was cut.
         let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
-        let long = format!("{}+{}\n", "+a line of the patch\n".repeat(10), format!("{token} ").repeat(800));
+        let head = "status: completed\n\nadd /u/pilot/big.rs\n+a line of the patch\n+";
+        let cut_at = PATCH_BYTES - PATCH_CUT.len() - 1;
+        let long = format!("+a line of the patch\n+{}{token} {}", "x".repeat(cut_at - 8 - head.len()), "y".repeat(2_000));
         codex.notify("item/completed", change("patch-2", "completed", json!([{"path": "/u/pilot/big.rs", "kind": {"type": "add"}, "diff": long}]))).await;
         until("the long change", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("patch-2"))).await;
         let status = t.drivers.status(PROJECT);
         let big = status.activity.iter().find(|entry| entry.item.as_deref() == Some("patch-2")).unwrap();
         assert!(big.detail.len() <= PATCH_BYTES, "{} bytes of one change were kept", big.detail.len());
         assert!(big.detail.starts_with("status: completed\n\nadd /u/pilot/big.rs\n+a line of the patch\n"), "{}", &big.detail[..80]);
-        assert!(big.detail.ends_with("(the rest of what Codex reported of this change is not kept here: it is longer than bot-hq keeps of one change)"), "{}", &big.detail[big.detail.len() - 160..]);
-        assert!(!big.detail.contains("ghp_") && !big.detail.contains("a1B2c3") && big.detail.contains("[redacted"), "a credential was cut in two, or kept");
+        assert!(big.detail.ends_with(PATCH_CUT), "{}", &big.detail[big.detail.len() - 160..]);
+        // The cut falls inside what stands in the token's place: no letter of the token is kept.
+        assert!(!big.detail.contains("ghp_") && !big.detail.contains("a1B2c3") && big.detail.contains("[redact"), "a credential was cut in two, or kept");
         // An item whose changes cannot be read is told as that, not as a change to no file.
         codex.notify("item/completed", change("patch-3", "failed", json!("not a list"))).await;
         until("the odd change", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("patch-3"))).await;
@@ -3635,6 +3650,29 @@ mod tests {
         assert_eq!(t.drivers.history_reads.load(Ordering::SeqCst), 2, "the rows were not read again");
     }
 
+    /// The same when a conversation ends meanwhile: a message that waited
+    /// is marked as never handed over and let go of, and the page is read
+    /// again, so it is told with what became of it.
+    #[tokio::test]
+    async fn a_message_that_is_settled_while_the_history_is_read_is_read_again() {
+        let t = world().await;
+        let (_codex, _seen) = t.world.prepare();
+        // Codex never takes its first steps: the message waits.
+        let said = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        let gate = t.drivers.hold_history();
+        let reading = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.history(PROJECT, None).await })
+        };
+        until("the reading to have its rows", || t.drivers.history_reads.load(Ordering::SeqCst) == 1).await;
+        t.drivers.end_conversation(PROJECT, &said.conversation).await.unwrap();
+        until_delivery(&t.db, said.turn, "not_sent").await;
+        until("the conversation's end", || !matches!(t.drivers.status(PROJECT).standing, Standing::Starting | Standing::Running(_) | Standing::Ending { .. })).await;
+        gate.add_permits(8);
+        let (turns, _) = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reading did not end").unwrap().unwrap();
+        assert_eq!(turns.iter().map(|turn| (turn.delivery, turn.left)).collect::<Vec<_>>(), [(Some(Delivery::NotSent), false)], "a message that was settled meanwhile was told as it stood before");
+    }
+
     /// A message is held from before its saving begins: that it is being
     /// saved is told while nothing of it is in the database yet, and from
     /// the moment its row is there the keeper holds the row. So no reading
@@ -3674,6 +3712,30 @@ mod tests {
         for settled in [Some(Delivery::Submitted), Some(Delivery::NotSent), Some(Delivery::Unknown), None] {
             assert!(!left_by_all(settled, false, false), "{settled:?}");
         }
+    }
+
+    /// A page tells each turn with its holder as it was looked at: a row
+    /// the keeper holds, and a message whose saving is under way (its row
+    /// can be there a moment before the keeper holds it), are held; a row
+    /// that neither holds is nobody's.
+    #[test]
+    fn a_page_tells_who_holds_each_turn() {
+        let saved = |id: i64, role: &str, delivery: Option<&str>, request: Option<&str>| -> SavedTurn {
+            (id, "chat".into(), role.into(), format!("turn {id}"), "then".into(), Some("c1".into()), 0, None, None, delivery.map(str::to_string), None, request.map(str::to_string))
+        };
+        // Newest first, as they are read.
+        let rows = vec![
+            saved(5, "driver", None, None),
+            saved(4, "user", Some("waiting"), Some("r-being-saved")),
+            saved(3, "user", Some("handing"), Some("r-held")),
+            saved(2, "user", Some("waiting"), Some("r-nobodys")),
+            saved(1, "user", Some("submitted"), Some("r-done")),
+        ];
+        let held = HashMap::from([(3, "c1".to_string())]);
+        let saving = HashSet::from(["r-being-saved".to_string()]);
+        let page = page_of(rows, &held, &saving);
+        assert_eq!(page.iter().map(|turn| (turn.id, turn.left)).collect::<Vec<_>>(), [(1, false), (2, true), (3, false), (4, false), (5, false)]);
+        assert_eq!((page[1].delivery, page[4].from), (Some(Delivery::Waiting), Speaker::Driver));
     }
 
     /// The reading is tried a few times and no more. When the keeper lets

@@ -265,6 +265,8 @@ describe("DriverChat — a message", () => {
     await waitFor(() => expect(screen.getByText("Whether the message was taken could not be confirmed")).toBeTruthy());
     expect(screen.queryByText("The message was not taken")).toBeNull();
     expect(box().value).toBe("Go on.");
+    // What is not known of it stays said until it is known: it cannot be put aside.
+    expect(screen.queryByRole("button", { name: "dismiss" })).toBeNull();
 
     // Conversation A ends and B begins. The message is still the one it was: for A.
     now = status({ conversation: "c-B", standing: running() });
