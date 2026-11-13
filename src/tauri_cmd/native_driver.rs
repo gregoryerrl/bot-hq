@@ -394,9 +394,16 @@ fn status_view(shown: StatusView, waiting: Vec<PendingView>, records: Result<Vec
     }
 }
 
-/// A keeper's refusal of a word, in its own words: the word did nothing.
+/// What a keeper gave back instead of doing a word, in its own words. A
+/// refusal is a conflict: the word did nothing. A word that was handed to a
+/// keeper which went away without answering is no refusal: whether it was
+/// done is not known, and it comes back as something that went wrong, never
+/// as "nothing was done".
 fn refused(refused: Refused) -> AppError {
-    AppError::Conflict(refused.0)
+    match refused.is_unknown() {
+        true => AppError::Internal(refused.0),
+        false => AppError::Conflict(refused.0),
+    }
 }
 
 /// Why a word about a request did nothing.
@@ -795,6 +802,10 @@ mod tests {
     #[test]
     fn a_refusal_says_that_nothing_was_done() {
         assert!(matches!(refused(Refused("that conversation has ended: the message was not saved or sent.".into())), AppError::Conflict(said) if said.contains("has ended")));
+        // A word whose keeper went away without answering was not refused: it is not a conflict.
+        let unanswered = Refused("the Driver's keeper went away before it answered. Whether this was done is not known".into());
+        assert!(unanswered.is_unknown(), "the keeper's word for an unanswered ask has changed: this test no longer shows its mapping");
+        assert!(matches!(refused(unanswered), AppError::Internal(said) if said.contains("not known")));
         for refusal in [Refusal::NotWaiting, Refusal::NotShown, Refusal::TooLate] {
             let said = match not_taken(refusal.clone()) {
                 AppError::Conflict(said) => said,

@@ -135,7 +135,11 @@ const REFUSED_AS_INVALID: [i64; 3] = [-32600, -32601, -32602];
 
 const CLOSING: &str = "bot-hq is closing";
 const ENDED_BY_USER: &str = "you ended the conversation";
-const NOT_SET_UP: &str = "the Driver's keeper is gone: bot-hq is closing, or its work broke off";
+const NOT_SET_UP: &str = "the Driver's keeper is gone (bot-hq is closing, or its work broke off): nothing was done";
+/// What comes back for a word that was handed to a keeper which went away
+/// without answering it. The one thing that comes back as a [`Refused`]
+/// without being a refusal: see [`Refused::is_unknown`].
+const UNANSWERED: &str = "the Driver's keeper went away before it answered. Whether this was done is not known";
 const KEEPER_BROKE: &str = "the keeper of this project's Driver broke off, and its conversation was let go of. The project's Driver takes no message until bot-hq is started again.";
 
 /// What a keeper needs of the app around it.
@@ -256,9 +260,22 @@ pub struct Said {
     pub already: bool,
 }
 
-/// Why a word did nothing, in words for the user.
+/// Why a word did nothing, in words for the user. With one exception, which
+/// [`Self::is_unknown`] tells: a word that was handed to a keeper which then
+/// went away without answering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
+
+impl Refused {
+    /// Whether it is NOT known that the word did nothing: it was handed to
+    /// the project's keeper, and the keeper went away (its work broke off)
+    /// before it answered. The word may have been taken: a message may be
+    /// saved, a conversation may be ending. Every other refusal says that
+    /// nothing was done.
+    pub fn is_unknown(&self) -> bool {
+        self.0 == UNANSWERED
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1874,14 +1891,15 @@ impl Drivers {
 
     /// Hand `ask` to the project's keeper and wait for its answer.
     async fn ask<T>(&self, project: &str, make: bool, ask: impl FnOnce(oneshot::Sender<Result<T, Refused>>) -> Ask) -> Result<T, Refused> {
-        let gone = || Refused(NOT_SET_UP.to_string());
         let asks = self.asks_of(project, make).map_err(|shut| match shut {
             true => Refused(format!("{CLOSING}: nothing was done, and nothing was saved")),
             false => Refused("the project's Driver has no conversation in this run of bot-hq".to_string()),
         })?;
         let (reply, answer) = oneshot::channel();
-        asks.send(ask(reply)).map_err(|_| gone())?;
-        answer.await.map_err(|_| gone())?
+        // Nobody is there to hand it to: it was not taken.
+        asks.send(ask(reply)).map_err(|_| Refused(NOT_SET_UP.to_string()))?;
+        // It was handed over, and no answer came: whether it was taken is not known.
+        answer.await.map_err(|_| Refused(UNANSWERED.to_string()))?
     }
 
     /// A message of the user's for `project`'s Driver.
@@ -3443,6 +3461,35 @@ mod tests {
         assert!(t.drivers.end(Instant::now() + Duration::from_secs(2)).await.unwrap_err().contains("is lost"));
         assert!(asked_at.elapsed() < Duration::from_secs(1));
         assert_eq!(rows(&t.db).await, 1);
+    }
+
+    /// A word that was handed to a keeper which then went away without
+    /// answering is not a word that was refused: whether it was taken is not
+    /// known, and what comes back says so. A word that finds no keeper to
+    /// hand it to was not taken, and that is said as a refusal.
+    #[tokio::test]
+    async fn a_word_whose_keeper_goes_away_without_answering_is_not_called_refused() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        t.world.digest_breaks.store(true, Ordering::SeqCst);
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        // A second message is with the keeper, its lookup held at the test's gate, when the
+        // keeper breaks off over the first one's hand-over.
+        let _gate = t.drivers.hold_writes();
+        let saying = {
+            let (drivers, conversation) = (Arc::clone(&t.drivers), first.conversation.clone());
+            tokio::spawn(async move { drivers.say(PROJECT, "r-2", Some(&conversation), "And then?").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!saying.is_finished(), "the second message did not wait for its keeper");
+        codex.first_steps().await;
+        let unanswered = tokio::time::timeout(Duration::from_secs(5), saying).await.expect("the word was never given back").unwrap().expect_err("a keeper that broke off answered");
+        assert!(unanswered.is_unknown() && unanswered.0.contains("not known"), "{unanswered}");
+        // Nobody is there to hand a word to any more: that one was not taken.
+        let not_taken = t.drivers.say(PROJECT, "r-3", None, "Hello?").await.expect_err("a word was taken with no keeper");
+        assert!(!not_taken.is_unknown() && not_taken.0.contains("nothing was done"), "{not_taken}");
+        // Every refusal the keeper itself gives says that nothing was done.
+        assert!(!Refused("that conversation has ended: the message was not saved or sent.".into()).is_unknown());
     }
 
     /// A keeper whose own work breaks off is not a keeper that ended: the
