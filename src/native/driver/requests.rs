@@ -47,6 +47,14 @@
 //! **No wait holds anything another path needs.** The state of every live
 //! request is behind one lock that is never held across a wait; a request's
 //! row is written by the request's own work, after it is settled.
+//!
+//! **A row is a record, and a record is not a request.** The rows are read
+//! back as records for the panel ([`Requests::recent`]): what is written of
+//! each, in words that say no more than that ([`Record::standing`]), and
+//! whether a live request still holds it. A row that says it waits and is
+//! held by no live request is called "not on record": bot-hq ended while
+//! the request was open, or its last state could not be written. It is
+//! never called unanswered, and nothing is answered through a record.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -162,6 +170,83 @@ pub struct PendingView {
     pub body: Value,
     pub shown: bool,
 }
+
+/// A request's row as a record: what is written of it, and whether a live
+/// request holds it. A record is not a request: nothing can be answered
+/// through it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub row: i64,
+    pub method: String,
+    /// The request's own body, as it was written down (JSON, as Codex sent it).
+    pub body: String,
+    /// The row's state, as it is written.
+    pub state: String,
+    /// What is kept of the user's answer (JSON), or why there is none.
+    pub answer: Option<String>,
+    /// What is written of sending something to Codex for it.
+    pub sent: Option<String>,
+    pub created_at: String,
+    pub shown_at: Option<String>,
+    pub answered_at: Option<String>,
+    /// A live request holds this row: it waits, or its own work has not yet
+    /// written its last state and let go of it.
+    pub held: bool,
+}
+
+impl Record {
+    /// What became of the request, in words for the user, and only as far
+    /// as it is written. That an answer was queued for Codex is not that
+    /// Codex acted on it, and nothing here says so.
+    pub fn standing(&self) -> String {
+        // What is written of sending something to Codex for the request. A sending that is
+        // written as begun is under way only while a live request holds the row: of one that
+        // nothing holds any more, it is not known whether it went out.
+        enum Sending<'a> {
+            Queued,
+            UnderWay,
+            NotOnRecord,
+            Nothing,
+            Other(&'a str),
+        }
+        let sending = match self.sent.as_deref() {
+            Some("queued") => Sending::Queued,
+            Some(SENDING) if self.held => Sending::UnderWay,
+            Some(SENDING | SENT_UNKNOWN) => Sending::NotOnRecord,
+            None => Sending::Nothing,
+            Some(other) => Sending::Other(other),
+        };
+        // A refusal, or a word that the request was not put to the user: what Codex was told.
+        let told = |what: &str| match sending {
+            Sending::Queued => format!("{what}; Codex was told so"),
+            Sending::UnderWay => format!("{what}; Codex is being told so"),
+            Sending::NotOnRecord => format!("{what}; whether Codex was told so is not on record"),
+            Sending::Nothing => format!("{what}; nothing was sent to Codex for it"),
+            Sending::Other(written) => format!("{what}; of telling Codex so this is on record: {written}"),
+        };
+        match self.state.as_str() {
+            "pending" if self.held => "Waiting".to_string(),
+            // The row says that the request waits, and no live request holds it: bot-hq ended
+            // while it was open, or its last state could not be written. That is not a request
+            // that waits, and not one that went without an answer.
+            "pending" => "Not on record: bot-hq has no word of what became of this request".to_string(),
+            "answered_by_user" => match sending {
+                Sending::Queued => "Answered by you; your answer was queued for Codex".to_string(),
+                Sending::UnderWay => "Answered by you; your answer is being sent to Codex".to_string(),
+                Sending::NotOnRecord | Sending::Nothing => "Answered by you; whether your answer reached Codex is not on record".to_string(),
+                Sending::Other(written) => format!("Answered by you; of sending your answer to Codex this is on record: {written}"),
+            },
+            "refused_unattended" => told("Refused as unattended"),
+            "unsupported" => told("Not put to you"),
+            "withdrawn" => "Withdrawn".to_string(),
+            other => format!("Its row says `{other}`, which this build of bot-hq does not know"),
+        }
+    }
+}
+
+/// How often the records of a project's requests are read at most, when a
+/// request is let go of during a reading ([`Requests::recent`]).
+const RECORD_TRIES: usize = 5;
 
 /// What of a project's requests could not be written down, or was let go
 /// of without a record: how often, and the last of it.
@@ -391,6 +476,8 @@ struct Live {
     entries: HashMap<Key, Entry>,
     /// The requests that wait, by their row.
     rows: HashMap<i64, Key>,
+    /// How many requests were let go of, over all: moved with each one, under this lock.
+    let_go: u64,
     /// What could not be written down, by project.
     troubles: HashMap<String, Trouble>,
 }
@@ -517,6 +604,12 @@ pub struct Requests {
     /// Whether saying that a request's work failed breaks off as well.
     #[cfg(test)]
     breaking_repairs: std::sync::atomic::AtomicBool,
+    /// Waited for by a reading of the records once it has its rows, when set.
+    #[cfg(test)]
+    before_records: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// How often a reading of the records has read its rows.
+    #[cfg(test)]
+    records_read: std::sync::atomic::AtomicUsize,
 }
 
 impl Requests {
@@ -543,6 +636,10 @@ impl Requests {
             breaking_opening: Mutex::default(),
             #[cfg(test)]
             breaking_repairs: Default::default(),
+            #[cfg(test)]
+            before_records: Mutex::default(),
+            #[cfg(test)]
+            records_read: Default::default(),
         })
     }
 
@@ -575,6 +672,28 @@ impl Requests {
 
     #[cfg(not(test))]
     async fn opening_gate(&self) {}
+
+    /// A reading of the records has its rows: counted, and held when the test says so.
+    #[cfg(test)]
+    async fn records_gate(&self) {
+        self.records_read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.before_records.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn records_gate(&self) {}
+
+    /// Hold every reading of the records, once it has its rows, until the
+    /// returned gate is given permits.
+    #[cfg(test)]
+    fn hold_records(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.before_records.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
 
     /// Whether the test wants this write to fail.
     #[cfg(test)]
@@ -1064,6 +1183,51 @@ impl Requests {
         waiting
     }
 
+    /// The newest `limit` rows of `project`'s requests as records, newest
+    /// first: what is written of each, and whether a live request holds it.
+    ///
+    /// The rows are read first, and who holds them is looked at after. A
+    /// request that was let go of between the two has written its last
+    /// state meanwhile, and its row as it was read would then say that it
+    /// waits with nothing holding it: "not on record", of a request whose
+    /// outcome is on record. So when any request was let go of during a
+    /// reading, the rows are read again, [`RECORD_TRIES`] times at most;
+    /// after that this fails and gives no records. With no request let go
+    /// of during the reading, a row that says `pending` and is held by
+    /// nothing was let go of before the reading began: its last state was
+    /// never written.
+    pub async fn recent(&self, project: &str, limit: i64) -> Result<Vec<Record>> {
+        type Row = (i64, String, String, String, String, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
+        for _ in 0..RECORD_TRIES {
+            let let_go_before = self.live().let_go;
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT id, host, native_id, method, body, state, answer, sent, created_at, shown_at, answered_at
+                 FROM driver_requests WHERE project = ? ORDER BY id DESC LIMIT ?",
+            )
+            .bind(project)
+            .bind(limit)
+            .fetch_all(self.db.pool())
+            .await
+            .context("reading the records of the Driver's requests")?;
+            self.records_gate().await;
+            let live = self.live();
+            if live.let_go != let_go_before {
+                continue;
+            }
+            return Ok(rows
+                .into_iter()
+                .map(|(row, host, native_id, method, body, state, answer, sent, created_at, shown_at, answered_at)| {
+                    // The request this row was written for is on record under the host and the
+                    // id of the wire the row names. Its row is this one, or, for the moment
+                    // between its row's writing and its noting which row that is, not yet noted.
+                    let held = live.entries.get(&(HostId(host), native_id)).is_some_and(|entry| entry.row == Some(row) || (entry.row.is_none() && state == "pending"));
+                    Record { row, method, body, state, answer, sent, created_at, shown_at, answered_at, held }
+                })
+                .collect());
+        }
+        bail!("the Driver's requests changed while their records were read, {RECORD_TRIES} times over, so no record of them is given; the next reading may find them at rest")
+    }
+
     /// The live request the row `row` was made for, if it still waits. A row
     /// is in this index from the moment its request waits to the moment the
     /// request is let go of, and under no other request ever: a row's id is
@@ -1182,6 +1346,7 @@ impl Requests {
         let waited = {
             let mut live = self.live();
             let Some(entry) = live.entries.remove(key) else { return };
+            live.let_go += 1;
             let waited = entry.row.is_some_and(|row| live.rows.remove(&row).is_some());
             let host_is_over = live.hosts.get(&key.0).is_some_and(|open| open.closed.is_some() && !open.kept);
             if host_is_over && !live.entries.keys().any(|other| other.0 == key.0) {
@@ -2577,5 +2742,161 @@ mod tests {
         assert!(w.requests.open_host(PROJECT).await.is_err(), "the project of a host nobody saw out was given to the next");
         // Another project is not held by it.
         w.requests.open_host("other").await.expect("another project's host");
+    }
+
+    /// An earlier run's row, as it was left.
+    async fn left_row(w: &World, project: &str, state: &str, answer: Option<&str>, sent: Option<&str>) -> i64 {
+        sqlx::query("INSERT INTO driver_requests (project, host, native_id, method, body, state, answer, sent, created_at) VALUES (?, 'h-old', '1', ?, '{\"command\":\"ls\"}', ?, ?, ?, 'then')")
+            .bind(project)
+            .bind(COMMAND)
+            .bind(state)
+            .bind(answer)
+            .bind(sent)
+            .execute(w.db.pool())
+            .await
+            .unwrap()
+            .last_insert_rowid()
+    }
+
+    /// The newest rows of a project's requests, as records: each says what
+    /// is written of it, and whether a live request holds it. A row that
+    /// says `pending` and that no live request holds is not a request that
+    /// waits: what became of it is not on record.
+    #[tokio::test]
+    async fn the_records_of_a_projects_requests_say_which_a_live_request_holds() {
+        let w = world(SHOWN_WITHIN).await;
+        // What an earlier run of the app left: a row that still says pending, and one whose answer was never seen to go out.
+        let left_pending = left_row(&w, PROJECT, "pending", None, None).await;
+        let left_sending = left_row(&w, PROJECT, "answered_by_user", Some(r#"{"decision":"accept"}"#), Some(SENDING)).await;
+        left_row(&w, "a third project", "pending", None, None).await;
+        let host = w.requests.open_host("another").await.unwrap();
+        let work = put(&w, &host, command(json!(7), "item_1", "git push origin main", None));
+        until("the request to wait", || w.requests.pending("another").len() == 1).await;
+        let live_row = w.requests.pending("another")[0].row;
+
+        // The earlier run's rows of this project, newest first: neither is held by a live request.
+        let records = w.requests.recent(PROJECT, 10).await.unwrap();
+        let told: Vec<(i64, &str, Option<&str>, bool)> = records.iter().map(|record| (record.row, record.state.as_str(), record.sent.as_deref(), record.held)).collect();
+        assert_eq!(told, [(left_sending, "answered_by_user", Some(SENDING), false), (left_pending, "pending", None, false)]);
+        assert!(records.iter().all(|record| record.method == COMMAND && record.created_at == "then" && record.body == r#"{"command":"ls"}"#), "{records:?}");
+        assert_eq!(records[0].answer.as_deref(), Some(r#"{"decision":"accept"}"#));
+        // No more of them than was asked for.
+        assert_eq!(w.requests.recent(PROJECT, 1).await.unwrap().iter().map(|record| record.row).collect::<Vec<_>>(), [left_sending]);
+        // The other project's waiting request is held by a live one, and is none of this project's.
+        let another = w.requests.recent("another", 10).await.unwrap();
+        assert_eq!(another.iter().map(|record| (record.row, record.state.as_str(), record.held)).collect::<Vec<_>>(), [(live_row, "pending", true)]);
+
+        w.requests.close_host(&host, "the test is over");
+        ended(work).await;
+        let another = w.requests.recent("another", 10).await.unwrap();
+        assert_eq!((another[0].state.as_str(), another[0].held, another[0].answer.as_deref()), ("withdrawn", false, Some("the test is over")));
+    }
+
+    /// The records are read in two steps: the rows, and then who holds
+    /// them. A request that is let go of between the two had its outcome
+    /// written meanwhile, so the rows are read again: its record never says
+    /// that a row waits which no live request holds.
+    #[tokio::test]
+    async fn a_request_that_is_let_go_of_while_the_records_are_read_is_read_again() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        let work = put(&w, &host, command(json!(7), "item_1", "git push origin main", None));
+        let one = the_one_waiting(&w).await;
+        let gate = w.requests.hold_records();
+        let reading = {
+            let requests = Arc::clone(&w.requests);
+            tokio::spawn(async move { requests.recent(PROJECT, 10).await })
+        };
+        until("the reading to have its rows", || w.requests.records_read.load(Ordering::SeqCst) == 1).await;
+        // The request is let go of meanwhile: its row is written as withdrawn.
+        w.requests.close_host(&host, "the test is over");
+        assert_eq!(ended(work).await, Outcome::Ended);
+        gate.add_permits(8);
+        let records = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reading did not end").unwrap().unwrap();
+        assert_eq!(records.iter().map(|record| (record.row, record.state.as_str(), record.held)).collect::<Vec<_>>(), [(one.row, "withdrawn", false)]);
+        assert_eq!(w.requests.records_read.load(Ordering::SeqCst), 2, "the rows were not read again");
+    }
+
+    /// The reading is tried a few times and no more. When requests are let
+    /// go of during every try, it says so and gives no records: none of
+    /// them is told with a holder that was not looked at.
+    #[tokio::test]
+    async fn records_that_never_come_to_rest_are_not_guessed_at() {
+        let w = world(SHOWN_WITHIN).await;
+        let host = w.requests.open_host(PROJECT).await.unwrap();
+        left_row(&w, PROJECT, "pending", None, None).await;
+        let call = |id: usize| ServerRequest { id: json!(id), method: TOOL_CALL.into(), params: json!({"tool": "tasks_list", "arguments": {}, "callId": "c", "threadId": "t", "turnId": "u"}) };
+        let gate = w.requests.hold_records();
+        let reading = {
+            let requests = Arc::clone(&w.requests);
+            tokio::spawn(async move { requests.recent(PROJECT, 10).await })
+        };
+        for round in 1..=RECORD_TRIES {
+            until("a try to have its rows", || w.requests.records_read.load(Ordering::SeqCst) == round).await;
+            // A tool's call comes and goes during the try.
+            assert_eq!(w.requests.arrived(&host, &call(round)), Arrival::Registered);
+            assert!(w.requests.reply_once(&host, &call(round), &*w.sent, ServerAnswer::Result(json!({"success": true}))).await);
+            gate.add_permits(1);
+        }
+        let failed = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reading did not end").unwrap().expect_err("records were given though nothing came to rest");
+        assert!(failed.to_string().contains("changed while"), "{failed:#}");
+        assert_eq!(w.requests.records_read.load(Ordering::SeqCst), RECORD_TRIES);
+        // At rest, the same reading gives the row, as one that nothing holds.
+        gate.add_permits(8);
+        let records = w.requests.recent(PROJECT, 10).await.unwrap();
+        assert_eq!(records.iter().map(|record| (record.state.as_str(), record.held)).collect::<Vec<_>>(), [("pending", false)]);
+    }
+
+    /// What a record says became of its request: only what is written of
+    /// it. A row that says `pending` with no live request is "not on
+    /// record", never a request that waits; an answer is called sent only as
+    /// far as its sending was noted; and no record is called unanswered or
+    /// still running.
+    #[test]
+    fn a_records_standing_says_only_what_is_written_of_it() {
+        let record = |state: &str, sent: Option<&str>, held: bool| Record {
+            row: 1,
+            method: COMMAND.into(),
+            body: "{}".into(),
+            state: state.into(),
+            answer: None,
+            sent: sent.map(str::to_string),
+            created_at: "then".into(),
+            shown_at: None,
+            answered_at: None,
+            held,
+        };
+        let says = |state: &str, sent: Option<&str>, held: bool| record(state, sent, held).standing();
+        assert_eq!(says("pending", None, true), "Waiting");
+        assert_eq!(says("pending", None, false), "Not on record: bot-hq has no word of what became of this request");
+
+        assert_eq!(says("answered_by_user", Some("queued"), false), "Answered by you; your answer was queued for Codex");
+        assert_eq!(says("answered_by_user", Some(SENDING), true), "Answered by you; your answer is being sent to Codex");
+        for unconfirmed in [Some(SENDING), Some(SENT_UNKNOWN), None] {
+            assert_eq!(says("answered_by_user", unconfirmed, false), "Answered by you; whether your answer reached Codex is not on record", "{unconfirmed:?}");
+        }
+        assert_eq!(
+            says("answered_by_user", Some("not queued: the app-server's stdin is closed"), false),
+            "Answered by you; of sending your answer to Codex this is on record: not queued: the app-server's stdin is closed"
+        );
+
+        assert_eq!(says("refused_unattended", Some("queued"), false), "Refused as unattended; Codex was told so");
+        assert_eq!(says("refused_unattended", Some(SENDING), true), "Refused as unattended; Codex is being told so");
+        assert_eq!(says("refused_unattended", Some(SENDING), false), "Refused as unattended; whether Codex was told so is not on record");
+        assert_eq!(says("unsupported", Some("queued"), false), "Not put to you; Codex was told so");
+        assert_eq!(says("unsupported", None, false), "Not put to you; nothing was sent to Codex for it");
+        assert_eq!(says("unsupported", Some("not queued: closed"), false), "Not put to you; of telling Codex so this is on record: not queued: closed");
+        assert_eq!(says("withdrawn", None, false), "Withdrawn");
+        assert_eq!(says("approved", None, false), "Its row says `approved`, which this build of bot-hq does not know");
+
+        // Whatever a row says, its record is never called unanswered, and never still running.
+        for state in ["pending", "answered_by_user", "refused_unattended", "unsupported", "withdrawn", "approved"] {
+            for sent in [None, Some("queued"), Some(SENDING), Some(SENT_UNKNOWN), Some("not queued: closed")] {
+                for held in [true, false] {
+                    let said = says(state, sent, held).to_lowercase();
+                    assert!(!said.contains("unanswered") && !said.contains("running"), "{state} {sent:?} {held}: {said}");
+                }
+            }
+        }
     }
 }
