@@ -9,7 +9,8 @@
 //! records with a message ([`memory`]), and who keeps the projects'
 //! Drivers, hands the user's messages over and ends every conversation
 //! with the area ([`keep`]). The window's commands for a Driver are
-//! outside the area (`tauri_cmd/native_driver.rs`); its screen follows.
+//! outside the area (`tauri_cmd/native_driver.rs`), and its panel stands
+//! beside a project's planner (`frontend/src/components/DriverChat.tsx`).
 
 pub mod host;
 pub mod keep;

@@ -2727,8 +2727,9 @@ hook of its own. Slice 2, the project Driver on Codex, is being built in
 process, its tools, its fixed instructions, the digest of bot-hq's records
 it is told with a message, and the keepers of the projects' Drivers). A
 keeper starts a project's Driver on the first message for it. The window's
-commands for a Driver are there (`src/tauri_cmd/native_driver.rs`, below);
-no screen calls them yet, so none of it is reached from the app.
+commands for a Driver (`src/tauri_cmd/native_driver.rs`) and its panel
+beside a project's planner (`DriverChat`) are described below. None of it
+has run against the real Codex yet.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
@@ -2969,6 +2970,32 @@ no screen calls them yet, so none of it is reached from the app.
     given by `native_driver_last_words`, for the conversation that is named.
   - The app's own web search is handed in at the start
     (`tauri_cmd::native::start`), for the Drivers' `web_search` tool.
+- **The Driver's panel.** `DriverChat` stands beside a project's tasks on
+  the planner's page (to their right in a wide window, below them in a
+  narrow one), so a request of Codex's is on screen whenever the planner is.
+  Its words and rules are pure, in `frontend/src/lib/nativeDriver.ts`.
+  - **A message keeps its own id with its text** until the backend has
+    answered for it: the same text sent again is the same message, and the
+    box is never cleared before the message was taken. A message is for the
+    conversation that is starting or running, by its name, or begins one
+    when none is there; while one is ending, nothing can be written.
+  - **A request is said to be shown only when it is:** once it is drawn in
+    the panel while the window is to be seen. No answer can be clicked
+    before the backend has taken that word, and an answer is sent exactly
+    as the request offers it: the decision as it was listed, the
+    permissions as they were asked. Codex's own description of each
+    decision stands beside its button. A request the panel cannot read
+    offers nothing.
+  - **Stop turn and End conversation ask first,** name the conversation and
+    the turn that were on screen at the click, and are taken back when
+    those are no longer there.
+  - **Records have no buttons,** and say what became of a request in the
+    record's own words. What Codex last wrote to its error output is read
+    only on a click, and shown under no other conversation.
+  - **The panel reads when it is told to** (`native:driver`), one reading at
+    a time: a change that is said while a reading is under way is followed
+    by exactly one more. No text is shown while the Driver is still writing
+    it, and a change to files is shown by its files, not by its content.
 - **Not shown by a real run yet.** Every test uses a stand-in for `claude`
   and for the window. The real commands through the real window, the real
   `claude attach` in the pane, a real quit, and the first native start in a

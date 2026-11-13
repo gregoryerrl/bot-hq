@@ -34,6 +34,7 @@ import {
   type TaskAction,
 } from "../lib/nativeTasks";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { DriverChat } from "../components/DriverChat";
 import { NoteLines, OutcomeStrip, SightChip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
@@ -51,6 +52,11 @@ import { Textarea } from "../components/ui/Textarea";
 // in a word, its code, its own words. Nothing is read again from here: the
 // planner's reads refetch when the backend says something changed
 // (`native:changed`, `Providers.tsx`).
+//
+// Beside the tasks stands the project's Driver (`DriverChat`): to their right
+// in a wide window, below them in a narrow one, always on screen with them.
+// A request of Codex's to the user is drawn there, so it is before the user
+// whenever this page is.
 // ============================================================================
 
 /** What is asked for before it is done. */
@@ -150,7 +156,7 @@ function ProjectPlannerOf() {
 
   const groups = tasksByStatus(board.data?.tasks ?? []);
 
-  return (
+  const tasks = (
     <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
       <header className="mb-4">
         <p className="font-code-sm text-code-sm text-on-surface-variant">
@@ -260,6 +266,19 @@ function ProjectPlannerOf() {
 
       {creating && <NewTask project={project} action={action} onClose={() => setCreating(false)} />}
       {messaging && <MessageDialog task={messaging} action={action} onClose={() => setMessaging(null)} />}
+    </div>
+  );
+
+  // The tasks, and the project's Driver beside them: to their right in a wide window, below
+  // them in a narrow one. Both are on screen whenever this page is.
+  return (
+    <div className="flex h-full min-h-0 flex-col lg:flex-row">
+      <div className="min-h-0 min-w-0 flex-1">{tasks}</div>
+      {board.data && (
+        <div className="h-[45%] min-h-0 shrink-0 border-t border-outline-variant lg:h-full lg:w-[28rem] lg:border-l lg:border-t-0">
+          <DriverChat project={project} ready={ready} />
+        </div>
+      )}
     </div>
   );
 }
