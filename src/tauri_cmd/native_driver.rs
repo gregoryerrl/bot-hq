@@ -803,7 +803,7 @@ mod tests {
     fn a_refusal_says_that_nothing_was_done() {
         assert!(matches!(refused(Refused("that conversation has ended: the message was not saved or sent.".into())), AppError::Conflict(said) if said.contains("has ended")));
         // A word whose keeper went away without answering was not refused: it is not a conflict.
-        let unanswered = Refused("the Driver's keeper went away before it answered. Whether this was done is not known".into());
+        let unanswered = Refused("It is not known whether this was done: the Driver's keeper went away before it answered".into());
         assert!(unanswered.is_unknown(), "the keeper's word for an unanswered ask has changed: this test no longer shows its mapping");
         assert!(matches!(refused(unanswered), AppError::Internal(said) if said.contains("not known")));
         for refusal in [Refusal::NotWaiting, Refusal::NotShown, Refusal::TooLate] {

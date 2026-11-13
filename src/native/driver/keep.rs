@@ -143,10 +143,10 @@ const REFUSED_AS_INVALID: [i64; 3] = [-32600, -32601, -32602];
 const CLOSING: &str = "bot-hq is closing";
 const ENDED_BY_USER: &str = "you ended the conversation";
 const NOT_SET_UP: &str = "the Driver's keeper is gone (bot-hq is closing, or its work broke off): nothing was done";
-/// What comes back for a word that was handed to a keeper which went away
-/// without answering it. The one thing that comes back as a [`Refused`]
-/// without being a refusal: see [`Refused::is_unknown`].
-const UNANSWERED: &str = "the Driver's keeper went away before it answered. Whether this was done is not known";
+/// How every word begins that comes back as a [`Refused`] without being a
+/// refusal: it is not known whether what was asked was done, or whether it
+/// is on record. See [`Refused::is_unknown`].
+const NOT_KNOWN: &str = "It is not known whether this was done: ";
 const KEEPER_BROKE: &str = "the keeper of this project's Driver broke off, and its conversation was let go of. The project's Driver takes no message until bot-hq is started again.";
 
 /// What a keeper needs of the app around it.
@@ -274,13 +274,19 @@ pub struct Said {
 pub struct Refused(pub String);
 
 impl Refused {
-    /// Whether it is NOT known that the word did nothing: it was handed to
-    /// the project's keeper, and the keeper went away (its work broke off)
-    /// before it answered. The word may have been taken: a message may be
-    /// saved, a conversation may be ending. Every other refusal says that
-    /// nothing was done.
+    /// Whether it is NOT known that the word did nothing. Two things come
+    /// back so: a word that was handed to the project's keeper, which went
+    /// away (its work broke off) before it answered; and a message whose
+    /// id could not be looked up, so that nothing says whether an earlier
+    /// try of it was saved. In both, a message may be on record: whoever
+    /// sent it keeps its id. Every other refusal says that nothing was done.
     pub fn is_unknown(&self) -> bool {
-        self.0 == UNANSWERED
+        self.0.starts_with(NOT_KNOWN)
+    }
+
+    /// A word of which it is not known whether it was done, and why.
+    fn unknown(why: impl std::fmt::Display) -> Self {
+        Self(format!("{NOT_KNOWN}{why}"))
     }
 }
 
@@ -1080,7 +1086,8 @@ impl Keeper {
         match done {
             Written::Looked { request, asked, text, reply, found } => {
                 let bound = match found {
-                    Err(failed) => Err(Refused(format!("the message could not be looked up, so nothing was saved: {}", said(&failed)))),
+                    // Nothing says whether an earlier try of this message was saved: that is not a refusal.
+                    Err(failed) => Err(Refused::unknown(format!("whether this message is on record already could not be looked up ({}). This try saved and sent nothing", said(&failed)))),
                     Ok((false, _)) => Err(Refused(format!("the project `{}` is not enabled for native tasks: it has no Driver", kept(&self.project, 200)))),
                     Ok((true, Some(existing))) => {
                         let same_target = match &asked {
@@ -1567,6 +1574,7 @@ impl Keeper {
             Write::Lookup { request, asked, text, reply } => Box::pin(async move {
                 gate.pass().await;
                 let found = async {
+                    anyhow::ensure!(!gate.fails("lookup"), "the test's failing lookup");
                     let enabled: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects_native WHERE project = ?").bind(&project).fetch_optional(db.pool()).await.context("asking whether the project is enabled")?;
                     let row: Option<(i64, String, Option<String>, i64, Option<String>)> =
                         sqlx::query_as("SELECT id, text, conversation, opened, delivery FROM driver_turns WHERE project = ? AND request = ?")
@@ -1973,7 +1981,7 @@ impl Drivers {
         // Nobody is there to hand it to: it was not taken.
         asks.send(ask(reply)).map_err(|_| Refused(NOT_SET_UP.to_string()))?;
         // It was handed over, and no answer came: whether it was taken is not known.
-        answer.await.map_err(|_| Refused(UNANSWERED.to_string()))?
+        answer.await.map_err(|_| Refused::unknown("the Driver's keeper went away before it answered"))?
     }
 
     /// A message of the user's for `project`'s Driver.
@@ -3600,6 +3608,27 @@ mod tests {
         assert!(!not_taken.is_unknown() && not_taken.0.contains("nothing was done"), "{not_taken}");
         // Every refusal the keeper itself gives says that nothing was done.
         assert!(!Refused("that conversation has ended: the message was not saved or sent.".into()).is_unknown());
+    }
+
+    /// A message was saved, and its answer got lost. When the lookup of a
+    /// later try fails, that is no proof that the message was never saved:
+    /// what comes back says that it is not known, never that nothing is on
+    /// record. (A window that took it for a refusal would give the next try
+    /// a new id, and the message could go out twice: finding 560f9c36.)
+    #[tokio::test]
+    async fn a_try_whose_lookup_fails_is_not_called_unsaved() {
+        let t = world().await;
+        let (_codex, _seen) = t.world.prepare();
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.expect("the message is saved");
+        t.drivers.fail_write(Some("lookup"));
+        let again = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.expect_err("a lookup that failed gave an answer");
+        assert!(again.is_unknown() && again.0.contains("could not be looked up"), "{again}");
+        assert!(!again.0.contains("nothing was saved"), "a failed lookup was told as proof that nothing is on record: {again}");
+        // Once it can be looked up again, the same id is the message that is there.
+        t.drivers.fail_write(None);
+        let found = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.expect("the same message again");
+        assert_eq!((found.turn, found.already), (first.turn, true));
+        assert_eq!(rows(&t.db).await, 1);
     }
 
     /// A keeper whose own work breaks off is not a keeper that ended: the
