@@ -1,0 +1,2988 @@
+//! Who keeps the projects' Drivers: one keeper per project, from the first
+//! message to a project's Driver until the app's end.
+//!
+//! **A keeper owns a conversation whole.** A conversation with a project's
+//! Driver is one start of its Codex process ([`Host`]) and everything said
+//! in it. The keeper is a task of its own, tracked from the moment it is
+//! made: it takes the user's words in the order they come, starts the host,
+//! hands each message over, reads what Codex notifies of, and sees the
+//! host's end out. No command of the window owns any of that. A command
+//! hands the keeper a word and waits for its answer; when the command goes
+//! away half-way, the word has been taken or it has not, and nothing is
+//! half-made.
+//!
+//! **The keeper never waits where it would stop hearing.** Everything that
+//! can take time is a job the keeper owns and looks after while it goes on
+//! taking words: a write to the database, the start of Codex, a message's
+//! hand-over, an interrupt, the host's end. So "end this conversation" acts
+//! at once, also while Codex answers nothing. No job is cut off: what was
+//! begun is seen to its last write, and none runs on with no owner.
+//!
+//! **A message is known by the id the window gave it.** That id and the
+//! message are saved together, once, before anything else happens to the
+//! message. The same id with the same message again is the same message: it
+//! is answered with the row that is there, and nothing is handed to Codex a
+//! second time, in this run of the app or a later one. The same id with
+//! another text or for another conversation is refused. (Why: an answer to
+//! the window can get lost after the message was saved, and the box the
+//! user wrote in then still holds its text.)
+//!
+//! **A word names what it is for.** A message names the conversation it is
+//! for, or says that it begins one; "end the conversation" names the
+//! conversation; "stop the turn" names the conversation and the turn. Each
+//! is checked against what is there when the keeper takes it. A word for a
+//! conversation that has ended does nothing to the one that came after, and
+//! a message that waits for a conversation which then cannot be started, or
+//! ends first, is marked not sent: it never begins another by itself.
+//!
+//! **One request hands a message over: `turn/start`.** Codex 0.163.0 starts
+//! a turn when none runs and adds the message to the running turn when one
+//! does, in one step of its own (`start_or_steer_turn`). Its answer names
+//! the turn that took the message and does not say whether that turn is
+//! new, so nothing here says it either. What became of a hand-over is
+//! written on the message's row:
+//! - `waiting`: saved, and not yet handed over;
+//! - `handing`: written before the request leaves;
+//! - `submitted`: Codex answered with a turn. It took the request for that
+//!   turn; that the Driver has read the message is not said;
+//! - `not_sent`: nothing left bot-hq (no Driver could be started, the
+//!   conversation had ended), or Codex refused the request itself as
+//!   invalid, which it does before it takes anything;
+//! - `unknown`: everything else. No answer, a closed stream, an error of
+//!   Codex's own, an answer that names no turn.
+//!
+//! Nothing is handed over a second time by itself. A row that an earlier run
+//! of the app left `waiting` or `handing` is held by no keeper: it is shown
+//! as that, and never taken up again.
+//!
+//! **Who said it comes from who wrote the row.** A row is the user's because
+//! the window's command asked for it ([`Drivers::say`]), never because of
+//! what Codex sends back. A row is the Driver's when Codex reports a
+//! finished message of the conversation's own thread; it is saved under
+//! Codex's own id for that message, so one message is one row, and with
+//! credential-shaped text taken out, whole. What another thread says (a
+//! sub-agent's) is not the conversation.
+//!
+//! **The area's end** ([`Drivers::end`]): no new word is taken; every
+//! conversation is ended; every keeper is waited for until nothing of it is
+//! under way; then the Driver's requests must be at rest. Only then may the
+//! area close its database. A keeper that is late, lost, or broke off makes
+//! that end fail, in words.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures::future::BoxFuture;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::agents::codex::client::{CodexClient, Notification, RequestFailure};
+use crate::meeting::external::clip_chars;
+use crate::meeting::web::{Fetcher, SearchFn, WebTools};
+use crate::native::db::{now, NativeDb};
+use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
+use crate::native::driver::memory::{self, Channel, Digest, Speaker, Turn, TURNS};
+use crate::native::driver::prompts;
+use crate::native::driver::requests::{Requests, Trouble};
+use crate::native::driver::tools::{Area, DriverTools};
+use crate::native::library::Library;
+
+/// The most characters one message of the user's has.
+pub const MESSAGE_CHARS: usize = 100_000;
+/// The most bytes the id of a message has.
+const REQUEST_BYTES: usize = 64;
+/// How many turns one page of the history holds.
+pub const PAGE: i64 = 60;
+/// The most characters of one saved turn that a page shows.
+const SHOWN_CHARS: usize = 100_000;
+/// What the list of what the Driver did holds at most: entries, bytes of
+/// one entry's title and of its detail, and bytes in all.
+const ACTIVITY_ENTRIES: usize = 200;
+const TITLE_BYTES: usize = 300;
+const DETAIL_BYTES: usize = 1_700;
+const ACTIVITY_BYTES: usize = 256 * 1024;
+/// How much of a reason that came from outside (Codex's own words, a
+/// failure's text) is kept.
+const WHY_BYTES: usize = 600;
+/// How many ended turns are remembered, so that a late word about one does
+/// not make it run again.
+const TURNS_OVER: usize = 64;
+/// How long a host's end is waited for at a time before what holds it up
+/// is said and it is waited for again.
+const END_WAIT: Duration = Duration::from_secs(10);
+/// How much longer than the host's own time for its first steps a message
+/// waits for the thread.
+const START_MARGIN: Duration = Duration::from_secs(10);
+/// The codes with which Codex refuses a request itself, before it takes
+/// anything of it: not a request, no such method, parameters it cannot use.
+/// (Read at its tag for 0.163.0: `turn_start_inner` answers with these only
+/// before it submits; what fails after is an internal error.)
+const REFUSED_AS_INVALID: [i64; 3] = [-32600, -32601, -32602];
+
+const CLOSING: &str = "bot-hq is closing";
+const ENDED_BY_USER: &str = "you ended the conversation";
+const NOT_SET_UP: &str = "the Driver's keeper is gone: bot-hq is closing, or its work broke off";
+const KEEPER_BROKE: &str = "the keeper of this project's Driver broke off, and its conversation was let go of. The project's Driver takes no message until bot-hq is started again.";
+
+/// What a keeper needs of the app around it.
+pub trait World: Send + Sync + 'static {
+    /// The user's own checkout of `project`: `None` when the project is not
+    /// enabled for native tasks.
+    fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>>;
+    /// The tools of one conversation of the project's Driver: a set of its
+    /// own for each (what a tool remembers goes with its conversation).
+    fn tools(&self, project: &str, user_repo: &Path) -> Arc<dyn Tools>;
+    /// What the Driver is told of bot-hq's records with a message.
+    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest>;
+    /// Start the Driver's Codex process, in the user's checkout.
+    fn launch(&self, user_repo: &Path) -> Result<Wires>;
+}
+
+/// What starts the Driver's Codex process in a user's checkout.
+pub type Launcher = Arc<dyn Fn(&Path) -> Result<Wires> + Send + Sync>;
+
+/// The launcher the app uses: `codex app-server` as the user would start
+/// it, under their own Codex home, with the app's own environment reduced
+/// to what every command of this area gets ([`Launch::plan`]). A home that
+/// bot-hq manages for its classic participants is refused ([`check_home`]).
+pub fn real_launcher() -> Launcher {
+    Arc::new(|user_repo: &Path| {
+        let launch = Launch::plan(std::env::vars_os(), user_repo)?;
+        check_home(&launch.home)?;
+        spawn(&launch)
+    })
+}
+
+/// The world as the app is: the area through its owner, the projects'
+/// library, the app's web search when it has one, and the real Codex.
+pub struct Real {
+    /// The area, through the app's own owner of it: each call is let in
+    /// like a command of the window's. Held weakly by whoever makes this
+    /// for a keeper that lives inside that area.
+    pub area: Arc<dyn Area>,
+    pub library: Library,
+    /// The app's search, for `web_search`: without it that tool says that
+    /// it is not available.
+    pub search: Option<SearchFn>,
+    pub launch: Launcher,
+}
+
+impl World for Real {
+    fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>> {
+        Box::pin(async move { Ok(self.area.board(project).await?.map(|board| PathBuf::from(board.project.user_repo))) })
+    }
+
+    fn tools(&self, project: &str, user_repo: &Path) -> Arc<dyn Tools> {
+        // The public-web reader is made for each conversation; when it cannot be made the web tools say they are not there.
+        let web = match Fetcher::public() {
+            Ok(fetcher) => Some(WebTools::new(self.search.clone(), fetcher)),
+            Err(failed) => {
+                tracing::warn!("the Driver's web reader could not be made: {failed:#}");
+                None
+            }
+        };
+        Arc::new(DriverTools::new(project, user_repo, self.library.clone(), Arc::clone(&self.area), web))
+    }
+
+    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest> {
+        Box::pin(memory::digest(project, &*self.area, &self.library, earlier, at, generation))
+    }
+
+    fn launch(&self, user_repo: &Path) -> Result<Wires> {
+        (self.launch)(user_repo)
+    }
+}
+
+/// Something of a project's Driver changed: whoever shows it reads again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub project: String,
+}
+
+/// What became of handing a message of the user's to Codex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Waiting,
+    Handing,
+    Submitted,
+    NotSent,
+    Unknown,
+}
+
+impl Delivery {
+    /// The word it is saved under.
+    pub fn word(self) -> &'static str {
+        match self {
+            Delivery::Waiting => "waiting",
+            Delivery::Handing => "handing",
+            Delivery::Submitted => "submitted",
+            Delivery::NotSent => "not_sent",
+            Delivery::Unknown => "unknown",
+        }
+    }
+
+    /// Read a saved word. One this build does not know is not guessed at:
+    /// what became of that message is not known.
+    pub fn read(stored: &str) -> Self {
+        [Delivery::Waiting, Delivery::Handing, Delivery::Submitted, Delivery::NotSent].into_iter().find(|known| known.word() == stored).unwrap_or(Delivery::Unknown)
+    }
+}
+
+/// A message that was taken in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// Its row.
+    pub turn: i64,
+    /// The conversation it is for.
+    pub conversation: String,
+    /// What is on record of handing it over.
+    pub delivery: Delivery,
+    /// Its id was on record already. This is the row that was there, and
+    /// nothing was handed over for it now.
+    pub already: bool,
+}
+
+/// Why a word did nothing, in words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Where a project's Driver stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Standing {
+    /// No conversation in this run of the app.
+    Absent,
+    /// A conversation is beginning: Codex is being started, or is at its
+    /// first steps.
+    Starting,
+    /// The conversation's thread is there, as Codex reported it.
+    Running(Thread),
+    /// The conversation is ending, and why. `held_up`: what its end waits
+    /// for, when that takes long.
+    Ending { why: String, held_up: Option<String> },
+    /// The last conversation has ended, and its process was seen to end:
+    /// why, how the process ended, and what became of what hung under it.
+    Ended { why: String, exit: String, under_it: UnderIt },
+    /// The last conversation could not be begun, and why. No process of it
+    /// is there.
+    NotStarted { why: String },
+    /// The host's own work broke off before its process was seen to end.
+    /// The project's Driver stays held until bot-hq is started again.
+    Lost { why: String },
+}
+
+/// One thing the Driver did, or that happened to its conversation, for the
+/// panel. Kept in memory only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    /// In the order things were noted, over the keeper's whole life.
+    pub seq: u64,
+    pub at: String,
+    /// `tool`, `command`, `files`, `mcp`, `web_search`, `sub_agent`, or `note`.
+    pub kind: &'static str,
+    /// Codex's own id of the item, when it is one.
+    pub item: Option<String>,
+    /// Whether it is over: an item that Codex reported as started only is
+    /// under way.
+    pub over: bool,
+    /// The newest saved turn there was when this was noted: where it stands
+    /// among the turns.
+    pub after_turn: Option<i64>,
+    pub title: String,
+    pub detail: String,
+}
+
+/// A turn that Codex says is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTurn {
+    pub id: String,
+    /// When bot-hq learnt of it.
+    pub since: String,
+}
+
+/// A project's Driver, for whoever shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusView {
+    /// The conversation that is there, or else the last one of this run.
+    pub conversation: Option<String>,
+    pub standing: Standing,
+    pub turn: Option<RunningTurn>,
+    /// The user's messages that are saved and not yet handed over.
+    pub waiting: usize,
+    /// The number every record of the digest carries: see `memory.rs`.
+    pub generation: u64,
+    /// How many of the host's tasks broke off.
+    pub broken_work: u64,
+    /// What the keeper could not write down, or do: how often, and the
+    /// last of it.
+    pub trouble: Option<Trouble>,
+    /// What the Driver did, oldest first.
+    pub activity: Vec<Activity>,
+    /// How many older entries were let go of.
+    pub activity_dropped: u64,
+    /// How many of Codex's notifications named another thread than the
+    /// conversation's: they are not the conversation.
+    pub other_threads: u64,
+    /// Whether what Codex last wrote to its error output is there to be
+    /// asked for ([`Drivers::last_words`]). The words are never in a view.
+    pub has_last_words: bool,
+}
+
+impl StatusView {
+    fn absent() -> Self {
+        Self {
+            conversation: None,
+            standing: Standing::Absent,
+            turn: None,
+            waiting: 0,
+            generation: 0,
+            broken_work: 0,
+            trouble: None,
+            activity: Vec::new(),
+            activity_dropped: 0,
+            other_threads: 0,
+            has_last_words: false,
+        }
+    }
+}
+
+/// One saved turn, as a page of the history shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRow {
+    pub id: i64,
+    pub at: String,
+    pub from: Speaker,
+    pub over: Channel,
+    pub text: String,
+    /// The text is longer than a page shows.
+    pub cut: bool,
+    pub conversation: Option<String>,
+    /// It began its conversation.
+    pub opened: bool,
+    pub turn_id: Option<String>,
+    /// Codex's mark of the kind of a message of the Driver's: `commentary`,
+    /// `partial_answer`, `final_answer`. `None`: no mark.
+    pub phase: Option<String>,
+    /// For a message of the user's: what became of handing it over.
+    pub delivery: Option<Delivery>,
+    pub delivery_note: Option<String>,
+    /// It says `waiting` or `handing`, and no keeper of this run holds it:
+    /// an earlier run of the app left it so. A `waiting` one waits for
+    /// nobody any more; of a `handing` one it is not known what became.
+    pub left: bool,
+}
+
+/// How a keeper's life ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Left {
+    /// Nothing of it is under way, and its host's end was seen.
+    Clean,
+    /// Its host is lost: nothing saw the process end.
+    Lost(String),
+}
+
+/// A word for a keeper.
+enum Ask {
+    Say { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
+    End { conversation: String, reply: oneshot::Sender<Result<(), Refused>> },
+    Interrupt { conversation: String, turn: String, reply: oneshot::Sender<Result<(), Refused>> },
+    /// The area is ending: take no new word, and end what is there.
+    Close,
+}
+
+/// A write to the database that waits its turn. They are made one at a
+/// time, in the order they were asked for.
+enum Write {
+    /// Is the project enabled, and is a message under this id on record?
+    Lookup { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
+    /// Save a message of the user's.
+    Insert { request: String, text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>> },
+    /// Save a finished message of the Driver's.
+    Heard { conversation: String, item: Option<String>, turn: Option<String>, phase: Option<String>, text: String },
+    /// The conversation is over: mark what of it was never handed over.
+    Settle { conversation: String, why: String },
+    /// One message was not handed over, and its conversation goes on: mark it.
+    Unsent { row: i64, why: String },
+}
+
+/// A message under an id that is on record.
+struct Existing {
+    id: i64,
+    text: String,
+    conversation: Option<String>,
+    opened: bool,
+    delivery: Option<String>,
+}
+
+/// What came of a write.
+enum Written {
+    Looked { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>>, found: Result<(bool, Option<Existing>)> },
+    Inserted { text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>>, row: Result<i64> },
+    Heard(Result<()>),
+    Settled { conversation: String, came: Result<()> },
+    Unsent { row: i64, came: Result<()> },
+}
+
+/// What came of starting a conversation's host.
+struct Opened {
+    conversation: String,
+    came: Result<(Host, Result<Vec<Turn>, String>)>,
+}
+
+/// What became of handing a message over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Submitted { turn: String },
+    NotSent(String),
+    Unknown(String),
+}
+
+/// What a message's row says once its hand-over is through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnRecord {
+    /// It was not touched: it still says that the message waits.
+    StillWaiting,
+    /// What became of the hand-over is written on it.
+    Written,
+    /// That could not be written, and why: the row says no more than that
+    /// the message was being handed over.
+    Unwritten(String),
+}
+
+struct Delivered {
+    row: i64,
+    conversation: String,
+    outcome: Outcome,
+    on_record: OnRecord,
+}
+
+struct Interrupted {
+    turn: String,
+    came: Result<(), String>,
+}
+
+/// A conversation that is there: from the moment the message that begins it
+/// is taken in until its host's end was seen.
+struct Conv {
+    id: String,
+    /// The host, once it is there and while no job has it.
+    host: Option<Host>,
+    /// A host was started for it (it is here, or with the job that ends it).
+    has_host: bool,
+    client: Option<Arc<CodexClient>>,
+    thread: Option<Thread>,
+    /// The saved turns of earlier conversations, read when this one began.
+    earlier: Result<Vec<Turn>, String>,
+    generation: u64,
+    /// The turn a compaction was last counted for: Codex tells of one in
+    /// two ways.
+    compacted_in: Option<String>,
+    /// The messages that wait to be handed over: row and text.
+    queue: VecDeque<(i64, String)>,
+    /// Why it is over, once it is. No message is handed over any more.
+    over: Option<String>,
+    /// The same, for a hand-over that is under way.
+    over_flag: Arc<AtomicBool>,
+    running: Option<RunningTurn>,
+    turns_over: VecDeque<String>,
+    /// Its host is lost, and why. The host is kept, and never ended.
+    lost: Option<String>,
+    broken_work: u64,
+}
+
+impl Conv {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            host: None,
+            has_host: false,
+            client: None,
+            thread: None,
+            earlier: Ok(Vec::new()),
+            generation: 1,
+            compacted_in: None,
+            queue: VecDeque::new(),
+            over: None,
+            over_flag: Arc::new(AtomicBool::new(false)),
+            running: None,
+            turns_over: VecDeque::new(),
+            lost: None,
+            broken_work: 0,
+        }
+    }
+
+    /// It is over, and why: said once.
+    fn end(&mut self, why: &str) {
+        if self.over.is_none() {
+            self.over = Some(why.to_string());
+            self.over_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A turn has ended. It stays ended, whatever is heard of it later.
+    fn turn_over(&mut self, turn: &str) {
+        if !self.turns_over.iter().any(|over| over == turn) {
+            self.turns_over.push_back(turn.to_string());
+            while self.turns_over.len() > TURNS_OVER {
+                self.turns_over.pop_front();
+            }
+        }
+        if self.running.as_ref().is_some_and(|running| running.id == turn) {
+            self.running = None;
+        }
+    }
+
+    /// Codex says, or answered, that a turn runs. One that has ended is not
+    /// made to run again.
+    fn turn_runs(&mut self, turn: &str) {
+        if self.turns_over.iter().any(|over| over == turn) {
+            return;
+        }
+        if !self.running.as_ref().is_some_and(|running| running.id == turn) {
+            self.running = Some(RunningTurn { id: turn.to_string(), since: now() });
+        }
+    }
+}
+
+/// What a keeper shows of itself, read by whoever asks.
+struct Shown {
+    view: StatusView,
+    /// The rows this keeper holds: saved, and not yet settled.
+    held: HashMap<i64, String>,
+    /// What Codex last wrote to its error output, and for which conversation.
+    last_words: Option<(String, LastWords)>,
+    /// What still holds the keeper, in words: for an end that runs out of time.
+    under_way: String,
+}
+
+/// Says, when a keeper's task ends, that the keeper holds nothing any more;
+/// and, when the task broke off, that the project's Driver is gone for this
+/// run of the app. (A view that went on saying "running" would be the last
+/// thing a keeper that broke off had said.)
+struct Gone(Arc<Mutex<Shown>>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let mut shown = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        shown.held.clear();
+        if std::thread::panicking() {
+            shown.view.standing = Standing::Lost { why: KEEPER_BROKE.to_string() };
+            shown.view.turn = None;
+            shown.view.waiting = 0;
+            shown.under_way = "nothing: its keeper broke off".to_string();
+        }
+    }
+}
+
+/// For the tests: a gate every write of a keeper waits at, when set, and
+/// which write of a hand-over fails, when one is to.
+#[derive(Clone, Default)]
+struct Gate {
+    held: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    #[cfg(test)]
+    failing: Arc<Mutex<Option<&'static str>>>,
+}
+
+impl Gate {
+    async fn pass(&self) {
+        let gate = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        if let Some(gate) = gate {
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// Whether the test wants this write to fail: `handing`, the one before
+    /// a request leaves, or `outcome`, the one after its answer.
+    #[cfg(test)]
+    fn fails(&self, which: &str) -> bool {
+        *self.failing.lock().unwrap() == Some(which)
+    }
+
+    #[cfg(not(test))]
+    fn fails(&self, _which: &str) -> bool {
+        false
+    }
+}
+
+/// `text` made safe whole, and then its start within `most` bytes.
+fn kept(text: &str, most: usize) -> String {
+    let safe = clip_chars(text, usize::MAX);
+    if safe.len() <= most {
+        return safe;
+    }
+    let mut end = most;
+    while !safe.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &safe[..end])
+}
+
+/// What a failure said, kept short and safe.
+fn said(failed: &anyhow::Error) -> String {
+    kept(&format!("{failed:#}"), WHY_BYTES)
+}
+
+/// What became of the request that hands a message over.
+fn outcome_of(asked: Result<Value, RequestFailure>) -> Outcome {
+    match asked {
+        Ok(reply) => match reply.pointer("/turn/id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            Some(turn) => Outcome::Submitted { turn: turn.to_string() },
+            None => Outcome::Unknown("Codex answered, and its answer names no turn".to_string()),
+        },
+        Err(RequestFailure::Rpc { error, .. }) if REFUSED_AS_INVALID.contains(&error.code) => {
+            Outcome::NotSent(format!("Codex refused the request (code {}): {}", error.code, kept(&error.message, WHY_BYTES)))
+        }
+        Err(RequestFailure::Rpc { error, .. }) => Outcome::Unknown(format!("Codex answered with an error of its own (code {}): {}", error.code, kept(&error.message, WHY_BYTES))),
+        Err(RequestFailure::Closed { .. }) => Outcome::Unknown("Codex's stream closed before it answered".to_string()),
+        Err(RequestFailure::Timeout { after, .. }) => Outcome::Unknown(format!("Codex did not answer within {} s; it may still have taken the message", after.as_secs())),
+    }
+}
+
+/// The thread of a host, once its first steps are through: `Err` says why
+/// there is none.
+async fn thread_of(standing: &mut watch::Receiver<Status>, within: Duration) -> Result<Thread, String> {
+    let seen = tokio::time::timeout(within, standing.wait_for(|status| !matches!(status, Status::Starting))).await;
+    match seen {
+        Err(_) => Err("the Driver was still starting".to_string()),
+        Ok(Err(_)) => Err("the Driver's host is gone".to_string()),
+        Ok(Ok(status)) => match &*status {
+            Status::Running(thread) => Ok(thread.clone()),
+            Status::Ending { why, .. } | Status::Ended { why, .. } | Status::Lost { why } => Err(why.clone()),
+            Status::Starting => Err("the Driver was still starting".to_string()),
+        },
+    }
+}
+
+/// The saved turns of earlier conversations that a new one is told of: the
+/// newest [`TURNS`] before `before`, oldest first. A message that was not
+/// handed over is none of them, and a remark of the Driver's on its way to
+/// an answer is none either.
+async fn earlier_turns(db: &NativeDb, project: &str, before: i64) -> Result<Vec<Turn>> {
+    let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, created_at, role, channel, text FROM driver_turns
+         WHERE project = ? AND id < ?
+           AND (role != 'user' OR delivery IN ('submitted', 'unknown', 'handing'))
+           AND (phase IS NULL OR phase != 'commentary')
+         ORDER BY id DESC LIMIT ?",
+    )
+    .bind(project)
+    .bind(before)
+    .bind(TURNS as i64)
+    .fetch_all(db.pool())
+    .await
+    .context("reading the saved turns of earlier conversations")?;
+    Ok(rows.into_iter().rev().map(|(id, at, role, channel, text)| Turn { id, at, from: Speaker::read(&role), over: Channel::read(&channel), text }).collect())
+}
+
+/// The fields of an item that the panel is told of, when it is one of the
+/// kinds it shows: its kind, a title and a detail. Only what is named here
+/// is taken from an item.
+fn activity_of(item: &Value) -> Option<(&'static str, String, String)> {
+    let text = |field: &str| item.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
+    let given = |field: &str| match item.get(field) {
+        None | Some(Value::Null) => "not reported".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    };
+    match item.get("type").and_then(Value::as_str)? {
+        "dynamicToolCall" => {
+            let answer: Vec<&str> = item.get("contentItems").and_then(Value::as_array).map(|items| items.iter().filter_map(|one| one.get("text").and_then(Value::as_str)).collect()).unwrap_or_default();
+            let detail = format!("asked with: {}\nsuccess: {}\nanswer: {}", given("arguments"), given("success"), if answer.is_empty() { "not reported".to_string() } else { answer.join("\n") });
+            Some(("tool", text("tool"), detail))
+        }
+        "commandExecution" => Some(("command", given("command"), format!("in: {}\nstatus: {}\nexit code: {}", given("cwd"), given("status"), given("exitCode")))),
+        "fileChange" => {
+            let paths: Vec<String> = item.get("changes").and_then(Value::as_array).map(|changes| changes.iter().filter_map(|change| change.get("path").and_then(Value::as_str)).map(str::to_string).collect()).unwrap_or_default();
+            Some(("files", format!("a change to {} file(s)", paths.len()), format!("status: {}\n{}", given("status"), paths.join("\n"))))
+        }
+        "mcpToolCall" => Some(("mcp", format!("{} / {}", text("server"), text("tool")), format!("status: {}", given("status")))),
+        "webSearch" => Some(("web_search", text("query"), String::new())),
+        "collabAgentToolCall" => Some(("sub_agent", format!("a sub-agent: {}", text("tool")), format!("status: {}", given("status")))),
+        "subAgentActivity" => Some(("sub_agent", format!("a sub-agent: {}", text("kind")), String::new())),
+        _ => None,
+    }
+}
+
+/// One project's keeper.
+struct Keeper {
+    project: String,
+    db: NativeDb,
+    requests: Arc<Requests>,
+    world: Arc<dyn World>,
+    limits: Limits,
+    shown: Arc<Mutex<Shown>>,
+    changes: broadcast::Sender<Changed>,
+    gate: Gate,
+    /// The area is ending: no new word is taken.
+    closing: bool,
+    conv: Option<Conv>,
+    /// What the last conversation came to, once none is there.
+    last: Option<(String, Standing)>,
+    notes: Option<mpsc::UnboundedReceiver<Notification>>,
+    standing: Option<watch::Receiver<Status>>,
+    lane: VecDeque<Write>,
+    writing: Option<BoxFuture<'static, Written>>,
+    opening: Option<BoxFuture<'static, Opened>>,
+    delivery: Option<BoxFuture<'static, Delivered>>,
+    interrupting: Option<BoxFuture<'static, Interrupted>>,
+    closing_host: Option<BoxFuture<'static, (Host, ShutDown)>>,
+    /// The rows this keeper holds, each with its conversation.
+    held: HashMap<i64, String>,
+    /// The newest row this keeper saved or heard saved.
+    newest_turn: Option<i64>,
+    activity: VecDeque<Activity>,
+    activity_bytes: usize,
+    activity_dropped: u64,
+    other_threads: u64,
+    trouble: Option<Trouble>,
+    last_words: Option<(String, LastWords)>,
+    seq: u64,
+    /// The list of what the Driver did has changed since it was last shown.
+    activity_changed: bool,
+    dirty: bool,
+}
+
+/// What woke the keeper.
+enum Woke {
+    Ask(Option<Ask>),
+    Written(Written),
+    Opened(Opened),
+    Delivered(Delivered),
+    Interrupted(Interrupted),
+    HostClosed(Host, ShutDown),
+    Note(Option<Notification>),
+    Stood(bool),
+}
+
+/// The job in `slot`, when there is one: waited for, and the slot emptied.
+async fn job<T>(slot: &mut Option<BoxFuture<'static, T>>) -> T {
+    match slot {
+        Some(under_way) => {
+            let done = under_way.as_mut().await;
+            *slot = None;
+            done
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Wait for whatever comes next. Nothing is waited for anywhere else.
+#[allow(clippy::too_many_arguments)]
+async fn wake(
+    asks: Option<&mut mpsc::UnboundedReceiver<Ask>>,
+    writing: &mut Option<BoxFuture<'static, Written>>,
+    opening: &mut Option<BoxFuture<'static, Opened>>,
+    delivery: &mut Option<BoxFuture<'static, Delivered>>,
+    interrupting: &mut Option<BoxFuture<'static, Interrupted>>,
+    closing_host: &mut Option<BoxFuture<'static, (Host, ShutDown)>>,
+    notes: Option<&mut mpsc::UnboundedReceiver<Notification>>,
+    standing: Option<&mut watch::Receiver<Status>>,
+) -> Woke {
+    // No arm comes first: a run of notifications does not keep a word, or a write, waiting.
+    tokio::select! {
+        ask = async { match asks { Some(asks) => asks.recv().await, None => std::future::pending().await } } => Woke::Ask(ask),
+        stood = async { match standing { Some(standing) => standing.changed().await.is_ok(), None => std::future::pending().await } } => Woke::Stood(stood),
+        note = async { match notes { Some(notes) => notes.recv().await, None => std::future::pending().await } } => Woke::Note(note),
+        done = job(writing) => Woke::Written(done),
+        done = job(opening) => Woke::Opened(done),
+        done = job(delivery) => Woke::Delivered(done),
+        done = job(interrupting) => Woke::Interrupted(done),
+        (host, word) = job(closing_host) => Woke::HostClosed(host, word),
+    }
+}
+
+impl Keeper {
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Note something the keeper could not write down, or do.
+    fn note_trouble(&mut self, what: String) {
+        tracing::warn!(project = %self.project, "the Driver's keeper: {what}");
+        let count = self.trouble.as_ref().map_or(0, |earlier| earlier.count) + 1;
+        self.trouble = Some(Trouble { count, last: what, at: now() });
+        self.dirty = true;
+    }
+
+    /// Add to the list of what the Driver did. An entry for an item that is
+    /// in the list already takes that entry's place.
+    fn note(&mut self, kind: &'static str, item: Option<String>, over: bool, title: &str, detail: &str) {
+        self.seq += 1;
+        let entry = Activity { seq: self.seq, at: now(), kind, item: item.clone(), over, after_turn: self.newest_turn, title: kept(title, TITLE_BYTES), detail: kept(detail, DETAIL_BYTES) };
+        let size = |entry: &Activity| entry.title.len() + entry.detail.len() + 64;
+        let known = item.as_ref().and_then(|item| self.activity.iter().position(|earlier| earlier.item.as_ref() == Some(item)));
+        match known {
+            Some(at) => {
+                self.activity_bytes = self.activity_bytes + size(&entry) - size(&self.activity[at]);
+                // It keeps its place among the turns: where it began.
+                let (seq, after_turn) = (self.activity[at].seq, self.activity[at].after_turn);
+                self.activity[at] = Activity { seq, after_turn, ..entry };
+            }
+            None => {
+                self.activity_bytes += size(&entry);
+                self.activity.push_back(entry);
+            }
+        }
+        while self.activity.len() > ACTIVITY_ENTRIES || (self.activity.len() > 1 && self.activity_bytes > ACTIVITY_BYTES) {
+            if let Some(oldest) = self.activity.pop_front() {
+                self.activity_bytes -= size(&oldest);
+                self.activity_dropped += 1;
+            }
+        }
+        self.activity_changed = true;
+        self.dirty = true;
+    }
+
+    /// Take a word.
+    fn take(&mut self, ask: Ask) {
+        match ask {
+            // Whether it is taken is said where it is bound (`bind`), once what is on record under its id is known.
+            Ask::Say { request, asked, text, reply } => self.lane.push_back(Write::Lookup { request, asked, text, reply }),
+            Ask::End { conversation, reply } => {
+                let came = match self.conv.as_mut() {
+                    Some(conv) if conv.id == conversation => match &conv.lost {
+                        Some(why) => Err(Refused(why.clone())),
+                        None => {
+                            conv.end(ENDED_BY_USER);
+                            Ok(())
+                        }
+                    },
+                    _ => Err(Refused("that conversation is no longer the Driver's: nothing was ended".to_string())),
+                };
+                self.dirty = true;
+                let _ = reply.send(came);
+            }
+            Ask::Interrupt { conversation, turn, reply } => {
+                let came = self.interrupt(&conversation, &turn);
+                let _ = reply.send(came);
+            }
+            Ask::Close => {
+                self.closing = true;
+                if let Some(conv) = self.conv.as_mut() {
+                    conv.end(CLOSING);
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Ask Codex to interrupt `turn` of `conversation`, when that is the
+    /// turn that runs in the conversation that is there.
+    fn interrupt(&mut self, conversation: &str, turn: &str) -> Result<(), Refused> {
+        let stale = || Refused("that turn is no longer the one that runs: nothing was interrupted".to_string());
+        let conv = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none()).ok_or_else(stale)?;
+        if !conv.running.as_ref().is_some_and(|running| running.id == turn) {
+            return Err(stale());
+        }
+        let (Some(client), Some(thread)) = (conv.client.clone(), conv.thread.as_ref().map(|thread| thread.id.clone())) else {
+            return Err(stale());
+        };
+        if self.interrupting.is_some() {
+            return Err(Refused("Codex was asked to interrupt a turn already, and has not answered yet".to_string()));
+        }
+        let turn = turn.to_string();
+        self.interrupting = Some(Box::pin(async move {
+            let came = client.request("turn/interrupt", json!({"threadId": thread, "turnId": turn})).await;
+            Interrupted { turn, came: came.map(|_| ()).map_err(|failed| kept(&failed.to_string(), WHY_BYTES)) }
+        }));
+        self.note("note", None, true, "Codex was asked to interrupt the turn", "A command that the Driver's shell had started may run on.");
+        Ok(())
+    }
+
+    /// What a write came to.
+    fn written(&mut self, done: Written) {
+        match done {
+            Written::Looked { request, asked, text, reply, found } => {
+                let bound = match found {
+                    Err(failed) => Err(Refused(format!("the message could not be looked up, so nothing was saved: {}", said(&failed)))),
+                    Ok((false, _)) => Err(Refused(format!("the project `{}` is not enabled for native tasks: it has no Driver", kept(&self.project, 200)))),
+                    Ok((true, Some(existing))) => {
+                        let same_target = match &asked {
+                            None => existing.opened,
+                            Some(conversation) => existing.conversation.as_deref() == Some(conversation.as_str()),
+                        };
+                        let came = match (existing.text == text, same_target, existing.conversation) {
+                            (true, true, Some(conversation)) => {
+                                let delivery = existing.delivery.as_deref().map(Delivery::read).unwrap_or(Delivery::Unknown);
+                                Ok(Said { turn: existing.id, conversation, delivery, already: true })
+                            }
+                            (true, _, _) => Err(Refused("this message is on record already, for the conversation it was sent to: nothing was saved or sent again".to_string())),
+                            (false, _, _) => Err(Refused("this message's id is on record for another message: nothing was saved or sent".to_string())),
+                        };
+                        let _ = reply.send(came);
+                        return;
+                    }
+                    Ok((true, None)) => self.bind(asked.as_deref()),
+                };
+                match bound {
+                    Err(refused) => {
+                        let _ = reply.send(Err(refused));
+                    }
+                    // Next in the lane, before any other message is looked up: one id is saved once.
+                    Ok((conversation, opened)) => self.lane.push_front(Write::Insert { request, text, conversation, opened, reply }),
+                }
+            }
+            Written::Inserted { text, conversation, opened, reply, row } => match row {
+                Err(failed) => {
+                    // Nothing was begun for it: a conversation that this message was to begin is not there.
+                    if opened && self.conv.as_ref().is_some_and(|conv| conv.id == conversation && !conv.has_host) {
+                        self.conv = None;
+                    }
+                    self.dirty = true;
+                    let _ = reply.send(Err(Refused(format!("the message could not be saved: {}", said(&failed)))));
+                }
+                Ok(row) => {
+                    self.held.insert(row, conversation.clone());
+                    self.newest_turn = Some(row);
+                    self.dirty = true;
+                    let _ = reply.send(Ok(Said { turn: row, conversation: conversation.clone(), delivery: Delivery::Waiting, already: false }));
+                    match self.conv.as_mut().filter(|conv| conv.id == conversation) {
+                        Some(conv) => {
+                            conv.queue.push_back((row, text));
+                            if opened {
+                                self.open(conversation, row);
+                            }
+                        }
+                        // The conversation ended while the message was being saved. What marks
+                        // its unsent rows was asked for after this write, and finds this row.
+                        None => {}
+                    }
+                }
+            },
+            Written::Heard(Ok(())) => self.dirty = true,
+            Written::Heard(Err(failed)) => self.note_trouble(format!("a message of the Driver's could not be saved: {}", said(&failed))),
+            Written::Settled { conversation, came } => {
+                self.held.retain(|_, of| of != &conversation);
+                self.dirty = true;
+                if let Err(failed) = came {
+                    self.note_trouble(format!("what was never handed over of a conversation that ended could not be marked so: {}", said(&failed)));
+                }
+            }
+            Written::Unsent { row, came } => {
+                self.held.remove(&row);
+                self.dirty = true;
+                if let Err(failed) = came {
+                    self.note_trouble(format!("a message that was not handed over could not be marked so: {}", said(&failed)));
+                }
+            }
+        }
+    }
+
+    /// The conversation a new message is for: the one it names, when that is
+    /// there and open; or a new one, when it asks to begin one and none is
+    /// there. With whether the message begins it.
+    fn bind(&mut self, asked: Option<&str>) -> Result<(String, bool), Refused> {
+        if self.closing {
+            return Err(Refused(format!("{CLOSING}: the message was not saved")));
+        }
+        match (asked, self.conv.as_ref()) {
+            (_, Some(conv)) if conv.lost.is_some() => Err(Refused(conv.lost.clone().unwrap_or_default())),
+            (Some(named), Some(conv)) if conv.id == named && conv.over.is_none() => Ok((conv.id.clone(), false)),
+            (Some(_), _) => Err(Refused("that conversation has ended: the message was not saved or sent. Your next message begins a new conversation.".to_string())),
+            (None, Some(_)) => Err(Refused("a conversation with the Driver is there: the message was written to begin one, and was not saved or sent".to_string())),
+            (None, None) => {
+                let id = format!("c{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                self.conv = Some(Conv::new(id.clone()));
+                self.dirty = true;
+                Ok((id, true))
+            }
+        }
+    }
+
+    /// Begin the conversation's host: the message in `row` began it.
+    fn open(&mut self, conversation: String, row: i64) {
+        let (db, requests, world, project, limits) = (self.db.clone(), Arc::clone(&self.requests), Arc::clone(&self.world), self.project.clone(), self.limits);
+        let over = self.conv.as_ref().filter(|conv| conv.id == conversation).map(|conv| Arc::clone(&conv.over_flag));
+        self.opening = Some(Box::pin(async move {
+            let came = async {
+                let user_repo = world.user_repo(&project).await?.with_context(|| format!("the project `{project}` is not enabled for native tasks"))?;
+                let earlier = earlier_turns(&db, &project, row).await.map_err(|failed| format!("{failed:#}"));
+                // Ended while this was being prepared (the app is closing, say): no Codex is started for it.
+                if over.is_none_or(|over| over.load(Ordering::SeqCst)) {
+                    anyhow::bail!("the conversation was ended before Codex was started for it");
+                }
+                let seed = Seed { cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
+                let launch = {
+                    let world = Arc::clone(&world);
+                    move || world.launch(&user_repo)
+                };
+                let host = Host::start(&requests, &project, launch, seed, limits).await?;
+                anyhow::Ok((host, earlier))
+            }
+            .await;
+            Opened { conversation, came }
+        }));
+    }
+
+    /// What starting the host came to.
+    fn opened(&mut self, opened: Opened) {
+        self.dirty = true;
+        let Some(conv) = self.conv.as_mut().filter(|conv| conv.id == opened.conversation) else {
+            // Never so: a conversation stays until its start is through. A host nobody
+            // keeps ends by being let go of.
+            self.note_trouble("a Driver's host came for a conversation that is not there, and was let go of".to_string());
+            return;
+        };
+        match opened.came {
+            Ok((mut host, earlier)) => {
+                self.notes = host.notifications();
+                self.standing = Some(host.watch());
+                conv.client = Some(host.client());
+                conv.earlier = earlier;
+                conv.has_host = true;
+                conv.host = Some(host);
+            }
+            // Its own reason stands when it was ended first; else this is why it is over.
+            Err(failed) => conv.end(&format!("the Driver could not be started: {}", said(&failed))),
+        }
+    }
+
+    /// Hand the next waiting message over, when nothing stands in the way.
+    fn deliver(&mut self) {
+        let Some(conv) = self.conv.as_mut() else { return };
+        if self.delivery.is_some() || conv.over.is_some() || conv.host.is_none() {
+            return;
+        }
+        let (Some(client), Some(mut standing)) = (conv.client.clone(), self.standing.clone()) else { return };
+        let Some((row, text)) = conv.queue.pop_front() else { return };
+        let (db, world, project, gate) = (self.db.clone(), Arc::clone(&self.world), self.project.clone(), self.gate.clone());
+        let (conversation, earlier, generation, over) = (conv.id.clone(), conv.earlier.clone(), conv.generation, Arc::clone(&conv.over_flag));
+        let within = self.limits.start + START_MARGIN;
+        self.delivery = Some(Box::pin(async move {
+            const ENDED_FIRST: &str = "the conversation ended before this was handed over";
+            let not_sent = |why: String| Delivered { row, conversation: conversation.clone(), outcome: Outcome::NotSent(why), on_record: OnRecord::StillWaiting };
+            let thread = match thread_of(&mut standing, within).await {
+                Ok(thread) => thread,
+                Err(why) => return not_sent(why),
+            };
+            if over.load(Ordering::SeqCst) {
+                return not_sent(ENDED_FIRST.to_string());
+            }
+            let digest = world.digest(&project, earlier, &now(), generation).await;
+            if over.load(Ordering::SeqCst) {
+                return not_sent(ENDED_FIRST.to_string());
+            }
+            // Written before the request leaves: from here on it is not known that nothing was sent.
+            gate.pass().await;
+            let marked = match gate.fails("handing") {
+                true => Err(sqlx::Error::PoolClosed),
+                false => sqlx::query("UPDATE driver_turns SET delivery = 'handing' WHERE id = ? AND delivery = 'waiting'").bind(row).execute(db.pool()).await,
+            };
+            match marked {
+                Ok(done) if done.rows_affected() == 1 => {}
+                Ok(_) => return not_sent("the message's row no longer said that it waits; nothing was sent".to_string()),
+                Err(failed) => return not_sent(format!("it could not be written down that the message is being handed over, so nothing was sent: {}", kept(&failed.to_string(), WHY_BYTES))),
+            }
+            let asked = client
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": thread.id,
+                        "input": [{"type": "text", "text": text, "text_elements": []}],
+                        "additionalContext": digest.context(),
+                        "clientUserMessageId": format!("bhq-turn-{row}"),
+                    }),
+                )
+                .await;
+            let outcome = outcome_of(asked);
+            let (word, note, turn) = match &outcome {
+                Outcome::Submitted { turn } => (Delivery::Submitted, None, Some(turn.clone())),
+                Outcome::NotSent(why) => (Delivery::NotSent, Some(why.clone()), None),
+                Outcome::Unknown(why) => (Delivery::Unknown, Some(why.clone()), None),
+            };
+            gate.pass().await;
+            let kept_on_record = match gate.fails("outcome") {
+                true => Err(sqlx::Error::PoolClosed),
+                false => {
+                    sqlx::query("UPDATE driver_turns SET delivery = ?, delivery_note = ?, turn_id = ? WHERE id = ? AND delivery = 'handing'")
+                        .bind(word.word())
+                        .bind(note)
+                        .bind(turn)
+                        .bind(row)
+                        .execute(db.pool())
+                        .await
+                }
+            };
+            let on_record = match kept_on_record {
+                Ok(done) if done.rows_affected() == 1 => OnRecord::Written,
+                Ok(_) => OnRecord::Unwritten("its row no longer said that it was being handed over".to_string()),
+                Err(failed) => OnRecord::Unwritten(kept(&failed.to_string(), WHY_BYTES)),
+            };
+            Delivered { row, conversation, outcome, on_record }
+        }));
+    }
+
+    /// What a hand-over came to.
+    fn delivered(&mut self, done: Delivered) {
+        self.dirty = true;
+        let conv = self.conv.as_mut().filter(|conv| conv.id == done.conversation);
+        match done.on_record {
+            OnRecord::Written => {
+                self.held.remove(&done.row);
+            }
+            // The keeper holds it no longer, and its row says no more than that it was being
+            // handed over: it reads as "not known", which is what is known of it here.
+            OnRecord::Unwritten(why) => {
+                self.held.remove(&done.row);
+                self.note_trouble(format!("what became of handing a message over could not be written down ({why}): its row says no more than that it was being handed over"));
+            }
+            // Nothing left bot-hq for it. When its conversation is over, what marks that
+            // conversation's unsent messages marks this one. When the conversation goes on,
+            // it is marked by itself, in its turn among the writes.
+            OnRecord::StillWaiting => {
+                let goes_on = conv.as_ref().is_some_and(|conv| conv.over.is_none());
+                if let (true, Outcome::NotSent(why)) = (goes_on, &done.outcome) {
+                    self.lane.push_back(Write::Unsent { row: done.row, why: why.clone() });
+                }
+            }
+        }
+        if let (Outcome::Submitted { turn }, Some(conv)) = (&done.outcome, self.conv.as_mut().filter(|conv| conv.id == done.conversation)) {
+            conv.turn_runs(turn);
+        }
+    }
+
+    /// What Codex notified of.
+    fn heard(&mut self, note: Notification) {
+        let Some(conv) = self.conv.as_mut() else { return };
+        // The thread, when the host's standing has it and the keeper has not read it yet.
+        if conv.thread.is_none() {
+            if let Some(Status::Running(thread)) = self.standing.as_ref().map(|standing| standing.borrow().clone()) {
+                conv.thread = Some(thread);
+            }
+        }
+        let own = conv.thread.as_ref().map(|thread| thread.id.as_str());
+        match (own, note.params.get("threadId").and_then(Value::as_str)) {
+            (Some(own), Some(named)) if own == named => {}
+            // Another thread's: a sub-agent's, say. It is not the conversation.
+            (_, Some(_)) => {
+                self.other_threads += 1;
+                self.dirty = true;
+                return;
+            }
+            // No thread's: the account's, the server's.
+            (_, None) => return,
+        }
+        let words = |pointer: &str| note.params.pointer(pointer).and_then(Value::as_str).map(str::to_string);
+        match note.method.as_str() {
+            "turn/started" => {
+                if let Some(turn) = words("/turn/id") {
+                    conv.turn_runs(&turn);
+                    self.dirty = true;
+                }
+            }
+            "turn/completed" => {
+                let Some(turn) = words("/turn/id") else { return };
+                conv.turn_over(&turn);
+                self.dirty = true;
+                match words("/turn/status").as_deref() {
+                    Some("failed") => {
+                        let why = words("/turn/error/message").unwrap_or_else(|| "Codex gave no reason".to_string());
+                        self.note("note", None, true, "The Driver's turn failed", &why);
+                    }
+                    Some("interrupted") => self.note("note", None, true, "The Driver's turn was interrupted", ""),
+                    _ => {}
+                }
+            }
+            "item/started" | "item/completed" => {
+                let over = note.method == "item/completed";
+                let Some(item) = note.params.get("item") else { return };
+                let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                let turn = words("/turnId");
+                match item.get("type").and_then(Value::as_str) {
+                    Some("agentMessage") if over => {
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+                        if text.trim().is_empty() {
+                            return;
+                        }
+                        // Codex's own mark, when it is one of the three it has. No mark is no mark.
+                        let phase = item.get("phase").and_then(Value::as_str).filter(|phase| ["commentary", "partial_answer", "final_answer"].contains(phase)).map(str::to_string);
+                        let conversation = conv.id.clone();
+                        self.lane.push_back(Write::Heard { conversation, item: id, turn, phase, text: clip_chars(text, usize::MAX) });
+                    }
+                    Some("contextCompaction") if over => self.compacted(turn),
+                    _ => {
+                        if let Some((kind, title, detail)) = activity_of(item) {
+                            self.note(kind, id, over, &title, &detail);
+                        }
+                    }
+                }
+            }
+            "thread/compacted" => self.compacted(words("/turnId")),
+            "error" => {
+                let why = words("/error/message").unwrap_or_else(|| "Codex gave no reason".to_string());
+                let retried = note.params.get("willRetry").and_then(Value::as_bool).unwrap_or(false);
+                self.note("note", None, true, if retried { "Codex reported an error, and tries again" } else { "Codex reported an error" }, &why);
+            }
+            "warning" | "configWarning" => {
+                let what = words("/message").or_else(|| words("/summary")).unwrap_or_default();
+                self.note("note", None, true, "Codex gave a warning", &what);
+            }
+            "model/rerouted" => self.note("note", None, true, "Codex answered with another model than the one it was set to", &note.params.to_string()),
+            "thread/closed" => self.note("note", None, true, "Codex closed the conversation's thread", ""),
+            _ => {}
+        }
+    }
+
+    /// Codex compacted the conversation's context: what bot-hq told it of
+    /// its records may be gone from it. The next message carries all of the
+    /// digest again. Codex tells of one compaction in two ways; it is
+    /// counted once for a turn.
+    fn compacted(&mut self, turn: Option<String>) {
+        let Some(conv) = self.conv.as_mut() else { return };
+        if turn.is_some() && conv.compacted_in == turn {
+            return;
+        }
+        conv.compacted_in = turn;
+        conv.generation += 1;
+        self.note("note", None, true, "Codex compacted the conversation's context", "bot-hq's records are sent again, all of them, with your next message. They are not sent into the turn that was running.");
+    }
+
+    /// The host's standing changed.
+    fn stood(&mut self) {
+        self.dirty = true;
+        let Some(status) = self.standing.as_mut().map(|standing| standing.borrow_and_update().clone()) else { return };
+        let Some(conv) = self.conv.as_mut() else { return };
+        match status {
+            Status::Starting => {}
+            Status::Running(thread) => conv.thread = Some(thread),
+            // The host is ending by itself: Codex ended, or its first steps failed.
+            Status::Ending { why, .. } | Status::Ended { why, .. } | Status::Lost { why } => conv.end(&why),
+        }
+    }
+
+    /// What ending the host came to.
+    fn host_closed(&mut self, host: Host, word: ShutDown) {
+        self.dirty = true;
+        let Some(conv) = self.conv.as_mut() else { return };
+        conv.broken_work = host.broken_work();
+        match (word, host.status()) {
+            (ShutDown::Over, Status::Ended { why, exit, under_it, last_words }) => {
+                // Everything Codex had notified of before its end is taken in.
+                if let Some(mut notes) = self.notes.take() {
+                    while let Ok(note) = notes.try_recv() {
+                        self.heard(note);
+                    }
+                }
+                self.standing = None;
+                let Some(conv) = self.conv.as_mut() else { return };
+                conv.has_host = false;
+                self.last_words = last_words.map(|words| (conv.id.clone(), words));
+                self.last = Some((conv.id.clone(), Standing::Ended { why, exit, under_it }));
+            }
+            (_, Status::Lost { why }) => {
+                // Kept, and never ended: nothing saw its process end.
+                conv.lost = Some(why);
+                conv.host = Some(host);
+            }
+            // Held up. It is the host's still; it is asked again.
+            (_, _) => conv.host = Some(host),
+        }
+    }
+
+    /// Move on with whatever can be moved on with. Waits for nothing.
+    fn advance(&mut self) {
+        if self.writing.is_none() {
+            if let Some(next) = self.lane.pop_front() {
+                self.writing = Some(self.write(next));
+            }
+        }
+        let Some(conv) = self.conv.as_mut() else { return };
+        if conv.lost.is_some() {
+            return;
+        }
+        let Some(why) = conv.over.clone() else {
+            self.deliver();
+            return;
+        };
+        // Over. Its host is told to end and waited for; then what of it was never handed over is marked.
+        if let Some(mut host) = conv.host.take() {
+            if self.closing_host.is_none() {
+                self.closing_host = Some(Box::pin(async move {
+                    let word = host.shut_down(&why, END_WAIT).await;
+                    (host, word)
+                }));
+            } else {
+                conv.host = Some(host);
+            }
+            return;
+        }
+        let nothing_under_way = self.opening.is_none() && self.delivery.is_none() && self.closing_host.is_none() && self.interrupting.is_none();
+        if !conv.has_host && nothing_under_way {
+            if self.last.as_ref().is_none_or(|(of, _)| of != &conv.id) {
+                self.last = Some((conv.id.clone(), Standing::NotStarted { why: why.clone() }));
+            }
+            self.lane.push_back(Write::Settle { conversation: conv.id.clone(), why });
+            self.conv = None;
+            self.dirty = true;
+            self.advance();
+        }
+    }
+
+    /// One write, as a job.
+    fn write(&self, write: Write) -> BoxFuture<'static, Written> {
+        let (db, project, gate) = (self.db.clone(), self.project.clone(), self.gate.clone());
+        match write {
+            Write::Lookup { request, asked, text, reply } => Box::pin(async move {
+                gate.pass().await;
+                let found = async {
+                    let enabled: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects_native WHERE project = ?").bind(&project).fetch_optional(db.pool()).await.context("asking whether the project is enabled")?;
+                    let row: Option<(i64, String, Option<String>, i64, Option<String>)> =
+                        sqlx::query_as("SELECT id, text, conversation, opened, delivery FROM driver_turns WHERE project = ? AND request = ?")
+                            .bind(&project)
+                            .bind(&request)
+                            .fetch_optional(db.pool())
+                            .await
+                            .context("looking for a message under this id")?;
+                    anyhow::Ok((enabled.is_some(), row.map(|(id, text, conversation, opened, delivery)| Existing { id, text, conversation, opened: opened != 0, delivery })))
+                }
+                .await;
+                Written::Looked { request, asked, text, reply, found }
+            }),
+            Write::Insert { request, text, conversation, opened, reply } => Box::pin(async move {
+                gate.pass().await;
+                let row = sqlx::query(
+                    "INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting')",
+                )
+                .bind(&project)
+                .bind(Channel::Chat.word())
+                .bind(Speaker::User.word())
+                .bind(&text)
+                .bind(now())
+                .bind(&request)
+                .bind(&conversation)
+                .bind(i64::from(opened))
+                .execute(db.pool())
+                .await
+                .map(|done| done.last_insert_rowid())
+                .context("saving the message");
+                Written::Inserted { text, conversation, opened, reply, row }
+            }),
+            Write::Heard { conversation, item, turn, phase, text } => Box::pin(async move {
+                gate.pass().await;
+                // `OR IGNORE`: a message Codex reports a second time is the row that is there.
+                let came = sqlx::query(
+                    "INSERT OR IGNORE INTO driver_turns (project, channel, role, text, created_at, conversation, item_id, turn_id, phase)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&project)
+                .bind(Channel::Chat.word())
+                .bind(Speaker::Driver.word())
+                .bind(&text)
+                .bind(now())
+                .bind(&conversation)
+                .bind(&item)
+                .bind(&turn)
+                .bind(&phase)
+                .execute(db.pool())
+                .await
+                .map(|_| ())
+                .context("saving a message of the Driver's");
+                Written::Heard(came)
+            }),
+            Write::Settle { conversation, why } => Box::pin(async move {
+                gate.pass().await;
+                let never = format!("it was never handed over: {why}");
+                let unknown = format!("the conversation ended before what became of handing this over was on record: {why}");
+                // Both notes are chosen by what the row said before this statement.
+                let came = sqlx::query(
+                    "UPDATE driver_turns SET delivery_note = CASE delivery WHEN 'handing' THEN ? ELSE ? END,
+                                             delivery = CASE delivery WHEN 'handing' THEN 'unknown' ELSE 'not_sent' END
+                     WHERE project = ? AND conversation = ? AND delivery IN ('waiting', 'handing')",
+                )
+                .bind(&unknown)
+                .bind(&never)
+                .bind(&project)
+                .bind(&conversation)
+                .execute(db.pool())
+                .await
+                .map(|_| ())
+                .context("marking what was never handed over");
+                Written::Settled { conversation, came }
+            }),
+            Write::Unsent { row, why } => Box::pin(async move {
+                gate.pass().await;
+                let came = sqlx::query("UPDATE driver_turns SET delivery = 'not_sent', delivery_note = ? WHERE id = ? AND delivery = 'waiting'")
+                    .bind(format!("it was not handed over: {why}"))
+                    .bind(row)
+                    .execute(db.pool())
+                    .await
+                    .map(|_| ())
+                    .context("marking a message that was not handed over");
+                Written::Unsent { row, came }
+            }),
+        }
+    }
+
+    /// Say where the keeper stands, when something changed.
+    fn publish(&mut self) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        let host_standing = self.standing.as_ref().map(|standing| standing.borrow().clone());
+        let (conversation, standing, turn, waiting, generation, broken_work) = match &self.conv {
+            None => match &self.last {
+                Some((conversation, standing)) => (Some(conversation.clone()), standing.clone(), None, 0, 0, 0),
+                None => (None, Standing::Absent, None, 0, 0, 0),
+            },
+            Some(conv) => {
+                let standing = match (&conv.lost, &conv.over, host_standing) {
+                    (Some(why), _, _) => Standing::Lost { why: why.clone() },
+                    (None, _, Some(Status::Ending { why, held_up })) => Standing::Ending { why, held_up },
+                    (None, _, Some(Status::Ended { why, .. })) => Standing::Ending { why, held_up: None },
+                    (None, _, Some(Status::Lost { why })) => Standing::Lost { why },
+                    (None, Some(why), _) => Standing::Ending { why: why.clone(), held_up: None },
+                    (None, None, Some(Status::Running(thread))) => Standing::Running(thread),
+                    (None, None, Some(Status::Starting) | None) => Standing::Starting,
+                };
+                let broken_work = conv.host.as_ref().map_or(conv.broken_work, Host::broken_work);
+                let waiting = conv.queue.len() + usize::from(self.delivery.is_some());
+                (Some(conv.id.clone()), standing, conv.running.clone(), waiting, conv.generation, broken_work)
+            }
+        };
+        let under_way = {
+            let mut jobs = Vec::new();
+            for (there, what) in [
+                (self.writing.is_some() || !self.lane.is_empty(), "a write to the database"),
+                (self.opening.is_some(), "the start of Codex"),
+                (self.delivery.is_some(), "a message's hand-over"),
+                (self.interrupting.is_some(), "an interrupt"),
+                (self.closing_host.is_some(), "the end of its Codex process"),
+            ] {
+                if there {
+                    jobs.push(what);
+                }
+            }
+            match (&standing, jobs.is_empty()) {
+                (Standing::Ending { held_up: Some(held_up), .. }, _) => held_up.clone(),
+                (_, true) => "nothing that it knows of".to_string(),
+                (_, false) => jobs.join(", "),
+            }
+        };
+        let has_last_words = self.last_words.as_ref().is_some_and(|(of, _)| Some(of) == conversation.as_ref());
+        let activity = std::mem::take(&mut self.activity_changed).then(|| self.activity.iter().cloned().collect::<Vec<_>>());
+        {
+            let mut shown = self.shown();
+            let activity = activity.unwrap_or_else(|| std::mem::take(&mut shown.view.activity));
+            shown.view = StatusView {
+                has_last_words,
+                conversation,
+                standing,
+                turn,
+                waiting,
+                generation,
+                broken_work,
+                trouble: self.trouble.clone(),
+                activity,
+                activity_dropped: self.activity_dropped,
+                other_threads: self.other_threads,
+            };
+            shown.held = self.held.clone();
+            shown.last_words = self.last_words.clone();
+            shown.under_way = under_way;
+        }
+        let _ = self.changes.send(Changed { project: self.project.clone() });
+    }
+
+    /// The keeper's life: until the area's end, or until nobody can ask it
+    /// anything any more.
+    async fn run(mut self, mut asks: mpsc::UnboundedReceiver<Ask>) -> Left {
+        let _gone = Gone(Arc::clone(&self.shown));
+        let mut asks_open = true;
+        loop {
+            self.advance();
+            self.publish();
+            let nothing_under_way = self.writing.is_none() && self.lane.is_empty() && self.opening.is_none() && self.delivery.is_none() && self.interrupting.is_none() && self.closing_host.is_none();
+            if self.closing && nothing_under_way {
+                match &self.conv {
+                    None => return Left::Clean,
+                    Some(conv) => {
+                        if let Some(why) = &conv.lost {
+                            return Left::Lost(why.clone());
+                        }
+                    }
+                }
+            }
+            let woke = wake(
+                asks_open.then_some(&mut asks),
+                &mut self.writing,
+                &mut self.opening,
+                &mut self.delivery,
+                &mut self.interrupting,
+                &mut self.closing_host,
+                self.notes.as_mut(),
+                self.standing.as_mut(),
+            )
+            .await;
+            match woke {
+                Woke::Ask(Some(ask)) => self.take(ask),
+                // Nobody can ask any more: as at the area's end.
+                Woke::Ask(None) => {
+                    asks_open = false;
+                    self.take(Ask::Close);
+                }
+                Woke::Written(done) => self.written(done),
+                Woke::Opened(opened) => self.opened(opened),
+                Woke::Delivered(done) => self.delivered(done),
+                Woke::Interrupted(done) => match done.came {
+                    Ok(()) => self.note("note", None, true, "Codex interrupted the turn", &format!("turn {}", done.turn)),
+                    Err(why) => self.note("note", None, true, "Codex did not interrupt the turn", &format!("turn {}: {why}", done.turn)),
+                },
+                Woke::HostClosed(host, word) => self.host_closed(host, word),
+                Woke::Note(Some(note)) => self.heard(note),
+                Woke::Note(None) => self.notes = None,
+                Woke::Stood(true) => self.stood(),
+                Woke::Stood(false) => self.standing = None,
+            }
+        }
+    }
+}
+
+/// A keeper, as the Drivers hold it.
+struct Kept {
+    asks: mpsc::UnboundedSender<Ask>,
+    shown: Arc<Mutex<Shown>>,
+    /// The keeper's task, until it has been seen to end.
+    task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Left>>>>,
+}
+
+/// The Drivers of the app's projects.
+pub struct Drivers {
+    db: NativeDb,
+    requests: Arc<Requests>,
+    world: Arc<dyn World>,
+    limits: Limits,
+    keepers: Mutex<HashMap<String, Kept>>,
+    changes: broadcast::Sender<Changed>,
+    closing: AtomicBool,
+    /// What a keeper's end came to, once it was seen, by project.
+    left: Mutex<HashMap<String, Result<Left, String>>>,
+    gate: Gate,
+}
+
+impl Drivers {
+    pub fn new(db: NativeDb, requests: Arc<Requests>, world: Arc<dyn World>, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            requests,
+            world,
+            limits,
+            keepers: Mutex::default(),
+            changes: broadcast::channel(256).0,
+            closing: AtomicBool::new(false),
+            left: Mutex::default(),
+            gate: Gate::default(),
+        })
+    }
+
+    /// The requests Codex puts to the Drivers' hosts.
+    pub fn requests(&self) -> &Arc<Requests> {
+        &self.requests
+    }
+
+    /// What changes, as it changes.
+    pub fn changes(&self) -> broadcast::Receiver<Changed> {
+        self.changes.subscribe()
+    }
+
+    fn keepers(&self) -> MutexGuard<'_, HashMap<String, Kept>> {
+        self.keepers.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// For the tests: hold every write of every keeper until the returned
+    /// gate is given permits.
+    #[cfg(test)]
+    pub(in crate::native) fn hold_writes(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.gate.held.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// For the tests: from now on the write `which` of a hand-over fails
+    /// (`handing` or `outcome`), or none does.
+    #[cfg(test)]
+    fn fail_write(&self, which: Option<&'static str>) {
+        *self.gate.failing.lock().unwrap() = which;
+    }
+
+    /// The way to ask `project`'s keeper, which is made when there is none.
+    /// A keeper is tracked from the moment it is made: nothing is waited
+    /// for between its making and its being kept.
+    fn asks_of(&self, project: &str, make: bool) -> Option<mpsc::UnboundedSender<Ask>> {
+        let mut keepers = self.keepers();
+        if let Some(kept) = keepers.get(project) {
+            return Some(kept.asks.clone());
+        }
+        if !make || self.closing.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (asks, heard) = mpsc::unbounded_channel();
+        let shown = Arc::new(Mutex::new(Shown { view: StatusView::absent(), held: HashMap::new(), last_words: None, under_way: String::new() }));
+        let keeper = Keeper {
+            project: project.to_string(),
+            db: self.db.clone(),
+            requests: Arc::clone(&self.requests),
+            world: Arc::clone(&self.world),
+            limits: self.limits,
+            shown: Arc::clone(&shown),
+            changes: self.changes.clone(),
+            gate: self.gate.clone(),
+            closing: false,
+            conv: None,
+            last: None,
+            notes: None,
+            standing: None,
+            lane: VecDeque::new(),
+            writing: None,
+            opening: None,
+            delivery: None,
+            interrupting: None,
+            closing_host: None,
+            held: HashMap::new(),
+            newest_turn: None,
+            activity: VecDeque::new(),
+            activity_bytes: 0,
+            activity_dropped: 0,
+            other_threads: 0,
+            trouble: None,
+            last_words: None,
+            seq: 0,
+            activity_changed: false,
+            dirty: false,
+        };
+        let task = tokio::spawn(keeper.run(heard));
+        keepers.insert(project.to_string(), Kept { asks: asks.clone(), shown, task: Arc::new(tokio::sync::Mutex::new(Some(task))) });
+        Some(asks)
+    }
+
+    /// Hand `ask` to the project's keeper and wait for its answer.
+    async fn ask<T>(&self, project: &str, make: bool, ask: impl FnOnce(oneshot::Sender<Result<T, Refused>>) -> Ask) -> Result<T, Refused> {
+        let gone = || Refused(NOT_SET_UP.to_string());
+        let asks = self.asks_of(project, make).ok_or_else(|| match make {
+            true => Refused(format!("{CLOSING}: nothing was done")),
+            false => Refused("the project's Driver has no conversation in this run of bot-hq".to_string()),
+        })?;
+        let (reply, answer) = oneshot::channel();
+        asks.send(ask(reply)).map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
+    }
+
+    /// A message of the user's for `project`'s Driver.
+    ///
+    /// `request` is the id the window gave this message: the same id with
+    /// the same text and target again is the same message, answered with
+    /// the row that is there. `conversation` is the conversation the user
+    /// was looking at, or `None` when the message is to begin one.
+    ///
+    /// Only what comes in through the window's own command may be handed in
+    /// here: what this saves is saved as the user's.
+    pub async fn say(&self, project: &str, request: &str, conversation: Option<&str>, text: &str) -> Result<Said, Refused> {
+        let well_formed = !request.is_empty() && request.len() <= REQUEST_BYTES && request.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !well_formed {
+            return Err(Refused("the message has no usable id of its own: nothing was saved".to_string()));
+        }
+        if text.trim().is_empty() {
+            return Err(Refused("the message is empty: nothing was saved".to_string()));
+        }
+        let many = text.chars().count();
+        if many > MESSAGE_CHARS {
+            return Err(Refused(format!("the message has {many} characters, and one message has at most {MESSAGE_CHARS}: nothing was saved")));
+        }
+        let (request, asked, text) = (request.to_string(), conversation.map(str::to_string), text.to_string());
+        self.ask(project, true, move |reply| Ask::Say { request, asked, text, reply }).await
+    }
+
+    /// End `conversation` of `project`'s Driver: its Codex process, with
+    /// what hangs under it. Nothing is done when that conversation is not
+    /// the one that is there.
+    pub async fn end_conversation(&self, project: &str, conversation: &str) -> Result<(), Refused> {
+        let conversation = conversation.to_string();
+        self.ask(project, false, move |reply| Ask::End { conversation, reply }).await
+    }
+
+    /// Ask Codex to interrupt `turn` of `conversation`. Nothing is done
+    /// when that is not the turn that runs. That Codex was asked is what
+    /// `Ok` says; what came of it is noted in what the Driver did.
+    pub async fn interrupt(&self, project: &str, conversation: &str, turn: &str) -> Result<(), Refused> {
+        let (conversation, turn) = (conversation.to_string(), turn.to_string());
+        self.ask(project, false, move |reply| Ask::Interrupt { conversation, turn, reply }).await
+    }
+
+    /// Where `project`'s Driver stands.
+    pub fn status(&self, project: &str) -> StatusView {
+        match self.keepers().get(project) {
+            Some(kept) => kept.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).view.clone(),
+            None => StatusView::absent(),
+        }
+    }
+
+    /// What the Codex process of `conversation` last wrote to its error
+    /// output, when it has ended and wrote something. It is Codex's own
+    /// text and can hold anything: it is given to the user who asks for
+    /// it, and to nothing else.
+    pub fn last_words(&self, project: &str, conversation: &str) -> Option<String> {
+        let keepers = self.keepers();
+        let shown = keepers.get(project)?.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        shown.last_words.as_ref().filter(|(of, _)| of == conversation).map(|(_, words)| words.0.clone())
+    }
+
+    /// A page of `project`'s saved turns: the newest [`PAGE`] before
+    /// `before` (or the newest of all), oldest first, and whether there are
+    /// older ones.
+    pub async fn history(&self, project: &str, before: Option<i64>) -> Result<(Vec<TurnRow>, bool)> {
+        type Row = (i64, String, String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, Option<String>);
+        let mut rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, channel, role, text, created_at, conversation, opened, turn_id, phase, delivery, delivery_note
+             FROM driver_turns WHERE project = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+        )
+        .bind(project)
+        .bind(before)
+        .bind(before)
+        .bind(PAGE + 1)
+        .fetch_all(self.db.pool())
+        .await
+        .context("reading the saved turns")?;
+        let more = rows.len() as i64 > PAGE;
+        rows.truncate(PAGE as usize);
+        let held: HashMap<i64, String> = match self.keepers().get(project) {
+            Some(kept) => kept.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).held.clone(),
+            None => HashMap::new(),
+        };
+        let turns = rows
+            .into_iter()
+            .rev()
+            .map(|(id, channel, role, text, at, conversation, opened, turn_id, phase, delivery, delivery_note)| {
+                let delivery = delivery.as_deref().map(Delivery::read);
+                let cut = text.chars().count() > SHOWN_CHARS;
+                TurnRow {
+                    id,
+                    at,
+                    from: Speaker::read(&role),
+                    over: Channel::read(&channel),
+                    text: if cut { text.chars().take(SHOWN_CHARS).collect() } else { text },
+                    cut,
+                    conversation,
+                    opened: opened != 0,
+                    turn_id,
+                    phase,
+                    left: matches!(delivery, Some(Delivery::Waiting | Delivery::Handing)) && !held.contains_key(&id),
+                    delivery,
+                    delivery_note,
+                }
+            })
+            .collect();
+        Ok((turns, more))
+    }
+
+    /// End every Driver, by `deadline`: no new word is taken, every
+    /// conversation is ended, every keeper is waited for until nothing of
+    /// it is under way, and the Drivers' requests must be at rest. `Ok`
+    /// only then: nothing of the Drivers can write any more. `Err` says
+    /// what would not end, or what is not known to have ended. It can be
+    /// asked again: what was still under way is still owned, and waited
+    /// for again.
+    pub async fn end(&self, deadline: Instant) -> Result<(), String> {
+        self.closing.store(true, Ordering::SeqCst);
+        let all: Vec<(String, mpsc::UnboundedSender<Ask>, Arc<Mutex<Shown>>, Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Left>>>>)> =
+            self.keepers().iter().map(|(project, kept)| (project.clone(), kept.asks.clone(), Arc::clone(&kept.shown), Arc::clone(&kept.task))).collect();
+        for (_, asks, _, _) in &all {
+            let _ = asks.send(Ask::Close);
+        }
+        for (project, _, shown, task) in &all {
+            let late = || {
+                let under_way = shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).under_way.clone();
+                format!("the Driver of `{project}` had not ended when the time for ending was up; still under way: {under_way}")
+            };
+            let Ok(mut task) = tokio::time::timeout_at(deadline, task.lock()).await else {
+                return Err(late());
+            };
+            if let Some(running) = task.as_mut() {
+                let came = match tokio::time::timeout_at(deadline, running).await {
+                    Err(_) => return Err(late()),
+                    Ok(Ok(left)) => Ok(left),
+                    Ok(Err(broke)) => Err(if broke.is_panic() { "it panicked" } else { "it was ended from outside" }.to_string()),
+                };
+                *task = None;
+                self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(project.clone(), came);
+            }
+            match self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(project) {
+                Some(Ok(Left::Clean)) | None => {}
+                Some(Ok(Left::Lost(why))) => return Err(format!("the Driver of `{project}` is lost: {why}")),
+                Some(Err(how)) => return Err(format!("the keeper of `{project}`'s Driver broke off ({how}); what it had under way is not known to have ended")),
+            }
+        }
+        if !self.requests.at_rest(deadline.saturating_duration_since(Instant::now())).await {
+            return Err("a request of a Driver's Codex could still be written down when the time for ending was up".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// The tests' stand-ins for Codex, for its process and for the world around
+/// a keeper: for the tests of this file and of whoever keeps the Drivers.
+#[cfg(test)]
+pub(in crate::native) mod stand_in {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use crate::native::driver::host::{End, Exit, NoTools, Process};
+    use crate::native::driver::memory::{Gathered, Summary};
+
+    pub(in crate::native) const PROJECT: &str = "pilot";
+    pub(in crate::native) const THREAD: &str = "thr_driver";
+    pub(in crate::native) const KILLED: &str = "it was ended from outside (signal 9)";
+
+    /// The test's stand-in for the app-server: what it says, and what it hears.
+    pub(in crate::native) struct Codex {
+        says: tokio::io::DuplexStream,
+        hears: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    }
+
+    impl Codex {
+        pub(in crate::native) async fn say(&mut self, line: Value) {
+            self.says.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            self.says.flush().await.unwrap();
+        }
+
+        /// The next line it hears: within two seconds, or the test fails.
+        pub(in crate::native) async fn hear(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(2), self.hears.next_line()).await.expect("Codex heard nothing").unwrap().expect("the host closed its side");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// Whether it hears nothing for a moment. (The host closing its side is nothing heard, too.)
+        pub(in crate::native) async fn hears_nothing(&mut self) -> bool {
+            !matches!(tokio::time::timeout(Duration::from_millis(150), self.hears.next_line()).await, Ok(Ok(Some(_))))
+        }
+
+        /// Answer the host's own request `method`, which is the next thing heard. What it was asked with.
+        pub(in crate::native) async fn answer(&mut self, method: &str, result: Value) -> Value {
+            let heard = self.hear().await;
+            assert_eq!(heard["method"], method, "{heard}");
+            self.say(json!({"id": heard["id"], "result": result})).await;
+            heard["params"].clone()
+        }
+
+        /// Refuse the host's own request `method`, which is the next thing heard.
+        pub(in crate::native) async fn refuse(&mut self, method: &str, code: i64, message: &str) -> Value {
+            let heard = self.hear().await;
+            assert_eq!(heard["method"], method, "{heard}");
+            self.say(json!({"id": heard["id"], "error": {"code": code, "message": message}})).await;
+            heard["params"].clone()
+        }
+
+        /// The first steps, answered as a Codex that is signed in does.
+        pub(in crate::native) async fn first_steps(&mut self) {
+            self.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
+            assert_eq!(self.hear().await["method"], "initialized");
+            self.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
+            self.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}})).await;
+        }
+
+        /// Take a message for the turn `turn`, as Codex does: the answer names the turn.
+        pub(in crate::native) async fn takes(&mut self, turn: &str) -> Value {
+            self.answer("turn/start", json!({"turn": {"id": turn, "status": "inProgress", "items": []}})).await
+        }
+
+        pub(in crate::native) async fn notify(&mut self, method: &str, params: Value) {
+            self.say(json!({"method": method, "params": params})).await;
+        }
+
+        /// A finished message of the Driver's, on `thread`.
+        pub(in crate::native) async fn driver_says(&mut self, thread: &str, turn: &str, item: &str, phase: Option<&str>, text: &str) {
+            self.notify("item/completed", json!({"threadId": thread, "turnId": turn, "completedAtMs": 1, "item": {"type": "agentMessage", "id": item, "text": text, "phase": phase}})).await;
+        }
+    }
+
+    /// The test's stand-in for the process.
+    pub(in crate::native) struct Stand {
+        ended: watch::Sender<Option<String>>,
+        kills: Arc<AtomicUsize>,
+        /// Telling it to end breaks off: the host's own work breaks with it.
+        pub(in crate::native) kill_breaks: bool,
+        pub(in crate::native) last_words: Option<String>,
+        /// How long after it was told to end it does end, when not at once.
+        pub(in crate::native) dies_after: Option<Duration>,
+    }
+
+    impl Drop for Stand {
+        fn drop(&mut self) {
+            if self.ended.borrow().is_none() {
+                self.ended.send_replace(Some(KILLED.to_string()));
+            }
+        }
+    }
+
+    impl Process for Stand {
+        fn kill(&mut self) {
+            if self.ended.borrow().is_some() {
+                return;
+            }
+            if self.kill_breaks {
+                panic!("telling the process to end broke off");
+            }
+            if self.kills.fetch_add(1, Ordering::SeqCst) > 0 && self.dies_after.is_some() {
+                return;
+            }
+            match self.dies_after {
+                None => {
+                    self.ended.send_replace(Some(KILLED.to_string()));
+                }
+                Some(later) => {
+                    let ended = self.ended.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(later);
+                        ended.send_replace(Some(KILLED.to_string()));
+                    });
+                }
+            }
+        }
+
+        fn ended(&mut self) -> BoxFuture<'_, End> {
+            let told = self.kills.load(Ordering::SeqCst) > 0;
+            let mut standing = self.ended.subscribe();
+            let last_words = self.last_words.clone().map(LastWords);
+            Box::pin(async move {
+                match standing.wait_for(|standing| standing.is_some()).await.map(|standing| standing.clone()) {
+                    Ok(Some(how)) => End::Seen(Exit { how, last_words, under_it: if told { UnderIt::ToldToEnd { many: 0, still_there: 0 } } else { UnderIt::NotLookedFor } }),
+                    _ => End::Unseen("the stand-in is gone".to_string()),
+                }
+            })
+        }
+    }
+
+    /// What the test sees of a stand-in process.
+    #[derive(Clone)]
+    pub(in crate::native) struct Seen {
+        ended: watch::Sender<Option<String>>,
+        kills: Arc<AtomicUsize>,
+    }
+
+    impl Seen {
+        pub(in crate::native) fn killed(&self) -> bool {
+            self.kills.load(Ordering::SeqCst) > 0
+        }
+
+        /// The process ends by itself.
+        pub(in crate::native) fn exits(&self, how: &str) {
+            self.ended.send_replace(Some(how.to_string()));
+        }
+    }
+
+    /// The world around the keepers, for the tests.
+    #[derive(Default)]
+    pub(in crate::native) struct TestWorld {
+        /// The processes that are ready to be started, in their order.
+        pub(in crate::native) ready: Mutex<VecDeque<Wires>>,
+        pub(in crate::native) launched: AtomicUsize,
+        /// Making a digest breaks off.
+        pub(in crate::native) digest_breaks: AtomicBool,
+        /// Waited at before a digest is made, when set.
+        pub(in crate::native) before_digest: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Waited at before the user's checkout is told, when set: the first step of a start.
+        pub(in crate::native) before_start: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    }
+
+    impl TestWorld {
+        /// Make a stand-in ready for the next start. What the test holds of it.
+        pub(in crate::native) fn prepare(&self) -> (Codex, Seen) {
+            self.prepare_with(|_| {})
+        }
+
+        pub(in crate::native) fn prepare_with(&self, shape: impl FnOnce(&mut Stand)) -> (Codex, Seen) {
+            let (to_codex, codex_hears) = tokio::io::duplex(1 << 16);
+            let (codex_says, from_codex) = tokio::io::duplex(1 << 16);
+            let (ended, kills) = (watch::channel(None).0, Arc::new(AtomicUsize::new(0)));
+            let mut process = Stand { ended: ended.clone(), kills: Arc::clone(&kills), kill_breaks: false, last_words: None, dies_after: None };
+            shape(&mut process);
+            self.ready.lock().unwrap().push_back(Wires { process: Box::new(process), reader: Box::new(from_codex), writer: Box::new(to_codex) });
+            (Codex { says: codex_says, hears: BufReader::new(codex_hears).lines() }, Seen { ended, kills })
+        }
+    }
+
+    impl World for TestWorld {
+        fn user_repo<'a>(&'a self, _project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>> {
+            Box::pin(async move {
+                let gate = self.before_start.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.expect("the test's gate").forget();
+                }
+                Ok(Some(PathBuf::from("/u/pilot")))
+            })
+        }
+
+        fn tools(&self, _project: &str, _user_repo: &Path) -> Arc<dyn Tools> {
+            Arc::new(NoTools)
+        }
+
+        fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest> {
+            Box::pin(async move {
+                let gate = self.before_digest.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.expect("the test's gate").forget();
+                }
+                if self.digest_breaks.load(Ordering::SeqCst) {
+                    panic!("the test's broken digest");
+                }
+                Digest::of(&Gathered { project: project.to_string(), at: at.to_string(), generation, board: Ok(None), hidden: Ok(Default::default()), files: Ok(Vec::new()), summary: Summary::None, turns: earlier })
+            })
+        }
+
+        fn launch(&self, user_repo: &Path) -> Result<Wires> {
+            assert_eq!(user_repo, Path::new("/u/pilot"), "the Driver was started in another folder than the user's checkout");
+            self.launched.fetch_add(1, Ordering::SeqCst);
+            self.ready.lock().unwrap().pop_front().context("there is no codex to start")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stand_in::*;
+    use super::*;
+
+    use crate::native::driver::memory::KEYS;
+
+    struct T {
+        db: NativeDb,
+        world: Arc<TestWorld>,
+        drivers: Arc<Drivers>,
+    }
+
+    fn limits() -> Limits {
+        Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) }
+    }
+
+    async fn enabled_db() -> NativeDb {
+        let db = NativeDb::memory().await.unwrap();
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'then')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db
+    }
+
+    fn drivers_over(db: &NativeDb, world: &Arc<TestWorld>) -> Arc<Drivers> {
+        Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(world) as Arc<dyn World>, limits())
+    }
+
+    async fn world() -> T {
+        let db = enabled_db().await;
+        let world = Arc::new(TestWorld::default());
+        let drivers = drivers_over(&db, &world);
+        T { db, world, drivers }
+    }
+
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it never came to this: {what}");
+    }
+
+    /// A row's delivery, its note, the turn Codex named and its conversation.
+    async fn row(db: &NativeDb, id: i64) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT delivery, delivery_note, turn_id, conversation FROM driver_turns WHERE id = ?").bind(id).fetch_one(db.pool()).await.unwrap()
+    }
+
+    async fn until_delivery(db: &NativeDb, id: i64, word: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+        for _ in 0..600 {
+            let now = row(db, id).await;
+            if now.0.as_deref() == Some(word) {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the row {id} never said {word}: {:?}", row(db, id).await);
+    }
+
+    async fn rows(db: &NativeDb) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns").fetch_one(db.pool()).await.unwrap()
+    }
+
+    async fn until_rows(db: &NativeDb, many: i64) {
+        for _ in 0..600 {
+            if rows(db).await == many {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("there never were {many} saved turns: {}", rows(db).await);
+    }
+
+    /// A conversation whose thread is there and whose first message Codex took for `t1`.
+    async fn begun(t: &T) -> (Codex, Seen, Said) {
+        let (mut codex, seen) = t.world.prepare();
+        let said = t.drivers.say(PROJECT, "r-1", None, "What is open?").await.expect("the first message");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&t.db, said.turn, "submitted").await;
+        (codex, seen, said)
+    }
+
+    fn generations(context: &Value) -> Vec<u64> {
+        KEYS.iter().map(|key| serde_json::from_str::<Value>(context[key]["value"].as_str().expect("an entry's value")).unwrap()["generation"].as_u64().unwrap()).collect()
+    }
+
+    /// The first message begins a conversation: it is saved as the user's
+    /// before anything else, Codex is started once, in the user's checkout,
+    /// and the message goes out with one `turn/start` that names the thread
+    /// and carries all five records. Its row then names the turn Codex took
+    /// it for.
+    #[tokio::test]
+    async fn the_first_message_begins_a_conversation_and_is_handed_over_once() {
+        let t = world().await;
+        assert_eq!(t.drivers.status(PROJECT).standing, Standing::Absent);
+        let (mut codex, seen) = t.world.prepare();
+        let said = t.drivers.say(PROJECT, "r-1", None, "What is open?").await.expect("the first message");
+        assert!(!said.already && said.delivery == Delivery::Waiting);
+        let saved: (String, String, String, Option<String>, i64) = sqlx::query_as("SELECT role, channel, text, request, opened FROM driver_turns WHERE id = ?").bind(said.turn).fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(saved, ("user".to_string(), "chat".to_string(), "What is open?".to_string(), Some("r-1".to_string()), 1));
+        until("a conversation that is starting", || t.drivers.status(PROJECT).standing == Standing::Starting).await;
+        assert_eq!(t.drivers.status(PROJECT).conversation.as_deref(), Some(said.conversation.as_str()));
+
+        codex.first_steps().await;
+        let asked = codex.takes("t1").await;
+        assert_eq!((&asked["threadId"], &asked["input"]), (&json!(THREAD), &json!([{"type": "text", "text": "What is open?", "text_elements": []}])));
+        let context = asked["additionalContext"].as_object().expect("the digest");
+        assert_eq!(context.len(), 5);
+        for key in KEYS {
+            assert_eq!(context[key]["kind"], "untrusted", "{key}");
+        }
+        assert_eq!(generations(&asked["additionalContext"]), [1, 1, 1, 1, 1]);
+
+        let now = until_delivery(&t.db, said.turn, "submitted").await;
+        assert_eq!((now.1, now.2.as_deref(), now.3.as_deref()), (None, Some("t1"), Some(said.conversation.as_str())));
+        until("a running turn", || t.drivers.status(PROJECT).turn.is_some_and(|turn| turn.id == "t1")).await;
+        let status = t.drivers.status(PROJECT);
+        assert!(matches!(&status.standing, Standing::Running(thread) if thread.id == THREAD && thread.approval_policy == json!("on-request")), "{:?}", status.standing);
+        assert_eq!((status.waiting, status.generation, t.world.launched.load(Ordering::SeqCst)), (0, 1, 1));
+        assert!(codex.hears_nothing().await && !seen.killed());
+    }
+
+    /// A second message, sent while the turn runs, goes out with a
+    /// `turn/start` of its own for the same thread (Codex adds it to the
+    /// turn), after the first, and never as a `turn/steer`.
+    #[tokio::test]
+    async fn a_message_sent_while_a_turn_runs_is_handed_over_the_same_way() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "And what is blocked?").await.expect("the second message");
+        assert_eq!((second.conversation.as_str(), second.already), (first.conversation.as_str(), false));
+        let asked = codex.takes("t1").await;
+        assert_eq!((&asked["threadId"], &asked["input"][0]["text"]), (&json!(THREAD), &json!("And what is blocked?")));
+        let now = until_delivery(&t.db, second.turn, "submitted").await;
+        assert_eq!(now.2.as_deref(), Some("t1"));
+        assert!(codex.hears_nothing().await, "something more was sent for it");
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1);
+    }
+
+    /// One id is one message (`2afdd231`): when the answer to the window is
+    /// lost after the message was saved, the same id with the same message
+    /// gives the row that is there, and Codex is handed the message once.
+    #[tokio::test]
+    async fn a_message_sent_again_under_its_id_is_the_same_message() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        let gate = t.drivers.hold_writes();
+        // Whoever asked goes away before the keeper has answered.
+        let asker = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.say(PROJECT, "r-1", None, "Start task 3.").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        asker.abort();
+        let _ = asker.await;
+        gate.add_permits(1_000);
+        until("the message to be saved", || t.drivers.status(PROJECT).conversation.is_some()).await;
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        let first: i64 = sqlx::query_scalar("SELECT id FROM driver_turns WHERE request = 'r-1'").fetch_one(t.db.pool()).await.unwrap();
+        until_delivery(&t.db, first, "submitted").await;
+        let conversation = t.drivers.status(PROJECT).conversation.unwrap();
+
+        // Again, as the window that never heard back does: to begin a conversation.
+        let again = t.drivers.say(PROJECT, "r-1", None, "Start task 3.").await.expect("the same message again");
+        assert_eq!(again, Said { turn: first, conversation: conversation.clone(), delivery: Delivery::Submitted, already: true });
+        // And as a window that has seen the conversation meanwhile does.
+        let seen_meanwhile = t.drivers.say(PROJECT, "r-1", Some(&conversation), "Start task 3.").await.expect("the same message, for the conversation it began");
+        assert_eq!((seen_meanwhile.turn, seen_meanwhile.already), (first, true));
+        assert_eq!(rows(&t.db).await, 1);
+        assert!(codex.hears_nothing().await, "the message was handed over a second time");
+
+        // Another text, or another conversation, under that id is no retry.
+        let other_text = t.drivers.say(PROJECT, "r-1", None, "Start task 4.").await.unwrap_err();
+        assert!(other_text.0.contains("on record for another message"), "{other_text}");
+        let other_target = t.drivers.say(PROJECT, "r-1", Some("c000000000000"), "Start task 3.").await.unwrap_err();
+        assert!(other_target.0.contains("on record already, for the conversation it was sent to"), "{other_target}");
+        // The same text under a new id is a new message.
+        let new = t.drivers.say(PROJECT, "r-2", Some(&conversation), "Start task 3.").await.expect("a new message");
+        assert!(!new.already && new.turn != first);
+        assert_eq!(codex.takes("t1").await["input"][0]["text"], "Start task 3.");
+        assert_eq!(rows(&t.db).await, 2);
+    }
+
+    /// Two calls at once under one id save one row and hand one message over.
+    #[tokio::test]
+    async fn two_calls_at_once_under_one_id_are_one_message() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        let (one, other) = tokio::join!(t.drivers.say(PROJECT, "r-1", None, "Go on."), t.drivers.say(PROJECT, "r-1", None, "Go on."));
+        let (one, other) = (one.expect("the one"), other.expect("the other"));
+        assert_eq!((one.turn, &one.conversation), (other.turn, &other.conversation));
+        assert!(one.already != other.already, "one of the two is the message, the other finds it: {one:?} {other:?}");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&t.db, one.turn, "submitted").await;
+        assert!(codex.hears_nothing().await);
+        assert_eq!((rows(&t.db).await, t.world.launched.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    /// An id is kept across a run of the app: a later run gives the row
+    /// that is there, as it was left, and hands nothing over for it. What an
+    /// earlier run left waiting, or half handed over, is shown as left.
+    #[tokio::test]
+    async fn a_later_run_knows_a_messages_id_and_hands_nothing_over_for_it() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "Two tasks are open.").await;
+        until_rows(&t.db, 2).await;
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the first run's end");
+        // What a run that broke off would have left.
+        for (request, delivery) in [("r-w", "waiting"), ("r-h", "handing")] {
+            sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery) VALUES ('pilot', 'chat', 'user', 'left', 'then', ?, 'c-old', 1, ?)")
+                .bind(request)
+                .bind(delivery)
+                .execute(t.db.pool())
+                .await
+                .unwrap();
+        }
+
+        let later = drivers_over(&t.db, &t.world);
+        let again = later.say(PROJECT, "r-1", None, "What is open?").await.expect("the same message in a later run");
+        assert_eq!((again.turn, again.already, again.delivery), (first.turn, true, Delivery::Submitted));
+        let left_waiting = later.say(PROJECT, "r-w", None, "left").await.expect("a message an earlier run left waiting");
+        assert_eq!((left_waiting.already, left_waiting.delivery), (true, Delivery::Waiting));
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1, "a later run started Codex for a message that was on record");
+        assert_eq!(later.status(PROJECT).standing, Standing::Absent);
+
+        let (turns, more) = later.history(PROJECT, None).await.unwrap();
+        assert!(!more);
+        let told: Vec<(Speaker, &str, Option<Delivery>, bool)> = turns.iter().map(|turn| (turn.from, turn.text.as_str(), turn.delivery, turn.left)).collect();
+        assert_eq!(
+            told,
+            [
+                (Speaker::User, "What is open?", Some(Delivery::Submitted), false),
+                (Speaker::Driver, "Two tasks are open.", None, false),
+                (Speaker::User, "left", Some(Delivery::Waiting), true),
+                (Speaker::User, "left", Some(Delivery::Handing), true),
+            ]
+        );
+        assert_eq!((turns[0].over, turns[1].over, turns[1].phase.as_deref(), turns[0].opened), (Channel::Chat, Channel::Chat, Some("final_answer"), true));
+    }
+
+    /// A word names the conversation it is for (`374951e8`): what was meant
+    /// for a conversation that has ended does nothing to the one after it.
+    #[tokio::test]
+    async fn a_word_for_a_conversation_that_ended_does_nothing_to_the_next() {
+        let t = world().await;
+        let (_codex_a, seen_a, first) = begun(&t).await;
+        let a = first.conversation.clone();
+        t.drivers.end_conversation(PROJECT, &a).await.expect("ending the conversation that is there");
+        until("the first conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        assert!(seen_a.killed());
+
+        // A message that begins the next one.
+        let (mut codex_b, seen_b) = t.world.prepare();
+        let second = t.drivers.say(PROJECT, "r-2", None, "Again, please.").await.expect("a message that begins a conversation");
+        let b = second.conversation.clone();
+        assert_ne!(a, b);
+        codex_b.first_steps().await;
+        codex_b.takes("t1").await;
+        until_delivery(&t.db, second.turn, "submitted").await;
+        codex_b.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        until("the second conversation's turn", || t.drivers.status(PROJECT).turn.is_some()).await;
+
+        // Words that were meant for the first.
+        let before = rows(&t.db).await;
+        let late_message = t.drivers.say(PROJECT, "r-3", Some(&a), "One more thing.").await.unwrap_err();
+        assert!(late_message.0.contains("that conversation has ended"), "{late_message}");
+        let late_end = t.drivers.end_conversation(PROJECT, &a).await.unwrap_err();
+        assert!(late_end.0.contains("no longer the Driver's"), "{late_end}");
+        let late_stop = t.drivers.interrupt(PROJECT, &a, "t1").await.unwrap_err();
+        assert!(late_stop.0.contains("no longer the one that runs"), "{late_stop}");
+        // A message that was written to begin a conversation, when one is there.
+        let begins_another = t.drivers.say(PROJECT, "r-4", None, "Hello?").await.unwrap_err();
+        assert!(begins_another.0.contains("a conversation with the Driver is there"), "{begins_another}");
+
+        assert_eq!(rows(&t.db).await, before, "a refused message was saved");
+        assert!(codex_b.hears_nothing().await, "something reached the conversation that came after");
+        assert!(!seen_b.killed());
+        assert!(matches!(t.drivers.status(PROJECT).standing, Standing::Running(_)));
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 2);
+    }
+
+    /// "Stop the turn" names the turn: it reaches Codex for the turn that
+    /// runs, with that turn's id, and does nothing for a turn that is over.
+    #[tokio::test]
+    async fn a_stop_is_for_the_turn_it_names() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let conversation = first.conversation.clone();
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        until("the turn", || t.drivers.status(PROJECT).turn.is_some()).await;
+        // The turn the window showed is over, and another runs.
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t1", "status": "completed"}})).await;
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t2"}})).await;
+        until("the next turn", || t.drivers.status(PROJECT).turn.is_some_and(|turn| turn.id == "t2")).await;
+        let stale = t.drivers.interrupt(PROJECT, &conversation, "t1").await.unwrap_err();
+        assert!(stale.0.contains("no longer the one that runs"), "{stale}");
+        assert!(codex.hears_nothing().await, "a stop for a turn that was over reached Codex");
+
+        t.drivers.interrupt(PROJECT, &conversation, "t2").await.expect("a stop for the turn that runs");
+        let asked = codex.hear().await;
+        assert_eq!((&asked["method"], &asked["params"]), (&json!("turn/interrupt"), &json!({"threadId": THREAD, "turnId": "t2"})));
+        // A second one while the first is unanswered is not sent.
+        assert!(t.drivers.interrupt(PROJECT, &conversation, "t2").await.is_err());
+        codex.say(json!({"id": asked["id"], "result": {}})).await;
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t2", "status": "interrupted"}})).await;
+        until("the turn's end", || t.drivers.status(PROJECT).turn.is_none()).await;
+        until("the word that it was interrupted", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "Codex interrupted the turn")).await;
+        assert!(codex.hears_nothing().await);
+    }
+
+    /// A conversation that cannot be started: its message is marked not
+    /// sent, with why, and nothing is started in its place. The next
+    /// message begins a new one.
+    #[tokio::test]
+    async fn a_message_does_not_begin_a_second_conversation_when_its_own_cannot_start() {
+        let t = world().await;
+        // No codex is ready: the start fails.
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.expect("the message is saved all the same");
+        let now = until_delivery(&t.db, first.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("could not be started") && note.contains("there is no codex to start")), "{:?}", now.1);
+        until("the word that it was not started", || matches!(t.drivers.status(PROJECT).standing, Standing::NotStarted { .. })).await;
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1, "it was tried again by itself");
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert_eq!((turns[0].delivery, turns[0].left), (Some(Delivery::NotSent), false));
+
+        // A message for the conversation that never was is refused; one that begins another is taken.
+        assert!(t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Hello?").await.is_err());
+        let (mut codex, _seen) = t.world.prepare();
+        let next = t.drivers.say(PROJECT, "r-3", None, "Hello again.").await.expect("a new conversation");
+        assert_ne!(next.conversation, first.conversation);
+        codex.first_steps().await;
+        assert_eq!(codex.takes("t1").await["input"][0]["text"], "Hello again.");
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 2);
+    }
+
+    /// Codex's first steps fail (it is not signed in): the conversation
+    /// ends, the message that waited for it is marked not sent with Codex's
+    /// reason, and a second message that waited behind it as well.
+    #[tokio::test]
+    async fn messages_that_wait_for_a_start_that_fails_are_not_sent() {
+        let t = world().await;
+        let (mut codex, seen) = t.world.prepare();
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Are you there?").await.expect("a message for the conversation that is starting");
+        codex.answer("initialize", json!({})).await;
+        assert_eq!(codex.hear().await["method"], "initialized");
+        codex.answer("account/read", json!({"account": null, "requiresOpenaiAuth": true})).await;
+        for message in [&first, &second] {
+            let now = until_delivery(&t.db, message.turn, "not_sent").await;
+            assert!(now.1.as_deref().is_some_and(|note| note.contains("not signed in")), "{:?}", now.1);
+        }
+        until("the conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        assert!(seen.killed());
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1);
+    }
+
+    /// What became of a hand-over is said only as far as it is known
+    /// (`818e47d0`): a request that Codex refuses as invalid was not sent;
+    /// an error of Codex's own, and an answer that names no turn, leave it
+    /// not known. Nothing is handed over again.
+    #[tokio::test]
+    async fn what_became_of_a_hand_over_is_said_only_as_far_as_it_is_known() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let conversation = first.conversation.clone();
+
+        let refused = t.drivers.say(PROJECT, "r-2", Some(&conversation), "Too long.").await.unwrap();
+        codex.refuse("turn/start", -32602, "Input exceeds the maximum length of 1048576 characters.").await;
+        let now = until_delivery(&t.db, refused.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("Codex refused the request (code -32602)") && note.contains("maximum length")), "{:?}", now.1);
+
+        let internal = t.drivers.say(PROJECT, "r-3", Some(&conversation), "During a compaction.").await.unwrap();
+        codex.refuse("turn/start", -32603, "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }").await;
+        let now = until_delivery(&t.db, internal.turn, "unknown").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("an error of its own (code -32603)") && note.contains("ActiveTurnNotSteerable")), "{:?}", now.1);
+
+        let no_turn = t.drivers.say(PROJECT, "r-4", Some(&conversation), "An odd answer.").await.unwrap();
+        codex.answer("turn/start", json!({"accepted": true})).await;
+        let now = until_delivery(&t.db, no_turn.turn, "unknown").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("names no turn")), "{:?}", now.1);
+
+        assert!(codex.hears_nothing().await, "something was handed over a second time");
+        until("nothing held any more", || t.drivers.status(PROJECT).waiting == 0).await;
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(turns.iter().all(|turn| !turn.left));
+        // The conversation goes on after each of them.
+        assert!(matches!(t.drivers.status(PROJECT).standing, Standing::Running(_)));
+    }
+
+    /// The pure reading of what a request came to: every failure that is not
+    /// Codex's own refusal of the request leaves it not known.
+    #[test]
+    fn only_a_refusal_before_anything_was_taken_is_not_sent() {
+        use crate::agents::codex::client::RpcError;
+        let rpc = |code: i64| Err(RequestFailure::Rpc { method: "turn/start".into(), error: RpcError { code, message: "its own words".into() } });
+        for code in REFUSED_AS_INVALID {
+            assert!(matches!(outcome_of(rpc(code)), Outcome::NotSent(why) if why.contains("its own words")), "{code}");
+        }
+        for code in [-32603, -32001, -32000, 0, 1] {
+            assert!(matches!(outcome_of(rpc(code)), Outcome::Unknown(why) if why.contains("its own words")), "{code}");
+        }
+        assert!(matches!(outcome_of(Err(RequestFailure::Closed { method: "turn/start".into() })), Outcome::Unknown(_)));
+        assert!(matches!(outcome_of(Err(RequestFailure::Timeout { method: "turn/start".into(), after: Duration::from_secs(60) })), Outcome::Unknown(why) if why.contains("60 s")));
+        assert_eq!(outcome_of(Ok(json!({"turn": {"id": "t9", "status": "inProgress"}}))), Outcome::Submitted { turn: "t9".into() });
+        for odd in [json!({}), json!({"turn": {}}), json!({"turn": {"id": ""}}), json!({"turn": {"id": 7}})] {
+            assert!(matches!(outcome_of(Ok(odd.clone())), Outcome::Unknown(_)), "{odd}");
+        }
+    }
+
+    /// An outcome that cannot be written on the message's row: the keeper
+    /// holds the row no longer and says so, and the row reads as not known.
+    /// When its conversation ends, it is marked not known, never not sent:
+    /// Codex had taken it.
+    #[tokio::test]
+    async fn an_outcome_that_cannot_be_written_down_leaves_the_message_not_known() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        t.drivers.fail_write(Some("outcome"));
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        codex.takes("t1").await;
+        until("the trouble to be said", || t.drivers.status(PROJECT).trouble.is_some()).await;
+        let trouble = t.drivers.status(PROJECT).trouble.unwrap();
+        assert!(trouble.count == 1 && trouble.last.contains("could not be written down"), "{trouble:?}");
+        assert_eq!((t.drivers.status(PROJECT).waiting, row(&t.db, second.turn).await.0.as_deref()), (0, Some("handing")));
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(turns.iter().any(|turn| turn.id == second.turn && turn.left), "a row nobody holds was not told as left");
+        // The turn Codex took it for runs all the same.
+        until("the turn", || t.drivers.status(PROJECT).turn.is_some_and(|turn| turn.id == "t1")).await;
+
+        t.drivers.fail_write(None);
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        let now = until_delivery(&t.db, second.turn, "unknown").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("before what became of handing this over was on record")), "{:?}", now.1);
+    }
+
+    /// When it cannot be written down that a message is being handed over,
+    /// nothing is sent for it: it is marked not sent, with why, and the
+    /// conversation goes on with the next message.
+    #[tokio::test]
+    async fn a_message_is_not_sent_when_its_hand_over_cannot_be_written_down_first() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        t.drivers.fail_write(Some("handing"));
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        let now = until_delivery(&t.db, second.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("could not be written down that the message is being handed over") && note.contains("nothing was sent")), "{:?}", now.1);
+        assert!(codex.hears_nothing().await, "a message was sent that was never marked as being handed over");
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(turns.iter().all(|turn| !turn.left));
+
+        t.drivers.fail_write(None);
+        let third = t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "Go on, then.").await.unwrap();
+        assert_eq!(codex.takes("t2").await["input"][0]["text"], "Go on, then.");
+        until_delivery(&t.db, third.turn, "submitted").await;
+    }
+
+    /// A turn that has ended stays ended: an answer that names it, arriving
+    /// after its end was told, does not make it run again.
+    #[tokio::test]
+    async fn a_late_answer_does_not_make_an_ended_turn_run_again() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        let said = t.drivers.say(PROJECT, "r-1", None, "A short one.").await.unwrap();
+        codex.first_steps().await;
+        let asked = codex.hear().await;
+        assert_eq!(asked["method"], "turn/start");
+        // The turn begins and ends before the answer to the request arrives.
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        until("the turn", || t.drivers.status(PROJECT).turn.is_some()).await;
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t1", "status": "completed"}})).await;
+        until("the turn's end", || t.drivers.status(PROJECT).turn.is_none()).await;
+        codex.say(json!({"id": asked["id"], "result": {"turn": {"id": "t1", "status": "inProgress"}}})).await;
+        until_delivery(&t.db, said.turn, "submitted").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(t.drivers.status(PROJECT).turn, None, "an ended turn was made to run again");
+        // A late word that it started does not either.
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(t.drivers.status(PROJECT).turn, None);
+    }
+
+    /// The keeper goes on hearing while Codex answers nothing: "end the
+    /// conversation" acts at once, and the message whose request was out
+    /// reads as not known.
+    #[tokio::test]
+    async fn an_end_is_heard_while_codex_does_not_answer() {
+        let t = world().await;
+        let (mut codex, seen, first) = begun(&t).await;
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Are you there?").await.unwrap();
+        assert_eq!(codex.hear().await["method"], "turn/start");
+        until_delivery(&t.db, second.turn, "handing").await;
+        // No answer. A third message waits behind it.
+        let third = t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "Hello?").await.unwrap();
+        let asked_at = std::time::Instant::now();
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.expect("the end is heard");
+        until("the process to be told to end", || seen.killed()).await;
+        assert!(asked_at.elapsed() < Duration::from_secs(2), "the end waited for Codex's answer");
+        let now = until_delivery(&t.db, second.turn, "unknown").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("closed before it answered")), "{:?}", now.1);
+        let now = until_delivery(&t.db, third.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("never handed over") && note.contains(ENDED_BY_USER)), "{:?}", now.1);
+        until("the conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        let Standing::Ended { why, exit, under_it } = t.drivers.status(PROJECT).standing else { unreachable!() };
+        assert_eq!((why.as_str(), exit.as_str(), under_it), (ENDED_BY_USER, KILLED, UnderIt::ToldToEnd { many: 0, still_there: 0 }));
+        // Ending it again is no new end; nothing of it is left to end.
+        assert!(t.drivers.end_conversation(PROJECT, &first.conversation).await.is_err());
+    }
+
+    /// The keeper goes on hearing while the digest is being gathered: "end
+    /// the conversation" acts at once, and the message that was not handed
+    /// over yet is not handed over afterwards.
+    #[tokio::test]
+    async fn an_end_is_heard_while_the_digest_is_gathered() {
+        let t = world().await;
+        let (mut codex, seen, first) = begun(&t).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "One more.").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.expect("the end is heard");
+        until("the process to be told to end", || seen.killed()).await;
+        assert_eq!(row(&t.db, second.turn).await.0.as_deref(), Some("waiting"));
+        gate.add_permits(10);
+        let now = until_delivery(&t.db, second.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("never handed over")), "{:?}", now.1);
+        assert!(codex.hears_nothing().await, "a message was handed over after its conversation was ended");
+    }
+
+    /// The area's end while a conversation's start is still being prepared:
+    /// the end waits for that work and says what it waits for; no Codex is
+    /// started for a conversation that is over; the message is marked not
+    /// sent; and the end is whole once the work is through.
+    #[tokio::test]
+    async fn the_end_while_a_start_is_being_prepared_starts_no_codex() {
+        let t = world().await;
+        let (_codex, seen) = t.world.prepare();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_start.lock().unwrap() = Some(Arc::clone(&gate));
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        assert_eq!(t.drivers.status(PROJECT).standing, Standing::Starting);
+        let late = t.drivers.end(Instant::now() + Duration::from_millis(200)).await.unwrap_err();
+        assert!(late.contains("had not ended") && late.contains("the start of Codex"), "{late}");
+        gate.add_permits(10);
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 0, "Codex was started for a conversation that was over");
+        assert!(!seen.killed());
+        let now = row(&t.db, first.turn).await;
+        assert!(now.0.as_deref() == Some("not_sent") && now.1.as_deref().is_some_and(|note| note.contains(CLOSING)), "{now:?}");
+    }
+
+    /// An end that is held up by a process that does not go says what holds
+    /// it, and is whole when it is asked again after the process has gone.
+    #[tokio::test]
+    async fn an_end_that_is_held_up_says_by_what() {
+        let db = enabled_db().await;
+        let world = Arc::new(TestWorld::default());
+        let quick = Limits { start: Duration::from_secs(5), reap: Duration::from_millis(60), own_end: Duration::from_millis(50) };
+        let drivers = Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(&world) as Arc<dyn World>, quick);
+        let (mut codex, seen) = world.prepare_with(|process| process.dies_after = Some(Duration::from_millis(600)));
+        let first = drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&db, first.turn, "submitted").await;
+        let late = drivers.end(Instant::now() + Duration::from_millis(300)).await.unwrap_err();
+        assert!(late.contains("had not ended") && late.contains("has not been seen to end"), "{late}");
+        assert!(seen.killed());
+        assert!(matches!(drivers.status(PROJECT).standing, Standing::Ending { held_up: Some(_), .. }), "{:?}", drivers.status(PROJECT).standing);
+        drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+        assert!(matches!(drivers.status(PROJECT).standing, Standing::Ended { .. }));
+    }
+
+    /// A write to the database that hangs does not stop the keeper from
+    /// hearing an end.
+    #[tokio::test]
+    async fn an_end_is_heard_while_a_write_waits() {
+        let t = world().await;
+        let (_codex, seen, first) = begun(&t).await;
+        let gate = t.drivers.hold_writes();
+        let waiting = {
+            let (drivers, conversation) = (Arc::clone(&t.drivers), first.conversation.clone());
+            tokio::spawn(async move { drivers.say(PROJECT, "r-2", Some(&conversation), "One more.").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.expect("the end is heard");
+        until("the process to be told to end", || seen.killed()).await;
+        assert!(!waiting.is_finished(), "the write did not wait at the test's gate");
+        gate.add_permits(1_000);
+        // The message was looked up before the end and bound after it: its conversation had ended.
+        let refused = waiting.await.unwrap().unwrap_err();
+        assert!(refused.0.contains("that conversation has ended"), "{refused}");
+        assert_eq!(rows(&t.db).await, 1);
+    }
+
+    /// The Driver's finished messages are saved as the Driver's, once each,
+    /// for the conversation's own thread only, with Codex's mark of their
+    /// kind and with credential-shaped text taken out, whole.
+    #[tokio::test]
+    async fn the_drivers_messages_are_saved_once_and_for_its_own_thread_only() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        codex.driver_says(THREAD, "t1", "item-1", Some("commentary"), "Looking at the tasks.").await;
+        codex.driver_says(THREAD, "t1", "item-2", Some("final_answer"), &format!("The key is {token} and two tasks are open.")).await;
+        // Told a second time: it is the row that is there.
+        codex.driver_says(THREAD, "t1", "item-2", Some("final_answer"), "Something else.").await;
+        // No mark, a mark that is none of Codex's three, an empty message, and another thread's.
+        codex.driver_says(THREAD, "t1", "item-3", None, "No mark.").await;
+        codex.driver_says(THREAD, "t1", "item-4", Some("draft"), "An unknown mark.").await;
+        codex.driver_says(THREAD, "t1", "item-5", Some("final_answer"), "   ").await;
+        codex.driver_says("thr_sub_agent", "t7", "item-6", Some("final_answer"), "A sub-agent's answer.").await;
+        codex.notify("account/updated", json!({})).await;
+        until("the other thread's message to be counted", || t.drivers.status(PROJECT).other_threads == 1).await;
+        until("the messages to be saved", || t.drivers.status(PROJECT).waiting == 0).await;
+
+        let mut saved: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = Vec::new();
+        for _ in 0..200 {
+            saved = sqlx::query_as("SELECT role, text, conversation, item_id, turn_id, phase, delivery FROM driver_turns WHERE role = 'driver' ORDER BY id").fetch_all(t.db.pool()).await.unwrap();
+            if saved.len() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let told: Vec<(&str, Option<&str>, Option<&str>)> = saved.iter().map(|row| (row.1.as_str(), row.3.as_deref(), row.5.as_deref())).collect();
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert_eq!((told[0], told[2], told[3]), (("Looking at the tasks.", Some("item-1"), Some("commentary")), ("No mark.", Some("item-3"), None), ("An unknown mark.", Some("item-4"), None)));
+        assert!(told[1].0.starts_with("The key is [redacted") && told[1].0.ends_with("and two tasks are open.") && !told[1].0.contains("a1B2c3"), "{}", told[1].0);
+        assert!(saved.iter().all(|row| row.2.as_deref() == Some(first.conversation.as_str()) && row.4.as_deref() == Some("t1") && row.6.is_none()));
+        // A message that is told twice is no trouble: it is the row that is there.
+        assert_eq!(t.drivers.status(PROJECT).trouble, None);
+    }
+
+    /// The next conversation is told of the turns of the one before: what
+    /// was handed over and what the Driver answered, and neither a message
+    /// that was never sent nor a remark on the way. It counts its records
+    /// from generation 1 again.
+    #[tokio::test]
+    async fn the_next_conversation_is_told_of_the_turns_before_it() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        codex.driver_says(THREAD, "t1", "item-1", Some("commentary"), "Looking.").await;
+        codex.driver_says(THREAD, "t1", "item-2", Some("final_answer"), "Two tasks are open.").await;
+        let refused = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Never sent.").await.unwrap();
+        codex.refuse("turn/start", -32600, "thread not found").await;
+        until_delivery(&t.db, refused.turn, "not_sent").await;
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        until("the end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+
+        let (mut next, _seen) = t.world.prepare();
+        t.drivers.say(PROJECT, "r-3", None, "And now?").await.unwrap();
+        next.first_steps().await;
+        let asked = next.takes("t1").await;
+        assert_eq!(generations(&asked["additionalContext"]), [1, 1, 1, 1, 1]);
+        let turns: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turns"]["value"].as_str().unwrap()).unwrap();
+        let told: Vec<(&str, &str)> = turns["turns"].as_array().unwrap().iter().map(|turn| (turn["from"].as_str().unwrap(), turn["text"].as_str().unwrap())).collect();
+        assert_eq!(told, [("user", "What is open?"), ("driver", "Two tasks are open.")]);
+    }
+
+    /// When Codex compacts the conversation, the next message carries every
+    /// record under a new generation, so Codex sends all of them again. It
+    /// is counted once for a turn, though Codex tells of it in two ways.
+    #[tokio::test]
+    async fn a_compaction_makes_the_next_message_carry_every_record_anew() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}})).await;
+        codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t1"})).await;
+        // Another thread's compaction is not this conversation's.
+        codex.notify("thread/compacted", json!({"threadId": "thr_sub_agent", "turnId": "t9"})).await;
+        until("the compaction to be counted", || t.drivers.status(PROJECT).generation == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status = t.drivers.status(PROJECT);
+        assert_eq!(status.generation, 2, "one compaction was counted twice");
+        assert_eq!(status.activity.iter().filter(|entry| entry.title.contains("compacted")).count(), 1);
+        t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        let asked = codex.takes("t2").await;
+        assert_eq!(generations(&asked["additionalContext"]), [2, 2, 2, 2, 2]);
+    }
+
+    /// What the Driver did is told as Codex reported it, in a list that is
+    /// bounded: an item that was started and then finished is one entry;
+    /// credential-shaped text is taken out before anything is cut; a kind
+    /// the list does not show is not in it.
+    #[tokio::test]
+    async fn what_the_driver_did_is_listed_bounded_and_safe() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let item = |kind: &str, id: &str, rest: Value| {
+            let mut item = json!({"type": kind, "id": id});
+            item.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            item
+        };
+        codex.notify("item/started", json!({"threadId": THREAD, "turnId": "t1", "startedAtMs": 1, "item": item("dynamicToolCall", "call-1", json!({"tool": "task_start", "arguments": {"task": 3}, "status": "inProgress"}))})).await;
+        until("the call that is under way", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("call-1") && !entry.over)).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 2, "item": item("dynamicToolCall", "call-1", json!({"tool": "task_start", "arguments": {"task": 3}, "status": "completed", "success": true, "contentItems": [{"type": "inputText", "text": "{\"state\":\"succeeded\"}"}]}))})).await;
+        // The token stands across the place where the title is cut: cut first, its start would be left.
+        let long = format!("echo {} {token} tail", "x".repeat(TITLE_BYTES - 20));
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 3, "item": item("commandExecution", "cmd-1", json!({"command": long, "cwd": "/u/pilot", "status": "completed", "exitCode": null}))})).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 4, "item": item("reasoning", "r-1", json!({"summary": ["secret thoughts"]}))})).await;
+        until("the command", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.kind == "command")).await;
+        let activity = t.drivers.status(PROJECT).activity;
+        let call: Vec<&Activity> = activity.iter().filter(|entry| entry.item.as_deref() == Some("call-1")).collect();
+        assert_eq!(call.len(), 1, "one item is one entry");
+        assert!(call[0].over && call[0].kind == "tool" && call[0].title == "task_start", "{:?}", call[0]);
+        assert!(call[0].detail.contains("success: true") && call[0].detail.contains("{\"state\":\"succeeded\"}") && call[0].detail.contains("{\"task\":3}"), "{}", call[0].detail);
+        let command = activity.iter().find(|entry| entry.kind == "command").unwrap();
+        assert!(command.title.len() <= TITLE_BYTES + 3 && command.title.ends_with('…'), "{}", command.title.len());
+        assert!(!command.title.contains(&token[..8]) && command.title.contains("[redacted"), "{}", command.title);
+        assert!(command.detail.contains("exit code: not reported") && command.detail.contains("status: completed"), "{}", command.detail);
+        assert!(!activity.iter().any(|entry| entry.title.contains("a1B2c3") || entry.detail.contains("a1B2c3")));
+        assert!(!activity.iter().any(|entry| entry.title.contains("secret thoughts") || entry.detail.contains("secret thoughts")));
+        // Bounded in number: the oldest are let go of, and counted.
+        for n in 0..(ACTIVITY_ENTRIES + 20) {
+            codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 9, "item": item("webSearch", &format!("ws-{n}"), json!({"query": format!("query {n}")}))})).await;
+        }
+        until("the last search", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == format!("query {}", ACTIVITY_ENTRIES + 19))).await;
+        let status = t.drivers.status(PROJECT);
+        assert_eq!(status.activity.len(), ACTIVITY_ENTRIES);
+        assert!(status.activity_dropped >= 20, "{}", status.activity_dropped);
+        assert!(status.activity.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    }
+
+    /// What Codex last wrote to its error output is given for the
+    /// conversation that is named, and is in no view.
+    #[tokio::test]
+    async fn codexs_last_words_are_given_only_when_asked_for_their_conversation() {
+        let t = world().await;
+        let (mut codex, seen) = t.world.prepare_with(|process| process.last_words = Some("codex: fatal: the sky fell".to_string()));
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&t.db, first.turn, "submitted").await;
+        assert_eq!(t.drivers.last_words(PROJECT, &first.conversation), None);
+        // Codex ends by itself.
+        seen.exits("it ended with exit code 1");
+        until("the conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        let status = t.drivers.status(PROJECT);
+        assert!(status.has_last_words);
+        assert!(matches!(&status.standing, Standing::Ended { why, exit, under_it: UnderIt::NotLookedFor } if why.contains("exit code 1") && exit.contains("exit code 1")), "{:?}", status.standing);
+        assert!(!format!("{status:?}").contains("the sky fell"), "the words are in the view");
+        assert_eq!(t.drivers.last_words(PROJECT, &first.conversation).as_deref(), Some("codex: fatal: the sky fell"));
+        assert_eq!(t.drivers.last_words(PROJECT, "c000000000000"), None);
+        assert_eq!(t.drivers.last_words("other", &first.conversation), None);
+    }
+
+    /// A word that cannot be a message is refused before anything is saved
+    /// or started.
+    #[tokio::test]
+    async fn a_word_that_is_no_message_is_refused_before_anything_is_saved() {
+        let t = world().await;
+        for (request, text) in [("", "Hello."), ("has a space", "Hello."), ("r-1", "   "), (&"r".repeat(REQUEST_BYTES + 1), "Hello.")] {
+            assert!(t.drivers.say(PROJECT, request, None, text).await.is_err(), "{request:?} {text:?}");
+        }
+        let long = "x".repeat(MESSAGE_CHARS + 1);
+        let refused = t.drivers.say(PROJECT, "r-1", None, &long).await.unwrap_err();
+        assert!(refused.0.contains("at most 100000"), "{refused}");
+        // A project that is not enabled has no Driver.
+        let refused = t.drivers.say("unknown", "r-1", None, "Hello.").await.unwrap_err();
+        assert!(refused.0.contains("not enabled for native tasks"), "{refused}");
+        assert_eq!((rows(&t.db).await, t.world.launched.load(Ordering::SeqCst)), (0, 0));
+        // Words for a project that has no keeper in this run make none.
+        assert!(t.drivers.end_conversation("nobody", "c1").await.is_err());
+        assert!(t.drivers.interrupt("nobody", "c1", "t1").await.is_err());
+        assert_eq!(t.drivers.status("nobody").standing, Standing::Absent);
+    }
+
+    /// The area's end with a start that is pending and a message that
+    /// waits: the conversation is ended, the message is marked not sent,
+    /// and the end is whole only once the keeper has nothing under way.
+    #[tokio::test]
+    async fn the_end_with_a_pending_start_and_a_waiting_message() {
+        let t = world().await;
+        let (mut codex, seen) = t.world.prepare();
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        // Codex is at its first steps and answers nothing.
+        assert_eq!(codex.hear().await["method"], "initialize");
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end");
+        assert!(seen.killed());
+        let now = row(&t.db, first.turn).await;
+        assert!(now.0.as_deref() == Some("not_sent") && now.1.as_deref().is_some_and(|note| note.contains(CLOSING)), "{now:?}");
+        assert!(t.drivers.requests().at_rest(Duration::ZERO).await);
+        // No new word is taken, and none starts anything.
+        let refused = t.drivers.say(PROJECT, "r-2", None, "Hello?").await.unwrap_err();
+        assert!(refused.0.contains("closing") || refused.0.contains("gone"), "{refused}");
+        assert!(t.drivers.say("other", "r-3", None, "Hello?").await.is_err());
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1);
+        // Asked again, it is over still.
+        t.drivers.end(Instant::now() + Duration::from_secs(1)).await.expect("the end, asked again");
+    }
+
+    /// The area's end waits for a keeper's last write: while one is held,
+    /// the end is not whole when its time is up, and says what holds it;
+    /// asked again once the write is through, it is.
+    #[tokio::test]
+    async fn the_end_waits_for_a_keepers_last_write() {
+        let t = world().await;
+        let (mut codex, seen, first) = begun(&t).await;
+        let gate = t.drivers.hold_writes();
+        // The Driver's last message: its saving waits at the test's gate.
+        codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "Done.").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = t.drivers.end(Instant::now() + Duration::from_millis(300)).await.unwrap_err();
+        assert!(late.contains("had not ended when the time for ending was up") && late.contains("a write to the database"), "{late}");
+        assert!(seen.killed(), "the host was not told to end");
+        let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE role = 'driver'").fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(saved, 0, "the write did not wait at the test's gate");
+        gate.add_permits(1_000);
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+        let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE role = 'driver' AND text = 'Done.'").fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(saved, 1, "the keeper's last write was not waited for");
+        assert_eq!(row(&t.db, first.turn).await.0.as_deref(), Some("submitted"));
+    }
+
+    /// A message that was being looked up when the area's end began is not
+    /// taken: nothing is saved for it, and no conversation is begun.
+    #[tokio::test]
+    async fn a_message_that_arrives_as_the_end_begins_is_not_taken() {
+        let t = world().await;
+        let (_codex, seen) = t.world.prepare();
+        let gate = t.drivers.hold_writes();
+        let late = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.say(PROJECT, "r-1", None, "Hello.").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(t.drivers.end(Instant::now() + Duration::from_millis(150)).await.is_err(), "the end did not wait for the write that was under way");
+        gate.add_permits(1_000);
+        let refused = late.await.unwrap().unwrap_err();
+        assert!(refused.0.contains(CLOSING) && refused.0.contains("not saved"), "{refused}");
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+        assert_eq!((rows(&t.db).await, t.world.launched.load(Ordering::SeqCst)), (0, 0));
+        assert!(!seen.killed());
+    }
+
+    /// The end is whole only when the requests of the Drivers' hosts are at
+    /// rest, whoever keeps the host they came to.
+    #[tokio::test]
+    async fn the_end_is_not_whole_while_a_hosts_requests_are_not_at_rest() {
+        use crate::native::driver::host::{NoTools, Seed};
+        let t = world().await;
+        // A host on the same requests that no keeper of these Drivers owns.
+        let (mut codex, _seen) = t.world.prepare();
+        let wires = t.world.ready.lock().unwrap().pop_front().unwrap();
+        let seed = Seed { cwd: PathBuf::from("/u/other"), instructions: String::new(), tools: Arc::new(NoTools) };
+        let mut host = Host::start(t.drivers.requests(), "other", move || Ok(wires), seed, limits()).await.unwrap();
+        codex.first_steps().await;
+        host.ready(Duration::from_secs(2)).await.unwrap();
+        let not_whole = t.drivers.end(Instant::now() + Duration::from_millis(200)).await.unwrap_err();
+        assert!(not_whole.contains("could still be written down"), "{not_whole}");
+        assert_eq!(host.shut_down("the test is over", Duration::from_secs(2)).await, ShutDown::Over);
+        t.drivers.end(Instant::now() + Duration::from_secs(2)).await.expect("the end, once the requests are at rest");
+    }
+
+    /// A host whose own work breaks off is lost: its project's Driver takes
+    /// no message any more, and the area's end says so and is not whole.
+    #[tokio::test]
+    async fn a_lost_host_holds_its_project_and_the_end_says_so() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare_with(|process| process.kill_breaks = true);
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&t.db, first.turn, "submitted").await;
+        // Ending it breaks the host's own work.
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        until("the host to be lost", || matches!(t.drivers.status(PROJECT).standing, Standing::Lost { .. })).await;
+        for asked in [None, Some(first.conversation.as_str())] {
+            let refused = t.drivers.say(PROJECT, "r-2", asked, "Hello?").await.unwrap_err();
+            assert!(refused.0.contains("broke off"), "{refused}");
+        }
+        assert!(t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap_err().0.contains("broke off"));
+        let said_of_it = t.drivers.end(Instant::now() + Duration::from_secs(2)).await.unwrap_err();
+        assert!(said_of_it.contains("is lost"), "{said_of_it}");
+        // Asked again, it says the same, at once.
+        let asked_at = std::time::Instant::now();
+        assert!(t.drivers.end(Instant::now() + Duration::from_secs(2)).await.unwrap_err().contains("is lost"));
+        assert!(asked_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(rows(&t.db).await, 1);
+    }
+
+    /// A keeper whose own work breaks off is not a keeper that ended: the
+    /// area's end says so.
+    #[tokio::test]
+    async fn a_keeper_that_broke_off_is_not_a_clean_end() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        t.world.digest_breaks.store(true, Ordering::SeqCst);
+        t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        codex.first_steps().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let said_of_it = t.drivers.end(Instant::now() + Duration::from_secs(2)).await.unwrap_err();
+        assert!(said_of_it.contains("broke off (it panicked)"), "{said_of_it}");
+        // A word for it now finds nobody, and what is shown of it says so.
+        assert!(t.drivers.say(PROJECT, "r-2", None, "Hello?").await.is_err());
+        let status = t.drivers.status(PROJECT);
+        assert!(matches!(&status.standing, Standing::Lost { why } if why.contains("keeper") && why.contains("broke off")), "{:?}", status.standing);
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(turns.iter().all(|turn| turn.left), "a keeper that is gone was said to hold a message");
+    }
+
+    /// The history comes in pages, newest last, with what tells whether
+    /// there are older turns.
+    #[tokio::test]
+    async fn the_history_comes_in_pages() {
+        let t = world().await;
+        for n in 0..(PAGE + 5) {
+            sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at) VALUES ('pilot', 'chat', 'driver', ?, 'then')").bind(format!("turn {n}")).execute(t.db.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at) VALUES ('other', 'chat', 'driver', 'not this project', 'then')").execute(t.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at) VALUES ('pilot', 'smoke', 'somebody', 'an odd one', 'then')").execute(t.db.pool()).await.unwrap();
+        let (newest, more) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(more);
+        assert_eq!((newest.len() as i64, newest[0].text.as_str(), newest.last().unwrap().text.as_str()), (PAGE, "turn 6", "an odd one"));
+        // A label this build does not know is nobody's, and never the user's.
+        assert_eq!((newest.last().unwrap().from, newest.last().unwrap().over), (Speaker::Unknown, Channel::Unknown));
+        let (older, more) = t.drivers.history(PROJECT, Some(newest[0].id)).await.unwrap();
+        assert!(!more);
+        assert_eq!((older.len(), older[0].text.as_str(), older.last().unwrap().text.as_str()), (6, "turn 0", "turn 5"));
+        // A turn that is longer than a page shows is cut, and says so.
+        sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at) VALUES ('pilot', 'chat', 'driver', ?, 'then')").bind("é".repeat(SHOWN_CHARS + 1)).execute(t.db.pool()).await.unwrap();
+        let (newest, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        let long = newest.last().unwrap();
+        assert!(long.cut && long.text.chars().count() == SHOWN_CHARS);
+    }
+}

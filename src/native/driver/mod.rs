@@ -5,12 +5,14 @@
 //! Built so far: what becomes of the requests Codex puts to its host
 //! ([`requests`]), one start of the Driver's process with its conversation
 //! ([`host`]), what the Driver reads and does through bot-hq ([`tools`]),
-//! its fixed instructions ([`prompts`]) and what it is told of bot-hq's
-//! records at a turn ([`memory`]). Nothing starts a host yet: the Driver's
-//! screen follows, and with it whoever keeps the hosts and ends them with
-//! the area.
+//! its fixed instructions ([`prompts`]), what it is told of bot-hq's
+//! records with a message ([`memory`]), and who keeps the projects'
+//! Drivers, hands the user's messages over and ends every conversation
+//! with the area ([`keep`]). No command of the window hands a message in
+//! yet: the Driver's screen follows.
 
 pub mod host;
+pub mod keep;
 pub mod memory;
 pub mod prompts;
 pub mod requests;
