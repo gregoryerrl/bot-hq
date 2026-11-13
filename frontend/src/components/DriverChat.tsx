@@ -6,7 +6,6 @@ import type {
   DriverHistoryView,
   DriverRequestRecordView,
   DriverRequestView,
-  DriverSaidView,
   DriverStatusView,
   DriverTurnView,
 } from "../lib/bindings";
@@ -14,17 +13,17 @@ import {
   activityLabel,
   answerWords,
   answersFor,
-  attemptFor,
   composerFor,
   deliveryNote,
+  failureOf,
   mergeTurns,
   requestModel,
   speakerOf,
   standingOf,
   timeline,
-  type Attempt,
   type Question,
 } from "../lib/nativeDriver";
+import { useDriverSend } from "../stores/driverSend";
 import type { Note, Outcome } from "../lib/nativeTasks";
 import { cn } from "../lib/cn";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -44,17 +43,25 @@ import { Textarea } from "./ui/Textarea";
 //
 // What it keeps:
 //
-// - **A message keeps its own id with its text** until the backend has
-//   answered for it. The same text sent again is the same message, and what
+// - **A message is one attempt, whole:** its own id, its text and the
+//   conversation it was written for are fixed before anything is asked
+//   (`stores/driverSend.ts`), and are kept until the backend has said what
+//   became of it, also while this panel is away with its page. While that
+//   is not known, the same text sent again asks about the same message, for
+//   the same conversation: it is never quietly sent to another one. What
 //   was written is never cleared before it was taken.
 // - **A word names what it was shown for.** Stop turn names the conversation
 //   and the turn that were on screen at the click, End conversation the
-//   conversation; a message names the conversation that is there, or none
-//   when it is to begin one. An asking is taken back when what it was about
-//   is no longer there.
-// - **A request is said to be shown only when it is.** The window says so
-//   for a request once it is drawn here and the window is to be seen, and no
-//   answer can be clicked before the backend has taken that word.
+//   conversation. An asking is taken back when what it was about is no
+//   longer there.
+// - **Only a refusal says that nothing was done.** A call that fails in any
+//   other way (its answer was lost, the keeper went away) is told as not
+//   confirmed: the word may have been taken.
+// - **A request is said to be shown only when it is.** Each card says so for
+//   itself, once it is in view in a window that is to be seen, and no answer
+//   can be clicked before the backend has taken that word. The backend's own
+//   answer is what enables the card, and a word that did not arrive is said
+//   again a few times. A word that was taken is never taken back.
 // - **Nothing is read again from here.** The panel reads when the backend
 //   says that something of the Driver changed (`native:driver`,
 //   `Providers.tsx`).
@@ -72,6 +79,100 @@ const END_WORDS =
   "Its Codex process is told to end, with what hangs under it. What was said stays saved; your next message begins a new conversation, which knows of this one only what bot-hq tells it of its records.";
 
 const plural = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+/** How much of a request's head has to be in view for the request to count as before the user. */
+const IN_VIEW = 0.5;
+/** How long after a word that did not arrive it is said again, each time: four more tries, well inside
+ *  the ten seconds a request may wait to be shown. After the last, it is said again only when the
+ *  card comes into view anew. */
+export const SHOWN_AGAIN_MS = [300, 700, 1500, 3000];
+
+/**
+ * Whether the request `row` is before the user, as far as bot-hq has taken
+ * that word.
+ *
+ * The word is said once the request's head (`head`) is in view AND the window
+ * is to be seen: a card that is drawn but scrolled out of its list, or drawn
+ * in a window nobody can see, is not before anybody. It is the backend's own
+ * answer that makes the request shown here (`acknowledged`): nothing waits
+ * for an event that may not come. A word that did not arrive is said again a
+ * few times while the card stays in view; a refusal (the request waits no
+ * more, or its time was up) is passed on, and the panel reads again. A word
+ * that was taken is never taken back: when the card goes away after it, the
+ * request stays shown, as bot-hq has it.
+ */
+function useShown(row: number, shown: boolean, head: React.RefObject<HTMLElement | null>, onStale: () => void) {
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [inView, setInView] = useState(false);
+  const [toBeSeen, setToBeSeen] = useState(() => document.visibilityState === "visible");
+  const [tries, setTries] = useState(0);
+  const canTell = typeof IntersectionObserver !== "undefined";
+
+  useEffect(() => {
+    const element = head.current;
+    if (!element || !canTell) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) setInView(entry.isIntersecting && entry.intersectionRatio >= IN_VIEW);
+      },
+      { threshold: [0, IN_VIEW, 1] },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [head, canTell]);
+
+  useEffect(() => {
+    const look = () => setToBeSeen(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, []);
+
+  const before = inView && toBeSeen;
+  // Coming into view anew is a new reason to say it: the tries begin again.
+  useEffect(() => {
+    if (before) setTries(0);
+  }, [before]);
+
+  const known = shown || acknowledged;
+  const stale = useRef(onStale);
+  stale.current = onStale;
+  useEffect(() => {
+    if (known || !before || tries > SHOWN_AGAIN_MS.length) return;
+    let gone = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    invoke<null>("native_driver_request_shown", { row }).then(
+      () => {
+        if (gone) return;
+        setAcknowledged(true);
+        setProblem(null);
+      },
+      (e) => {
+        if (gone) return;
+        const failure = failureOf(e);
+        if (failure.sure) {
+          // It waits no more, or its time was up: what is there now is read again.
+          setProblem(failure.words);
+          stale.current();
+        } else if (tries < SHOWN_AGAIN_MS.length) {
+          setProblem(`bot-hq could not be told that this request is before you (${failure.words}). It is being said again.`);
+          timer = setTimeout(() => setTries((n) => n + 1), SHOWN_AGAIN_MS[tries]);
+        } else {
+          setTries((n) => n + 1);
+          setProblem(`bot-hq could not be told that this request is before you (${failure.words}). A request nobody is known to have been shown is refused as unattended.`);
+        }
+      },
+    );
+    return () => {
+      // A word that has not been said yet is not said for a card that is gone. One that is
+      // on its way is left alone: what bot-hq takes of it stands.
+      gone = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [known, before, tries, row]);
+
+  return { known, problem, canTell };
+}
 
 export function DriverChat({ project, ready }: { project: string; ready: boolean }) {
   const enabled = ready && project !== "";
@@ -110,36 +211,45 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
   };
 
   // ---- A message. ----------------------------------------------------------
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
-  const attempt = useRef<Attempt | null>(null);
-  // Two clicks in one frame both see `sending` as false: the ref is what refuses the second.
-  const inFlight = useRef(false);
+  // The attempt (its id, text and target) and what became of it are kept outside this
+  // panel: they outlive the page.
+  const sending = useDriverSend((store) => store.byProject[project]);
+  const sendMessage = useDriverSend((store) => store.send);
+  const settleSend = useDriverSend((store) => store.settle);
+  // A message that is on its way, unconfirmed or refused is still what the user wrote here.
+  const [draft, setDraft] = useState(() => (sending && sending.phase !== "taken" ? sending.attempt.text : ""));
   const composer = composerFor(now);
-  const send = async () => {
-    const text = draft;
-    if (!composer.can || inFlight.current || text.trim() === "") return;
-    inFlight.current = true;
-    // The id is kept with the text before anything is asked: whatever becomes of the answer,
-    // the same text goes out under the same id.
-    const mine = attemptFor(attempt.current, text, () => crypto.randomUUID());
-    attempt.current = mine;
-    setSending(true);
-    setSaid(null);
-    try {
-      const taken = await invoke<DriverSaidView>("native_driver_send", { project, request: mine.request, conversation: composer.conversation, text });
-      attempt.current = null;
-      setDraft("");
-      if (taken.already) {
-        setSaid({ tone: "neutral", headline: "This message was on record already", code: null, lines: ["Nothing was saved or sent a second time."] });
-      }
-    } catch (e) {
-      setSaid({ tone: "error", headline: "The message was not taken", code: null, lines: [errorMessage(e), "What you wrote is still in the box."] });
-    } finally {
-      inFlight.current = false;
-      setSending(false);
-    }
+  const inFlight = sending?.phase === "in_flight";
+  // The text of a message whose outcome is not known: Send asks about that message again, as it was.
+  const again = sending?.phase === "unconfirmed" && sending.attempt.text === draft ? sending.attempt : null;
+  useEffect(() => {
+    if (sending?.phase !== "taken") return;
+    // It was taken: the box is cleared of it, and of nothing that was written since.
+    setDraft((current) => (current === sending.attempt.text ? "" : current));
+    if (!sending.already) settleSend(project);
+  }, [sending, project, settleSend]);
+  const canSend = !inFlight && draft.trim() !== "" && (again !== null || composer.can);
+  const send = () => {
+    if (canSend) void sendMessage(project, draft, composer.conversation);
   };
+  const sendSaid: Outcome | null = !sending
+    ? null
+    : sending.phase === "unconfirmed"
+      ? {
+          tone: "warning",
+          headline: "Whether the message was taken could not be confirmed",
+          code: null,
+          lines: [
+            sending.why,
+            "It is kept as it was sent, under its own id. Sending the same text again asks about that message, for the conversation it was written for: it cannot be sent twice, and it is not sent to another conversation.",
+            ...(sending.attempt.conversation !== composer.conversation ? ["The conversation it was written for is not the one a new message would be for now."] : []),
+          ],
+        }
+      : sending.phase === "refused"
+        ? { tone: "error", headline: "The message was not taken", code: null, lines: [sending.why, "What you wrote is still in the box."] }
+        : sending.phase === "taken" && sending.already
+          ? { tone: "neutral", headline: "This message was on record already", code: null, lines: ["Nothing was saved or sent a second time."] }
+          : null;
 
   // ---- Stop turn, End conversation. ----------------------------------------
   const conversation = now?.conversation ?? null;
@@ -183,7 +293,17 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
         setSaid({ tone: "neutral", headline: "The conversation is being ended", code: null, lines: ["Where the Driver stands says when its process was seen to end."] });
       }
     } catch (e) {
-      setSaid({ tone: "error", headline: what.kind === "stop" ? "The turn was not stopped" : "The conversation was not ended", code: null, lines: [errorMessage(e)] });
+      const failure = failureOf(e);
+      setSaid(
+        failure.sure
+          ? { tone: "error", headline: what.kind === "stop" ? "The turn was not stopped" : "The conversation was not ended", code: null, lines: [failure.words] }
+          : {
+              tone: "warning",
+              headline: what.kind === "stop" ? "Whether Codex was asked to interrupt the turn could not be confirmed" : "Whether the conversation is being ended could not be confirmed",
+              code: null,
+              lines: [failure.words, "Where the Driver stands, and what it did, will say."],
+            },
+      );
     } finally {
       setBusy(false);
     }
@@ -201,28 +321,7 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
     }
   };
 
-  // ---- Codex's requests: said to be shown once they are drawn in a window that is to be seen.
   const requests = now?.requests ?? [];
-  const toShow = requests.filter((request) => !request.shown).map((request) => request.row);
-  const toShowKey = toShow.join(",");
-  const saidShown = useRef(new Set<number>());
-  useEffect(() => {
-    if (toShowKey === "") return;
-    const rows = toShowKey.split(",").map(Number);
-    const say = () => {
-      if (document.visibilityState !== "visible") return;
-      for (const row of rows) {
-        if (saidShown.current.has(row)) continue;
-        saidShown.current.add(row);
-        // A refusal means that it waits no more, or that its time was up: the next reading
-        // says which. A word that never arrived may be said again at the next reading.
-        invoke<null>("native_driver_request_shown", { row }).catch(() => saidShown.current.delete(row));
-      }
-    };
-    say();
-    document.addEventListener("visibilitychange", say);
-    return () => document.removeEventListener("visibilitychange", say);
-  }, [toShowKey]);
 
   // ---- The conversation follows its newest entry while the user is at its end.
   const entries = timeline(turns, now?.activity ?? []);
@@ -325,6 +424,12 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
           </OutcomeStrip>
         </div>
       )}
+      {sendSaid && (
+        <div className="shrink-0 px-3 py-2">
+          {/* What became of a message whose outcome is not known stays until it is known. */}
+          <OutcomeStrip outcome={sendSaid} onDismiss={sending?.phase === "unconfirmed" ? undefined : () => settleSend(project)} />
+        </div>
+      )}
       {said && (
         <div className="shrink-0 px-3 py-2">
           <OutcomeStrip outcome={said} onDismiss={() => setSaid(null)} />
@@ -338,7 +443,7 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
           </h4>
           <ul className="mt-2 space-y-2">
             {requests.map((request) => (
-              <RequestCard key={request.row} request={request} activity={now?.activity ?? []} />
+              <RequestCard key={request.row} request={request} activity={now?.activity ?? []} onStale={() => void status.refetch()} />
             ))}
           </ul>
         </section>
@@ -365,21 +470,25 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
           aria-label="A message for the Driver"
           rows={3}
           value={draft}
-          disabled={!composer.can || sending}
+          disabled={inFlight || (!composer.can && (!sending || sending.phase === "taken"))}
           placeholder={composer.can ? "Write to the project's Driver" : ""}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void send();
+              send();
             }
           }}
         />
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="primary" disabled={!composer.can || sending || draft.trim() === ""} onClick={() => void send()}>
-            Send
+          <Button size="sm" variant="primary" disabled={!canSend} onClick={send}>
+            {again ? "Send again" : "Send"}
           </Button>
-          {composer.hint && <span className="min-w-0 break-words font-code-sm text-code-sm text-muted">{composer.hint}</span>}
+          {again ? (
+            <span className="min-w-0 break-words font-code-sm text-code-sm text-muted">This asks about the same message again. It is not a new one.</span>
+          ) : (
+            composer.hint && <span className="min-w-0 break-words font-code-sm text-code-sm text-muted">{composer.hint}</span>
+          )}
         </div>
       </footer>
 
@@ -445,11 +554,13 @@ function ActivityRow({ entry }: { entry: DriverActivityView }) {
 }
 
 /** One request of Codex's that waits: its own words, and the answers it offers. */
-function RequestCard({ request, activity }: { request: DriverRequestView; activity: DriverActivityView[] }) {
+function RequestCard({ request, activity, onStale }: { request: DriverRequestView; activity: DriverActivityView[]; onStale: () => void }) {
   const model = requestModel(request.method, request.body_json);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const answering = useRef(false);
+  const head = useRef<HTMLDivElement | null>(null);
+  const shown = useShown(request.row, request.shown, head, onStale);
   // What the request is about, when the Driver's own item says more than the request does:
   // for a change to files, which files.
   const about = model.kind === "files" && model.item !== null ? activity.find((entry) => entry.item === model.item) : undefined;
@@ -462,23 +573,30 @@ function RequestCard({ request, activity }: { request: DriverRequestView; activi
     try {
       await invoke<null>("native_driver_request_answer", { row: request.row, answerJson: JSON.stringify(value) });
     } catch (e) {
-      setProblem(errorMessage(e));
+      // Only a refusal says that nothing was sent. Anything else may have been taken.
+      const failure = failureOf(e);
+      setProblem(failure.sure ? failure.words : `Whether your answer was taken could not be confirmed: ${failure.words}. This request, or its record below, will say.`);
+      if (!failure.sure) onStale();
     } finally {
       answering.current = false;
       setBusy(false);
     }
   };
-  const locked = !request.shown || busy;
+  // No answer before bot-hq has taken the word that the request is before the user.
+  const locked = !shown.known || busy;
 
   return (
     <li className="rounded border border-warning/40 bg-warning/5 px-3 py-2" data-testid={`driver-request-${request.row}`}>
-      <p className="font-body-md text-body-md font-semibold text-on-surface">{model.title}</p>
-      {model.lines.map((line, i) => (
-        <p key={i} className="mt-1 break-words font-code-sm text-code-sm">
-          <span className="text-on-surface-variant">{line.label}: </span>
-          <span className="whitespace-pre-wrap text-on-surface">{line.text}</span>
-        </p>
-      ))}
+      <div ref={head} data-testid={`driver-request-head-${request.row}`}>
+        <p className="font-body-md text-body-md font-semibold text-on-surface">{model.title}</p>
+        {model.lines.map((line, i) => (
+          <p key={i} className="mt-1 break-words font-code-sm text-code-sm">
+            <span className="text-on-surface-variant">{line.label}: </span>
+            {/* A long text scrolls inside its own box, so that the head of the request stays small enough to be in view. */}
+            <span className={cn("whitespace-pre-wrap text-on-surface", (line.text.length > 240 || line.text.includes("\n")) && "block max-h-40 overflow-y-auto overflow-x-hidden")}>{line.text}</span>
+          </p>
+        ))}
+      </div>
       {about && (
         <p className="mt-1 whitespace-pre-wrap break-words font-code-sm text-code-sm text-on-surface-variant">
           {about.title}
@@ -502,7 +620,17 @@ function RequestCard({ request, activity }: { request: DriverRequestView; activi
       {model.kind === "questions" && <QuestionForm row={request.row} questions={model.questions} locked={locked} onAnswer={(value) => void answer(value)} />}
       {model.kind === "other" && <p className="mt-1 font-code-sm text-code-sm text-warning">This window has no answer to offer for it. Ending the conversation withdraws it.</p>}
 
-      {!request.shown && <p className="mt-1 font-code-sm text-code-sm text-muted">It can be answered once bot-hq has noted that it is before you.</p>}
+      {!shown.known &&
+        (shown.canTell ? (
+          <p className="mt-1 font-code-sm text-code-sm text-muted">It can be answered once it is in view and bot-hq has noted that it is before you.</p>
+        ) : (
+          <p className="mt-1 font-code-sm text-code-sm text-warning">This window cannot tell whether this request is in view, so it is not said to be before you, and cannot be answered here.</p>
+        ))}
+      {shown.problem && !shown.known && (
+        <p role="status" className="mt-1 break-words font-code-sm text-code-sm text-warning">
+          {shown.problem}
+        </p>
+      )}
       {problem && (
         <p role="alert" className="mt-1 break-words font-code-sm text-code-sm text-error">
           {problem}

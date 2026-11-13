@@ -7,6 +7,7 @@ import {
   attemptFor,
   composerFor,
   deliveryNote,
+  failureOf,
   mergeTurns,
   requestModel,
   speakerOf,
@@ -182,17 +183,45 @@ describe("composerFor — what a message would be for", () => {
   });
 });
 
-describe("attemptFor — a message's own id", () => {
-  it("keeps the id while the text is the same, and takes a new one when it changes", () => {
+describe("attemptFor — a message's own id, text and target, kept together", () => {
+  it("keeps the whole attempt while the text is the same, whatever conversation is there by then", () => {
     let made = 0;
     const mint = () => `id-${++made}`;
-    const first = attemptFor(null, "Hello.", mint);
-    expect(first).toEqual({ request: "id-1", text: "Hello." });
-    // The same text again (its answer was lost): the same message.
-    expect(attemptFor(first, "Hello.", mint)).toBe(first);
+    const first = attemptFor(null, "pilot", "Hello.", "c-A", mint);
+    expect(first).toEqual({ project: "pilot", request: "id-1", text: "Hello.", conversation: "c-A" });
+    // Its answer was lost, and meanwhile another conversation is there: the same text again is
+    // still the same message, for the conversation it was written for.
+    expect(attemptFor(first, "pilot", "Hello.", "c-B", mint)).toBe(first);
+    expect(attemptFor(first, "pilot", "Hello.", null, mint)).toBe(first);
     expect(made).toBe(1);
-    // Another text is another message.
-    expect(attemptFor(first, "Hello!", mint)).toEqual({ request: "id-2", text: "Hello!" });
+  });
+
+  it("takes a new id, and the target of the moment, for another text or with nothing kept", () => {
+    let made = 0;
+    const mint = () => `id-${++made}`;
+    const first = attemptFor(null, "pilot", "Hello.", null, mint);
+    expect(first).toEqual({ project: "pilot", request: "id-1", text: "Hello.", conversation: null });
+    expect(attemptFor(first, "pilot", "Hello!", "c-B", mint)).toEqual({ project: "pilot", request: "id-2", text: "Hello!", conversation: "c-B" });
+    // An attempt of another project is nothing to this one.
+    expect(attemptFor(first, "other", "Hello.", "c-X", mint)).toEqual({ project: "other", request: "id-3", text: "Hello.", conversation: "c-X" });
+  });
+});
+
+describe("failureOf — a refusal, or not known", () => {
+  it("takes only the backend's own refusals as proof that nothing was done", () => {
+    expect(failureOf({ kind: "Conflict", message: "that conversation has ended: the message was not saved or sent." })).toEqual({
+      sure: true,
+      words: "that conversation has ended: the message was not saved or sent.",
+    });
+    expect(failureOf({ kind: "Validation", message: "that is not an answer this request allows" })).toMatchObject({ sure: true });
+  });
+
+  it("calls everything else not known: a lost answer is no proof that nothing was done", () => {
+    for (const lost of [{ kind: "Internal", message: "the Driver's keeper went away before it answered" }, { kind: "DbError", message: "the database is busy" }, new Error("IPC channel closed"), "a string", undefined]) {
+      expect(failureOf(lost).sure, String(lost)).toBe(false);
+    }
+    expect(failureOf(new Error("IPC channel closed")).words).toBe("IPC channel closed");
+    expect(failureOf({ kind: "Internal", message: "it broke" }).words).toBe("it broke");
   });
 });
 

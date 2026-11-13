@@ -2974,19 +2974,36 @@ has run against the real Codex yet.
   the planner's page (to their right in a wide window, below them in a
   narrow one), so a request of Codex's is on screen whenever the planner is.
   Its words and rules are pure, in `frontend/src/lib/nativeDriver.ts`.
-  - **A message keeps its own id with its text** until the backend has
-    answered for it: the same text sent again is the same message, and the
-    box is never cleared before the message was taken. A message is for the
-    conversation that is starting or running, by its name, or begins one
-    when none is there; while one is ending, nothing can be written.
-  - **A request is said to be shown only when it is:** once it is drawn in
-    the panel while the window is to be seen. No answer can be clicked
-    before the backend has taken that word, and an answer is sent exactly
-    as the request offers it: the decision as it was listed, the
-    permissions as they were asked. Beside each button stands what the
-    decision does, in bot-hq's words for what Codex's own schema says of
-    it (version 0.163.0). A request the panel cannot read
-    offers nothing.
+  - **A message is one attempt, whole.** Its own id, its text and the
+    conversation it was written for (or that it begins one) are fixed
+    before anything is asked, and kept outside the panel
+    (`frontend/src/stores/driverSend.ts`) until the backend has said what
+    became of it, also while the panel is away with its page. A refusal
+    says that nothing was saved: the text stays in the box, and sending it
+    again is a new message. Any other failure says nothing of that: the
+    same text sent again asks about the same message, for the same
+    conversation, whatever conversation is there by then. It is found
+    again if it was saved, and it is never quietly sent to a conversation
+    it was not written for. The box is never cleared before a message was
+    taken.
+  - **Only a refusal says that nothing was done.** A send, a stop, an end
+    or an answer that fails in any other way (its reply was lost, the
+    keeper went away before it answered) is told as not confirmed
+    (`failureOf`).
+  - **A request is said to be shown only when it is.** Each card says so
+    for itself, once its head is at least half in view and the window is to
+    be seen; a card that is drawn but scrolled out of its list is not
+    before anybody. The backend's own answer is what makes the card
+    answerable: nothing waits for an event. A word that did not arrive is
+    said again a few times, a refusal is passed on and the status read
+    again, and a word that was taken is never taken back when the card
+    goes away. Where the window cannot tell what is in view, nothing is
+    said and nothing can be answered.
+  - **An answer is sent exactly as the request offers it,** by the
+    request's row: the decision as it was listed, the permissions as they
+    were asked. Beside each button stands what the decision does, in
+    bot-hq's words for what Codex's own schema says of it (version
+    0.163.0). A request the panel cannot read offers nothing.
   - **Stop turn and End conversation ask first,** name the conversation and
     the turn that were on screen at the click, and are taken back when
     those are no longer there.

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DriverChat } from "./DriverChat";
 import { Providers } from "../Providers";
+import { useDriverSend } from "../stores/driverSend";
 import type {
   DriverActivityView,
   DriverHistoryView,
@@ -129,13 +130,54 @@ const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }))
 
 let visibility: DocumentVisibilityState = "visible";
 
+/** How much of something is in view, as the browser tells whoever watches it. */
+type Seen = { target: Element; isIntersecting: boolean; intersectionRatio: number };
+
+/** A stand-in for the browser's watcher of what is in view (jsdom has none). */
+class FakeObserver {
+  static all: FakeObserver[] = [];
+  /** Whether whatever is watched counts as fully in view from the moment it is watched. */
+  static auto = true;
+  targets: Element[] = [];
+  constructor(public tell: (entries: Seen[]) => void) {
+    FakeObserver.all.push(this);
+  }
+  observe(target: Element) {
+    this.targets.push(target);
+    if (FakeObserver.auto) {
+      setTimeout(() => {
+        if (this.targets.includes(target)) act(() => this.tell([{ target, isIntersecting: true, intersectionRatio: 1 }]));
+      }, 0);
+    }
+  }
+  unobserve() {}
+  disconnect() {
+    this.targets = [];
+  }
+}
+
+/** Say how much of the head of the request `row` is in view. */
+const see = (row: number, ratio: number) => {
+  const target = screen.getByTestId(`driver-request-head-${row}`);
+  act(() => {
+    for (const observer of FakeObserver.all) {
+      if (observer.targets.includes(target)) observer.tell([{ target, isIntersecting: ratio > 0, intersectionRatio: ratio }]);
+    }
+  });
+};
+
 beforeEach(() => {
   mockInvoke.mockReset();
   visibility = "visible";
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  useDriverSend.setState({ byProject: {} });
+  FakeObserver.all = [];
+  FakeObserver.auto = true;
+  vi.stubGlobal("IntersectionObserver", FakeObserver);
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -172,37 +214,186 @@ describe("DriverChat — a message", () => {
     expect(asked("native_driver_send")[0]).toMatchObject({ project: "pilot", conversation: "c-now", text: "And then?" });
   });
 
-  it("keeps a refused message with its id, and gives another text another id", async () => {
+  it("keeps a refused message in the box, and sends it again only as a new message", async () => {
     let refuse = true;
     answers({
       native_driver_status: status(),
       native_driver_history: page([]),
       native_driver_send: () => {
         if (refuse) throw { kind: "Conflict", message: "the message could not be saved: the database is busy" };
-        return { turn: 1, conversation: "c-new", delivery: "waiting", already: true };
+        return { turn: 1, conversation: "c-new", delivery: "waiting", already: false };
       },
     });
     renderChat();
     await waitFor(() => expect(screen.getByTestId("driver-standing")).toBeTruthy());
     type("Hello.");
     send();
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/could not be saved: the database is busy/));
-    // What was written is still there, and so is its id: the same text again is the same message.
+    const refusal = await screen.findByRole("alert");
+    expect(refusal.textContent).toMatch(/The message was not taken/);
+    expect(refusal.textContent).toMatch(/could not be saved: the database is busy/);
+    // What was written is still there. It was refused, so nothing of it is on record: sending
+    // it again is a new message, under an id of its own.
     expect(box().value).toBe("Hello.");
-    send();
-    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
-    type("Hello again.");
-    send();
-    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(3));
-    const ids = (asked("native_driver_send") as { request: string }[]).map((call) => call.request);
-    expect(ids[0]).toBe(ids[1]);
-    expect(ids[2]).not.toBe(ids[0]);
-
-    // A message that was on record already is said to be that: nothing was sent a second time.
     refuse = false;
     send();
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
+    const ids = (asked("native_driver_send") as { request: string }[]).map((call) => call.request);
+    expect(ids[1]).not.toBe(ids[0]);
+    await waitFor(() => expect(box().value).toBe(""));
+  });
+
+  // Finding 51363b42: a message is one attempt, whole. Its answer can get lost before or after
+  // it was saved, and the conversation can be another one by the time it is sent again.
+  it("asks again about the same message, for the conversation it was written for, when its answer was lost", async () => {
+    let now = status({ conversation: "c-A", standing: running() });
+    const replies: (() => unknown)[] = [
+      () => {
+        // Nothing was saved, and no answer says so.
+        throw { kind: "Internal", message: "the answer was lost" };
+      },
+      () => {
+        throw { kind: "Conflict", message: "that conversation has ended: the message was not saved or sent. Your next message begins a new conversation." };
+      },
+      () => ({ turn: 9, conversation: "c-B", delivery: "waiting", already: false }),
+    ];
+    answers({ native_driver_status: () => now, native_driver_history: page([]), native_driver_send: () => replies.shift()!() });
+    const { again } = renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Running"));
+    type("Go on.");
+    send();
+    // Not a refusal: whether it was taken is not known, and it is said so.
+    await waitFor(() => expect(screen.getByText("Whether the message was taken could not be confirmed")).toBeTruthy());
+    expect(screen.queryByText("The message was not taken")).toBeNull();
+    expect(box().value).toBe("Go on.");
+
+    // Conversation A ends and B begins. The message is still the one it was: for A.
+    now = status({ conversation: "c-B", standing: running() });
+    await again();
+    await waitFor(() => expect(screen.getByText(/not the one a new message would be for now/)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
+    const [first, second] = asked("native_driver_send") as { request: string; conversation: string | null }[];
+    expect(second).toMatchObject({ request: first.request, conversation: "c-A", text: "Go on." });
+    // bot-hq says what became of it: it was not saved. Only now is sending it a new message,
+    // for the conversation that is there, and that takes another click.
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/that conversation has ended: the message was not saved or sent/));
+    expect(box().value).toBe("Go on.");
+    send();
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(3));
+    const third = asked("native_driver_send")[2] as { request: string; conversation: string | null };
+    expect(third.request).not.toBe(first.request);
+    expect(third.conversation).toBe("c-B");
+  });
+
+  it("finds a message that was saved though its answer was lost, also when another conversation is there by then", async () => {
+    let now = status({ conversation: "c-A", standing: running() });
+    let first = true;
+    answers({
+      native_driver_status: () => now,
+      native_driver_history: page([]),
+      native_driver_send: () => {
+        if (first) {
+          // It was saved for conversation A, and the answer never arrived.
+          first = false;
+          throw new Error("IPC channel closed");
+        }
+        return { turn: 5, conversation: "c-A", delivery: "submitted", already: true };
+      },
+    });
+    const { again } = renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Running"));
+    type("Go on.");
+    send();
+    await waitFor(() => expect(screen.getByText("Whether the message was taken could not be confirmed")).toBeTruthy());
+    now = status({ conversation: "c-B", standing: running() });
+    await again();
+    fireEvent.click(await screen.findByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
+    const [one, two] = asked("native_driver_send") as { request: string; conversation: string | null }[];
+    expect(two).toMatchObject({ request: one.request, conversation: "c-A" });
+    // It was on record: nothing was sent a second time, and the box is free again.
     await waitFor(() => expect(screen.getByText(/was on record already/)).toBeTruthy());
     expect(box().value).toBe("");
+    expect(screen.queryByText("Whether the message was taken could not be confirmed")).toBeNull();
+  });
+
+  it("makes another text a new message, for the conversation that is there, also after an unconfirmed one", async () => {
+    let first = true;
+    answers({
+      native_driver_status: status({ conversation: "c-A", standing: running() }),
+      native_driver_history: page([]),
+      native_driver_send: () => {
+        if (first) {
+          first = false;
+          throw { kind: "Internal", message: "the answer was lost" };
+        }
+        return { turn: 6, conversation: "c-A", delivery: "waiting", already: false };
+      },
+    });
+    renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Running"));
+    type("Go on.");
+    send();
+    await screen.findByRole("button", { name: "Send again" });
+    // Another text is not that message: the button is Send again, and the id is new.
+    type("Go on, please.");
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    send();
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
+    const [one, two] = asked("native_driver_send") as { request: string; text: string }[];
+    expect(two.request).not.toBe(one.request);
+    expect(two.text).toBe("Go on, please.");
+  });
+
+  it("keeps a message that is on its way while its page is away, and clears the box when it was taken", async () => {
+    let release: (value: unknown) => void = () => {};
+    answers({ native_driver_status: status(), native_driver_history: page([]), native_driver_send: () => new Promise((resolve) => (release = resolve)) });
+    const first = renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing")).toBeTruthy());
+    type("Hello.");
+    send();
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(1));
+    // The user leaves the page, and comes back while the message is still on its way.
+    first.unmount();
+    renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing")).toBeTruthy());
+    expect(box().value).toBe("Hello.");
+    expect(box().disabled).toBe(true);
+    expect(asked("native_driver_send")).toHaveLength(1);
+    release({ turn: 1, conversation: "c-new", delivery: "waiting", already: false });
+    await waitFor(() => expect(box().value).toBe(""));
+    expect(box().disabled).toBe(false);
+  });
+
+  it("keeps a message whose answer was lost while its page is away: it is the same message when the user is back", async () => {
+    let first = true;
+    answers({
+      native_driver_status: status({ conversation: "c-A", standing: running() }),
+      native_driver_history: page([]),
+      native_driver_send: () => {
+        if (first) {
+          first = false;
+          throw { kind: "Internal", message: "the answer was lost" };
+        }
+        return { turn: 5, conversation: "c-A", delivery: "submitted", already: true };
+      },
+    });
+    const before = renderChat();
+    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Running"));
+    type("Go on.");
+    send();
+    await screen.findByRole("button", { name: "Send again" });
+    before.unmount();
+    renderChat();
+    // Back on the page: what was written is in the box, with what is known of it, under the same id.
+    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Running"));
+    expect(box().value).toBe("Go on.");
+    expect(screen.getByText("Whether the message was taken could not be confirmed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(2));
+    const [one, two] = asked("native_driver_send") as { request: string; conversation: string | null }[];
+    expect(two).toMatchObject({ request: one.request, conversation: "c-A" });
+    await waitFor(() => expect(box().value).toBe(""));
   });
 
   it("sends on Enter, and not on Shift+Enter or while a word is being composed", async () => {
@@ -329,7 +520,35 @@ describe("DriverChat — what was said and done", () => {
 });
 
 describe("DriverChat — Codex's requests to the user", () => {
-  it("says a request is shown only once it is drawn in a window that is to be seen", async () => {
+  // Finding 7bd316e4: a card that is drawn is not a card that is before the user.
+  it("says a request is shown only once its own card is in view", async () => {
+    FakeObserver.auto = false;
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ row: 11, shown: false }), request({ row: 12, shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: null,
+    });
+    renderChat();
+    const first = await screen.findByTestId("driver-request-11");
+    expect(within(first).getByText("git push origin main")).toBeTruthy();
+    expect(screen.getByTestId("driver-request-12")).toBeTruthy();
+    // Both are drawn, and neither is known to be in view: nothing is said, nothing can be clicked.
+    expect(asked("native_driver_request_shown")).toHaveLength(0);
+    expect((within(first).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // The first one is in view; the second is scrolled out of the list.
+    see(11, 1);
+    see(12, 0);
+    await waitFor(() => expect(asked("native_driver_request_shown")).toEqual([{ row: 11 }]));
+    // A sliver of the second is not the second.
+    see(12, 0.2);
+    expect(asked("native_driver_request_shown")).toEqual([{ row: 11 }]);
+    // Scrolled into view, it is said for it then.
+    see(12, 0.8);
+    await waitFor(() => expect(asked("native_driver_request_shown")).toEqual([{ row: 11 }, { row: 12 }]));
+  });
+
+  it("says nothing for a window that is not to be seen, and says it once when the window is", async () => {
     visibility = "hidden";
     answers({
       native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
@@ -338,17 +557,112 @@ describe("DriverChat — Codex's requests to the user", () => {
     });
     renderChat();
     const card = await screen.findByTestId("driver-request-11");
-    expect(within(card).getByText("git push origin main")).toBeTruthy();
-    // The window is not to be seen: nothing is said, and no answer can be clicked.
+    // In view as far as the page goes, in a window nobody sees.
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(asked("native_driver_request_shown")).toHaveLength(0);
     expect((within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
 
     visibility = "visible";
-    document.dispatchEvent(new Event("visibilitychange"));
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(asked("native_driver_request_shown")).toEqual([{ row: 11 }]));
-    // It is said once, however often the window is looked at again.
-    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect((within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));
+    // It was taken: it is not said again, however often the window is looked at.
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
     expect(asked("native_driver_request_shown")).toHaveLength(1);
+  });
+
+  // Finding 08509a0c: it is bot-hq's own answer that makes a request shown here.
+  it("lets a request be answered on bot-hq's own word that it is shown, with no event and no new reading", async () => {
+    let taken: (value: unknown) => void = () => {};
+    answers({
+      // What is read never says that it was shown: no event comes, and nothing reads again.
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: () => new Promise((resolve) => (taken = resolve)),
+      native_driver_request_answer: null,
+    });
+    renderChat();
+    const card = await screen.findByTestId("driver-request-11");
+    await waitFor(() => expect(asked("native_driver_request_shown")).toHaveLength(1));
+    // The word is on its way: nothing can be answered before bot-hq has taken it.
+    const approve = within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    await act(async () => taken(null));
+    await waitFor(() => expect(approve.disabled).toBe(false));
+    expect(asked("native_driver_status")).toHaveLength(1);
+    fireEvent.click(approve);
+    await waitFor(() => expect(asked("native_driver_request_answer")).toEqual([{ row: 11, answerJson: '{"decision":"accept"}' }]));
+  });
+
+  it("says it again when the word did not arrive, for the same request, and never enables the card before it did", async () => {
+    let calls = 0;
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: () => {
+        calls += 1;
+        if (calls === 1) throw { kind: "Internal", message: "IPC channel closed" };
+        return null;
+      },
+    });
+    renderChat();
+    const card = await screen.findByTestId("driver-request-11");
+    await waitFor(() => expect(within(card).getByRole("status").textContent).toMatch(/could not be told that this request is before you \(IPC channel closed\)/));
+    const approve = within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    // The same request, read no second time: the word is said again by itself.
+    await waitFor(() => expect(asked("native_driver_request_shown")).toEqual([{ row: 11 }, { row: 11 }]), { timeout: 2000 });
+    await waitFor(() => expect(approve.disabled).toBe(false));
+    expect(asked("native_driver_status")).toHaveLength(1);
+    expect(within(card).queryByRole("status")).toBeNull();
+  });
+
+  it("passes a refusal of the word on, reads what is there again, and does not say it again", async () => {
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: () => {
+        throw { kind: "Conflict", message: "the time to show this request had run out: it was refused as unattended, and nothing was answered." };
+      },
+    });
+    renderChat();
+    const card = await screen.findByTestId("driver-request-11");
+    await waitFor(() => expect(within(card).getByRole("status").textContent).toMatch(/refused as unattended/));
+    await waitFor(() => expect(asked("native_driver_status")).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(asked("native_driver_request_shown")).toHaveLength(1);
+    expect((within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("does not say it for a card that has gone away meanwhile", async () => {
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: () => {
+        throw { kind: "Internal", message: "IPC channel closed" };
+      },
+    });
+    const view = renderChat();
+    await waitFor(() => expect(asked("native_driver_request_shown")).toHaveLength(1));
+    // The word is to be said again in a moment. The card goes away first: it is not said.
+    view.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    expect(asked("native_driver_request_shown")).toHaveLength(1);
+  });
+
+  it("offers no answer where the window cannot tell what is in view", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request({ shown: false })] }),
+      native_driver_history: page([]),
+      native_driver_request_shown: null,
+    });
+    renderChat();
+    const card = await screen.findByTestId("driver-request-11");
+    expect(within(card).getByText(/cannot tell whether this request is in view/)).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(asked("native_driver_request_shown")).toHaveLength(0);
+    expect((within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("sends the answer the user clicks, exactly as the request offers it, by the request's row", async () => {
@@ -382,6 +696,25 @@ describe("DriverChat — Codex's requests to the user", () => {
     const card = await screen.findByTestId("driver-request-11");
     fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(within(card).getByRole("alert").textContent).toMatch(/waits no more/));
+  });
+
+  // Advisory 09c58a4b: a lost reply is no proof that nothing was done.
+  it("says that an answer could not be confirmed when its reply was lost, and reads again", async () => {
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), requests: [request()] }),
+      native_driver_history: page([]),
+      native_driver_request_answer: () => {
+        // bot-hq took the answer, and the reply never arrived.
+        throw new Error("IPC channel closed");
+      },
+    });
+    renderChat();
+    const card = await screen.findByTestId("driver-request-11");
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    const said = await within(card).findByRole("alert");
+    expect(said.textContent).toMatch(/Whether your answer was taken could not be confirmed: IPC channel closed/);
+    expect(said.textContent).not.toMatch(/nothing was (done|sent)/i);
+    await waitFor(() => expect(asked("native_driver_status")).toHaveLength(2));
   });
 
   it("answers Codex's questions only when each has an answer", async () => {
@@ -490,6 +823,22 @@ describe("DriverChat — stopping it", () => {
     await waitFor(() => expect(screen.getByText(/Codex was asked to interrupt the turn/)).toBeTruthy());
   });
 
+  it("does not call a stop refused when its reply was lost", async () => {
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running(), turn: { id: "t1", since: "2026-11-13T04:00:00.000Z" } }),
+      native_driver_history: page([]),
+      native_driver_interrupt: () => {
+        throw { kind: "Internal", message: "the Driver's keeper went away before it answered. Whether this was done is not known" };
+      },
+    });
+    renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop turn" }));
+    await waitFor(() => expect(screen.getByText("Whether Codex was asked to interrupt the turn could not be confirmed")).toBeTruthy());
+    expect(screen.queryByText("The turn was not stopped")).toBeNull();
+    expect(screen.getByText(/keeper went away before it answered/)).toBeTruthy();
+  });
+
   it("takes an asking back when the turn it was about is no longer the one that runs", async () => {
     let now = status({ conversation: "c-now", standing: running(), turn: { id: "t1", since: "2026-11-13T04:00:00.000Z" } });
     answers({ native_driver_status: () => now, native_driver_history: page([]), native_driver_interrupt: null });
@@ -520,8 +869,9 @@ describe("DriverChat — stopping it", () => {
     expect(within(dialog).getByText(/Its Codex process is told to end/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "End conversation" }));
     await waitFor(() => expect(asked("native_driver_end")).toEqual([{ project: "pilot", conversation: "c-now" }]));
-    // A refusal is shown in the keeper's own words.
+    // A refusal is shown as that, in the keeper's own words.
     await waitFor(() => expect(screen.getByText(/nothing was ended/)).toBeTruthy());
+    expect(screen.getByText("The conversation was not ended")).toBeTruthy();
   });
 
   it("offers neither for a Driver that is not running", async () => {

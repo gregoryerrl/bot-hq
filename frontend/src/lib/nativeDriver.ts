@@ -118,19 +118,52 @@ export function composerFor(status: DriverStatusView | null): Composer {
   }
 }
 
-/** A message as it was last sent: its own id, and the text it was sent with. */
+/**
+ * A message as it was sent: the project it is for, its own id, its text, and
+ * the conversation it was written for (`null`: it was to begin one). All four
+ * are fixed when the attempt is made, before anything is asked, and never
+ * change: an attempt that is tried again is tried again as it was.
+ */
 export interface Attempt {
+  project: string;
   request: string;
   text: string;
+  conversation: string | null;
 }
 
 /**
- * The attempt to send `text`. The same text as the attempt before is the same
- * message, under the same id: when its answer got lost, sending it again
- * hands nothing to Codex twice. Another text is another message.
+ * The attempt to send `text` for `project`. `unconfirmed` is an earlier
+ * attempt whose answer never said whether it was taken: the same text again
+ * is that same message, whole, under the same id and for the conversation it
+ * was written for, whatever conversation is there by now. So a message that
+ * was saved and whose answer got lost is found again, and one that was not
+ * saved is not quietly sent to a conversation it was not written for: the
+ * backend says what became of it, and a new message is a new click. Another
+ * text is another message: a new id, and `target` as it is now.
  */
-export function attemptFor(earlier: Attempt | null, text: string, mint: () => string): Attempt {
-  return earlier && earlier.text === text ? earlier : { request: mint(), text };
+export function attemptFor(unconfirmed: Attempt | null, project: string, text: string, target: string | null, mint: () => string): Attempt {
+  if (unconfirmed && unconfirmed.project === project && unconfirmed.text === text) return unconfirmed;
+  return { project, request: mint(), text, conversation: target };
+}
+
+/** What a call that failed came to. */
+export interface Failure {
+  /** The backend refused it: nothing was done. `false`: whether anything was done is not known. */
+  sure: boolean;
+  words: string;
+}
+
+/**
+ * A failed call, read for what it proves. Only the backend's own refusals
+ * (a conflict, or a request it does not allow) say that nothing was done.
+ * Everything else, a lost answer, a keeper that went away before it answered,
+ * an area that could not be reached, proves nothing: the word may have been
+ * taken.
+ */
+export function failureOf(error: unknown): Failure {
+  const kind = error && typeof error === "object" && "kind" in error ? (error as { kind: unknown }).kind : null;
+  const words = error && typeof error === "object" && "message" in error ? String((error as { message: unknown }).message) : String(error);
+  return { sure: kind === "Conflict" || kind === "Validation", words };
 }
 
 // ---------------------------------------------------------------------------

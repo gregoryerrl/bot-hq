@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ProjectPlanner } from "./ProjectPlanner";
 import { Providers } from "../Providers";
+import { useDriverSend } from "../stores/driverSend";
 import type { Board, NativeHealthView, RunView, TaskView } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -154,6 +155,8 @@ beforeEach(() => {
   mockInvoke.mockReset();
   mockListen.mockReset();
   mockListen.mockImplementation(async () => () => {});
+  // A message for a project's Driver outlives its page: not its test.
+  useDriverSend.setState({ byProject: {} });
 });
 
 describe("ProjectPlanner", () => {
