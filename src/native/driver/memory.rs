@@ -1,6 +1,7 @@
 //! What a project's Driver is told, at a turn, of what bot-hq has on record:
 //! the digest. And the one file the Driver's own notes of earlier days are
-//! kept in.
+//! kept in, with the one way a note is added to it
+//! ([`write_daily_summary`]).
 //!
 //! **A fresh conversation knows nothing.** Each run of the app starts the
 //! Driver's conversation anew. What carries over is in the project's files
@@ -40,13 +41,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use serde_json::{json, Map, Value};
 
 use crate::meeting::external::clip_chars;
 use crate::native::board::{Board, TaskView};
 use crate::native::driver::tools::Area;
-use crate::native::library::{Described, Library, Writer};
+use crate::native::library::{is_conflict, Described, Library, Seen, Writer};
 use crate::native::tasks::FOLDER;
 
 /// The most bytes one entry's value has, as it goes out.
@@ -525,19 +526,94 @@ pub async fn digest(project: &str, area: &dyn Area, library: &Library, turns: Re
     Digest::of(&Gathered { project: project.to_string(), at: at.to_string(), generation, board, hidden, files, summary, turns })
 }
 
-/// Add a note of the day to the Driver's summary file: a section under
-/// `date`, which is bot-hq's own (a UTC day, `YYYY-MM-DD`), never one the
-/// Driver made up. It is written through the library as the Driver's, and
-/// what the library said of the write is passed on as it is: a write that
-/// was saved and not indexed says so ([`crate::native::library::not_indexed`]).
+/// What came of adding a note of the day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Noted {
+    /// It was written: the library's own account of the write, which says
+    /// so when the file was saved and the index could not follow
+    /// ([`crate::native::library::not_indexed`]).
+    Saved(String),
+    /// The notes under that date end with it already: nothing was written.
+    Already,
+}
+
+/// How often adding a note is tried when the file changes under it.
+const NOTE_TRIES: usize = 3;
+
+/// The line a day's notes stand under.
+fn day_heading(date: chrono::NaiveDate) -> String {
+    format!("## {} (UTC, bot-hq's clock)", date.format("%Y-%m-%d"))
+}
+
+/// The last heading line of `text`, and what stands under it. With no
+/// heading at all, everything stands under none.
+fn last_section(text: &str) -> (Option<&str>, &str) {
+    let mut found = (None, text);
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        if line.trim_start().starts_with('#') {
+            found = (Some(line.trim()), &text[at..]);
+        }
+    }
+    found
+}
+
+/// Add a note of the day to the Driver's summary file, under `date`, which
+/// is bot-hq's own (a UTC day), never one the Driver made up. The date
+/// stands once above a day's notes: a second note of a day is added under
+/// the heading that is there.
 ///
-/// Every call adds a section. Whether a day gets one note or several, and
-/// that a try which is made again does not write twice, is its caller's to
-/// see to.
-pub async fn write_daily_summary(library: &Library, project: &str, date: chrono::NaiveDate, text: &str) -> Result<String> {
-    ensure!(!text.trim().is_empty(), "a summary needs some text");
-    let section = format!("## {} (UTC, bot-hq's clock)\n\n{}", date.format("%Y-%m-%d"), text.trim());
-    library.append(project, SUMMARY_FILE, &section, Writer::Driver).await
+/// **One note, once.** A note that the day's notes end with already is not
+/// written again ([`Noted::Already`]): a call that is made a second time
+/// adds nothing. (The file does not say where a note began, so "the last
+/// note" is whatever the day's notes end with.) What is compared is what
+/// is stored: the note trimmed, with everything of a credential's shape
+/// taken out, whole. Reading the
+/// file, comparing and writing are one step: the write lands only over the
+/// text that was read ([`Seen::Text`]), and when the file changed meanwhile
+/// it is read and compared again, so two equal notes that come at the same
+/// moment come to one.
+///
+/// **The note alone.** A note with a heading line of its own is refused: it
+/// could bring a date bot-hq did not give.
+///
+/// It is written through the library as the Driver's. A file that is not
+/// for an agent's eyes is not written, and nothing of it is compared.
+pub async fn write_daily_summary(library: &Library, project: &str, date: chrono::NaiveDate, text: &str) -> Result<Noted> {
+    let note = clip_chars(text.trim(), usize::MAX);
+    ensure!(!note.trim().is_empty(), "a note needs some text");
+    ensure!(!note.lines().any(|line| line.trim_start().starts_with('#')), "a note has no heading of its own: write the note alone, and bot-hq puts the date above the day's notes");
+    ensure!(!library.refuses(project).await?.path(SUMMARY_FILE), "`{SUMMARY_FILE}` is not for an agent's eyes: nothing was written");
+    let heading = day_heading(date);
+    for _ in 0..NOTE_TRIES {
+        let old = library.read(project, SUMMARY_FILE).await?;
+        let (body, seen) = match &old {
+            None => (format!("{heading}\n\n{note}\n"), Seen::Nothing),
+            Some(old) => {
+                let (last, under_it) = last_section(old);
+                let today = last == Some(heading.as_str());
+                let under_it = under_it.trim();
+                if today && (under_it == note || under_it.ends_with(&format!("\n\n{note}"))) {
+                    return Ok(Noted::Already);
+                }
+                let kept = old.trim_end();
+                let body = match (kept.is_empty(), today) {
+                    (true, _) => format!("{heading}\n\n{note}\n"),
+                    (false, true) => format!("{kept}\n\n{note}\n"),
+                    (false, false) => format!("{kept}\n\n{heading}\n\n{note}\n"),
+                };
+                (body, Seen::Text(old))
+            }
+        };
+        match library.write(project, SUMMARY_FILE, &body, seen, Writer::Driver).await {
+            Ok(account) => return Ok(Noted::Saved(account)),
+            // The file is not what was read: read it again, and compare again.
+            Err(changed) if is_conflict(&changed) => continue,
+            Err(refused) => return Err(refused),
+        }
+    }
+    bail!("`{SUMMARY_FILE}` kept changing while the note was being added: nothing was written")
 }
 
 #[cfg(test)]

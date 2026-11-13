@@ -59,6 +59,7 @@ use crate::meeting::web::WebTools;
 use crate::native::area::{Native, Started, TaskPage};
 use crate::native::board::{Board, RunView, TaskView};
 use crate::native::driver::host::{ToolAnswer, ToolCall, Tools};
+use crate::native::driver::memory::{write_daily_summary, Noted, SUMMARY_FILE};
 use crate::native::handle::Handle;
 use crate::native::library::{self, Library, Refuses, Seen, Writer};
 use crate::native::runner::{Actor, Report, State};
@@ -737,6 +738,9 @@ impl DriverTools {
         let key = library::key(needed(&args, "path")?)?;
         let (mode, content, named) = (needed(&args, "mode")?, needed(&args, "content")?, text_of(&args, "receipt")?);
         ensure!(!is_task_path(&key), "a task's file is not written with this tool: task_write makes a task, and revises one");
+        if key.eq_ignore_ascii_case(SUMMARY_FILE) {
+            return self.note_of_the_day(mode, content, named).await;
+        }
         let outcome = match mode {
             "append" | "create" => {
                 ensure!(named.is_none(), "a receipt is for mode replace only: {mode} takes none");
@@ -772,6 +776,25 @@ impl DriverTools {
                 bail!("nothing was written: the file is not as the read behind this write saw it ({refused:#}). Read it again, and redo the change over what it holds now")
             }
             Err(refused) => Err(refused.context("nothing is known to have been written")),
+        }
+    }
+
+    /// A write to the Driver's summary file. It is only added to, a note at
+    /// a time, and bot-hq dates each day's notes with its own clock: see
+    /// [`write_daily_summary`]. So no other mode writes it, under any
+    /// spelling of its path.
+    async fn note_of_the_day(&self, mode: &str, content: &str, receipt: Option<&str>) -> Told {
+        ensure!(mode == "append", "`{SUMMARY_FILE}` is only added to, a note at a time: use mode append with the note alone, without a heading. bot-hq puts its own date above the day's notes");
+        ensure!(receipt.is_none(), "a receipt is for mode replace only: append takes none");
+        let noted = write_daily_summary(&self.library, &self.project, chrono::Utc::now().date_naive(), content).await?;
+        match noted {
+            Noted::Saved(said) => {
+                let mut answer = account_of(&said);
+                answer.insert("path".into(), json!(SUMMARY_FILE));
+                answer.insert("dated".into(), json!("bot-hq put its own date above the day's notes."));
+                Ok((true, Value::Object(answer)))
+            }
+            Noted::Already => Ok((true, json!({"saved": false, "path": SUMMARY_FILE, "unchanged": "this note is the last one under today's date already: nothing was written"}))),
         }
     }
 
@@ -1063,7 +1086,7 @@ pub fn specs() -> Value {
             json!({"pattern": text, "path": text}), &[]),
         tool("library_read", "Read a file of this project's library, in lines. When the answer shows the whole file as it is, it carries a `receipt`: what library_write needs to replace that file.",
             json!({"path": text, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}}), &["path"]),
-        tool("library_write", "Write a file of this project's library. mode append adds `content` to the end of the file (made if missing). mode create makes a file that is not there yet. mode replace puts `content` in place of the whole file, and needs the `receipt` of the library_read it was written from: it lands only if the file is still exactly what that read saw. The boundaries file, task files (see task_write), credential files and files the user hid are never written.",
+        tool("library_write", "Write a file of this project's library. mode append adds `content` to the end of the file (made if missing). mode create makes a file that is not there yet. mode replace puts `content` in place of the whole file, and needs the `receipt` of the library_read it was written from: it lands only if the file is still exactly what that read saw. The boundaries file, task files (see task_write), credential files and files the user hid are never written. driver/summary.md is only added to: mode append, a note alone without a heading, and bot-hq puts its own date above the day's notes.",
             json!({"path": text, "mode": {"type": "string", "enum": ["append", "create", "replace"]}, "content": text, "receipt": text}), &["path", "mode", "content"]),
         tool("tasks_list", "This project's tasks: each with its `task` number for the other tools, its title, its status (idea, agreed, running, done or dropped: somebody's word, with who and when) and, when it has a session that is not over, what bot-hq last saw of it. `status` narrows it; `after_number` goes on after a list that did not fit.",
             json!({"status": {"type": "string", "enum": ["idea", "agreed", "running", "done", "dropped"]}, "after_number": {"type": "integer", "minimum": 0}}), &[]),

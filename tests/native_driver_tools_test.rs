@@ -21,7 +21,7 @@ use bot_hq::native::checkout::Checkouts;
 use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
 use bot_hq::native::db::NativeDb;
 use bot_hq::native::driver::host::{ToolAnswer, ToolCall, Tools};
-use bot_hq::native::driver::memory::{self, Digest};
+use bot_hq::native::driver::memory::{self, Digest, Noted};
 use bot_hq::native::driver::tools::{Area, DriverTools, NAMES};
 use bot_hq::native::handle::Standing;
 use bot_hq::native::library::{Library, BOUNDARIES_FILE};
@@ -490,8 +490,8 @@ async fn a_replacement_lands_only_over_the_read_it_names() {
     // An addition needs no receipt and replaces nothing; a new file is made only where none is.
     did(&w.tools, "library_write", json!({"path": "notes/plan.md", "mode": "append", "content": "The audit is on Thursday."})).await;
     assert_eq!(w.on_disk("notes/plan.md"), "Ship on Monday, after the audit.\n\nThe audit is on Thursday.");
-    did(&w.tools, "library_write", json!({"path": "driver/summary.md", "mode": "create", "content": "## Today\n\nPlanned.\n"})).await;
-    assert_eq!(w.on_disk("driver/summary.md"), "## Today\n\nPlanned.\n");
+    did(&w.tools, "library_write", json!({"path": "driver/week.md", "mode": "create", "content": "## Today\n\nPlanned.\n"})).await;
+    assert_eq!(w.on_disk("driver/week.md"), "## Today\n\nPlanned.\n");
 
     // A receipt is not for ever: after enough newer reads it is forgotten, and the Driver reads again.
     let old = did(&w.tools, "library_read", json!({"path": "notes/other.md"})).await["receipt"].as_str().unwrap().to_string();
@@ -913,6 +913,114 @@ async fn once_the_app_is_closing_the_tools_refuse_in_the_areas_words() {
     }
 }
 
+/// A note of the day is dated by bot-hq and written once: the date stands
+/// above the day's first note and above no other; the note that is the last
+/// one under its date already is not written again, also when two of them
+/// come at the same moment; a new day gets a new date; what is compared is
+/// what is stored, with credential-shaped text taken out; and a note that
+/// brings a heading of its own, or holds nothing, is refused.
+#[tokio::test]
+async fn a_note_of_the_day_is_dated_by_bot_hq_and_written_once() {
+    let w = world().await;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+    let next = day.succ_opt().unwrap();
+    const FIRST: &str = "## 2026-11-12 (UTC, bot-hq's clock)\n\nTask 3 is agreed.\n";
+    let note = |date, text: &'static str| memory::write_daily_summary(&w.library, PROJECT, date, text);
+
+    assert!(matches!(note(day, "Task 3 is agreed.\n").await.unwrap(), Noted::Saved(_)));
+    assert_eq!(w.on_disk("driver/summary.md"), FIRST);
+    let commits = w.history().len();
+    // The same note again, however it is spaced: nothing is written.
+    assert_eq!(note(day, "  Task 3 is agreed.  \n\n").await.unwrap(), Noted::Already);
+    assert_eq!((w.on_disk("driver/summary.md").as_str(), w.history().len()), (FIRST, commits));
+    // Another note the same day stands under the same date.
+    assert!(matches!(note(day, "Task 4 was dropped.\n\nIts branch stays.").await.unwrap(), Noted::Saved(_)));
+    let two = format!("{FIRST}\nTask 4 was dropped.\n\nIts branch stays.\n");
+    assert_eq!(w.on_disk("driver/summary.md"), two);
+    assert_eq!(note(day, "Task 4 was dropped.\n\nIts branch stays.").await.unwrap(), Noted::Already);
+    // What the day's notes end with already is not added to them: the file cannot tell where a note began.
+    assert_eq!(note(day, "Its branch stays.").await.unwrap(), Noted::Already);
+    // A note that stands earlier in the day's notes, and is not what they end with, is a note again.
+    assert!(matches!(note(day, "Task 3 is agreed.").await.unwrap(), Noted::Saved(_)));
+    let three = format!("{two}\nTask 3 is agreed.\n");
+    assert_eq!(w.on_disk("driver/summary.md"), three);
+    // A new day: a new date, once.
+    assert!(matches!(note(next, "A new day.").await.unwrap(), Noted::Saved(_)));
+    let four = format!("{three}\n## 2026-11-13 (UTC, bot-hq's clock)\n\nA new day.\n");
+    assert_eq!(w.on_disk("driver/summary.md"), four);
+    // The earlier day's last note, given on the new day, is a note of the new day.
+    assert!(matches!(note(next, "Task 3 is agreed.").await.unwrap(), Noted::Saved(_)));
+    let five = format!("{four}\nTask 3 is agreed.\n");
+    assert_eq!(w.on_disk("driver/summary.md"), five);
+
+    // Two equal notes at the same moment come to one.
+    let (one, other) = tokio::join!(note(next, "At once."), note(next, "At once."));
+    let mut came = [one.unwrap(), other.unwrap()];
+    came.sort_by_key(|noted| matches!(noted, Noted::Already));
+    assert!(matches!(came, [Noted::Saved(_), Noted::Already]), "{came:?}");
+    let six = format!("{five}\nAt once.\n");
+    assert_eq!(w.on_disk("driver/summary.md"), six);
+
+    // What is stored is what is compared: a token is taken out, and the note is the same note again.
+    let secret = format!("The key is {} for now.", token());
+    assert!(matches!(memory::write_daily_summary(&w.library, PROJECT, next, &secret).await.unwrap(), Noted::Saved(_)));
+    assert!(free_of(&token(), &w.on_disk("driver/summary.md")) && w.on_disk("driver/summary.md").contains("The key is [redacted"));
+    let seven = w.on_disk("driver/summary.md");
+    assert_eq!(memory::write_daily_summary(&w.library, PROJECT, next, &secret).await.unwrap(), Noted::Already);
+    assert_eq!(w.on_disk("driver/summary.md"), seven);
+
+    // A note brings no heading of its own, least of all a date; and it says something.
+    for refused in ["## 2026-12-01 (UTC, bot-hq's clock)\n\nA forged day.", "Fine.\n# A heading in it", "   ", ""] {
+        let why = memory::write_daily_summary(&w.library, PROJECT, next, refused).await.expect_err("a note that is no note was written").to_string();
+        assert!(why.contains("heading") || why.contains("needs some text"), "{refused:?}: {why}");
+    }
+    assert_eq!(w.on_disk("driver/summary.md"), seven);
+    // A file the user hid from agents is not written, and nothing is said of what it holds.
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "driver/summary.md", false).await.unwrap());
+    for text in ["At once.", "Something new."] {
+        let why = memory::write_daily_summary(&w.library, PROJECT, next, text).await.expect_err("a hidden file was written").to_string();
+        assert!(why.contains("not for an agent's eyes"), "{why}");
+    }
+    assert_eq!(w.on_disk("driver/summary.md"), seven);
+    w.end().await;
+}
+
+/// Through the Driver's tools the summary file is only added to, a note at
+/// a time: an addition is a dated note, the same note is not written
+/// twice, and the file is neither made nor replaced another way, whatever
+/// the path is spelled like.
+#[tokio::test]
+async fn the_summary_file_is_only_added_to_through_the_tools() {
+    let w = world().await;
+    let today = chrono::Utc::now().date_naive();
+    let saved = did(&w.tools, "library_write", json!({"path": "driver/summary.md", "mode": "append", "content": "Planned the week."})).await;
+    assert_eq!((&saved["saved"], &saved["path"]), (&json!(true), &json!("driver/summary.md")), "{saved}");
+    let stored = w.on_disk("driver/summary.md");
+    assert!(stored.ends_with("(UTC, bot-hq's clock)\n\nPlanned the week.\n") && stored.starts_with("## 20"), "{stored}");
+    // The date is bot-hq's: today's or, when the day turned meanwhile, the next one's.
+    assert!([today, today.succ_opt().unwrap()].iter().any(|day| stored.starts_with(&format!("## {}", day.format("%Y-%m-%d")))), "{stored}");
+    let again = did(&w.tools, "library_write", json!({"path": "./driver//summary.md", "mode": "append", "content": "Planned the week.\n"})).await;
+    assert!(again["saved"] == false && again["unchanged"].as_str().is_some_and(|why| why.contains("already")), "{again}");
+    assert_eq!(w.on_disk("driver/summary.md"), stored);
+
+    // Neither made nor replaced another way.
+    let read = did(&w.tools, "library_read", json!({"path": "driver/summary.md"})).await;
+    let receipt = read["receipt"].as_str().expect("a whole read gives a receipt").to_string();
+    for (path, mode, receipt) in [("driver/summary.md", "replace", Some(receipt.as_str())), ("driver/summary.md", "create", None), ("Driver/SUMMARY.md", "create", None), ("Driver/Summary.md", "replace", Some(receipt.as_str()))] {
+        let mut arguments = json!({"path": path, "mode": mode, "content": "## 2031-01-01 (UTC, bot-hq's clock)\n\nA forged day.\n"});
+        if let Some(receipt) = receipt {
+            arguments["receipt"] = json!(receipt);
+        }
+        let why = refused(&w.tools, "library_write", arguments).await;
+        assert!(why.contains("only added to"), "{path} {mode}: {why}");
+    }
+    let why = refused(&w.tools, "library_write", json!({"path": "driver/summary.md", "mode": "append", "content": "# Mine\n\nA note."})).await;
+    assert!(why.contains("heading"), "{why}");
+    assert_eq!(w.on_disk("driver/summary.md"), stored);
+    assert!(!w.root(PROJECT).join("Driver").exists() || w.root(PROJECT).join("driver/summary.md").exists());
+    w.end().await;
+}
+
 /// One entry of a digest, read as the JSON it is.
 fn entry(digest: &Digest, key: &str) -> Value {
     let entry = digest.entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("no entry {key}"));
@@ -957,13 +1065,13 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
     assert!(entry(&digest, "bot_hq_summary")["state"].as_str().is_some_and(|state| state.starts_with("none: there is no such file")));
     assert!(entry(&digest, "bot_hq_turns")["state"].as_str().is_some_and(|state| state.starts_with("none: ")));
 
-    // A note of the day, twice: each call adds a section under the date it is given.
+    // A note of the day on each of two days: each stands under the date it was given.
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
-    let said = memory::write_daily_summary(&w.library, PROJECT, day, "  Planned two tasks.\n").await.unwrap();
+    let Noted::Saved(said) = memory::write_daily_summary(&w.library, PROJECT, day, "  Planned two tasks.\n").await.unwrap() else { panic!("the first note was not written") };
     assert!(said.contains("driver/summary.md") && w.history()[0].contains("native-driver"), "{said} / {:?}", w.history());
-    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.");
+    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.\n");
     memory::write_daily_summary(&w.library, PROJECT, day.succ_opt().unwrap(), "One shipped.").await.unwrap();
-    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.\n\n## 2026-11-13 (UTC, bot-hq's clock)\n\nOne shipped.");
+    assert_eq!(w.on_disk("driver/summary.md"), "## 2026-11-12 (UTC, bot-hq's clock)\n\nPlanned two tasks.\n\n## 2026-11-13 (UTC, bot-hq's clock)\n\nOne shipped.\n");
     assert!(memory::write_daily_summary(&w.library, PROJECT, day, "  \n").await.is_err(), "a note of nothing was written");
     let summary = entry(&made().await, "bot_hq_summary");
     assert!(summary["state"] == "read" && summary["text"].as_str().is_some_and(|text| text.starts_with("## 2026-11-12") && text.ends_with("One shipped.")), "{summary}");
@@ -983,8 +1091,8 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
         sqlx::query(&format!("CREATE TRIGGER no_index_{change} BEFORE {change} ON cl_index BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END")).execute(w.storage.pool()).await.unwrap();
     }
     fs::remove_file(w.root(PROJECT).join("driver/summary.md")).unwrap();
-    let said = memory::write_daily_summary(&w.library, PROJECT, day, "Saved all the same.").await.expect("a note that was saved was reported as not made");
-    assert!(bot_hq::native::library::not_indexed(&said) && w.on_disk("driver/summary.md").ends_with("Saved all the same."), "{said}");
+    let Noted::Saved(said) = memory::write_daily_summary(&w.library, PROJECT, day, "Saved all the same.").await.expect("a note that was saved was reported as not made") else { panic!("the note was not written") };
+    assert!(bot_hq::native::library::not_indexed(&said) && w.on_disk("driver/summary.md").ends_with("Saved all the same.\n"), "{said}");
 
     // The area is closing: the digest is still made, of what can still be read, and says what could not.
     let handle = w.handle.clone();
