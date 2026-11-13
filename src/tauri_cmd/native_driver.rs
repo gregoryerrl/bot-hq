@@ -90,9 +90,11 @@ pub struct DriverTurnView {
     /// the Driver read the message.
     pub delivery: Option<String>,
     pub delivery_note: Option<String>,
-    /// It says `waiting` or `handing`, and nothing in this run of the app
-    /// holds it: an earlier run left it so. A `waiting` one waits for
-    /// nobody any more; of a `handing` one it is not known what became.
+    /// It says `waiting` or `handing`, and no keeper holds it: nothing is
+    /// handing it over. A `waiting` one was never handed to Codex; of a
+    /// `handing` one it is not on record what became. Why nobody holds it
+    /// is not said: an earlier run of the app may have left it, or this run
+    /// could not write what became of it.
     pub left: bool,
 }
 

@@ -51,9 +51,14 @@
 //! - `unknown`: everything else. No answer, a closed stream, an error of
 //!   Codex's own, an answer that names no turn.
 //!
-//! Nothing is handed over a second time by itself. A row that an earlier run
-//! of the app left `waiting` or `handing` is held by no keeper: it is shown
-//! as that, and never taken up again.
+//! Nothing is handed over a second time by itself. A row that says `waiting`
+//! or `handing` and that no keeper holds is shown as that, and never taken
+//! up again: an earlier run of the app left it so, or this run's keeper let
+//! go of it without being able to write what became of it. A keeper holds a
+//! message from before its saving begins until after the last write to its
+//! row, and the history reads the rows and their holders as of one moment
+//! ([`Drivers::history`]): a row is never told as held by nobody while its
+//! outcome is being written.
 //!
 //! **Who said it comes from who wrote the row.** A row is the user's because
 //! the window's command asked for it ([`Drivers::say`]), never because of
@@ -69,7 +74,7 @@
 //! area close its database. A keeper that is late, lost, or broke off makes
 //! that end fail, in words.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -99,6 +104,9 @@ pub const MESSAGE_CHARS: usize = 100_000;
 const REQUEST_BYTES: usize = 64;
 /// How many turns one page of the history holds.
 pub const PAGE: i64 = 60;
+/// How often a page of the history is read at most, when a keeper lets go
+/// of a message during a reading ([`Drivers::history`]).
+const HISTORY_TRIES: usize = 5;
 /// The most characters of one saved turn that a page shows.
 const SHOWN_CHARS: usize = 100_000;
 /// What the list of what the Driver did holds at most: entries, bytes of
@@ -379,10 +387,19 @@ pub struct TurnRow {
     /// For a message of the user's: what became of handing it over.
     pub delivery: Option<Delivery>,
     pub delivery_note: Option<String>,
-    /// It says `waiting` or `handing`, and no keeper of this run holds it:
-    /// an earlier run of the app left it so. A `waiting` one waits for
-    /// nobody any more; of a `handing` one it is not known what became.
+    /// It says `waiting` or `handing`, and no keeper holds it: nothing is
+    /// handing it over. A `waiting` one was never handed to Codex (that a
+    /// message is being handed over is written before its request leaves);
+    /// of a `handing` one it is not on record what became. Why nobody holds
+    /// it is not said by this: an earlier run of the app may have left it,
+    /// or this run's keeper could not write what became of it.
     pub left: bool,
+}
+
+/// Whether a saved turn is held by nobody: it says that it waits or is being
+/// handed over, no keeper holds its row, and its saving is not under way.
+fn left_by_all(delivery: Option<Delivery>, held: bool, being_saved: bool) -> bool {
+    matches!(delivery, Some(Delivery::Waiting | Delivery::Handing)) && !held && !being_saved
 }
 
 /// How a keeper's life ended.
@@ -430,7 +447,7 @@ struct Existing {
 /// What came of a write.
 enum Written {
     Looked { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>>, found: Result<(bool, Option<Existing>)> },
-    Inserted { text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>>, row: Result<i64> },
+    Inserted { request: String, text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>>, row: Result<i64> },
     Heard(Result<()>),
     Settled { conversation: String, came: Result<()> },
     Unsent { row: i64, came: Result<()> },
@@ -586,6 +603,15 @@ struct Shown {
     view: StatusView,
     /// The rows this keeper holds: saved, and not yet settled.
     held: HashMap<i64, String>,
+    /// The ids of the messages whose saving is under way: asked for, and not
+    /// yet a row in `held`. Said before the saving begins, so that a row is
+    /// never in the database without a holder being told.
+    saving: HashSet<String>,
+    /// How many rows the keeper has let go of, over all. Moved under this
+    /// lock together with `held`, and only after the last write to a row
+    /// that was let go of: whoever read the rows looks at it before and
+    /// after ([`Drivers::history`]).
+    let_go: u64,
     /// What Codex last wrote to its error output, and for which conversation.
     last_words: Option<(String, LastWords)>,
     /// What still holds the keeper, in words: for an end that runs out of time.
@@ -602,6 +628,8 @@ impl Drop for Gone {
     fn drop(&mut self) {
         let mut shown = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         shown.held.clear();
+        shown.saving.clear();
+        shown.let_go += 1;
         if std::thread::panicking() {
             shown.view.standing = Standing::Lost { why: KEEPER_BROKE.to_string() };
             shown.view.turn = None;
@@ -783,6 +811,10 @@ struct Keeper {
     unwanted: Option<BoxFuture<'static, ()>>,
     /// The rows this keeper holds, each with its conversation.
     held: HashMap<i64, String>,
+    /// The ids of the messages whose saving is under way.
+    saving: HashSet<String>,
+    /// How many rows it has let go of, over all.
+    let_go: u64,
     /// The newest row this keeper saved or heard saved.
     newest_turn: Option<i64>,
     activity: VecDeque<Activity>,
@@ -982,11 +1014,18 @@ impl Keeper {
                         let _ = reply.send(Err(refused));
                     }
                     // Next in the lane, before any other message is looked up: one id is saved once.
-                    Ok((conversation, opened)) => self.lane.push_front(Write::Insert { request, text, conversation, opened, reply }),
+                    // That it is being saved is told before the saving begins (what is told goes
+                    // out before the next job is looked after): its row is never there unheld.
+                    Ok((conversation, opened)) => {
+                        self.saving.insert(request.clone());
+                        self.dirty = true;
+                        self.lane.push_front(Write::Insert { request, text, conversation, opened, reply });
+                    }
                 }
             }
-            Written::Inserted { text, conversation, opened, reply, row } => match row {
+            Written::Inserted { request, text, conversation, opened, reply, row } => match row {
                 Err(failed) => {
+                    self.saving.remove(&request);
                     // Nothing was begun for it: a conversation that this message was to begin is not there.
                     if opened && self.conv.as_ref().is_some_and(|conv| conv.id == conversation && !conv.has_host) {
                         self.conv = None;
@@ -995,6 +1034,8 @@ impl Keeper {
                     let _ = reply.send(Err(Refused(format!("the message could not be saved: {}", said(&failed)))));
                 }
                 Ok(row) => {
+                    // From being saved to being held, in one telling.
+                    self.saving.remove(&request);
                     self.held.insert(row, conversation.clone());
                     self.newest_turn = Some(row);
                     self.dirty = true;
@@ -1015,15 +1056,16 @@ impl Keeper {
             Written::Heard(Ok(())) => self.dirty = true,
             Written::Heard(Err(failed)) => self.note_trouble(format!("a message of the Driver's could not be saved: {}", said(&failed))),
             Written::Settled { conversation, came } => {
+                let held_before = self.held.len();
                 self.held.retain(|_, of| of != &conversation);
+                self.let_go += (held_before - self.held.len()) as u64;
                 self.dirty = true;
                 if let Err(failed) = came {
                     self.note_trouble(format!("what was never handed over of a conversation that ended could not be marked so: {}", said(&failed)));
                 }
             }
             Written::Unsent { row, came } => {
-                self.held.remove(&row);
-                self.dirty = true;
+                self.let_go_of(row);
                 if let Err(failed) = came {
                     self.note_trouble(format!("a message that was not handed over could not be marked so: {}", said(&failed)));
                 }
@@ -1198,18 +1240,26 @@ impl Keeper {
         }));
     }
 
+    /// Let go of a row: the keeper holds it no longer. Only after the last
+    /// write to it was tried: whoever reads the rows and then finds that a
+    /// row was let go of meanwhile reads again.
+    fn let_go_of(&mut self, row: i64) {
+        if self.held.remove(&row).is_some() {
+            self.let_go += 1;
+        }
+        self.dirty = true;
+    }
+
     /// What a hand-over came to.
     fn delivered(&mut self, done: Delivered) {
         self.dirty = true;
         let conv = self.conv.as_mut().filter(|conv| conv.id == done.conversation);
         match done.on_record {
-            OnRecord::Written => {
-                self.held.remove(&done.row);
-            }
+            OnRecord::Written => self.let_go_of(done.row),
             // The keeper holds it no longer, and its row says no more than that it was being
             // handed over: it reads as "not known", which is what is known of it here.
             OnRecord::Unwritten(why) => {
-                self.held.remove(&done.row);
+                self.let_go_of(done.row);
                 self.note_trouble(format!("what became of handing a message over could not be written down ({why}): its row says no more than that it was being handed over"));
             }
             // Nothing left bot-hq for it. When its conversation is over, what marks that
@@ -1457,7 +1507,7 @@ impl Keeper {
                 .await
                 .map(|done| done.last_insert_rowid())
                 .context("saving the message");
-                Written::Inserted { text, conversation, opened, reply, row }
+                Written::Inserted { request, text, conversation, opened, reply, row }
             }),
             Write::Heard { conversation, item, turn, phase, text } => Box::pin(async move {
                 gate.pass().await;
@@ -1579,6 +1629,8 @@ impl Keeper {
                 other_threads: self.other_threads,
             };
             shown.held = self.held.clone();
+            shown.saving = self.saving.clone();
+            shown.let_go = self.let_go;
             shown.last_words = self.last_words.clone();
             shown.under_way = under_way;
         }
@@ -1667,6 +1719,12 @@ pub struct Drivers {
     /// What a keeper's end came to, once it was seen, by project.
     left: Mutex<HashMap<String, Result<Left, String>>>,
     gate: Gate,
+    /// Waited at by a reading of the history once it has its rows, when set.
+    #[cfg(test)]
+    before_holders: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// How often a reading of the history has read its rows.
+    #[cfg(test)]
+    history_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Drivers {
@@ -1682,6 +1740,10 @@ impl Drivers {
             closing: AtomicBool::new(false),
             left: Mutex::default(),
             gate: Gate::default(),
+            #[cfg(test)]
+            before_holders: Mutex::default(),
+            #[cfg(test)]
+            history_reads: Default::default(),
         })
     }
 
@@ -1715,6 +1777,35 @@ impl Drivers {
         *self.gate.failing.lock().unwrap() = which;
     }
 
+    /// For the tests: the ids of the messages `project`'s keeper tells as
+    /// being saved.
+    #[cfg(test)]
+    fn saving(&self, project: &str) -> HashSet<String> {
+        self.keepers().get(project).map(|kept| kept.shown.lock().unwrap().saving.clone()).unwrap_or_default()
+    }
+
+    /// For the tests: hold every reading of the history, once it has its
+    /// rows, until the returned gate is given permits.
+    #[cfg(test)]
+    fn hold_history(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.before_holders.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// A reading of the history has its rows: counted, and held when the test says so.
+    #[cfg(test)]
+    async fn history_gate(&self) {
+        self.history_reads.fetch_add(1, Ordering::SeqCst);
+        let gate = self.before_holders.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn history_gate(&self) {}
+
     /// Whether the door is shut: the Drivers' end has begun, or the app that
     /// owns the area has begun to close.
     fn shut(&self) -> bool {
@@ -1740,7 +1831,7 @@ impl Drivers {
             return Err(false);
         }
         let (asks, heard) = mpsc::unbounded_channel();
-        let shown = Arc::new(Mutex::new(Shown { view: StatusView::absent(), held: HashMap::new(), last_words: None, under_way: String::new() }));
+        let shown = Arc::new(Mutex::new(Shown { view: StatusView::absent(), held: HashMap::new(), saving: HashSet::new(), let_go: 0, last_words: None, under_way: String::new() }));
         let keeper = Keeper {
             project: project.to_string(),
             db: self.db.clone(),
@@ -1763,6 +1854,8 @@ impl Drivers {
             closing_host: None,
             unwanted: Some(self.wanted.no_longer()),
             held: HashMap::new(),
+            saving: HashSet::new(),
+            let_go: 0,
             newest_turn: None,
             activity: VecDeque::new(),
             activity_bytes: 0,
@@ -1853,49 +1946,72 @@ impl Drivers {
     /// A page of `project`'s saved turns: the newest [`PAGE`] before
     /// `before` (or the newest of all), oldest first, and whether there are
     /// older ones.
+    ///
+    /// The rows are read first, and who holds them is looked at after. A
+    /// keeper lets go of a row only after the last write to it, so a row
+    /// that was let go of between the two was read as it stood before that
+    /// write, and would be told as held by nobody though its outcome is on
+    /// record. So when the keeper let go of anything during a reading, the
+    /// rows are read again, [`HISTORY_TRIES`] times at most; after that this
+    /// fails and gives no page. A message whose saving is under way counts
+    /// as held from before the saving begins.
     pub async fn history(&self, project: &str, before: Option<i64>) -> Result<(Vec<TurnRow>, bool)> {
-        type Row = (i64, String, String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, Option<String>);
-        let mut rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, channel, role, text, created_at, conversation, opened, turn_id, phase, delivery, delivery_note
-             FROM driver_turns WHERE project = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
-        )
-        .bind(project)
-        .bind(before)
-        .bind(before)
-        .bind(PAGE + 1)
-        .fetch_all(self.db.pool())
-        .await
-        .context("reading the saved turns")?;
-        let more = rows.len() as i64 > PAGE;
-        rows.truncate(PAGE as usize);
-        let held: HashMap<i64, String> = match self.keepers().get(project) {
-            Some(kept) => kept.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).held.clone(),
-            None => HashMap::new(),
-        };
-        let turns = rows
-            .into_iter()
-            .rev()
-            .map(|(id, channel, role, text, at, conversation, opened, turn_id, phase, delivery, delivery_note)| {
-                let delivery = delivery.as_deref().map(Delivery::read);
-                let cut = text.chars().count() > SHOWN_CHARS;
-                TurnRow {
-                    id,
-                    at,
-                    from: Speaker::read(&role),
-                    over: Channel::read(&channel),
-                    text: if cut { text.chars().take(SHOWN_CHARS).collect() } else { text },
-                    cut,
-                    conversation,
-                    opened: opened != 0,
-                    turn_id,
-                    phase,
-                    left: matches!(delivery, Some(Delivery::Waiting | Delivery::Handing)) && !held.contains_key(&id),
-                    delivery,
-                    delivery_note,
+        type Row = (i64, String, String, String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        // What the project's keeper tells of what it holds; a project without a keeper has no holder.
+        let holders = || self.keepers().get(project).map(|kept| Arc::clone(&kept.shown));
+        let let_go = |shown: &Option<Arc<Mutex<Shown>>>| shown.as_ref().map_or(0, |shown| shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).let_go);
+        for _ in 0..HISTORY_TRIES {
+            let let_go_before = let_go(&holders());
+            let mut rows: Vec<Row> = sqlx::query_as(
+                "SELECT id, channel, role, text, created_at, conversation, opened, turn_id, phase, delivery, delivery_note, request
+                 FROM driver_turns WHERE project = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+            )
+            .bind(project)
+            .bind(before)
+            .bind(before)
+            .bind(PAGE + 1)
+            .fetch_all(self.db.pool())
+            .await
+            .context("reading the saved turns")?;
+            let more = rows.len() as i64 > PAGE;
+            rows.truncate(PAGE as usize);
+            self.history_gate().await;
+            let (held, saving) = match holders() {
+                Some(shown) => {
+                    let shown = shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if shown.let_go != let_go_before {
+                        continue;
+                    }
+                    (shown.held.clone(), shown.saving.clone())
                 }
-            })
-            .collect();
-        Ok((turns, more))
+                None => (HashMap::new(), HashSet::new()),
+            };
+            let turns = rows
+                .into_iter()
+                .rev()
+                .map(|(id, channel, role, text, at, conversation, opened, turn_id, phase, delivery, delivery_note, request)| {
+                    let delivery = delivery.as_deref().map(Delivery::read);
+                    let cut = text.chars().count() > SHOWN_CHARS;
+                    TurnRow {
+                        id,
+                        at,
+                        from: Speaker::read(&role),
+                        over: Channel::read(&channel),
+                        text: if cut { text.chars().take(SHOWN_CHARS).collect() } else { text },
+                        cut,
+                        conversation,
+                        opened: opened != 0,
+                        turn_id,
+                        phase,
+                        left: left_by_all(delivery, held.contains_key(&id), request.as_ref().is_some_and(|request| saving.contains(request))),
+                        delivery,
+                        delivery_note,
+                    }
+                })
+                .collect();
+            return Ok((turns, more));
+        }
+        anyhow::bail!("the Driver's saved turns changed while they were read, {HISTORY_TRIES} times over, so no page of them is given; the next reading may find them at rest")
     }
 
     /// End every Driver, by `deadline`: no new word is taken, every
@@ -3347,6 +3463,109 @@ mod tests {
         assert!(matches!(&status.standing, Standing::Lost { why } if why.contains("keeper") && why.contains("broke off")), "{:?}", status.standing);
         let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
         assert!(turns.iter().all(|turn| turn.left), "a keeper that is gone was said to hold a message");
+    }
+
+    /// The history is read in two steps: the rows, and then who holds
+    /// them. A message that Codex takes between the two has its outcome
+    /// written and is let go of meanwhile, so the rows are read again: it is
+    /// never told as a message that waits with nobody to hand it over.
+    #[tokio::test]
+    async fn a_message_that_is_handed_over_while_the_history_is_read_is_read_again() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        // A second message, saved and on its way: Codex has not answered for it yet.
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        until_delivery(&t.db, second.turn, "handing").await;
+        let gate = t.drivers.hold_history();
+        let reading = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.history(PROJECT, None).await })
+        };
+        until("the reading to have its rows", || t.drivers.history_reads.load(Ordering::SeqCst) == 1).await;
+        // Meanwhile Codex takes it: its row says so, and the keeper lets go of it.
+        codex.takes("t1").await;
+        until_delivery(&t.db, second.turn, "submitted").await;
+        until("the keeper to let go of it", || t.drivers.status(PROJECT).waiting == 0).await;
+        gate.add_permits(8);
+        let (turns, _) = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reading did not end").unwrap().unwrap();
+        let told = turns.iter().find(|turn| turn.id == second.turn).expect("the second message");
+        assert_eq!((told.delivery, told.left), (Some(Delivery::Submitted), false), "a message that Codex took meanwhile was told as one nobody hands over");
+        assert_eq!(t.drivers.history_reads.load(Ordering::SeqCst), 2, "the rows were not read again");
+    }
+
+    /// A message is held from before its saving begins: that it is being
+    /// saved is told while nothing of it is in the database yet, and from
+    /// the moment its row is there the keeper holds the row. So no reading
+    /// of the history finds a new row that nobody holds.
+    #[tokio::test]
+    async fn a_message_is_held_from_before_its_saving_begins() {
+        let t = world().await;
+        let (_codex, _seen) = t.world.prepare();
+        let gate = t.drivers.hold_writes();
+        let saying = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.say(PROJECT, "r-1", None, "Hello.").await })
+        };
+        // The lookup goes through; the saving itself waits at the test's gate.
+        gate.add_permits(1);
+        until("its saving to be told", || t.drivers.saving(PROJECT).contains("r-1")).await;
+        assert_eq!(rows(&t.db).await, 0, "the message was saved before its saving was told");
+        gate.add_permits(1_000);
+        let said = saying.await.unwrap().expect("the message");
+        // Saved, and held as a row from then on: its saving is over in the same telling.
+        until("its saving to be over", || t.drivers.saving(PROJECT).is_empty()).await;
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert_eq!(turns.iter().map(|turn| (turn.id, turn.delivery, turn.left)).collect::<Vec<_>>(), [(said.turn, Some(Delivery::Waiting), false)]);
+    }
+
+    /// Whether a saved turn is held by nobody: only one that says it waits
+    /// or is being handed over, whose row no keeper holds and whose saving
+    /// is not under way.
+    #[test]
+    fn a_turn_is_held_by_nobody_only_when_neither_its_row_nor_its_saving_is_held() {
+        for delivery in [Delivery::Waiting, Delivery::Handing] {
+            assert!(left_by_all(Some(delivery), false, false), "{delivery:?}");
+            assert!(!left_by_all(Some(delivery), true, false), "{delivery:?}: its row is held");
+            assert!(!left_by_all(Some(delivery), false, true), "{delivery:?}: its saving is under way");
+        }
+        // A message whose hand-over is through, and a turn that is nobody's to hand over, are never "left".
+        for settled in [Some(Delivery::Submitted), Some(Delivery::NotSent), Some(Delivery::Unknown), None] {
+            assert!(!left_by_all(settled, false, false), "{settled:?}");
+        }
+    }
+
+    /// The reading is tried a few times and no more. When the keeper lets
+    /// go of a message during every try, it says so and gives no page: no
+    /// turn is told with a holder that was not looked at.
+    #[tokio::test]
+    async fn a_history_that_never_comes_to_rest_is_not_guessed_at() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let mut later = Vec::new();
+        for n in 0..HISTORY_TRIES {
+            later.push(t.drivers.say(PROJECT, &format!("r-more-{n}"), Some(&first.conversation), "Go on.").await.unwrap());
+        }
+        until_delivery(&t.db, later[0].turn, "handing").await;
+        let gate = t.drivers.hold_history();
+        let reading = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.history(PROJECT, None).await })
+        };
+        for (round, said) in later.iter().enumerate() {
+            until("a try to have its rows", || t.drivers.history_reads.load(Ordering::SeqCst) == round + 1).await;
+            // Codex takes one more message during the try, and the keeper lets go of it.
+            codex.takes("t1").await;
+            until_delivery(&t.db, said.turn, "submitted").await;
+            until("the keeper to let go of it", || t.drivers.status(PROJECT).waiting == HISTORY_TRIES - round - 1).await;
+            gate.add_permits(1);
+        }
+        let failed = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reading did not end").unwrap().expect_err("a page was given though nothing came to rest");
+        assert!(failed.to_string().contains("changed while they were read"), "{failed:#}");
+        assert_eq!(t.drivers.history_reads.load(Ordering::SeqCst), HISTORY_TRIES);
+        // At rest, the same reading gives the page.
+        gate.add_permits(8);
+        let (turns, _) = t.drivers.history(PROJECT, None).await.unwrap();
+        assert!(turns.len() == HISTORY_TRIES + 1 && turns.iter().all(|turn| turn.delivery == Some(Delivery::Submitted) && !turn.left), "{turns:?}");
     }
 
     /// The history comes in pages, newest last, with what tells whether

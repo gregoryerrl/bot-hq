@@ -217,10 +217,17 @@ describe("speakerOf and deliveryNote — who said it, and what became of handing
     });
   });
 
-  it("tells a message an earlier run left behind as that, never as waiting", () => {
-    expect(deliveryNote(turn({ delivery: "waiting", left: true }))?.text).toMatch(/earlier run of bot-hq saved this and ended before handing it over.*never sent/);
-    expect(deliveryNote(turn({ delivery: "handing", left: true }))?.text).toMatch(/earlier run of bot-hq was handing this over when it ended.*not known/);
-    expect(deliveryNote(turn({ delivery: "handing", left: true }))?.tone).toBe("warning");
+  it("tells a message that nobody holds as that, and says no more than its row does", () => {
+    const waiting = deliveryNote(turn({ delivery: "waiting", left: true }));
+    const handing = deliveryNote(turn({ delivery: "handing", left: true }));
+    // Saved and never begun: it was not sent. Begun and not written down: not on record.
+    expect(waiting?.text).toMatch(/nothing holds it to hand it over.*was not sent.*nothing sends it by itself/);
+    expect(handing?.text).toMatch(/hand-over was begun.*what became of it is not on record/);
+    expect([waiting?.tone, handing?.tone]).toEqual(["warning", "warning"]);
+    // Why nobody holds it is not known here: this run's keeper may have let go of it, so
+    // nothing is said of an earlier run, and a hand-over that was begun is not called unsent.
+    for (const note of [waiting, handing]) expect(note?.text).not.toMatch(/earlier run|restart/i);
+    expect(handing?.text).not.toMatch(/not sent|never sent/);
   });
 
   it("says nothing of delivery for a turn that is not the user's, and shows a word it does not know as it is", () => {

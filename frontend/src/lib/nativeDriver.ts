@@ -153,17 +153,20 @@ export function speakerOf(turn: DriverTurnView): Worded {
 /**
  * What became of handing a message of the user's to Codex, when that is worth
  * a line. `submitted` is quiet: Codex took the request (that the Driver read
- * the message is not said by it, and not here). A row that an earlier run of
- * the app left `waiting` or `handing` is told as that, never as work under way.
+ * the message is not said by it, and not here). A row that says `waiting` or
+ * `handing` and that nobody holds (`left`) is told as that, never as work
+ * under way, and with no more than its row says: why nobody holds it is not
+ * known here (an earlier run of the app may have left it, or this run could
+ * not write what became of it), so nothing is said of that.
  */
 export function deliveryNote(turn: DriverTurnView): Note | null {
   if (turn.from !== "user" || turn.delivery === null) return null;
   const note = turn.delivery_note;
   if (turn.left && turn.delivery === "waiting") {
-    return { tone: "warning", text: "An earlier run of bot-hq saved this and ended before handing it over. It was never sent, and nothing sends it now." };
+    return { tone: "warning", text: "It is saved, and nothing holds it to hand it over. It was not sent, and nothing sends it by itself." };
   }
   if (turn.left && turn.delivery === "handing") {
-    return { tone: "warning", text: "An earlier run of bot-hq was handing this over when it ended. Whether Codex got it is not known." };
+    return { tone: "warning", text: "Its hand-over was begun, and nothing holds it any more: what became of it is not on record." };
   }
   switch (turn.delivery) {
     case "submitted":

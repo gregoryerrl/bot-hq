@@ -280,8 +280,8 @@ describe("DriverChat — what was said and done", () => {
     expect(within(screen.getByTestId("driver-turn-2")).getByText("Driver")).toBeTruthy();
     // The Driver's message is rendered as the markdown it is.
     expect(screen.getByTestId("driver-turn-2").querySelector("strong")?.textContent).toBe("open");
-    // A message an earlier run was handing over is told as that; a sender that is not known is never "You".
-    expect(within(screen.getByTestId("driver-turn-3")).getByText(/was handing this over when it ended/)).toBeTruthy();
+    // A message whose hand-over nobody holds is told as that; a sender that is not known is never "You".
+    expect(within(screen.getByTestId("driver-turn-3")).getByText(/hand-over was begun.*not on record/)).toBeTruthy();
     expect(within(screen.getByTestId("driver-turn-4")).getByText("Unknown sender")).toBeTruthy();
     // What the Driver did: its kind, its title, and that one is still under way.
     expect(within(screen.getByTestId("driver-activity-1")).getByText("tasks_list")).toBeTruthy();
