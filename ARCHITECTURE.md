@@ -2983,8 +2983,9 @@ has run against the real Codex yet.
     the panel while the window is to be seen. No answer can be clicked
     before the backend has taken that word, and an answer is sent exactly
     as the request offers it: the decision as it was listed, the
-    permissions as they were asked. Codex's own description of each
-    decision stands beside its button. A request the panel cannot read
+    permissions as they were asked. Beside each button stands what the
+    decision does, in bot-hq's words for what Codex's own schema says of
+    it (version 0.163.0). A request the panel cannot read
     offers nothing.
   - **Stop turn and End conversation ask first,** name the conversation and
     the turn that were on screen at the click, and are taken back when

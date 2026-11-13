@@ -254,7 +254,7 @@ export interface RequestLine {
 /** One answer the user can give by a click. */
 export interface Choice {
   label: string;
-  /** What Codex says the answer does. */
+  /** What the answer does: this file's words for what Codex's own schema says of it. */
   gloss: string;
   tone: Tone;
   /** What is sent, exactly. */
@@ -290,8 +290,10 @@ const given = (value: unknown) => value !== undefined && value !== null;
 /** A value for showing: a text as it is, anything else as JSON. */
 const shown = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
 
-/** A decision on a command or on a change to files, in words. Codex's own
- *  description of each decision is what the gloss says. */
+/** A decision on a command or on a change to files, in words. The gloss says
+ *  what Codex's own schema says the decision does (read at version 0.163.0),
+ *  in this file's words. A decision the schema does not name is shown by its
+ *  own name, and said to be one this window does not know. */
 function decisionWords(decision: unknown, files: boolean): { label: string; gloss: string; tone: Tone } {
   const what = files ? "The files are changed" : "The command runs";
   const not = files ? "The files are not changed" : "The command does not run";
@@ -423,8 +425,8 @@ export function requestModel(method: string, bodyJson: string): RequestModel {
         lines: [...line("It asks for", asked), ...line("In", body.cwd), ...line("Why", body.reason)],
         choices: isObject(asked)
           ? [
-              { label: "Grant for this turn", gloss: "What it asks for is granted as it was asked, until this turn ends.", tone: "primary", answer: { permissions: asked, scope: "turn" } },
-              { label: "Grant for the session", gloss: "What it asks for is granted as it was asked, for the rest of the conversation.", tone: "warning", answer: { permissions: asked, scope: "session" } },
+              { label: "Grant for this turn", gloss: "What it asks for is granted as it was asked, for this turn.", tone: "primary", answer: { permissions: asked, scope: "turn" } },
+              { label: "Grant for the session", gloss: "What it asks for is granted as it was asked, for the session.", tone: "warning", answer: { permissions: asked, scope: "session" } },
               { label: "Refuse", gloss: "Nothing is granted.", tone: "neutral", answer: { permissions: {}, scope: "turn" } },
             ]
           : [],
