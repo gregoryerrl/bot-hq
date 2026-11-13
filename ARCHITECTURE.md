@@ -3013,7 +3013,13 @@ has run against the real Codex yet.
   - **The panel reads when it is told to** (`native:driver`), one reading at
     a time: a change that is said while a reading is under way is followed
     by exactly one more. No text is shown while the Driver is still writing
-    it, and a change to files is shown by its files, not by its content.
+    it.
+  - **A change to files is shown as Codex reported it.** The request to
+    approve one carries no patch; the item Codex reports for the change
+    does, and the keeper keeps it with the files' kinds and paths (made
+    safe whole, cut when long, and saying so). The card finds it by the
+    item's id. When nothing that names the change's files has come, the
+    card says so. Nothing is read from the folder to fill the gap.
 - **Not shown by a real run yet.** Every test uses a stand-in for `claude`
   and for the window. The real commands through the real window, the real
   `claude attach` in the pane, a real quit, and the first native start in a

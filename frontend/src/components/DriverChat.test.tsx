@@ -698,6 +698,31 @@ describe("DriverChat — Codex's requests to the user", () => {
     await waitFor(() => expect(within(card).getByRole("alert").textContent).toMatch(/waits no more/));
   });
 
+  // Advisory 4ffc3189: the request to approve a change to files carries no patch, and the item
+  // Codex reports for the change does.
+  it("shows the change Codex reported with a request to change files, and says when it has reported none", async () => {
+    const files = (item: string) => JSON.stringify({ threadId: "thr_1", turnId: "t1", itemId: item, startedAtMs: 1, reason: "outside the workspace", grantRoot: null });
+    answers({
+      native_driver_status: status({
+        conversation: "c-now",
+        standing: running(),
+        requests: [request({ row: 31, method: "item/fileChange/requestApproval", body_json: files("patch-1") }), request({ row: 32, method: "item/fileChange/requestApproval", body_json: files("patch-unknown") })],
+        activity: [did({ seq: 7, kind: "files", item: "patch-1", over: false, title: "a change to 1 file(s)", detail: "status: inProgress\n\nupdate /repo/a.rs\n@@ -1 +1 @@\n-old\n+new" })],
+      }),
+      native_driver_history: page([]),
+    });
+    renderChat();
+    const known = await screen.findByTestId("driver-request-31");
+    expect(within(known).getByText(/The change, as Codex reported it \(a change to 1 file\(s\)\)/)).toBeTruthy();
+    expect(within(known).getByTestId("driver-request-patch-31").textContent).toBe("status: inProgress\n\nupdate /repo/a.rs\n@@ -1 +1 @@\n-old\n+new");
+    // Nothing that names the other change's files has come: that is said, and nothing is made up.
+    const unknown = screen.getByTestId("driver-request-32");
+    expect(within(unknown).getByText(/Codex has not reported what this change is/)).toBeTruthy();
+    expect(within(unknown).queryByTestId("driver-request-patch-32")).toBeNull();
+    // The patch is not part of what has to be in view for the request to count as shown.
+    expect(screen.getByTestId("driver-request-head-31").textContent).not.toMatch(/\+new/);
+  });
+
   // Advisory 09c58a4b: a lost reply is no proof that nothing was done.
   it("says that an answer could not be confirmed when its reply was lost, and reads again", async () => {
     answers({

@@ -110,11 +110,16 @@ const HISTORY_TRIES: usize = 5;
 /// The most characters of one saved turn that a page shows.
 const SHOWN_CHARS: usize = 100_000;
 /// What the list of what the Driver did holds at most: entries, bytes of
-/// one entry's title and of its detail, and bytes in all.
+/// one entry's title and of its detail (a change to files: [`PATCH_BYTES`]),
+/// and bytes in all.
 const ACTIVITY_ENTRIES: usize = 200;
 const TITLE_BYTES: usize = 300;
 const DETAIL_BYTES: usize = 1_700;
 const ACTIVITY_BYTES: usize = 256 * 1024;
+/// The most bytes that are kept of one change to files: its files, and the
+/// patch Codex reported for each. More than of any other entry: whoever is
+/// asked to approve a change reads it there.
+const PATCH_BYTES: usize = 12 * 1024;
 /// How much of a reason that came from outside (Codex's own words, a
 /// failure's text) is kept.
 const WHY_BYTES: usize = 600;
@@ -789,16 +794,49 @@ fn activity_of(item: &Value) -> Option<(&'static str, String, String)> {
             Some(("tool", text("tool"), detail))
         }
         "commandExecution" => Some(("command", given("command"), format!("in: {}\nstatus: {}\nexit code: {}", given("cwd"), given("status"), given("exitCode")))),
-        "fileChange" => {
-            let paths: Vec<String> = item.get("changes").and_then(Value::as_array).map(|changes| changes.iter().filter_map(|change| change.get("path").and_then(Value::as_str)).map(str::to_string).collect()).unwrap_or_default();
-            Some(("files", format!("a change to {} file(s)", paths.len()), format!("status: {}\n{}", given("status"), paths.join("\n"))))
-        }
+        "fileChange" => Some(file_change(item, &given("status"))),
         "mcpToolCall" => Some(("mcp", format!("{} / {}", text("server"), text("tool")), format!("status: {}", given("status")))),
         "webSearch" => Some(("web_search", text("query"), String::new())),
         "collabAgentToolCall" => Some(("sub_agent", format!("a sub-agent: {}", text("tool")), format!("status: {}", given("status")))),
         "subAgentActivity" => Some(("sub_agent", format!("a sub-agent: {}", text("kind")), String::new())),
         _ => None,
     }
+}
+
+/// A change to files, as Codex reported it in its item: each file with the
+/// kind of its change, its path and the patch Codex gave for it. This is
+/// what an approval of the change is read against (the request for the
+/// approval itself carries no patch), so more of it is kept than of other
+/// entries: up to [`PATCH_BYTES`], made safe whole and only then cut, and
+/// a cut says that it is one. A file for which Codex gave no patch says so.
+/// Nothing is read from the folder: what is not reported is not shown.
+fn file_change(item: &Value, status: &str) -> (&'static str, String, String) {
+    const CUT: &str = "(the rest of what Codex reported of this change is not kept here: it is longer than bot-hq keeps of one change)";
+    let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+        return ("files", "a change to files".to_string(), format!("status: {status}\n(what Codex reported of its files could not be read)"));
+    };
+    let mut told = format!("status: {status}");
+    for change in changes {
+        let path = change.get("path").and_then(Value::as_str).unwrap_or("(a file whose path was not reported)");
+        let kind = change.pointer("/kind/type").and_then(Value::as_str).unwrap_or("change");
+        let moved = change.pointer("/kind/move_path").and_then(Value::as_str).map(|to| format!(" (moved to {to})")).unwrap_or_default();
+        let patch = change.get("diff").and_then(Value::as_str).map(|patch| patch.trim_end_matches('\n')).filter(|patch| !patch.is_empty());
+        told.push_str(&format!("\n\n{kind} {path}{moved}\n{}", patch.unwrap_or("(Codex reported no patch for it)")));
+    }
+    let safe = clip_chars(&told, usize::MAX);
+    let detail = match safe.len() <= PATCH_BYTES {
+        true => safe,
+        false => {
+            let mut end = PATCH_BYTES - CUT.len() - 1;
+            while !safe.is_char_boundary(end) {
+                end -= 1;
+            }
+            // At a line's end, when one is near.
+            let end = safe[..end].rfind('\n').filter(|at| *at > end / 2).unwrap_or(end);
+            format!("{}\n{CUT}", &safe[..end])
+        }
+    };
+    ("files", format!("a change to {} file(s)", changes.len()), detail)
 }
 
 /// One project's keeper.
@@ -916,7 +954,9 @@ impl Keeper {
     /// in the list already takes that entry's place.
     fn note(&mut self, kind: &'static str, item: Option<String>, over: bool, title: &str, detail: &str) {
         self.seq += 1;
-        let entry = Activity { seq: self.seq, at: now(), kind, item: item.clone(), over, after_turn: self.newest_turn, title: kept(title, TITLE_BYTES), detail: kept(detail, DETAIL_BYTES) };
+        // A change to files keeps more: the patch Codex reported is what an approval is read against.
+        let most = if kind == "files" { PATCH_BYTES } else { DETAIL_BYTES };
+        let entry = Activity { seq: self.seq, at: now(), kind, item: item.clone(), over, after_turn: self.newest_turn, title: kept(title, TITLE_BYTES), detail: kept(detail, most) };
         let size = |entry: &Activity| entry.title.len() + entry.detail.len() + 64;
         let known = item.as_ref().and_then(|item| self.activity.iter().position(|earlier| earlier.item.as_ref() == Some(item)));
         match known {
@@ -3272,6 +3312,61 @@ mod tests {
         assert_eq!(status.activity.len(), ACTIVITY_ENTRIES);
         assert!(status.activity_dropped >= 20, "{}", status.activity_dropped);
         assert!(status.activity.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    }
+
+    /// A change to files is told with what Codex reported of it: each file,
+    /// what kind of change it is, and the patch as Codex gave it. What is
+    /// kept of one change is bounded: a longer one is cut after it was made
+    /// safe whole, and says that it was cut; a file whose patch Codex did
+    /// not give says so. Nothing is read from the folder itself.
+    #[tokio::test]
+    async fn a_change_to_files_is_told_with_the_patch_codex_reported() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        let change = |id: &str, status: &str, changes: Value| json!({"threadId": THREAD, "turnId": "t1", "startedAtMs": 1, "item": {"type": "fileChange", "id": id, "status": status, "changes": changes}});
+        codex
+            .notify(
+                "item/started",
+                change(
+                    "patch-1",
+                    "inProgress",
+                    json!([
+                        {"path": "/u/pilot/src/a.rs", "kind": {"type": "update", "move_path": null}, "diff": "@@ -1 +1 @@\n-old line\n+new line\n"},
+                        {"path": "/u/pilot/old.txt", "kind": {"type": "update", "move_path": "/u/pilot/new.txt"}, "diff": ""},
+                        {"path": "/u/pilot/notes/b.md", "kind": {"type": "add"}, "diff": "+hello\n"},
+                        {"path": "/u/pilot/gone.txt", "kind": {"type": "delete"}},
+                    ]),
+                ),
+            )
+            .await;
+        until("the change", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("patch-1"))).await;
+        let status = t.drivers.status(PROJECT);
+        let entry = status.activity.iter().find(|entry| entry.item.as_deref() == Some("patch-1")).unwrap();
+        assert_eq!((entry.kind, entry.title.as_str(), entry.over), ("files", "a change to 4 file(s)", false));
+        assert_eq!(
+            entry.detail,
+            "status: inProgress\n\nupdate /u/pilot/src/a.rs\n@@ -1 +1 @@\n-old line\n+new line\n\nupdate /u/pilot/old.txt (moved to /u/pilot/new.txt)\n(Codex reported no patch for it)\n\nadd /u/pilot/notes/b.md\n+hello\n\ndelete /u/pilot/gone.txt\n(Codex reported no patch for it)"
+        );
+
+        // A patch longer than is kept, whose long last line is tokens end to end: wherever it
+        // is cut, a cut before it was made safe would halve one and leave its start. It is made
+        // safe whole first, then cut, and says that it was cut.
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let long = format!("{}+{}\n", "+a line of the patch\n".repeat(10), format!("{token} ").repeat(800));
+        codex.notify("item/completed", change("patch-2", "completed", json!([{"path": "/u/pilot/big.rs", "kind": {"type": "add"}, "diff": long}]))).await;
+        until("the long change", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("patch-2"))).await;
+        let status = t.drivers.status(PROJECT);
+        let big = status.activity.iter().find(|entry| entry.item.as_deref() == Some("patch-2")).unwrap();
+        assert!(big.detail.len() <= PATCH_BYTES, "{} bytes of one change were kept", big.detail.len());
+        assert!(big.detail.starts_with("status: completed\n\nadd /u/pilot/big.rs\n+a line of the patch\n"), "{}", &big.detail[..80]);
+        assert!(big.detail.ends_with("(the rest of what Codex reported of this change is not kept here: it is longer than bot-hq keeps of one change)"), "{}", &big.detail[big.detail.len() - 160..]);
+        assert!(!big.detail.contains("ghp_") && !big.detail.contains("a1B2c3") && big.detail.contains("[redacted"), "a credential was cut in two, or kept");
+        // An item whose changes cannot be read is told as that, not as a change to no file.
+        codex.notify("item/completed", change("patch-3", "failed", json!("not a list"))).await;
+        until("the odd change", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("patch-3"))).await;
+        let status = t.drivers.status(PROJECT);
+        let odd = status.activity.iter().find(|entry| entry.item.as_deref() == Some("patch-3")).unwrap();
+        assert_eq!((odd.title.as_str(), odd.detail.as_str()), ("a change to files", "status: failed\n(what Codex reported of its files could not be read)"));
     }
 
     /// What Codex last wrote to its error output is given for the

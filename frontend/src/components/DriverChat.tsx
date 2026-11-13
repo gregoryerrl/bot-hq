@@ -561,8 +561,8 @@ function RequestCard({ request, activity, onStale }: { request: DriverRequestVie
   const answering = useRef(false);
   const head = useRef<HTMLDivElement | null>(null);
   const shown = useShown(request.row, request.shown, head, onStale);
-  // What the request is about, when the Driver's own item says more than the request does:
-  // for a change to files, which files.
+  // A request to approve a change to files carries no patch. The item Codex reports for the
+  // change does (its files, and the patch for each): it is found by the item's id.
   const about = model.kind === "files" && model.item !== null ? activity.find((entry) => entry.item === model.item) : undefined;
 
   const answer = async (value: unknown) => {
@@ -597,13 +597,24 @@ function RequestCard({ request, activity, onStale }: { request: DriverRequestVie
           </p>
         ))}
       </div>
-      {about && (
-        <p className="mt-1 whitespace-pre-wrap break-words font-code-sm text-code-sm text-on-surface-variant">
-          {about.title}
-          {about.detail !== "" && `\n${about.detail}`}
-        </p>
-      )}
-      {model.kind === "files" && <p className="mt-1 font-code-sm text-code-sm text-muted">The change itself is not shown here: only which files, as far as Codex has reported them.</p>}
+      {model.kind === "files" &&
+        (about ? (
+          <div className="mt-1">
+            <p className="font-code-sm text-code-sm text-on-surface-variant">
+              The change, as Codex reported it ({about.title}). A long one is cut, and says so. bot-hq reads nothing from the folder itself.
+            </p>
+            <pre
+              className="mt-1 max-h-60 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded bg-surface-container-high px-2 py-1 font-code-sm text-code-sm text-on-surface"
+              data-testid={`driver-request-patch-${request.row}`}
+            >
+              {about.detail}
+            </pre>
+          </div>
+        ) : (
+          <p className="mt-1 font-code-sm text-code-sm text-warning">
+            Codex has not reported what this change is: nothing that names its files has come yet. bot-hq does not read the folder to guess it.
+          </p>
+        ))}
 
       {model.choices.length > 0 && (
         <ul className="mt-2 space-y-1">
