@@ -20,13 +20,24 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// Schema 1. Every statement is safe to run again on a database that has it.
 ///
 /// Until a build with this area has run on real data, schema 1 itself is
-/// still changed in place (last: whose request a `driver_requests` row is,
-/// and its state `withdrawn`; no data folder had a native database then,
-/// looked for on 2026-11-12). From then on a change is a new version, with
-/// its own step from the one before.
+/// still changed in place (last: what a `driver_turns` row is known by and
+/// what became of handing it over; no data folder had a native database
+/// then, looked for on 2026-11-12). From then on a change is a new version,
+/// with its own step from the one before.
 ///
 /// A `driver_requests` row is named by its id from the window, so its id is
 /// never an earlier row's (`AUTOINCREMENT`): not after a deletion either.
+/// The same holds for a `driver_turns` row, which the window pages by and
+/// the Driver's digest names.
+///
+/// A `driver_turns` row is one turn of a conversation with a project's
+/// Driver. A message of the user's is known by the id the window gave it
+/// (`request`), once in a project: the same id again is the same message,
+/// never a second one. A message of the Driver's is known by Codex's own id
+/// for it (`item_id`), once in a conversation. `conversation` is the
+/// keeper's own id of one conversation, `opened` marks the message that
+/// began it, and `delivery` says what became of handing a message of the
+/// user's to Codex (`NULL` for every other row): see `driver/keep.rs`.
 ///
 /// Stored task status is the user's (or the Driver's) word about a task:
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing
@@ -121,12 +132,22 @@ CREATE TABLE IF NOT EXISTS copies (
 );
 
 CREATE TABLE IF NOT EXISTS driver_turns (
-    id         INTEGER PRIMARY KEY,
-    project    TEXT NOT NULL,
-    channel    TEXT NOT NULL,
-    role       TEXT NOT NULL,
-    text       TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project       TEXT NOT NULL,
+    channel       TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    request       TEXT,
+    conversation  TEXT,
+    opened        INTEGER NOT NULL DEFAULT 0,
+    item_id       TEXT,
+    turn_id       TEXT,
+    phase         TEXT,
+    delivery      TEXT CHECK (delivery IN ('waiting','handing','submitted','not_sent','unknown')),
+    delivery_note TEXT,
+    UNIQUE (project, request),
+    UNIQUE (project, conversation, item_id)
 );
 
 CREATE TABLE IF NOT EXISTS driver_requests (
@@ -789,6 +810,44 @@ mod tests {
         sqlx::query("DELETE FROM driver_requests").execute(db.pool()).await.unwrap();
         let third = sqlx::query(put).execute(db.pool()).await.unwrap().last_insert_rowid();
         assert!(first < second && second < third, "{first} {second} {third}");
+    }
+
+    /// A saved turn of a Driver's conversation: what a message of the
+    /// user's is known by, and what a message of the Driver's is known by,
+    /// are each there once.
+    #[tokio::test]
+    async fn a_drivers_turn_is_there_once_for_its_message() {
+        let db = NativeDb::memory().await.unwrap();
+        // A message of the user's: its id from the window, once in a project.
+        let said = "INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery)
+                    VALUES (?, 'chat', 'user', 'go on', 'now', ?, 'c1', 1, 'waiting')";
+        sqlx::query(said).bind("pilot").bind("r-1").execute(db.pool()).await.unwrap();
+        assert!(sqlx::query(said).bind("pilot").bind("r-1").execute(db.pool()).await.is_err(), "one message id was saved twice in a project");
+        sqlx::query(said).bind("other").bind("r-1").execute(db.pool()).await.expect("another project's ids are its own");
+        sqlx::query(said).bind("pilot").bind("r-2").execute(db.pool()).await.unwrap();
+        // A message of the Driver's: Codex's own id for it, once in a conversation.
+        let answered = "INSERT INTO driver_turns (project, channel, role, text, created_at, conversation, item_id, turn_id, phase)
+                        VALUES ('pilot', 'chat', 'driver', 'done', 'now', ?, ?, 't1', 'final_answer')";
+        sqlx::query(answered).bind("c1").bind("item-1").execute(db.pool()).await.unwrap();
+        assert!(sqlx::query(answered).bind("c1").bind("item-1").execute(db.pool()).await.is_err(), "one message of Codex's was saved twice in a conversation");
+        sqlx::query(answered).bind("c2").bind("item-1").execute(db.pool()).await.expect("another conversation's items are its own");
+        // Rows without either id are as many as there are.
+        let plain = "INSERT INTO driver_turns (project, channel, role, text, created_at) VALUES ('pilot', 'automated', 'automated', 'x', 'now')";
+        sqlx::query(plain).execute(db.pool()).await.unwrap();
+        sqlx::query(plain).execute(db.pool()).await.unwrap();
+        // What became of handing a message over is one of five words, or nothing.
+        let delivery = "INSERT INTO driver_turns (project, channel, role, text, created_at, delivery) VALUES ('pilot', 'chat', 'user', 'x', 'now', ?)";
+        for word in ["waiting", "handing", "submitted", "not_sent", "unknown"] {
+            sqlx::query(delivery).bind(word).execute(db.pool()).await.unwrap_or_else(|e| panic!("{word}: {e}"));
+        }
+        for word in ["sent", "accepted", "delivered", ""] {
+            assert!(sqlx::query(delivery).bind(word).execute(db.pool()).await.is_err(), "{word:?} was stored");
+        }
+        // A row is named by its id from the window, and by the digest: no row takes an earlier row's.
+        let newest: i64 = sqlx::query_scalar("SELECT MAX(id) FROM driver_turns").fetch_one(db.pool()).await.unwrap();
+        sqlx::query("DELETE FROM driver_turns").execute(db.pool()).await.unwrap();
+        let next = sqlx::query(plain).execute(db.pool()).await.unwrap().last_insert_rowid();
+        assert!(next > newest, "{next} after {newest}");
     }
 
     #[test]
