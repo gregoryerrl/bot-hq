@@ -1044,6 +1044,14 @@ impl Host {
         self.status.borrow().clone()
     }
 
+    /// Where the host stands, as it changes: for whoever keeps the host and
+    /// has to hear of its standing while the host itself is in other hands
+    /// (being ended, say). It tells what the host last was also after the
+    /// host is gone.
+    pub fn watch(&self) -> watch::Receiver<Status> {
+        self.status.subscribe()
+    }
+
     /// The thread, once the first steps are through: `within` at most. An
     /// `Err` says why there is none: the host is ending, has ended or is
     /// lost, or is still starting.
@@ -1685,6 +1693,24 @@ mod tests {
         assert_eq!((thread.id.as_str(), &thread.approval_policy, &thread.sandbox["type"], &thread.model), (THREAD, &json!("on-request"), &json!("workspaceWrite"), &json!("gpt-6-astra")));
         assert_eq!(w.host.status(), Status::Running(thread));
         assert!(!w.seen.killed());
+    }
+
+    /// Whoever keeps a host can follow where it stands without holding the
+    /// host itself: from its start, through its thread, to its seen end.
+    #[tokio::test]
+    async fn a_hosts_standing_can_be_followed_apart_from_the_host() {
+        let mut w = begun(Setup::default()).await;
+        let mut standing = w.host.watch();
+        assert_eq!(*standing.borrow_and_update(), Status::Starting);
+        w.codex.first_steps().await;
+        tokio::time::timeout(Duration::from_secs(2), standing.changed()).await.expect("no word that the thread is there").unwrap();
+        assert!(matches!(&*standing.borrow_and_update(), Status::Running(thread) if thread.id == THREAD));
+        assert_eq!(w.host.shut_down("the test is over", Duration::from_secs(2)).await, ShutDown::Over);
+        let last = tokio::time::timeout(Duration::from_secs(2), standing.wait_for(|status| matches!(status, Status::Ended { .. }))).await.expect("no word of the end").unwrap().clone();
+        assert!(matches!(last, Status::Ended { why, .. } if why == "the test is over"));
+        // The host is gone; what it last was is still told, and nothing more comes.
+        drop(w);
+        assert!(matches!(&*standing.borrow(), Status::Ended { .. }));
     }
 
     /// With no tools the thread is given none, and a call is told so.
