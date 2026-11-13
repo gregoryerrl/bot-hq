@@ -358,9 +358,11 @@ fn short(text: &str, most: usize) -> String {
     }
 }
 
-/// Every text inside `value` made safe: what the meeting's readers answer
-/// passes through this, as it does in the meeting.
-fn safe_all(value: Value) -> Value {
+/// Every text inside `value` made safe, as the text it is and not as the
+/// JSON it will be written in: what the meeting's readers answer passes
+/// through this, as it does in the meeting, and so does what a keeper shows
+/// of a tool's arguments.
+pub(super) fn safe_all(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(clip_chars(&text, usize::MAX)),
         Value::Array(items) => Value::Array(items.into_iter().map(safe_all).collect()),

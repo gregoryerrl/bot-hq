@@ -50,6 +50,9 @@ const SESSIONS: [&str; 3] = ["2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11", "56898fcb-7
 struct Listing {
     rows: Mutex<Vec<Value>>,
     launched: Mutex<Vec<String>>,
+    /// How many launches were asked for, and a gate each waits at, when set.
+    asked: AtomicUsize,
+    hold_launch: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 fn never() -> CliReply {
@@ -59,6 +62,11 @@ fn never() -> CliReply {
 impl ClaudeCli for Listing {
     fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let gate = self.hold_launch.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("the test's gate").forget();
+            }
             let session = {
                 let mut launched = self.launched.lock().unwrap();
                 launched.push(prompt.to_string());
@@ -1278,4 +1286,63 @@ async fn the_weak_hold_of_the_owner_lets_in_and_keeps_nothing_alive() {
     let gone = door.board(PROJECT).await.expect_err("a call was let in with no owner").to_string();
     assert!(gone.contains("has closed"), "{gone}");
     assert!(door.start(1).await.is_err() && door.mark(1, "agreed").await.is_err());
+}
+
+/// The closing word of the app's owner reaches a Driver's conversation at
+/// once, also while a tool call of that Driver is still let into the area.
+/// (The area's own end is asked for only once every command and every tool
+/// call has left, so a conversation that waited for that would go on
+/// through the app's whole exit.) The conversation's process is told to end
+/// without waiting for the call; the call runs to its end; and then the
+/// area's end is whole.
+#[tokio::test]
+async fn the_apps_closing_word_ends_a_conversation_while_a_tool_call_is_still_in() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let (mut codex, kills) = w.codex();
+    let said = {
+        let area = w.handle.admit().unwrap();
+        area.drivers().unwrap().say(PROJECT, "r-1", None, "Start it.").await.expect("the first message")
+    };
+    codex.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
+    assert_eq!(codex.hear().await["method"], "initialized");
+    codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
+    codex.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra"})).await;
+    codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+
+    // The Driver starts the task, and Claude Code takes its time: the call is let into the area and stays.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *w.list.hold_launch.lock().unwrap() = Some(Arc::clone(&gate));
+    codex.say(json!({"id": 901, "method": "item/tool/call", "params": {"threadId": THREAD, "turnId": "t1", "callId": "call_2", "tool": "task_start", "arguments": {"task": task}}})).await;
+    for _ in 0..600 {
+        if w.list.asked.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(w.list.asked.load(Ordering::SeqCst), 1, "the task's start never reached Claude Code");
+
+    let ending = {
+        let handle = w.handle.clone();
+        tokio::spawn(async move { handle.shut_down(Duration::from_secs(8)).await })
+    };
+    for _ in 0..600 {
+        if kills.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(kills.load(Ordering::SeqCst) > 0, "the conversation went on though the app had begun to close");
+    assert!(w.list.launched.lock().unwrap().is_empty() && !ending.is_finished(), "the area was called ended with a tool call still in it");
+    // No word is taken for the Driver any more, though the area is not yet at its end.
+    assert!(w.handle.admit().is_err());
+
+    gate.add_permits(1);
+    let ended = ending.await.unwrap();
+    assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    // The call ran to its end: the task was started.
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1);
+    let _ = said;
 }

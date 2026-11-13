@@ -181,6 +181,21 @@ impl Wanted {
         !*self.closing.borrow()
     }
 
+    /// Wait until the app has begun to close: for what the area keeps
+    /// running and has to stop at that word itself, without waiting to be
+    /// told at the area's end (which comes only once every command has
+    /// left). A start asks [`Self::still`] instead. When the owner goes
+    /// without having said the word, this never comes: what the owner owned
+    /// goes with it.
+    pub fn no_longer(&self) -> BoxFuture<'static, ()> {
+        let mut closing = self.closing.clone();
+        Box::pin(async move {
+            if closing.wait_for(|closing| *closing).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
     /// For the tests of what a start does with the answer.
     #[cfg(test)]
     pub(in crate::native) fn told(closing: bool) -> Self {

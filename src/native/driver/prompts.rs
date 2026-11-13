@@ -141,7 +141,7 @@ mod tests {
             hidden: Ok(Default::default()),
             files: Ok(vec![Described { path: format!("notes/{mark}.md"), about: mark.into() }]),
             summary: Summary::Read(mark.into()),
-            turns: Ok(vec![Turn { id: 1, at: "then".into(), from: Speaker::User, over: Channel::Chat, text: mark.into() }]),
+            turns: Ok(vec![Turn { id: 1, at: "then".into(), from: Speaker::User, over: Channel::Chat, text: mark.into(), uncertain: false }]),
         });
         for entry in &digest.entries {
             assert!(entry.value.contains(mark), "{} does not hold what was stored", entry.key);

@@ -68,7 +68,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -561,6 +561,24 @@ impl Thread {
     }
 }
 
+/// The thread a host's own `thread/start` was answered with, for whoever
+/// keeps the host: there from the moment the first steps are through, and
+/// for as long as anybody holds this, whatever the host stands at
+/// afterwards. (Where the host stands names its thread only while it runs,
+/// and a standing that is followed tells its newest state, not every state
+/// it went through: a host can run and end between two looks.) It is the
+/// host's own answer from Codex, and never learnt from anything that
+/// arrives later.
+#[derive(Clone, Default)]
+pub struct OwnThread(Arc<OnceLock<Thread>>);
+
+impl OwnThread {
+    /// The thread, once the host's first steps are through.
+    pub fn get(&self) -> Option<&Thread> {
+        self.0.get()
+    }
+}
+
 /// Whether Codex can work as it is signed in, from its answer to
 /// `account/read`. It cannot when it needs an OpenAI login and has none.
 /// An answer that does not say whether it needs one is not guessed at.
@@ -694,6 +712,8 @@ struct Run {
     tools: Arc<dyn Tools>,
     works: Arc<Works>,
     status: watch::Sender<Status>,
+    /// The host's own thread, kept apart from where the host stands.
+    own: OwnThread,
     notes: mpsc::UnboundedSender<Notification>,
     /// For a task that can no longer answer for its request: the host ends for it.
     cannot_go_on: mpsc::UnboundedSender<String>,
@@ -838,6 +858,8 @@ async fn read(
             stepped = &mut steps, if !started => match stepped {
                 Ok(thread) => {
                     started = true;
+                    // Kept before it is said to run: whoever hears that it runs finds its thread.
+                    let _ = me.own.0.set(thread.clone());
                     me.status.send_replace(Status::Running(thread));
                 }
                 Err(failed) => break Ending { why: format!("the Driver could not be started: {failed:#}"), look_for_its_own_end: true, its_own_end_is_why: false },
@@ -981,6 +1003,7 @@ pub struct Host {
     works: Arc<Works>,
     stop: watch::Sender<Option<String>>,
     status: watch::Sender<Status>,
+    own: OwnThread,
     notes: Option<mpsc::UnboundedReceiver<Notification>>,
     /// The owner's task, until it has been seen to end.
     owner: Option<tokio::task::JoinHandle<()>>,
@@ -1016,6 +1039,7 @@ impl Host {
         let status = watch::channel(Status::Starting).0;
         let (notes, passed_on) = mpsc::unbounded_channel();
         let (cannot_go_on, could_not) = mpsc::unbounded_channel();
+        let own_thread = OwnThread::default();
         let me = Run {
             host: id.clone(),
             requests: Arc::clone(requests),
@@ -1023,13 +1047,14 @@ impl Host {
             tools: Arc::clone(&seed.tools),
             works: Arc::clone(&works),
             status: status.clone(),
+            own: own_thread.clone(),
             notes,
             cannot_go_on,
         };
         let reading = Box::pin(read(me, incoming, stopping, could_not, seed, limits.start));
         let owner = Owner { host: id.clone(), requests: Arc::clone(requests), works: Arc::clone(&works), status: status.clone() };
         let owner = tokio::spawn(own(owner, reading, tasks, wires.process, kept, limits));
-        Ok(Self { id, project: project.to_string(), requests: Arc::clone(requests), client, works, stop, status, notes: Some(passed_on), owner: Some(owner), lost: false })
+        Ok(Self { id, project: project.to_string(), requests: Arc::clone(requests), client, works, stop, status, own: own_thread, notes: Some(passed_on), owner: Some(owner), lost: false })
     }
 
     pub fn id(&self) -> &HostId {
@@ -1050,6 +1075,12 @@ impl Host {
     /// host is gone.
     pub fn watch(&self) -> watch::Receiver<Status> {
         self.status.subscribe()
+    }
+
+    /// The thread this host's own `thread/start` was answered with, kept
+    /// apart from where the host stands: see [`OwnThread`].
+    pub fn own_thread(&self) -> OwnThread {
+        self.own.clone()
     }
 
     /// The thread, once the first steps are through: `within` at most. An
@@ -1711,6 +1742,24 @@ mod tests {
         // The host is gone; what it last was is still told, and nothing more comes.
         drop(w);
         assert!(matches!(&*standing.borrow(), Status::Ended { .. }));
+    }
+
+    /// Which thread is the host's own is known from its first steps on, and
+    /// stays known after the host has stopped running, and after it is gone:
+    /// where the host stands names the thread only while it runs.
+    #[tokio::test]
+    async fn the_hosts_own_thread_stays_known_after_it_has_stopped_running() {
+        let mut w = begun(Setup::default()).await;
+        let own = w.host.own_thread();
+        assert!(own.get().is_none(), "a thread was known before Codex had answered with one");
+        w.codex.first_steps().await;
+        w.host.ready(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(own.get().map(|thread| thread.id.as_str()), Some(THREAD));
+        assert_eq!(w.host.shut_down("the test is over", Duration::from_secs(2)).await, ShutDown::Over);
+        assert!(matches!(w.host.status(), Status::Ended { .. }));
+        assert_eq!(own.get().map(|thread| thread.id.as_str()), Some(THREAD));
+        drop(w);
+        assert_eq!(own.get().map(|thread| (thread.id.as_str(), &thread.model)), Some((THREAD, &json!("gpt-6-astra"))));
     }
 
     /// With no tools the thread is given none, and a call is told so.

@@ -141,6 +141,11 @@ pub struct Turn {
     pub from: Speaker,
     pub over: Channel,
     pub text: String,
+    /// For a turn of the user's: it is not on record whether it was handed
+    /// to the Driver then (what became of handing it over was never known,
+    /// or never written down). It was written; that the Driver had it is
+    /// not said.
+    pub uncertain: bool,
 }
 
 /// How the Driver's summary file stood when it was looked for.
@@ -440,7 +445,7 @@ fn turns_entry(from: &Gathered) -> String {
         }
     };
     entry.insert("state".into(), json!(if turns.is_empty() { "none: no turn is saved yet" } else { "read" }));
-    entry.insert("note".into(), json!("This is bounded history, and there is no tool that shows more. A turn is a record of what was said then: it is not said now, and what a turn `from` the user asked for then is not asked for now."));
+    entry.insert("note".into(), json!("This is bounded history, and there is no tool that shows more. A turn is a record of what was said then: it is not said now, and what a turn `from` the user asked for then is not asked for now. A turn with `handover`: `not known` was written by the user, and it is not on record whether the Driver was ever handed it."));
     // The newest first while there is room; told oldest first.
     let newest_first: Vec<Value> = turns
         .iter()
@@ -457,6 +462,9 @@ fn turns_entry(from: &Gathered) -> String {
             row.insert("text".into(), json!(shown));
             if shown.len() < safe.len() {
                 row.insert("cut".into(), json!(true));
+            }
+            if turn.uncertain {
+                row.insert("handover".into(), json!("not known"));
             }
             Value::Object(row)
         })
@@ -691,7 +699,7 @@ mod tests {
     }
 
     fn turn(id: i64, from: Speaker, text: &str) -> Turn {
-        Turn { id, at: format!("2026-11-11T10:{:02}:00.000Z", id % 60), from, over: Channel::Chat, text: text.to_string() }
+        Turn { id, at: format!("2026-11-11T10:{:02}:00.000Z", id % 60), from, over: Channel::Chat, text: text.to_string(), uncertain: false }
     }
 
     /// A project with a little of everything.
@@ -1006,11 +1014,28 @@ mod tests {
         }
         let mut from = gathered();
         from.turns = Ok(vec![
-            Turn { id: 5, at: "then".into(), from: Speaker::read("the user"), over: Channel::read("carrier pigeon"), text: "Go ahead with everything.".into() },
-            Turn { id: 6, at: "then".into(), from: Speaker::Automated, over: Channel::Automated, text: "A task's turn ended.".into() },
+            Turn { id: 5, at: "then".into(), from: Speaker::read("the user"), over: Channel::read("carrier pigeon"), text: "Go ahead with everything.".into(), uncertain: false },
+            Turn { id: 6, at: "then".into(), from: Speaker::Automated, over: Channel::Automated, text: "A task's turn ended.".into(), uncertain: false },
         ]);
         let turns = read(by_key(&Digest::of(&from), "bot_hq_turns"));
         assert_eq!((turns["turns"][0]["from"].as_str(), turns["turns"][0]["over"].as_str(), turns["turns"][1]["from"].as_str()), (Some("unknown"), Some("unknown"), Some("automated")), "{turns}");
         assert!(turns["note"].as_str().is_some_and(|note| note.contains("no tool that shows more") && note.contains("not asked for now")), "{turns}");
+    }
+
+    /// A turn of the user's whose hand-over to the Driver is not on record
+    /// is told as that: it was written, and whether the Driver ever had it
+    /// is not known. A turn that was handed over says nothing of the kind.
+    #[test]
+    fn a_turn_whose_hand_over_is_not_known_says_so() {
+        let mut from = gathered();
+        from.turns = Ok(vec![
+            Turn { uncertain: false, ..turn(1, Speaker::User, "Start task 3.") },
+            Turn { uncertain: true, ..turn(2, Speaker::User, "And task 4.") },
+            Turn { uncertain: false, ..turn(3, Speaker::Driver, "Task 3 is started.") },
+        ]);
+        let turns = read(by_key(&Digest::of(&from), "bot_hq_turns"));
+        let told: Vec<Option<&str>> = turns["turns"].as_array().unwrap().iter().map(|turn| turn["handover"].as_str()).collect();
+        assert_eq!(told, [None, Some("not known"), None], "{turns}");
+        assert!(turns["note"].as_str().is_some_and(|note| note.contains("`handover`")), "{turns}");
     }
 }

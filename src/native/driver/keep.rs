@@ -71,8 +71,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -85,11 +85,12 @@ use crate::agents::codex::client::{CodexClient, Notification, RequestFailure};
 use crate::meeting::external::clip_chars;
 use crate::meeting::web::{Fetcher, SearchFn, WebTools};
 use crate::native::db::{now, NativeDb};
-use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
+use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, OwnThread, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
 use crate::native::driver::memory::{self, Channel, Digest, Speaker, Turn, TURNS};
 use crate::native::driver::prompts;
 use crate::native::driver::requests::{Requests, Trouble};
-use crate::native::driver::tools::{Area, DriverTools};
+use crate::native::driver::tools::{safe_all, Area, DriverTools};
+use crate::native::handle::Wanted;
 use crate::native::library::Library;
 
 /// The most characters one message of the user's has.
@@ -468,9 +469,21 @@ struct Delivered {
     on_record: OnRecord,
 }
 
+/// What came of asking Codex to interrupt a turn, as far as it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stopped {
+    /// Codex answered the request. That the turn was interrupted is said by
+    /// the turn's own end, when that is told.
+    Taken,
+    /// Codex refused the request itself, and why.
+    Refused(String),
+    /// Whether the turn was interrupted is not known, and why.
+    Unknown(String),
+}
+
 struct Interrupted {
     turn: String,
-    came: Result<(), String>,
+    came: Stopped,
 }
 
 /// A conversation that is there: from the moment the message that begins it
@@ -482,19 +495,25 @@ struct Conv {
     /// A host was started for it (it is here, or with the job that ends it).
     has_host: bool,
     client: Option<Arc<CodexClient>>,
-    thread: Option<Thread>,
+    /// The conversation's own thread, as its host's first steps were
+    /// answered with it: kept apart from where the host stands, so that it
+    /// is known also when the host ran and ended between two looks.
+    own: Option<OwnThread>,
     /// The saved turns of earlier conversations, read when this one began.
     earlier: Result<Vec<Turn>, String>,
-    generation: u64,
-    /// The turn a compaction was last counted for: Codex tells of one in
-    /// two ways.
-    compacted_in: Option<String>,
+    /// The number the digest's records carry. It is read by a hand-over at
+    /// the moment its request leaves.
+    generation: Arc<AtomicU64>,
+    /// The compactions that were counted, by Codex's id of each: one that
+    /// is told a second time is not counted again.
+    compactions: VecDeque<String>,
     /// The messages that wait to be handed over: row and text.
     queue: VecDeque<(i64, String)>,
     /// Why it is over, once it is. No message is handed over any more.
     over: Option<String>,
-    /// The same, for a hand-over that is under way.
-    over_flag: Arc<AtomicBool>,
+    /// The same, for the jobs that are under way: asked at each thing a
+    /// job is about to do, after whatever it waited for.
+    ended: Arc<OnceLock<String>>,
     running: Option<RunningTurn>,
     turns_over: VecDeque<String>,
     /// Its host is lost, and why. The host is kept, and never ended.
@@ -509,13 +528,13 @@ impl Conv {
             host: None,
             has_host: false,
             client: None,
-            thread: None,
+            own: None,
             earlier: Ok(Vec::new()),
-            generation: 1,
-            compacted_in: None,
+            generation: Arc::new(AtomicU64::new(1)),
+            compactions: VecDeque::new(),
             queue: VecDeque::new(),
             over: None,
-            over_flag: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(OnceLock::new()),
             running: None,
             turns_over: VecDeque::new(),
             lost: None,
@@ -527,8 +546,14 @@ impl Conv {
     fn end(&mut self, why: &str) {
         if self.over.is_none() {
             self.over = Some(why.to_string());
-            self.over_flag.store(true, Ordering::SeqCst);
+            let _ = self.ended.set(why.to_string());
         }
+    }
+
+    /// The id of the conversation's own thread, once its host's first steps
+    /// were answered with it.
+    fn thread_id(&self) -> Option<String> {
+        self.own.as_ref().and_then(OwnThread::get).map(|thread| thread.id.clone())
     }
 
     /// A turn has ended. It stays ended, whatever is heard of it later.
@@ -668,12 +693,15 @@ async fn thread_of(standing: &mut watch::Receiver<Status>, within: Duration) -> 
 }
 
 /// The saved turns of earlier conversations that a new one is told of: the
-/// newest [`TURNS`] before `before`, oldest first. A message that was not
-/// handed over is none of them, and a remark of the Driver's on its way to
-/// an answer is none either.
+/// newest [`TURNS`] before `before`, oldest first. A message that is known
+/// not to have been handed over is none of them, and a remark of the
+/// Driver's on its way to an answer is none either. A message of the user's
+/// whose hand-over is not known (`unknown`, or `handing` as an earlier run
+/// left it) is one of them, and is told as that ([`Turn::uncertain`]): it
+/// may have reached the Driver.
 async fn earlier_turns(db: &NativeDb, project: &str, before: i64) -> Result<Vec<Turn>> {
-    let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, created_at, role, channel, text FROM driver_turns
+    let rows: Vec<(i64, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, created_at, role, channel, text, delivery FROM driver_turns
          WHERE project = ? AND id < ?
            AND (role != 'user' OR delivery IN ('submitted', 'unknown', 'handing'))
            AND (phase IS NULL OR phase != 'commentary')
@@ -685,7 +713,15 @@ async fn earlier_turns(db: &NativeDb, project: &str, before: i64) -> Result<Vec<
     .fetch_all(db.pool())
     .await
     .context("reading the saved turns of earlier conversations")?;
-    Ok(rows.into_iter().rev().map(|(id, at, role, channel, text)| Turn { id, at, from: Speaker::read(&role), over: Channel::read(&channel), text }).collect())
+    Ok(rows
+        .into_iter()
+        .rev()
+        .map(|(id, at, role, channel, text, delivery)| {
+            let from = Speaker::read(&role);
+            let uncertain = from == Speaker::User && delivery.as_deref() != Some(Delivery::Submitted.word());
+            Turn { id, at, from, over: Channel::read(&channel), text, uncertain }
+        })
+        .collect())
 }
 
 /// The fields of an item that the panel is told of, when it is one of the
@@ -693,10 +729,13 @@ async fn earlier_turns(db: &NativeDb, project: &str, before: i64) -> Result<Vec<
 /// is taken from an item.
 fn activity_of(item: &Value) -> Option<(&'static str, String, String)> {
     let text = |field: &str| item.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
+    // A value that is not a plain text is written as JSON. Its texts are made safe first, as
+    // the texts they are: once they are JSON, a line end is two letters, and what follows it
+    // no longer stands where the scanner looks for it.
     let given = |field: &str| match item.get(field) {
         None | Some(Value::Null) => "not reported".to_string(),
         Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
+        Some(other) => safe_all(other.clone()).to_string(),
     };
     match item.get("type").and_then(Value::as_str)? {
         "dynamicToolCall" => {
@@ -740,6 +779,8 @@ struct Keeper {
     delivery: Option<BoxFuture<'static, Delivered>>,
     interrupting: Option<BoxFuture<'static, Interrupted>>,
     closing_host: Option<BoxFuture<'static, (Host, ShutDown)>>,
+    /// The word that the app has begun to close, until it has come.
+    unwanted: Option<BoxFuture<'static, ()>>,
     /// The rows this keeper holds, each with its conversation.
     held: HashMap<i64, String>,
     /// The newest row this keeper saved or heard saved.
@@ -766,6 +807,8 @@ enum Woke {
     HostClosed(Host, ShutDown),
     Note(Option<Notification>),
     Stood(bool),
+    /// The app has begun to close.
+    Unwanted,
 }
 
 /// The job in `slot`, when there is one: waited for, and the slot emptied.
@@ -789,6 +832,7 @@ async fn wake(
     delivery: &mut Option<BoxFuture<'static, Delivered>>,
     interrupting: &mut Option<BoxFuture<'static, Interrupted>>,
     closing_host: &mut Option<BoxFuture<'static, (Host, ShutDown)>>,
+    unwanted: &mut Option<BoxFuture<'static, ()>>,
     notes: Option<&mut mpsc::UnboundedReceiver<Notification>>,
     standing: Option<&mut watch::Receiver<Status>>,
 ) -> Woke {
@@ -802,6 +846,7 @@ async fn wake(
         done = job(delivery) => Woke::Delivered(done),
         done = job(interrupting) => Woke::Interrupted(done),
         (host, word) = job(closing_host) => Woke::HostClosed(host, word),
+        () = job(unwanted) => Woke::Unwanted,
     }
 }
 
@@ -888,7 +933,7 @@ impl Keeper {
         if !conv.running.as_ref().is_some_and(|running| running.id == turn) {
             return Err(stale());
         }
-        let (Some(client), Some(thread)) = (conv.client.clone(), conv.thread.as_ref().map(|thread| thread.id.clone())) else {
+        let (Some(client), Some(thread)) = (conv.client.clone(), conv.thread_id()) else {
             return Err(stale());
         };
         if self.interrupting.is_some() {
@@ -896,8 +941,12 @@ impl Keeper {
         }
         let turn = turn.to_string();
         self.interrupting = Some(Box::pin(async move {
-            let came = client.request("turn/interrupt", json!({"threadId": thread, "turnId": turn})).await;
-            Interrupted { turn, came: came.map(|_| ()).map_err(|failed| kept(&failed.to_string(), WHY_BYTES)) }
+            let came = match client.request("turn/interrupt", json!({"threadId": thread, "turnId": turn})).await {
+                Ok(_) => Stopped::Taken,
+                Err(RequestFailure::Rpc { error, .. }) if REFUSED_AS_INVALID.contains(&error.code) => Stopped::Refused(kept(&error.message, WHY_BYTES)),
+                Err(failed) => Stopped::Unknown(kept(&failed.to_string(), WHY_BYTES)),
+            };
+            Interrupted { turn, came }
         }));
         self.note("note", None, true, "Codex was asked to interrupt the turn", "A command that the Driver's shell had started may run on.");
         Ok(())
@@ -1005,20 +1054,27 @@ impl Keeper {
 
     /// Begin the conversation's host: the message in `row` began it.
     fn open(&mut self, conversation: String, row: i64) {
+        const ENDED_FIRST: &str = "the conversation was ended before Codex was started for it";
         let (db, requests, world, project, limits) = (self.db.clone(), Arc::clone(&self.requests), Arc::clone(&self.world), self.project.clone(), self.limits);
-        let over = self.conv.as_ref().filter(|conv| conv.id == conversation).map(|conv| Arc::clone(&conv.over_flag));
+        // A conversation that is not there is one that is over.
+        let ended = self.conv.as_ref().filter(|conv| conv.id == conversation).map(|conv| Arc::clone(&conv.ended));
         self.opening = Some(Box::pin(async move {
             let came = async {
+                let over = move || ended.as_ref().is_none_or(|ended| ended.get().is_some());
                 let user_repo = world.user_repo(&project).await?.with_context(|| format!("the project `{project}` is not enabled for native tasks"))?;
                 let earlier = earlier_turns(&db, &project, row).await.map_err(|failed| format!("{failed:#}"));
-                // Ended while this was being prepared (the app is closing, say): no Codex is started for it.
-                if over.is_none_or(|over| over.load(Ordering::SeqCst)) {
-                    anyhow::bail!("the conversation was ended before Codex was started for it");
+                if over() {
+                    anyhow::bail!(ENDED_FIRST);
                 }
                 let seed = Seed { cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
                 let launch = {
                     let world = Arc::clone(&world);
-                    move || world.launch(&user_repo)
+                    // Asked again where Codex is started, after the wait for the requests' broker:
+                    // an end that was taken during that wait starts nothing.
+                    move || match over() {
+                        true => Err(anyhow::anyhow!(ENDED_FIRST)),
+                        false => world.launch(&user_repo),
+                    }
                 };
                 let host = Host::start(&requests, &project, launch, seed, limits).await?;
                 anyhow::Ok((host, earlier))
@@ -1041,6 +1097,7 @@ impl Keeper {
             Ok((mut host, earlier)) => {
                 self.notes = host.notifications();
                 self.standing = Some(host.watch());
+                conv.own = Some(host.own_thread());
                 conv.client = Some(host.client());
                 conv.earlier = earlier;
                 conv.has_host = true;
@@ -1060,21 +1117,24 @@ impl Keeper {
         let (Some(client), Some(mut standing)) = (conv.client.clone(), self.standing.clone()) else { return };
         let Some((row, text)) = conv.queue.pop_front() else { return };
         let (db, world, project, gate) = (self.db.clone(), Arc::clone(&self.world), self.project.clone(), self.gate.clone());
-        let (conversation, earlier, generation, over) = (conv.id.clone(), conv.earlier.clone(), conv.generation, Arc::clone(&conv.over_flag));
+        let (conversation, earlier, generation, ended) = (conv.id.clone(), conv.earlier.clone(), Arc::clone(&conv.generation), Arc::clone(&conv.ended));
         let within = self.limits.start + START_MARGIN;
         self.delivery = Some(Box::pin(async move {
-            const ENDED_FIRST: &str = "the conversation ended before this was handed over";
-            let not_sent = |why: String| Delivered { row, conversation: conversation.clone(), outcome: Outcome::NotSent(why), on_record: OnRecord::StillWaiting };
+            // Its row was not touched: it still says that the message waits.
+            let untouched = |why: String| Delivered { row, conversation: conversation.clone(), outcome: Outcome::NotSent(why), on_record: OnRecord::StillWaiting };
+            let never = |why: &String| format!("it was never handed over: {why}");
             let thread = match thread_of(&mut standing, within).await {
                 Ok(thread) => thread,
-                Err(why) => return not_sent(why),
+                Err(why) => return untouched(why),
             };
-            if over.load(Ordering::SeqCst) {
-                return not_sent(ENDED_FIRST.to_string());
+            if let Some(why) = ended.get() {
+                return untouched(never(why));
             }
-            let digest = world.digest(&project, earlier, &now(), generation).await;
-            if over.load(Ordering::SeqCst) {
-                return not_sent(ENDED_FIRST.to_string());
+            // The digest, for the generation that holds now.
+            let mut carried = generation.load(Ordering::SeqCst);
+            let mut digest = world.digest(&project, earlier.clone(), &now(), carried).await;
+            if let Some(why) = ended.get() {
+                return untouched(never(why));
             }
             // Written before the request leaves: from here on it is not known that nothing was sent.
             gate.pass().await;
@@ -1084,11 +1144,23 @@ impl Keeper {
             };
             match marked {
                 Ok(done) if done.rows_affected() == 1 => {}
-                Ok(_) => return not_sent("the message's row no longer said that it waits; nothing was sent".to_string()),
-                Err(failed) => return not_sent(format!("it could not be written down that the message is being handed over, so nothing was sent: {}", kept(&failed.to_string(), WHY_BYTES))),
+                Ok(_) => return untouched("the message's row no longer said that it waits; nothing was sent".to_string()),
+                Err(failed) => return untouched(format!("it could not be written down that the message is being handed over, so nothing was sent: {}", kept(&failed.to_string(), WHY_BYTES))),
             }
-            let asked = client
-                .request(
+            // Asked once more, where the request leaves and with nothing waited for after the
+            // asking: an end that was taken while that write waited sends nothing, and a
+            // compaction that was seen since the digest was gathered is in what goes out.
+            let outcome = loop {
+                if let Some(why) = ended.get() {
+                    break Outcome::NotSent(never(why));
+                }
+                let holds = generation.load(Ordering::SeqCst);
+                if holds != carried {
+                    carried = holds;
+                    digest = world.digest(&project, earlier.clone(), &now(), carried).await;
+                    continue;
+                }
+                let asked = client.request(
                     "turn/start",
                     json!({
                         "threadId": thread.id,
@@ -1096,9 +1168,9 @@ impl Keeper {
                         "additionalContext": digest.context(),
                         "clientUserMessageId": format!("bhq-turn-{row}"),
                     }),
-                )
-                .await;
-            let outcome = outcome_of(asked);
+                );
+                break outcome_of(asked.await);
+            };
             let (word, note, turn) = match &outcome {
                 Outcome::Submitted { turn } => (Delivery::Submitted, None, Some(turn.clone())),
                 Outcome::NotSent(why) => (Delivery::NotSent, Some(why.clone()), None),
@@ -1158,14 +1230,10 @@ impl Keeper {
     /// What Codex notified of.
     fn heard(&mut self, note: Notification) {
         let Some(conv) = self.conv.as_mut() else { return };
-        // The thread, when the host's standing has it and the keeper has not read it yet.
-        if conv.thread.is_none() {
-            if let Some(Status::Running(thread)) = self.standing.as_ref().map(|standing| standing.borrow().clone()) {
-                conv.thread = Some(thread);
-            }
-        }
-        let own = conv.thread.as_ref().map(|thread| thread.id.as_str());
-        match (own, note.params.get("threadId").and_then(Value::as_str)) {
+        // The conversation's own thread is the one its host's first steps were answered with:
+        // kept by the host apart from where it stands, and never learnt from what arrives.
+        let own = conv.thread_id();
+        match (own.as_deref(), note.params.get("threadId").and_then(Value::as_str)) {
             (Some(own), Some(named)) if own == named => {}
             // Another thread's: a sub-agent's, say. It is not the conversation.
             (_, Some(_)) => {
@@ -1208,12 +1276,20 @@ impl Keeper {
                         if text.trim().is_empty() {
                             return;
                         }
+                        // Codex's own id for the message is what one message is one row by. A message
+                        // that comes without it cannot be told from a second telling of the same one:
+                        // it is not saved, and that is said, with what it held.
+                        let Some(id) = id.filter(|id| !id.is_empty()) else {
+                            self.note("note", None, true, "A message of the Driver's was not saved", &format!("It came without Codex's id for it, so it could not be told from a second telling of the same message. It said: {text}"));
+                            self.note_trouble("a finished message of the Driver's came without Codex's id for it, and was not saved".to_string());
+                            return;
+                        };
                         // Codex's own mark, when it is one of the three it has. No mark is no mark.
                         let phase = item.get("phase").and_then(Value::as_str).filter(|phase| ["commentary", "partial_answer", "final_answer"].contains(phase)).map(str::to_string);
                         let conversation = conv.id.clone();
-                        self.lane.push_back(Write::Heard { conversation, item: id, turn, phase, text: clip_chars(text, usize::MAX) });
+                        self.lane.push_back(Write::Heard { conversation, item: Some(id), turn, phase, text: clip_chars(text, usize::MAX) });
                     }
-                    Some("contextCompaction") if over => self.compacted(turn),
+                    Some("contextCompaction") if over => self.compacted(id),
                     _ => {
                         if let Some((kind, title, detail)) = activity_of(item) {
                             self.note(kind, id, over, &title, &detail);
@@ -1221,7 +1297,10 @@ impl Keeper {
                     }
                 }
             }
-            "thread/compacted" => self.compacted(words("/turnId")),
+            // The older word for a compaction, which names no item. Codex 0.163.0 does not send it
+            // to a client like this one; if one comes, it is counted: sending the records once more
+            // than was needed costs little, and not sending them after a compaction loses them.
+            "thread/compacted" => self.compacted(None),
             "error" => {
                 let why = words("/error/message").unwrap_or_else(|| "Codex gave no reason".to_string());
                 let retried = note.params.get("willRetry").and_then(Value::as_bool).unwrap_or(false);
@@ -1231,23 +1310,31 @@ impl Keeper {
                 let what = words("/message").or_else(|| words("/summary")).unwrap_or_default();
                 self.note("note", None, true, "Codex gave a warning", &what);
             }
-            "model/rerouted" => self.note("note", None, true, "Codex answered with another model than the one it was set to", &note.params.to_string()),
+            "model/rerouted" => self.note("note", None, true, "Codex answered with another model than the one it was set to", &safe_all(note.params.clone()).to_string()),
             "thread/closed" => self.note("note", None, true, "Codex closed the conversation's thread", ""),
             _ => {}
         }
     }
 
     /// Codex compacted the conversation's context: what bot-hq told it of
-    /// its records may be gone from it. The next message carries all of the
-    /// digest again. Codex tells of one compaction in two ways; it is
-    /// counted once for a turn.
-    fn compacted(&mut self, turn: Option<String>) {
+    /// its records may be gone from it, so the next message carries all of
+    /// the digest again, under a new generation. Every compaction counts,
+    /// also a second one in the same turn: a message that went out between
+    /// the two carried the first one's generation. `item` is Codex's id of
+    /// the compaction; one that is told a second time under its id is not
+    /// counted again.
+    fn compacted(&mut self, item: Option<String>) {
         let Some(conv) = self.conv.as_mut() else { return };
-        if turn.is_some() && conv.compacted_in == turn {
-            return;
+        if let Some(item) = item.filter(|item| !item.is_empty()) {
+            if conv.compactions.contains(&item) {
+                return;
+            }
+            conv.compactions.push_back(item);
+            while conv.compactions.len() > TURNS_OVER {
+                conv.compactions.pop_front();
+            }
         }
-        conv.compacted_in = turn;
-        conv.generation += 1;
+        conv.generation.fetch_add(1, Ordering::SeqCst);
         self.note("note", None, true, "Codex compacted the conversation's context", "bot-hq's records are sent again, all of them, with your next message. They are not sent into the turn that was running.");
     }
 
@@ -1257,8 +1344,8 @@ impl Keeper {
         let Some(status) = self.standing.as_mut().map(|standing| standing.borrow_and_update().clone()) else { return };
         let Some(conv) = self.conv.as_mut() else { return };
         match status {
-            Status::Starting => {}
-            Status::Running(thread) => conv.thread = Some(thread),
+            // Its thread is kept by the host itself, apart from this (`Conv::own`).
+            Status::Starting | Status::Running(_) => {}
             // The host is ending by itself: Codex ended, or its first steps failed.
             Status::Ending { why, .. } | Status::Ended { why, .. } | Status::Lost { why } => conv.end(&why),
         }
@@ -1451,7 +1538,7 @@ impl Keeper {
                 };
                 let broken_work = conv.host.as_ref().map_or(conv.broken_work, Host::broken_work);
                 let waiting = conv.queue.len() + usize::from(self.delivery.is_some());
-                (Some(conv.id.clone()), standing, conv.running.clone(), waiting, conv.generation, broken_work)
+                (Some(conv.id.clone()), standing, conv.running.clone(), waiting, conv.generation.load(Ordering::SeqCst), broken_work)
             }
         };
         let under_way = {
@@ -1524,6 +1611,7 @@ impl Keeper {
                 &mut self.delivery,
                 &mut self.interrupting,
                 &mut self.closing_host,
+                &mut self.unwanted,
                 self.notes.as_mut(),
                 self.standing.as_mut(),
             )
@@ -1538,10 +1626,13 @@ impl Keeper {
                 Woke::Written(done) => self.written(done),
                 Woke::Opened(opened) => self.opened(opened),
                 Woke::Delivered(done) => self.delivered(done),
+                // What is known of it, and no more: that the turn was interrupted is the turn's own end to say.
                 Woke::Interrupted(done) => match done.came {
-                    Ok(()) => self.note("note", None, true, "Codex interrupted the turn", &format!("turn {}", done.turn)),
-                    Err(why) => self.note("note", None, true, "Codex did not interrupt the turn", &format!("turn {}: {why}", done.turn)),
+                    Stopped::Taken => self.note("note", None, true, "Codex took the request to interrupt the turn", &format!("turn {}. That it was interrupted is said when the turn's end is told.", done.turn)),
+                    Stopped::Refused(why) => self.note("note", None, true, "Codex refused to interrupt the turn", &format!("turn {}: {why}", done.turn)),
+                    Stopped::Unknown(why) => self.note("note", None, true, "It is not known whether Codex interrupted the turn", &format!("turn {}: {why}", done.turn)),
                 },
+                Woke::Unwanted => self.take(Ask::Close),
                 Woke::HostClosed(host, word) => self.host_closed(host, word),
                 Woke::Note(Some(note)) => self.heard(note),
                 Woke::Note(None) => self.notes = None,
@@ -1568,6 +1659,10 @@ pub struct Drivers {
     limits: Limits,
     keepers: Mutex<HashMap<String, Kept>>,
     changes: broadcast::Sender<Changed>,
+    /// Whether the app that owns the area is still wanted: its closing word
+    /// shuts the door and ends every conversation at once, before the area's
+    /// own end is asked for (that comes only once every command has left).
+    wanted: Wanted,
     closing: AtomicBool,
     /// What a keeper's end came to, once it was seen, by project.
     left: Mutex<HashMap<String, Result<Left, String>>>,
@@ -1575,7 +1670,7 @@ pub struct Drivers {
 }
 
 impl Drivers {
-    pub fn new(db: NativeDb, requests: Arc<Requests>, world: Arc<dyn World>, limits: Limits) -> Arc<Self> {
+    pub fn new(db: NativeDb, requests: Arc<Requests>, world: Arc<dyn World>, limits: Limits, wanted: Wanted) -> Arc<Self> {
         Arc::new(Self {
             db,
             requests,
@@ -1583,6 +1678,7 @@ impl Drivers {
             limits,
             keepers: Mutex::default(),
             changes: broadcast::channel(256).0,
+            wanted,
             closing: AtomicBool::new(false),
             left: Mutex::default(),
             gate: Gate::default(),
@@ -1619,16 +1715,29 @@ impl Drivers {
         *self.gate.failing.lock().unwrap() = which;
     }
 
-    /// The way to ask `project`'s keeper, which is made when there is none.
-    /// A keeper is tracked from the moment it is made: nothing is waited
-    /// for between its making and its being kept.
-    fn asks_of(&self, project: &str, make: bool) -> Option<mpsc::UnboundedSender<Ask>> {
+    /// Whether the door is shut: the Drivers' end has begun, or the app that
+    /// owns the area has begun to close.
+    fn shut(&self) -> bool {
+        self.closing.load(Ordering::SeqCst) || !self.wanted.still()
+    }
+
+    /// The way to ask `project`'s keeper, which is made when there is none
+    /// and `make` says so. `Err(true)`: the door is shut, and no word is
+    /// taken, also for a keeper that is still there. `Err(false)`: there is
+    /// no keeper. A keeper is tracked from the moment it is made: nothing is
+    /// waited for between its making and its being kept.
+    fn asks_of(&self, project: &str, make: bool) -> Result<mpsc::UnboundedSender<Ask>, bool> {
+        // Asked under the lock the end takes to shut the door: a word is let in before the
+        // door is shut, or not at all.
         let mut keepers = self.keepers();
-        if let Some(kept) = keepers.get(project) {
-            return Some(kept.asks.clone());
+        if self.shut() {
+            return Err(true);
         }
-        if !make || self.closing.load(Ordering::SeqCst) {
-            return None;
+        if let Some(kept) = keepers.get(project) {
+            return Ok(kept.asks.clone());
+        }
+        if !make {
+            return Err(false);
         }
         let (asks, heard) = mpsc::unbounded_channel();
         let shown = Arc::new(Mutex::new(Shown { view: StatusView::absent(), held: HashMap::new(), last_words: None, under_way: String::new() }));
@@ -1652,6 +1761,7 @@ impl Drivers {
             delivery: None,
             interrupting: None,
             closing_host: None,
+            unwanted: Some(self.wanted.no_longer()),
             held: HashMap::new(),
             newest_turn: None,
             activity: VecDeque::new(),
@@ -1666,14 +1776,14 @@ impl Drivers {
         };
         let task = tokio::spawn(keeper.run(heard));
         keepers.insert(project.to_string(), Kept { asks: asks.clone(), shown, task: Arc::new(tokio::sync::Mutex::new(Some(task))) });
-        Some(asks)
+        Ok(asks)
     }
 
     /// Hand `ask` to the project's keeper and wait for its answer.
     async fn ask<T>(&self, project: &str, make: bool, ask: impl FnOnce(oneshot::Sender<Result<T, Refused>>) -> Ask) -> Result<T, Refused> {
         let gone = || Refused(NOT_SET_UP.to_string());
-        let asks = self.asks_of(project, make).ok_or_else(|| match make {
-            true => Refused(format!("{CLOSING}: nothing was done")),
+        let asks = self.asks_of(project, make).map_err(|shut| match shut {
+            true => Refused(format!("{CLOSING}: nothing was done, and nothing was saved")),
             false => Refused("the project's Driver has no conversation in this run of bot-hq".to_string()),
         })?;
         let (reply, answer) = oneshot::channel();
@@ -1796,9 +1906,12 @@ impl Drivers {
     /// asked again: what was still under way is still owned, and waited
     /// for again.
     pub async fn end(&self, deadline: Instant) -> Result<(), String> {
-        self.closing.store(true, Ordering::SeqCst);
-        let all: Vec<(String, mpsc::UnboundedSender<Ask>, Arc<Mutex<Shown>>, Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Left>>>>)> =
-            self.keepers().iter().map(|(project, kept)| (project.clone(), kept.asks.clone(), Arc::clone(&kept.shown), Arc::clone(&kept.task))).collect();
+        let all: Vec<(String, mpsc::UnboundedSender<Ask>, Arc<Mutex<Shown>>, Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Left>>>>)> = {
+            // The door is shut under the lock a word is let in under.
+            let keepers = self.keepers();
+            self.closing.store(true, Ordering::SeqCst);
+            keepers.iter().map(|(project, kept)| (project.clone(), kept.asks.clone(), Arc::clone(&kept.shown), Arc::clone(&kept.task))).collect()
+        };
         for (_, asks, _, _) in &all {
             let _ = asks.send(Ask::Close);
         }
@@ -2079,7 +2192,7 @@ mod tests {
     }
 
     fn drivers_over(db: &NativeDb, world: &Arc<TestWorld>) -> Arc<Drivers> {
-        Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(world) as Arc<dyn World>, limits())
+        Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(world) as Arc<dyn World>, limits(), Wanted::told(false))
     }
 
     async fn world() -> T {
@@ -2367,7 +2480,7 @@ mod tests {
         codex.say(json!({"id": asked["id"], "result": {}})).await;
         codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t2", "status": "interrupted"}})).await;
         until("the turn's end", || t.drivers.status(PROJECT).turn.is_none()).await;
-        until("the word that it was interrupted", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "Codex interrupted the turn")).await;
+        until("the word that Codex took the request", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "Codex took the request to interrupt the turn")).await;
         assert!(codex.hears_nothing().await);
     }
 
@@ -2618,7 +2731,7 @@ mod tests {
         let db = enabled_db().await;
         let world = Arc::new(TestWorld::default());
         let quick = Limits { start: Duration::from_secs(5), reap: Duration::from_millis(60), own_end: Duration::from_millis(50) };
-        let drivers = Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(&world) as Arc<dyn World>, quick);
+        let drivers = Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(&world) as Arc<dyn World>, quick, Wanted::told(false));
         let (mut codex, seen) = world.prepare_with(|process| process.dies_after = Some(Duration::from_millis(600)));
         let first = drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
         codex.first_steps().await;
@@ -2630,6 +2743,240 @@ mod tests {
         assert!(matches!(drivers.status(PROJECT).standing, Standing::Ending { held_up: Some(_), .. }), "{:?}", drivers.status(PROJECT).standing);
         drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
         assert!(matches!(drivers.status(PROJECT).standing, Standing::Ended { .. }));
+    }
+
+    /// An end that is taken while the requests' broker is still opening the
+    /// host (`ca2d8574`): Codex is not started afterwards, the message is
+    /// marked not sent, and the project is free for the next conversation.
+    #[tokio::test]
+    async fn an_end_while_the_broker_opens_the_host_starts_no_codex() {
+        let t = world().await;
+        let (_codex, seen) = t.world.prepare();
+        let gate = t.drivers.requests().hold_openings();
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 0, "the broker's opening did not wait at the test's gate");
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.expect("the end is heard");
+        gate.add_permits(10);
+        let now = until_delivery(&t.db, first.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains(ENDED_BY_USER)), "{:?}", now.1);
+        until("the word that no conversation is there", || matches!(t.drivers.status(PROJECT).standing, Standing::NotStarted { .. })).await;
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 0, "Codex was started after its conversation was ended");
+        assert!(!seen.killed());
+        assert!(t.drivers.requests().at_rest(Duration::from_secs(2)).await, "the project stayed held for a host that was never started");
+        // The next message begins a conversation, and Codex is started for that one.
+        let next = t.drivers.say(PROJECT, "r-2", None, "Hello again.").await.expect("a new conversation");
+        assert_ne!(next.conversation, first.conversation);
+        until("the next conversation's start", || t.world.launched.load(Ordering::SeqCst) == 1).await;
+    }
+
+    /// An end that is taken while it is being written down that a message
+    /// is handed over (`ca2d8574`): the request does not leave afterwards,
+    /// and the message is marked not sent, which is what is true of it.
+    #[tokio::test]
+    async fn an_end_while_a_hand_over_is_written_down_sends_nothing() {
+        let t = world().await;
+        let (mut codex, seen, first) = begun(&t).await;
+        let gate = t.drivers.hold_writes();
+        // The next message is looked up and saved; its hand-over then waits to be written down.
+        gate.add_permits(2);
+        let second = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "One more.").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(row(&t.db, second.turn).await.0.as_deref(), Some("waiting"));
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.expect("the end is heard");
+        until("the process to be told to end", || seen.killed()).await;
+        gate.add_permits(1_000);
+        let now = until_delivery(&t.db, second.turn, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains(ENDED_BY_USER)), "{:?}", now.1);
+        assert!(codex.hears_nothing().await, "a request left after its conversation was ended");
+    }
+
+    /// Once the Drivers' end has begun, no word is taken at the door, also
+    /// for a keeper that is still there (`ca2d8574`).
+    #[tokio::test]
+    async fn no_word_is_taken_once_the_end_has_begun() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t1"}})).await;
+        until("the turn", || t.drivers.status(PROJECT).turn.is_some()).await;
+        // A write that waits keeps the keeper there past the end's time.
+        let gate = t.drivers.hold_writes();
+        codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "Done.").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(t.drivers.end(Instant::now() + Duration::from_millis(150)).await.is_err());
+        let within = Duration::from_millis(300);
+        for asked in [Some(first.conversation.as_str()), None] {
+            let refused = tokio::time::timeout(within, t.drivers.say(PROJECT, "r-2", asked, "Hello?")).await.expect("a message waited at a door that was shut").unwrap_err();
+            assert!(refused.0.contains(CLOSING), "{refused}");
+        }
+        let refused = tokio::time::timeout(within, t.drivers.end_conversation(PROJECT, &first.conversation)).await.expect("an end waited").unwrap_err();
+        assert!(refused.0.contains(CLOSING), "{refused}");
+        let refused = tokio::time::timeout(within, t.drivers.interrupt(PROJECT, &first.conversation, "t1")).await.expect("a stop waited").unwrap_err();
+        assert!(refused.0.contains(CLOSING), "{refused}");
+        gate.add_permits(1_000);
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+        assert_eq!(rows(&t.db).await, 2, "a message was saved after the end had begun");
+    }
+
+    /// The Driver's last message is saved also when its host goes from its
+    /// first steps to its end before the keeper has looked at it once
+    /// (`a22bb68c`): which thread is the conversation's own is known from the
+    /// host's own first steps, whatever the host stands at afterwards. What
+    /// another thread said is still not the conversation's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drivers_last_message_is_saved_when_the_host_ends_before_the_keeper_saw_it_run() {
+        let t = world().await;
+        let (mut codex, seen) = t.world.prepare();
+        let first = t.drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        assert_eq!(codex.hear().await["method"], "initialize");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // The keeper is kept from looking: what it shows is held, and it has something to show.
+        let shown = Arc::clone(&t.drivers.keepers().get(PROJECT).expect("the keeper").shown);
+        let held = shown.lock().unwrap();
+        codex.notify("thread/started", json!({"threadId": "thr_before"})).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Meanwhile: the thread comes, the Driver says its last word, another thread says one, and Codex ends.
+        codex.say(json!({"id": 1, "result": {"userAgent": "codex/0.163.0"}})).await;
+        assert_eq!(codex.hear().await["method"], "initialized");
+        codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
+        codex.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra"})).await;
+        codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "The last word.").await;
+        codex.driver_says("thr_sub_agent", "t7", "item-2", Some("final_answer"), "A sub-agent's word.").await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        seen.exits("it ended with exit code 0");
+        assert!(t.drivers.requests().at_rest(Duration::from_secs(2)).await, "the host did not end");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(held);
+
+        until("the conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        until("nothing held any more", || t.drivers.status(PROJECT).waiting == 0).await;
+        let mut saved: Vec<(String, Option<String>)> = Vec::new();
+        for _ in 0..200 {
+            saved = sqlx::query_as("SELECT text, item_id FROM driver_turns WHERE role = 'driver' ORDER BY id").fetch_all(t.db.pool()).await.unwrap();
+            if !saved.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(saved, [("The last word.".to_string(), Some("item-1".to_string()))], "the Driver's last message was not saved, or another thread's was");
+        assert_eq!(t.drivers.status(PROJECT).other_threads, 2);
+        let now = row(&t.db, first.turn).await;
+        assert_eq!(now.0.as_deref(), Some("not_sent"), "{now:?}");
+    }
+
+    /// Each compaction is counted, also a second one in the same turn
+    /// (`323e7b4f`): a message that went out between the two carried the
+    /// first one's generation, so the next has to carry a newer one. A
+    /// compaction that is told twice under one id is one; another thread's
+    /// is none.
+    #[tokio::test]
+    async fn a_second_compaction_in_one_turn_is_counted_too() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let compaction = |thread: &str, item: &str| json!({"threadId": thread, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": item}});
+        codex.notify("item/completed", compaction(THREAD, "item-c1")).await;
+        until("the first compaction", || t.drivers.status(PROJECT).generation == 2).await;
+        t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2, 2, 2, 2, 2]);
+        // A second compaction in the same turn, told twice, and one of another thread.
+        codex.notify("item/completed", compaction(THREAD, "item-c2")).await;
+        codex.notify("item/completed", compaction(THREAD, "item-c2")).await;
+        codex.notify("item/completed", compaction("thr_sub_agent", "item-c9")).await;
+        until("the second compaction", || t.drivers.status(PROJECT).generation == 3).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(t.drivers.status(PROJECT).generation, 3, "one compaction was counted twice, or another thread's was counted");
+        t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "And on.").await.unwrap();
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [3, 3, 3, 3, 3]);
+    }
+
+    /// A compaction that is seen while a message's digest is being gathered
+    /// (`323e7b4f`): the message goes out with the generation that holds
+    /// when it leaves, not with the one from before.
+    #[tokio::test]
+    async fn a_compaction_while_the_digest_is_gathered_is_in_what_goes_out() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
+        t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c1"}})).await;
+        until("the compaction", || t.drivers.status(PROJECT).generation == 2).await;
+        gate.add_permits(10);
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2, 2, 2, 2, 2], "a message went out with the generation from before a compaction");
+    }
+
+    /// What is said of an interrupt is what is known of it (`0cee5a92`):
+    /// Codex's answer says that it took the request, and that the turn was
+    /// interrupted is said only when the turn's own end says so. A refusal
+    /// is a refusal, and an answer that never came leaves it not known.
+    #[tokio::test]
+    async fn what_is_said_of_an_interrupt_is_what_is_known_of_it() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        let conversation = first.conversation.clone();
+        let titles = |t: &T| -> Vec<String> { t.drivers.status(PROJECT).activity.iter().map(|entry| entry.title.clone()).collect() };
+        let turn = |turn: &str, status: Option<&str>| json!({"threadId": THREAD, "turn": {"id": turn, "status": status}});
+
+        // Taken, and the turn's end comes after.
+        codex.notify("turn/started", turn("t1", None)).await;
+        until("the turn", || t.drivers.status(PROJECT).turn.is_some()).await;
+        t.drivers.interrupt(PROJECT, &conversation, "t1").await.unwrap();
+        codex.answer("turn/interrupt", json!({})).await;
+        until("the word that Codex took it", || titles(&t).iter().any(|title| title == "Codex took the request to interrupt the turn")).await;
+        assert!(!titles(&t).iter().any(|title| title.contains("was interrupted") || title == "Codex interrupted the turn"), "{:?}", titles(&t));
+        assert!(t.drivers.status(PROJECT).turn.is_some(), "the turn was taken to be over before its end was told");
+        codex.notify("turn/completed", turn("t1", Some("interrupted"))).await;
+        until("the turn's own end", || titles(&t).iter().any(|title| title == "The Driver's turn was interrupted")).await;
+
+        // Refused by Codex itself.
+        codex.notify("turn/started", turn("t2", None)).await;
+        until("the next turn", || t.drivers.status(PROJECT).turn.is_some_and(|turn| turn.id == "t2")).await;
+        t.drivers.interrupt(PROJECT, &conversation, "t2").await.unwrap();
+        codex.refuse("turn/interrupt", -32600, "no active turn to interrupt").await;
+        until("the refusal", || titles(&t).iter().any(|title| title == "Codex refused to interrupt the turn")).await;
+
+        // An error of Codex's own: whether the turn was interrupted is not known.
+        t.drivers.interrupt(PROJECT, &conversation, "t2").await.unwrap();
+        codex.refuse("turn/interrupt", -32603, "failed to interrupt turn: channel closed").await;
+        until("the word that it is not known", || titles(&t).iter().any(|title| title == "It is not known whether Codex interrupted the turn")).await;
+        assert!(!titles(&t).iter().any(|title| title == "Codex did not interrupt the turn" || title == "Codex interrupted the turn"), "{:?}", titles(&t));
+    }
+
+    /// What a tool was called with is made safe as the texts it holds, not
+    /// as the JSON they are written in (`ac9aad33`): a token that follows a
+    /// line end inside a nested text is taken out, though the line end is
+    /// written as two letters once the arguments are a line of JSON.
+    #[tokio::test]
+    async fn a_tools_arguments_are_made_safe_before_they_are_written_as_json() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        let sanctum = format!("17|{}", "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6kL9n");
+        let arguments = json!({"path": "notes/keys.md", "mode": "append", "content": {"lines": [format!("first line\n{sanctum}"), "plain"]}});
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "dynamicToolCall", "id": "call-1", "tool": "library_write", "arguments": arguments, "status": "completed", "success": false, "contentItems": [{"type": "inputText", "text": format!("refused: {sanctum}")}]}})).await;
+        until("the call", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.item.as_deref() == Some("call-1"))).await;
+        let activity = t.drivers.status(PROJECT).activity;
+        let call = activity.iter().find(|entry| entry.item.as_deref() == Some("call-1")).unwrap();
+        assert!(!call.detail.contains("aB3dE6gH9jK2") && call.detail.matches("[redacted").count() == 2, "{}", call.detail);
+        assert!(call.detail.contains("notes/keys.md") && call.detail.contains("plain"), "{}", call.detail);
+    }
+
+    /// A finished message of the Driver's that comes without Codex's id for
+    /// it cannot be told from a second telling: it is not saved, and that is
+    /// said, with what it held.
+    #[tokio::test]
+    async fn a_message_without_codexs_id_for_it_is_not_saved_and_that_is_said() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        for item in [json!({"type": "agentMessage", "text": "No id at all."}), json!({"type": "agentMessage", "id": "", "text": "An empty id."})] {
+            codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": item})).await;
+        }
+        until("the trouble to be said twice", || t.drivers.status(PROJECT).trouble.is_some_and(|trouble| trouble.count == 2)).await;
+        let status = t.drivers.status(PROJECT);
+        assert!(status.trouble.as_ref().unwrap().last.contains("without Codex's id"), "{:?}", status.trouble);
+        assert!(status.activity.iter().any(|entry| entry.detail.contains("No id at all.")) && status.activity.iter().any(|entry| entry.detail.contains("An empty id.")), "what it held is not shown");
+        let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE role = 'driver'").fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(saved, 0);
     }
 
     /// A write to the database that hangs does not stop the keeper from
@@ -2705,6 +3052,10 @@ mod tests {
         let refused = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Never sent.").await.unwrap();
         codex.refuse("turn/start", -32600, "thread not found").await;
         until_delivery(&t.db, refused.turn, "not_sent").await;
+        // One whose hand-over is not known: it may have reached the Driver, and is told as that.
+        let not_known = t.drivers.say(PROJECT, "r-2b", Some(&first.conversation), "Perhaps sent.").await.unwrap();
+        codex.refuse("turn/start", -32603, "failed to submit turn input").await;
+        until_delivery(&t.db, not_known.turn, "unknown").await;
         t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
         until("the end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
 
@@ -2714,29 +3065,35 @@ mod tests {
         let asked = next.takes("t1").await;
         assert_eq!(generations(&asked["additionalContext"]), [1, 1, 1, 1, 1]);
         let turns: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turns"]["value"].as_str().unwrap()).unwrap();
-        let told: Vec<(&str, &str)> = turns["turns"].as_array().unwrap().iter().map(|turn| (turn["from"].as_str().unwrap(), turn["text"].as_str().unwrap())).collect();
-        assert_eq!(told, [("user", "What is open?"), ("driver", "Two tasks are open.")]);
+        let told: Vec<(&str, &str, Option<&str>)> = turns["turns"].as_array().unwrap().iter().map(|turn| (turn["from"].as_str().unwrap(), turn["text"].as_str().unwrap(), turn["handover"].as_str())).collect();
+        assert_eq!(told, [("user", "What is open?", None), ("driver", "Two tasks are open.", None), ("user", "Perhaps sent.", Some("not known"))]);
     }
 
     /// When Codex compacts the conversation, the next message carries every
-    /// record under a new generation, so Codex sends all of them again. It
-    /// is counted once for a turn, though Codex tells of it in two ways.
+    /// record under a new generation, so Codex sends all of them again. A
+    /// compaction that is told a second time under its id is one, and
+    /// another thread's is none. The older word for a compaction, which
+    /// names no item, is counted when it comes.
     #[tokio::test]
     async fn a_compaction_makes_the_next_message_carry_every_record_anew() {
         let t = world().await;
         let (mut codex, _seen, first) = begun(&t).await;
-        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}})).await;
-        codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t1"})).await;
+        let compaction = json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}});
+        codex.notify("item/completed", compaction.clone()).await;
+        codex.notify("item/completed", compaction).await;
         // Another thread's compaction is not this conversation's.
         codex.notify("thread/compacted", json!({"threadId": "thr_sub_agent", "turnId": "t9"})).await;
         until("the compaction to be counted", || t.drivers.status(PROJECT).generation == 2).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let status = t.drivers.status(PROJECT);
-        assert_eq!(status.generation, 2, "one compaction was counted twice");
+        assert_eq!(status.generation, 2, "one compaction was counted twice, or another thread's was counted");
         assert_eq!(status.activity.iter().filter(|entry| entry.title.contains("compacted")).count(), 1);
         t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
         let asked = codex.takes("t2").await;
         assert_eq!(generations(&asked["additionalContext"]), [2, 2, 2, 2, 2]);
+        // The older word, of the conversation's own thread: counted, for it names no item to tell it by.
+        codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t2"})).await;
+        until("the older word to be counted", || t.drivers.status(PROJECT).generation == 3).await;
     }
 
     /// What the Driver did is told as Codex reported it, in a list that is
@@ -2912,6 +3269,37 @@ mod tests {
         assert!(not_whole.contains("could still be written down"), "{not_whole}");
         assert_eq!(host.shut_down("the test is over", Duration::from_secs(2)).await, ShutDown::Over);
         t.drivers.end(Instant::now() + Duration::from_secs(2)).await.expect("the end, once the requests are at rest");
+    }
+
+    /// The closing word of the app's owner ends every conversation at once
+    /// and shuts the door, before anybody has asked the Drivers to end: the
+    /// area's own end comes only once every command has left.
+    #[tokio::test]
+    async fn the_owners_closing_word_ends_a_conversation_at_once() {
+        let db = enabled_db().await;
+        let world = Arc::new(TestWorld::default());
+        let (word, wanted) = Wanted::to_be_told();
+        let drivers = Drivers::new(db.clone(), Requests::new(db.clone()), Arc::clone(&world) as Arc<dyn World>, limits(), wanted);
+        let (mut codex, seen) = world.prepare();
+        let first = drivers.say(PROJECT, "r-1", None, "Hello.").await.unwrap();
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        until_delivery(&db, first.turn, "submitted").await;
+        let second = drivers.say(PROJECT, "r-2", Some(&first.conversation), "And more.").await.unwrap();
+        assert_eq!(codex.hear().await["method"], "turn/start");
+        assert!(!seen.killed());
+
+        word.send_replace(true);
+        until("the conversation's end", || seen.killed()).await;
+        let refused = drivers.say(PROJECT, "r-3", Some(&first.conversation), "Hello?").await.unwrap_err();
+        assert!(refused.0.contains(CLOSING), "{refused}");
+        assert!(drivers.say("other", "r-4", None, "Hello?").await.unwrap_err().0.contains(CLOSING));
+        until("the end of the conversation to be shown", || matches!(drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        let Standing::Ended { why, .. } = drivers.status(PROJECT).standing else { unreachable!() };
+        assert_eq!(why, CLOSING);
+        assert_eq!(until_delivery(&db, second.turn, "unknown").await.0.as_deref(), Some("unknown"));
+        drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the Drivers' end");
+        assert_eq!(rows(&db).await, 2);
     }
 
     /// A host whose own work breaks off is lost: its project's Driver takes

@@ -596,6 +596,15 @@ impl Requests {
         gate
     }
 
+    /// For the tests of whoever uses these requests: hold the statement of every opening of a
+    /// host until the returned gate is given permits.
+    #[cfg(test)]
+    pub(crate) fn hold_openings(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.before_opening.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     /// For the tests of whoever uses these requests: from now on, saying that a request's
     /// work failed ([`Self::task_failed`]) breaks off as well.
     #[cfg(test)]
