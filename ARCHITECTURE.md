@@ -2724,9 +2724,10 @@ stands beside the sessions described above and changes nothing of them: it
 has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
 hook of its own. Slice 2, the project Driver on Codex, is being built in
 `src/native/driver/` (what becomes of Codex's requests, one start of its
-process, its tools, its fixed instructions and the digest of bot-hq's
-records it is told at a turn); nothing starts a Driver yet, so none of it
-is reached from the app.
+process, its tools, its fixed instructions, the digest of bot-hq's records
+it is told with a message, and the keepers of the projects' Drivers). A
+keeper starts a project's Driver on the first message for it; no command of
+the window hands a message in yet, so none of it is reached from the app.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
@@ -2756,9 +2757,12 @@ is reached from the app.
   often; it runs as a task of its own. `Native::bring_up` builds in a fixed
   order: the database, the runner, the views, then what the last run of the
   app left is put right, then the hook's server listens, then the worker that
-  passes changes on, then the watcher looks. `Ends::end` ends in the reverse
-  order (watcher, that worker, hook server, views, database), each within the
-  one deadline. A part that has not ended in time stops the ending there,
+  passes changes on, then the watcher looks. `Ends::end` ends the projects'
+  Drivers first (`Drivers::end`, `driver/keep.rs`: no new word is taken,
+  every conversation is ended, every keeper is waited for through its last
+  write, and the requests of the Drivers' hosts must be at rest), and then
+  in the reverse order (watcher, that worker, hook server, views, database),
+  each within the one deadline. A part that has not ended in time stops the ending there,
   before the database is closed, and the ending is `Ended::Incomplete`,
   never clean. `Incomplete` is no proof that the database is still open: the
   time can also run out while it is being closed. What an ending had to

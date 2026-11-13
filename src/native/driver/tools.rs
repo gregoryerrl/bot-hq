@@ -171,6 +171,50 @@ impl Area for Handle<Native> {
     }
 }
 
+/// The same owner, held weakly: for what lives inside the area the owner
+/// owns (a Driver's keeper, and the tools of its conversations), so that
+/// none of it keeps the area alive. Each call takes hold of the owner for
+/// as long as it runs, and is let in like any other. An owner that is gone
+/// is an app that has closed.
+impl Area for std::sync::Weak<Handle<Native>> {
+    fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move { owner_of(self)?.whose(task).await })
+    }
+
+    fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<Board>>> {
+        Box::pin(async move { owner_of(self)?.board(project).await })
+    }
+
+    fn page(&self, task: i64) -> BoxFuture<'_, Result<Option<(TaskPage, Option<String>)>>> {
+        Box::pin(async move { owner_of(self)?.page(task).await })
+    }
+
+    fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>> {
+        Box::pin(async move { owner_of(self)?.create(project, title, source, brief).await })
+    }
+
+    fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: Revision<'a>) -> BoxFuture<'a, Result<Revised>> {
+        Box::pin(async move { owner_of(self)?.revise(task, seen_path, seen, change).await })
+    }
+
+    fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>> {
+        Box::pin(async move { owner_of(self)?.mark(task, status).await })
+    }
+
+    fn start(&self, task: i64) -> BoxFuture<'_, Result<Started>> {
+        Box::pin(async move { owner_of(self)?.start(task).await })
+    }
+
+    fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
+        Box::pin(async move { owner_of(self)?.follow_up(task, run, text).await })
+    }
+}
+
+/// The owner a weak hold is of, while there is one.
+fn owner_of(held: &std::sync::Weak<Handle<Native>>) -> Result<Arc<Handle<Native>>> {
+    held.upgrade().context("bot-hq has closed its native tasks")
+}
+
 /// What a receipt is of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Of {

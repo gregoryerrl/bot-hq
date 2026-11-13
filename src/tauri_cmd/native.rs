@@ -405,10 +405,13 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         move |change| emit(change)
     });
     let (local_dir, bridge, terminals) = (core.paths.local_dir.clone(), Arc::clone(&core.bridge), Arc::clone(&core.terminals));
+    // The area is told who owns it: what a Driver's tools ask of the area goes in through
+    // this owner, like a command of the window's. Held weakly, for the area is the owner's.
+    let owner = Arc::downgrade(native);
     native.begin(move |wanted| async move {
         let exe = std::env::current_exe().map_err(|failed| format!("where the bot-hq program is could not be told: {failed}"))?;
         let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
-        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals), wanted.clone()).await?;
+        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals, owner, None), wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
         if wanted.still() {
             forward_changes(area.changes(), move |change| emit(change));

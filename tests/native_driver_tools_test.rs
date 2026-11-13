@@ -1,27 +1,32 @@
-//! The Driver's tools, and what it is told of bot-hq's records (the digest
-//! and its summary file), against the parts the app runs them with: a real
-//! bridge, storage and library folder (a git repository, as the user's is),
-//! the native area behind its owner, its runner and its database. Only
-//! Claude Code is a stand-in. The tools' own tests cover what they cut and
+//! The Driver's tools, what it is told of bot-hq's records (the digest and
+//! its summary file), and a conversation with it, against the parts the app
+//! runs them with: a real bridge, storage and library folder (a git
+//! repository, as the user's is), the native area behind its owner, its
+//! runner, its database and the keepers of its Drivers. Only Claude Code
+//! and Codex are stand-ins. The tools' own tests cover what they cut and
 //! keep; these cover what only the whole chain shows: what a tool reads and
 //! changes, whose it is, and what it refuses.
 
 #![cfg(unix)]
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bot_hq::core::terminal::TerminalRegistry;
 use bot_hq::meeting::web::{Fetcher, WebTools};
-use bot_hq::native::area::{Config, Native, NativeHandle};
+use bot_hq::native::area::{Config, DriverSetup, Native, NativeHandle};
 use bot_hq::native::checkout::Checkouts;
 use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
 use bot_hq::native::db::NativeDb;
-use bot_hq::native::driver::host::{ToolAnswer, ToolCall, Tools};
-use bot_hq::native::driver::memory::{self, Digest, Noted};
+use bot_hq::native::driver::host::{End, Exit, Limits, Process, ToolAnswer, ToolCall, Tools, UnderIt, Wires};
+use bot_hq::native::driver::keep::{self, Delivery};
+use bot_hq::native::driver::memory::{self, Digest, Noted, Speaker};
+use bot_hq::native::driver::prompts;
 use bot_hq::native::driver::tools::{Area, DriverTools, NAMES};
 use bot_hq::native::handle::Standing;
 use bot_hq::native::library::{Library, BOUNDARIES_FILE};
@@ -107,6 +112,60 @@ struct World {
     list: Arc<Listing>,
     user_repo: PathBuf,
     tools: DriverTools,
+    /// The stand-ins for Codex that are ready to be started, and where each was started.
+    ready: Arc<Mutex<VecDeque<Wires>>>,
+    started_in: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+/// The test's stand-in for the Codex app-server: what it says, and what it hears.
+struct Codex {
+    says: tokio::io::DuplexStream,
+    hears: tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+}
+
+impl Codex {
+    async fn say(&mut self, line: Value) {
+        use tokio::io::AsyncWriteExt;
+        self.says.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        self.says.flush().await.unwrap();
+    }
+
+    /// The next line it hears: within five seconds, or the test fails.
+    async fn hear(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), self.hears.next_line()).await.expect("Codex heard nothing").unwrap().expect("the host closed its side");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Answer the host's own request `method`, which is the next thing heard. What it was asked with.
+    async fn answer(&mut self, method: &str, result: Value) -> Value {
+        let heard = self.hear().await;
+        assert_eq!(heard["method"], method, "{heard}");
+        self.say(json!({"id": heard["id"], "result": result})).await;
+        heard["params"].clone()
+    }
+}
+
+/// The stand-in for Codex's process: it ends when it is told to.
+struct Stand {
+    ended: tokio::sync::watch::Sender<bool>,
+    kills: Arc<AtomicUsize>,
+}
+
+impl Process for Stand {
+    fn kill(&mut self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        self.ended.send_replace(true);
+    }
+
+    fn ended(&mut self) -> BoxFuture<'_, End> {
+        let mut ended = self.ended.subscribe();
+        Box::pin(async move {
+            match ended.wait_for(|ended| *ended).await {
+                Ok(_) => End::Seen(Exit { how: "it was ended from outside (signal 9)".to_string(), last_words: None, under_it: UnderIt::ToldToEnd { many: 0, still_there: 0 } }),
+                Err(_) => End::Unseen("the stand-in is gone".to_string()),
+            }
+        })
+    }
 }
 
 /// The app's parts as it puts them together, with the project enabled and
@@ -143,6 +202,17 @@ async fn world() -> World {
 
     let list = Arc::new(Listing::default());
     let reads = library.clone();
+    // As the app does it: the area's owner is there first, and the area is told who owns it.
+    let handle = NativeHandle::new();
+    let (ready, started_in): (Arc<Mutex<VecDeque<Wires>>>, Arc<Mutex<Vec<PathBuf>>>) = Default::default();
+    let launch: keep::Launcher = {
+        let (ready, started_in) = (Arc::clone(&ready), Arc::clone(&started_in));
+        Arc::new(move |user_repo: &Path| {
+            started_in.lock().unwrap().push(user_repo.to_path_buf());
+            ready.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("there is no codex to start"))
+        })
+    };
+    let driven = keep::Real { area: Arc::new(Arc::downgrade(&handle)), library: library.clone(), search: None, launch };
     let config = Config {
         local_dir: root.join("local"),
         exe: PathBuf::from("/Applications/bot-hq"),
@@ -161,9 +231,9 @@ async fn world() -> World {
         waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO },
         watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
         view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
+        driver: Some(DriverSetup { world: Arc::new(driven), limits: Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) } }),
     };
-    // As the app does it: the area is started by its owner, and every call goes in through the owner.
-    let handle = NativeHandle::new();
+    // The area is started by its owner, and every call goes in through the owner.
     handle.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
     for _ in 0..1000 {
         if handle.standing() != Standing::Starting {
@@ -176,7 +246,7 @@ async fn world() -> World {
 
     let area: Arc<dyn Area> = handle.clone();
     let tools = DriverTools::new(PROJECT, &user_repo, library.clone(), area, None);
-    World { dir, bridge, storage, library, handle, list, user_repo, tools }
+    World { dir, bridge, storage, library, handle, list, user_repo, tools, ready, started_in }
 }
 
 impl World {
@@ -225,6 +295,18 @@ impl World {
     async fn end(self) {
         let ended = self.handle.shut_down(Duration::from_secs(5)).await;
         assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    }
+
+    /// Make a stand-in for Codex ready for the next start: what the test holds of it, and
+    /// how often its process was told to end.
+    fn codex(&self) -> (Codex, Arc<AtomicUsize>) {
+        use tokio::io::AsyncBufReadExt;
+        let (to_codex, codex_hears) = tokio::io::duplex(1 << 16);
+        let (codex_says, from_codex) = tokio::io::duplex(1 << 16);
+        let kills = Arc::new(AtomicUsize::new(0));
+        let process = Stand { ended: tokio::sync::watch::Sender::new(false), kills: Arc::clone(&kills) };
+        self.ready.lock().unwrap().push_back(Wires { process: Box::new(process), reader: Box::new(from_codex), writer: Box::new(to_codex) });
+        (Codex { says: codex_says, hears: tokio::io::BufReader::new(codex_hears).lines() }, kills)
     }
 }
 
@@ -1104,4 +1186,96 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
         assert!(value["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ") && state.contains("closing")) && value.get("tasks").is_none(), "{key}: {value}");
     }
     assert_eq!(entry(&digest, "bot_hq_library")["state"], "read");
+}
+
+/// A conversation with the project's Driver, through the parts the app
+/// runs it with. The thread is asked for in the user's checkout, with the
+/// fixed instructions and the fifteen tools; the message goes out with the
+/// digest of what the project holds; a tool call of the conversation's own
+/// thread is answered by the real tools, through the area's owner; what
+/// the Driver answers is saved, and the history says who said what. When
+/// the app closes, the conversation is ended with the area, whole.
+#[tokio::test]
+async fn a_conversation_runs_through_the_apps_own_parts() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let (mut codex, kills) = w.codex();
+    let said = {
+        // As a command of the window's: let in, and counted out again once it has its answer.
+        let area = w.handle.admit().unwrap();
+        area.drivers().unwrap().say(PROJECT, "r-1", None, "What is open?").await.expect("the first message")
+    };
+    assert!(!said.already);
+
+    codex.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
+    assert_eq!(codex.hear().await["method"], "initialized");
+    codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
+    let thread = codex.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}})).await;
+    assert_eq!((thread["cwd"].as_str(), thread["developerInstructions"].as_str()), (w.user_repo.to_str(), Some(prompts::instructions())));
+    let offered: Vec<&str> = thread["dynamicTools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert_eq!(offered, NAMES);
+    assert_eq!(*w.started_in.lock().unwrap(), [w.user_repo.clone()]);
+
+    let asked = codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+    assert_eq!((&asked["threadId"], &asked["input"][0]["text"]), (&json!(THREAD), &json!("What is open?")));
+    let record = |key: &str| -> Value { serde_json::from_str(asked["additionalContext"][key]["value"].as_str().unwrap_or_else(|| panic!("no record {key}"))).unwrap() };
+    assert_eq!((&record("bot_hq_project")["project"], &record("bot_hq_project")["state"]), (&json!(PROJECT), &json!("read")));
+    assert_eq!(record("bot_hq_tasks")["tasks"][0]["title"], "Fix the export button");
+    assert_eq!(record("bot_hq_turns")["state"], "none: no turn is saved yet");
+
+    // A tool call of the conversation's own thread.
+    codex.say(json!({"id": 900, "method": "item/tool/call", "params": {"threadId": THREAD, "turnId": "t1", "callId": "call_1", "tool": "tasks_list", "arguments": {}}})).await;
+    let answer = codex.hear().await;
+    assert_eq!((&answer["id"], &answer["result"]["success"]), (&json!(900), &json!(true)), "{answer}");
+    let listed: Value = serde_json::from_str(answer["result"]["contentItems"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed["tasks"][0]["title"], "Fix the export button");
+
+    // The Driver's answer.
+    codex.say(json!({"method": "item/completed", "params": {"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "agentMessage", "id": "item-1", "text": "One task is open.", "phase": "final_answer"}}})).await;
+    let mut turns = Vec::new();
+    for _ in 0..600 {
+        turns = w.handle.admit().unwrap().drivers().unwrap().history(PROJECT, None).await.unwrap().0;
+        if turns.len() == 2 && turns[0].delivery == Some(Delivery::Submitted) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let told: Vec<(Speaker, &str, Option<Delivery>)> = turns.iter().map(|turn| (turn.from, turn.text.as_str(), turn.delivery)).collect();
+    assert_eq!(told, [(Speaker::User, "What is open?", Some(Delivery::Submitted)), (Speaker::Driver, "One task is open.", None)]);
+    let status = w.handle.admit().unwrap().drivers().unwrap().status(PROJECT);
+    assert!(matches!(&status.standing, keep::Standing::Running(thread) if thread.id == THREAD), "{:?}", status.standing);
+    assert_eq!(status.conversation.as_deref(), Some(said.conversation.as_str()));
+
+    // The app closes: the area's end ends the conversation, and is whole.
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    let ended = w.handle.shut_down(Duration::from_secs(5)).await;
+    assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    assert!(kills.load(Ordering::SeqCst) > 0, "the Driver's Codex was not told to end");
+}
+
+/// The weak hold of the area's owner, as a Driver's keeper and its tools
+/// have it: it lets a call in while the owner is there and up, refuses in
+/// the area's words once the app is closing, and never keeps the owner, or
+/// the area, alive.
+#[tokio::test]
+async fn the_weak_hold_of_the_owner_lets_in_and_keeps_nothing_alive() {
+    let w = world().await;
+    let door: Arc<dyn Area> = Arc::new(Arc::downgrade(&w.handle));
+    assert_eq!(door.board(PROJECT).await.unwrap().expect("the project").project.project, PROJECT);
+    assert_eq!(door.whose(999).await.unwrap(), None);
+    // The area's own Drivers hold the owner weakly too: the test's two holds are all there are.
+    assert_eq!(Arc::strong_count(&w.handle), 2, "something inside the area holds its own owner");
+
+    let ended = w.handle.shut_down(Duration::from_secs(5)).await;
+    assert!(matches!(ended, Ok(bot_hq::native::handle::Ended::Clean(_))), "{ended:?}");
+    let closing = door.board(PROJECT).await.expect_err("a call was let in after the end").to_string();
+    assert!(closing.contains("closing"), "{closing}");
+
+    let World { handle, tools, .. } = w;
+    drop(tools);
+    drop(handle);
+    let gone = door.board(PROJECT).await.expect_err("a call was let in with no owner").to_string();
+    assert!(gone.contains("has closed"), "{gone}");
+    assert!(door.start(1).await.is_err() && door.mark(1, "agreed").await.is_err());
 }

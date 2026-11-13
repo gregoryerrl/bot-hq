@@ -1,7 +1,8 @@
 //! The native area as the app runs it: one database, one runner, one set of
-//! task views, one watcher, one server for the sessions' turn-end hook and
-//! one task list. This file is where they are put together, started in a
-//! fixed order, and ended in a fixed order.
+//! task views, one watcher, one server for the sessions' turn-end hook, one
+//! task list, and the keepers of the projects' Drivers. This file is where
+//! they are put together, started in a fixed order, and ended in a fixed
+//! order.
 //!
 //! **One of each, for the whole app.** The runner's locks, the views' record
 //! of which terminal is a task's newest, and the task list's hold of a
@@ -22,9 +23,12 @@
 //! closing it stops there, and what it has built so far is handed over as
 //! it is.
 //!
-//! **Ended in this order** ([`Ends::end`]): the watcher (it sets the runner
-//! to work); the worker that passes changes on (it reads the database, and
-//! is seen to have ended); the hook's server; the views, whose clients are
+//! **Ended in this order** ([`Ends::end`]): the Drivers (their keepers take
+//! no new word, every conversation is ended, and each keeper is waited for
+//! through its last write; then the requests of the Drivers' hosts must be
+//! at rest: see [`Drivers::end`]); the watcher (it sets the runner to
+//! work); the worker that passes changes on (it reads the database, and is
+//! seen to have ended); the hook's server; the views, whose clients are
 //! seen out and written down; and only then the database. Each waits for
 //! its own work that is under way, within the one deadline. The first that
 //! has not ended in time stops the ending there, before the database is
@@ -37,7 +41,7 @@
 //! [`crate::native::handle`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -45,9 +49,13 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::core::terminal::TerminalRegistry;
+use crate::meeting::web::SearchFn;
 use crate::native::checkout::Checkouts;
 use crate::native::claude_cli::{ClaudeCli, RealClaude};
 use crate::native::db::NativeDb;
+use crate::native::driver::host::Limits;
+use crate::native::driver::keep::{self, Drivers};
+use crate::native::driver::requests::Requests;
 use crate::native::followups::FollowUps;
 #[cfg(unix)]
 use crate::native::followups::HookServer;
@@ -68,6 +76,15 @@ const GIVING_UP: Duration = Duration::from_secs(2);
 
 /// Reads what the library's last push came to: see [`Library::last_push`].
 pub type PushRead = Arc<dyn Fn() -> Option<PushSeen> + Send + Sync>;
+
+/// What the projects' Drivers are kept with: see `driver/keep.rs`.
+pub struct DriverSetup {
+    /// The app around a keeper: the area through its owner, the library,
+    /// the web, and what starts Codex.
+    pub world: Arc<dyn keep::World>,
+    /// How long a Driver's host gives its own steps.
+    pub limits: Limits,
+}
 
 /// What the area is started with.
 pub struct Config {
@@ -99,12 +116,22 @@ pub struct Config {
     pub waits: Waits,
     pub watch_pace: watch::Pace,
     pub view_pace: view::Pace,
+    /// The projects' Drivers. `None`: this area keeps none, and says so to
+    /// whoever asks for one.
+    pub driver: Option<DriverSetup>,
 }
 
 impl Config {
-    /// The area as the app runs it: the real `claude`, and the usual waits.
-    pub fn real(local_dir: PathBuf, exe: PathBuf, home: PathBuf, library: Library, terminals: Arc<TerminalRegistry>) -> Self {
+    /// The area as the app runs it: the real `claude`, the real Codex for
+    /// the projects' Drivers, and the usual waits.
+    ///
+    /// `owner` is the app's own owner of the area that is being started: a
+    /// Driver's tools go in through it, like the window's commands, and
+    /// hold it weakly (the keepers live inside the area it owns). `search`
+    /// is the app's web search, when it has one.
+    pub fn real(local_dir: PathBuf, exe: PathBuf, home: PathBuf, library: Library, terminals: Arc<TerminalRegistry>, owner: Weak<NativeHandle>, search: Option<SearchFn>) -> Self {
         let claude = Arc::new(RealClaude::new(native_dir(&local_dir).join(NEUTRAL)));
+        let world = keep::Real { area: Arc::new(owner), library: library.clone(), search, launch: keep::real_launcher() };
         let library = Arc::new(library);
         let reads = Arc::clone(&library);
         Self {
@@ -121,6 +148,7 @@ impl Config {
             waits: Waits::default(),
             watch_pace: watch::Pace::default(),
             view_pace: view::Pace::default(),
+            driver: Some(DriverSetup { world: Arc::new(world), limits: Limits::default() }),
         }
     }
 }
@@ -179,6 +207,8 @@ pub struct Native {
     tasks: Tasks,
     views: Arc<Views>,
     watcher: Arc<Watcher>,
+    /// The keepers of the projects' Drivers. `None`: this area keeps none.
+    drivers: Option<Arc<Drivers>>,
     /// `None` when the start stopped before the watcher was set to look.
     watching: Option<Watching>,
     /// `None` when the start stopped before the server listened.
@@ -217,7 +247,9 @@ impl Native {
         let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
         let tasks = Tasks::new(db.clone(), config.files);
         let (last_push, library_pace) = (config.last_push, config.library_pace);
-        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, watching: None,
+        // Nothing of a Driver is started here: a keeper is made by the first word for its project.
+        let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits));
+        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, drivers, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -342,6 +374,12 @@ impl Native {
     /// What changes, as it changes.
     pub fn changes(&self) -> broadcast::Receiver<Changed> {
         self.changes.subscribe()
+    }
+
+    /// The keepers of the projects' Drivers. An `Err` says that this area
+    /// keeps none.
+    pub fn drivers(&self) -> anyhow::Result<&Arc<Drivers>> {
+        self.drivers.as_ref().ok_or_else(|| anyhow::anyhow!("the projects' Drivers are not set up in this run of bot-hq"))
     }
 }
 
@@ -605,7 +643,13 @@ impl Ends for Native {
     fn end(&self, deadline: Instant) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async move {
             let left = || deadline.saturating_duration_since(Instant::now());
-            // The watcher first: it sets the runner to work.
+            // The Drivers first: their keepers and their hosts write to the database, and a
+            // Driver's tools set everything else to work. Until every keeper has been seen
+            // out and the hosts' requests are at rest, the ending goes no further.
+            if let Some(drivers) = &self.drivers {
+                drivers.end(deadline).await?;
+            }
+            // Then the watcher: it sets the runner to work.
             if let Some(watching) = &self.watching {
                 watching.stop(left()).await.map_err(|_| "the watcher was still at work when the time for ending was up".to_string())?;
             }
@@ -869,6 +913,7 @@ mod tests {
                 watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
                 // No long wait for a client that does not leave.
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
+                driver: None,
             }
         }
 
@@ -921,6 +966,60 @@ mod tests {
             assert!(Instant::now() < limit, "never came about: {what}");
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// The area's end begins with the projects' Drivers, and goes no further
+    /// while one of them still has something under way: the watcher looks
+    /// on, the hook's server listens, and the database stays open. Asked
+    /// again once the keeper's last write is through, it ends whole, with
+    /// that write in the database.
+    #[tokio::test]
+    async fn the_areas_end_begins_with_the_drivers_and_waits_for_their_last_write() {
+        use crate::native::driver::keep::stand_in::{TestWorld, THREAD};
+        let w = World::new();
+        let driven = Arc::new(TestWorld::default());
+        let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
+        let config = Config { driver: Some(DriverSetup { world: Arc::clone(&driven) as Arc<dyn keep::World>, limits }), ..w.config() };
+        let area = Native::bring_up(config, Wanted::told(false)).await.expect("the area starts");
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'then')").execute(area.db.pool()).await.unwrap();
+        let drivers = Arc::clone(area.drivers().expect("the Drivers"));
+        let (mut codex, seen) = driven.prepare();
+        let said = drivers.say("pilot", "r-1", None, "Hello.").await.expect("the first message");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        eventually("the conversation's thread", || matches!(drivers.status("pilot").standing, keep::Standing::Running(_))).await;
+        // The Driver's last message: its saving waits at the test's gate.
+        let gate = drivers.hold_writes();
+        codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "Done.").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let late = area.end(Instant::now() + Duration::from_millis(300)).await.unwrap_err();
+        assert!(late.contains("the Driver of `pilot` had not ended") && late.contains("a write to the database"), "{late}");
+        assert!(seen.killed(), "the Driver's Codex was not told to end");
+        assert!(!area.db.pool().is_closed() && w.socket().exists(), "the area's end went on past a Driver that had not ended");
+        let looks = area.health().looked_at;
+        eventually("the watcher looks on", || area.health().looked_at != looks).await;
+
+        gate.add_permits(1_000);
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        assert!(area.db.pool().is_closed() && !w.socket().exists());
+        // What the keeper wrote last is in the database that was closed after it.
+        let again = NativeDb::open(&NativeDb::file_under(&w.local())).await.unwrap();
+        let saved: Vec<(String, String, Option<String>)> = sqlx::query_as("SELECT role, text, delivery FROM driver_turns ORDER BY id").fetch_all(again.pool()).await.unwrap();
+        assert_eq!(saved, [("user".to_string(), "Hello.".to_string(), Some("submitted".to_string())), ("driver".to_string(), "Done.".to_string(), None)]);
+        assert_eq!(said.turn, 1);
+        again.close().await;
+    }
+
+    /// An area that was started without Drivers says so to whoever asks for
+    /// them, and ends as it did before there were any.
+    #[tokio::test]
+    async fn an_area_without_drivers_says_that_it_keeps_none() {
+        let w = World::new();
+        let area = w.up().await;
+        let said = area.drivers().err().expect("an area without Drivers gave some").to_string();
+        assert!(said.contains("not set up"), "{said}");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
     /// The area comes up whole: its database is in its own folder, the
