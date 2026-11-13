@@ -134,16 +134,18 @@ pub enum Arrival {
 pub enum Outcome {
     /// The user answered, and the answer was queued for Codex, or was not.
     Answered { queued: bool },
-    /// Nobody was shown it in time; Codex was told so.
+    /// Nobody was shown it in time. A refusal that says so was sent to
+    /// Codex; whether it was queued is on the request's row.
     Unattended,
     /// Codex cleared it before it was answered. Nothing was sent.
     Cleared,
     /// The host ended before it was answered. Nothing was sent.
     Ended,
-    /// It was not put to the user or to a tool: Codex was told why.
+    /// It was not put to the user or to a tool. A refusal that says why was
+    /// sent to Codex; whether it was queued is on the request's row.
     Unsupported,
-    /// The work on it failed; Codex was told that the host could not handle
-    /// it, unless something had been sent for it already.
+    /// The work on it failed. A word that the host could not handle it was
+    /// sent to Codex, unless something had been sent for it already.
     Failed,
 }
 
@@ -196,8 +198,9 @@ pub struct Record {
 
 impl Record {
     /// What became of the request, in words for the user, and only as far
-    /// as it is written. That an answer was queued for Codex is not that
-    /// Codex acted on it, and nothing here says so.
+    /// as it is written. What is known of anything sent to Codex is that it
+    /// was queued: that Codex read it, or acted on it, is not, and nothing
+    /// here says so.
     pub fn standing(&self) -> String {
         // What is written of sending something to Codex for the request. A sending that is
         // written as begun is under way only while a live request holds the row: of one that
@@ -216,13 +219,13 @@ impl Record {
             None => Sending::Nothing,
             Some(other) => Sending::Other(other),
         };
-        // A refusal, or a word that the request was not put to the user: what Codex was told.
-        let told = |what: &str| match sending {
-            Sending::Queued => format!("{what}; Codex was told so"),
-            Sending::UnderWay => format!("{what}; Codex is being told so"),
-            Sending::NotOnRecord => format!("{what}; whether Codex was told so is not on record"),
+        // A request that was not answered: what is on record of the refusal that goes to Codex for it.
+        let refused = |what: &str| match sending {
+            Sending::Queued => format!("{what}; the refusal was queued for Codex"),
+            Sending::UnderWay => format!("{what}; the refusal is being sent to Codex"),
+            Sending::NotOnRecord => format!("{what}; whether the refusal was queued for Codex is not on record"),
             Sending::Nothing => format!("{what}; nothing was sent to Codex for it"),
-            Sending::Other(written) => format!("{what}; of telling Codex so this is on record: {written}"),
+            Sending::Other(written) => format!("{what}; of sending the refusal to Codex this is on record: {written}"),
         };
         match self.state.as_str() {
             "pending" if self.held => "Waiting".to_string(),
@@ -233,11 +236,11 @@ impl Record {
             "answered_by_user" => match sending {
                 Sending::Queued => "Answered by you; your answer was queued for Codex".to_string(),
                 Sending::UnderWay => "Answered by you; your answer is being sent to Codex".to_string(),
-                Sending::NotOnRecord | Sending::Nothing => "Answered by you; whether your answer reached Codex is not on record".to_string(),
+                Sending::NotOnRecord | Sending::Nothing => "Answered by you; whether your answer was queued for Codex is not on record".to_string(),
                 Sending::Other(written) => format!("Answered by you; of sending your answer to Codex this is on record: {written}"),
             },
-            "refused_unattended" => told("Refused as unattended"),
-            "unsupported" => told("Not put to you"),
+            "refused_unattended" => refused("Refused as unattended"),
+            "unsupported" => refused("Not put to you"),
             "withdrawn" => "Withdrawn".to_string(),
             other => format!("Its row says `{other}`, which this build of bot-hq does not know"),
         }
@@ -1154,7 +1157,12 @@ impl Requests {
         };
         let (state, kept, sent) = match was {
             Stage::Settled(Settled::Answered(checked)) => {
-                let sent = already_sent.unwrap_or_else(|| "not sent: bot-hq failed after the answer was given, and Codex was told that the host could not handle the request".to_string());
+                // The answer did not go out. What went in its place is said as far as it is known:
+                // that it was queued, or was not. Not that Codex was told.
+                let sent = already_sent.unwrap_or_else(|| match &told {
+                    Some(word) => format!("not sent: bot-hq failed after the answer was given; the word that the host could not handle the request, sent in its place, was {word}"),
+                    None => "not sent: bot-hq failed after the answer was given, and nothing was sent in its place".to_string(),
+                });
                 ("answered_by_user", checked.keep.to_string(), Some(sent))
             }
             Stage::Settled(Settled::Cleared) => ("withdrawn", CLEARED.to_string(), None),
@@ -2272,7 +2280,12 @@ mod tests {
         assert!(matches!(&sent[..], [(id, ServerAnswer::Error { code: -32603, .. })] if *id == json!(4)), "{sent:?}");
         let written = row(&w, one.row).await;
         assert_eq!(written.state, "answered_by_user");
-        assert!(written.sent.as_deref().is_some_and(|sent| sent.starts_with("not sent")), "{written:?}");
+        // What is written says what is known: the answer did not go out, and what went in its
+        // place was queued. Not that Codex was told anything.
+        assert_eq!(
+            written.sent.as_deref(),
+            Some("not sent: bot-hq failed after the answer was given; the word that the host could not handle the request, sent in its place, was queued")
+        );
         assert!(w.requests.drained(&host, Duration::from_millis(50)).await == false && w.requests.pending(PROJECT).is_empty());
     }
 
@@ -2873,19 +2886,21 @@ mod tests {
         assert_eq!(says("answered_by_user", Some("queued"), false), "Answered by you; your answer was queued for Codex");
         assert_eq!(says("answered_by_user", Some(SENDING), true), "Answered by you; your answer is being sent to Codex");
         for unconfirmed in [Some(SENDING), Some(SENT_UNKNOWN), None] {
-            assert_eq!(says("answered_by_user", unconfirmed, false), "Answered by you; whether your answer reached Codex is not on record", "{unconfirmed:?}");
+            assert_eq!(says("answered_by_user", unconfirmed, false), "Answered by you; whether your answer was queued for Codex is not on record", "{unconfirmed:?}");
         }
         assert_eq!(
             says("answered_by_user", Some("not queued: the app-server's stdin is closed"), false),
             "Answered by you; of sending your answer to Codex this is on record: not queued: the app-server's stdin is closed"
         );
 
-        assert_eq!(says("refused_unattended", Some("queued"), false), "Refused as unattended; Codex was told so");
-        assert_eq!(says("refused_unattended", Some(SENDING), true), "Refused as unattended; Codex is being told so");
-        assert_eq!(says("refused_unattended", Some(SENDING), false), "Refused as unattended; whether Codex was told so is not on record");
-        assert_eq!(says("unsupported", Some("queued"), false), "Not put to you; Codex was told so");
+        // What goes to Codex for a request that was not answered is a refusal. That it was
+        // queued is all that is known of it: nothing here says that Codex read it.
+        assert_eq!(says("refused_unattended", Some("queued"), false), "Refused as unattended; the refusal was queued for Codex");
+        assert_eq!(says("refused_unattended", Some(SENDING), true), "Refused as unattended; the refusal is being sent to Codex");
+        assert_eq!(says("refused_unattended", Some(SENDING), false), "Refused as unattended; whether the refusal was queued for Codex is not on record");
+        assert_eq!(says("unsupported", Some("queued"), false), "Not put to you; the refusal was queued for Codex");
         assert_eq!(says("unsupported", None, false), "Not put to you; nothing was sent to Codex for it");
-        assert_eq!(says("unsupported", Some("not queued: closed"), false), "Not put to you; of telling Codex so this is on record: not queued: closed");
+        assert_eq!(says("unsupported", Some("not queued: closed"), false), "Not put to you; of sending the refusal to Codex this is on record: not queued: closed");
         assert_eq!(says("withdrawn", None, false), "Withdrawn");
         assert_eq!(says("approved", None, false), "Its row says `approved`, which this build of bot-hq does not know");
 
@@ -2895,6 +2910,8 @@ mod tests {
                 for held in [true, false] {
                     let said = says(state, sent, held).to_lowercase();
                     assert!(!said.contains("unanswered") && !said.contains("running"), "{state} {sent:?} {held}: {said}");
+                    // Nor is Codex said to have been told, to have read or to have acted on anything.
+                    assert!(!said.contains("was told") && !said.contains("reached") && !said.contains("acted"), "{state} {sent:?} {held}: {said}");
                 }
             }
         }
