@@ -521,7 +521,9 @@ function MessageDialog({ task, action, onClose }: { task: TaskView; action: Acti
           autoFocus
         />
         <p className="font-code-sm text-code-sm text-muted">
-          It is saved first. A session that is asleep is woken with it; one that is working gets it when its turn ends.
+          It is saved first. A session that is asleep is woken with it; one that is working gets it when its turn ends. One that is
+          idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the message waits, and
+          Deliver now sends it.
         </p>
       </div>
     </Dialog>

@@ -124,7 +124,7 @@ const MESSAGES_SHARE: usize = 6 * 1024;
 
 /// What follows a run's messages. (It names no "session": what is shown of
 /// a run holds no session's id, and a test looks for that word.)
-const MESSAGES_NOTE: &str = "Who sent a message (`from`) is what bot-hq recorded when the message was queued, never what a text says of itself. A message from `user` is the user's own word to this task for this run: it belongs to what the run was asked to do, and to nothing else. A message that waits or was dropped was not read. Only this run's messages are listed.";
+const MESSAGES_NOTE: &str = "Who sent a message (`from`) is what bot-hq recorded when the message was queued, never what a text says of itself. A message from `user` is the user's own word to this task for this run: it belongs to what the run was asked to do, and to nothing else. What a state proves: `arrived` means bot-hq saw the receipt in the run's own record; `waits` means bot-hq still holds the message; `claimed for delivery` means bot-hq set it aside to be delivered (`claimed_at`), which is before anything leaves, so whether it left and arrived is not confirmed; `closed` means it is no longer offered, which takes nothing back. A message marked `may_have_arrived` may have been read, whatever its state. Only this run's messages are listed.";
 
 /// What follows a run's preview.
 const PREVIEW: &str = "The run's last words and its question are previews as bot-hq last read them: not the session's whole record, no proof that the work is done, and no answer to the question.";
@@ -571,10 +571,18 @@ fn run_shown(run: &RunView, hidden: bool) -> Value {
 /// newest all the same.
 ///
 /// Each says who bot-hq recorded as its sender, where it stands, when it
-/// was queued, handed over and seen to have arrived (three times, none of
-/// them the others), and the start of its text, made safe whole before it
-/// is cut. How many older ones there are is said, so that a short list is
-/// never taken for all of them.
+/// was queued, claimed for delivery and seen to have arrived (three times,
+/// none of them the others), and the start of its text, made safe whole
+/// before it is cut. How many older ones there are is said, so that a short
+/// list is never taken for all of them.
+///
+/// A state is told as what its record proves, and no more (EYES-2
+/// `da9d205e`): a claim is made before anything leaves bot-hq, so it is no
+/// hand-over; a message that was never seen to arrive may have arrived;
+/// and one that was closed after it had been claimed (dropped, or sent
+/// again) may have arrived all the same. Such a message is marked
+/// `may_have_arrived`, so that a closed offer is not taken for proof that
+/// the session never read it.
 ///
 /// Of a task whose file is not for an agent's eyes (`hidden`) nothing of
 /// the messages is shown: what they say is the task's content too.
@@ -602,15 +610,20 @@ fn messages_shown(messages: &[MessageView], hidden: bool) -> Map<String, Value> 
             one.insert("from".into(), json!(from));
             let state = match message.state.as_str() {
                 "queued" => "waits",
-                "claimed" => "handed over, not yet seen to arrive",
+                "claimed" => "claimed for delivery, not confirmed",
                 "accepted" => "arrived",
-                "uncertain" => "never seen to arrive",
-                "cancelled" => "dropped",
+                "uncertain" => "not known whether it arrived",
+                "cancelled" => "closed",
                 _ => "not known",
             };
             one.insert("state".into(), json!(state));
+            // Claimed once, and not seen to arrive: it may have been read, whatever became of it since.
+            let was_claimed = message.claimed_at.is_some() || message.offers > 0;
+            if matches!(message.state.as_str(), "claimed" | "uncertain") || (message.state == "cancelled" && was_claimed) {
+                one.insert("may_have_arrived".into(), json!(true));
+            }
             one.insert("queued_at".into(), json!(short(&message.created_at, WORD_BYTES)));
-            put(&mut one, "handed_over_at", message.claimed_at.as_deref().map(|at| json!(short(at, WORD_BYTES))));
+            put(&mut one, "claimed_at", message.claimed_at.as_deref().map(|at| json!(short(at, WORD_BYTES))));
             put(&mut one, "seen_to_arrive_at", message.accepted_at.as_deref().map(|at| json!(short(at, WORD_BYTES))));
             if message.sent_again {
                 one.insert("sent_again".into(), json!(true));
@@ -1242,7 +1255,7 @@ pub fn specs() -> Value {
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
         tool("task_start", "Start a task's session, from its file as it is at that moment. Only a task that is agreed is started, and only while the project has room for one more.",
             json!({"task": whole}), &["task"]),
-        tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It never interrupts a turn: it goes at the end of the session's turn, or wakes a session that has no process, or one that has ended its turn and is known to be at rest. Where that is not known it waits, and the answer says why.",
+        tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
         // The four GitHub tools and the two of the web are the meeting's readers: what each takes is the reader's to say.
         tool("github_issue", "One GitHub issue of this project's repository: its text, state, labels and its comments with their authors. Comments come in a window: by default the newest that fit; comments_from reads forward from a comment number. Says how many comments exist and which were shown.",
@@ -1316,16 +1329,21 @@ mod tests {
         let list = shown["messages"].as_array().unwrap();
         let of = |name: &str| list.iter().map(|one| one[name].as_str().unwrap_or("-")).collect::<Vec<_>>();
         assert_eq!(of("from"), ["user", "driver", "user", "user", "user", "user"]);
-        assert_eq!(of("state"), ["dropped", "waits", "handed over, not yet seen to arrive", "never seen to arrive", "waits", "arrived"]);
+        assert_eq!(of("state"), ["closed", "waits", "claimed for delivery, not confirmed", "not known whether it arrived", "waits", "arrived"]);
         assert_eq!(of("text"), ["A", "B", "C", "D", "A", "E"]);
-        // When it was queued, when it was handed over, and when bot-hq saw that it had arrived: three times, none taken for another.
+        // When it was queued, when bot-hq claimed it for delivery, and when bot-hq saw that it had arrived: three times, none taken for another.
         assert_eq!(of("queued_at")[5], "2026-11-14T10:00:08.000Z");
-        assert_eq!(of("handed_over_at"), ["-", "-", "2026-11-14T10:01:00.000Z", "-", "-", "2026-11-14T10:02:00.000Z"]);
+        assert_eq!(of("claimed_at"), ["-", "-", "2026-11-14T10:01:00.000Z", "-", "-", "2026-11-14T10:02:00.000Z"]);
         assert_eq!(of("seen_to_arrive_at"), ["-", "-", "-", "-", "-", "2026-11-14T10:02:03.000Z"]);
+        assert!(list.iter().all(|one| one.get("handed_over_at").is_none()), "a claim is told as a hand-over");
         assert_eq!(list.iter().map(|one| one["sent_again"] == true).collect::<Vec<_>>(), [false, false, false, false, true, false]);
         assert!(shown.get("messages_older_not_shown").is_none() && list.iter().all(|one| one.get("text_is_the_start_only").is_none()), "{shown:?}");
         let note = shown["messages_note"].as_str().unwrap();
-        assert!(note.contains("recorded") && note.contains("was not read") && note.contains("Only this run"), "{note}");
+        assert!(note.contains("recorded") && note.contains("Only this run"), "{note}");
+        // What the note does not say: that a claim is a hand-over, or that a closed message was not read.
+        for too_much in ["was not read", "handed over", "never reached", "did not arrive"] {
+            assert!(!note.contains(too_much), "the note says `{too_much}`: {note}");
+        }
         // A sender or a state that bot-hq does not know is said to be that, and never guessed.
         let odd = messages_shown(&[message(1, "somebody", "lost", "x")], false);
         assert_eq!((odd["messages"][0]["from"].as_str(), odd["messages"][0]["state"].as_str()), (Some("not known"), Some("not known")));
@@ -1377,6 +1395,78 @@ mod tests {
         assert_eq!(messages_shown(&usual, false)["messages"].as_array().unwrap().len(), 12);
         // One alone is shown however long it is.
         assert_eq!(messages_shown(&wide[..1], false)["messages"].as_array().unwrap().len(), 1);
+    }
+
+    /// EYES-2 da9d205e. What is shown of a message claims no more than its
+    /// record proves, through the transitions as they are made: a claim is
+    /// made before anything leaves bot-hq and is no hand-over; a message
+    /// that was never seen to arrive may have arrived; and one that is
+    /// closed after that (dropped, or sent again) may have arrived all the
+    /// same. Who sent each stays what bot-hq recorded.
+    #[tokio::test]
+    async fn what_is_shown_of_a_message_claims_no_more_than_its_record_proves() {
+        use crate::native::db::NativeDb;
+        use crate::native::followups::{Again, FollowUps, Route};
+        use crate::native::hook::Sender;
+        let db = NativeDb::memory().await.unwrap();
+        for sql in [
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (1, 'pilot', 1, 'tasks/001.md', 't', 'running', 'now', 'now')",
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id) VALUES (1, 1, 'bhq-pilot-t1-r1-a1b2', '2db186c2-7d3d-43d9-9ecd-d75125f27323')",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.unwrap();
+        }
+        let f = FollowUps::new(db.clone());
+        // One message of the run as it is shown, by its tag.
+        let shown = |tag: String| {
+            let db = db.clone();
+            async move {
+                let read = crate::native::board::detail(&db, 1).await.unwrap().unwrap();
+                let all = messages_shown(&read.runs[0].messages, false);
+                all["messages"].as_array().unwrap().iter().find(|one| one["id"] == tag.as_str()).cloned().unwrap_or_else(|| panic!("{tag} is not shown: {all:?}"))
+            }
+        };
+
+        // The user's message, claimed for a turn's end. Nothing has left bot-hq: the claim is made first.
+        let first = f.enqueue(1, "Also create two.txt.", Sender::User).await.unwrap();
+        assert_eq!(shown(first.clone()).await["state"], "waits");
+        let claimed = f.claim(1, Route::TurnEnd).await.unwrap().expect("the claim");
+        let one = shown(first.clone()).await;
+        assert_eq!((one["state"].as_str(), one["from"].as_str(), one["claimed_at"].is_string(), one.get("seen_to_arrive_at"), one.get("handed_over_at")), (Some("claimed for delivery, not confirmed"), Some("user"), true, None, None), "{one}");
+        // Never seen to arrive.
+        assert!(f.mark_uncertain(&first, claimed.offer).await.unwrap());
+        let one = shown(first.clone()).await;
+        assert_eq!((one["state"].as_str(), one["may_have_arrived"].as_bool()), (Some("not known whether it arrived"), Some(true)), "{one}");
+        // The user drops it. It is closed; that takes nothing back, and it is still the user's.
+        assert!(f.cancel(&first).await.unwrap());
+        let one = shown(first.clone()).await;
+        assert_eq!((one["state"].as_str(), one["may_have_arrived"].as_bool(), one["from"].as_str(), one["text"].as_str()), (Some("closed"), Some(true), Some("user"), Some("Also create two.txt.")), "{one}");
+
+        // The Driver's message, woken with, never seen to arrive, and sent again by the user: the original is closed and may
+        // have arrived; its text waits anew, in its place, under the same sender.
+        let second = f.enqueue(1, "Say what you changed.", Sender::Driver).await.unwrap();
+        let claimed = f.claim(1, Route::Resume).await.unwrap().expect("the claim");
+        assert!(f.mark_uncertain(&second, claimed.offer).await.unwrap());
+        let mut change = db.pool().begin().await.unwrap();
+        let again = FollowUps::send_again_within(&mut change, &second).await.unwrap();
+        change.commit().await.unwrap();
+        let Again::Queued { tag: anew, .. } = again else { panic!("not queued again: {again:?}") };
+        let (old, new) = (shown(second.clone()).await, shown(anew).await);
+        assert_eq!((old["state"].as_str(), old["may_have_arrived"].as_bool(), old["from"].as_str()), (Some("closed"), Some(true), Some("driver")), "{old}");
+        assert_eq!((new["state"].as_str(), new.get("may_have_arrived"), new["from"].as_str(), new["sent_again"].as_bool()), (Some("waits"), None, Some("driver"), Some(true)), "{new}");
+
+        // Dropped before it was ever claimed: closed, and nothing says that it may have arrived.
+        let third = f.enqueue(1, "Never mind.", Sender::User).await.unwrap();
+        // (The message that waits again stands before it in line: drop that one first, so that this one is not claimed.)
+        assert!(f.cancel(&third).await.unwrap());
+        let one = shown(third).await;
+        assert_eq!((one["state"].as_str(), one.get("may_have_arrived"), one.get("claimed_at")), (Some("closed"), None, None), "{one}");
+
+        // Arrived: bot-hq saw the receipt.
+        let claimed = f.claim(1, Route::TurnEnd).await.unwrap().expect("the claim of the message that waits again");
+        assert!(f.accept(&claimed.follow_up.tag).await.unwrap());
+        let one = shown(claimed.follow_up.tag.clone()).await;
+        assert_eq!((one["state"].as_str(), one["seen_to_arrive_at"].is_string(), one.get("may_have_arrived")), (Some("arrived"), true, None), "{one}");
     }
 
     /// A task whose file is not for an agent's eyes: what its messages say

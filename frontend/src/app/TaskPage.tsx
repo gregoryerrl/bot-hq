@@ -618,7 +618,9 @@ function TaskPageOf() {
                     Send
                   </Button>
                   <span className="font-code-sm text-code-sm text-muted">
-                    It is saved first. A session that is asleep is woken with it; one that is running is given it when its turn ends.
+                    It is saved first. A session that is asleep is woken with it; one that is working is given it when its turn ends.
+                    One that is idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the
+                    message waits, and Deliver now sends it.
                   </span>
                 </div>
               </div>

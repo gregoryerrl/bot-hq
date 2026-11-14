@@ -1285,7 +1285,7 @@ impl Runner {
             return Ok(report);
         };
         let state = if report.state == State::Nothing { State::Failed } else { report.state };
-        let text = format!("the session was at rest and was stopped to be woken with its message; then: {}", report.text);
+        let text = format!("the session was seen idle, its last turn end had named nothing still to come, and it was stopped to be woken with its message; then: {}", report.text);
         self.finish(op, Some(run.id), state, report.code, text).await
     }
 
