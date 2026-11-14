@@ -63,6 +63,36 @@ conversation ends with the app, or when you end it; the next one is told of
 the last turns. With bot-hq kept in the menu bar, the icon's line says first
 when a Driver waits for your answer.
 
+**A message for a task that has ended its turn (native tasks).** A message for
+a session that had ended its turn and sat idle used to wait until you pressed
+Deliver now. bot-hq now delivers it by itself when it can tell that the session
+is at rest: Claude Code named nothing in flight and nothing scheduled at the
+session's last turn end, bot-hq has done nothing to the session and seen it do
+nothing since, and Claude Code's list shows it idle at that moment. It then
+stops the session and wakes it with the message, as Deliver now does, and the
+task's history shows that as bot-hq's own try for your message (or the
+Driver's), with what it came to. bot-hq does not stop a session that it sees
+working or waiting. Where it cannot tell, the message waits as before, the task
+says why, and Deliver now sends it: after a restart of bot-hq, after a turn that
+left background work or a schedule, with a Claude Code that does not name them,
+and when the session was seen working after its turn's end, which a look in the
+turn's last moments also is. What bot-hq does not see can be cut off or stopped
+by such a delivery: a turn that begins in the instant before the stop, and a
+turn that began and ended between two of its looks without a turn end reported
+(interrupted, or failed). The project's Driver still cannot ask for Deliver now;
+its messages go the same way as yours.
+
+**The Driver sees the messages a task was sent (native tasks).** The Driver used
+to be shown how many messages a task's session had, never what they said or who
+sent them, and judged the session's report against the task's brief alone.
+Reading a task now shows it the newest messages of the task's run, each with
+who sent it as bot-hq recorded that, and where it stands, said as what is
+known: a message that was claimed for delivery and never seen to arrive may
+have reached the session, also after it was dropped or sent again. A message
+that bot-hq records as yours is your word to that session for that run, and
+part of what the Driver checks its report against. It is nothing more than
+that, and a text that only claims to be yours proves nothing.
+
 **Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
 at the foot of the Projects screen keeps bot-hq running, with an icon in the
 menu bar, when its window is closed, so that tasks go on being checked and

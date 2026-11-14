@@ -2939,6 +2939,40 @@ has run against the real Codex yet.
   message. A message that was never seen to arrive can be sent again (a new
   message, in the old one's place in line) or dropped. Text is at most
   20,000 bytes; its mark in the session is `[follow-up fu-<12 hex> from …`.
+- **A message for a session at rest is delivered by waking it** (`rest.rs`,
+  `runner.rs::pump_once`). A session that has ended its turn and is alive
+  takes a message only at its next turn end, and one that is done has none
+  coming. So the pump stops such a session and wakes it with the message,
+  asked for by nobody, when all of this holds at the moment of the act:
+  its last turn-end question named nothing in flight and nothing scheduled
+  (`TurnEnd::in_flight`, `scheduled`: the lengths of `background_tasks` and
+  `session_crons` in the Stop hook's input, both given and both empty), and
+  that word still stands; Claude Code's list shows it exactly idle; and
+  everything a wake asks holds. The word stands by a generation of its run
+  (`Rests`). The generation is moved by every turn-end question that names
+  the run, as it comes in and before its asker is looked up (`asking`); by a
+  start, a wake, a view's opening, Deliver now, Stop and a removal, each
+  before its effect (`moved`); and by a look that shows the session working
+  or waiting while a word stands, or while it is taken for a stop that is
+  still to come (`observed`, for the watcher's looks and the
+  pump's own reads, each fenced by the generation read before the list was
+  read). A question's word is kept only if the generation is still the one it
+  came in under, after an answer that was written with nothing claimed
+  (`publish`). The stop's order: the word is taken (`consume`), the try is
+  written down, the list is read anew and has to show idle and the run's own
+  short id, the run is asked about and moved on in one step (`advance_if`),
+  and the stop follows with nothing waited for in between. After the stop the
+  pump decides anew by a list read anew: only "no process" reaches the wake.
+  The try is on record as a `deliver_now` of the message's own sender with
+  the payload `{"trigger": "at_rest", "message": <tag>}`, and a try that is
+  not made as `not_attempted`. In memory only: after a restart nothing is
+  known of a session's rest until its next turn end. **Not seen, and so not
+  excluded:** a turn that begins in the instant before the stop, and a turn
+  that began and ended between two looks without a turn-end question. **Its
+  cost:** nothing in Claude Code's list tells a session that is still ending
+  its turn from one that was set going again, so a look that falls in a
+  turn's last moments takes the word away, and that message waits for
+  Deliver now as before.
 - **A receipt comes from Claude Code's own transcript** (`transcript.rs`, read
   and never written): a `user` row of the run's own session, in its main
   line, dated at or after the claim, in the shape Claude Code gives a `Stop`
