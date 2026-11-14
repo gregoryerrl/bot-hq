@@ -2424,7 +2424,8 @@ mod tests {
             cwd: folder.path().to_path_buf(),
             home: folder.path().to_path_buf(),
         };
-        assert!(std::env::var_os("HOME").is_some(), "this test needs a variable of its own to look for");
+        // Cargo gives every test process this one: the variable of the app's own that is looked for below.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "this test needs a variable of its own to look for");
         let mut wires = spawn(&launch).unwrap();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), wires.process.ended()).await.expect("the process was not seen to end"));
         assert_eq!((exit.how.as_str(), &exit.under_it), ("it exited with code 3", &UnderIt::NotLookedFor));
