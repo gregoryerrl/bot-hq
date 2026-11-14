@@ -112,6 +112,18 @@ pub struct TurnEnd {
     /// What the session last said. A hook that says nothing of it gave none.
     #[serde(default)]
     pub last_message: LastMessage,
+    /// How much background work Claude Code named as in flight in the
+    /// session at this turn's end (`background_tasks` of the hook's input:
+    /// how many entries, never what they are). `None`: the hook was not
+    /// told, or was told something that is no list. It is Claude Code's word
+    /// to this hook at that moment, and no promise about what the turn's
+    /// other hooks do with it.
+    #[serde(default)]
+    pub in_flight: Option<u32>,
+    /// How many schedules Claude Code named that will wake the session
+    /// later (`session_crons`), read like [`Self::in_flight`].
+    #[serde(default)]
+    pub scheduled: Option<u32>,
 }
 
 /// A follow-up handed over at a turn's end.
@@ -203,6 +215,21 @@ struct StopInput {
     /// an older one may not).
     #[serde(default)]
     last_assistant_message: Option<String>,
+    /// What Claude Code names as in flight in the session, and as scheduled
+    /// to wake it later (2.1.325 gives both as lists; an older one may give
+    /// neither). Taken as whatever JSON they are: only a list is counted,
+    /// and anything else must not keep the question from being asked.
+    #[serde(default)]
+    background_tasks: Option<serde_json::Value>,
+    #[serde(default)]
+    session_crons: Option<serde_json::Value>,
+}
+
+/// How many entries a list of the hook's input has. Not there, or no list:
+/// not known.
+#[cfg(unix)]
+fn how_many(list: Option<&serde_json::Value>) -> Option<u32> {
+    u32::try_from(list?.as_array()?.len()).ok()
 }
 
 /// The most read of the hook's input, and of the app's answer.
@@ -251,6 +278,8 @@ fn turn_end(args: &[String], stdin: impl Read, mut stdout: impl Write, wait: Dur
         stop_hook_active: input.stop_hook_active,
         transcript_path: input.transcript_path,
         last_message: LastMessage::of(input.last_assistant_message),
+        in_flight: how_many(input.background_tasks.as_ref()),
+        scheduled: how_many(input.session_crons.as_ref()),
     };
     // Counted as it is written: a text of many control characters takes six
     // bytes for each. Too long with the message, the question goes without it.
@@ -394,6 +423,8 @@ mod tests {
                 stop_hook_active: false,
                 transcript_path: Some("/Users/someone/.claude/projects/-x/2db186c2-7d3d-43d9-9ecd-d75125f27323.jsonl".into()),
                 last_message: LastMessage::NotGiven,
+                in_flight: None,
+                scheduled: None,
             }
         );
         assert_eq!(heard[1..], [r#"{"outcome":"printed"}"#]);
@@ -627,6 +658,36 @@ mod tests {
         assert!(out.is_empty(), "the hook printed something for an answer of nothing");
         let heard = heard.recv_timeout(Duration::from_secs(5)).unwrap();
         (serde_json::from_str(&heard[0]).expect("the question reads back"), heard[0].clone())
+    }
+
+    #[test]
+    fn the_question_says_how_much_claude_code_named_as_still_to_come() {
+        let with = |tasks: serde_json::Value, crons: serde_json::Value| {
+            let mut given: serde_json::Value = serde_json::from_str(&input(false)).unwrap();
+            given["background_tasks"] = tasks;
+            given["session_crons"] = crons;
+            asked_of(&given.to_string()).0
+        };
+        // Both lists there and empty: nothing in flight, nothing scheduled.
+        let asked = with(serde_json::json!([]), serde_json::json!([]));
+        assert_eq!((asked.in_flight, asked.scheduled), (Some(0), Some(0)));
+        // How many, and never what: an entry is not read.
+        let asked = with(serde_json::json!([{"id": "b1", "status": "running"}, "x"]), serde_json::json!([{"cron": "* * * * *"}]));
+        assert_eq!((asked.in_flight, asked.scheduled), (Some(2), Some(1)));
+        // What is no list is not known, and the question is asked all the same.
+        let asked = with(serde_json::Value::Null, serde_json::json!({"n": 1}));
+        assert_eq!((asked.in_flight, asked.scheduled), (None, None));
+        // An older Claude Code names neither.
+        let asked = asked_of(&input(false)).0;
+        assert_eq!((asked.in_flight, asked.scheduled), (None, None));
+    }
+
+    #[test]
+    fn a_question_without_the_two_counts_reads_as_not_knowing_them() {
+        // As a hook of an earlier build writes it.
+        let earlier = format!(r#"{{"v":{PROTOCOL},"run":7,"session_id":"{SESSION}","stop_hook_active":false,"transcript_path":null}}"#);
+        let asked: TurnEnd = serde_json::from_str(&earlier).unwrap();
+        assert_eq!((asked.in_flight, asked.scheduled, asked.last_message), (None, None, LastMessage::NotGiven));
     }
 
     #[test]

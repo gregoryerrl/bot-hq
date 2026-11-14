@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(entry["last_message"]["start_cut"], true);
         // The same when what was passed on had not been made safe (another hook's words): this entry makes it safe itself, before its own cut.
         let after = "z".repeat(LAST_MESSAGE_BYTES - 20);
-        let unsafe_as_passed = crate::native::hook::TurnEnd { v: 1, run: 7, session_id: "s".into(), stop_hook_active: false, transcript_path: None, last_message: given(&format!("An earlier line.\n{token} {after}")) };
+        let unsafe_as_passed = crate::native::hook::TurnEnd { v: 1, run: 7, session_id: "s".into(), stop_hook_active: false, transcript_path: None, last_message: given(&format!("An earlier line.\n{token} {after}")), in_flight: None, scheduled: None };
         let entry = entry_of(unsafe_as_passed);
         assert_eq!(entry["last_message"]["start_cut"], true);
         // Whole in what is kept: it stands as redacted.
