@@ -74,6 +74,7 @@ try {
         --test native_driver_tools_test `
         --test native_hook_test `
         --test native_library_test `
+        --test native_live_test `
         --test native_tasks_test `
         --test no_raw_spawn_test `
         --test phase_vote_wiring_test `
