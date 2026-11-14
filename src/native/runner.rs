@@ -3772,14 +3772,12 @@ mod tests {
         }
     }
 
-    /// A task whose session is idle, whose last turn end said that nothing
-    /// is in flight and nothing is scheduled, and which a look has shown
-    /// idle since.
+    /// A task whose session is idle, and whose last turn end said that
+    /// nothing is in flight and nothing is scheduled.
     async fn at_rest() -> (World, i64) {
         let w = started().await;
         w.show(SESSIONS[0], Shown::Idle);
         let run = w.told(Word::AtRest).await;
-        w.queue.rests().observed(run, w.queue.rests().generation(run), rest::Seen::Idle);
         (w, run)
     }
 
@@ -3829,16 +3827,23 @@ mod tests {
         }
     }
 
-    /// EYES-2 23273209. A session that was said to be at rest, was seen
-    /// idle, and is then seen working or waiting was given something bot-hq
+    /// EYES-2 23273209, 99d4b9ad. A session that was said to be at rest and
+    /// is then seen working or waiting may have been given something bot-hq
     /// does not know of: that turn need not end with a turn-end question (an
     /// interruption, an error), and may have left work behind. The word is
-    /// gone when that is seen, and the session's coming back to idle does
-    /// not bring it back: nothing is stopped until a turn end says so anew.
+    /// gone when that is seen, whether the session was seen idle in between
+    /// or is seen at work straight after its word (nothing tells a turn's
+    /// last moments from a turn that was set going again). Its coming back
+    /// to idle does not bring the word back: nothing is stopped until a turn
+    /// end says so anew.
     #[tokio::test]
     async fn a_session_seen_at_work_after_its_word_is_not_stopped_when_it_is_idle_again() {
-        for how in [Shown::Working, Shown::Waiting] {
+        for (how, seen_idle_first) in [(Shown::Working, true), (Shown::Waiting, true), (Shown::Working, false), (Shown::Waiting, false)] {
             let (w, run) = at_rest().await;
+            if seen_idle_first {
+                // A look shows it idle, as the watcher's would.
+                w.queue.rests().observed(run, w.queue.rests().generation(run), rest::Seen::Idle);
+            }
             w.show(SESSIONS[0], how);
             let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
             assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{how:?}: {report:?}");
@@ -3855,20 +3860,27 @@ mod tests {
         }
     }
 
-    /// The exception: a session that is still shown working right after its
-    /// word, and was not seen idle since, is ending that same turn. A look
-    /// that falls there does not lose the message.
+    /// EYES-2 99d4b9ad. The word is taken and the try written down; while
+    /// the list is read for the stop, a look of the watcher's shows the
+    /// session at work. The list this read brings back is older than that
+    /// and still shows it idle: it does not let the stop through.
     #[tokio::test]
-    async fn a_session_still_ending_its_turn_keeps_its_word() {
-        let w = started().await;
-        let run = w.told(Word::AtRest).await;
-        w.show(SESSIONS[0], Shown::Working);
-        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
-        assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "the turn's last moments took the word away");
-        assert_eq!(w.fake.commands(), [] as [String; 0], "a session that is shown working was stopped");
-        w.show(SESSIONS[0], Shown::Idle);
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    async fn activity_that_a_look_shows_while_the_list_is_read_for_the_stop_leaves_the_session_alone() {
+        let (w, run) = at_rest().await;
+        let gate = w.hold_the_list_after(1);
+        let sending = tokio::spawn({
+            let (runner, task) = (Arc::clone(&w.runner), w.task);
+            async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+        });
+        w.reading_the_list(2).await;
+        assert_eq!(w.ops().await[1..], ["deliver_now user running "]);
+        // The watcher's look, begun after the word was taken, shows the session working.
+        w.queue.rests().observed(run, w.queue.rests().generation(run), rest::Seen::Active);
+        gate.add_permits(10);
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_attempted"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session that was seen at work was stopped on an older list that showed it idle");
+        assert_eq!(w.states().await, ["queued 0"]);
     }
 
     #[tokio::test]
