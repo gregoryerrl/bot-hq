@@ -837,7 +837,9 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             #[cfg(target_os = "macos")]
             {
                 let os = Arc::new(bot_hq::menu_bar::os::TauriOs::new(app.handle().clone()));
-                let tasks = Arc::new(move || bot_hq::tauri_cmd::native::tasks_now(&native_for_menu_bar, |area| area.health()));
+                let tasks = Arc::new(move || {
+                    bot_hq::tauri_cmd::native::tasks_now(&native_for_menu_bar, |area| area.health(), |area| area.drivers_now().map(|(talking, asking)| bot_hq::menu_bar::DriversNow { talking, asking }))
+                });
                 let owner = bot_hq::menu_bar::MenuBar::new(os, storage_for_menu_bar, tasks);
                 menu_bar_for_setup.fill(owner.clone());
                 app.on_menu_event(|app, event| bot_hq::menu_bar::os::on_menu_event(app, event.id().as_ref()));

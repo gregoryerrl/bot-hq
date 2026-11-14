@@ -388,6 +388,14 @@ impl Native {
         self.drivers.as_ref().ok_or_else(|| anyhow::anyhow!("the projects' Drivers are not set up in this run of bot-hq"))
     }
 
+    /// The projects' Drivers at one moment, for the menu bar's line: how
+    /// many have a conversation that is not over, and how many of Codex's
+    /// requests wait for the user. `None`: this area keeps no Drivers.
+    /// Waits for nothing.
+    pub fn drivers_now(&self) -> Option<(usize, usize)> {
+        self.drivers.as_ref().map(|drivers| drivers.now())
+    }
+
     /// What changes of the projects' Drivers, as it changes: of a Driver
     /// itself, and of the requests Codex puts to it. `None`: this area
     /// keeps no Drivers.

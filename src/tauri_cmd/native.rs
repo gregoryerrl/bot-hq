@@ -482,7 +482,7 @@ fn log_exit(word: &ExitWord) {
 /// thread waits for the area's end, which waits for every command that is
 /// still let in. So the reading is let in, reads, and is counted out again
 /// before anything is shown.
-pub fn tasks_now<A: Ends>(native: &Handle<A>, checked: impl FnOnce(&A) -> Health) -> crate::menu_bar::Tasks {
+pub fn tasks_now<A: Ends>(native: &Handle<A>, checked: impl FnOnce(&A) -> Health, drivers: impl FnOnce(&A) -> Option<crate::menu_bar::DriversNow>) -> crate::menu_bar::Tasks {
     use crate::menu_bar::{Checked, Standing as Stands, Tasks};
     let standing = match native.standing() {
         Standing::Starting => Stands::Starting,
@@ -490,8 +490,13 @@ pub fn tasks_now<A: Ends>(native: &Handle<A>, checked: impl FnOnce(&A) -> Health
         Standing::Unavailable(why) => Stands::Unavailable(why),
         Standing::Closing | Standing::Closed(_) => Stands::Closing,
     };
-    let health = native.admit().ok().map(|area| checked(&area));
-    Tasks { standing, checked: health.map(|health| Checked { at: health.looked_at, list_readable: health.list_readable, trouble: health.trouble }) }
+    // One letting in for both readings: neither waits, and neither keeps anything.
+    let read = native.admit().ok().map(|area| (checked(&area), drivers(&area)));
+    let (health, drivers) = match read {
+        Some((health, drivers)) => (Some(health), drivers),
+        None => (None, None),
+    };
+    Tasks { standing, checked: health.map(|health| Checked { at: health.looked_at, list_readable: health.list_readable, trouble: health.trouble }), drivers }
 }
 
 /// Let a command in, or say why not.
@@ -906,11 +911,13 @@ mod tests {
     /// command let in: an end of the area right after it waits for nothing.
     #[test]
     fn the_menu_bars_line_reads_the_area_and_keeps_nothing_of_it() {
-        use crate::menu_bar::{Checked, Standing as Stands, Tasks};
+        use crate::menu_bar::{Checked, DriversNow, Standing as Stands, Tasks};
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        // What the area says of its Drivers is passed on as it is, and only when the area is read.
+        let asks = || Some(DriversNow { talking: 1, asking: 2 });
         let looked = || Health { looked_at: Some("2026-11-12T05:00:00.000Z".into()), list_readable: Some(false), trouble: Some("the list could not be read".into()) };
         let native = Handle::<Counted>::new();
-        assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Starting, checked: None }, "an area that is not there was read");
+        assert_eq!(tasks_now(&native, |_| looked(), |_| asks()), Tasks { standing: Stands::Starting, checked: None, drivers: None }, "an area that is not there was read");
         {
             let _in_the_runtime = rt.enter();
             native.begin(move |_| async move { Ok(Counted(Arc::default())) });
@@ -924,13 +931,14 @@ mod tests {
         });
         let checked = Checked { at: Some("2026-11-12T05:00:00.000Z".into()), list_readable: Some(false), trouble: Some("the list could not be read".into()) };
         for _ in 0..3 {
-            assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Ready, checked: Some(checked.clone()) });
+            assert_eq!(tasks_now(&native, |_| looked(), |_| asks()), Tasks { standing: Stands::Ready, checked: Some(checked.clone()), drivers: asks() });
+            assert_eq!(tasks_now(&native, |_| looked(), |_| None).drivers, None, "an area that keeps no Drivers was said to keep some");
         }
         // Nothing is still let in: the area's end has nothing to wait for.
         let began = std::time::Instant::now();
         let word = rt.block_on(native.see_out(Duration::from_secs(3)));
         assert!(word.whole && began.elapsed() < Duration::from_secs(1), "the end waited for a reading that was over: {word:?} after {:?}", began.elapsed());
-        assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Closing, checked: None });
+        assert_eq!(tasks_now(&native, |_| looked(), |_| asks()), Tasks { standing: Stands::Closing, checked: None, drivers: None });
 
         let unavailable = Handle::<Counted>::new();
         {
@@ -944,7 +952,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        assert_eq!(tasks_now(&unavailable, |_| looked()), Tasks { standing: Stands::Unavailable("this platform has no Unix sockets".into()), checked: None });
+        assert_eq!(tasks_now(&unavailable, |_| looked(), |_| asks()), Tasks { standing: Stands::Unavailable("this platform has no Unix sockets".into()), checked: None, drivers: None });
     }
 
     /// Each change of where the area stands is passed on to the window as a

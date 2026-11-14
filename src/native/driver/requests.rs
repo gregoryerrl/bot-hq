@@ -1178,6 +1178,12 @@ impl Requests {
         Outcome::Failed
     }
 
+    /// How many requests wait for the user, of all projects: those
+    /// [`Self::pending`] would list.
+    pub fn waiting_in_all(&self) -> usize {
+        self.live().entries.values().filter(|entry| entry.row.is_some() && matches!(entry.stage, Stage::Waiting { .. })).count()
+    }
+
     /// The requests of `project` that wait for the user, oldest first.
     pub fn pending(&self, project: &str) -> Vec<PendingView> {
         let live = self.live();
@@ -1650,6 +1656,8 @@ mod tests {
 
         assert_eq!(w.requests.shown(one.row), Ok(()));
         assert!(w.requests.pending(PROJECT)[0].shown);
+        // It waits for the user: counted, for whoever shows that at a glance.
+        assert_eq!(w.requests.waiting_in_all(), 1);
         assert_eq!(w.requests.answer(one.row, &accept()), Ok(()));
         assert_eq!(ended(work).await, Outcome::Answered { queued: true });
         assert_eq!(w.sent.all(), [(json!(7), ServerAnswer::Result(accept()))]);
@@ -1659,6 +1667,7 @@ mod tests {
             ("answered_by_user", Some(r#"{"decision":"accept"}"#), Some("queued"), true)
         );
         assert!(w.requests.pending(PROJECT).is_empty());
+        assert_eq!(w.requests.waiting_in_all(), 0, "an answered request was still counted as waiting");
         assert_eq!(w.requests.trouble(PROJECT), None);
     }
 
@@ -1842,6 +1851,7 @@ mod tests {
         assert_eq!(w.requests.answer(old.row, &accept()), Err(Refusal::NotWaiting));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(w.sent.all().is_empty() && w.requests.pending(PROJECT).len() == 2);
+        assert_eq!(w.requests.waiting_in_all(), 2, "a withdrawn request was counted, or a waiting one was not");
         let old_row = row(&w, old.row).await;
         assert_eq!((old_row.state.as_str(), old_row.host.as_str()), ("withdrawn", earlier.as_str()));
 

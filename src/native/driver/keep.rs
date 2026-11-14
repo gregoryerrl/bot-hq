@@ -2270,6 +2270,19 @@ impl Drivers {
         self.ask(project, false, move |reply| Ask::Interrupt { conversation, turn, reply }).await
     }
 
+    /// The Drivers at one moment, for a line that says little: how many
+    /// projects have a conversation that is not over, and how many of
+    /// Codex's requests wait for the user. Read from what the keepers last
+    /// told, and waits for nothing.
+    pub fn now(&self) -> (usize, usize) {
+        let talking = self
+            .keepers()
+            .values()
+            .filter(|kept| matches!(kept.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).view.standing, Standing::Starting | Standing::Running(_)))
+            .count();
+        (talking, self.requests.waiting_in_all())
+    }
+
     /// Where `project`'s Driver stands.
     pub fn status(&self, project: &str) -> StatusView {
         match self.keepers().get(project) {
@@ -4404,5 +4417,19 @@ mod tests {
         assert!(!told(&mut through).await);
         t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
         assert!(told(&mut through).await || told(&mut through).await, "the conversation's end did not end the wait");
+    }
+
+    /// The Drivers at one moment, for the menu bar's line: a project counts
+    /// while its conversation is starting or running, and no longer once it
+    /// is ending or over.
+    #[tokio::test]
+    async fn the_drivers_at_one_moment_are_those_with_a_conversation_that_is_not_over() {
+        let t = world().await;
+        assert_eq!(t.drivers.now(), (0, 0));
+        let (_codex, _seen, first) = begun(&t).await;
+        assert_eq!(t.drivers.now(), (1, 0));
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        until("the conversation to be over", || t.drivers.status(PROJECT).conversation.is_some() && !matches!(t.drivers.status(PROJECT).standing, Standing::Starting | Standing::Running(_))).await;
+        assert_eq!(t.drivers.now(), (0, 0));
     }
 }

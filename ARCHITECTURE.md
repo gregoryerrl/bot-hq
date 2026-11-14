@@ -3107,6 +3107,12 @@ refused with nothing saved.
   not being checked (`mark_of`); it is no proof that a task runs. A "⚠"
   stands beside the icon when the planner is not available, the last check
   failed or could not read Claude Code's list, or it is older than a minute.
+  Before that the line says how many of Codex's requests wait for the
+  user's answer in a Driver's conversation, and the "⚠" stands for that
+  too: such a request is answered by nobody else, and its card is in a
+  window that may be hidden. When none waits, it says how many projects
+  have a conversation with their Driver, which is no word about whether a
+  Driver works.
   Everything of the icon is made, changed and let go of on the app's main
   thread; the line's updater never waits for that thread, and each icon has
   a number no other icon has.
