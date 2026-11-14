@@ -2878,6 +2878,44 @@ has run against the real Codex yet.
   `unknown` (a write was tried and failed).
   Limits: the app answers within `TURN_END_WAIT` (20 s), the hook waits
   `ANSWER_WAIT` (25 s), Claude Code's own limit for it is 30 s.
+- **A turn's end that nothing waits for is told to the project's Driver.**
+  When the hook asks, no message is taken, and one that is queued now could
+  be (the task is not on hold, its session is not open in a terminal, the
+  run is not over and nothing begun for it is unsettled), the server keeps
+  the hook's question open and offers the turn's end to the project's
+  Driver (`area.rs::drivers_moment` → `Drivers::turn_ended`).
+  - **Only a Driver at rest takes it.** A conversation is there with its
+    Codex process up, no turn runs, no message of the user's is on its way,
+    no other turn end is being told, and it is known that no turn runs.
+    Otherwise it is refused at once and nothing is saved; a turn's end
+    begins no conversation. A Driver that is busy is not told of that turn
+    end later either: it sees the task's observed state in its records with
+    its next message. Of two tasks whose turns end in the same seconds, the
+    first gets the Driver.
+  - **What the Driver is told.** bot-hq's own message, saved and shown as
+    bot-hq's: fixed words that name the task, the run and the hand-over's
+    own id (`prompts::turn_end`). What the session last said (the `Stop`
+    hook's own `last_assistant_message`, made safe whole by the hook before
+    its end is kept) and the task's brief come beside it in the sixth
+    record, which names the same hand-over (`memory.rs`). With every other
+    message that record says that no turn end comes with it. A task whose
+    file is not for an agent's eyes gives neither.
+  - **How long the hook waits.** Until the first of: a message is queued
+    for that run (the Driver's `task_follow_up`, or the user's), the
+    Driver's turn ends, 20 seconds pass from the hook's question, or the
+    app stops. Then the claim is asked once more, as ever: a message queued
+    in time is the hook's answer, and one that comes later stays queued.
+  - **One time limit governs the hand-over too.** The offer (`Offer`) is
+    made before anything is prepared and is withdrawn when the hook's wait
+    ends. The keeper asks whether it still stands at the dispatch itself,
+    after everything it waited for: one that does not sends nothing, and
+    its saved row says that it was not sent, and why. Once the message has
+    left, the keeper owns what becomes of it as for any message, and the
+    Driver stays reserved until that turn is over.
+  - **What is not there.** Nothing caps how many turn ends in a row the
+    Driver answers: the user's brakes are the task's hold, a stop of the
+    Driver's turn and the conversation's end. None of this has run against
+    the real Claude Code or the real Codex yet.
 - **A follow-up is never sent a second time on a guess** (`followups.rs`):
   `queued → claimed → accepted | uncertain`, or `cancelled` by the user. Two
   routes carry one: a turn's end through the hook, or a wake of a session

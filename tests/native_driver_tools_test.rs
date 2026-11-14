@@ -1152,7 +1152,13 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
         assert!(w.storage.set_cl_agent_visibility(PROJECT, hidden, false).await.unwrap());
     }
     let at = "2026-11-12T23:00:00.000Z";
-    let made = || memory::digest(PROJECT, &*w.handle, &w.library, Ok(Vec::new()), at, 1);
+    let made = || memory::digest(PROJECT, &*w.handle, &w.library, Ok(Vec::new()), at, 1, None);
+    // The same, with the turn end of `task`'s run 1 handed over, whose session last said `said`.
+    let ended = |task: i64, said: &str| {
+        let handed = memory::HandedOver { id: "turn-end-1-0a1b2c3d4e5f".into(), task, run: 1, last_message: bot_hq::native::hook::LastMessage::Given { text: said.to_string(), cut: false } };
+        let (handle, library) = (w.handle.clone(), w.library.clone());
+        async move { memory::digest(PROJECT, &*handle, &library, Ok(Vec::new()), at, 1, Some(&handed)).await }
+    };
 
     let digest = made().await;
     assert_eq!(digest.entries.iter().map(|entry| entry.key).collect::<Vec<_>>(), memory::KEYS);
@@ -1166,6 +1172,18 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
     assert!(listed[0]["path"] == "notes/decisions.md" && listed[0]["about"].as_str().is_some_and(|about| about.starts_with("What was decided with [redacted: ") && free_of(&token, about)), "{files}");
     assert!(entry(&digest, "bot_hq_summary")["state"].as_str().is_some_and(|state| state.starts_with("none: there is no such file")));
     assert!(entry(&digest, "bot_hq_turns")["state"].as_str().is_some_and(|state| state.starts_with("none: ")));
+    // No turn end comes with it: the sixth entry is there and says so.
+    assert!(entry(&digest, memory::TURN_END_KEY)["state"].as_str().is_some_and(|state| state.starts_with("none: no turn end comes with this message")));
+    // A turn end of the open task: its number and its brief are read from the project's own records.
+    let told = entry(&ended(open, &format!("The CSV downloads. The key was {token}. Shall I add a test?")).await, memory::TURN_END_KEY);
+    assert_eq!((told["state"].as_str(), told["hand_over"].as_str(), told["task"].as_i64(), told["run"].as_i64(), told["number"].as_i64()), (Some("read"), Some("turn-end-1-0a1b2c3d4e5f"), Some(open), Some(1), Some(1)), "{told}");
+    assert_eq!(told["brief"], json!({"state": "read", "start": "Make it download a CSV.", "end_cut": false}), "{told}");
+    assert!(told["last_message"]["end"].as_str().is_some_and(|end| end.starts_with("The CSV downloads. The key was [redacted: ") && end.ends_with("Shall I add a test?") && free_of(&token, end)), "{told}");
+    // Of the task the user hid: neither its brief nor what its session said.
+    let hidden = ended(private, "THE-SESSION-SAID-THIS").await;
+    let withheld = entry(&hidden, memory::TURN_END_KEY);
+    assert!(withheld["state"].as_str().is_some_and(|state| state.starts_with("withheld: the task's file is not for an agent's eyes")) && withheld.get("brief").is_none() && withheld.get("last_message").is_none(), "{withheld}");
+    assert!(hidden.entries.iter().all(|entry| !entry.value.contains("THE-SESSION-SAID-THIS") && !entry.value.contains("Not for agents.")));
 
     // A note of the day on each of two days: each stands under the date it was given.
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
@@ -1200,7 +1218,9 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
     let handle = w.handle.clone();
     assert!(matches!(handle.shut_down(Duration::from_secs(5)).await, Ok(bot_hq::native::handle::Ended::Clean(_))));
     let digest = made().await;
-    assert_eq!(digest.entries.len(), 5);
+    assert_eq!(digest.entries.len(), 6);
+    let closing = entry(&ended(open, "said").await, memory::TURN_END_KEY);
+    assert!(closing["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ") && state.contains("closing")) && closing.get("last_message").is_none(), "{closing}");
     for key in ["bot_hq_project", "bot_hq_tasks"] {
         let value = entry(&digest, key);
         assert!(value["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ") && state.contains("closing")) && value.get("tasks").is_none(), "{key}: {value}");

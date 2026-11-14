@@ -483,6 +483,32 @@ describe("DriverChat — what was said and done", () => {
     expect(screen.getByText(/1 message of yours waits to be handed to Codex/)).toBeTruthy();
   });
 
+  it("shows bot-hq's own message of a task's turn end as bot-hq's, with what became of it", async () => {
+    const told = "[bot-hq, not the user] The session of task 3 (run 7) has ended a turn. What it last said and the task's brief are in the block <external_bot_hq_turn_end> that names the hand-over turn-end-7-0a1b2c3d4e5f.";
+    answers({
+      native_driver_status: status({ conversation: "c-now", standing: running() }),
+      native_driver_history: page([
+        turn({ id: 1 }),
+        turn({ id: 2, from: "automated", over: "automated", text: told, delivery: "submitted", opened: false }),
+        turn({ id: 3, from: "driver", text: "Task 3 reports that all tests pass. Nothing sent.", delivery: null, opened: false, phase: "final_answer" }),
+        turn({ id: 4, from: "automated", over: "automated", text: told, delivery: "not_sent", delivery_note: "it was not handed over: the session's turn end was no longer held open", opened: false }),
+        turn({ id: 5, from: "user", over: "voice", text: "And by voice?", opened: false }),
+      ]),
+    });
+    renderChat();
+    const first = await screen.findByTestId("driver-turn-2");
+    // bot-hq's, in its own words, and never "You"; nothing is said of a channel it has none of.
+    expect(within(first).getByText("bot-hq")).toBeTruthy();
+    expect(within(first).queryByText("You")).toBeNull();
+    expect(within(first).getByText(told)).toBeTruthy();
+    expect(first.textContent).not.toMatch(/by automated/);
+    // Handed over: quiet. Not handed over: said, with why.
+    expect(first.textContent).not.toMatch(/Not sent|not known/);
+    expect(within(screen.getByTestId("driver-turn-4")).getByText("Not sent: it was not handed over: the session's turn end was no longer held open")).toBeTruthy();
+    // Another channel of the user's own is still named.
+    expect(within(screen.getByTestId("driver-turn-5")).getByText("by voice")).toBeTruthy();
+  });
+
   it("reads older turns when asked, before the oldest one shown", async () => {
     answers({
       native_driver_status: status(),

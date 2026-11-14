@@ -259,6 +259,19 @@ describe("speakerOf and deliveryNote — who said it, and what became of handing
     expect(handing?.text).not.toMatch(/not sent|never sent/);
   });
 
+  it("says what became of bot-hq's own message of a turn end, like a message of the user's", () => {
+    const told = { from: "automated", over: "automated" };
+    expect(deliveryNote(turn({ ...told, delivery: "submitted" }))).toBeNull();
+    expect(deliveryNote(turn({ ...told, delivery: "not_sent", delivery_note: "it was not handed over: the session's turn end was no longer held open" }))).toEqual({
+      tone: "error",
+      text: "Not sent: it was not handed over: the session's turn end was no longer held open",
+    });
+    expect(deliveryNote(turn({ ...told, delivery: "unknown" }))?.text).toBe("Whether Codex got this is not known.");
+    expect(deliveryNote(turn({ ...told, delivery: "waiting", left: true }))?.tone).toBe("warning");
+    // A message of the Driver's is handed nowhere, whatever its row says.
+    expect(deliveryNote(turn({ from: "driver", delivery: "not_sent" }))).toBeNull();
+  });
+
   it("says nothing of delivery for a turn that is not the user's, and shows a word it does not know as it is", () => {
     expect(deliveryNote(turn({ from: "driver", delivery: null }))).toBeNull();
     expect(deliveryNote(turn({ delivery: null }))).toBeNull();

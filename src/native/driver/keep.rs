@@ -68,6 +68,18 @@
 //! credential-shaped text taken out, whole. What another thread says (a
 //! sub-agent's) is not the conversation.
 //!
+//! **A task's turn end is bot-hq's own word** ([`Drivers::turn_ended`]),
+//! never the user's and never through [`Drivers::say`]. The keeper takes it
+//! only when the Driver is at rest: a conversation is there with its host
+//! running, no turn runs, nothing is queued, being saved, being looked up
+//! or being handed over, and it is known that no turn runs. Otherwise it is
+//! refused at once and nothing is saved; it never begins a conversation.
+//! Taken, it reserves the Driver until the turn it began is over, and its
+//! message is saved and handed over like any other, as bot-hq's own. It
+//! carries the offer it was made for ([`Offer`]): asked again at the
+//! dispatch itself, after everything that was waited for, and an offer that
+//! no longer stands sends nothing. Its row then says so.
+//!
 //! **The area's end** ([`Drivers::end`]): no new word is taken; every
 //! conversation is ended; every keeper is waited for until nothing of it is
 //! under way; then the Driver's requests must be at rest. Only then may the
@@ -91,11 +103,13 @@ use crate::meeting::external::clip_chars;
 use crate::meeting::web::{Fetcher, SearchFn, WebTools};
 use crate::native::db::{now, NativeDb};
 use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, OwnThread, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
-use crate::native::driver::memory::{self, Channel, Digest, Speaker, Turn, TURNS};
+use crate::native::driver::memory::{self, Channel, Digest, HandedOver, Speaker, Turn, TURNS};
 use crate::native::driver::prompts;
 use crate::native::driver::requests::{Requests, Trouble};
 use crate::native::driver::tools::{safe_all, Area, DriverTools};
+use crate::native::followups::Offer;
 use crate::native::handle::Wanted;
+use crate::native::hook::LastMessage;
 use crate::native::library::Library;
 
 /// The most characters one message of the user's has.
@@ -140,6 +154,8 @@ const START_MARGIN: Duration = Duration::from_secs(10);
 /// before it submits; what fails after is an internal error.)
 const REFUSED_AS_INVALID: [i64; 3] = [-32600, -32601, -32602];
 
+/// Why a turn end's message was not handed over though the Driver took it.
+const NO_LONGER_HELD: &str = "the session's turn end was no longer held open when this could be handed over, so nothing was sent";
 const CLOSING: &str = "bot-hq is closing";
 const ENDED_BY_USER: &str = "you ended the conversation";
 const NOT_SET_UP: &str = "the Driver's keeper is gone (bot-hq is closing, or its work broke off): nothing was done";
@@ -158,7 +174,8 @@ pub trait World: Send + Sync + 'static {
     /// own for each (what a tool remembers goes with its conversation).
     fn tools(&self, project: &str, user_repo: &Path) -> Arc<dyn Tools>;
     /// What the Driver is told of bot-hq's records with a message.
-    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest>;
+    /// `ended`: the turn end that comes with the message this digest goes out with, when one does.
+    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64, ended: Option<&'a HandedOver>) -> BoxFuture<'a, Digest>;
     /// Start the Driver's Codex process, in the user's checkout.
     fn launch(&self, user_repo: &Path) -> Result<Wires>;
 }
@@ -209,8 +226,8 @@ impl World for Real {
         Arc::new(DriverTools::new(project, user_repo, self.library.clone(), Arc::clone(&self.area), web))
     }
 
-    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest> {
-        Box::pin(memory::digest(project, &*self.area, &self.library, earlier, at, generation))
+    fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64, ended: Option<&'a HandedOver>) -> BoxFuture<'a, Digest> {
+        Box::pin(memory::digest(project, &*self.area, &self.library, earlier, at, generation, ended))
     }
 
     fn launch(&self, user_repo: &Path) -> Result<Wires> {
@@ -474,9 +491,28 @@ enum Left {
     Lost(String),
 }
 
+/// A task's turn end, as it is offered to the project's Driver.
+#[derive(Debug, Clone)]
+pub struct TaskTurnEnd {
+    /// The task and the run, by their ids: read from bot-hq's own records.
+    pub task: i64,
+    pub run: i64,
+    /// What the session last said, as its hook passed it on.
+    pub last_message: LastMessage,
+    /// How long the turn's end is held open, and whether it still is.
+    pub offer: Offer,
+}
+
+/// Told when the Driver is through with a turn end it took: the turn it
+/// began is over, its message was not handed over, or the conversation
+/// ended. An error says the same (the keeper went away).
+pub type Through = oneshot::Receiver<()>;
+
 /// A word for a keeper.
 enum Ask {
     Say { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
+    /// A task's session has ended a turn. Taken only by a Driver at rest.
+    TurnEnded { ended: TaskTurnEnd, reply: oneshot::Sender<Result<Through, Refused>> },
     End { conversation: String, reply: oneshot::Sender<Result<(), Refused>> },
     Interrupt { conversation: String, turn: String, reply: oneshot::Sender<Result<(), Refused>> },
     /// The area is ending: take no new word, and end what is there.
@@ -488,8 +524,9 @@ enum Ask {
 enum Write {
     /// Is the project enabled, and is a message under this id on record?
     Lookup { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
-    /// Save a message of the user's.
-    Insert { request: String, text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>> },
+    /// Save a message of the user's; or, with `ended`, bot-hq's own message
+    /// of a task's turn end, which nobody waits to hear saved.
+    Insert { request: String, text: String, conversation: String, opened: bool, ended: Option<(HandedOver, Offer)>, reply: Option<oneshot::Sender<Result<Said, Refused>>> },
     /// Save a finished message of the Driver's.
     Heard { conversation: String, item: Option<String>, turn: Option<String>, phase: Option<String>, text: String },
     /// The conversation is over: mark what of it was never handed over.
@@ -510,7 +547,7 @@ struct Existing {
 /// What came of a write.
 enum Written {
     Looked { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>>, found: Result<(bool, Option<Existing>)> },
-    Inserted { request: String, text: String, conversation: String, opened: bool, reply: oneshot::Sender<Result<Said, Refused>>, row: Result<i64> },
+    Inserted { request: String, text: String, conversation: String, opened: bool, ended: Option<(HandedOver, Offer)>, reply: Option<oneshot::Sender<Result<Said, Refused>>>, row: Result<i64> },
     Heard(Result<()>),
     Settled { conversation: String, came: Result<()> },
     Unsent { row: i64, came: Result<()> },
@@ -566,6 +603,30 @@ struct Interrupted {
     came: Stopped,
 }
 
+/// A message that waits to be handed over.
+struct Queued {
+    row: i64,
+    text: String,
+    /// The turn end it tells of, and the offer it was taken for, when it is
+    /// bot-hq's own message of one.
+    ended: Option<(HandedOver, Offer)>,
+}
+
+/// A task's turn end that the Driver is being told of: from the taking of
+/// its offer until the turn it began is over. While there is one, no other
+/// is taken.
+struct Moment {
+    conversation: String,
+    /// The id its message is saved under.
+    request: String,
+    /// Its message's row, once saved.
+    row: Option<i64>,
+    /// The turn Codex began for it, once Codex named it.
+    turn: Option<String>,
+    /// Told when it is over. Let go of untold, it says the same.
+    over: oneshot::Sender<()>,
+}
+
 /// A conversation that is there: from the moment the message that begins it
 /// is taken in until its host's end was seen.
 struct Conv {
@@ -587,8 +648,15 @@ struct Conv {
     /// The compactions that were counted, by Codex's id of each: one that
     /// is told a second time is not counted again.
     compactions: VecDeque<String>,
-    /// The messages that wait to be handed over: row and text.
-    queue: VecDeque<(i64, String)>,
+    /// The messages that wait to be handed over.
+    queue: VecDeque<Queued>,
+    /// A hand-over ended with it not known whether Codex took it: whether a
+    /// turn runs is not known either. Cleared only by the end of a turn
+    /// that a later hand-over was answered with ([`Self::clears`]): that
+    /// turn began after the request in doubt, or is the turn it joined.
+    unsure: bool,
+    /// The turn whose end clears `unsure`.
+    clears: Option<String>,
     /// Why it is over, once it is. No message is handed over any more.
     over: Option<String>,
     /// The same, for the jobs that are under way: asked at each thing a
@@ -613,6 +681,8 @@ impl Conv {
             generation: Arc::new(AtomicU64::new(1)),
             compactions: VecDeque::new(),
             queue: VecDeque::new(),
+            unsure: false,
+            clears: None,
             over: None,
             ended: Arc::new(OnceLock::new()),
             running: None,
@@ -646,6 +716,30 @@ impl Conv {
         }
         if self.running.as_ref().is_some_and(|running| running.id == turn) {
             self.running = None;
+        }
+        if self.clears.as_deref() == Some(turn) {
+            self.unsure = false;
+            self.clears = None;
+        }
+    }
+
+    /// What became of a hand-over, for what is known of whether a turn
+    /// runs. Not known whether Codex took it: neither is that. Answered
+    /// with a turn while that was in doubt: the doubt ends with that turn.
+    fn handed(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Unknown(_) => {
+                self.unsure = true;
+                self.clears = None;
+            }
+            Outcome::Submitted { turn } if self.unsure => {
+                // A turn whose end was heard before this answer came is over already.
+                match self.turns_over.iter().any(|over| over == turn) {
+                    true => self.unsure = false,
+                    false => self.clears = Some(turn.clone()),
+                }
+            }
+            Outcome::Submitted { .. } | Outcome::NotSent(_) => {}
         }
     }
 
@@ -721,8 +815,9 @@ impl Gate {
         }
     }
 
-    /// Whether the test wants this write to fail: `handing`, the one before
-    /// a request leaves, or `outcome`, the one after its answer.
+    /// Whether the test wants this write to fail: `lookup`, `insert`,
+    /// `handing` (the one before a request leaves) or `outcome` (the one
+    /// after its answer).
     #[cfg(test)]
     fn fails(&self, which: &str) -> bool {
         *self.failing.lock().unwrap() == Some(which)
@@ -912,6 +1007,14 @@ struct Keeper {
     let_go: u64,
     /// The newest row this keeper saved or heard saved.
     newest_turn: Option<i64>,
+    /// The messages of the user's whose lookup is under way: taken, and not
+    /// yet bound to a conversation or refused.
+    looking: usize,
+    /// The task's turn end the Driver is being told of, while there is one.
+    moment: Option<Moment>,
+    /// The hand-over under way is of bot-hq's own message, and not of one
+    /// of the user's.
+    own_delivery: bool,
     activity: VecDeque<Activity>,
     activity_bytes: usize,
     activity_dropped: u64,
@@ -1025,7 +1128,26 @@ impl Keeper {
     fn take(&mut self, ask: Ask) {
         match ask {
             // Whether it is taken is said where it is bound (`bind`), once what is on record under its id is known.
-            Ask::Say { request, asked, text, reply } => self.lane.push_back(Write::Lookup { request, asked, text, reply }),
+            Ask::Say { request, asked, text, reply } => {
+                self.looking += 1;
+                self.lane.push_back(Write::Lookup { request, asked, text, reply });
+            }
+            Ask::TurnEnded { ended, reply } => {
+                let came = self.at_rest().map(|conversation| {
+                    // Reserved here and now: no other turn end is taken until this one is over.
+                    let request = format!("turn-end-{}-{}", ended.run, &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                    let (over, through) = oneshot::channel();
+                    let text = prompts::turn_end(ended.task, ended.run, &request);
+                    let handed = HandedOver { id: request.clone(), task: ended.task, run: ended.run, last_message: ended.last_message };
+                    // Told as being saved before its saving begins, like any message.
+                    self.saving.insert(request.clone());
+                    self.moment = Some(Moment { conversation: conversation.clone(), request: request.clone(), row: None, turn: None, over });
+                    self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some((handed, ended.offer)), reply: None });
+                    self.dirty = true;
+                    through
+                });
+                let _ = reply.send(came);
+            }
             Ask::End { conversation, reply } => {
                 let came = match self.conv.as_mut() {
                     Some(conv) if conv.id == conversation => match &conv.lost {
@@ -1050,6 +1172,55 @@ impl Keeper {
                     conv.end(CLOSING);
                 }
                 self.dirty = true;
+            }
+        }
+    }
+
+    /// Whether the Driver is at rest, for a task's turn end: the
+    /// conversation it would be told in, or why it is not told. Asked and
+    /// answered in one step of the keeper, so nothing changes in between.
+    fn at_rest(&self) -> Result<String, Refused> {
+        let not = |why: &str| Err(Refused(format!("the Driver was not told of the turn's end: {why}")));
+        if self.closing {
+            return not(CLOSING);
+        }
+        let Some(conv) = self.conv.as_ref() else {
+            return not("it has no conversation, and a turn's end begins none");
+        };
+        if conv.over.is_some() || conv.lost.is_some() {
+            return not("its conversation is ending");
+        }
+        let running = self.standing.as_ref().is_some_and(|standing| matches!(&*standing.borrow(), Status::Running(_)));
+        if !running || conv.host.is_none() || conv.client.is_none() {
+            return not("its Codex process is not up");
+        }
+        if conv.running.is_some() || self.interrupting.is_some() {
+            return not("a turn of it runs");
+        }
+        if !conv.queue.is_empty() || self.delivery.is_some() || !self.saving.is_empty() || self.looking > 0 {
+            return not("a message is on its way to it");
+        }
+        if self.moment.is_some() {
+            return not("another task's turn end is being told to it");
+        }
+        if conv.unsure {
+            return not("whether a turn of it runs is not known");
+        }
+        Ok(conv.id.clone())
+    }
+
+    /// The turn end the Driver is being told of is over when the turn it
+    /// began has ended, or when its conversation is no longer one that goes
+    /// on. Said to whoever waits, once.
+    fn settle_moment(&mut self) {
+        let Some(moment) = &self.moment else { return };
+        let over = match self.conv.as_ref().filter(|conv| conv.id == moment.conversation) {
+            None => true,
+            Some(conv) => conv.over.is_some() || moment.turn.as_ref().is_some_and(|turn| conv.turns_over.iter().any(|over| over == turn)),
+        };
+        if over {
+            if let Some(moment) = self.moment.take() {
+                let _ = moment.over.send(());
             }
         }
     }
@@ -1085,6 +1256,7 @@ impl Keeper {
     fn written(&mut self, done: Written) {
         match done {
             Written::Looked { request, asked, text, reply, found } => {
+                self.looking = self.looking.saturating_sub(1);
                 let bound = match found {
                     // Nothing says whether an earlier try of this message was saved: that is not a refusal.
                     Err(failed) => Err(Refused::unknown(format!("whether this message is on record already could not be looked up ({}). This try saved and sent nothing", said(&failed)))),
@@ -1117,11 +1289,11 @@ impl Keeper {
                     Ok((conversation, opened)) => {
                         self.saving.insert(request.clone());
                         self.dirty = true;
-                        self.lane.push_front(Write::Insert { request, text, conversation, opened, reply });
+                        self.lane.push_front(Write::Insert { request, text, conversation, opened, ended: None, reply: Some(reply) });
                     }
                 }
             }
-            Written::Inserted { request, text, conversation, opened, reply, row } => match row {
+            Written::Inserted { request, text, conversation, opened, ended, reply, row } => match row {
                 Err(failed) => {
                     self.saving.remove(&request);
                     // Nothing was begun for it: a conversation that this message was to begin is not there.
@@ -1129,7 +1301,18 @@ impl Keeper {
                         self.conv = None;
                     }
                     self.dirty = true;
-                    let _ = reply.send(Err(Refused(format!("the message could not be saved: {}", said(&failed)))));
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(Refused(format!("the message could not be saved: {}", said(&failed)))));
+                        }
+                        // bot-hq's own message of a turn end: nothing was saved and nothing is sent, and the Driver is free again.
+                        None => {
+                            if self.moment.as_ref().is_some_and(|moment| moment.request == request) {
+                                self.moment = None;
+                            }
+                            self.note_trouble(format!("a task's turn end could not be saved for the Driver, and was not told to it: {}", said(&failed)));
+                        }
+                    }
                 }
                 Ok(row) => {
                     // From being saved to being held, in one telling.
@@ -1137,10 +1320,15 @@ impl Keeper {
                     self.held.insert(row, conversation.clone());
                     self.newest_turn = Some(row);
                     self.dirty = true;
-                    let _ = reply.send(Ok(Said { turn: row, conversation: conversation.clone(), delivery: Delivery::Waiting, already: false }));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(Said { turn: row, conversation: conversation.clone(), delivery: Delivery::Waiting, already: false }));
+                    }
+                    if let Some(moment) = self.moment.as_mut().filter(|moment| moment.request == request) {
+                        moment.row = Some(row);
+                    }
                     match self.conv.as_mut().filter(|conv| conv.id == conversation) {
                         Some(conv) => {
-                            conv.queue.push_back((row, text));
+                            conv.queue.push_back(Queued { row, text, ended });
                             if opened {
                                 self.open(conversation, row);
                             }
@@ -1255,7 +1443,8 @@ impl Keeper {
             return;
         }
         let (Some(client), Some(mut standing)) = (conv.client.clone(), self.standing.clone()) else { return };
-        let Some((row, text)) = conv.queue.pop_front() else { return };
+        let Some(Queued { row, text, ended: turn_end }) = conv.queue.pop_front() else { return };
+        self.own_delivery = turn_end.is_some();
         let (db, world, project, gate) = (self.db.clone(), Arc::clone(&self.world), self.project.clone(), self.gate.clone());
         let (conversation, earlier, generation, ended) = (conv.id.clone(), conv.earlier.clone(), Arc::clone(&conv.generation), Arc::clone(&conv.ended));
         let within = self.limits.start + START_MARGIN;
@@ -1270,11 +1459,20 @@ impl Keeper {
             if let Some(why) = ended.get() {
                 return untouched(never(why));
             }
+            // A turn end's message is for an offer: one that no longer stands is not acted on.
+            let (handed, offer) = (turn_end.as_ref().map(|(handed, _)| handed), turn_end.as_ref().map(|(_, offer)| offer));
+            let withdrawn = || offer.is_some_and(|offer| !offer.stands());
+            if withdrawn() {
+                return untouched(NO_LONGER_HELD.to_string());
+            }
             // The digest, for the generation that holds now.
             let mut carried = generation.load(Ordering::SeqCst);
-            let mut digest = world.digest(&project, earlier.clone(), &now(), carried).await;
+            let mut digest = world.digest(&project, earlier.clone(), &now(), carried, handed).await;
             if let Some(why) = ended.get() {
                 return untouched(never(why));
+            }
+            if withdrawn() {
+                return untouched(NO_LONGER_HELD.to_string());
             }
             // Written before the request leaves: from here on it is not known that nothing was sent.
             gate.pass().await;
@@ -1294,10 +1492,15 @@ impl Keeper {
                 if let Some(why) = ended.get() {
                     break Outcome::NotSent(never(why));
                 }
+                // The dispatch itself: an offer whose time ran out, or that was withdrawn, during
+                // anything that was waited for above sends nothing now.
+                if withdrawn() {
+                    break Outcome::NotSent(NO_LONGER_HELD.to_string());
+                }
                 let holds = generation.load(Ordering::SeqCst);
                 if holds != carried {
                     carried = holds;
-                    digest = world.digest(&project, earlier.clone(), &now(), carried).await;
+                    digest = world.digest(&project, earlier.clone(), &now(), carried, handed).await;
                     continue;
                 }
                 let asked = client.request(
@@ -1351,6 +1554,22 @@ impl Keeper {
     /// What a hand-over came to.
     fn delivered(&mut self, done: Delivered) {
         self.dirty = true;
+        self.own_delivery = false;
+        // A turn end's own message: the turn Codex began for it is the one whose end it waits
+        // for. Not submitted, it began none, and the Driver is free again.
+        if self.moment.as_ref().is_some_and(|moment| moment.row == Some(done.row)) {
+            match &done.outcome {
+                Outcome::Submitted { turn } => {
+                    if let Some(moment) = self.moment.as_mut() {
+                        moment.turn = Some(turn.clone());
+                    }
+                }
+                Outcome::NotSent(_) | Outcome::Unknown(_) => self.moment = None,
+            }
+        }
+        if let Some(conv) = self.conv.as_mut().filter(|conv| conv.id == done.conversation) {
+            conv.handed(&done.outcome);
+        }
         let conv = self.conv.as_mut().filter(|conv| conv.id == done.conversation);
         match done.on_record {
             OnRecord::Written => self.let_go_of(done.row),
@@ -1530,6 +1749,7 @@ impl Keeper {
 
     /// Move on with whatever can be moved on with. Waits for nothing.
     fn advance(&mut self) {
+        self.settle_moment();
         if self.writing.is_none() {
             if let Some(next) = self.lane.pop_front() {
                 self.writing = Some(self.write(next));
@@ -1588,25 +1808,33 @@ impl Keeper {
                 .await;
                 Written::Looked { request, asked, text, reply, found }
             }),
-            Write::Insert { request, text, conversation, opened, reply } => Box::pin(async move {
+            Write::Insert { request, text, conversation, opened, ended, reply } => Box::pin(async move {
                 gate.pass().await;
-                let row = sqlx::query(
+                // Whose it is comes from who asked for it: the window's command, or bot-hq itself at a task's turn end.
+                let (over, from) = match ended {
+                    None => (Channel::Chat, Speaker::User),
+                    Some(_) => (Channel::Automated, Speaker::Automated),
+                };
+                let row = match gate.fails("insert") {
+                    true => Err(sqlx::Error::PoolClosed),
+                    false => sqlx::query(
                     "INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting')",
                 )
                 .bind(&project)
-                .bind(Channel::Chat.word())
-                .bind(Speaker::User.word())
+                .bind(over.word())
+                .bind(from.word())
                 .bind(&text)
                 .bind(now())
                 .bind(&request)
                 .bind(&conversation)
                 .bind(i64::from(opened))
                 .execute(db.pool())
-                .await
+                .await,
+                }
                 .map(|done| done.last_insert_rowid())
                 .context("saving the message");
-                Written::Inserted { request, text, conversation, opened, reply, row }
+                Written::Inserted { request, text, conversation, opened, ended, reply, row }
             }),
             Write::Heard { conversation, item, turn, phase, text } => Box::pin(async move {
                 gate.pass().await;
@@ -1686,7 +1914,8 @@ impl Keeper {
                     (None, None, Some(Status::Starting) | None) => Standing::Starting,
                 };
                 let broken_work = conv.host.as_ref().map_or(conv.broken_work, Host::broken_work);
-                let waiting = conv.queue.len() + usize::from(self.delivery.is_some());
+                // The user's own: bot-hq's message of a turn end is not one of them.
+                let waiting = conv.queue.iter().filter(|queued| queued.ended.is_none()).count() + usize::from(self.delivery.is_some() && !self.own_delivery);
                 (Some(conv.id.clone()), standing, conv.running.clone(), waiting, conv.generation.load(Ordering::SeqCst), broken_work)
             }
         };
@@ -1956,6 +2185,9 @@ impl Drivers {
             saving: HashSet::new(),
             let_go: 0,
             newest_turn: None,
+            looking: 0,
+            moment: None,
+            own_delivery: false,
             activity: VecDeque::new(),
             activity_bytes: 0,
             activity_dropped: 0,
@@ -2007,6 +2239,19 @@ impl Drivers {
         }
         let (request, asked, text) = (request.to_string(), conversation.map(str::to_string), text.to_string());
         self.ask(project, true, move |reply| Ask::Say { request, asked, text, reply }).await
+    }
+
+    /// Tell `project`'s Driver that a task's session has ended a turn.
+    ///
+    /// Taken only when the Driver is at rest; refused at once otherwise,
+    /// and for a project whose Driver has no conversation: a turn's end
+    /// begins none, and nothing is saved for a refusal. Taken, the Driver is
+    /// reserved until the turn this begins is over, and what comes back is
+    /// told then (see [`Through`]). The message is bot-hq's own, saved and
+    /// handed over as that; it is sent only while `ended.offer` stands,
+    /// which is asked at the dispatch itself.
+    pub async fn turn_ended(&self, project: &str, ended: TaskTurnEnd) -> Result<Through, Refused> {
+        self.ask(project, false, move |reply| Ask::TurnEnded { ended, reply }).await
     }
 
     /// End `conversation` of `project`'s Driver: its Codex process, with
@@ -2336,7 +2581,7 @@ pub(in crate::native) mod stand_in {
             Arc::new(NoTools)
         }
 
-        fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64) -> BoxFuture<'a, Digest> {
+        fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64, ended: Option<&'a HandedOver>) -> BoxFuture<'a, Digest> {
             Box::pin(async move {
                 let gate = self.before_digest.lock().unwrap().clone();
                 if let Some(gate) = gate {
@@ -2345,7 +2590,35 @@ pub(in crate::native) mod stand_in {
                 if self.digest_breaks.load(Ordering::SeqCst) {
                     panic!("the test's broken digest");
                 }
-                Digest::of(&Gathered { project: project.to_string(), at: at.to_string(), generation, board: Ok(None), hidden: Ok(Default::default()), files: Ok(Vec::new()), summary: Summary::None, turns: earlier })
+                // The task of a turn end is on the board this tells of, so that its entry is one that was read.
+                let board = ended.map(|handed| crate::native::board::Board {
+                    project: crate::native::board::NativeProjectView {
+                        project: project.to_string(),
+                        user_repo: "/u/pilot".into(),
+                        checkout_path: "/n/pilot".into(),
+                        remote_url: "git@example.invalid:pilot.git".into(),
+                        git_rule: None,
+                        max_running: 3,
+                        tasks: 1,
+                        running: 1,
+                    },
+                    tasks: vec![crate::native::board::TaskView {
+                        id: handed.task,
+                        number: handed.task + 100,
+                        title: "A task".into(),
+                        file_path: "tasks/001-a.md".into(),
+                        status: "running".into(),
+                        status_by: None,
+                        status_at: None,
+                        hold: false,
+                        problem: None,
+                        undecided: 0,
+                        unsettled: Vec::new(),
+                        run: None,
+                    }],
+                });
+                let ended = ended.map(|handed| (handed.clone(), memory::Brief::Read("The task's brief.".to_string())));
+                Digest::of(&Gathered { project: project.to_string(), at: at.to_string(), generation, board: Ok(board), hidden: Ok(Default::default()), files: Ok(Vec::new()), summary: Summary::None, turns: earlier, ended })
             })
         }
 
@@ -2469,11 +2742,11 @@ mod tests {
         let asked = codex.takes("t1").await;
         assert_eq!((&asked["threadId"], &asked["input"]), (&json!(THREAD), &json!([{"type": "text", "text": "What is open?", "text_elements": []}])));
         let context = asked["additionalContext"].as_object().expect("the digest");
-        assert_eq!(context.len(), 5);
+        assert_eq!(context.len(), 6);
         for key in KEYS {
             assert_eq!(context[key]["kind"], "untrusted", "{key}");
         }
-        assert_eq!(generations(&asked["additionalContext"]), [1, 1, 1, 1, 1]);
+        assert_eq!(generations(&asked["additionalContext"]), [1; 6]);
 
         let now = until_delivery(&t.db, said.turn, "submitted").await;
         assert_eq!((now.1, now.2.as_deref(), now.3.as_deref()), (None, Some("t1"), Some(said.conversation.as_str())));
@@ -3071,7 +3344,7 @@ mod tests {
         codex.notify("item/completed", compaction(THREAD, "item-c1")).await;
         until("the first compaction", || t.drivers.status(PROJECT).generation == 2).await;
         t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
-        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2, 2, 2, 2, 2]);
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2; 6]);
         // A second compaction in the same turn, told twice, and one of another thread.
         codex.notify("item/completed", compaction(THREAD, "item-c2")).await;
         codex.notify("item/completed", compaction(THREAD, "item-c2")).await;
@@ -3080,7 +3353,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(t.drivers.status(PROJECT).generation, 3, "one compaction was counted twice, or another thread's was counted");
         t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "And on.").await.unwrap();
-        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [3, 3, 3, 3, 3]);
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [3; 6]);
     }
 
     /// A compaction that is seen while a message's digest is being gathered
@@ -3097,7 +3370,7 @@ mod tests {
         codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c1"}})).await;
         until("the compaction", || t.drivers.status(PROJECT).generation == 2).await;
         gate.add_permits(10);
-        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2, 2, 2, 2, 2], "a message went out with the generation from before a compaction");
+        assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2; 6], "a message went out with the generation from before a compaction");
     }
 
     /// What is said of an interrupt is what is known of it (`0cee5a92`):
@@ -3257,7 +3530,7 @@ mod tests {
         t.drivers.say(PROJECT, "r-3", None, "And now?").await.unwrap();
         next.first_steps().await;
         let asked = next.takes("t1").await;
-        assert_eq!(generations(&asked["additionalContext"]), [1, 1, 1, 1, 1]);
+        assert_eq!(generations(&asked["additionalContext"]), [1; 6]);
         let turns: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turns"]["value"].as_str().unwrap()).unwrap();
         let told: Vec<(&str, &str, Option<&str>)> = turns["turns"].as_array().unwrap().iter().map(|turn| (turn["from"].as_str().unwrap(), turn["text"].as_str().unwrap(), turn["handover"].as_str())).collect();
         assert_eq!(told, [("user", "What is open?", None), ("driver", "Two tasks are open.", None), ("user", "Perhaps sent.", Some("not known"))]);
@@ -3284,7 +3557,7 @@ mod tests {
         assert_eq!(status.activity.iter().filter(|entry| entry.title.contains("compacted")).count(), 1);
         t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
         let asked = codex.takes("t2").await;
-        assert_eq!(generations(&asked["additionalContext"]), [2, 2, 2, 2, 2]);
+        assert_eq!(generations(&asked["additionalContext"]), [2; 6]);
         // The older word, of the conversation's own thread: counted, for it names no item to tell it by.
         codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t2"})).await;
         until("the older word to be counted", || t.drivers.status(PROJECT).generation == 3).await;
@@ -3824,5 +4097,312 @@ mod tests {
         let (newest, _) = t.drivers.history(PROJECT, None).await.unwrap();
         let long = newest.last().unwrap();
         assert!(long.cut && long.text.chars().count() == SHOWN_CHARS);
+    }
+
+    // ---- A task's turn end, told to the Driver ----
+
+    /// Codex says that `turn` is over.
+    async fn turn_over(codex: &mut Codex, turn: &str) {
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": turn, "status": "completed"}})).await;
+    }
+
+    /// The turn end of task 3's run 7, held open for `held_for`: what is
+    /// offered, and the offer by itself.
+    fn turn_end_of_a_task(held_for: Duration) -> (TaskTurnEnd, Offer) {
+        let offer = Offer::until(Instant::now() + held_for);
+        (TaskTurnEnd { task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
+    }
+
+    /// A conversation at rest: begun, and its first turn over.
+    async fn at_rest(t: &T) -> (Codex, Seen, Said) {
+        let (mut codex, seen, said) = begun(t).await;
+        turn_over(&mut codex, "t1").await;
+        until("the first turn to be over", || t.drivers.status(PROJECT).turn.is_none()).await;
+        (codex, seen, said)
+    }
+
+    /// The rows bot-hq saved as its own: id, text, the id it was saved under, delivery and its note, the turn.
+    async fn automated(db: &NativeDb) -> Vec<(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> {
+        sqlx::query_as("SELECT id, text, request, delivery, delivery_note, turn_id FROM driver_turns WHERE role = 'automated' AND channel = 'automated' ORDER BY id").fetch_all(db.pool()).await.unwrap()
+    }
+
+    /// Whether whoever waits for a turn end has been told that the Driver is through with it.
+    async fn told(through: &mut Through) -> bool {
+        tokio::time::timeout(Duration::from_millis(150), through).await.is_ok()
+    }
+
+    /// A Driver at rest is told of a task's turn end in bot-hq's own
+    /// message: fixed words with the task, the run and the hand-over's id,
+    /// saved as bot-hq's and handed over once, with the five records and
+    /// the sixth, which names the same hand-over and holds what the session
+    /// said. The Driver is reserved until that turn is over, and then free
+    /// for the next.
+    #[tokio::test]
+    async fn a_driver_at_rest_is_told_of_a_tasks_turn_end_in_bot_hqs_own_message() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("a Driver at rest took no turn end");
+
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().expect("the message's text").to_string();
+        assert!(text.starts_with("[bot-hq, not the user] The session of task 3 (run 7) has ended a turn."), "{text}");
+        let context = asked["additionalContext"].as_object().expect("the records");
+        assert_eq!(context.len(), 6);
+        assert_eq!(generations(&asked["additionalContext"]), [1; 6]);
+        let entry: Value = serde_json::from_str(context[memory::TURN_END_KEY]["value"].as_str().unwrap()).unwrap();
+        let hand_over = entry["hand_over"].as_str().expect("the hand-over's id").to_string();
+        assert!(hand_over.starts_with("turn-end-7-") && text.ends_with(&format!("that names the hand-over {hand_over}.")), "{text} / {entry}");
+        assert_eq!((entry["state"].as_str(), entry["task"].as_i64(), entry["run"].as_i64(), entry["number"].as_i64()), (Some("read"), Some(3), Some(7), Some(103)), "{entry}");
+        assert_eq!(entry["last_message"], json!({"state": "given", "end": "All tests pass. Shall I go on?", "start_cut": false}));
+        assert_eq!(asked["clientUserMessageId"].as_str().map(|id| id.starts_with("bhq-turn-")), Some(true));
+
+        // Saved as bot-hq's own, in the conversation that is there, and never as one that begins one.
+        let saved = automated(&t.db).await;
+        assert_eq!(saved.len(), 1);
+        let row = saved[0].0;
+        until_delivery(&t.db, row, "submitted").await;
+        let saved = automated(&t.db).await;
+        assert_eq!((saved[0].1.as_str(), saved[0].2.as_deref(), saved[0].5.as_deref()), (text.as_str(), Some(hand_over.as_str()), Some("t2")));
+        let (conversation, opened): (String, i64) = sqlx::query_as("SELECT conversation, opened FROM driver_turns WHERE id = ?").bind(row).fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!((conversation, opened), (first.conversation.clone(), 0));
+
+        // Reserved until its own turn is over: no other turn end is taken, and whoever waits is not told yet.
+        until("the turn it began to run", || t.drivers.status(PROJECT).turn.as_ref().is_some_and(|turn| turn.id == "t2")).await;
+        // It never counted as a message of the user's that waits.
+        assert_eq!(t.drivers.status(PROJECT).waiting, 0);
+        assert!(!told(&mut through).await);
+        let (second, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let refused = t.drivers.turn_ended(PROJECT, second).await.expect_err("a second turn end was taken while the first was told");
+        assert!(!refused.is_unknown() && refused.0.contains("was not told of the turn's end"), "{refused}");
+        // Another turn's end is not this one's.
+        turn_over(&mut codex, "t1").await;
+        assert!(!told(&mut through).await, "the end of another turn ended the wait");
+        // That the offer was withdrawn after its message left changes nothing of what is known of it.
+        offer.withdraw();
+        turn_over(&mut codex, "t2").await;
+        assert!(told(&mut through).await, "the end of the turn it began was not told");
+        assert_eq!(row_of(&t.db, row).await, ("submitted".to_string(), None));
+
+        // Free again: the next turn end is taken, and is another hand-over.
+        until("the Driver at rest again", || t.drivers.status(PROJECT).turn.is_none()).await;
+        let (next, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let _through = t.drivers.turn_ended(PROJECT, next).await.expect("the Driver was not free after the turn it was told in");
+        let again = codex.takes("t3").await;
+        let entry: Value = serde_json::from_str(again["additionalContext"][memory::TURN_END_KEY]["value"].as_str().unwrap()).unwrap();
+        assert_ne!(entry["hand_over"].as_str(), Some(hand_over.as_str()));
+        assert_eq!(automated(&t.db).await.len(), 2);
+    }
+
+    async fn row_of(db: &NativeDb, id: i64) -> (String, Option<String>) {
+        let now = row(db, id).await;
+        (now.0.unwrap_or_default(), now.1)
+    }
+
+    /// A message of the user's after a turn end carries the sixth record
+    /// again, saying that no turn end comes with it.
+    #[tokio::test]
+    async fn the_message_after_a_turn_end_says_that_none_comes_with_it() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let _through = t.drivers.turn_ended(PROJECT, ended).await.unwrap();
+        codex.takes("t2").await;
+        turn_over(&mut codex, "t2").await;
+        until("the Driver at rest again", || t.drivers.status(PROJECT).turn.is_none()).await;
+        t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "And now?").await.unwrap();
+        let asked = codex.takes("t3").await;
+        let entry: Value = serde_json::from_str(asked["additionalContext"][memory::TURN_END_KEY]["value"].as_str().unwrap()).unwrap();
+        assert!(entry["state"].as_str().is_some_and(|state| state.starts_with("none: no turn end comes with this message")) && entry.get("hand_over").is_none(), "{entry}");
+    }
+
+    /// A Driver that is not at rest is not told, at once, and nothing is
+    /// saved for it: no conversation (none is begun), a turn that runs, a
+    /// message on its way, a conversation that is ending.
+    #[tokio::test]
+    async fn a_driver_that_is_not_at_rest_is_not_told_and_nothing_is_saved() {
+        let t = world().await;
+        let refused = |why: &'static str, came: Result<Through, Refused>| {
+            let refused = came.err().unwrap_or_else(|| panic!("a turn end was taken though {why}"));
+            assert!(!refused.is_unknown(), "{why}: {refused}");
+            refused.0
+        };
+        let offered = || turn_end_of_a_task(Duration::from_secs(30)).0;
+
+        // No conversation in this run: none is begun, no keeper is made, no Codex is started.
+        let said = refused("there is no conversation", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("no conversation"), "{said}");
+        assert_eq!((rows(&t.db).await, t.world.launched.load(Ordering::SeqCst), t.drivers.status(PROJECT).standing), (0, 0, Standing::Absent));
+        assert!(!t.drivers.keepers().contains_key(PROJECT), "a turn's end made a keeper for a project whose Driver nobody had spoken to");
+
+        // A turn runs.
+        let (mut codex, _seen, first) = begun(&t).await;
+        until("the first turn to run", || t.drivers.status(PROJECT).turn.is_some()).await;
+        let said = refused("a turn runs", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("a turn of it runs"), "{said}");
+        turn_over(&mut codex, "t1").await;
+        until("the first turn to be over", || t.drivers.status(PROJECT).turn.is_none()).await;
+
+        // A message of the user's is on its way: looked up, saved, or waiting to be handed over.
+        let gate = t.drivers.hold_writes();
+        let saying = {
+            let (drivers, conversation) = (Arc::clone(&t.drivers), first.conversation.clone());
+            tokio::spawn(async move { drivers.say(PROJECT, "r-2", Some(&conversation), "One more thing.").await })
+        };
+        // Taken by the keeper before the turn end is: both are words on one line to it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let said = refused("a message is being looked up", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("a message is on its way to it"), "{said}");
+        gate.add_permits(1);
+        until("the message to be told as being saved", || t.drivers.saving(PROJECT).contains("r-2")).await;
+        let said = refused("a message is being saved", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("a message is on its way to it"), "{said}");
+        gate.add_permits(1_000);
+        saying.await.unwrap().expect("the second message");
+        let said = refused("a message is being handed over", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("a message is on its way to it") || said.contains("a turn of it runs"), "{said}");
+        codex.takes("t2").await;
+        turn_over(&mut codex, "t2").await;
+        until("the second turn to be over", || t.drivers.status(PROJECT).turn.is_none() && t.drivers.status(PROJECT).waiting == 0).await;
+
+        // Nothing was saved for any of them.
+        assert_eq!(automated(&t.db).await.len(), 0);
+        assert_eq!(rows(&t.db).await, 2);
+
+        // A conversation that is ending, and then none.
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        let said = refused("the conversation is ending", t.drivers.turn_ended(PROJECT, offered()).await);
+        assert!(said.contains("its conversation is ending") || said.contains("no conversation"), "{said}");
+        assert_eq!(automated(&t.db).await.len(), 0);
+    }
+
+    /// After a hand-over of which it is not known whether Codex took it, it
+    /// is not known whether a turn runs: no turn end is told. An end of an
+    /// older turn that is told again changes nothing of that. The doubt
+    /// ends with the end of a turn that a later hand-over was answered with.
+    #[tokio::test]
+    async fn a_turn_end_is_not_told_while_it_is_not_known_whether_a_turn_runs() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let offered = || turn_end_of_a_task(Duration::from_secs(30)).0;
+        let doubt = "whether a turn of it runs is not known";
+
+        let unknown = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Are you there?").await.unwrap();
+        codex.refuse("turn/start", -32603, "internal error").await;
+        until_delivery(&t.db, unknown.turn, "unknown").await;
+        until("the hand-over to be through", || t.drivers.status(PROJECT).waiting == 0).await;
+        let refused = t.drivers.turn_ended(PROJECT, offered()).await.expect_err("a turn end was taken in doubt");
+        assert!(refused.0.contains(doubt), "{refused}");
+
+        // The end of an older turn, told a second time; and the end of a turn nobody was answered with.
+        turn_over(&mut codex, "t1").await;
+        turn_over(&mut codex, "t-unheard-of").await;
+        codex.notify("account/updated", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let refused = t.drivers.turn_ended(PROJECT, offered()).await.expect_err("an old turn's end ended the doubt");
+        assert!(refused.0.contains(doubt), "{refused}");
+
+        // A later hand-over is answered with a turn: the doubt ends with that turn's end, not before.
+        t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "Once more.").await.unwrap();
+        codex.takes("t3").await;
+        until("the later turn to run", || t.drivers.status(PROJECT).turn.as_ref().is_some_and(|turn| turn.id == "t3")).await;
+        assert!(t.drivers.turn_ended(PROJECT, offered()).await.is_err());
+        turn_over(&mut codex, "t3").await;
+        until("the later turn to be over", || t.drivers.status(PROJECT).turn.is_none()).await;
+        let _through = t.drivers.turn_ended(PROJECT, offered()).await.expect("the doubt did not end with the later turn's end");
+        codex.takes("t4").await;
+        assert_eq!(automated(&t.db).await.len(), 1);
+    }
+
+    /// An offer that no longer stands when its message could be handed over
+    /// sends nothing, wherever the hand-over had got to: the saving of its
+    /// row, the gathering of its records, or the note that it is being
+    /// handed over. Its row says that it was not sent, and why; whoever
+    /// waits is told; and the Driver is free for the next.
+    #[tokio::test]
+    async fn a_turn_end_whose_offer_no_longer_stands_is_not_handed_over() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = at_rest(&t).await;
+        let not_sent = |saved: &(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)| {
+            assert_eq!(saved.3.as_deref(), Some("not_sent"), "{saved:?}");
+            assert!(saved.4.as_deref().is_some_and(|note| note.contains("no longer held open") && note.contains("nothing was sent")), "{saved:?}");
+            assert_eq!(saved.5, None, "{saved:?}");
+        };
+
+        // Its saving waits until the offer's time is up.
+        let gate = t.drivers.hold_writes();
+        let (ended, offer) = turn_end_of_a_task(Duration::from_millis(120));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("taken");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!offer.stands());
+        gate.add_permits(1_000);
+        assert!(told(&mut through).await || told(&mut through).await, "whoever waited was not told");
+        until_delivery(&t.db, automated(&t.db).await[0].0, "not_sent").await;
+        not_sent(&automated(&t.db).await[0]);
+        assert!(codex.hears_nothing().await, "a turn end was handed over after its offer's time was up");
+
+        // Its records are being gathered when the offer is withdrawn.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
+        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free after a turn end that was not sent");
+        until_rows(&t.db, 3).await;
+        assert_eq!(t.drivers.status(PROJECT).waiting, 0, "bot-hq's own message was counted as one of the user's that waits");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        offer.withdraw();
+        gate.add_permits(1_000);
+        *t.world.before_digest.lock().unwrap() = None;
+        assert!(told(&mut through).await || told(&mut through).await);
+        until_delivery(&t.db, automated(&t.db).await[1].0, "not_sent").await;
+        not_sent(&automated(&t.db).await[1]);
+        assert!(codex.hears_nothing().await, "a turn end was handed over after its offer was withdrawn");
+
+        // It is being written down as handed over when the offer is withdrawn: the note is made, and nothing leaves.
+        let gate = t.drivers.hold_writes();
+        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free");
+        gate.add_permits(1);
+        until_rows(&t.db, 4).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        offer.withdraw();
+        gate.add_permits(1_000);
+        assert!(told(&mut through).await || told(&mut through).await);
+        until_delivery(&t.db, automated(&t.db).await[2].0, "not_sent").await;
+        not_sent(&automated(&t.db).await[2]);
+        assert!(codex.hears_nothing().await, "a turn end was handed over after its offer was withdrawn");
+
+        // And one whose offer stands goes out.
+        let (ended, _offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let _through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free");
+        codex.takes("t2").await;
+        assert_eq!(t.drivers.status(PROJECT).trouble, None);
+    }
+
+    /// Whoever waits for a turn end is told when the conversation ends
+    /// under it, and when its message could not be saved: then nothing was
+    /// told to the Driver, and the Driver is free.
+    #[tokio::test]
+    async fn the_wait_for_a_turn_end_is_over_when_nothing_more_can_come_of_it() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+
+        // Its message cannot be saved.
+        t.drivers.fail_write(Some("insert"));
+        let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("taken");
+        assert!(told(&mut through).await || told(&mut through).await);
+        assert_eq!(automated(&t.db).await.len(), 0);
+        assert!(t.drivers.status(PROJECT).trouble.is_some_and(|trouble| trouble.last.contains("could not be saved for the Driver")));
+        assert!(t.drivers.saving(PROJECT).is_empty());
+        t.drivers.fail_write(None);
+
+        // The conversation is ended while its turn runs.
+        let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free after a turn end that could not be saved");
+        codex.takes("t2").await;
+        until("the turn to run", || t.drivers.status(PROJECT).turn.is_some()).await;
+        assert!(!told(&mut through).await);
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        assert!(told(&mut through).await || told(&mut through).await, "the conversation's end did not end the wait");
     }
 }

@@ -184,8 +184,11 @@ export function speakerOf(turn: DriverTurnView): Worded {
 }
 
 /**
- * What became of handing a message of the user's to Codex, when that is worth
- * a line. `submitted` is quiet: Codex took the request (that the Driver read
+ * What became of handing a message to Codex, when that is worth a line: a
+ * message of the user's, or bot-hq's own message of a task's turn end (which
+ * is not sent when the turn's end was no longer held open, and says so). A
+ * message of the Driver's is handed nowhere. `submitted` is quiet: Codex took
+ * the request (that the Driver read
  * the message is not said by it, and not here). A row that says `waiting` or
  * `handing` and that nobody holds (`left`) is told as that, never as work
  * under way, and with no more than its row says: why nobody holds it is not
@@ -193,7 +196,7 @@ export function speakerOf(turn: DriverTurnView): Worded {
  * not write what became of it), so nothing is said of that.
  */
 export function deliveryNote(turn: DriverTurnView): Note | null {
-  if (turn.from !== "user" || turn.delivery === null) return null;
+  if ((turn.from !== "user" && turn.from !== "automated") || turn.delivery === null) return null;
   const note = turn.delivery_note;
   if (turn.left && turn.delivery === "waiting") {
     return { tone: "warning", text: "It is saved, and nothing holds it to hand it over. It was not sent, and nothing sends it by itself." };

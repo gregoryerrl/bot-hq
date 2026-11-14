@@ -517,7 +517,7 @@ function TurnRow({ turn }: { turn: DriverTurnView }) {
       <div className="flex flex-wrap items-baseline gap-2 font-code-sm text-code-sm text-on-surface-variant">
         <span className="font-semibold text-on-surface">{speaker.label}</span>
         {aside && <span>on the way</span>}
-        {turn.over !== "chat" && <span>by {turn.over}</span>}
+        {turn.over !== "chat" && turn.over !== "automated" && <span>by {turn.over}</span>}
         <RelativeTime iso={turn.at} fallback="at a time that cannot be read" className="text-muted" />
       </div>
       {turn.from === "driver" ? (
