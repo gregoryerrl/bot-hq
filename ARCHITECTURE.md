@@ -2908,7 +2908,9 @@ has run against the real Codex yet.
   - **One time limit governs the hand-over too.** The offer (`Offer`) is
     made before anything is prepared and is withdrawn when the hook's wait
     ends. The keeper asks whether it still stands at the dispatch itself,
-    after everything it waited for: one that does not sends nothing, and
+    after everything it waited for, and once more where the request is
+    queued for Codex, because a request can wait for room in that queue
+    (`CodexClient::request_if`): one that does not sends nothing, and
     its saved row says that it was not sent, and why. Once the message has
     left, the keeper owns what becomes of it as for any message, and the
     Driver stays reserved until that turn is over.

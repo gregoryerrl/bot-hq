@@ -98,7 +98,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::agents::codex::client::{CodexClient, Notification, RequestFailure};
+use crate::agents::codex::client::{CodexClient, NeverQueued, Notification, RequestFailure};
 use crate::meeting::external::clip_chars;
 use crate::meeting::web::{Fetcher, SearchFn, WebTools};
 use crate::native::db::{now, NativeDb};
@@ -1503,16 +1503,29 @@ impl Keeper {
                     digest = world.digest(&project, earlier.clone(), &now(), carried, handed).await;
                     continue;
                 }
-                let asked = client.request(
-                    "turn/start",
-                    json!({
-                        "threadId": thread.id,
-                        "input": [{"type": "text", "text": text, "text_elements": []}],
-                        "additionalContext": digest.context(),
-                        "clientUserMessageId": format!("bhq-turn-{row}"),
-                    }),
-                );
-                break outcome_of(asked.await);
+                let params = json!({
+                    "threadId": thread.id,
+                    "input": [{"type": "text", "text": text, "text_elements": []}],
+                    "additionalContext": digest.context(),
+                    "clientUserMessageId": format!("bhq-turn-{row}"),
+                });
+                let asked = match offer {
+                    None => client.request("turn/start", params).await,
+                    // A turn end's message may wait for room in the client's queue (a writer that is
+                    // behind, a Codex that reads nothing), and its offer may run out meanwhile. So it
+                    // is asked once more where the request is queued, and one that no longer stands
+                    // queues nothing.
+                    Some(offer) => match client.request_if("turn/start", params, || offer.stands() && ended.get().is_none()).await {
+                        Ok(asked) => asked,
+                        Err(NeverQueued) => {
+                            break Outcome::NotSent(match ended.get() {
+                                Some(why) => never(why),
+                                None => NO_LONGER_HELD.to_string(),
+                            })
+                        }
+                    },
+                };
+                break outcome_of(asked);
             };
             let (word, note, turn) = match &outcome {
                 Outcome::Submitted { turn } => (Delivery::Submitted, None, Some(turn.clone())),
@@ -2427,6 +2440,14 @@ pub(in crate::native) mod stand_in {
         pub(in crate::native) async fn hear(&mut self) -> Value {
             let line = tokio::time::timeout(Duration::from_secs(2), self.hears.next_line()).await.expect("Codex heard nothing").unwrap().expect("the host closed its side");
             serde_json::from_str(&line).unwrap()
+        }
+
+        /// The next line it hears within `within`, when one comes.
+        pub(in crate::native) async fn hears(&mut self, within: Duration) -> Option<Value> {
+            match tokio::time::timeout(within, self.hears.next_line()).await {
+                Ok(Ok(Some(line))) => Some(serde_json::from_str(&line).unwrap()),
+                _ => None,
+            }
         }
 
         /// Whether it hears nothing for a moment. (The host closing its side is nothing heard, too.)
@@ -4431,5 +4452,55 @@ mod tests {
         t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
         until("the conversation to be over", || t.drivers.status(PROJECT).conversation.is_some() && !matches!(t.drivers.status(PROJECT).standing, Standing::Starting | Standing::Running(_))).await;
         assert_eq!(t.drivers.now(), (0, 0));
+    }
+
+    /// A turn end's message that waits for room in the client's queue past
+    /// its offer is never queued. Codex reads nothing, so the answers to a
+    /// flood of its own tool calls fill the pipe and the queue, and the
+    /// message waits behind them. Its offer is withdrawn; only then does
+    /// Codex read everything, and no `turn/start` is among it. The row says
+    /// that it was not sent, whoever waited is told, and the Driver is free.
+    #[tokio::test]
+    async fn a_turn_end_that_waits_for_room_in_codexs_queue_past_its_offer_is_never_queued() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = at_rest(&t).await;
+        // Far more tool calls than the pipe and the queue hold answers for; Codex reads none of them.
+        const CALLS: usize = 2_000;
+        for n in 0..CALLS {
+            codex.say(json!({"id": 10_000 + n, "method": "item/tool/call", "params": {"threadId": THREAD, "turnId": "t1", "callId": format!("call_{n}"), "tool": "none", "arguments": {}}})).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(60));
+        let mut through = t.drivers.turn_ended(PROJECT, ended).await.expect("a Driver at rest took no turn end");
+        // Written down as being handed over; then it waits for room, and nothing more is known of it.
+        until_rows(&t.db, 2).await;
+        let row = automated(&t.db).await[0].0;
+        until_delivery(&t.db, row, "handing").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(row_of(&t.db, row).await.0, "handing");
+        assert!(!told(&mut through).await);
+
+        // The offer is withdrawn while it waits. Only now does Codex read what was written for it.
+        offer.withdraw();
+        let (mut answers, mut requests) = (0, Vec::new());
+        while let Some(line) = codex.hears(Duration::from_millis(500)).await {
+            match line.get("method").and_then(Value::as_str) {
+                Some(method) => requests.push(method.to_string()),
+                None => answers += 1,
+            }
+        }
+        assert_eq!(answers, CALLS, "Codex did not read the answer to every tool call: the queue was not what held the message back");
+        assert_eq!(requests, Vec::<String>::new(), "something was asked of Codex after the turn's end was no longer held open");
+
+        let now = until_delivery(&t.db, row, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("no longer held open") && note.contains("nothing was sent")), "{now:?}");
+        assert_eq!(now.2, None);
+        assert!(told(&mut through).await || told(&mut through).await, "whoever waited was not told");
+        // Free for the next, which goes out.
+        let (next, _offer) = turn_end_of_a_task(Duration::from_secs(60));
+        let _through = t.drivers.turn_ended(PROJECT, next).await.expect("the Driver was not free after a turn end that was never queued");
+        let asked = codex.takes("t2").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with("[bot-hq, not the user]")));
     }
 }

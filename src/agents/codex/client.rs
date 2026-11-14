@@ -170,6 +170,12 @@ impl std::fmt::Display for RequestFailure {
 
 impl std::error::Error for RequestFailure {}
 
+/// A request that was asked for with [`CodexClient::request_if`] and was not
+/// queued: by the time the queue had room for it, whoever asked no longer
+/// wanted it. Nothing of it was written, and nothing will be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeverQueued;
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 /// The client: one writer, one reader task, the pending-response map.
@@ -505,6 +511,37 @@ impl CodexClient {
             self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             return Err(RequestFailure::Closed { method: method.to_string() });
         }
+        self.answered(id, method, rx).await
+    }
+
+    /// [`Self::request`], queued only if `still` says so at the moment the
+    /// queue has room for it.
+    ///
+    /// A request may wait for room in the queue: the writer is behind, or
+    /// the server reads nothing. What held when the request was asked for
+    /// need not hold when there is room. So room is taken first, which may
+    /// wait; then `still` is asked; and the request is queued with nothing
+    /// waited for after the asking. `Err(NeverQueued)`: `still` said no.
+    /// Nothing was queued, and nothing will be. Once it is queued it is a
+    /// request like any other: its answer, the stream's end, or the timeout,
+    /// which counts from the queueing.
+    pub async fn request_if(&self, method: &str, params: Value, still: impl FnOnce() -> bool) -> Result<Result<Value, RequestFailure>, NeverQueued> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let line = json!({ "id": id, "method": method, "params": params }).to_string();
+        let Ok(room) = self.out_tx.reserve().await else {
+            return Ok(Err(RequestFailure::Closed { method: method.to_string() }));
+        };
+        if !still() {
+            return Err(NeverQueued);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
+        room.send(line);
+        Ok(self.answered(id, method, rx).await)
+    }
+
+    /// Wait for the response to the request `id`, which is queued.
+    async fn answered(&self, id: u64, method: &str, rx: oneshot::Receiver<Result<Value, RpcError>>) -> Result<Value, RequestFailure> {
         match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(error))) => Err(RequestFailure::Rpc { method: method.to_string(), error }),
@@ -835,6 +872,64 @@ mod tests {
             last = Some(one);
         }
         assert_eq!(last, Some(OwnerIncoming::Closed));
+    }
+
+    /// A request that is queued only while it is still wanted. With the
+    /// writer stalled and the queue full it waits for room, and nothing is
+    /// asked meanwhile. When there is room and it is no longer wanted, it is
+    /// never queued: the server, which then reads everything, never sees
+    /// it. One that is still wanted is queued and answered like any other.
+    #[tokio::test]
+    async fn a_request_that_is_no_longer_wanted_when_the_queue_has_room_is_never_queued() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // Room for a handful of bytes, and nobody reads them yet.
+        let (mut client, _incoming, _tasks, mut read, mut server) = owners(16);
+        client.timeout = Duration::from_secs(5);
+        let client = Arc::new(client);
+        let answer = ServerAnswer::Result(json!({"text": "x".repeat(64)}));
+        // The writer takes one line and stalls in it; the queue behind it takes 256.
+        for n in 0..257u64 {
+            tokio::time::timeout(Duration::from_secs(2), client.respond(&json!(n), &answer)).await.expect("the queue had room").unwrap();
+        }
+        let (wanted, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let waiting = {
+            let (client, wanted, asked) = (Arc::clone(&client), Arc::clone(&wanted), Arc::clone(&asked));
+            tokio::spawn(async move {
+                client
+                    .request_if("turn/start", json!({"threadId": "thr_1"}), move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        wanted.load(Ordering::SeqCst)
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "a request was queued though the queue was full");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "it was asked whether the request is wanted before there was room for it");
+
+        // It is no longer wanted. Only now does the server read, and there is room.
+        wanted.store(false, Ordering::SeqCst);
+        let mut seen = Vec::new();
+        while let Some(line) = reads(&mut read).await {
+            seen.push(line);
+        }
+        let came = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("the request never came back").unwrap();
+        assert_eq!(came, Err(NeverQueued));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.len(), 257, "the server did not read every answer");
+        assert!(seen.iter().all(|line| line.get("method").is_none()), "a request left for the server though it was no longer wanted");
+        assert_eq!(reads(&mut read).await, None, "something was written after the request was given up");
+        assert!(client.pending.lock().unwrap().is_empty(), "a request that was never queued is waited for");
+
+        // Still wanted: queued, and answered like any request.
+        let ask = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.request_if("turn/start", json!({"threadId": "thr_1"}), || true).await })
+        };
+        let req = reads(&mut read).await.expect("the request");
+        assert_eq!((&req["method"], &req["params"]["threadId"]), (&json!("turn/start"), &json!("thr_1")));
+        says(&mut server, json!({"id": req["id"], "result": {"turn": {"id": "t9"}}})).await;
+        assert_eq!(ask.await.unwrap().unwrap().unwrap()["turn"]["id"], "t9");
     }
 
     /// A transport with nothing under way: closing it ends both tasks, the
