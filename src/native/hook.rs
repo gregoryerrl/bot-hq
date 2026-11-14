@@ -19,12 +19,22 @@
 //! printed", and that is the one report on which the app may offer the
 //! follow-up again. Once writing has been tried, a failure is "unknown": part
 //! or all of it may have arrived.
+//!
+//! **It passes on what the session last said.** Claude Code gives a `Stop`
+//! hook the text of the session's last message. The hook makes that text
+//! safe whole (everything of a recognised credential's shape out) and only
+//! then keeps its end, so that a credential the cut would halve is gone
+//! before the cut. What the question says of it is one of three: not given,
+//! given (with whether its start was cut), or left out because the question
+//! would be too large.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::meeting::external::clip_chars;
 
 /// The version of the words exchanged below.
 pub const PROTOCOL: u32 = 1;
@@ -39,12 +49,54 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(25);
 /// The time limit Claude Code is given for the hook, in seconds.
 pub const HOOK_TIMEOUT_SECS: u64 = 30;
 
+/// The most of the session's last message that the question carries, in
+/// bytes: its end.
+pub const LAST_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// The most the question takes, as it is written. The app reads no more than
+/// 64 KiB from a hook; a question that would be longer leaves the session's
+/// last message out.
+const QUESTION_BYTES: usize = 48 * 1024;
+
 /// Who a follow-up is from. A task is told, in so many words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sender {
     Driver,
     User,
+}
+
+/// What the session last said, as its `Stop` hook was given it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LastMessage {
+    /// Claude Code gave none, or an empty one; or the hook that asked does
+    /// not pass one on.
+    #[default]
+    NotGiven,
+    /// It, or its end when `cut`. Made safe whole before anything was cut
+    /// from it.
+    Given { text: String, cut: bool },
+    /// It was given, and the question would have been too large with it:
+    /// nothing of it is here.
+    LeftOut,
+}
+
+impl LastMessage {
+    /// What a hook was given, as its question carries it.
+    fn of(given: Option<String>) -> Self {
+        let Some(given) = given.filter(|text| !text.trim().is_empty()) else {
+            return Self::NotGiven;
+        };
+        // Safe first, whole. A cut made before this could halve a credential,
+        // and half a credential is no longer recognised as one.
+        let safe = clip_chars(&given, usize::MAX);
+        let mut from = safe.len().saturating_sub(LAST_MESSAGE_BYTES);
+        while !safe.is_char_boundary(from) {
+            from += 1;
+        }
+        Self::Given { cut: from > 0, text: safe[from..].to_string() }
+    }
 }
 
 /// The hook's question: a turn of this run's session has ended.
@@ -57,6 +109,9 @@ pub struct TurnEnd {
     /// Whether this turn was itself the answer to an earlier "do not stop".
     pub stop_hook_active: bool,
     pub transcript_path: Option<String>,
+    /// What the session last said. A hook that says nothing of it gave none.
+    #[serde(default)]
+    pub last_message: LastMessage,
 }
 
 /// A follow-up handed over at a turn's end.
@@ -144,6 +199,10 @@ struct StopInput {
     stop_hook_active: bool,
     #[serde(default)]
     transcript_path: Option<String>,
+    /// The text of the session's last message (Claude Code 2.1.322 gives it;
+    /// an older one may not).
+    #[serde(default)]
+    last_assistant_message: Option<String>,
 }
 
 /// The most read of the hook's input, and of the app's answer.
@@ -185,19 +244,27 @@ fn turn_end(args: &[String], stdin: impl Read, mut stdout: impl Write, wait: Dur
     if input.session_id.is_empty() {
         return None;
     }
-    let question = TurnEnd {
+    let mut question = TurnEnd {
         v: PROTOCOL,
         run: call.run,
         session_id: input.session_id,
         stop_hook_active: input.stop_hook_active,
         transcript_path: input.transcript_path,
+        last_message: LastMessage::of(input.last_assistant_message),
     };
+    // Counted as it is written: a text of many control characters takes six
+    // bytes for each. Too long with the message, the question goes without it.
+    let mut asked = serde_json::to_string(&question).ok()?;
+    if asked.len() > QUESTION_BYTES {
+        question.last_message = LastMessage::LeftOut;
+        asked = serde_json::to_string(&question).ok()?;
+    }
 
     let deadline = std::time::Instant::now() + wait;
     let stream = std::os::unix::net::UnixStream::connect(&call.socket).ok()?;
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut to_app = &stream;
-    writeln!(to_app, "{}", serde_json::to_string(&question).ok()?).ok()?;
+    writeln!(to_app, "{asked}").ok()?;
     let line = answer_line(&stream, deadline)?;
 
     let mut report = |outcome: Outcome| {
@@ -326,6 +393,7 @@ mod tests {
                 session_id: SESSION.into(),
                 stop_hook_active: false,
                 transcript_path: Some("/Users/someone/.claude/projects/-x/2db186c2-7d3d-43d9-9ecd-d75125f27323.jsonl".into()),
+                last_message: LastMessage::NotGiven,
             }
         );
         assert_eq!(heard[1..], [r#"{"outcome":"printed"}"#]);
@@ -534,5 +602,87 @@ mod tests {
             Some(Call { socket: socket.clone(), run: 7 })
         );
         assert_eq!(parse_args(&good), Some(Call { socket, run: 7 }));
+    }
+
+    fn input_with(last: &str) -> String {
+        serde_json::json!({
+            "session_id": SESSION,
+            "transcript_path": "/x/t.jsonl",
+            "cwd": "/x",
+            "permission_mode": "auto",
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": last
+        })
+        .to_string()
+    }
+
+    /// The question an app heard from a hook that was given `input`, read
+    /// and as it was written. The app answers that there is nothing.
+    fn asked_of(input: &str) -> (TurnEnd, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, heard) = app(dir.path(), |stream| writeln!(stream, r#"{{"follow_up":null}}"#).unwrap());
+        let mut out = Vec::new();
+        assert_eq!(run_with(&args(&socket, 7), input.as_bytes(), &mut out, Duration::from_secs(5)), 0);
+        assert!(out.is_empty(), "the hook printed something for an answer of nothing");
+        let heard = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        (serde_json::from_str(&heard[0]).expect("the question reads back"), heard[0].clone())
+    }
+
+    #[test]
+    fn the_question_carries_what_the_session_last_said() {
+        // Whole, when it is short.
+        let said = "All three tests pass.\nShall I open the pull request?";
+        assert_eq!(asked_of(&input_with(said)).0.last_message, LastMessage::Given { text: said.into(), cut: false });
+        // None given (an older Claude Code), or an empty one: said as that.
+        assert_eq!(asked_of(&input(false)).0.last_message, LastMessage::NotGiven);
+        assert_eq!(asked_of(&input_with("  \n")).0.last_message, LastMessage::NotGiven);
+        // A long one: its end, as much as fits, and that its start was cut.
+        let long = format!("{}é THE END", "word ".repeat(10_000));
+        let LastMessage::Given { text, cut } = asked_of(&input_with(&long)).0.last_message else { panic!("a long message was not given") };
+        assert!(cut && text.ends_with("é THE END"), "{} bytes, cut {cut}", text.len());
+        assert!(text.len() <= LAST_MESSAGE_BYTES && text.len() > LAST_MESSAGE_BYTES - 4, "{} bytes were kept", text.len());
+        // On the wire the three are one word each.
+        assert_eq!(serde_json::to_string(&LastMessage::NotGiven).unwrap(), r#"{"state":"not_given"}"#);
+        assert_eq!(serde_json::to_string(&LastMessage::LeftOut).unwrap(), r#"{"state":"left_out"}"#);
+        // A question that says nothing of it (an older hook) gave none.
+        let older: TurnEnd = serde_json::from_str(r#"{"v":1,"run":7,"session_id":"s","stop_hook_active":false,"transcript_path":null}"#).unwrap();
+        assert_eq!(older.last_message, LastMessage::NotGiven);
+    }
+
+    /// The message is made safe whole before its end is taken. A credential
+    /// that the cut would halve is gone before the cut: no part of it is in
+    /// the question, as it is written or as it reads back.
+    #[test]
+    fn a_credential_that_the_cut_would_halve_is_gone_before_the_cut() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        // The kept end would begin 20 bytes into the token.
+        let after = "x".repeat(LAST_MESSAGE_BYTES - 20);
+        let message = format!("{}{token} {after}", "start ".repeat(200));
+        let (asked, written) = asked_of(&input_with(&message));
+        let LastMessage::Given { text, cut } = asked.last_message else { panic!("the message was not given") };
+        assert!(cut && text.ends_with(&after[..100]));
+        for part in ["ghp_", "a1B2c3D4", "k1L2m3N4o5P6q7R8", "o5P6q7R8"] {
+            assert!(!written.contains(part) && !text.contains(part), "a part of the credential is in the question: {part}");
+        }
+        // A whole credential in the kept end is redacted there, and said to be.
+        let (asked, written) = asked_of(&input_with(&format!("The key is {token}. Done.")));
+        assert_eq!(asked.last_message, LastMessage::Given { text: "The key is [redacted: a GitHub access token]. Done.".into(), cut: false });
+        assert!(!written.contains("a1B2c3D4"));
+    }
+
+    /// A message that would make the question too long for the app to read
+    /// is left out whole, and said to be: the question itself still goes.
+    #[test]
+    fn a_message_that_does_not_fit_the_question_is_left_out_and_said_to_be() {
+        // Each of these takes six bytes as it is written.
+        let (asked, written) = asked_of(&input_with(&"\u{1}".repeat(LAST_MESSAGE_BYTES * 2)));
+        assert_eq!(asked.last_message, LastMessage::LeftOut);
+        assert!(written.len() < 1024, "{} bytes", written.len());
+        assert_eq!((asked.run, asked.session_id.as_str()), (7, SESSION));
+        // The longest that still goes: the question stays under what the app reads from a hook.
+        let (asked, written) = asked_of(&input_with(&"\"".repeat(LAST_MESSAGE_BYTES * 2)));
+        assert!(matches!(asked.last_message, LastMessage::Given { cut: true, .. }));
+        assert!(written.len() <= QUESTION_BYTES && QUESTION_BYTES < 64 * 1024, "{} bytes", written.len());
     }
 }

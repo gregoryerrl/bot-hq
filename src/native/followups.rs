@@ -769,7 +769,7 @@ mod tests {
     }
 
     fn question(run: i64, session: &str) -> TurnEnd {
-        TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()) }
+        TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()), last_message: Default::default() }
     }
 
     /// What a turn's end is given, and what an acceptance settles, also turn
