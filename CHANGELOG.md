@@ -33,7 +33,35 @@ nothing is repeated on a guess. What you ask of a session is asked of that
 session, and of no later one. The classic sessions are unchanged: no
 existing hook, policy or session behaviour changes, and the planner keeps a
 database of its own, so an earlier build still starts on the same data. Not
-on Windows yet. The project Driver is not in this slice.
+on Windows yet.
+
+**Project Driver, in text (native tasks, slice 2).** Beside a project's tasks
+there is now a conversation with that project's Driver: one Codex
+conversation, started under your own Codex login and settings by your first
+message to it. bot-hq picks no model for it and changes nothing of your Codex
+configuration. The Driver reads and writes the project's Context Library and
+its task files, lists and reads the tasks, says what a task's status is (on
+record as the Driver's word), starts a task that is agreed, sends a task's
+session a message, reads the issues and pull requests of the project's
+repository, and searches the web. It has no tool to stop or remove
+a task, to deliver a message at once, or to put a task on hold: those stay
+yours, and the file `driver-boundaries.md` is yours to write and its to read.
+With every message bot-hq gives the Driver a short record of the project (its
+tasks, its library's files, the Driver's own notes of earlier days, the last
+turns), as data and never as instructions. What Codex asks you (to run a
+command, to change files, a question) appears as a card in the panel, with
+the change it reported, and is answered only by you, once the card is on
+screen. Stopping a turn and ending the conversation ask first. A message is
+saved before it is handed to Codex; what became of the hand-over is told only
+as far as it is known, and a message whose answer was lost is asked about
+again under the same id, never sent twice on a guess. When a task's session
+ends a turn and the Driver is at rest, bot-hq tells the Driver, with what the
+session last said and the task's brief: the session is kept from going idle
+for at most 20 seconds, and a message the Driver sends it in that time
+reaches it at once. A Driver that is busy is not told of that turn end. A
+conversation ends with the app, or when you end it; the next one is told of
+the last turns. With bot-hq kept in the menu bar, the icon's line says first
+when a Driver waits for your answer.
 
 **Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
 at the foot of the Projects screen keeps bot-hq running, with an icon in the
