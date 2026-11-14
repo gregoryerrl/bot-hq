@@ -829,8 +829,13 @@ impl Watcher {
             let shown = run.shown(seen);
             // What other runs of the project do decides too: how many of them are alive.
             let beside = runs.iter().filter(|other| other.project == run.project && other.id != id && seen.get(&other.id).is_some_and(Sight::is_alive)).count();
+            // What is known of the session's rest decides too: a word that
+            // comes for a session that stays idle changes nothing a look
+            // reads from the database or the list, and lets its message go
+            // ([`crate::native::rest`]).
+            let rest = self.follow_ups.rests().standing(id).mark();
             // Which messages wait is not among it: what holds one back holds any.
-            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}");
+            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}|{rest}");
             if let Some(under_way) = self.due(Kind::Pump, id, &was) {
                 let said = said.and_then(|said| said.split(':').next().map(str::to_string));
                 to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
@@ -2467,6 +2472,38 @@ mod tests {
         w.run("UPDATE runs SET waits_because = 'held: as it was said'").await;
         assert_eq!(w.tick().await, []);
         assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("held: as it was said"), "asked again with nothing changed");
+    }
+
+    /// EYES-2, on C12: `waits_for_the_turn_end` is of the kind that only
+    /// the run changes, so the runner is asked again only when what a look
+    /// compares has changed. A word of rest that comes for a session that
+    /// stays idle is such a change, with nothing else different.
+    #[tokio::test]
+    async fn a_word_of_rest_that_comes_for_a_session_that_stays_idle_is_asked_about() {
+        use crate::native::rest::Word;
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        assert_eq!(w.tick().await, [sight(1, "idle"), of(1, What::Waits)]);
+        let waits = w.of_run(1, "waits_because").await.unwrap();
+        assert!(waits.starts_with("waits_for_the_turn_end: the session is idle, and nothing is known of its rest"), "{waits}");
+        assert_eq!(w.tick().await, [], "asked again with nothing changed");
+        let tries = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ops WHERE kind = 'deliver_now'").fetch_one(w.db.pool()).await.unwrap() };
+        assert_eq!(tries().await, 0);
+
+        // The session's last turn end is heard through: nothing in flight, nothing scheduled. The list shows what it showed.
+        let place = w.follow_ups.rests().arrived(1);
+        assert!(w.follow_ups.rests().publish(place, Word::AtRest));
+        // The runner is asked, and tries the delivery at rest. (This stand-in runs no stop: the try is on record as that.)
+        assert_eq!(w.tick().await, [of(1, What::Wake("not_run"))]);
+        assert_eq!(tries().await, 1);
+        let payload: String = sqlx::query_scalar("SELECT payload FROM ops WHERE kind = 'deliver_now'").fetch_one(w.db.pool()).await.unwrap();
+        assert!(payload.contains("at_rest"), "{payload}");
+        // The word went with the try: looked at again, the message waits as before, and nothing more is tried.
+        w.tick().await;
+        w.tick().await;
+        assert_eq!(tries().await, 1, "a second try was made on a word that was used up");
+        assert_eq!(w.list.woken(), [], "a session whose stop was never run was woken");
     }
 
     #[tokio::test]
