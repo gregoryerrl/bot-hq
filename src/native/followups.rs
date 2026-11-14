@@ -66,6 +66,7 @@ use tokio::time::Instant;
 
 use crate::native::db::{now, NativeDb};
 use crate::native::hook::{FollowUp, LastMessage, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
+use crate::native::rest::{Rests, Token};
 
 #[cfg(unix)]
 pub use socket::{HookServer, Offered, StillServing};
@@ -246,6 +247,9 @@ pub struct FollowUps {
     turn_ends: tokio::sync::broadcast::Sender<TurnEnded>,
     /// The runs a message was queued for, as each is.
     queued: tokio::sync::broadcast::Sender<i64>,
+    /// What each run's last turn end said of its session's rest, and whether
+    /// that still holds ([`crate::native::rest`]).
+    rests: Rests,
     /// For the tests: when set, a turn's end that found no waiting message
     /// says so on the first and waits at the second before it answers.
     #[cfg(test)]
@@ -258,6 +262,7 @@ impl FollowUps {
             db,
             turn_ends: tokio::sync::broadcast::channel(64).0,
             queued: tokio::sync::broadcast::channel(64).0,
+            rests: Rests::default(),
             #[cfg(test)]
             after_a_look: Arc::default(),
         }
@@ -287,6 +292,13 @@ impl FollowUps {
     /// a change of their own, once that change is committed.
     pub fn tell_queued(&self, run_id: i64) {
         let _ = self.queued.send(run_id);
+    }
+
+    /// What is known of each run's rest: read by whoever would deliver a
+    /// message to a session at rest, and told by whoever does something to
+    /// a session.
+    pub fn rests(&self) -> &Rests {
+        &self.rests
     }
 
     /// Hear of each turn end the hook reports for a run's own session.
@@ -598,9 +610,20 @@ impl FollowUps {
     /// The hook's question at the end of a turn. A follow-up is handed over
     /// only to the run's own session, speaking this version of the words.
     pub async fn at_turn_end(&self, asked: &TurnEnd) -> Result<AtTurnEnd> {
+        Ok(self.heard(asked).await?.0)
+    }
+
+    /// [`Self::at_turn_end`], with the question's place among what happened
+    /// to its run: given for a question of the run's own session, and
+    /// taken as soon as that is known, before anything is looked for. The
+    /// session has done something, so whatever was said of its rest before
+    /// is gone ([`Rests::arrived`]); what this question says of it is for
+    /// whoever sees its exchange through ([`Rests::publish`]). A question
+    /// that is refused has no place and changes nothing.
+    pub async fn heard(&self, asked: &TurnEnd) -> Result<(AtTurnEnd, Option<Token>)> {
         if asked.v != PROTOCOL {
             tracing::warn!(run = asked.run, v = asked.v, "a turn-end hook speaks another version; it is told nothing");
-            return Ok(AtTurnEnd::NotTheRuns);
+            return Ok((AtTurnEnd::NotTheRuns, None));
         }
         let own: Option<Option<String>> =
             sqlx::query_scalar("SELECT claude_session_id FROM runs WHERE id = ?").bind(asked.run).fetch_optional(self.db.pool()).await?;
@@ -608,19 +631,21 @@ impl FollowUps {
             // Another session is running with this run's settings: a copy, or
             // a file used by hand. It is told nothing, and nothing is claimed.
             tracing::warn!(run = asked.run, "a turn-end hook asked from a session that is not the run's own");
-            return Ok(AtTurnEnd::NotTheRuns);
+            return Ok((AtTurnEnd::NotTheRuns, None));
         }
+        let token = self.rests.arrived(asked.run);
         if let Some(path) = &asked.transcript_path {
             sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = ?").bind(path).bind(asked.run).execute(self.db.pool()).await?;
         }
         let _ = self.turn_ends.send(TurnEnded { run_id: asked.run });
-        Ok(match self.claim(asked.run, Route::TurnEnd).await? {
+        let found = match self.claim(asked.run, Route::TurnEnd).await? {
             Some(claimed) => AtTurnEnd::Claimed(claimed),
             None => {
                 self.looked().await;
                 AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await? }
             }
-        })
+        };
+        Ok((found, Some(token)))
     }
 }
 
@@ -644,6 +669,7 @@ mod socket {
 
     use super::{sends_back, AtTurnEnd, Ended, FollowUps, Moment, Offer, Route};
     use crate::native::hook::{Answer, Report, TurnEnd};
+    use crate::native::rest::Word;
 
     /// Who is offered a turn's end that nothing waited for, and how long the
     /// hook's question is kept open for them at most.
@@ -895,7 +921,8 @@ mod socket {
         // In a look for a waiting message nothing cuts in, a stop included,
         // until its answer is written: a claim is made and its answer sent,
         // or neither.
-        let claimed = match (follow_ups.at_turn_end(&asked).await.ok()?, offered, offer) {
+        let (found, place) = follow_ups.heard(&asked).await.ok()?;
+        let claimed = match (found, offered, offer) {
             (AtTurnEnd::Claimed(claimed), ..) => Some(claimed),
             (AtTurnEnd::Nothing { open: true }, Some(offered), Some(offer)) => {
                 let through = (offered.moment)(Ended { run: asked.run, last_message: asked.last_message.clone(), offer: offer.clone() });
@@ -922,7 +949,14 @@ mod socket {
         answer.push('\n');
         // Whether or not this write succeeds, the claim stands: a failed write
         // does not prove the hook got nothing it could use.
-        let _ = to_hook.write_all(answer.as_bytes()).await;
+        let written = to_hook.write_all(answer.as_bytes()).await.is_ok();
+        // What the question said of the session's rest is kept only here: its
+        // answer written, nothing handed over with it, and (by its place)
+        // nothing newer known of the run. An exchange that was refused, cut
+        // short by a stop, or lost its hook says nothing.
+        if let (None, Some(place), true) = (&claimed, place, written) {
+            follow_ups.rests().publish(place, Word::of(asked.in_flight, asked.scheduled));
+        }
         let claimed = claimed?;
         // The claim stands whatever comes now. A stop shortens the wait for the report.
         let report = tokio::select! {
@@ -1558,6 +1592,7 @@ mod tests {
     #[cfg(unix)]
     mod served {
         use super::*;
+        use crate::native::rest::{Standing, Word};
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
         use std::path::Path;
@@ -1708,6 +1743,174 @@ mod tests {
         const NOTHING: &str = r#"{"follow_up":null}"#;
         /// Longer than any of these tests takes: a wait that only what the test does can end.
         const LONG: Duration = Duration::from_secs(40);
+
+        /// The word that stands for `run`, waited for until it is `want`
+        /// (what stands after a second, otherwise).
+        async fn word_of(f: &FollowUps, run: i64, want: Option<Word>) -> Option<Word> {
+            for _ in 0..100 {
+                if f.rests().standing(run).word == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            f.rests().standing(run).word
+        }
+
+        /// The run's own question, naming this much as still to come.
+        fn naming(run: i64, in_flight: Option<u32>, scheduled: Option<u32>) -> TurnEnd {
+            TurnEnd { in_flight, scheduled, ..question(run, SESSION) }
+        }
+
+        /// A turn's end that is answered with nothing says what Claude Code
+        /// named of the session's rest, and each question takes the place of
+        /// the one before it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_answered_with_nothing_says_what_it_named_of_the_sessions_rest() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone()).await.unwrap();
+            assert_eq!(f.rests().standing(run), Standing::default());
+            for (in_flight, scheduled, word) in [(Some(0), Some(0), Word::AtRest), (Some(1), Some(0), Word::OwnWork), (None, None, Word::NotKnown), (Some(0), Some(0), Word::AtRest)] {
+                let before = f.rests().standing(run).generation;
+                let mut caller = Caller::asking(server.path(), &naming(run, in_flight, scheduled)).await;
+                assert_eq!(caller.hear().await, NOTHING);
+                assert_eq!(word_of(&f, run, Some(word)).await, Some(word), "{in_flight:?} {scheduled:?}");
+                assert_eq!(f.rests().standing(run).generation, before + 1, "one question is one step");
+            }
+        }
+
+        /// A message handed over at a turn's end: the session goes on, so
+        /// nothing is said of its rest, and what was said before is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_that_hands_a_message_over_says_nothing_of_rest() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone()).await.unwrap();
+            let mut caller = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+            assert_eq!(caller.hear().await, NOTHING);
+            assert_eq!(word_of(&f, run, Some(Word::AtRest)).await, Some(Word::AtRest));
+
+            let tag = f.enqueue(run, "Go on.", Sender::User).await.unwrap();
+            let mut caller = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+            assert!(caller.hear().await.contains(&tag));
+            caller.say(r#"{"outcome":"printed"}"#).await;
+            serving_some(&server, 0).await;
+            assert_eq!(f.rests().standing(run).word, None, "a session that was handed a message was said to be at rest");
+        }
+
+        /// A question that is refused (another version of the words, a
+        /// session that is not the run's own) has no place among what
+        /// happened to the run: it takes no word away and says none.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_refused_question_neither_takes_a_word_away_nor_says_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone()).await.unwrap();
+            let mut caller = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+            assert_eq!(caller.hear().await, NOTHING);
+            assert_eq!(word_of(&f, run, Some(Word::AtRest)).await, Some(Word::AtRest));
+            let stood = f.rests().standing(run);
+
+            for refused in [TurnEnd { v: PROTOCOL + 1, ..naming(run, Some(3), Some(3)) }, TurnEnd { session_id: "another-session".into(), ..naming(run, Some(3), Some(3)) }] {
+                let mut caller = Caller::asking(server.path(), &refused).await;
+                assert_eq!(caller.hear().await, NOTHING);
+                serving_some(&server, 0).await;
+                assert_eq!(f.rests().standing(run), stood, "{refused:?}");
+            }
+        }
+
+        /// EYES-2 e9db1dc7. An exchange that is held open while something
+        /// happens to its run's session (a view is opened, a wake is made:
+        /// each says so before its effect) says nothing when it ends.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_exchange_held_open_across_something_newer_says_nothing_of_rest() {
+            let mut h = holding(LONG).await;
+            let mut caller = Caller::asking(h.server.path(), &naming(h.run, Some(0), Some(0))).await;
+            h.next_offer().await;
+            h.f.rests().moved(h.run);
+            h.through.add_permits(1);
+            assert_eq!(caller.hear().await, NOTHING);
+            serving_some(&h.server, 0).await;
+            assert_eq!(h.f.rests().standing(h.run).word, None, "an exchange that began before it said the session is at rest after it");
+        }
+
+        /// EYES-2 e9db1dc7. A newer question takes the older one's place as
+        /// it comes in. The older exchange, ending later, says nothing, and
+        /// what the newer one said stands: here that the session has work of
+        /// its own, or that nothing is known.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_older_exchange_that_ends_after_a_newer_question_says_nothing() {
+            use std::sync::atomic::AtomicUsize;
+            for (in_flight, scheduled, newer_word) in [(Some(2), Some(0), Word::OwnWork), (None, None, Word::NotKnown)] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+                let (f, run) = world(&db).await;
+                // Whoever is offered the first turn's end keeps it until told; the second is let go of at once.
+                let first = Arc::new(tokio::sync::Semaphore::new(0));
+                let offers = Arc::new(AtomicUsize::new(0));
+                let moment: Moment = {
+                    let (first, offers) = (Arc::clone(&first), Arc::clone(&offers));
+                    Arc::new(move |_ended: Ended| {
+                        let (first, offers) = (Arc::clone(&first), Arc::clone(&offers));
+                        Box::pin(async move {
+                            if offers.fetch_add(1, Ordering::SeqCst) == 0 {
+                                if let Ok(permit) = first.acquire().await {
+                                    permit.forget();
+                                }
+                            }
+                        })
+                    })
+                };
+                let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG })).await.unwrap();
+
+                let mut older = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+                for _ in 0..300 {
+                    if offers.load(Ordering::SeqCst) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(offers.load(Ordering::SeqCst), 1, "the first turn's end was not offered");
+                // The session went on meanwhile (another hook kept its turn going), and its next turn end says otherwise.
+                let mut newer = Caller::asking(server.path(), &naming(run, in_flight, scheduled)).await;
+                assert_eq!(newer.hear().await, NOTHING);
+                assert_eq!(word_of(&f, run, Some(newer_word)).await, Some(newer_word));
+
+                first.add_permits(1);
+                assert_eq!(older.hear().await, NOTHING);
+                serving_some(&server, 0).await;
+                assert_eq!(f.rests().standing(run).word, Some(newer_word), "the older exchange said the session is at rest after a newer question");
+            }
+        }
+
+        /// A hook that is gone before its answer: the exchange did not go
+        /// through, and says nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_exchange_whose_hook_is_gone_says_nothing_of_rest() {
+            let mut h = holding(LONG).await;
+            let caller = Caller::asking(h.server.path(), &naming(h.run, Some(0), Some(0))).await;
+            h.next_offer().await;
+            drop(caller);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.through.add_permits(1);
+            serving_some(&h.server, 0).await;
+            assert_eq!(h.f.rests().standing(h.run).word, None, "an answer that could not be written was taken for an exchange that went through");
+        }
+
+        /// A server that is told to stop while it holds a question open:
+        /// the exchange is cut short, and says nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_exchange_cut_short_by_a_stop_says_nothing_of_rest() {
+            let mut h = holding(LONG).await;
+            let mut caller = Caller::asking(h.server.path(), &naming(h.run, Some(0), Some(0))).await;
+            h.next_offer().await;
+            h.server.shut_down(Duration::from_secs(5)).await.expect("the held exchange ended with the server");
+            assert_eq!(caller.hear().await, "");
+            assert_eq!(h.f.rests().standing(h.run).word, None);
+        }
 
         /// In time: a message that is queued while the turn's end is held
         /// open is answered with at once. Whoever was offered the turn's end
