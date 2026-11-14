@@ -3187,7 +3187,13 @@ trouble: string | null }
 /**
  * A message for a run's session.
  */
-export type MessageView = { tag: string; text: string; 
+export type MessageView = { 
+/**
+ * Its place among the run's messages by when it was queued: a message
+ * that was sent again stands in its old place in line, and has the
+ * newest of these.
+ */
+id: number; tag: string; text: string; 
 /**
  * `user` or `driver`.
  */
@@ -3341,7 +3347,14 @@ by: string;
 /**
  * `queued`, `running`, `succeeded`, `failed` or `unknown`.
  */
-state: string; outcome: string | null; run: number | null; started_at: string | null; finished_at: string | null }
+state: string; outcome: string | null; 
+/**
+ * What set it going, when that was not its asker's asking: `at_rest`
+ * for a delivery that bot-hq tried by itself for a message that waited
+ * (the asker named beside it is then the message's sender). Whether
+ * the try was made, and what it came to, is its state and outcome.
+ */
+trigger: string | null; run: number | null; started_at: string | null; finished_at: string | null }
 /**
  * One open session's halt, for the cross-session surfaces — the dashboard
  * cards and the header bell (the user, 2026-09-25: a halted session showed

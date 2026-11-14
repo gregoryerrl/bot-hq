@@ -219,7 +219,7 @@ describe("ProjectPlanner", () => {
     renderPlanner();
     fireEvent.click(await screen.findByRole("button", { name: "Deliver now" }));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/This stops the session in the middle of what it is doing/)).toBeTruthy();
+    expect(within(dialog).getByText(/This stops the session and wakes it with the message that waits\. If it is in the middle of a turn, that turn is cut off/)).toBeTruthy();
     expect(asked("native_task_deliver_now")).toEqual([]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

@@ -21,6 +21,7 @@ import type {
   LookView,
   MarkedView,
   MessageView,
+  OpView,
   NativeHealthView,
   NativeProjectView,
   ReportView,
@@ -332,7 +333,7 @@ export const STOP_WORDS =
 
 /** What "deliver now" does, for whoever is about to ask for it. */
 export const DELIVER_NOW_WORDS =
-  "This stops the session in the middle of what it is doing: the turn it is in is cut off, and what that turn had not finished is not finished. Then the session is woken with the message that waits.";
+  "This stops the session and wakes it with the message that waits. If it is in the middle of a turn, that turn is cut off, and what it had not finished is not finished.";
 
 // ---------------------------------------------------------------------------
 // A message, in its place in line.
@@ -382,6 +383,20 @@ export function messageWords(message: Pick<MessageView, "state" | "route">, runO
 /** Who a message is from. */
 export function fromWord(from: string): string {
   return from === "user" ? "You" : from === "driver" ? "The Driver" : from;
+}
+
+/**
+ * What was asked for a task, and by whom, in words. A delivery that bot-hq tried by itself
+ * for a message that waited (`trigger` "at_rest") was asked for by nobody: it is on record
+ * under the message's sender, and is told as bot-hq's own try for that message. Whether the
+ * try was made, and what it came to, is its state and outcome, shown beside this as they are.
+ */
+export function opWords(op: Pick<OpView, "kind" | "by" | "trigger">): { what: string; by: string } {
+  if (op.trigger === "at_rest") {
+    const whose = op.by === "user" ? "your" : op.by === "driver" ? "the Driver's" : `${op.by}'s`;
+    return { what: "delivery at rest, tried by bot-hq itself", by: `for ${whose} message` };
+  }
+  return { what: op.trigger ? `${op.kind} (set going by: ${op.trigger})` : op.kind, by: fromWord(op.by) };
 }
 
 /** What sending again can do, for whoever is about to. */

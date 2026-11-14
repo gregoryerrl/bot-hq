@@ -4,6 +4,7 @@ import type {
   LogLineView,
   MessageView,
   NativeHealthView,
+  OpView,
   ReportView,
   RunView,
   TaskView,
@@ -24,6 +25,7 @@ import {
   describeViewClose,
   discardWord,
   fromWord,
+  opWords,
   healthNotice,
   marksFor,
   messageNotes,
@@ -93,6 +95,7 @@ function report(state: string, code: string, text: string): ReportView {
 
 function message(over: Partial<MessageView> = {}): MessageView {
   return {
+    id: 1,
     tag: "bhq-fu-aaaa",
     text: "Also update the README.",
     from: "user",
@@ -449,6 +452,19 @@ describe("a message, in its place in line", () => {
 
   it("says who a message is from", () => {
     expect([fromWord("user"), fromWord("driver"), fromWord("somebody")]).toEqual(["You", "The Driver", "somebody"]);
+  });
+
+  // What was asked for a task names who asked. A delivery that bot-hq tried by itself, for a
+  // message that waited, was asked for by nobody: it is on record under the message's sender,
+  // and is told as bot-hq's own try, never as that sender's "Deliver now".
+  it("tells a delivery that bot-hq tried by itself from one that was asked for", () => {
+    const op = (over: Partial<OpView>): OpView => ({ id: 1, kind: "deliver_now", by: "user", state: "failed", outcome: "not_attempted: left alone", trigger: null, run: 2, started_at: null, finished_at: null, ...over });
+    expect(opWords(op({}))).toEqual({ what: "deliver_now", by: "You" });
+    expect(opWords(op({ by: "driver", kind: "start" }))).toEqual({ what: "start", by: "The Driver" });
+    expect(opWords(op({ trigger: "at_rest" }))).toEqual({ what: "delivery at rest, tried by bot-hq itself", by: "for your message" });
+    expect(opWords(op({ trigger: "at_rest", by: "driver" }))).toEqual({ what: "delivery at rest, tried by bot-hq itself", by: "for the Driver's message" });
+    // What set it going is said as it is recorded when it is nothing this window knows.
+    expect(opWords(op({ trigger: "something_new" }))).toEqual({ what: "deliver_now (set going by: something_new)", by: "You" });
   });
 
   // Nobody sends a message on for a run that is over.

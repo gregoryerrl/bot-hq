@@ -107,6 +107,7 @@ function task(over: Partial<TaskView> = {}): TaskView {
 
 function message(over: Partial<MessageView> = {}): MessageView {
   return {
+    id: 1,
     tag: "bhq-fu-aaaa",
     text: "Also update the README.",
     from: "user",
@@ -1044,7 +1045,7 @@ describe("TaskPage — stopping, removing, giving up", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Deliver now" }));
     const first = await screen.findByRole("dialog");
-    expect(within(first).getByText(/This stops the session in the middle of what it is doing/)).toBeTruthy();
+    expect(within(first).getByText(/This stops the session and wakes it with the message that waits\. If it is in the middle of a turn, that turn is cut off/)).toBeTruthy();
     expect(asked("native_task_deliver_now")).toEqual([]);
     fireEvent.click(within(first).getByRole("button", { name: "Deliver now" }));
     expect(await screen.findByText("Deliver now: not done")).toBeTruthy();
@@ -1277,7 +1278,7 @@ describe("TaskPage — stopping, removing, giving up", () => {
   it("says that an earlier session left something unsettled, and offers no giving up for it", async () => {
     answers({
       native_task_detail: page(task({ run: run({ id: 2, attached: true }), unsettled: [unsettled("attach", "unknown", 1), unsettled("attach", "running", 2)] }), {
-        ops: [{ id: 5, kind: "attach", by: "user", state: "unknown", outcome: null, run: 1, started_at: "2026-11-11T20:00:00Z", finished_at: null }],
+        ops: [{ id: 5, kind: "attach", by: "user", state: "unknown", outcome: null, trigger: null, run: 1, started_at: "2026-11-11T20:00:00Z", finished_at: null }],
       }),
     });
     renderPage();
@@ -1286,6 +1287,27 @@ describe("TaskPage — stopping, removing, giving up", () => {
     expect(screen.queryByRole("button", { name: "It never ends? Give it up" })).toBeNull();
     // It is in the history, as it stands.
     expect(screen.getByText(/What was asked for this task \(1, the newest first\)/)).toBeTruthy();
+  });
+
+  // A delivery that bot-hq tried by itself is on record under the waiting message's sender. The
+  // history tells it as bot-hq's own try for that message, beside what it came to: never as that
+  // sender's asking.
+  it("tells a delivery that bot-hq tried by itself as its own try, with what it came to", async () => {
+    answers({
+      native_task_detail: page(task({ run: run({ id: 2 }) }), {
+        ops: [
+          { id: 7, kind: "deliver_now", by: "driver", state: "failed", outcome: "not_attempted: the session is not shown idle any more", trigger: "at_rest", run: 2, started_at: null, finished_at: null },
+          { id: 6, kind: "deliver_now", by: "user", state: "succeeded", outcome: "woke: session 2db186c2 was woken with fu-1", trigger: null, run: 2, started_at: null, finished_at: null },
+        ],
+      }),
+    });
+    renderPage();
+    const history = (await screen.findByText(/What was asked for this task \(2, the newest first\)/)).closest("details")!;
+    const rows = within(history).getAllByRole("listitem").map((row) => row.textContent ?? "");
+    expect(rows[0]).toMatch(/^delivery at rest, tried by bot-hq itself · for the Driver's message · failed · run 2/);
+    expect(rows[0]).toContain("not_attempted: the session is not shown idle any more");
+    expect(rows[0]).not.toMatch(/The Driver ·|deliver_now/);
+    expect(rows[1]).toMatch(/^deliver_now · You · succeeded · run 2/);
   });
 
   it("takes a hold off, and puts one on", async () => {

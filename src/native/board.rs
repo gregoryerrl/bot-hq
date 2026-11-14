@@ -120,6 +120,10 @@ pub struct Board {
 /// A message for a run's session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct MessageView {
+    /// Its place among the run's messages by when it was queued: a message
+    /// that was sent again stands in its old place in line, and has the
+    /// newest of these.
+    pub id: i64,
     pub tag: String,
     pub text: String,
     /// `user` or `driver`.
@@ -157,6 +161,11 @@ pub struct OpView {
     /// `queued`, `running`, `succeeded`, `failed` or `unknown`.
     pub state: String,
     pub outcome: Option<String>,
+    /// What set it going, when that was not its asker's asking: `at_rest`
+    /// for a delivery that bot-hq tried by itself for a message that waited
+    /// (the asker named beside it is then the message's sender). Whether
+    /// the try was made, and what it came to, is its state and outcome.
+    pub trigger: Option<String>,
     pub run: Option<i64>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -335,7 +344,7 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
     for row in sqlx::query(&format!("{RUNS} WHERE r.task_id = ? ORDER BY r.id DESC")).bind(task).fetch_all(&mut *read).await? {
         let run = run_of(&row)?;
         let messages = sqlx::query(
-            "SELECT tag, text, from_actor, state, claim_route, offers, created_at, claimed_at, accepted_at, in_place_of
+            "SELECT id, tag, text, from_actor, state, claim_route, offers, created_at, claimed_at, accepted_at, in_place_of
                FROM follow_ups WHERE run_id = ? ORDER BY COALESCE(in_place_of, id), id",
         )
         .bind(run.id)
@@ -344,6 +353,7 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
         .iter()
         .map(|row| {
             Ok(MessageView {
+                id: row.try_get("id")?,
                 tag: row.try_get("tag")?,
                 text: row.try_get("text")?,
                 from: row.try_get("from_actor")?,
@@ -366,7 +376,12 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
             .collect::<Result<Vec<_>>>()?;
         runs.push(RunDetail { run, messages, copies });
     }
-    let ops = sqlx::query("SELECT id, kind, requested_by, state, outcome, run_id, started_at, finished_at FROM ops WHERE task_id = ? ORDER BY id DESC LIMIT ?")
+    // What set an operation going is read from its payload when that is JSON which names it: a payload is whatever its writer wrote.
+    let ops = sqlx::query(
+        "SELECT id, kind, requested_by, state, outcome, run_id, started_at, finished_at,
+                CASE WHEN json_valid(payload) THEN json_extract(payload, '$.trigger') END AS trigger
+           FROM ops WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+    )
         .bind(task)
         .bind(OPS_SHOWN)
         .fetch_all(&mut *read)
@@ -379,6 +394,8 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
                 by: row.try_get("requested_by")?,
                 state: row.try_get("state")?,
                 outcome: row.try_get("outcome")?,
+                // Only a text names a trigger: a number or a list under that name is not one.
+                trigger: row.try_get::<Option<String>, _>("trigger").unwrap_or(None),
                 run: row.try_get("run_id")?,
                 started_at: row.try_get("started_at")?,
                 finished_at: row.try_get("finished_at")?,
@@ -548,6 +565,28 @@ mod tests {
 
     /// Only the newest operations of a task are passed on with it; one that
     /// is not settled stands with the task however old it is.
+    /// A message says in which order it was queued (a message that was
+    /// sent again stands in its old place in line, and is the newest all
+    /// the same), and an operation says what set it going when that was not
+    /// somebody's asking.
+    #[tokio::test]
+    async fn a_message_says_when_it_was_queued_and_an_operation_what_set_it_going() {
+        let db = world().await;
+        sqlx::query("INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, outcome, started_at, finished_at) VALUES (9, 1, 2, 'deliver_now', 'driver', '{\"trigger\":\"at_rest\",\"message\":\"fu-00000000000b\"}', 'failed', 'not_attempted: left alone', 's9', 'f9')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let read = detail(&db, 1).await.unwrap().unwrap();
+        let live = read.runs.iter().find(|run| run.run.id == 2).unwrap();
+        // In line: A, A again in A's place, B, C, D. By queueing: A, B, C, D, A again.
+        assert_eq!(live.messages.iter().map(|m| (m.id, m.tag.as_str())).collect::<Vec<_>>(), [(3, "fu-00000000000a"), (7, "fu-0000000000a2"), (4, "fu-00000000000b"), (5, "fu-00000000000c"), (6, "fu-00000000000d")]);
+        let triggers: Vec<(i64, Option<&str>)> = read.ops.iter().map(|op| (op.id, op.trigger.as_deref())).collect();
+        assert_eq!(triggers, [(9, Some("at_rest")), (3, None), (2, None), (1, None)]);
+        // A payload that is no JSON, or names no trigger, names none.
+        sqlx::query("UPDATE ops SET payload = 'not json' WHERE id = 9").execute(db.pool()).await.unwrap();
+        assert_eq!(detail(&db, 1).await.unwrap().unwrap().ops[0].trigger, None);
+    }
+
     #[tokio::test]
     async fn a_task_with_many_operations_shows_the_newest_and_all_that_is_not_settled() {
         let db = world().await;
@@ -569,7 +608,7 @@ mod tests {
         assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2"}));
         assert_eq!((&sent["tasks"][0]["run"]["on_their_way"], &sent["tasks"][0]["run"]["waits_because"], &sent["tasks"][1]["run"]), (&json!(1), &json!("held: the task is on hold"), &json!(null)));
         let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
-        assert_eq!(whole["runs"][0]["messages"][1], json!({"tag": "fu-0000000000a2", "text": "A", "from": "user", "state": "queued", "route": null, "offers": 0, "created_at": "m7", "claimed_at": null, "accepted_at": null, "sent_again": true}));
-        assert_eq!(whole["ops"][2], json!({"id": 1, "kind": "start", "by": "user", "state": "succeeded", "outcome": "started: ok", "run": 2, "started_at": "s1", "finished_at": "f1"}));
+        assert_eq!(whole["runs"][0]["messages"][1], json!({"id": 7, "tag": "fu-0000000000a2", "text": "A", "from": "user", "state": "queued", "route": null, "offers": 0, "created_at": "m7", "claimed_at": null, "accepted_at": null, "sent_again": true}));
+        assert_eq!(whole["ops"][2], json!({"id": 1, "kind": "start", "by": "user", "state": "succeeded", "outcome": "started: ok", "trigger": null, "run": 2, "started_at": "s1", "finished_at": "f1"}));
     }
 }

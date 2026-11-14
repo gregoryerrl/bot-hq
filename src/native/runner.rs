@@ -1284,10 +1284,8 @@ impl Runner {
         let Some(op) = at_rest else {
             return Ok(report);
         };
-        let (state, text) = match report.state {
-            State::Nothing => (State::Failed, format!("the session was stopped to be woken with its message, and then: {}", report.text)),
-            state => (state, report.text),
-        };
+        let state = if report.state == State::Nothing { State::Failed } else { report.state };
+        let text = format!("the session was at rest and was stopped to be woken with its message; then: {}", report.text);
         self.finish(op, Some(run.id), state, report.code, text).await
     }
 

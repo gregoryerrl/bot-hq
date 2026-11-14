@@ -35,6 +35,7 @@ import {
   describeViewClose,
   discardWord,
   fromWord,
+  opWords,
   marksFor,
   messageNotes,
   messageWords,
@@ -831,7 +832,7 @@ function History({ ops }: { ops: OpView[] }) {
       <ul className="mt-2 space-y-1">
         {ops.map((op) => (
           <li key={op.id} className="break-words font-code-sm text-code-sm text-on-surface-variant">
-            <span className="text-on-surface">{op.kind}</span> · {fromWord(op.by)} · {op.state}
+            <span className="text-on-surface">{opWords(op).what}</span> · {opWords(op).by} · {op.state}
             {op.run !== null && ` · run ${op.run}`}
             {op.started_at && (
               <>
