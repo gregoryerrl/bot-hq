@@ -145,7 +145,7 @@ use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
 use crate::native::registry::{self, Registry, Sight};
-use crate::native::rest::{Standing, Word};
+use crate::native::rest::{self, Standing, Word};
 
 /// Who asked for an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1183,81 +1183,112 @@ impl Runner {
         // A wake is an activation in the project, like a start: one at a
         // time, from this look at the list to the session's showing in it.
         let _activating = self.one_activation_in(&task.project).await;
-        // Exactly "no process", and nothing else, lets a session be woken;
-        // and not even that while the list may not have caught up with a
-        // start or a wake made a moment ago. Waking a session that is alive
-        // starts a copy of it.
-        let listed = self.listed().await;
-        let sight = registry::sight(listed.as_ref(), &session);
-        if sight.is_alive() {
-            self.caught_up(&run).await?;
-        }
-        // A session that is idle and was said to be at rest is stopped and
-        // woken with the message ([`Self::stop_at_rest`]). What stands for
-        // the run is read once, here; it is taken away, and asked about
-        // again, before anything is stopped.
-        let stands = if sight == Sight::Idle { self.follow_ups.rests().standing(run.id) } else { Standing::default() };
-        let resting = sight == Sight::Idle && stands.word == Some(Word::AtRest);
-        // What keeps a wake back keeps a delivery at rest back, and is asked
-        // before the session is stopped: one that was stopped for a message
-        // which then could not go would be left stopped for nothing.
-        let to_be_woken = sight == Sight::NoProcess || resting;
-        if to_be_woken && self.wake_unsettled(run.id).await? {
-            let text = "an earlier wake of this session was begun and is not settled: it may still be on its way. The message waits until the session is seen running, \
-                        until its record shows that wake's message, or until you give that wake up";
-            return Ok(Report::nothing("wake_unsettled", text));
-        }
-        if to_be_woken && self.attach_unsettled(run.id).await? {
-            let text = "an opening of this session in a terminal is not settled: its client may still wake the session. It is not woken a second time, which would start a copy. \
-                        The message waits until the session runs, or until you give that opening up";
-            return Ok(Report::nothing("operation_unsettled", text));
-        }
-        let going = if sight == Sight::NoProcess { self.going(&run).await? } else { Going::No };
-        match sight {
-            Sight::NoProcess if going == Going::Just => {
-                let text = "the session was started or woken a moment ago, and Claude Code's list may not show its process yet; the message waits";
-                return Ok(Report::nothing("just_set_going", text));
+        // What a session at rest was stopped for, once it was: whatever the
+        // pump comes to after that is that try's own outcome.
+        let mut at_rest: Option<i64> = None;
+        loop {
+            // Exactly "no process", and nothing else, lets a session be woken;
+            // and not even that while the list may not have caught up with a
+            // start or a wake made a moment ago. Waking a session that is alive
+            // starts a copy of it.
+            //
+            // The list is as old as the beginning of its reading: what it
+            // shows is said for the run's generation as it stood then.
+            let began = self.follow_ups.rests().generation(run.id);
+            let listed = self.listed().await;
+            let sight = registry::sight(listed.as_ref(), &session);
+            self.saw(run.id, began, &sight);
+            if sight.is_alive() {
+                self.caught_up(&run).await?;
             }
-            Sight::NoProcess if going == Going::SinceNobodyKnowsWhen => {
-                let text = "when the session was last started or woken could not be read from its run, so it is taken to be now: Claude Code's list may not show its process yet, and the message waits";
-                return Ok(Report::nothing("just_set_going", text));
+            // A session that is idle and was said to be at rest is stopped
+            // and woken with the message ([`Self::stop_at_rest`]): once in a
+            // pump. What stands for the run is read here; it is taken away,
+            // and asked about again, before anything is stopped.
+            let stands = if sight == Sight::Idle && at_rest.is_none() { self.follow_ups.rests().standing(run.id) } else { Standing::default() };
+            let resting = stands.word == Some(Word::AtRest);
+            // What keeps a wake back keeps a delivery at rest back, and is
+            // asked before the session is stopped: one that was stopped for a
+            // message which then could not go would be left stopped for
+            // nothing.
+            let to_be_woken = sight == Sight::NoProcess || resting;
+            let waits = if to_be_woken && self.wake_unsettled(run.id).await? {
+                let text = "an earlier wake of this session was begun and is not settled: it may still be on its way. The message waits until the session is seen running, \
+                            until its record shows that wake's message, or until you give that wake up";
+                Some(Report::nothing("wake_unsettled", text))
+            } else if to_be_woken && self.attach_unsettled(run.id).await? {
+                let text = "an opening of this session in a terminal is not settled: its client may still wake the session. It is not woken a second time, which would start a copy. \
+                            The message waits until the session runs, or until you give that opening up";
+                Some(Report::nothing("operation_unsettled", text))
+            } else {
+                let going = if sight == Sight::NoProcess { self.going(&run).await? } else { Going::No };
+                match &sight {
+                    Sight::NoProcess if going == Going::Just => {
+                        let text = "the session was started or woken a moment ago, and Claude Code's list may not show its process yet; the message waits";
+                        Some(Report::nothing("just_set_going", text))
+                    }
+                    Sight::NoProcess if going == Going::SinceNobodyKnowsWhen => {
+                        let text = "when the session was last started or woken could not be read from its run, so it is taken to be now: Claude Code's list may not show its process yet, and the message waits";
+                        Some(Report::nothing("just_set_going", text))
+                    }
+                    Sight::NoProcess => None,
+                    Sight::Idle if resting => None,
+                    Sight::Working | Sight::Idle | Sight::Waiting(_) => Some(Report::nothing("waits_for_the_turn_end", Self::waits_alive(&sight, stands.word))),
+                    Sight::Gone => Some(Report::nothing("session_gone", "Claude Code no longer lists the session")),
+                    Sight::Unknown => Some(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
+                }
+            };
+            if let Some(waits) = waits {
+                return self.came_to(at_rest, &run, waits).await;
             }
-            Sight::NoProcess => {}
-            Sight::Idle if resting => {}
-            Sight::Working | Sight::Idle | Sight::Waiting(_) => return Ok(Report::nothing("waits_for_the_turn_end", Self::waits_alive(&sight, stands.word))),
-            Sight::Gone => return Ok(Report::nothing("session_gone", "Claude Code no longer lists the session")),
-            Sight::Unknown => return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
-        }
-        let mut listed = listed;
-        // Asked before a session at rest is stopped, and once more by the
-        // wake itself, of the list as it is then.
-        if let (true, Some(listed)) = (resting, &listed) {
-            if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
-                let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
-                return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
+            if sight == Sight::NoProcess {
+                // By the list that showed it so, and by no other.
+                let woke = self.wake(task_id, &task, &run, &session, &project, listed.as_ref()).await?;
+                return self.came_to(at_rest, &run, woke).await;
             }
-        }
-        // The session at rest is stopped: from here on the wake is the same
-        // as for a session that had no process, by a list read anew, and
-        // whatever it comes to is the try's own outcome too.
-        let at_rest = if resting {
-            match self.stop_at_rest(task_id, &run, &session, stands.generation, listed.as_ref()).await? {
-                Ok(op) => Some(op),
+            // Idle, and said to be at rest. What a wake asks last is asked
+            // before the session is stopped too (the wake asks it again, of
+            // the list as it is then).
+            if let Some(listed) = &listed {
+                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
+                    let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+                    return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
+                }
+            }
+            match self.stop_at_rest(task_id, &run, &session, stands.generation).await? {
+                // Stopped. What is done now is decided anew, by a list read
+                // anew: only one that shows the session with no process
+                // lets it be woken.
+                Ok(op) => at_rest = Some(op),
                 Err(ended) => return Ok(ended),
             }
-        } else {
-            None
-        };
-        if let Some(op) = at_rest {
-            listed = self.listed().await;
-            let woke = self.wake(task_id, &task, &run, &session, &project, listed).await?;
-            let (state, text) = match woke.state {
-                State::Nothing => (State::Failed, format!("the session was stopped to be woken with its message, and then: {}", woke.text)),
-                state => (state, woke.text),
-            };
-            return self.finish(op, Some(run.id), state, woke.code, text).await;
         }
-        self.wake(task_id, &task, &run, &session, &project, listed).await
+    }
+
+    /// What a look at the list showed of a run's session, said for what is
+    /// kept of its rest ([`crate::native::rest`]). `began`: the run's
+    /// generation before the list was read.
+    fn saw(&self, run: i64, began: u64, sight: &Sight) {
+        let seen = match sight {
+            Sight::Idle => rest::Seen::Idle,
+            Sight::Working | Sight::Waiting(_) => rest::Seen::Active,
+            Sight::NoProcess | Sight::Gone | Sight::Unknown => return,
+        };
+        self.follow_ups.rests().observed(run, began, seen);
+    }
+
+    /// What a pump came to: as it is, or, when a session at rest was
+    /// stopped for it, as the outcome of that try. A try that woke nothing
+    /// is a failed one, and says that the session was stopped.
+    async fn came_to(&self, at_rest: Option<i64>, run: &Run, report: Report) -> Result<Report> {
+        let Some(op) = at_rest else {
+            return Ok(report);
+        };
+        let (state, text) = match report.state {
+            State::Nothing => (State::Failed, format!("the session was stopped to be woken with its message, and then: {}", report.text)),
+            state => (state, report.text),
+        };
+        self.finish(op, Some(run.id), state, report.code, text).await
     }
 
     /// Why a message for a session that is alive waits, in words.
@@ -1284,17 +1315,27 @@ impl Runner {
     ///
     /// The caller has asked everything a wake asks, holds the task and its
     /// project's activations, and read `seen` as the run's generation with
-    /// the word "at rest". Here that word is taken away first, so that
-    /// nobody else acts on it and nothing that began before can say it again
-    /// ([`crate::native::rest`]); the try is written down; and the run is
-    /// asked about once more, at the moment of the act: a turn end that
-    /// came in while the try was written down has moved the run on, and the
-    /// session is left alone.
+    /// the word "at rest". In this order, so that nothing is waited for
+    /// between the last asking and the stop:
+    ///
+    /// 1. the word is taken away, so that nobody else acts on it and
+    ///    nothing that began before can say it again
+    ///    ([`crate::native::rest`]);
+    /// 2. the try is written down;
+    /// 3. the list is read anew, and has to show the session idle, and the
+    ///    session to be the run's own beyond doubt: everything before this
+    ///    took its time, and the list the caller read is as old as that;
+    /// 4. the run is asked about once more and moved on, in one step
+    ///    ([`crate::native::rest::Rests::advance_if`]): a turn end that
+    ///    came in since the word was taken leaves the session alone;
+    /// 5. the stop.
+    ///
+    /// A try that is not made is on record as that (`not_attempted`).
     ///
     /// On record as a `deliver_now` of the waiting message's own sender (the
     /// kinds and the two actors are the schema's), told apart from one that
     /// was asked for by its payload: `{"trigger": "at_rest"}`.
-    async fn stop_at_rest(&self, task_id: i64, run: &Run, session: &str, seen: u64, listed: Option<&Registry>) -> Result<Result<i64, Report>> {
+    async fn stop_at_rest(&self, task_id: i64, run: &Run, session: &str, seen: u64) -> Result<Result<i64, Report>> {
         // Whose message it is: the one that would go first.
         let first = sqlx::query("SELECT tag, from_actor FROM follow_ups WHERE run_id = ? AND state = 'queued' ORDER BY COALESCE(in_place_of, id), id LIMIT 1").bind(run.id).fetch_optional(self.db.pool()).await?;
         let Some(first) = first else {
@@ -1307,30 +1348,40 @@ impl Runner {
         };
         let op = self.begin(task_id, Some(run.id), "deliver_now", &by, json!({"trigger": "at_rest", "message": tag})).await?;
         self.journaled().await;
-        if !self.follow_ups.rests().still(run.id, taken) {
-            let text = "a turn end of the session came in while this was being written down: what was known of its rest no longer holds. Nothing was stopped; the message waits";
+        let listed = self.listed().await;
+        let sight = registry::sight(listed.as_ref(), session);
+        if sight != Sight::Idle {
+            let text = format!("the session is not shown idle any more (what the list shows of it now: {}). Nothing was stopped; the message waits", sight.as_str());
             return Ok(Err(self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await?));
         }
-        Ok(match self.stop_for_a_delivery(op, run, session, listed).await? {
+        let short = match own_short(listed.as_ref(), run) {
+            Ok(short) => short,
+            Err((code, why)) => return Ok(Err(self.finish(op, Some(run.id), State::Failed, code, format!("{why}. Nothing was stopped; the message waits")).await?)),
+        };
+        // The last asking, and the run's moving on, in one step. Nothing is
+        // waited for between it and the stop.
+        if !self.follow_ups.rests().advance_if(run.id, taken) {
+            let text = "a turn end of the session came in while this was being prepared: what was known of its rest no longer holds. Nothing was stopped; the message waits";
+            return Ok(Err(self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await?));
+        }
+        Ok(match self.stop_and_see(op, run, session, &short).await? {
             None => Ok(op),
             Some(ended) => Err(ended),
         })
     }
 
-    /// Stop a session that is alive, for a delivery that is on record as
-    /// `op`: Deliver now's, and a delivery at rest's. `None`: the session
-    /// was told to stop and is seen to have no process. Otherwise what it
-    /// came to, written on `op`: the stop was not run; what became of it is
-    /// not known, and `op` owns that until it is settled; or the session
-    /// still shows a process.
-    async fn stop_for_a_delivery(&self, op: i64, run: &Run, session: &str, listed: Option<&Registry>) -> Result<Option<Report>> {
-        self.caught_up(run).await?;
-        let short = match own_short(listed, run) {
-            Ok(short) => short,
-            Err((code, why)) => return Ok(Some(self.finish(op, Some(run.id), State::Failed, code, why).await?)),
-        };
-        self.follow_ups.rests().moved(run.id);
-        let stopped = self.claude.stop(&short).await;
+    /// Tell a session that is alive to stop, for a delivery that is on
+    /// record as `op` (Deliver now's, and a delivery at rest's), and see it
+    /// stopped. `None`: it was told, and is seen to have no process.
+    /// Otherwise what it came to, written on `op`: the stop was not run;
+    /// what became of it is not known, and `op` owns that until it is
+    /// settled; or the session still shows a process.
+    ///
+    /// Whoever calls has said that the run moves on
+    /// ([`crate::native::rest`]), and waits for nothing between that and
+    /// this.
+    async fn stop_and_see(&self, op: i64, run: &Run, session: &str, short: &str) -> Result<Option<Report>> {
+        let stopped = self.claude.stop(short).await;
         match read_stop(&stopped) {
             Told::NotRun => {
                 let text = format!("the stop could not be run: {}. Nothing was sent to the session; the message goes at its next turn end", said(&stopped));
@@ -1339,7 +1390,7 @@ impl Runner {
             // Whatever the list shows of the session now: a stop that
             // is not known to have gone out may still arrive, and
             // would then stop the session this is about to wake.
-            Told::Unknown => return Ok(Some(self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", Self::stop_not_known(&short, &stopped)).await?)),
+            Told::Unknown => return Ok(Some(self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", Self::stop_not_known(short, &stopped)).await?)),
             Told::Done | Told::Refused => {}
         }
         if !self.shows_no_process(session).await {
@@ -1353,12 +1404,20 @@ impl Runner {
     /// it: the end of every pump that sends something. Asked last, by the
     /// list as it is now: the project's limit, the checkout, the run's
     /// settings file.
-    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: Option<Registry>) -> Result<Report> {
-        if let Some(listed) = &listed {
-            if let Some(not_now) = self.not_set_going(task, run, session, project, listed).await? {
-                let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
-                return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
-            }
+    ///
+    /// `listed` is the list that showed the session with no process: the
+    /// caller's reason to wake it. Without one nothing is asked, and nothing
+    /// is woken.
+    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: Option<&Registry>) -> Result<Report> {
+        let Some(listed) = listed else {
+            return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
+        };
+        if registry::sight(Some(listed), session) != Sight::NoProcess {
+            return Ok(Report::nothing("waits_for_the_turn_end", "the list does not show the session with no process; the message waits"));
+        }
+        if let Some(not_now) = self.not_set_going(task, run, session, project, listed).await? {
+            let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+            return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
         }
         // Claimed before anything leaves; the turn-end hook cannot take it now.
         let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
@@ -1374,7 +1433,7 @@ impl Runner {
         // entry could be read: a copy is one that was not there. (An entry
         // that names no session cannot be beside this: no session is woken
         // while the list holds one.)
-        let before: Vec<String> = listed.iter().flat_map(|listed| listed.rows.iter().filter_map(|row| row.session_id.clone()).chain(listed.garbled.iter().cloned())).collect();
+        let before: Vec<String> = listed.rows.iter().filter_map(|row| row.session_id.clone()).chain(listed.garbled.iter().cloned()).collect();
         self.follow_ups.rests().moved(run.id);
         let reply = self.claude.resume(&project.checkout_path, session, &block_reason(&claimed.follow_up)).await;
         self.settle_wake(op, task_id, run, &claimed, &reply, &before).await
@@ -1651,7 +1710,13 @@ impl Runner {
         match registry::sight(listed.as_ref(), &session) {
             Sight::NoProcess => {}
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                if let Some(ended) = self.stop_for_a_delivery(op, &run, &session, listed.as_ref()).await? {
+                self.caught_up(&run).await?;
+                let short = match own_short(listed.as_ref(), &run) {
+                    Ok(short) => short,
+                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
+                };
+                self.follow_ups.rests().moved(run.id);
+                if let Some(ended) = self.stop_and_see(op, &run, &session, &short).await? {
                     return Ok(ended);
                 }
             }
@@ -3677,18 +3742,44 @@ mod tests {
         /// had gone through.
         async fn told(&self, word: Word) -> i64 {
             let run = self.run().await;
-            let place = self.queue.rests().arrived(run);
+            let place = self.queue.rests().asking(run);
             assert!(self.queue.rests().publish(place, word));
             run
         }
+
+        /// How often the list has been read since the calls were last cleared.
+        fn list_reads(&self) -> usize {
+            self.fake.calls().iter().filter(|call| call.as_str() == "agents").count()
+        }
+
+        /// Wait until the list is being read for the `n`th time.
+        async fn reading_the_list(&self, n: usize) {
+            for _ in 0..500 {
+                if self.list_reads() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the list was read {} times, not {n}", self.list_reads());
+        }
+
+        /// Let the list be read `first` times, and hold every read after
+        /// those until the gate that is returned is given permits.
+        fn hold_the_list_after(&self, first: usize) -> Arc<tokio::sync::Semaphore> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(first));
+            *self.fake.list_gate.lock().unwrap() = Some(Arc::clone(&gate));
+            gate
+        }
     }
 
-    /// A task whose session is idle, and whose last turn end said that
-    /// nothing is in flight and nothing is scheduled.
+    /// A task whose session is idle, whose last turn end said that nothing
+    /// is in flight and nothing is scheduled, and which a look has shown
+    /// idle since.
     async fn at_rest() -> (World, i64) {
         let w = started().await;
         w.show(SESSIONS[0], Shown::Idle);
         let run = w.told(Word::AtRest).await;
+        w.queue.rests().observed(run, w.queue.rests().generation(run), rest::Seen::Idle);
         (w, run)
     }
 
@@ -3736,16 +3827,48 @@ mod tests {
             assert!(report.text.contains(why), "{told:?}: {}", report.text);
             assert_eq!((w.fake.commands(), w.ops().await.len()), (vec![], 1), "{told:?}");
         }
-        // Said to be at rest, and the list shows it working or waiting (another hook kept its turn going): it is left
-        // alone, and the word is not used up.
+    }
+
+    /// EYES-2 23273209. A session that was said to be at rest, was seen
+    /// idle, and is then seen working or waiting was given something bot-hq
+    /// does not know of: that turn need not end with a turn-end question (an
+    /// interruption, an error), and may have left work behind. The word is
+    /// gone when that is seen, and the session's coming back to idle does
+    /// not bring it back: nothing is stopped until a turn end says so anew.
+    #[tokio::test]
+    async fn a_session_seen_at_work_after_its_word_is_not_stopped_when_it_is_idle_again() {
         for how in [Shown::Working, Shown::Waiting] {
             let (w, run) = at_rest().await;
             w.show(SESSIONS[0], how);
             let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
             assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{how:?}: {report:?}");
-            assert_eq!(w.fake.commands(), [] as [String; 0], "{how:?}");
-            assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "{how:?}");
+            assert_eq!(w.queue.rests().standing(run).word, None, "{how:?}: the word outlived the activity that was seen");
+            // Idle again, with no turn end heard in between.
+            w.show(SESSIONS[0], Shown::Idle);
+            let report = w.runner.pump(w.task).await.unwrap();
+            assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{how:?}: {report:?}");
+            assert!(report.text.contains("nothing is known"), "{how:?}: {}", report.text);
+            assert_eq!((w.fake.commands(), w.ops().await.len()), (vec![], 1), "{how:?}: a session was stopped on a word from before it was seen at work");
+            // A turn end that says so anew lets the message go.
+            w.told(Word::AtRest).await;
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "{how:?}");
         }
+    }
+
+    /// The exception: a session that is still shown working right after its
+    /// word, and was not seen idle since, is ending that same turn. A look
+    /// that falls there does not lose the message.
+    #[tokio::test]
+    async fn a_session_still_ending_its_turn_keeps_its_word() {
+        let w = started().await;
+        let run = w.told(Word::AtRest).await;
+        w.show(SESSIONS[0], Shown::Working);
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "the turn's last moments took the word away");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session that is shown working was stopped");
+        w.show(SESSIONS[0], Shown::Idle);
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
     }
 
     #[tokio::test]
@@ -3872,7 +3995,7 @@ mod tests {
             assert_eq!(w.ops().await[1..], ["deliver_now user running "]);
             assert_eq!(w.fake.commands(), [] as [String; 0]);
             // The session's next turn end comes in: it went on by itself, and has more to come, or does not say.
-            let place = w.queue.rests().arrived(run);
+            let place = w.queue.rests().asking(run);
             assert!(w.queue.rests().publish(place, newer));
             go_on.add_permits(1);
             let (_, report) = sending.await.unwrap();
@@ -3881,6 +4004,105 @@ mod tests {
             assert_eq!(w.ops().await[1..], ["deliver_now user failed not_attempted"], "{newer:?}");
             assert_eq!(w.states().await, ["queued 0"], "{newer:?}");
             assert_eq!(w.queue.rests().standing(run).word, Some(newer), "{newer:?}: what the newer turn end said was lost");
+        }
+    }
+
+    /// EYES-2 a49e5d31. The last asking is after everything that is
+    /// waited for: here the list's own reading before the stop, during
+    /// which a turn end comes in. The session is left alone.
+    #[tokio::test]
+    async fn a_turn_end_that_comes_in_while_the_list_is_read_for_the_stop_leaves_the_session_alone() {
+        let (w, run) = at_rest().await;
+        // The pump's own read goes through; the read before the stop is held.
+        let gate = w.hold_the_list_after(1);
+        let sending = tokio::spawn({
+            let (runner, task) = (Arc::clone(&w.runner), w.task);
+            async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+        });
+        w.reading_the_list(2).await;
+        assert_eq!(w.ops().await[1..], ["deliver_now user running "], "the list was read for the stop before the try was written down");
+        let place = w.queue.rests().asking(run);
+        assert!(w.queue.rests().publish(place, Word::OwnWork));
+        gate.add_permits(10);
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_attempted"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session was stopped on a word that a newer turn end had taken away");
+        assert_eq!(w.states().await, ["queued 0"]);
+        assert_eq!(w.queue.rests().standing(run).word, Some(Word::OwnWork), "what the newer turn end said was lost");
+    }
+
+    /// EYES-2 a49e5d31. The list the pump read is as old as everything that
+    /// was done since: what the session is shown as right before the stop
+    /// decides. Not idle any more, or not the run's own beyond doubt: it is
+    /// left alone, and the try says so.
+    #[tokio::test]
+    async fn a_session_that_is_not_idle_any_more_when_the_stop_would_be_made_is_left_alone() {
+        for how in [Shown::Working, Shown::Waiting, Shown::NoProcess, Shown::Absent] {
+            let (w, _) = at_rest().await;
+            let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+            *w.runner.after_the_journal.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
+            let sending = tokio::spawn({
+                let (runner, task) = (Arc::clone(&w.runner), w.task);
+                async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+            });
+            reached.acquire().await.unwrap().forget();
+            w.show(SESSIONS[0], how);
+            go_on.add_permits(1);
+            let (_, report) = sending.await.unwrap();
+            assert_eq!(word(&report), (State::Failed, "not_attempted"), "{how:?}: {report:?}");
+            assert_eq!(w.fake.commands(), [] as [String; 0], "{how:?}: a session that was not idle any more was stopped");
+            assert_eq!(w.ops().await[1..], ["deliver_now user failed not_attempted"], "{how:?}");
+            assert_eq!(w.states().await, ["queued 0"], "{how:?}");
+        }
+        // A list that cannot be read is no list that shows the session idle.
+        let (w, _) = at_rest().await;
+        let gate = w.hold_the_list_after(1);
+        let sending = tokio::spawn({
+            let (runner, task) = (Arc::clone(&w.runner), w.task);
+            async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+        });
+        w.reading_the_list(2).await;
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        gate.add_permits(10);
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_attempted"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+    }
+
+    /// EYES-2 d2fb8d51. After the stop, what is done is decided anew by a
+    /// list read anew: only one that shows the session with no process lets
+    /// it be woken. A list that cannot be read, or shows the session alive
+    /// again or gone, wakes nothing and takes no message; the try says what
+    /// it came to.
+    #[tokio::test]
+    async fn after_the_stop_only_a_list_that_shows_no_process_lets_the_session_be_woken() {
+        for (then, code) in [
+            (None, "registry_unreadable"),
+            (Some(Shown::Working), "waits_for_the_turn_end"),
+            (Some(Shown::Idle), "waits_for_the_turn_end"),
+            (Some(Shown::Waiting), "waits_for_the_turn_end"),
+            (Some(Shown::Absent), "session_gone"),
+        ] {
+            let (w, _) = at_rest().await;
+            // Read by the pump, read before the stop, read to see the session stopped: then held.
+            let gate = w.hold_the_list_after(3);
+            let sending = tokio::spawn({
+                let (runner, task) = (Arc::clone(&w.runner), w.task);
+                async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+            });
+            w.reading_the_list(4).await;
+            assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "{then:?}");
+            match then {
+                None => w.fake.unreadable.store(true, Ordering::SeqCst),
+                Some(how) => w.show(SESSIONS[0], how),
+            }
+            gate.add_permits(100);
+            let (_, report) = sending.await.unwrap();
+            assert_eq!(word(&report), (State::Failed, code), "{then:?}: {report:?}");
+            assert!(report.text.contains("was stopped"), "{then:?}: {}", report.text);
+            assert_eq!(w.fake.commands().len(), 1, "{then:?}: a session was woken by a list that did not show it with no process");
+            assert_eq!(w.states().await, ["queued 0"], "{then:?}: a message was taken for a wake that was not made");
+            assert_eq!(w.ops().await[1..], [format!("deliver_now user failed {code}")], "{then:?}");
         }
     }
 

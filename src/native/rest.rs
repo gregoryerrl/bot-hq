@@ -15,14 +15,42 @@
 //! other hooks run beside bot-hq's, and one of them can keep the turn going.
 //!
 //! **Whether it still holds** is a generation of the run. Everything that
-//! happens to the run's session, as far as bot-hq knows of it, moves the
-//! generation before its effect: a turn-end question of the run's own
-//! session when it comes in (whatever it says), a start, a wake, the opening
-//! of a view, a stop. A question's word is kept only if the generation is
-//! still the one the question came in under ([`Rests::publish`]), so an
-//! exchange that was held open across something newer says nothing.
+//! is known to happen to the run's session moves the generation:
+//!
+//! - **A turn-end question that names the run, as it comes in**
+//!   ([`Rests::asking`]): before anything is waited for, and before it is
+//!   known whose question it is. Its place is the order it came in. A
+//!   question that turns out not to be the run's own says nothing, and has
+//!   taken the earlier word away all the same: that errs to the side of
+//!   leaving a session alone.
+//! - **Whatever bot-hq does to the session** ([`Rests::moved`]), before the
+//!   effect: a start, a wake, the opening of a view, a stop, a removal.
+//! - **A question's word, when it is kept** ([`Rests::publish`]): only if
+//!   the generation is still the one the question came in under, so an
+//!   exchange that was held open across something newer says nothing.
+//! - **Activity that a look at Claude Code's list shows**
+//!   ([`Rests::observed`]): a session that is seen working or waiting after
+//!   it was said to be at rest has been given something bot-hq does not
+//!   know of, and that turn need not end with a turn-end question (an
+//!   interruption, an error). A look is older than whatever happened while
+//!   the list was being read, so it carries the generation it began under,
+//!   and changes nothing when that has moved.
+//!
+//! One exception, with a limit: a session that is still shown working
+//! right after its word was said, and has not been seen idle since, is
+//! taken to be ending that same turn (other hooks, the turn's last
+//! moments) for [`TAIL`]. Without it, a look that fell between bot-hq's
+//! answer and the session's coming to rest would take the word away for
+//! good, and the message would wait as before.
+//!
 //! Whoever acts on the word takes it away first ([`Rests::consume`]), and
-//! asks once more right before the act ([`Rests::still`]).
+//! asks once more at the moment of the act, in the same step that moves
+//! the run on ([`Rests::advance_if`]).
+//!
+//! **What this does not see:** a turn that begins and ends between two
+//! looks without a turn-end question; a turn that begins in the instant
+//! before a stop; and, within [`TAIL`] of a turn end, a turn that another
+//! hook kept going and that then ended without a question.
 //!
 //! In memory only: after a restart of the app nothing is known of any
 //! session's rest until its next turn end. One small entry per run that was
@@ -30,6 +58,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// For how long after its word a session that is still shown working, and
+/// was not seen idle since, is taken to be ending the turn the word is of.
+pub const TAIL: Duration = Duration::from_secs(10);
 
 /// What a turn's end said of what is still to come for the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +99,18 @@ impl Word {
     }
 }
 
-/// A turn-end question's place among what happened to its run.
+/// What a look at Claude Code's list showed of a session, as far as its
+/// rest is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Alive, and neither working nor waiting for an answer.
+    Idle,
+    /// Working, or waiting for an answer.
+    Active,
+}
+
+/// A turn-end question's place among what happened to its run: the order
+/// it came in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     run: i64,
@@ -72,100 +118,171 @@ pub struct Token {
 }
 
 /// What stands for a run now: its generation, and the last word that was
-/// kept under it. No word: nothing was said since the last thing that
-/// happened to the run.
+/// kept and not taken away since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Standing {
     pub generation: u64,
     pub word: Option<Word>,
+    /// The generation the word was kept at: with the word, what a look
+    /// compares with the look before it.
+    said: u64,
 }
 
 impl Standing {
-    /// For whoever compares one look with the next: differs whenever the
-    /// generation or the word does.
+    /// For whoever compares one look with the next: the word, and which
+    /// keeping of it this is. It changes when a word comes, goes, or is
+    /// said anew, and not with anything else.
     pub fn mark(&self) -> String {
-        format!("{}:{}", self.generation, self.word.map_or("-", Word::as_str))
+        match self.word {
+            Some(word) => format!("{}@{}", word.as_str(), self.said),
+            None => "-".into(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    generation: u64,
+    word: Option<Word>,
+    said: u64,
+    said_at: Option<Instant>,
+    /// Whether a look has shown the session idle since the word was kept.
+    seen_idle: bool,
+}
+
+impl State {
+    fn move_on(&mut self) {
+        self.generation += 1;
+        self.word = None;
+        self.said_at = None;
+        self.seen_idle = false;
     }
 }
 
 /// The words of all runs. Clones share them.
 #[derive(Debug, Clone, Default)]
 pub struct Rests {
-    runs: Arc<Mutex<HashMap<i64, Standing>>>,
+    runs: Arc<Mutex<HashMap<i64, State>>>,
 }
 
 impl Rests {
-    fn with<T>(&self, run: i64, change: impl FnOnce(&mut Standing) -> T) -> T {
+    fn with<T>(&self, run: i64, change: impl FnOnce(&mut State) -> T) -> T {
         let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         change(runs.entry(run).or_default())
     }
 
-    /// A turn-end question of the run's own session has come in. Whatever
-    /// was said of the run before is gone, whatever this question says: the
-    /// session has done something since.
-    pub fn arrived(&self, run: i64) -> Token {
-        self.with(run, |standing| {
-            standing.generation += 1;
-            standing.word = None;
-            Token { run, generation: standing.generation }
+    /// A turn-end question that names the run has come in: said at once,
+    /// before anything is waited for and before it is known whose question
+    /// it is. Whatever was said of the run before is gone. The place it
+    /// gives is the order the question came in: nothing that is found out
+    /// about the question later moves it past what happened meanwhile.
+    pub fn asking(&self, run: i64) -> Token {
+        self.with(run, |state| {
+            state.move_on();
+            Token { run, generation: state.generation }
         })
     }
 
-    /// The question's exchange is over: its answer was written, and nothing
-    /// was handed to the session with it. Its word is kept only if nothing
-    /// has happened to the run since the question came in. Says whether it
-    /// was kept.
+    /// The question's exchange is over: it was the run's own, its answer
+    /// was written, and nothing was handed to the session with it. Its word
+    /// is kept only if nothing has happened to the run since the question
+    /// came in. Says whether it was kept.
     pub fn publish(&self, token: Token, word: Word) -> bool {
-        self.with(token.run, |standing| {
-            let stands = standing.generation == token.generation;
-            if stands {
-                standing.word = Some(word);
+        self.with(token.run, |state| {
+            if state.generation != token.generation {
+                return false;
             }
-            stands
+            // Kept under a generation of its own: a look that began before
+            // this is older than the word, and changes nothing of it.
+            state.generation += 1;
+            (state.word, state.said, state.said_at, state.seen_idle) = (Some(word), state.generation, Some(Instant::now()), false);
+            true
         })
     }
 
-    /// Something happens to the run's session now, by bot-hq's own doing or
-    /// to its knowledge: said BEFORE the effect. What was said before no
-    /// longer holds, and no exchange that began before this can say it
-    /// again.
+    /// Something happens to the run's session now, by bot-hq's own doing:
+    /// said BEFORE the effect. What was said before no longer holds, and no
+    /// exchange that began before this can say it again.
     pub fn moved(&self, run: i64) {
-        self.with(run, |standing| {
-            standing.generation += 1;
-            standing.word = None;
-        });
+        self.with(run, State::move_on);
+    }
+
+    /// The run's generation: read before Claude Code's list is, by whoever
+    /// will say what the list showed ([`Self::observed`]).
+    pub fn generation(&self, run: i64) -> u64 {
+        self.with(run, |state| state.generation)
     }
 
     /// What stands for the run.
     pub fn standing(&self, run: i64) -> Standing {
-        self.with(run, |standing| *standing)
+        self.with(run, |state| Standing { generation: state.generation, word: state.word, said: state.said })
+    }
+
+    /// A look at Claude Code's list, begun when the run's generation was
+    /// `began`, showed this of the run's session. A look that is older than
+    /// something that happened meanwhile changes nothing.
+    ///
+    /// Seen idle: the word, if one stands, is that of a turn that has
+    /// ended. Seen working or waiting: the session was given something
+    /// since its word, and the word is gone; unless it was not seen idle
+    /// since the word and the word is younger than [`TAIL`], when it is
+    /// taken to be ending that turn still.
+    pub fn observed(&self, run: i64, began: u64, seen: Seen) {
+        self.with(run, |state| {
+            if state.generation != began || state.word.is_none() {
+                return;
+            }
+            match seen {
+                Seen::Idle => state.seen_idle = true,
+                Seen::Active => {
+                    let ending = !state.seen_idle && state.said_at.is_some_and(|at| at.elapsed() < TAIL);
+                    if !ending {
+                        state.move_on();
+                    }
+                }
+            }
+        });
     }
 
     /// Take the word "at rest" away, to act on it once: only if `seen` is
     /// still the run's generation and its word is still that. Gives the
-    /// generation after the taking, for [`Self::still`]. A second taker
-    /// finds nothing.
+    /// generation after the taking, for [`Self::advance_if`]. A second
+    /// taker finds nothing.
     pub fn consume(&self, run: i64, seen: u64) -> Option<u64> {
-        self.with(run, |standing| {
-            if standing.generation != seen || standing.word != Some(Word::AtRest) {
+        self.with(run, |state| {
+            if state.generation != seen || state.word != Some(Word::AtRest) {
                 return None;
             }
-            standing.generation += 1;
-            standing.word = None;
-            Some(standing.generation)
+            state.move_on();
+            Some(state.generation)
         })
     }
 
-    /// Whether nothing has happened to the run since `generation` was read:
-    /// asked right before acting on a word that was consumed.
-    pub fn still(&self, run: i64, generation: u64) -> bool {
-        self.with(run, |standing| standing.generation == generation)
+    /// The last asking before an act on a word that was consumed, and the
+    /// act's own moving on of the run, in one step: true only if nothing
+    /// has happened to the run since `generation` was read. Nothing may be
+    /// waited for between this and the act.
+    pub fn advance_if(&self, run: i64, generation: u64) -> bool {
+        self.with(run, |state| {
+            let stands = state.generation == generation;
+            if stands {
+                state.move_on();
+            }
+            stands
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word kept for `run` by a question that came in just now.
+    fn said(rests: &Rests, run: i64, word: Word) -> Standing {
+        let place = rests.asking(run);
+        assert!(rests.publish(place, word));
+        rests.standing(run)
+    }
 
     #[test]
     fn a_word_is_at_rest_only_when_both_lists_were_given_and_empty() {
@@ -184,33 +301,46 @@ mod tests {
     fn a_word_stands_only_for_the_question_it_came_with() {
         let rests = Rests::default();
         assert_eq!(rests.standing(7), Standing::default());
-        let first = rests.arrived(7);
+        let first = rests.asking(7);
         assert_eq!(rests.standing(7).word, None, "a question that has only come in says nothing yet");
         assert!(rests.publish(first, Word::AtRest));
         assert_eq!(rests.standing(7).word, Some(Word::AtRest));
 
-        // A newer question takes the earlier word away as it comes in, whatever it will say.
-        let second = rests.arrived(7);
+        // A newer question takes the earlier word away as it comes in, whatever it will say, or whoever asked it.
+        let second = rests.asking(7);
         assert_eq!(rests.standing(7).word, None);
         // The earlier exchange, ending late, says nothing any more.
         assert!(!rests.publish(first, Word::AtRest));
         assert_eq!(rests.standing(7).word, None);
         assert!(rests.publish(second, Word::OwnWork));
         assert_eq!(rests.standing(7).word, Some(Word::OwnWork));
+        // A word is kept once.
+        assert!(!rests.publish(second, Word::AtRest));
+        assert_eq!(rests.standing(7).word, Some(Word::OwnWork));
         // Another run's word is its own.
         assert_eq!(rests.standing(8), Standing::default());
     }
 
+    /// EYES-2 4a2325d7: a question's place is the order it came in, and it
+    /// is taken before anything is found out about the question. What
+    /// happens while that is found out is after it.
     #[test]
-    fn what_happens_to_a_session_takes_its_word_away_for_good() {
+    fn what_happens_after_a_question_came_in_is_after_it_however_late_it_is_heard_through() {
+        // A wake, a view: said before the effect, while the question is still being looked at.
         let rests = Rests::default();
-        let held = rests.arrived(7);
-        // A wake, a view: said before the effect, while the question's exchange is still open.
+        let held = rests.asking(7);
         rests.moved(7);
         assert!(!rests.publish(held, Word::AtRest), "an exchange that began before it said the session is at rest after it");
         assert_eq!(rests.standing(7).word, None);
 
-        let later = rests.arrived(7);
+        // A newer question that is heard through first: the older one says nothing, and takes nothing away.
+        let (older, newer) = (rests.asking(7), rests.asking(7));
+        assert!(rests.publish(newer, Word::OwnWork));
+        assert!(!rests.publish(older, Word::AtRest));
+        assert_eq!(rests.standing(7).word, Some(Word::OwnWork));
+
+        // Whatever is done to the session afterwards takes the word away for good.
+        let later = rests.asking(7);
         assert!(rests.publish(later, Word::AtRest));
         rests.moved(7);
         assert_eq!(rests.standing(7).word, None);
@@ -218,43 +348,126 @@ mod tests {
     }
 
     #[test]
-    fn the_word_is_taken_once_and_asked_again_before_the_act() {
+    fn the_word_is_taken_once_and_asked_about_again_in_the_step_that_acts() {
         let rests = Rests::default();
-        let token = rests.arrived(7);
-        rests.publish(token, Word::AtRest);
-        let seen = rests.standing(7).generation;
+        let seen = said(&rests, 7, Word::AtRest).generation;
         // Not with a generation that is no longer the run's.
         assert_eq!(rests.consume(7, seen + 1), None);
-        assert_eq!(rests.consume(7, seen.wrapping_sub(1)), None);
+        assert_eq!(rests.consume(7, seen - 1), None);
         let taken = rests.consume(7, seen).expect("the word stood");
         assert_eq!(rests.standing(7).word, None);
         assert_eq!(rests.consume(7, seen), None, "taken twice");
         assert_eq!(rests.consume(7, taken), None, "nothing stands after the taking");
-        assert!(rests.still(7, taken));
-        // A question that comes in between the taking and the act: no longer.
-        rests.arrived(7);
-        assert!(!rests.still(7, taken));
+        // The act: asked about and moved on in one step, once.
+        assert!(rests.advance_if(7, taken));
+        assert!(!rests.advance_if(7, taken), "the same asking served two acts");
+
+        // A question that comes in between the taking and the act: the act is not made.
+        let taken = rests.consume(7, said(&rests, 7, Word::AtRest).generation).unwrap();
+        rests.asking(7);
+        assert!(!rests.advance_if(7, taken));
 
         // Only "at rest" can be taken.
         for word in [Word::OwnWork, Word::NotKnown] {
-            let token = rests.arrived(9);
-            rests.publish(token, word);
-            assert_eq!(rests.consume(9, rests.standing(9).generation), None, "{word:?}");
-            assert_eq!(rests.standing(9).word, Some(word), "a refused taking changed what stands");
+            let stands = said(&rests, 9, word);
+            assert_eq!(rests.consume(9, stands.generation), None, "{word:?}");
+            assert_eq!(rests.standing(9), stands, "a refused taking changed what stands");
         }
     }
 
-    #[test]
-    fn a_mark_differs_whenever_the_generation_or_the_word_does() {
+    /// EYES-2 23273209: a session that is seen working or waiting after it
+    /// was said to be at rest, and seen idle, was given something bot-hq
+    /// does not know of. Its word is gone, and coming back to idle does not
+    /// bring it back.
+    #[tokio::test(start_paused = true)]
+    async fn activity_that_a_look_shows_takes_the_word_away() {
         let rests = Rests::default();
-        let mut marks = vec![rests.standing(7).mark()];
-        let token = rests.arrived(7);
-        marks.push(rests.standing(7).mark());
-        rests.publish(token, Word::AtRest);
-        marks.push(rests.standing(7).mark());
+        let stands = said(&rests, 7, Word::AtRest);
+        rests.observed(7, stands.generation, Seen::Idle);
+        assert_eq!(rests.standing(7), stands, "seeing a session idle changed what stands");
+        rests.observed(7, stands.generation, Seen::Active);
+        assert_eq!(rests.standing(7).word, None);
+        let after = rests.standing(7).generation;
+        assert!(after > stands.generation, "the run was not moved on: an older exchange could say the word again");
+        rests.observed(7, after, Seen::Idle);
+        assert_eq!(rests.standing(7).word, None, "coming back to idle brought the word back");
+
+        // Any word goes that way, not only "at rest".
+        let stands = said(&rests, 8, Word::OwnWork);
+        rests.observed(8, stands.generation, Seen::Idle);
+        rests.observed(8, stands.generation, Seen::Active);
+        assert_eq!(rests.standing(8).word, None);
+        // With no word, a look changes nothing: a session at work is not moved on at every look.
+        let before = rests.standing(8);
+        rests.observed(8, before.generation, Seen::Active);
+        rests.observed(8, before.generation, Seen::Idle);
+        assert_eq!(rests.standing(8), before);
+    }
+
+    /// A look is as old as its beginning: one that began before a question
+    /// came in, or before its word was kept, changes nothing of that word.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_is_older_than_the_word_changes_nothing_of_it() {
+        let rests = Rests::default();
+        let earlier = said(&rests, 7, Word::AtRest);
+        rests.observed(7, earlier.generation, Seen::Idle);
+        // The list is being read (it showed the session at work, in its turn); meanwhile that turn ends, and its word is kept.
+        let began = rests.generation(7);
+        let stands = said(&rests, 7, Word::AtRest);
+        rests.observed(7, began, Seen::Active);
+        assert_eq!(rests.standing(7), stands, "a look that began before the word took it away");
+        // The same for a look that began while the question was being answered.
+        let place = rests.asking(7);
+        let began = rests.generation(7);
+        assert!(rests.publish(place, Word::AtRest));
+        let stands = rests.standing(7);
+        rests.observed(7, began, Seen::Active);
+        assert_eq!(rests.standing(7), stands);
+        // And a look during the answering does not keep the word from being kept: there is none yet to take away.
+        let place = rests.asking(7);
+        rests.observed(7, rests.generation(7), Seen::Active);
+        assert!(rests.publish(place, Word::AtRest), "a session seen at work in its own turn-end hook lost its word");
+    }
+
+    /// The exception and its limit: right after its word a session may
+    /// still be shown working, ending that same turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_still_shown_working_right_after_its_word_is_ending_that_turn_for_a_while_only() {
+        let rests = Rests::default();
+        let stands = said(&rests, 7, Word::AtRest);
+        tokio::time::advance(TAIL - Duration::from_millis(1)).await;
+        rests.observed(7, stands.generation, Seen::Active);
+        assert_eq!(rests.standing(7), stands, "the turn's last moments took the word away");
+        // Seen idle once, it is at rest: working after that is something new, also within the time.
+        rests.observed(7, stands.generation, Seen::Idle);
+        rests.observed(7, stands.generation, Seen::Active);
+        assert_eq!(rests.standing(7).word, None);
+
+        // Never seen idle, and still working when the time is up: that is no turn's last moment.
+        let stands = said(&rests, 7, Word::AtRest);
+        tokio::time::advance(TAIL).await;
+        rests.observed(7, stands.generation, Seen::Active);
+        assert_eq!(rests.standing(7).word, None);
+    }
+
+    #[test]
+    fn a_mark_changes_when_a_word_comes_goes_or_is_said_anew_and_with_nothing_else() {
+        let rests = Rests::default();
+        let none = rests.standing(7).mark();
+        let first = said(&rests, 7, Word::AtRest);
+        assert_ne!(first.mark(), none);
+        // The same word, kept anew by a later turn end: another mark.
+        let second = said(&rests, 7, Word::AtRest);
+        assert_ne!(second.mark(), first.mark());
+        assert_ne!(said(&rests, 7, Word::OwnWork).mark(), said(&rests, 7, Word::NotKnown).mark());
+        // Gone: the mark of no word, whatever moved the run on, and however often.
         rests.moved(7);
-        marks.push(rests.standing(7).mark());
-        let unique: std::collections::HashSet<&String> = marks.iter().collect();
-        assert_eq!(unique.len(), marks.len(), "{marks:?}");
+        assert_eq!(rests.standing(7).mark(), none);
+        rests.asking(7);
+        rests.moved(7);
+        assert_eq!(rests.standing(7).mark(), none);
+        // What a look shows of a session with no word changes no mark.
+        rests.observed(7, rests.generation(7), Seen::Active);
+        assert_eq!(rests.standing(7).mark(), none);
     }
 }

@@ -254,6 +254,10 @@ pub struct FollowUps {
     /// says so on the first and waits at the second before it answers.
     #[cfg(test)]
     after_a_look: Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>>,
+    /// For the tests: when set, a turn-end question says so on the first
+    /// and waits at the second before it is looked up whose question it is.
+    #[cfg(test)]
+    before_the_lookup: Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>>,
 }
 
 impl FollowUps {
@@ -265,6 +269,8 @@ impl FollowUps {
             rests: Rests::default(),
             #[cfg(test)]
             after_a_look: Arc::default(),
+            #[cfg(test)]
+            before_the_lookup: Arc::default(),
         }
     }
 
@@ -281,6 +287,20 @@ impl FollowUps {
 
     #[cfg(not(test))]
     async fn looked(&self) {}
+
+    /// A turn-end question is about to be looked up: held here when the
+    /// test says so.
+    #[cfg(test)]
+    async fn looking_up(&self) {
+        let gate = self.before_the_lookup.lock().unwrap().clone();
+        if let Some((reached, go_on)) = gate {
+            reached.add_permits(1);
+            go_on.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn looking_up(&self) {}
 
     /// Hear of each message that is queued, by its run. A wake-up and no
     /// more: what waits is read from the database by whoever claims it.
@@ -614,17 +634,22 @@ impl FollowUps {
     }
 
     /// [`Self::at_turn_end`], with the question's place among what happened
-    /// to its run: given for a question of the run's own session, and
-    /// taken as soon as that is known, before anything is looked for. The
-    /// session has done something, so whatever was said of its rest before
-    /// is gone ([`Rests::arrived`]); what this question says of it is for
-    /// whoever sees its exchange through ([`Rests::publish`]). A question
-    /// that is refused has no place and changes nothing.
+    /// to its run. The place is the order the question came in: it is taken
+    /// first of all, before anything is waited for and before it is known
+    /// whose question it is, so that nothing found out later can move the
+    /// question past what happened meanwhile ([`Rests::asking`]). Whatever
+    /// was said of the run's rest before is gone with it. The place is
+    /// given back only for a question of the run's own session; what that
+    /// question says of the session's rest is for whoever sees its exchange
+    /// through ([`Rests::publish`]). A question that is refused says
+    /// nothing.
     pub async fn heard(&self, asked: &TurnEnd) -> Result<(AtTurnEnd, Option<Token>)> {
+        let place = self.rests.asking(asked.run);
         if asked.v != PROTOCOL {
             tracing::warn!(run = asked.run, v = asked.v, "a turn-end hook speaks another version; it is told nothing");
             return Ok((AtTurnEnd::NotTheRuns, None));
         }
+        self.looking_up().await;
         let own: Option<Option<String>> =
             sqlx::query_scalar("SELECT claude_session_id FROM runs WHERE id = ?").bind(asked.run).fetch_optional(self.db.pool()).await?;
         if own.flatten().as_deref() != Some(asked.session_id.as_str()) {
@@ -633,7 +658,6 @@ impl FollowUps {
             tracing::warn!(run = asked.run, "a turn-end hook asked from a session that is not the run's own");
             return Ok((AtTurnEnd::NotTheRuns, None));
         }
-        let token = self.rests.arrived(asked.run);
         if let Some(path) = &asked.transcript_path {
             sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = ?").bind(path).bind(asked.run).execute(self.db.pool()).await?;
         }
@@ -645,7 +669,7 @@ impl FollowUps {
                 AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await? }
             }
         };
-        Ok((found, Some(token)))
+        Ok((found, Some(place)))
     }
 }
 
@@ -1776,7 +1800,7 @@ mod tests {
                 let mut caller = Caller::asking(server.path(), &naming(run, in_flight, scheduled)).await;
                 assert_eq!(caller.hear().await, NOTHING);
                 assert_eq!(word_of(&f, run, Some(word)).await, Some(word), "{in_flight:?} {scheduled:?}");
-                assert_eq!(f.rests().standing(run).generation, before + 1, "one question is one step");
+                assert!(f.rests().standing(run).generation > before, "a question did not move its run on");
             }
         }
 
@@ -1801,24 +1825,60 @@ mod tests {
         }
 
         /// A question that is refused (another version of the words, a
-        /// session that is not the run's own) has no place among what
-        /// happened to the run: it takes no word away and says none.
+        /// session that is not the run's own) says nothing of the run's
+        /// rest, whatever it names. It has named the run, though: what was
+        /// said before it does not stand any more, which leaves a session
+        /// alone and never the reverse.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_refused_question_neither_takes_a_word_away_nor_says_one() {
+        async fn a_refused_question_says_nothing_and_leaves_no_word_standing() {
             let dir = tempfile::tempdir().unwrap();
             let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
             let (f, run) = world(&db).await;
             let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone()).await.unwrap();
-            let mut caller = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
-            assert_eq!(caller.hear().await, NOTHING);
-            assert_eq!(word_of(&f, run, Some(Word::AtRest)).await, Some(Word::AtRest));
-            let stood = f.rests().standing(run);
+            for refused in [TurnEnd { v: PROTOCOL + 1, ..naming(run, Some(0), Some(0)) }, TurnEnd { session_id: "another-session".into(), ..naming(run, Some(0), Some(0)) }] {
+                let mut caller = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+                assert_eq!(caller.hear().await, NOTHING);
+                assert_eq!(word_of(&f, run, Some(Word::AtRest)).await, Some(Word::AtRest));
 
-            for refused in [TurnEnd { v: PROTOCOL + 1, ..naming(run, Some(3), Some(3)) }, TurnEnd { session_id: "another-session".into(), ..naming(run, Some(3), Some(3)) }] {
                 let mut caller = Caller::asking(server.path(), &refused).await;
                 assert_eq!(caller.hear().await, NOTHING);
                 serving_some(&server, 0).await;
-                assert_eq!(f.rests().standing(run), stood, "{refused:?}");
+                assert_eq!(f.rests().standing(run).word, None, "{refused:?}");
+            }
+        }
+
+        /// EYES-2 4a2325d7. A question's place is the order it came in,
+        /// not the moment it was found out whose question it is. One that
+        /// is held at that looking-up while something is done to the
+        /// session, or while a newer question is heard through, says
+        /// nothing when it is heard through itself, and takes nothing away.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_question_held_where_its_asker_is_looked_up_keeps_the_place_it_came_in_at() {
+            for newer in [None, Some((Some(2), Some(0), Word::OwnWork)), Some((None, None, Word::NotKnown))] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+                let (f, run) = world(&db).await;
+                let server = HookServer::bind(&dir.path().join("hook.sock"), f.clone()).await.unwrap();
+                let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+                *f.before_the_lookup.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
+                let mut older = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
+                reached.acquire().await.unwrap().forget();
+                *f.before_the_lookup.lock().unwrap() = None;
+                match newer {
+                    // A wake, a view: said before its effect.
+                    None => f.rests().moved(run),
+                    // The session went on, and its next turn end is heard through first.
+                    Some((in_flight, scheduled, word)) => {
+                        let mut caller = Caller::asking(server.path(), &naming(run, in_flight, scheduled)).await;
+                        assert_eq!(caller.hear().await, NOTHING);
+                        assert_eq!(word_of(&f, run, Some(word)).await, Some(word));
+                    }
+                }
+                let stood = f.rests().standing(run);
+                go_on.add_permits(1);
+                assert_eq!(older.hear().await, NOTHING);
+                serving_some(&server, 0).await;
+                assert_eq!(f.rests().standing(run), stood, "{newer:?}: a question that came in before it was given a place after it");
             }
         }
 

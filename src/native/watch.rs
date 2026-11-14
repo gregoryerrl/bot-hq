@@ -83,6 +83,7 @@ use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, Registry, Sight};
+use crate::native::rest;
 use crate::native::runner::{list_caught_up, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
 
@@ -611,11 +612,23 @@ impl Watcher {
             }
         }
         let could_be_read = kept.list_readable;
+        // The list is as old as the beginning of its reading: what it shows
+        // of each session is said for its run's generation as it stood then
+        // ([`crate::native::rest`]).
+        let began: HashMap<i64, u64> = runs.iter().map(|run| (run.id, self.follow_ups.rests().generation(run.id))).collect();
         let listed = self.read_list(kept, &mut changes).await;
         let seen = match &listed {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
             None => HashMap::new(),
         };
+        for (run, sight) in &seen {
+            let shown = match sight {
+                Sight::Idle => rest::Seen::Idle,
+                Sight::Working | Sight::Waiting(_) => rest::Seen::Active,
+                Sight::NoProcess | Sight::Gone | Sight::Unknown => continue,
+            };
+            self.follow_ups.rests().observed(*run, began.get(run).copied().unwrap_or_default(), shown);
+        }
         let (out, records_read) = self.read_records(kept, &runs, &seen, &mut changes).await?;
         if let Some(listed) = &listed {
             self.by_name(listed, &mut changes, &mut to_do).await?;
@@ -2492,7 +2505,7 @@ mod tests {
         assert_eq!(tries().await, 0);
 
         // The session's last turn end is heard through: nothing in flight, nothing scheduled. The list shows what it showed.
-        let place = w.follow_ups.rests().arrived(1);
+        let place = w.follow_ups.rests().asking(1);
         assert!(w.follow_ups.rests().publish(place, Word::AtRest));
         // The runner is asked, and tries the delivery at rest. (This stand-in runs no stop: the try is on record as that.)
         assert_eq!(w.tick().await, [of(1, What::Wake("not_run"))]);
@@ -2504,6 +2517,38 @@ mod tests {
         w.tick().await;
         assert_eq!(tries().await, 1, "a second try was made on a word that was used up");
         assert_eq!(w.list.woken(), [], "a session whose stop was never run was woken");
+    }
+
+    /// EYES-2 23273209, by the watcher's own looks. A session that was said
+    /// to be at rest and seen idle, and that a look then shows working or
+    /// waiting, was given something bot-hq does not know of. Its word is
+    /// gone when that is seen. When it is idle again with no turn end heard
+    /// in between (that turn was interrupted), nothing is tried for a
+    /// message that waits.
+    #[tokio::test]
+    async fn a_session_that_a_look_shows_at_work_after_its_word_is_not_stopped_when_it_is_idle_again() {
+        use crate::native::rest::Word;
+        for (row, how) in [(working(SESSIONS[0]), "working"), (waiting(SESSIONS[0], "input needed"), "waiting")] {
+            let w = World::new().await;
+            w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+            let place = w.follow_ups.rests().asking(1);
+            assert!(w.follow_ups.rests().publish(place, Word::AtRest));
+            assert_eq!(w.tick().await, [sight(1, "idle")]);
+            assert_eq!(w.follow_ups.rests().standing(1).word, Some(Word::AtRest), "{how}: seeing it idle took its word away");
+
+            w.list.shows(vec![row]);
+            w.tick().await;
+            assert_eq!(w.follow_ups.rests().standing(1).word, None, "{how}: the word outlived the activity a look showed");
+
+            w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+            w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+            w.tick().await;
+            w.tick().await;
+            let tries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE kind = 'deliver_now'").fetch_one(w.db.pool()).await.unwrap();
+            assert_eq!(tries, 0, "{how}: a try was made on a word from before the session was seen at work");
+            let waits = w.of_run(1, "waits_because").await.unwrap();
+            assert!(waits.starts_with("waits_for_the_turn_end: the session is idle, and nothing is known of its rest"), "{how}: {waits}");
+        }
     }
 
     #[tokio::test]
