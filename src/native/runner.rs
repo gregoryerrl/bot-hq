@@ -1083,6 +1083,8 @@ impl Runner {
         .execute(&mut *again)
         .await?;
         again.commit().await?;
+        // Queued in this change's own statements: told once the change is committed.
+        self.follow_ups.tell_queued(run);
         let report = self.pump_saved(task_id, run, &new_tag).await;
         Ok(SentAgain::Queued { tag: new_tag, report })
     }

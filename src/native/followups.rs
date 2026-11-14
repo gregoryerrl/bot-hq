@@ -43,15 +43,32 @@
 //! the claim's own statement, so a hold or a view that begins while a claim
 //! is under way is either before that claim or after it. A message claimed
 //! before has left and completes as usual.
+//!
+//! **A turn's end that nothing waits for may be held open a while.** When
+//! the hook asks, nothing is taken, and a message queued now could be taken
+//! ([`AtTurnEnd::Nothing`]), the server offers the turn's end to whoever was
+//! set to answer it (the project's Driver, [`Moment`]) and keeps the hook's
+//! question open: until a message is queued for the run, until they are
+//! through, or until the offer's time is up ([`Offer`]), whichever is first.
+//! Then it looks for a waiting message once more, with the same claim as
+//! ever. Nothing is claimed during that wait, so a stop ends it at once.
+//! The offer's time is set before anything is prepared, and the offer is
+//! withdrawn when the wait ends: whoever was offered asks whether it still
+//! stands at the moment they would act on it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
+use futures::future::BoxFuture;
 use sqlx::Row;
+use tokio::time::Instant;
 
 use crate::native::db::{now, NativeDb};
-use crate::native::hook::{FollowUp, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
+use crate::native::hook::{FollowUp, LastMessage, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
 
 #[cfg(unix)]
-pub use socket::{HookServer, StillServing};
+pub use socket::{HookServer, Offered, StillServing};
 
 /// The longest follow-up taken.
 pub const MAX_TEXT_BYTES: usize = 20_000;
@@ -150,15 +167,126 @@ pub struct TurnEnded {
     pub run_id: i64,
 }
 
+/// What the hook's question at a turn's end found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtTurnEnd {
+    /// It was not asked by the run's own session, or in another version of
+    /// the words: it is told nothing.
+    NotTheRuns,
+    /// A waiting message was taken.
+    Claimed(Claimed),
+    /// Nothing was taken. `open`: a message that is queued now could be
+    /// taken (what keeps a claim back keeps nothing back).
+    Nothing { open: bool },
+}
+
+/// A turn's end, held open for whoever may answer it: until when, and
+/// whether it still is. The server that holds the hook's question open makes
+/// it before anything is prepared, and withdraws it when its wait ends, for
+/// whatever reason. Whoever was offered asks [`Offer::stands`] at the moment
+/// they would act on it, after everything they waited for.
+#[derive(Debug, Clone)]
+pub struct Offer {
+    until: Instant,
+    withdrawn: Arc<AtomicBool>,
+}
+
+impl Offer {
+    pub fn until(until: Instant) -> Self {
+        Self { until, withdrawn: Arc::default() }
+    }
+
+    /// Whether the turn's end is still held open: not withdrawn, and its
+    /// time not up.
+    pub fn stands(&self) -> bool {
+        !self.withdrawn.load(Ordering::SeqCst) && Instant::now() < self.until
+    }
+
+    pub fn ends_at(&self) -> Instant {
+        self.until
+    }
+
+    /// The turn's end is no longer held open.
+    pub fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A turn's end that nothing waited for, as it is offered.
+#[derive(Debug, Clone)]
+pub struct Ended {
+    pub run: i64,
+    /// What the session last said, as its hook passed it on.
+    pub last_message: LastMessage,
+    pub offer: Offer,
+}
+
+/// Whoever may answer a turn's end that nothing waited for. What it returns
+/// is over when they are through with it, and at once when they do not take
+/// it. It may be let go of before that: what was begun for the offer is then
+/// its taker's own to finish, or not to make, by what [`Offer::stands`] says.
+pub type Moment = Arc<dyn Fn(Ended) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What keeps a run's waiting messages back, whichever way they would go
+/// (`r`: the run, `t`: its task).
+const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL";
+
+/// Nothing that was begun for the run's session is unsettled: asked at a
+/// turn's end besides (`r`: the run). A wake whose message is accepted has
+/// arrived, whatever its record says.
+const NOTHING_UNSETTLED: &str = "NOT EXISTS (
+                                    SELECT 1 FROM ops o
+                                     WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')
+                                       AND NOT (o.kind = 'resume' AND EXISTS (
+                                                  SELECT 1 FROM follow_ups a WHERE a.state = 'accepted' AND a.tag = json_extract(o.payload, '$.tag'))))";
+
 #[derive(Clone)]
 pub struct FollowUps {
     db: NativeDb,
     turn_ends: tokio::sync::broadcast::Sender<TurnEnded>,
+    /// The runs a message was queued for, as each is.
+    queued: tokio::sync::broadcast::Sender<i64>,
+    /// For the tests: when set, a turn's end that found no waiting message
+    /// says so on the first and waits at the second before it answers.
+    #[cfg(test)]
+    after_a_look: Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>>,
 }
 
 impl FollowUps {
     pub fn new(db: NativeDb) -> Self {
-        Self { db, turn_ends: tokio::sync::broadcast::channel(64).0 }
+        Self {
+            db,
+            turn_ends: tokio::sync::broadcast::channel(64).0,
+            queued: tokio::sync::broadcast::channel(64).0,
+            #[cfg(test)]
+            after_a_look: Arc::default(),
+        }
+    }
+
+    /// A turn's end has looked for a waiting message and found none: held
+    /// here when the test says so.
+    #[cfg(test)]
+    async fn looked(&self) {
+        let gate = self.after_a_look.lock().unwrap().clone();
+        if let Some((reached, go_on)) = gate {
+            reached.add_permits(1);
+            go_on.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn looked(&self) {}
+
+    /// Hear of each message that is queued, by its run. A wake-up and no
+    /// more: what waits is read from the database by whoever claims it.
+    pub fn queued(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.queued.subscribe()
+    }
+
+    /// Say that a message was queued for `run_id`: for whoever queues one in
+    /// a change of their own, once that change is committed.
+    pub fn tell_queued(&self, run_id: i64) {
+        let _ = self.queued.send(run_id);
     }
 
     /// Hear of each turn end the hook reports for a run's own session.
@@ -184,6 +312,7 @@ impl FollowUps {
             .execute(self.db.pool())
             .await
             .with_context(|| format!("queueing a follow-up for run {run_id}"))?;
+        self.tell_queued(run_id);
         Ok(tag)
     }
 
@@ -231,22 +360,19 @@ impl FollowUps {
     /// it, leaving out the operation the wake is part of.) All of it is read
     /// by the statement itself.
     pub async fn claim(&self, run_id: i64, route: Route) -> Result<Option<Claimed>> {
-        let row = sqlx::query(
+        let taking = format!(
             "UPDATE follow_ups
                 SET state = 'claimed', claim_route = ?1, claimed_at = ?2, offers = offers + 1
               WHERE id = (SELECT f.id FROM follow_ups f
                             JOIN runs r ON r.id = f.run_id
                             JOIN tasks t ON t.id = r.task_id
-                           WHERE f.run_id = ?3 AND f.state = 'queued' AND t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL
-                             AND (?1 != 'turn_end' OR NOT EXISTS (
-                                    SELECT 1 FROM ops o
-                                     WHERE o.run_id = r.id AND o.kind IN ('resume', 'stop', 'remove', 'deliver_now') AND o.state IN ('running', 'unknown')
-                                       AND NOT (o.kind = 'resume' AND EXISTS (
-                                                  SELECT 1 FROM follow_ups a WHERE a.state = 'accepted' AND a.tag = json_extract(o.payload, '$.tag')))))
+                           WHERE f.run_id = ?3 AND f.state = 'queued' AND {NOT_KEPT_BACK}
+                             AND (?1 != 'turn_end' OR {NOTHING_UNSETTLED})
                            ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
-          RETURNING tag, text, from_actor, offers",
-        )
+          RETURNING tag, text, from_actor, offers"
+        );
+        let row = sqlx::query(&taking)
         .bind(route.as_str())
         .bind(now())
         .bind(run_id)
@@ -265,20 +391,25 @@ impl FollowUps {
     /// back to the queue the first time, uncertain after that. Returns the new
     /// state, or `None` when that offer is no longer the open claim.
     pub async fn not_delivered(&self, tag: &str, offer: i64) -> Result<Option<String>> {
-        let state: Option<String> = sqlx::query_scalar(
+        let now_is: Option<(String, i64)> = sqlx::query_as(
             "UPDATE follow_ups
                 SET state = CASE WHEN offers < ?1 THEN 'queued' ELSE 'uncertain' END,
                     claim_route = CASE WHEN offers < ?1 THEN NULL ELSE claim_route END,
                     claimed_at = CASE WHEN offers < ?1 THEN NULL ELSE claimed_at END
               WHERE tag = ?2 AND state = 'claimed' AND offers = ?3
-          RETURNING state",
+          RETURNING state, run_id",
         )
         .bind(MAX_OFFERS)
         .bind(tag)
         .bind(offer)
         .fetch_optional(self.db.pool())
         .await?;
-        Ok(state)
+        Ok(now_is.map(|(state, run_id)| {
+            if state == "queued" {
+                self.tell_queued(run_id);
+            }
+            state
+        }))
     }
 
     /// Claude Code's own transcript shows the message: it arrived.
@@ -446,12 +577,30 @@ impl FollowUps {
         self.stored("WHERE state IN ('claimed', 'uncertain')", None).await
     }
 
+    /// The hook's question at the end of a turn: the message that was taken
+    /// for it, if one was. See [`Self::at_turn_end`].
+    pub async fn turn_end(&self, asked: &TurnEnd) -> Result<Option<Claimed>> {
+        Ok(match self.at_turn_end(asked).await? {
+            AtTurnEnd::Claimed(claimed) => Some(claimed),
+            AtTurnEnd::NotTheRuns | AtTurnEnd::Nothing { .. } => None,
+        })
+    }
+
+    /// Whether a message that is queued for the run now could be taken at a
+    /// turn's end: what [`Self::claim`] asks, without the message. Read in a
+    /// statement of its own, so it is a look and no promise: the claim asks
+    /// again.
+    async fn open_at_turn_end(&self, run_id: i64) -> Result<bool> {
+        let open = format!("SELECT EXISTS (SELECT 1 FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ? AND {NOT_KEPT_BACK} AND {NOTHING_UNSETTLED})");
+        Ok(sqlx::query_scalar(&open).bind(run_id).fetch_one(self.db.pool()).await?)
+    }
+
     /// The hook's question at the end of a turn. A follow-up is handed over
     /// only to the run's own session, speaking this version of the words.
-    pub async fn turn_end(&self, asked: &TurnEnd) -> Result<Option<Claimed>> {
+    pub async fn at_turn_end(&self, asked: &TurnEnd) -> Result<AtTurnEnd> {
         if asked.v != PROTOCOL {
             tracing::warn!(run = asked.run, v = asked.v, "a turn-end hook speaks another version; it is told nothing");
-            return Ok(None);
+            return Ok(AtTurnEnd::NotTheRuns);
         }
         let own: Option<Option<String>> =
             sqlx::query_scalar("SELECT claude_session_id FROM runs WHERE id = ?").bind(asked.run).fetch_optional(self.db.pool()).await?;
@@ -459,13 +608,19 @@ impl FollowUps {
             // Another session is running with this run's settings: a copy, or
             // a file used by hand. It is told nothing, and nothing is claimed.
             tracing::warn!(run = asked.run, "a turn-end hook asked from a session that is not the run's own");
-            return Ok(None);
+            return Ok(AtTurnEnd::NotTheRuns);
         }
         if let Some(path) = &asked.transcript_path {
             sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = ?").bind(path).bind(asked.run).execute(self.db.pool()).await?;
         }
         let _ = self.turn_ends.send(TurnEnded { run_id: asked.run });
-        self.claim(asked.run, Route::TurnEnd).await
+        Ok(match self.claim(asked.run, Route::TurnEnd).await? {
+            Some(claimed) => AtTurnEnd::Claimed(claimed),
+            None => {
+                self.looked().await;
+                AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await? }
+            }
+        })
     }
 }
 
@@ -485,9 +640,18 @@ mod socket {
     use std::time::Duration;
 
     use anyhow::{bail, ensure, Context, Result};
+    use tokio::time::Instant;
 
-    use super::{sends_back, FollowUps};
+    use super::{sends_back, AtTurnEnd, Ended, FollowUps, Moment, Offer, Route};
     use crate::native::hook::{Answer, Report, TurnEnd};
+
+    /// Who is offered a turn's end that nothing waited for, and how long the
+    /// hook's question is kept open for them at most.
+    #[derive(Clone)]
+    pub struct Offered {
+        pub moment: Moment,
+        pub wait: Duration,
+    }
 
     /// The longest path a Unix socket can be bound to on macOS, with room to spare.
     const MAX_SOCKET_PATH_BYTES: usize = 100;
@@ -590,8 +754,12 @@ mod socket {
         /// What a stop does to an exchange depends on where it is:
         /// - waiting for the hook's question: it ends at once. Nothing was
         ///   claimed, and the hook, unanswered, prints nothing;
-        /// - between the question and its answer: it is left to finish. A
-        ///   stop never comes between a claim and the sending of its answer;
+        /// - keeping the question open for whoever was offered the turn's
+        ///   end: it ends at once, the same way. Nothing was claimed, and
+        ///   the offer is withdrawn;
+        /// - looking for a waiting message, or between a claim and its
+        ///   answer: it is left to finish. A stop never comes between a
+        ///   claim and the sending of its answer;
         /// - waiting for the hook's report: it listens one second more
         ///   (`LAST_WORD`), then ends. The claim stands either way.
         ///
@@ -622,6 +790,12 @@ mod socket {
         /// One app per data folder is what the app's own start-up lock
         /// ensures; this check is the second line, not the first.
         pub async fn bind(path: &Path, follow_ups: FollowUps) -> Result<Self> {
+            Self::bind_with(path, follow_ups, None).await
+        }
+
+        /// [`Self::bind`], with who is offered a turn's end that nothing
+        /// waited for.
+        pub async fn bind_with(path: &Path, follow_ups: FollowUps, offered: Option<Offered>) -> Result<Self> {
             let bytes = path.as_os_str().len();
             ensure!(bytes <= MAX_SOCKET_PATH_BYTES, "the hook's socket path is {bytes} bytes; a socket path can be at most {MAX_SOCKET_PATH_BYTES}: {}", path.display());
             remove_dead_socket(path).await?;
@@ -644,10 +818,10 @@ mod socket {
                     let Ok(slot) = free.clone().try_acquire_owned() else {
                         continue;
                     };
-                    let (follow_ups, told) = (follow_ups.clone(), told.clone());
+                    let (follow_ups, told, offered) = (follow_ups.clone(), told.clone(), offered.clone());
                     tokio::spawn(async move {
                         let _slot = slot;
-                        let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups, told)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(60), exchange(stream, &follow_ups, told, offered)).await;
                     });
                 }
             });
@@ -686,8 +860,22 @@ mod socket {
         let _ = told.wait_for(|stopping| *stopping).await;
     }
 
+    /// Returns when a message was queued for `run`, or when words of queued
+    /// messages were missed: the claim that follows reads what is there.
+    async fn queued_for(heard: &mut tokio::sync::broadcast::Receiver<i64>, run: i64) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match heard.recv().await {
+                Ok(of) if of == run => return,
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => return,
+                Err(RecvError::Closed) => std::future::pending::<()>().await,
+            }
+        }
+    }
+
     /// One question, one answer, and the hook's last word.
-    async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps, mut told: tokio::sync::watch::Receiver<bool>) -> Option<()> {
+    async fn exchange(stream: tokio::net::UnixStream, follow_ups: &FollowUps, mut told: tokio::sync::watch::Receiver<bool>, offered: Option<Offered>) -> Option<()> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         let (from_hook, mut to_hook) = stream.into_split();
         let mut lines = tokio::io::BufReader::new(from_hook.take(64 * 1024)).lines();
@@ -698,9 +886,37 @@ mod socket {
             asked = tokio::time::timeout(Duration::from_secs(5), lines.next_line()) => asked.ok()?.ok()??,
         };
         let asked: TurnEnd = serde_json::from_str(&asked).ok()?;
-        // From here to the written answer nothing cuts in, a stop included:
-        // a claim is made and its answer sent, or neither.
-        let claimed = follow_ups.turn_end(&asked).await.ok()?;
+        // One time limit for whatever is done for this turn's end before its
+        // answer, set before any of it is prepared.
+        let offer = offered.as_ref().map(|offered| Offer::until(Instant::now() + offered.wait));
+        // Listened for from before the first look for a waiting message: one
+        // that is queued just after that look is heard, and not waited out.
+        let mut queued = follow_ups.queued();
+        // In a look for a waiting message nothing cuts in, a stop included,
+        // until its answer is written: a claim is made and its answer sent,
+        // or neither.
+        let claimed = match (follow_ups.at_turn_end(&asked).await.ok()?, offered, offer) {
+            (AtTurnEnd::Claimed(claimed), ..) => Some(claimed),
+            (AtTurnEnd::Nothing { open: true }, Some(offered), Some(offer)) => {
+                let through = (offered.moment)(Ended { run: asked.run, last_message: asked.last_message.clone(), offer: offer.clone() });
+                // The question is kept open, and nothing is claimed meanwhile: a stop ends this wait at once.
+                let stopped = tokio::select! {
+                    biased;
+                    _ = stopping(&mut told) => true,
+                    _ = tokio::time::sleep_until(offer.ends_at()) => false,
+                    _ = queued_for(&mut queued, asked.run) => false,
+                    _ = through => false,
+                };
+                // Whatever ended the wait, the turn's end is no longer held open: what was
+                // begun for the offer and has not left bot-hq is not to leave it now.
+                offer.withdraw();
+                if stopped {
+                    return None;
+                }
+                follow_ups.claim(asked.run, Route::TurnEnd).await.ok()?
+            }
+            _ => None,
+        };
 
         let mut answer = serde_json::to_string(&Answer { follow_up: claimed.as_ref().map(|c| c.follow_up.clone()) }).ok()?;
         answer.push('\n');
@@ -1430,6 +1646,294 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             panic!("{tag} is {}, not {want}", state(f, tag).await);
+        }
+
+        /// Whoever is offered a turn's end, for the tests: what it was
+        /// offered is told on `offered`, and it is through when `through`
+        /// is given a permit.
+        fn moment(offered: tokio::sync::mpsc::UnboundedSender<Ended>, through: Arc<tokio::sync::Semaphore>) -> Moment {
+            Arc::new(move |ended: Ended| {
+                let (offered, through) = (offered.clone(), Arc::clone(&through));
+                Box::pin(async move {
+                    let _ = offered.send(ended);
+                    if let Ok(permit) = through.acquire().await {
+                        permit.forget();
+                    }
+                })
+            })
+        }
+
+        struct Held {
+            _dir: tempfile::TempDir,
+            f: FollowUps,
+            run: i64,
+            server: HookServer,
+            offered: tokio::sync::mpsc::UnboundedReceiver<Ended>,
+            through: Arc<tokio::sync::Semaphore>,
+        }
+
+        /// A server that offers a turn's end and keeps its question open for `wait`.
+        async fn holding(wait: Duration) -> Held {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let (told, offered) = tokio::sync::mpsc::unbounded_channel();
+            let through = Arc::new(tokio::sync::Semaphore::new(0));
+            let offer = Offered { moment: moment(told, Arc::clone(&through)), wait };
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(offer)).await.unwrap();
+            Held { _dir: dir, f, run, server, offered, through }
+        }
+
+        impl Held {
+            /// What the server offers next: it must come soon.
+            async fn next_offer(&mut self) -> Ended {
+                tokio::time::timeout(Duration::from_secs(5), self.offered.recv()).await.expect("the turn's end was not offered").unwrap()
+            }
+        }
+
+        impl Caller {
+            /// The server's next line, when one comes within `within`.
+            async fn hear_within(&mut self, within: Duration) -> Option<String> {
+                tokio::time::timeout(within, self.from.next_line()).await.ok().map(|line| line.ok().flatten().unwrap_or_default())
+            }
+
+            /// A caller that has asked `question`.
+            async fn asking(socket: &Path, question: &TurnEnd) -> Self {
+                let mut caller = Self::connect(socket).await;
+                caller.say(&serde_json::to_string(question).unwrap()).await;
+                caller
+            }
+        }
+
+        const NOTHING: &str = r#"{"follow_up":null}"#;
+        /// Longer than any of these tests takes: a wait that only what the test does can end.
+        const LONG: Duration = Duration::from_secs(40);
+
+        /// In time: a message that is queued while the turn's end is held
+        /// open is answered with at once. Whoever was offered the turn's end
+        /// is not waited for, and the offer no longer stands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_message_queued_while_a_turn_end_is_held_open_is_its_answer_at_once() {
+            let mut h = holding(LONG).await;
+            let mut asked = question(h.run, SESSION);
+            asked.last_message = LastMessage::Given { text: "Shall I go on?".into(), cut: false };
+            let mut caller = Caller::asking(h.server.path(), &asked).await;
+            // Offered: this run's turn end, with what its session last said, and an offer that stands.
+            let ended = h.next_offer().await;
+            assert_eq!((ended.run, &ended.last_message), (h.run, &asked.last_message));
+            assert!(ended.offer.stands());
+            assert_eq!(caller.hear_within(Duration::from_millis(200)).await, None, "it was answered while its turn end was held open");
+
+            let began = std::time::Instant::now();
+            let tag = h.f.enqueue(h.run, "Go on with step two.", Sender::Driver).await.unwrap();
+            let answer = caller.hear().await;
+            assert!(answer.contains(&tag) && answer.contains("Go on with step two."), "{answer:?}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+            assert_eq!(state(&h.f, &tag).await, "claimed");
+            assert!(!ended.offer.stands(), "the offer outlived the wait it was made for");
+            let route: String = sqlx::query_scalar("SELECT claim_route FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(h.f.db.pool()).await.unwrap();
+            assert_eq!(route, "turn_end");
+        }
+
+        /// A message that is queued for another run ends nobody's wait.
+        /// Each of two runs whose turns end together gets its own answer.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn two_runs_whose_turns_end_together_each_get_their_own_answer() {
+            const OTHER: &str = "56898fcb-79be-4d7b-a1b3-0aa0273a2fab";
+            let mut h = holding(LONG).await;
+            let db = h.f.db.clone();
+            sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('pilot', 2, 'tasks/002.md', 't', 'running', 'now', 'now')").execute(db.pool()).await.unwrap();
+            let other = sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id) VALUES (2, 'bhq-pilot-t2-r1-c3d4', ?)").bind(OTHER).execute(db.pool()).await.unwrap().last_insert_rowid();
+
+            let mut first = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            let mut second = Caller::asking(h.server.path(), &question(other, OTHER)).await;
+            let mut runs = vec![h.next_offer().await.run, h.next_offer().await.run];
+            runs.sort();
+            assert_eq!(runs, vec![h.run, other]);
+
+            // A message for the second run: the second is answered with it, and the first still waits.
+            let tag = h.f.enqueue(other, "For the second task only.", Sender::Driver).await.unwrap();
+            assert!(second.hear().await.contains(&tag));
+            assert_eq!(first.hear_within(Duration::from_millis(300)).await, None, "a message for another run ended this run's wait");
+            // Whoever was offered the first is through: the first is answered that nothing waits.
+            h.through.add_permits(1);
+            assert_eq!(first.hear().await, NOTHING);
+            assert_eq!(state(&h.f, &tag).await, "claimed");
+        }
+
+        /// Whoever was offered a turn's end is through with it, or did not
+        /// take it: the hook is answered then, and not at the wait's end.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_is_answered_when_whoever_was_offered_it_is_through() {
+            let mut h = holding(LONG).await;
+            // Not taken: through at once.
+            h.through.add_permits(1);
+            let began = std::time::Instant::now();
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            assert_eq!(caller.hear().await, NOTHING);
+            assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+            let ended = h.next_offer().await;
+            assert!(!ended.offer.stands());
+
+            // Through after a while, with a message queued meanwhile for nobody's eyes but the claim's.
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            h.next_offer().await;
+            assert_eq!(caller.hear_within(Duration::from_millis(200)).await, None);
+            h.through.add_permits(1);
+            assert_eq!(caller.hear().await, NOTHING);
+        }
+
+        /// Late: when the offer's time is up the hook is answered that
+        /// nothing waits, and the offer stands no longer. A message that is
+        /// queued after that stays queued.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_message_that_comes_after_the_wait_stays_queued() {
+            let mut h = holding(Duration::from_millis(300)).await;
+            let began = std::time::Instant::now();
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            let ended = h.next_offer().await;
+            assert_eq!(caller.hear().await, NOTHING);
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(4), "{took:?}");
+            assert!(!ended.offer.stands());
+            let late = h.f.enqueue(h.run, "Too late for that turn's end.", Sender::Driver).await.unwrap();
+            assert_eq!(caller.hear_within(Duration::from_millis(200)).await.unwrap_or_default(), "", "something more was said after the answer");
+            assert_eq!(state(&h.f, &late).await, "queued");
+        }
+
+        /// The offer's time is counted from before anything is prepared for
+        /// it: it is there, and running, when whoever is offered is asked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_offers_time_runs_from_the_question_and_not_from_its_taking() {
+            let mut h = holding(Duration::from_secs(20)).await;
+            let before = Instant::now();
+            let _caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            let ended = h.next_offer().await;
+            let after = Instant::now();
+            assert!(ended.offer.ends_at() >= before + Duration::from_secs(20) && ended.offer.ends_at() <= after + Duration::from_secs(20));
+            // An offer whose time is up stands no longer, withdrawn or not.
+            let short = Offer::until(Instant::now() + Duration::from_millis(30));
+            assert!(short.stands());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(!short.stands());
+            let withdrawn = Offer::until(Instant::now() + Duration::from_secs(60));
+            withdrawn.clone().withdraw();
+            assert!(!withdrawn.stands());
+        }
+
+        /// A message that is queued just after the first look for one is not
+        /// waited out: the server listens from before that look. So is one
+        /// that is queued when whoever is offered the turn's end is called.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_message_queued_just_after_the_first_look_is_not_waited_out() {
+            // Whoever is offered is never through: only a queued message, heard, ends the wait in time.
+            let never: Moment = Arc::new(|_| Box::pin(std::future::pending()));
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment: never, wait: LONG })).await.unwrap();
+            // The look has found nothing and has not answered yet: a message is queued now.
+            let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+            *f.after_a_look.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
+            let began = std::time::Instant::now();
+            let mut caller = Caller::asking(server.path(), &question(run, SESSION)).await;
+            tokio::time::timeout(Duration::from_secs(5), reached.acquire()).await.expect("the look was not made").unwrap().forget();
+            let tag = f.enqueue(run, "Queued just after the look.", Sender::User).await.unwrap();
+            *f.after_a_look.lock().unwrap() = None;
+            go_on.add_permits(1);
+            assert!(caller.hear().await.contains(&tag));
+            assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+
+            // Queued while whoever is offered is being called, before the wait begins.
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let queues = f.clone();
+            let moment: Moment = Arc::new(move |ended: Ended| {
+                let queues = queues.clone();
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async { queues.enqueue(ended.run, "Queued in the gap.", Sender::User).await.unwrap() }));
+                Box::pin(std::future::pending())
+            });
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG })).await.unwrap();
+            let began = std::time::Instant::now();
+            let mut caller = Caller::asking(server.path(), &question(run, SESSION)).await;
+            assert!(caller.hear().await.contains("Queued in the gap."));
+            assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        }
+
+        /// Nothing is offered where nothing could be taken: a task on hold,
+        /// a session open in a view, a run that is over, something begun for
+        /// the session that is not settled. The hook is answered at once.
+        /// And a message that waits is the answer, with nobody offered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_is_offered_only_where_a_message_could_be_taken() {
+            for (what, keep_back, undo) in [
+                ("the task is on hold", "UPDATE tasks SET hold = 1", "UPDATE tasks SET hold = 0"),
+                ("the session is open in a view", "UPDATE runs SET attached = 1", "UPDATE runs SET attached = 0"),
+                ("a stop of the session is not settled", "INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, 'stop', 'user', 'running', 'then')", "DELETE FROM ops"),
+                ("the run is over", "UPDATE runs SET ended_at = 'then'", "UPDATE runs SET ended_at = NULL"),
+            ] {
+                let mut h = holding(LONG).await;
+                sqlx::query(keep_back).execute(h.f.db.pool()).await.unwrap();
+                let began = std::time::Instant::now();
+                let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+                assert_eq!(caller.hear().await, NOTHING, "{what}");
+                assert!(began.elapsed() < Duration::from_secs(4), "{what}: {:?}", began.elapsed());
+                assert!(h.offered.try_recv().is_err(), "{what}: the turn's end was offered");
+                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false }, "{what}");
+                // Without it, the same turn's end is offered.
+                sqlx::query(undo).execute(h.f.db.pool()).await.unwrap();
+                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true }, "{what}");
+            }
+
+            // A message waits: it is the answer, and nobody is offered the turn's end.
+            let mut h = holding(LONG).await;
+            let tag = h.f.enqueue(h.run, "Waiting already.", Sender::User).await.unwrap();
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            assert!(caller.hear().await.contains(&tag));
+            assert!(h.offered.try_recv().is_err(), "the turn's end was offered though a message was taken for it");
+            // Another session with the run's settings is told nothing, and nobody is offered anything.
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, "c93875f1-e91b-4476-a419-b57c595bd69a")).await;
+            assert_eq!(caller.hear().await, NOTHING);
+            assert!(h.offered.try_recv().is_err());
+            assert_eq!(h.f.at_turn_end(&question(h.run, "c93875f1-e91b-4476-a419-b57c595bd69a")).await.unwrap(), AtTurnEnd::NotTheRuns);
+        }
+
+        /// A stop ends the wait for whoever was offered a turn's end, at
+        /// once: nothing was claimed, the hook is told nothing, and the
+        /// offer stands no longer. A message queued after it stays queued.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_stop_ends_a_turn_end_that_is_held_open_and_claims_nothing() {
+            let mut h = holding(LONG).await;
+            let mut caller = Caller::asking(h.server.path(), &question(h.run, SESSION)).await;
+            let ended = h.next_offer().await;
+            serving_some(&h.server, 1).await;
+            let began = std::time::Instant::now();
+            assert_eq!(h.server.shut_down(Duration::from_secs(5)).await, Ok(()));
+            assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+            assert!(!ended.offer.stands());
+            assert_eq!(caller.hear().await, "", "the hook was told something by a server that had stopped");
+            let tag = h.f.enqueue(h.run, "After the stop.", Sender::User).await.unwrap();
+            assert_eq!(state(&h.f, &tag).await, "queued");
+        }
+
+        /// A message that goes back to the queue is told like one that is
+        /// queued anew, for its own run.
+        #[tokio::test]
+        async fn a_message_that_waits_again_is_told_as_queued() {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            let mut queued = f.queued();
+            let tag = f.enqueue(run, "one", Sender::User).await.unwrap();
+            assert_eq!(queued.try_recv().unwrap(), run);
+            let claimed = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+            assert!(queued.try_recv().is_err(), "a claim was told as a queueing");
+            assert_eq!(f.not_delivered(&tag, claimed.offer).await.unwrap().as_deref(), Some("queued"));
+            assert_eq!(queued.try_recv().unwrap(), run);
+            // Offered a second time and not delivered again: it does not wait again, and nothing is told.
+            let again = f.claim(run, Route::TurnEnd).await.unwrap().unwrap();
+            assert_eq!(f.not_delivered(&tag, again.offer).await.unwrap().as_deref(), Some("uncertain"));
+            assert!(queued.try_recv().is_err());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
