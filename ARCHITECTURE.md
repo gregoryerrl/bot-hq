@@ -2849,10 +2849,14 @@ has run against the real Codex yet.
     time in a project, within `max_running`, and never into the checkout
     itself while another task's session is there. After one, the list is
     given a moment to catch up (`Waits`).
-  - **Only the user** stops a session, removes one, has a message delivered
-    now, puts a task on hold or takes it off, or gives an unsettled operation
-    up. The Driver's requests for these are refused in code. A stop holds the
-    task first. A removal that Claude Code refuses because work would be lost
+  - **Only the user asks** for a session to be stopped or removed, for a
+    message to be delivered now, for a hold or its end, or for an unsettled
+    operation to be given up. The Driver's requests for these are refused in
+    code. A stop that is asked for holds the task first. One stop is asked
+    for by nobody: bot-hq's own, of a session that is idle and was said to be
+    at rest, to wake it with the message that waits ("A message for a session
+    at rest is delivered by waking it", below). It holds nothing, and is on
+    record with what set it going. A removal that Claude Code refuses because work would be lost
     is shown in Claude Code's own words, and `--discard-unpushed` is passed
     only on a second, explicit asking, with the token those words name.
   - **A request can be bound to the run it was asked of** (`of`). What the
