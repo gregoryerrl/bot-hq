@@ -438,18 +438,28 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 /// Whether a run's session is in a place of its own, and not in the
 /// project's checkout itself: what the rules about the checkout ask.
 ///
-/// A run that has a worktree of its own on record (`own_worktree`) is there,
-/// whatever folder Claude Code's list names for it at the moment. The list
-/// names the checkout for such a session while it has no process, and for a
-/// moment after it was started or woken (measured on 2.1.328); the session
-/// works in its worktree all the same (its turn-end hook names the worktree,
-/// and what it writes is there).
+/// **While the list shows the session with a process (`at_work`), the list
+/// says where it is:** in a place of its own when the folder it names
+/// (`cwd`) is not the checkout, and in the checkout when it is, or when the
+/// list names none. What is on record for the run does not speak against
+/// that: a session can leave the worktree that was made for it and work in
+/// the checkout.
 ///
-/// A run with none on record is where the list says (`cwd`): in a place of
-/// its own when that is a folder other than the checkout, and in the
-/// checkout when it is the checkout or the list names no folder.
-fn in_a_place_of_its_own(own_worktree: Option<&str>, cwd: Option<&str>, checkout: &Path) -> bool {
-    own_worktree.is_some() || cwd.is_some_and(|cwd| !same_place(Path::new(cwd), checkout))
+/// **Where the list cannot say, a worktree of the run's own on record
+/// (`own_worktree`) stands for where the session is.** The list cannot say
+/// for a session with no process, and for one it shows without a state it
+/// tells: it names the checkout for both, also when the session was started
+/// in a worktree of its own and that worktree is still there (measured on
+/// 2.1.328: a stopped session, and a session for a moment after it was
+/// started or woken). A run with nothing on record is then where the list
+/// names, as it always was.
+fn in_a_place_of_its_own(at_work: bool, own_worktree: Option<&str>, cwd: Option<&str>, checkout: &Path) -> bool {
+    let elsewhere = cwd.is_some_and(|cwd| !same_place(Path::new(cwd), checkout));
+    if at_work {
+        elsewhere
+    } else {
+        own_worktree.is_some() || elsewhere
+    }
 }
 
 /// Where a run's own worktree is: under the project's checkout, in the
@@ -869,7 +879,7 @@ impl Runner {
             };
             // In a place of its own only when the list says where it is, and that is not the checkout.
             let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
-            let in_a_place_of_its_own = in_a_place_of_its_own(other.own_worktree.as_deref(), cwd, &project.checkout_path);
+            let in_a_place_of_its_own = in_a_place_of_its_own(sight.is_alive(), other.own_worktree.as_deref(), cwd, &project.checkout_path);
             if holds_no_place {
                 // It is not counted. But a removal of it that is not settled
                 // may still reach the place it was in, and what a removal
@@ -1630,7 +1640,8 @@ impl Runner {
         // of its own it disturbs nobody. In the checkout itself, or
         // somewhere the list does not say, only if nobody else is there.
         let own = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
-        let in_its_own_place = in_a_place_of_its_own(run.own_worktree.as_deref(), own, &project.checkout_path);
+        let at_work = registry::sight(Some(listed), session).is_alive();
+        let in_its_own_place = in_a_place_of_its_own(at_work, run.own_worktree.as_deref(), own, &project.checkout_path);
         if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
             let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now.");
             return Ok(Some(NotNow { code: "checkout_in_use", text }));
@@ -2722,6 +2733,11 @@ mod tests {
     /// How the stand-in's list shows a session.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Shown {
+        /// As Claude Code's list shows a session for a moment after it was
+        /// started or woken (seen on 2.1.328): at work by its state, and
+        /// with no status yet. Whether it has a process id then was not
+        /// recorded; the list is read the same either way.
+        JustSetGoing,
         Working,
         Idle,
         Waiting,
@@ -2850,6 +2866,7 @@ mod tests {
             }
             match how {
                 Shown::Absent => return,
+                Shown::JustSetGoing => row["state"] = json!("working"),
                 Shown::NoProcess => row["state"] = json!("done"),
                 Shown::Working => (row["pid"], row["status"], row["state"]) = (json!(4242), json!("busy"), json!("working")),
                 Shown::Idle => (row["pid"], row["status"], row["state"]) = (json!(4242), json!("idle"), json!("done")),
@@ -2936,15 +2953,15 @@ mod tests {
                             std::fs::create_dir_all(&worktrees).unwrap();
                             std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
                         }
-                        let shown_as = match place {
-                            Place::OwnThroughALink => own.as_path(),
+                        let (shown_as, how) = match place {
+                            Place::OwnThroughALink => (own.as_path(), Shown::Working),
                             Place::OwnAfterTwoLooks => {
                                 self.moves.lock().unwrap().push((2, session.to_string(), own.clone()));
-                                cwd
+                                (cwd, Shown::JustSetGoing)
                             }
-                            _ => listed_in.as_path(),
+                            _ => (listed_in.as_path(), Shown::Working),
                         };
-                        self.show(session, Some(name), Shown::Working, shown_as);
+                        self.show(session, Some(name), how, shown_as);
                         ok(format!("backgrounded · {} · {name}\n", short(session)))
                     }
                 }
@@ -3632,19 +3649,59 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "checkout_in_use"), "{report:?}");
     }
 
-    /// Where a run's session is, for the rules about the checkout: in a
-    /// place of its own when the run has a worktree of its own on record, or
-    /// when the list names a folder that is not the checkout.
+    /// Where a run's session is, for the rules about the checkout. While the
+    /// list shows the session with a process, the list says: the folder it
+    /// names, and the checkout when it names none. What is on record does
+    /// not speak against that. Only where the list cannot say, for a session
+    /// with no process or one whose state it does not tell, a worktree of
+    /// the run's own on record stands for where the session is.
     #[test]
-    fn a_run_is_in_a_place_of_its_own_by_its_record_or_by_what_the_list_names() {
+    fn a_run_is_where_the_list_shows_it_at_work_and_else_where_its_record_says() {
         let dir = tempfile::tempdir().unwrap();
         let (checkout, elsewhere) = (dir.path().join("checkout"), dir.path().join("checkout/.claude/worktrees/x"));
         std::fs::create_dir_all(&elsewhere).unwrap();
         let (here, there) = (checkout.to_str(), elsewhere.to_str());
         let own = Some("/on/record");
-        for (recorded, named, in_its_own) in [(None, None, false), (None, here, false), (None, there, true), (own, None, true), (own, here, true), (own, there, true)] {
-            assert_eq!(in_a_place_of_its_own(recorded, named, &checkout), in_its_own, "on record {recorded:?}, the list names {named:?}");
+        let cases = [
+            // With a process: the list alone.
+            (true, None, None, false),
+            (true, None, here, false),
+            (true, None, there, true),
+            (true, own, None, false),
+            (true, own, here, false),
+            (true, own, there, true),
+            // Without one, or not told: the record, and without a record the list.
+            (false, None, None, false),
+            (false, None, here, false),
+            (false, None, there, true),
+            (false, own, None, true),
+            (false, own, here, true),
+            (false, own, there, true),
+        ];
+        for (at_work, recorded, named, in_its_own) in cases {
+            assert_eq!(in_a_place_of_its_own(at_work, recorded, named, &checkout), in_its_own, "at work {at_work}, on record {recorded:?}, the list names {named:?}");
         }
+    }
+
+    /// A session can leave the worktree that was made for it. One that the
+    /// list shows at work in the checkout itself is in the checkout,
+    /// whatever worktree is on record for its run: the next task is kept
+    /// out, as for any session there.
+    #[tokio::test]
+    async fn a_session_at_work_in_the_checkout_is_there_whatever_worktree_was_made_for_it() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 1").await.is_some());
+        for at_work in [Shown::Working, Shown::Idle, Shown::Waiting] {
+            w.fake.show(SESSIONS[0], None, at_work, &w.checkout());
+            let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Failed, "checkout_in_use"), "{at_work:?}: {report:?}");
+        }
+        // With no process the list names the checkout for it anyway, and says nothing by that.
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
     }
 
     /// Whatever is already at the place of a run's own worktree is not the
