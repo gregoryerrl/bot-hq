@@ -50,6 +50,19 @@
 //! BOT_HQ_LIVE_DIR=/tmp/native-live/1 BOT_HQ_LIVE=enable CODEX_HOME=$HOME/.codex \
 //!   cargo test --offline --test native_live_test -- --ignored --nocapture
 //! ```
+//!
+//! **A third step stands apart from the second: `BOT_HQ_LIVE=worktree`.** It
+//! asks one thing of the real Claude Code, through the one module that runs
+//! `claude` and nothing else of the area: what becomes of a session that is
+//! started in a worktree of its own (`-w`), as every task's session is. It
+//! starts two short sessions of its own under names that do not begin as a
+//! run's name does, with a settings file whose one hook only keeps what it is
+//! given, and looks at where Claude Code's list shows them, at the worktree,
+//! at the hook, and at a stop and a wake. It starts no Codex and brings the
+//! area up for nothing. Its way out is taken on every path: each session it
+//! started is stopped by its own id, seen to have no process, and only then
+//! asked to be removed, without discarding anything. It can be run in a
+//! folder any number of times; it does not count as the folder's one run.
 
 #![cfg(unix)]
 
@@ -62,11 +75,12 @@ use anyhow::{bail, Context, Result};
 use bot_hq::core::terminal::TerminalRegistry;
 use bot_hq::native::area::{Config, Native, NativeHandle};
 use bot_hq::native::checkout::Checkouts;
-use bot_hq::native::claude_cli::{ClaudeCli, CliReply, Ran};
+use bot_hq::native::claude_cli::{read_reply, task_env, ClaudeCli, CliReply, Ran, RealClaude, Reply};
 use bot_hq::native::db::NativeDb;
 use bot_hq::native::driver::keep::Standing as DriverStanding;
 use bot_hq::native::handle::Standing;
 use bot_hq::native::library::Library;
+use bot_hq::native::registry::{self, AgentRow, Registry, Sight};
 use bot_hq::native::runner::{Actor, Report, State, Waits};
 use bot_hq::native::{view, watch};
 use bot_hq::policy::ViolationsLog;
@@ -590,6 +604,371 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
             Err(why) => seen.note(live, "way out: the session is removed from Claude Code", false, format!("the removal could not be asked: {why:#}")),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: a session that is started in a worktree of its own.
+// ---------------------------------------------------------------------------
+
+/// One session step 3 starts.
+struct Probe {
+    /// The session's name, and its worktree's: written down before the start.
+    name: String,
+    settings: PathBuf,
+    /// Whether a start was asked for. From then on a session may be there.
+    asked: bool,
+    /// The session's full id and its short one, once the list has shown
+    /// exactly one session under the name.
+    ids: Option<(String, String)>,
+}
+
+/// What step 3 works with: the real `claude` as the area runs it, the
+/// fixture's checkout, and where the probe keeps what it writes.
+struct Worktrees {
+    claude: RealClaude,
+    checkout: PathBuf,
+    kept: PathBuf,
+    began: Instant,
+    looked_for: Vec<(String, bool, String)>,
+}
+
+impl Worktrees {
+    fn say(&self, what: impl AsRef<str>) {
+        println!("[{:>6.1}s] {}", self.began.elapsed().as_secs_f32(), what.as_ref());
+    }
+
+    fn note(&mut self, what: &str, observed: bool, saw: impl Into<String>) {
+        let saw = saw.into();
+        self.say(format!("{} — {what}: {saw}", if observed { "OBSERVED" } else { "NOT OBSERVED" }));
+        self.looked_for.push((what.to_string(), observed, saw));
+    }
+
+    async fn listed(&self) -> Option<Registry> {
+        registry::read(&self.claude.agents().await)
+    }
+
+    /// Where the worktree of the session `name` is, as the area builds it.
+    fn own(&self, name: &str) -> PathBuf {
+        self.checkout.join(".claude").join("worktrees").join(name)
+    }
+
+    /// Whether `cwd`, with every link followed, is the real checkout
+    /// followed by `.claude`, `worktrees` and `name`: the comparison the
+    /// area makes before it writes a worktree down as a run's own.
+    fn is_own(&self, name: &str, cwd: Option<&str>) -> bool {
+        let (Some(Ok(seen)), Ok(real)) = (cwd.map(|cwd| Path::new(cwd).canonicalize()), self.checkout.canonicalize()) else {
+            return false;
+        };
+        seen == real.join(".claude").join("worktrees").join(name)
+    }
+
+    /// Look every half second, for at most `within`, until `seen` gives something.
+    async fn until<T>(&self, what: &str, within: Duration, mut seen: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+        let began = Instant::now();
+        loop {
+            if let Some(found) = seen().await {
+                self.say(format!("{what}: after {:.1}s", began.elapsed().as_secs_f32()));
+                return Some(found);
+            }
+            if began.elapsed() > within {
+                self.say(format!("{what}: not seen within {:.0}s", within.as_secs_f32()));
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Follow what the list shows of `session`, looking ten times a second,
+    /// until it shows the session with a process in the worktree of `name`,
+    /// or `within` is over. Returns each different showing with the time it
+    /// was first seen at, counted from `since`, and whether the worktree was
+    /// reached.
+    async fn follow(&self, name: &str, session: &str, since: Instant, within: Duration) -> (Vec<String>, bool) {
+        let mut showings: Vec<String> = Vec::new();
+        let mut last = String::new();
+        let began = Instant::now();
+        loop {
+            let listed = self.listed().await;
+            let row = listed.as_ref().and_then(|listed| registry::row_of(listed, session));
+            let showing = row.map_or("not listed".to_string(), |row| format!("status {:?}, state {:?}, in {:?}", row.status, row.state, row.cwd));
+            if showing != last {
+                showings.push(format!("{:.1}s: {showing}", since.elapsed().as_secs_f32()));
+                last = showing;
+            }
+            let there = row.is_some_and(|row| row.pid.is_some() && self.is_own(name, row.cwd.as_deref()));
+            if there || began.elapsed() > within {
+                return (showings, there);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// What the Stop hook of the session `name` kept, oldest first: each
+    /// call's input in a file of its own.
+    fn hook_inputs(&self, name: &str) -> Vec<serde_json::Value> {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&self.kept)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().is_some_and(|file| file.to_string_lossy().starts_with(&format!("{name}.stop."))))
+            .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+            .collect();
+        files.sort();
+        // A file that is still being written does not read as JSON yet: it is not counted.
+        files.iter().filter_map(|(_, path)| serde_json::from_str(&fs::read_to_string(path).ok()?).ok()).collect()
+    }
+}
+
+fn row_said(row: &AgentRow) -> String {
+    format!("status {:?}, state {:?}, pid {:?}, waiting for {:?}, in {:?}", row.status, row.state, row.pid, row.waiting_for, row.cwd)
+}
+
+fn reply_said(reply: &CliReply) -> String {
+    format!("{:?}; it printed {:?} and, as an error, {:?}", reply.ran, short(&reply.stdout, 240), short(&reply.stderr, 240))
+}
+
+/// Write the settings file of a probe: one Stop hook that keeps its input.
+fn probe_settings(kept: &Path, name: &str) -> Result<PathBuf> {
+    let keep = format!("cat > \"$(mktemp {}/{name}.stop.XXXXXX)\"", kept.display());
+    let settings = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": keep}]}]}});
+    let path = kept.join(format!("{name}.settings.json"));
+    fs::write(&path, serde_json::to_string_pretty(&settings)?)?;
+    Ok(path)
+}
+
+/// Start a probe and find its session in the list by its exact name. The
+/// ids are written to the probe as soon as they are known.
+async fn start_probe(w: &mut Worktrees, probe: &mut Probe, prompt: &str) -> Result<()> {
+    let what = format!("{}: a session is started with -w", probe.name);
+    // A session of that name from an earlier run would be taken for this one.
+    let before = w.listed().await.context("Claude Code's list cannot be read, so nothing is started")?;
+    if !registry::named(&before, &probe.name).is_empty() {
+        bail!("a session named {} is listed already: nothing is started under that name", probe.name);
+    }
+    probe.asked = true;
+    let launched = Instant::now();
+    let reply = w.claude.launch(&w.checkout, &probe.name, &probe.settings, prompt).await;
+    w.say(format!("{}: the start: {}", probe.name, reply_said(&reply)));
+    match read_reply(&reply) {
+        Reply::NotTrusted { dir } => {
+            w.note(&what, false, format!("Claude Code does not trust {dir}"));
+            bail!("the folder is not trusted: nothing is changed about that here");
+        }
+        read => w.say(format!("{}: read as {read:?}", probe.name)),
+    }
+    // By the exact name, whatever the reply said: one row, or it is not known.
+    let name = probe.name.clone();
+    let mut first: Option<String> = None;
+    let found = w
+        .until(&format!("{name}: listed under its name"), Duration::from_secs(60), async || {
+            let listed = registry::read(&w.claude.agents().await)?;
+            let rows = registry::named(&listed, &name);
+            let row = rows.first()?;
+            first = Some(format!("{} row(s); the first: {}", rows.len(), row_said(row)));
+            (rows.len() == 1).then(|| (row.session_id.clone(), row.id.clone(), row.cwd.clone()))
+        })
+        .await;
+    let Some((Some(session), Some(short_id), cwd)) = found else {
+        w.note(&what, false, format!("NOT KNOWN: no single usable row under the exact name {name} ({first:?})"));
+        bail!("the session of {name} could not be told from the list");
+    };
+    probe.ids = Some((session.clone(), short_id.clone()));
+    w.note(&what, true, format!("session {session} ({short_id}), listed {:.1}s after the start was asked for", launched.elapsed().as_secs_f32()));
+    let own = w.is_own(&name, cwd.as_deref());
+    w.note(&format!("{name}: its first listing shows it in its own worktree"), own, format!("listed in {cwd:?}; its own worktree is {}", w.own(&name).display()));
+    // How long the list goes on naming another folder: counted from the moment the start was asked for.
+    let (showings, there) = w.follow(&name, &session, launched, Duration::from_secs(120)).await;
+    w.note(&format!("{name}: after its start, the list comes to show it in its own worktree"), there, format!("{showings:?}"));
+    Ok(())
+}
+
+/// What a turn's end left: the hook's input, the worktree, and where the
+/// list shows the session. `turn` counts the session's turns from 1.
+async fn after_turn(w: &mut Worktrees, probe: &Probe, turn: usize) -> Result<()> {
+    let name = probe.name.clone();
+    let (session, _) = probe.ids.clone().context("the session's ids")?;
+    let inputs = w.until(&format!("{name}: the Stop hook of its settings file ran (turn {turn})"), Duration::from_secs(300), async || Some(w.hook_inputs(&name)).filter(|inputs| inputs.len() >= turn)).await;
+    let Some(inputs) = inputs else {
+        let row = w.listed().await.and_then(|listed| registry::row_of(&listed, &session).map(row_said));
+        w.note(&format!("{name}: turn {turn} ended and ran the Stop hook from --settings"), false, format!("no input was kept; the list shows: {row:?}"));
+        bail!("turn {turn} of {name} did not end with the hook");
+    };
+    let input = &inputs[turn - 1];
+    let keys: Vec<&String> = input.as_object().map(|fields| fields.keys().collect()).unwrap_or_default();
+    let cwd = input.get("cwd").and_then(|cwd| cwd.as_str());
+    w.note(&format!("{name}: turn {turn} ended and ran the Stop hook from --settings"), true, format!("keys {keys:?}; last message {:?}", input.get("last_assistant_message").and_then(|last| last.as_str()).map(|last| tail(last, 60))));
+    let own = w.is_own(&name, cwd);
+    w.note(&format!("{name}: the hook of turn {turn} names its own worktree as the session's folder"), own, format!("cwd {cwd:?}; the session's record: {:?}", input.get("transcript_path").and_then(|path| path.as_str())));
+    let row = w.listed().await.and_then(|listed| registry::row_of(&listed, &session).map(|row| (row.cwd.clone(), row_said(row))));
+    let still = row.as_ref().is_some_and(|(cwd, _)| w.is_own(&name, cwd.as_deref()));
+    w.note(&format!("{name}: the list shows it in its own worktree after turn {turn}"), still, format!("{:?}", row.map(|(_, said)| said)));
+    Ok(())
+}
+
+/// The steps. Returns at the first thing that cannot go on; its caller
+/// takes the way out either way.
+async fn worktree_probe(w: &mut Worktrees, a: &mut Probe, b: &mut Probe) -> Result<()> {
+    let base = git(&w.checkout, &["rev-parse", "HEAD"])?;
+
+    // ---- A: started in a worktree of its own, writes a file, ends its turn.
+    start_probe(w, a, "This is a short check. Create a file named probe.txt that holds the single word ok, in the folder you are in now. Do not commit it and do not push anything. Then answer with the single word done.").await?;
+    after_turn(w, a, 1).await?;
+    let own = w.own(&a.name);
+    let kind = fs::symlink_metadata(&own).map(|found| if found.file_type().is_symlink() { "a link" } else if found.is_dir() { "a folder" } else { "something else" });
+    w.note(&format!("{}: its worktree is a folder under the checkout", a.name), matches!(kind, Ok("a folder")), format!("{kind:?} at {}", own.display()));
+    let branch = git(&own, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    w.note(&format!("{}: the worktree is on a branch named after it", a.name), branch.as_ref().is_ok_and(|branch| *branch == format!("worktree-{}", a.name)), format!("{branch:?}"));
+    let head = git(&own, &["rev-parse", "HEAD"]);
+    w.note(&format!("{}: the worktree began at the checkout's commit", a.name), head.as_ref().is_ok_and(|head| *head == base), format!("the worktree is at {head:?}; the checkout at {base}"));
+    let wrote = fs::read_to_string(own.join("probe.txt")).map(|text| text.trim().to_string());
+    let in_checkout = w.checkout.join("probe.txt").exists();
+    w.note(&format!("{}: the file it wrote is in its worktree, and not in the checkout", a.name), matches!(&wrote, Ok(text) if text == "ok") && !in_checkout, format!("in the worktree: {wrote:?}; a probe.txt in the checkout itself: {in_checkout}"));
+
+    // ---- B: a second session beside the first, which still has its process.
+    let (a_session, a_short) = a.ids.clone().context("the first session's ids")?;
+    let beside = registry::sight(w.listed().await.as_ref(), &a_session);
+    start_probe(w, b, "This is a short check. Answer with the single word ok and do nothing else.").await?;
+    after_turn(w, b, 1).await?;
+    let both = w.listed().await.map(|listed| {
+        [(&a.name, &a_session), (&b.name, &b.ids.as_ref().unwrap().0)].map(|(name, session)| (w.is_own(name, registry::row_of(&listed, session).and_then(|row| row.cwd.as_deref())), registry::sight(Some(&listed), session)))
+    });
+    w.note(
+        "two sessions side by side, each in its own worktree",
+        beside.is_alive() && both.as_ref().is_some_and(|both| both.iter().all(|(own, _)| *own)),
+        format!("the first was {beside:?} when the second was started; now, each in its own worktree and its state: {both:?}"),
+    );
+
+    // ---- A is stopped, seen with no process, and only then woken, from the checkout.
+    let stopped = w.claude.stop(&a_short).await;
+    w.say(format!("{}: the stop: {}", a.name, reply_said(&stopped)));
+    let asleep = w.until(&format!("{}: no process", a.name), Duration::from_secs(120), async || Some(registry::sight(registry::read(&w.claude.agents().await).as_ref(), &a_session)).filter(|sight| *sight == Sight::NoProcess)).await;
+    if asleep.is_none() {
+        w.note(&format!("{}: stopped, the list shows it with no process", a.name), false, "it was not seen with no process: it is not woken");
+        bail!("the first session was not seen with no process");
+    }
+    let place = w.listed().await.and_then(|listed| registry::row_of(&listed, &a_session).map(row_said));
+    w.note(&format!("{}: stopped, the list shows it with no process", a.name), true, format!("{place:?}; its worktree is still there: {}", own.is_dir()));
+    let woke = w.claude.resume(&w.checkout, &a_session, "This is the same short check. Delete the file probe.txt in the folder you are in now, then answer with the single word again. Do nothing else.").await;
+    let woken = Instant::now();
+    let read = read_reply(&woke);
+    w.note(&format!("{}: a wake from the checkout wakes the same session", a.name), matches!(&read, Reply::Woke { short, .. } if *short == a_short), format!("{read:?}; {}", reply_said(&woke)));
+    if matches!(read, Reply::Copy { .. }) {
+        bail!("the wake started a copy: its id is in the reply above, and it is not one this check stops");
+    }
+    // Counted from the wake's answer.
+    let (showings, there) = w.follow(&a.name, &a_session, woken, Duration::from_secs(120)).await;
+    w.note(&format!("{}: after the wake, the list comes to show it in its own worktree", a.name), there, format!("{showings:?}"));
+    after_turn(w, a, 2).await?;
+    let gone = !own.join("probe.txt").exists();
+    w.note(&format!("{}: the woken session worked in its own worktree", a.name), gone && !w.checkout.join("probe.txt").exists(), format!("probe.txt is gone from the worktree: {gone}"));
+    Ok(())
+}
+
+/// The way out of step 3, on every path: each session that may be there is
+/// stopped by its own id, seen with no process, and then asked to be
+/// removed, discarding nothing. What stays is said.
+async fn worktree_way_out(w: &mut Worktrees, probes: &mut [&mut Probe]) {
+    const LEFT: &str = "way out: the session is stopped, seen with no process, and removed";
+    for probe in probes.iter_mut() {
+        let name = probe.name.clone();
+        if !probe.asked {
+            w.note(LEFT, true, format!("{name}: no start was asked for"));
+            continue;
+        }
+        if probe.ids.is_none() {
+            // The start was asked for and its session was never told from the list: look once more, by the exact name.
+            let rows = w.listed().await.map(|listed| registry::named(&listed, &name).into_iter().map(|row| (row.session_id.clone(), row.id.clone())).collect::<Vec<_>>());
+            match rows.as_deref() {
+                Some([(Some(session), Some(short_id))]) => probe.ids = Some((session.clone(), short_id.clone())),
+                Some([]) => {
+                    w.note(LEFT, false, format!("NOT KNOWN: a start of {name} was asked for and no session is listed under that exact name. If one appears, it is this check's: keep the folder"));
+                    continue;
+                }
+                other => {
+                    w.note(LEFT, false, format!("NOT KNOWN: under the exact name {name} the list shows {other:?}. Nothing was stopped: keep the folder"));
+                    continue;
+                }
+            }
+        }
+        let (session, short_id) = probe.ids.clone().expect("set above");
+        let stopped = w.claude.stop(&short_id).await;
+        w.say(format!("  {name}: the stop of {short_id}: {}", reply_said(&stopped)));
+        let asleep = w
+            .until(&format!("  {name}: no process"), Duration::from_secs(120), async || {
+                Some(registry::sight(registry::read(&w.claude.agents().await).as_ref(), &session)).filter(|sight| matches!(sight, Sight::NoProcess | Sight::Gone))
+            })
+            .await;
+        if asleep.is_none() {
+            let row = w.listed().await.and_then(|listed| registry::row_of(&listed, &session).map(row_said));
+            w.note(LEFT, false, format!("{name} ({short_id}) MAY STILL RUN: {row:?}. Its removal is not asked for. Stop it by hand, by that short id; keep the folder"));
+            continue;
+        }
+        let removed = w.claude.remove(&short_id, None).await;
+        w.say(format!("  {name}: the removal of {short_id}: {}", reply_said(&removed)));
+        let after = registry::sight(w.listed().await.as_ref(), &session);
+        let own = w.own(&name);
+        let branch = git(&w.checkout, &["branch", "--list", &format!("worktree-{name}")]);
+        let clean = after == Sight::Gone && !own.exists();
+        let what = if clean { "removed" } else { "KEPT by Claude Code, or not known; nothing was thrown away here" };
+        w.note(LEFT, clean, format!("{name} ({short_id}): {what}. The list: {after:?}; its worktree is there: {}; its branch: {branch:?}", own.exists()));
+    }
+}
+
+/// Step 3: see the module's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: starts two real Claude Code sessions in worktrees of their own; run by hand with BOT_HQ_LIVE=worktree"]
+async fn live_3_worktree() {
+    let Some((dir, step)) = live_dir() else { return };
+    if step != "worktree" {
+        return;
+    }
+    // The fixture of step 1, and nothing else: its checkout, cloned from its own remote.
+    let checkout = dir.join("local").join("native").join("checkouts").join(PROJECT);
+    let origin = git(&checkout, &["remote", "get-url", "origin"]).expect("the fixture's checkout: run the step `enable` in this folder first");
+    let same = matches!((Path::new(&origin).canonicalize(), dir.join("remote.git").canonicalize()), (Ok(found), Ok(own)) if found == own);
+    assert!(same, "the checkout at {} is of {origin}, not of this folder's own remote: nothing is started", checkout.display());
+
+    let stamp = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+    let kept = dir.join(format!("probe-{stamp}"));
+    fs::create_dir_all(&kept).expect("the probe's own folder");
+    // The real `claude`, as the area runs it: the same program, the same short list of the
+    // app's variables, the same folder for the commands that belong to no project.
+    let neutral = dir.join("local").join("native").join("neutral");
+    fs::create_dir_all(&neutral).expect("the neutral folder");
+    let mut w = Worktrees { claude: RealClaude::new(neutral), checkout, kept: kept.clone(), began: Instant::now(), looked_for: Vec::new() };
+    let mut names: Vec<String> = task_env(std::env::vars_os()).into_iter().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+    names.sort();
+    w.say(format!("the variables a `claude` command is given here (names only): {names:?}"));
+    let version = std::process::Command::new("claude").arg("--version").env_clear().envs(task_env(std::env::vars_os())).output();
+    w.say(format!("claude --version: {:?}", version.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())));
+
+    let mut probes = Vec::new();
+    for which in ["a", "b"] {
+        // Not a run's name: the app that runs on this machine looks at nothing named like this.
+        let name = format!("probe-w-{stamp}-{which}");
+        let settings = probe_settings(&kept, &name).expect("the probe's settings file");
+        let hash = { use sha2::Digest; format!("{:x}", sha2::Sha256::digest(fs::read(&settings).expect("the settings file"))) };
+        w.say(format!("a probe is named {name} before anything is started; its settings file {} (sha256 {hash})", settings.display()));
+        probes.push(Probe { name, settings, asked: false, ids: None });
+    }
+    fs::write(kept.join("names.txt"), probes.iter().map(|probe| format!("{}\n", probe.name)).collect::<String>()).expect("the names, written down");
+    let (mut a, mut b) = { let b = probes.pop().unwrap(); (probes.pop().unwrap(), b) };
+
+    let came = std::panic::AssertUnwindSafe(worktree_probe(&mut w, &mut a, &mut b)).catch_unwind().await;
+    match &came {
+        Ok(Ok(())) => w.say("the probe went through its steps"),
+        Ok(Err(why)) => w.say(format!("THE PROBE STOPPED: {why:#}")),
+        Err(_) => w.say("THE PROBE BROKE OFF (a panic): see above"),
+    }
+    worktree_way_out(&mut w, &mut [&mut a, &mut b]).await;
+
+    println!("\n== What was looked for ==");
+    for (what, observed, saw) in &w.looked_for {
+        println!("{} | {what} | {saw}", if *observed { "OBSERVED    " } else { "NOT OBSERVED" });
+    }
+    println!("The folder {} is left as it is; what the probe kept is in {}.", dir.display(), kept.display());
+    assert!(matches!(came, Ok(Ok(()))), "the probe did not go through its steps: see above");
 }
 
 /// A stand-in for `claude`, for the one test below: a launch is listed as a
