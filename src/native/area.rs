@@ -58,7 +58,7 @@ use crate::native::driver::keep::{self, Drivers};
 use crate::native::driver::requests::Requests;
 use crate::native::followups::FollowUps;
 #[cfg(unix)]
-use crate::native::followups::{Ended, HookServer, Moment, Offered};
+use crate::native::followups::{Counted, Ended, HookServer, Moment, Offered};
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
 use crate::native::report::{self, Report as RunReport};
@@ -307,8 +307,13 @@ impl Native {
         if !wanted.still() {
             return Ok(());
         }
-        // A turn's end that nothing waits for is offered to the project's Driver, where the app has Drivers.
-        let offered = self.drivers.as_ref().map(|drivers| Offered { moment: drivers_moment(self.db.clone(), Arc::clone(drivers)), wait: crate::native::hook::TURN_END_WAIT });
+        // A turn's end that nothing waits for is offered to the project's Driver, where the app has
+        // Drivers; and every turn's end that was counted is said to them, for what was not told.
+        let offered = self.drivers.as_ref().map(|drivers| Offered {
+            moment: drivers_moment(self.db.clone(), Arc::clone(drivers)),
+            wait: crate::native::hook::TURN_END_WAIT,
+            counted: Some(drivers_counted(self.db.clone(), Arc::clone(drivers))),
+        });
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind_with(socket, self.follow_ups.clone(), offered).await?));
         // Making the server waited: the word may have come meanwhile. Asked again, so that
         // nothing is set to look for an app that is closing.
@@ -805,6 +810,25 @@ fn drivers_moment(db: NativeDb, drivers: Arc<Drivers>) -> Moment {
     })
 }
 
+/// What the hook's server says to the Drivers once a turn's end was counted
+/// on a run and its question is answered: the keeper of the run's project is
+/// told that there may be a turn end its Driver was not told of. The project
+/// is read from the area's own records. Nothing is done when it cannot be
+/// read, or when the project has no keeper: the count is on its run, and is
+/// found at the next look.
+#[cfg(unix)]
+fn drivers_counted(db: NativeDb, drivers: Arc<Drivers>) -> Counted {
+    Arc::new(move |run: i64| {
+        let (db, drivers) = (db.clone(), Arc::clone(&drivers));
+        Box::pin(async move {
+            let project: Result<Option<String>, _> = sqlx::query_scalar("SELECT t.project FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").bind(run).fetch_optional(db.pool()).await;
+            if let Ok(Some(project)) = project {
+                drivers.untold(&project);
+            }
+        })
+    })
+}
+
 /// The project a task belongs to. `None` when that cannot be told: whoever
 /// is told then reads every project again.
 async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
@@ -1097,6 +1121,15 @@ mod tests {
         }
     }
 
+    /// [`eventually`], for what has to be read to be asked.
+    async fn eventually_async<F: std::future::Future<Output = bool>>(what: &str, holds: impl Fn() -> F) {
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !holds().await {
+            assert!(Instant::now() < limit, "never came about: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     /// The area's end begins with the projects' Drivers, and goes no further
     /// while one of them still has something under way: the watcher looks
     /// on, the hook's server listens, and the database stays open. Asked
@@ -1146,6 +1179,11 @@ mod tests {
     /// the Driver then sends the session is the hook's answer at once,
     /// while the Driver's turn still runs. With no conversation the hook is
     /// answered at once, and nothing is saved for the Driver.
+    ///
+    /// And no turn's end is lost to a Driver that was not there for it:
+    /// each is counted on its run when its question comes, and what the
+    /// Driver was not told of then, it is told once it is at rest, in one
+    /// message of bot-hq's own. A turn's end begins no conversation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tasks_turn_end_is_told_to_its_projects_driver_and_answered_with_what_the_driver_sends() {
         use crate::native::driver::keep::stand_in::{TestWorld, THREAD};
@@ -1167,28 +1205,44 @@ mod tests {
             })
         };
         let turns = || async { sqlx::query_as::<_, (String, String, Option<String>)>("SELECT role, channel, delivery FROM driver_turns ORDER BY id").fetch_all(area.db.pool()).await.unwrap() };
+        // The run's turn ends: counted, the Driver told of for sure, and told of or not, which is not known.
+        let counts = || async { sqlx::query_as::<_, (i64, i64, Option<i64>)>("SELECT turn_ends, told_turn_ends, told_unsure FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
+        let carried = || async { sqlx::query_scalar::<_, Option<String>>("SELECT carries FROM driver_turns WHERE role = 'automated' ORDER BY id").fetch_all(area.db.pool()).await.unwrap() };
+        let over = |turn: &'static str| json!({"threadId": THREAD, "turn": {"id": turn, "status": "completed"}});
         // Far less than the 20 seconds a turn's end is held open for at most.
         let at_once = Duration::from_secs(8);
 
-        // No conversation with the Driver in this run.
+        // No conversation with the Driver in this run: nothing is saved for it, and none is
+        // begun. The turn's end is counted on its run all the same.
         let (printed, took) = hook("Done.").await.unwrap();
         assert_eq!(printed, "");
         assert!(took < at_once, "{took:?}");
-        assert_eq!(turns().await, []);
-
-        // A conversation, at rest.
+        assert_eq!((turns().await, counts().await), (vec![], (1, 0, None)));
         let drivers = Arc::clone(area.drivers().expect("the Drivers"));
+        assert!(matches!(drivers.status("pilot").standing, keep::Standing::Absent), "a turn's end began a conversation");
+
+        // A conversation. Once its first turn is over, the Driver is told of the turn end it
+        // was not there for: by task and run, as bot-hq's own message, and with no hand-over.
         let (mut codex, _seen) = driven.prepare();
         drivers.say("pilot", "r-1", None, "Hello.").await.expect("the first message");
         codex.first_steps().await;
         codex.takes("t1").await;
-        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t1", "status": "completed"}})).await;
+        codex.notify("turn/completed", over("t1")).await;
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (run 1), turn end 1, at 20"), "{text}");
+        let entry: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turn_end"]["value"].as_str().unwrap()).unwrap();
+        assert!(entry["state"].as_str().is_some_and(|state| state.starts_with("none")) && entry.get("hand_over").is_none(), "{entry}");
+        eventually_async("the Driver is on record as told", || async { counts().await == (1, 1, None) }).await;
+        assert_eq!(carried().await, [Some("[[1,1]]".to_string())]);
+        codex.notify("turn/completed", over("t2")).await;
         eventually("the Driver at rest", || drivers.status("pilot").turn.is_none() && drivers.status("pilot").waiting == 0 && matches!(drivers.status("pilot").standing, keep::Standing::Running(_))).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // The turn's end is told to the Driver: the task and the run from the area's own records.
+        // The next turn's end is told to the Driver while its question is held open: the task
+        // and the run from the area's own records.
         let asking = hook("All tests pass. Shall I open the pull request?");
-        let asked = codex.takes("t2").await;
+        let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("[bot-hq, not the user] The session of task 1 (run 1) has ended a turn."), "{text}");
         let entry: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turn_end"]["value"].as_str().unwrap()).unwrap();
@@ -1202,16 +1256,32 @@ mod tests {
         let said: Value = serde_json::from_str(&printed).expect("the hook printed its answer");
         assert_eq!(said["reason"], format!("[follow-up {tag} from the Driver] Yes, open it."));
         assert!(took < at_once, "{took:?}");
-        assert!(drivers.status("pilot").turn.as_ref().is_some_and(|turn| turn.id == "t2"), "the Driver's turn was not the one that still runs");
-        assert_eq!(turns().await, [("user".to_string(), "chat".to_string(), Some("submitted".to_string())), ("automated".to_string(), "automated".to_string(), Some("submitted".to_string()))]);
+        assert!(drivers.status("pilot").turn.as_ref().is_some_and(|turn| turn.id == "t3"), "the Driver's turn was not the one that still runs");
+        let (user, own) = (("user".to_string(), "chat".to_string(), Some("submitted".to_string())), ("automated".to_string(), "automated".to_string(), Some("submitted".to_string())));
+        assert_eq!(turns().await, [user.clone(), own.clone(), own.clone()]);
         let route: String = sqlx::query_scalar("SELECT claim_route FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(area.db.pool()).await.unwrap();
         assert_eq!(route, "turn_end");
+        // That turn's end was counted when its question came, though the question was answered
+        // with a message in the end; its own message named it, and was handed over.
+        assert_eq!((counts().await, carried().await.last().cloned()), ((2, 2, None), Some(Some("[[1,2]]".to_string()))));
 
-        // The next turn's end finds the Driver in its turn: the hook is answered at once, and the Driver is not told.
+        // The next turn's end finds the Driver in its turn: the hook is answered at once, and the
+        // Driver is not told now. It is counted, and stays untold while that turn runs.
         let (printed, took) = hook("Opened.").await.unwrap();
         assert_eq!(printed, "");
         assert!(took < at_once, "{took:?}");
-        assert_eq!(turns().await.len(), 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((turns().await.len(), counts().await), (3, (3, 2, None)));
+        // Once the Driver's turn is over, it is told of it.
+        codex.notify("turn/completed", over("t3")).await;
+        let asked = codex.takes("t4").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("task 1 (run 1), turn end 3, at 20") && !text.contains("turn end 2") && !text.contains("Opened."), "{text}");
+        eventually_async("the Driver is on record as told of the third", || async { counts().await == (3, 3, None) }).await;
+        assert_eq!(turns().await, [user, own.clone(), own.clone(), own]);
+        codex.notify("turn/completed", over("t4")).await;
+        // Nothing more is told: nothing is untold.
+        assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

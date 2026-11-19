@@ -3950,7 +3950,22 @@ uncertain: number;
 /**
  * Sessions that were found beside the run's own.
  */
-copies: number }
+copies: number; 
+/**
+ * How many turns of its session have ended with no message handed
+ * over: counted when each turn's end asked, before it was offered to
+ * anybody.
+ */
+turn_ends: number; 
+/**
+ * Up to which of them the project's Driver was told for sure.
+ */
+told_turn_ends: number; 
+/**
+ * Up to which of them a message to the Driver named them, when what
+ * became of that message is not known. `null`: no such message.
+ */
+told_unsure: number | null }
 /**
  * What a Save did.
  */

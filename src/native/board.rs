@@ -108,6 +108,15 @@ pub struct RunView {
     pub uncertain: i64,
     /// Sessions that were found beside the run's own.
     pub copies: i64,
+    /// How many turns of its session have ended with no message handed
+    /// over: counted when each turn's end asked, before it was offered to
+    /// anybody.
+    pub turn_ends: i64,
+    /// Up to which of them the project's Driver was told for sure.
+    pub told_turn_ends: i64,
+    /// Up to which of them a message to the Driver named them, when what
+    /// became of that message is not known. `null`: no such message.
+    pub told_unsure: Option<i64>,
 }
 
 /// A project with its tasks, by number.
@@ -201,7 +210,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
    FROM tasks t";
 
 const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
-        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because,
+        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -292,6 +301,9 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         on_their_way: row.try_get("on_their_way")?,
         uncertain: row.try_get("uncertain")?,
         copies: row.try_get("copies")?,
+        turn_ends: row.try_get("turn_ends")?,
+        told_turn_ends: row.try_get("told_turn_ends")?,
+        told_unsure: row.try_get("told_unsure")?,
     })
 }
 
@@ -425,8 +437,8 @@ mod tests {
             "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (4, 'other', 1, 'tasks/001-x.md', 'X', 'agreed', 'then', 'then')",
             // Task 1: an earlier run that is over, and the one that goes on.
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, started_at, ended_at) VALUES (1, 1, 'bhq-pilot-t1-r1-aaaa', 'session-1', 'sess1', 'gone', 't0', 't1')",
-            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit)
-             VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123')",
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit, turn_ends, told_turn_ends, told_unsure)
+             VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123', 5, 2, 3)",
             // Task 3: its run is over, with a message that never left, and a reason that is stale.
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1')",
             // Run 1: one arrived, one never seen to arrive.
@@ -499,6 +511,9 @@ mod tests {
                 on_their_way: 1,
                 uncertain: 1,
                 copies: 1,
+                turn_ends: 5,
+                told_turn_ends: 2,
+                told_unsure: Some(3),
             }
         );
         assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));

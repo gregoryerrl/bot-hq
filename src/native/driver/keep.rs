@@ -80,6 +80,36 @@
 //! dispatch itself, after everything that was waited for, and an offer that
 //! no longer stands sends nothing. Its row then says so.
 //!
+//! **A turn end the Driver was not told of when it came is told later.**
+//! Every turn end of a task's session that hands no message over is counted
+//! on its run before it is offered to anybody (`runs.turn_ends`,
+//! `followups::FollowUps::heard`). A run has turn ends the Driver was not
+//! told of while that count is above both what the Driver was told for sure
+//! (`runs.told_turn_ends`) and what a message named whose hand-over is not
+//! known (`runs.told_unsure`). That is a fact of the run, and no queue:
+//! nothing is deleted to make room, and nothing is lost when the Driver is
+//! busy, or absent.
+//! - **Every message of bot-hq's own records which turn ends it names**
+//!   (`driver_turns.carries`: each run with its count, as read when the
+//!   message was saved). The message a turn end is told with while its
+//!   hook's question is held open names its own run. A message of turn ends
+//!   that were not told names up to [`UNTOLD_AT_ONCE`] runs, oldest first.
+//! - **What a message named is settled by that message's own outcome, in
+//!   the write that records the outcome.** Handed over: the Driver was told,
+//!   up to the counts the message named (a turn end counted since stays
+//!   untold). Not sent: nothing changes, and they are named again. Not
+//!   known: they are marked as "not known whether the Driver was told", and
+//!   never named again by themselves. A message that an earlier run of the
+//!   app left as being handed over is such a one; one that it left waiting
+//!   never left bot-hq, is closed as not sent, and its turn ends stay
+//!   untold.
+//! - **The keeper looks when it is at rest** and something may be there:
+//!   after a turn of the Driver's has ended, when the hook's server says
+//!   that a turn end was counted ([`Drivers::untold`]), and once after it
+//!   was made. A message of turn ends that were not told is saved and handed
+//!   over like any other of bot-hq's own, and begins no conversation: with
+//!   none, the counts wait on their runs.
+//!
 //! **The area's end** ([`Drivers::end`]): no new word is taken; every
 //! conversation is ended; every keeper is waited for until nothing of it is
 //! under way; then the Driver's requests must be at rest. Only then may the
@@ -114,6 +144,9 @@ use crate::native::library::Library;
 
 /// The most characters one message of the user's has.
 pub const MESSAGE_CHARS: usize = 100_000;
+/// How many runs one message of turn ends that were not told names at most.
+/// The others stay untold, and go with the next.
+pub const UNTOLD_AT_ONCE: usize = 12;
 /// The most bytes the id of a message has.
 const REQUEST_BYTES: usize = 64;
 /// How many turns one page of the history holds.
@@ -508,11 +541,83 @@ pub struct TaskTurnEnd {
 /// ended. An error says the same (the keeper went away).
 pub type Through = oneshot::Receiver<()>;
 
+/// What a message of bot-hq's own is of.
+#[derive(Debug, Clone)]
+enum Own {
+    /// A task's turn end, told while its hook's question is held open: what
+    /// is handed over beside the message, and the offer it was taken for.
+    TurnEnd(HandedOver, Offer),
+    /// Turn ends the Driver was not told of when they came, in one message:
+    /// each run with the count of its turn ends that the message names.
+    Untold(Vec<(i64, i64)>),
+}
+
+impl Own {
+    fn handed(&self) -> Option<&HandedOver> {
+        match self {
+            Own::TurnEnd(handed, _) => Some(handed),
+            Own::Untold(_) => None,
+        }
+    }
+
+    fn offer(&self) -> Option<&Offer> {
+        match self {
+            Own::TurnEnd(_, offer) => Some(offer),
+            Own::Untold(_) => None,
+        }
+    }
+}
+
+/// A run's turn ends that the Driver was not told of, as one look found
+/// them: the run, its task, how many turn ends the run has, and when the
+/// last one was counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Untold {
+    run: i64,
+    task: i64,
+    count: i64,
+    at: Option<String>,
+}
+
+/// Which runs' turn ends a message names, as `driver_turns.carries` holds
+/// it: `[[run, count], …]`.
+fn carries_as_json(carries: &[(i64, i64)]) -> String {
+    json!(carries.iter().map(|(run, count)| json!([run, count])).collect::<Vec<_>>()).to_string()
+}
+
+/// [`carries_as_json`], read back. What cannot be read names nothing.
+fn carries_of(kept: &str) -> Vec<(i64, i64)> {
+    let Ok(Value::Array(pairs)) = serde_json::from_str::<Value>(kept) else {
+        return Vec::new();
+    };
+    pairs.iter().filter_map(|pair| Some((pair.get(0)?.as_i64()?, pair.get(1)?.as_i64()?))).collect()
+}
+
+/// Settle what a message of bot-hq's own named, by what became of its
+/// hand-over, within the change that records that outcome. Handed over: the
+/// Driver was told of each run's turn ends up to the count the message
+/// named. Not known: up to that count it is not known whether the Driver
+/// was told. Not sent: nothing changes. A count never goes down.
+async fn settle_carried(within: &mut sqlx::SqliteConnection, carries: &[(i64, i64)], delivery: Delivery) -> sqlx::Result<()> {
+    let column = match delivery {
+        Delivery::Submitted => "told_turn_ends",
+        Delivery::Unknown => "told_unsure",
+        _ => return Ok(()),
+    };
+    for (run, count) in carries {
+        sqlx::query(&format!("UPDATE runs SET {column} = MAX(COALESCE({column}, 0), ?) WHERE id = ?")).bind(count).bind(run).execute(&mut *within).await?;
+    }
+    Ok(())
+}
+
 /// A word for a keeper.
 enum Ask {
     Say { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
     /// A task's session has ended a turn. Taken only by a Driver at rest.
     TurnEnded { ended: TaskTurnEnd, reply: oneshot::Sender<Result<Through, Refused>> },
+    /// A turn's end was counted on a run of the project: there may be one
+    /// the Driver was not told of. Looked for once the Driver is at rest.
+    Untold,
     End { conversation: String, reply: oneshot::Sender<Result<(), Refused>> },
     Interrupt { conversation: String, turn: String, reply: oneshot::Sender<Result<(), Refused>> },
     /// The area is ending: take no new word, and end what is there.
@@ -524,9 +629,14 @@ enum Ask {
 enum Write {
     /// Is the project enabled, and is a message under this id on record?
     Lookup { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
-    /// Save a message of the user's; or, with `ended`, bot-hq's own message
-    /// of a task's turn end, which nobody waits to hear saved.
-    Insert { request: String, text: String, conversation: String, opened: bool, ended: Option<(HandedOver, Offer)>, reply: Option<oneshot::Sender<Result<Said, Refused>>> },
+    /// Save a message of the user's; or, with `ended`, a message of
+    /// bot-hq's own, which nobody waits to hear saved.
+    Insert { request: String, text: String, conversation: String, opened: bool, ended: Option<Own>, reply: Option<oneshot::Sender<Result<Said, Refused>>> },
+    /// Which runs of the project have turn ends the Driver was not told of.
+    Untold,
+    /// Put right what an earlier run of the app left of bot-hq's own
+    /// messages: asked once, before anything else of this keeper.
+    Leftovers,
     /// Save a finished message of the Driver's.
     Heard { conversation: String, item: Option<String>, turn: Option<String>, phase: Option<String>, text: String },
     /// The conversation is over: mark what of it was never handed over.
@@ -547,7 +657,10 @@ struct Existing {
 /// What came of a write.
 enum Written {
     Looked { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>>, found: Result<(bool, Option<Existing>)> },
-    Inserted { request: String, text: String, conversation: String, opened: bool, ended: Option<(HandedOver, Offer)>, reply: Option<oneshot::Sender<Result<Said, Refused>>>, row: Result<i64> },
+    /// With the row, which runs' turn ends the message names: as saved with it.
+    Inserted { request: String, text: String, conversation: String, opened: bool, ended: Option<Own>, reply: Option<oneshot::Sender<Result<Said, Refused>>>, row: Result<(i64, Vec<(i64, i64)>)> },
+    Untold(Result<Vec<Untold>>),
+    Leftovers(Result<()>),
     Heard(Result<()>),
     Settled { conversation: String, came: Result<()> },
     Unsent { row: i64, came: Result<()> },
@@ -584,6 +697,8 @@ struct Delivered {
     conversation: String,
     outcome: Outcome,
     on_record: OnRecord,
+    /// Which runs' turn ends the message named.
+    carries: Vec<(i64, i64)>,
 }
 
 /// What came of asking Codex to interrupt a turn, as far as it is known.
@@ -607,9 +722,10 @@ struct Interrupted {
 struct Queued {
     row: i64,
     text: String,
-    /// The turn end it tells of, and the offer it was taken for, when it is
-    /// bot-hq's own message of one.
-    ended: Option<(HandedOver, Offer)>,
+    /// What it is of, when it is a message of bot-hq's own.
+    ended: Option<Own>,
+    /// Which runs' turn ends it names, as saved with it.
+    carries: Vec<(i64, i64)>,
 }
 
 /// A task's turn end that the Driver is being told of: from the taking of
@@ -1015,6 +1131,17 @@ struct Keeper {
     /// The hand-over under way is of bot-hq's own message, and not of one
     /// of the user's.
     own_delivery: bool,
+    /// There may be turn ends of the project's runs that the Driver was not
+    /// told of: looked for once it is at rest ([`Self::look_for_untold`]).
+    untold_due: bool,
+    /// A look for them is under way.
+    untold_looking: bool,
+    /// What this keeper put into a message whose hand-over did not end as
+    /// "not sent" and whose outcome could not be written down: each run
+    /// with the highest such count. The record does not know of these, so
+    /// they are kept here, and not named again by this keeper. (After a
+    /// restart the message's row, left as being handed over, says so.)
+    unrecorded: HashMap<i64, i64>,
     activity: VecDeque<Activity>,
     activity_bytes: usize,
     activity_dropped: u64,
@@ -1142,12 +1269,14 @@ impl Keeper {
                     // Told as being saved before its saving begins, like any message.
                     self.saving.insert(request.clone());
                     self.moment = Some(Moment { conversation: conversation.clone(), request: request.clone(), row: None, turn: None, over });
-                    self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some((handed, ended.offer)), reply: None });
+                    self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some(Own::TurnEnd(handed, ended.offer)), reply: None });
                     self.dirty = true;
                     through
                 });
                 let _ = reply.send(came);
             }
+            // Looked for when the Driver is at rest, and not before: see `look_for_untold`.
+            Ask::Untold => self.untold_due = true,
             Ask::End { conversation, reply } => {
                 let came = match self.conv.as_mut() {
                     Some(conv) if conv.id == conversation => match &conv.lost {
@@ -1314,7 +1443,7 @@ impl Keeper {
                         }
                     }
                 }
-                Ok(row) => {
+                Ok((row, carries)) => {
                     // From being saved to being held, in one telling.
                     self.saving.remove(&request);
                     self.held.insert(row, conversation.clone());
@@ -1328,7 +1457,7 @@ impl Keeper {
                     }
                     match self.conv.as_mut().filter(|conv| conv.id == conversation) {
                         Some(conv) => {
-                            conv.queue.push_back(Queued { row, text, ended });
+                            conv.queue.push_back(Queued { row, text, ended, carries });
                             if opened {
                                 self.open(conversation, row);
                             }
@@ -1356,7 +1485,58 @@ impl Keeper {
                     self.note_trouble(format!("a message that was not handed over could not be marked so: {}", said(&failed)));
                 }
             }
+            Written::Untold(found) => {
+                self.untold_looking = false;
+                self.dirty = true;
+                match found {
+                    // Looked for again at the next thing that may bring one: nothing is lost by this.
+                    Err(failed) => self.note_trouble(format!("which turn ends the Driver was not told of could not be read: {}", said(&failed))),
+                    Ok(found) => self.tell_untold(found),
+                }
+            }
+            Written::Leftovers(came) => {
+                if let Err(failed) = came {
+                    self.note_trouble(format!("what an earlier run of bot-hq left of its own messages to the Driver could not be put right: {}", said(&failed)));
+                }
+            }
         }
+    }
+
+    /// Look for turn ends the Driver was not told of, when there may be
+    /// some and the Driver is at rest: a conversation is there, no turn
+    /// runs, and nothing is on its way to it. With no conversation nothing
+    /// is looked for: a turn's end begins none, and the counts wait on
+    /// their runs.
+    fn look_for_untold(&mut self) {
+        if !self.untold_due || self.untold_looking || self.at_rest().is_err() {
+            return;
+        }
+        self.untold_due = false;
+        self.untold_looking = true;
+        self.lane.push_back(Write::Untold);
+        self.dirty = true;
+    }
+
+    /// Tell the Driver of the turn ends a look found, in one message of
+    /// bot-hq's own. Asked again here whether the Driver is at rest: what
+    /// came meanwhile goes first, and the look is made again after it.
+    fn tell_untold(&mut self, found: Vec<Untold>) {
+        // What this keeper named already, in a message whose outcome the record does not have.
+        let found: Vec<Untold> = found.into_iter().filter(|one| self.unrecorded.get(&one.run).is_none_or(|named| one.count > *named)).collect();
+        if found.is_empty() {
+            return;
+        }
+        let Ok(conversation) = self.at_rest() else {
+            self.untold_due = true;
+            return;
+        };
+        let request = format!("turn-ends-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let text = prompts::turn_ends_untold(&found.iter().map(|one| (one.task, one.run, one.count, one.at.clone())).collect::<Vec<_>>());
+        let carries: Vec<(i64, i64)> = found.iter().map(|one| (one.run, one.count)).collect();
+        // Told as being saved before its saving begins, like any message.
+        self.saving.insert(request.clone());
+        self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some(Own::Untold(carries)), reply: None });
+        self.dirty = true;
     }
 
     /// The conversation a new message is for: the one it names, when that is
@@ -1443,14 +1623,14 @@ impl Keeper {
             return;
         }
         let (Some(client), Some(mut standing)) = (conv.client.clone(), self.standing.clone()) else { return };
-        let Some(Queued { row, text, ended: turn_end }) = conv.queue.pop_front() else { return };
-        self.own_delivery = turn_end.is_some();
+        let Some(Queued { row, text, ended: own, carries }) = conv.queue.pop_front() else { return };
+        self.own_delivery = own.is_some();
         let (db, world, project, gate) = (self.db.clone(), Arc::clone(&self.world), self.project.clone(), self.gate.clone());
         let (conversation, earlier, generation, ended) = (conv.id.clone(), conv.earlier.clone(), Arc::clone(&conv.generation), Arc::clone(&conv.ended));
         let within = self.limits.start + START_MARGIN;
         self.delivery = Some(Box::pin(async move {
             // Its row was not touched: it still says that the message waits.
-            let untouched = |why: String| Delivered { row, conversation: conversation.clone(), outcome: Outcome::NotSent(why), on_record: OnRecord::StillWaiting };
+            let untouched = |why: String| Delivered { row, conversation: conversation.clone(), outcome: Outcome::NotSent(why), on_record: OnRecord::StillWaiting, carries: Vec::new() };
             let never = |why: &String| format!("it was never handed over: {why}");
             let thread = match thread_of(&mut standing, within).await {
                 Ok(thread) => thread,
@@ -1460,7 +1640,7 @@ impl Keeper {
                 return untouched(never(why));
             }
             // A turn end's message is for an offer: one that no longer stands is not acted on.
-            let (handed, offer) = (turn_end.as_ref().map(|(handed, _)| handed), turn_end.as_ref().map(|(_, offer)| offer));
+            let (handed, offer) = (own.as_ref().and_then(Own::handed), own.as_ref().and_then(Own::offer));
             let withdrawn = || offer.is_some_and(|offer| !offer.stands());
             if withdrawn() {
                 return untouched(NO_LONGER_HELD.to_string());
@@ -1509,13 +1689,13 @@ impl Keeper {
                     "additionalContext": digest.context(),
                     "clientUserMessageId": format!("bhq-turn-{row}"),
                 });
-                let asked = match offer {
+                let asked = match &own {
                     None => client.request("turn/start", params).await,
-                    // A turn end's message may wait for room in the client's queue (a writer that is
-                    // behind, a Codex that reads nothing), and its offer may run out meanwhile. So it
-                    // is asked once more where the request is queued, and one that no longer stands
-                    // queues nothing.
-                    Some(offer) => match client.request_if("turn/start", params, || offer.stands() && ended.get().is_none()).await {
+                    // A message of bot-hq's own may wait for room in the client's queue (a writer
+                    // that is behind, a Codex that reads nothing). A turn end's offer may run out
+                    // meanwhile, and the conversation may be ended. So it is asked once more where
+                    // the request is queued, and what no longer stands queues nothing.
+                    Some(_) => match client.request_if("turn/start", params, || offer.is_none_or(Offer::stands) && ended.get().is_none()).await {
                         Ok(asked) => asked,
                         Err(NeverQueued) => {
                             break Outcome::NotSent(match ended.get() {
@@ -1533,16 +1713,27 @@ impl Keeper {
                 Outcome::Unknown(why) => (Delivery::Unknown, Some(why.clone()), None),
             };
             gate.pass().await;
+            // One change: what became of the hand-over, and with it what that settles of the
+            // turn ends the message named. Neither is on record without the other.
             let kept_on_record = match gate.fails("outcome") {
                 true => Err(sqlx::Error::PoolClosed),
                 false => {
-                    sqlx::query("UPDATE driver_turns SET delivery = ?, delivery_note = ?, turn_id = ? WHERE id = ? AND delivery = 'handing'")
-                        .bind(word.word())
-                        .bind(note)
-                        .bind(turn)
-                        .bind(row)
-                        .execute(db.pool())
-                        .await
+                    async {
+                        let mut change = db.pool().begin().await?;
+                        let done = sqlx::query("UPDATE driver_turns SET delivery = ?, delivery_note = ?, turn_id = ? WHERE id = ? AND delivery = 'handing'")
+                            .bind(word.word())
+                            .bind(note)
+                            .bind(turn)
+                            .bind(row)
+                            .execute(&mut *change)
+                            .await?;
+                        if done.rows_affected() == 1 {
+                            settle_carried(&mut change, &carries, word).await?;
+                        }
+                        change.commit().await?;
+                        Ok::<_, sqlx::Error>(done)
+                    }
+                    .await
                 }
             };
             let on_record = match kept_on_record {
@@ -1550,7 +1741,7 @@ impl Keeper {
                 Ok(_) => OnRecord::Unwritten("its row no longer said that it was being handed over".to_string()),
                 Err(failed) => OnRecord::Unwritten(kept(&failed.to_string(), WHY_BYTES)),
             };
-            Delivered { row, conversation, outcome, on_record }
+            Delivered { row, conversation, outcome, on_record, carries }
         }));
     }
 
@@ -1590,6 +1781,14 @@ impl Keeper {
             // handed over: it reads as "not known", which is what is known of it here.
             OnRecord::Unwritten(why) => {
                 self.let_go_of(done.row);
+                // What the message named may have reached the Driver, and the record does not
+                // say so: this keeper does not name it again.
+                if !matches!(done.outcome, Outcome::NotSent(_)) {
+                    for (run, count) in &done.carries {
+                        let named = self.unrecorded.entry(*run).or_insert(0);
+                        *named = (*named).max(*count);
+                    }
+                }
                 self.note_trouble(format!("what became of handing a message over could not be written down ({why}): its row says no more than that it was being handed over"));
             }
             // Nothing left bot-hq for it. When its conversation is over, what marks that
@@ -1636,6 +1835,8 @@ impl Keeper {
                 let Some(turn) = words("/turn/id") else { return };
                 conv.turn_over(&turn);
                 self.dirty = true;
+                // The Driver may come to rest now: what it was not told of meanwhile is looked for.
+                self.untold_due = true;
                 match words("/turn/status").as_deref() {
                     Some("failed") => {
                         let why = words("/turn/error/message").unwrap_or_else(|| "Codex gave no reason".to_string());
@@ -1763,6 +1964,9 @@ impl Keeper {
     /// Move on with whatever can be moved on with. Waits for nothing.
     fn advance(&mut self) {
         self.settle_moment();
+        // Before the next write is taken up: a look that is due goes into the lane now, so that
+        // it is begun in this same step when nothing stands before it.
+        self.look_for_untold();
         if self.writing.is_none() {
             if let Some(next) = self.lane.pop_front() {
                 self.writing = Some(self.write(next));
@@ -1823,31 +2027,101 @@ impl Keeper {
             }),
             Write::Insert { request, text, conversation, opened, ended, reply } => Box::pin(async move {
                 gate.pass().await;
-                // Whose it is comes from who asked for it: the window's command, or bot-hq itself at a task's turn end.
+                // Whose it is comes from who asked for it: the window's command, or bot-hq itself.
                 let (over, from) = match ended {
                     None => (Channel::Chat, Speaker::User),
                     Some(_) => (Channel::Automated, Speaker::Automated),
                 };
-                let row = match gate.fails("insert") {
-                    true => Err(sqlx::Error::PoolClosed),
-                    false => sqlx::query(
-                    "INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting')",
+                // One change: the message, and which runs' turn ends it names. A turn end that is
+                // told while its hook's question is held open names its own run, with the count
+                // the run has now: the one that was made when that question came.
+                let saved = async {
+                    if gate.fails("insert") {
+                        return Err(sqlx::Error::PoolClosed);
+                    }
+                    let mut change = db.pool().begin().await?;
+                    let carries: Vec<(i64, i64)> = match &ended {
+                        None => Vec::new(),
+                        Some(Own::Untold(carries)) => carries.clone(),
+                        Some(Own::TurnEnd(handed, _)) => {
+                            let count: Option<i64> = sqlx::query_scalar("SELECT turn_ends FROM runs WHERE id = ?").bind(handed.run).fetch_optional(&mut *change).await?;
+                            count.filter(|count| *count > 0).map(|count| (handed.run, count)).into_iter().collect()
+                        }
+                    };
+                    let named = (!carries.is_empty()).then(|| carries_as_json(&carries));
+                    let row = sqlx::query(
+                        "INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery, carries)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?)",
+                    )
+                    .bind(&project)
+                    .bind(over.word())
+                    .bind(from.word())
+                    .bind(&text)
+                    .bind(now())
+                    .bind(&request)
+                    .bind(&conversation)
+                    .bind(i64::from(opened))
+                    .bind(named)
+                    .execute(&mut *change)
+                    .await?
+                    .last_insert_rowid();
+                    change.commit().await?;
+                    Ok((row, carries))
+                }
+                .await;
+                let row = saved.context("saving the message");
+                Written::Inserted { request, text, conversation, opened, ended, reply, row }
+            }),
+            Write::Untold => Box::pin(async move {
+                gate.pass().await;
+                // The oldest first, and so many at most: the others stay untold, and go with the next.
+                let found = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
+                    "SELECT r.id, r.task_id, r.turn_ends, r.turn_end_at
+                       FROM runs r JOIN tasks t ON t.id = r.task_id
+                      WHERE t.project = ? AND r.turn_ends > MAX(r.told_turn_ends, COALESCE(r.told_unsure, 0))
+                      ORDER BY r.turn_end_at, r.id LIMIT ?",
                 )
                 .bind(&project)
-                .bind(over.word())
-                .bind(from.word())
-                .bind(&text)
-                .bind(now())
-                .bind(&request)
-                .bind(&conversation)
-                .bind(i64::from(opened))
-                .execute(db.pool())
-                .await,
+                .bind(UNTOLD_AT_ONCE as i64)
+                .fetch_all(db.pool())
+                .await
+                .map(|rows| rows.into_iter().map(|(run, task, count, at)| Untold { run, task, count, at }).collect())
+                .context("reading which turn ends the Driver was not told of");
+                Written::Untold(found)
+            }),
+            Write::Leftovers => Box::pin(async move {
+                gate.pass().await;
+                // This keeper is the project's one keeper in this run of the app, and has saved
+                // nothing yet: a message of bot-hq's own that still waits, or is still being handed
+                // over, was left so by an earlier run.
+                let came = async {
+                    let mut change = db.pool().begin().await?;
+                    let left: Vec<(i64, String, String)> =
+                        sqlx::query_as("SELECT id, delivery, carries FROM driver_turns WHERE project = ? AND role = ? AND carries IS NOT NULL AND delivery IN ('waiting', 'handing')")
+                            .bind(&project)
+                            .bind(Speaker::Automated.word())
+                            .fetch_all(&mut *change)
+                            .await?;
+                    for (row, delivery, carries) in left {
+                        match delivery.as_str() {
+                            // It may have left: whether the Driver was told is not known, and it is not told again by itself.
+                            "handing" => settle_carried(&mut change, &carries_of(&carries), Delivery::Unknown).await?,
+                            // It never left: closed as that. What it named stays untold, and is named again.
+                            _ => {
+                                sqlx::query("UPDATE driver_turns SET delivery = 'not_sent', delivery_note = ? WHERE id = ? AND delivery = 'waiting'")
+                                    .bind("it was never handed over: bot-hq was closed first")
+                                    .bind(row)
+                                    .execute(&mut *change)
+                                    .await?;
+                            }
+                        }
+                    }
+                    change.commit().await?;
+                    Ok::<_, sqlx::Error>(())
                 }
-                .map(|done| done.last_insert_rowid())
-                .context("saving the message");
-                Written::Inserted { request, text, conversation, opened, ended, reply, row }
+                .await
+                .context("putting right what an earlier run left of bot-hq's own messages");
+                Written::Leftovers(came)
             }),
             Write::Heard { conversation, item, turn, phase, text } => Box::pin(async move {
                 gate.pass().await;
@@ -1875,19 +2149,34 @@ impl Keeper {
                 gate.pass().await;
                 let never = format!("it was never handed over: {why}");
                 let unknown = format!("the conversation ended before what became of handing this over was on record: {why}");
-                // Both notes are chosen by what the row said before this statement.
-                let came = sqlx::query(
-                    "UPDATE driver_turns SET delivery_note = CASE delivery WHEN 'handing' THEN ? ELSE ? END,
-                                             delivery = CASE delivery WHEN 'handing' THEN 'unknown' ELSE 'not_sent' END
-                     WHERE project = ? AND conversation = ? AND delivery IN ('waiting', 'handing')",
-                )
-                .bind(&unknown)
-                .bind(&never)
-                .bind(&project)
-                .bind(&conversation)
-                .execute(db.pool())
+                // One change. A message of bot-hq's own that is still being handed over ends as
+                // "not known" here: what it named is marked so with it. Both notes are chosen by
+                // what the row said before the statement.
+                let came = async {
+                    let mut change = db.pool().begin().await?;
+                    let in_doubt: Vec<String> = sqlx::query_scalar("SELECT carries FROM driver_turns WHERE project = ? AND conversation = ? AND delivery = 'handing' AND carries IS NOT NULL")
+                        .bind(&project)
+                        .bind(&conversation)
+                        .fetch_all(&mut *change)
+                        .await?;
+                    for carries in in_doubt {
+                        settle_carried(&mut change, &carries_of(&carries), Delivery::Unknown).await?;
+                    }
+                    sqlx::query(
+                        "UPDATE driver_turns SET delivery_note = CASE delivery WHEN 'handing' THEN ? ELSE ? END,
+                                                 delivery = CASE delivery WHEN 'handing' THEN 'unknown' ELSE 'not_sent' END
+                         WHERE project = ? AND conversation = ? AND delivery IN ('waiting', 'handing')",
+                    )
+                    .bind(&unknown)
+                    .bind(&never)
+                    .bind(&project)
+                    .bind(&conversation)
+                    .execute(&mut *change)
+                    .await?;
+                    change.commit().await?;
+                    Ok::<_, sqlx::Error>(())
+                }
                 .await
-                .map(|_| ())
                 .context("marking what was never handed over");
                 Written::Settled { conversation, came }
             }),
@@ -2187,7 +2476,8 @@ impl Drivers {
             last: None,
             notes: None,
             standing: None,
-            lane: VecDeque::new(),
+            // Asked before anything else of this keeper: what an earlier run left of bot-hq's own messages.
+            lane: VecDeque::from([Write::Leftovers]),
             writing: None,
             opening: None,
             delivery: None,
@@ -2201,6 +2491,10 @@ impl Drivers {
             looking: 0,
             moment: None,
             own_delivery: false,
+            // Looked for once the first conversation has come to rest: what the runs hold from before.
+            untold_due: true,
+            untold_looking: false,
+            unrecorded: HashMap::new(),
             activity: VecDeque::new(),
             activity_bytes: 0,
             activity_dropped: 0,
@@ -2265,6 +2559,16 @@ impl Drivers {
     /// which is asked at the dispatch itself.
     pub async fn turn_ended(&self, project: &str, ended: TaskTurnEnd) -> Result<Through, Refused> {
         self.ask(project, false, move |reply| Ask::TurnEnded { ended, reply }).await
+    }
+
+    /// Say that a turn's end was counted on a run of `project`: there may
+    /// be one its Driver was not told of. The keeper looks once the Driver
+    /// is at rest. Nothing is done for a project that has no keeper: a
+    /// turn's end begins no conversation, and the count waits on its run.
+    pub fn untold(&self, project: &str) {
+        if let Ok(asks) = self.asks_of(project, false) {
+            let _ = asks.send(Ask::Untold);
+        }
     }
 
     /// End `conversation` of `project`'s Driver: its Codex process, with
@@ -4022,8 +4326,9 @@ mod tests {
             let drivers = Arc::clone(&t.drivers);
             tokio::spawn(async move { drivers.say(PROJECT, "r-1", None, "Hello.").await })
         };
-        // The lookup goes through; the saving itself waits at the test's gate.
-        gate.add_permits(1);
+        // What an earlier run left is looked at first, and the lookup goes through; the saving
+        // itself waits at the test's gate.
+        gate.add_permits(2);
         until("its saving to be told", || t.drivers.saving(PROJECT).contains("r-1")).await;
         assert_eq!(rows(&t.db).await, 0, "the message was saved before its saving was told");
         gate.add_permits(1_000);
@@ -4231,6 +4536,311 @@ mod tests {
     async fn row_of(db: &NativeDb, id: i64) -> (String, Option<String>) {
         let now = row(db, id).await;
         (now.0.unwrap_or_default(), now.1)
+    }
+
+    // ---- Turn ends the Driver was not told of when they came ----
+
+    /// A task of the project and a run of it whose session has ended
+    /// `turn_ends` turns with no message handed over, the last at `at`: as
+    /// the hook's server counts them.
+    async fn a_run(db: &NativeDb, task: i64, run: i64, turn_ends: i64, at: &str) {
+        sqlx::query("INSERT OR IGNORE INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (?1, 'pilot', ?1, 'tasks/' || ?1 || '.md', 'A task', 'running', 'then', 'then')")
+            .bind(task)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, turn_ends, turn_end_at) VALUES (?1, ?2, 'bhq-pilot-t' || ?2 || '-r' || ?1 || '-a1b2', ?3, ?4)").bind(run).bind(task).bind(turn_ends).bind(at).execute(db.pool()).await.unwrap();
+    }
+
+    /// Another turn of the run's session has ended, counted at `at`.
+    async fn another_turn_end(db: &NativeDb, run: i64, at: &str) {
+        sqlx::query("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ?").bind(at).bind(run).execute(db.pool()).await.unwrap();
+    }
+
+    /// A run's turn ends: counted, the Driver told of for sure, and named in
+    /// a message of which it is not known what became.
+    async fn counts(db: &NativeDb, run: i64) -> (i64, i64, Option<i64>) {
+        sqlx::query_as("SELECT turn_ends, told_turn_ends, told_unsure FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap()
+    }
+
+    async fn until_counts(db: &NativeDb, run: i64, wanted: (i64, i64, Option<i64>)) {
+        for _ in 0..600 {
+            if counts(db, run).await == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("run {run} never stood at {wanted:?}: {:?}", counts(db, run).await);
+    }
+
+    /// What each of bot-hq's own rows names of turn ends, oldest first.
+    async fn carried(db: &NativeDb) -> Vec<Option<String>> {
+        sqlx::query_scalar("SELECT carries FROM driver_turns WHERE role = 'automated' ORDER BY id").fetch_all(db.pool()).await.unwrap()
+    }
+
+    const UNTOLD_OPENS: &str = "[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: ";
+
+    /// A turn end that came while the Driver was in a turn is told once
+    /// that turn is over: in one message of bot-hq's own, by task and run,
+    /// saved and handed over like any other, with no hand-over beside it.
+    /// What the message named is settled when it is handed over, up to the
+    /// count it named: a turn end that was counted while the message was on
+    /// its way stays untold, and is told with the next.
+    #[tokio::test]
+    async fn a_turn_end_the_driver_was_not_told_of_is_told_once_it_is_at_rest() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        // The first turn runs. A session ends a turn meanwhile, and the hook's server says so.
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        t.drivers.untold(PROJECT);
+        assert!(codex.hears_nothing().await, "the Driver was told of a turn's end while its own turn ran");
+        assert_eq!(automated(&t.db).await.len(), 0);
+
+        turn_over(&mut codex, "t1").await;
+        // The request is heard, and not answered yet.
+        let heard = codex.hear().await;
+        assert_eq!(heard["method"], "turn/start", "{heard}");
+        let text = heard["params"]["input"][0]["text"].as_str().expect("the message's text").to_string();
+        assert_eq!(text, format!("{UNTOLD_OPENS}task 3 (run 7), turn end 1, at 2026-11-19T10:00:00.000Z. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report."));
+        // The six records, and the sixth says that no hand-over comes with this message.
+        let context = heard["params"]["additionalContext"].as_object().expect("the records");
+        let entry: Value = serde_json::from_str(context[memory::TURN_END_KEY]["value"].as_str().unwrap()).unwrap();
+        assert!(context.len() == 6 && entry["state"].as_str().is_some_and(|state| state.starts_with("none")) && entry.get("hand_over").is_none(), "{entry}");
+        // Saved as bot-hq's own, in the conversation that is there, with what it names.
+        let saved = automated(&t.db).await;
+        assert_eq!(saved.len(), 1);
+        let row = saved[0].0;
+        assert!(saved[0].1 == text && saved[0].2.as_deref().is_some_and(|id| id.starts_with("turn-ends-")), "{saved:?}");
+        let (conversation, opened): (String, i64) = sqlx::query_as("SELECT conversation, opened FROM driver_turns WHERE id = ?").bind(row).fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!((conversation, opened, carried(&t.db).await), (first.conversation.clone(), 0, vec![Some("[[7,1]]".to_string())]));
+        // Nothing is settled before the hand-over's outcome is there.
+        assert_eq!(counts(&t.db, 7).await, (1, 0, None));
+        // The session ends another turn while the message is on its way.
+        another_turn_end(&t.db, 7, "2026-11-19T10:05:00.000Z").await;
+        t.drivers.untold(PROJECT);
+        codex.say(json!({"id": heard["id"], "result": {"turn": {"id": "t2", "status": "inProgress", "items": []}}})).await;
+        until_delivery(&t.db, row, "submitted").await;
+        // Told up to the count the message named, and no further.
+        assert_eq!(counts(&t.db, 7).await, (2, 1, None));
+        // It never counted as a message of the user's that waits.
+        assert_eq!(t.drivers.status(PROJECT).waiting, 0);
+        assert!(codex.hears_nothing().await, "the next was told while the message's own turn ran");
+
+        turn_over(&mut codex, "t2").await;
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 3 (run 7), turn end 2, at 2026-11-19T10:05:00.000Z. ")), "{text}");
+        until_counts(&t.db, 7, (2, 2, None)).await;
+        assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string()), Some("[[7,2]]".to_string())]);
+        // Nothing is untold now: nothing more is said, whoever says that something may be there.
+        turn_over(&mut codex, "t3").await;
+        t.drivers.untold(PROJECT);
+        assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
+        assert_eq!(automated(&t.db).await.len(), 2);
+    }
+
+    /// A turn's end begins no conversation: with none, nothing is told and
+    /// no keeper is made, and the count waits on its run. Once a
+    /// conversation is there and its first turn is over, the Driver is
+    /// told. And at most twelve runs are named in one message, the oldest
+    /// first; the others go with the next.
+    #[tokio::test]
+    async fn thirteen_untold_turn_ends_are_told_in_one_message_of_twelve_and_one_more() {
+        let t = world().await;
+        // Thirteen runs, each with one turn end; the higher the run, the earlier its turn end.
+        for n in 1..=13 {
+            a_run(&t.db, 100 + n, n, 1, &format!("2026-11-19T10:{:02}:00.000Z", 30 - n)).await;
+        }
+        t.drivers.untold(PROJECT);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(matches!(t.drivers.status(PROJECT).standing, Standing::Absent) && rows(&t.db).await == 0, "a turn's end began a conversation, or was saved for one");
+
+        let (mut codex, _seen, _first) = begun(&t).await;
+        assert!(codex.hears_nothing().await, "the Driver was told before its first turn was over");
+        turn_over(&mut codex, "t1").await;
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        // The twelve whose turn ends are the oldest: runs 13 down to 2.
+        let named: Vec<i64> = text.match_indices("(run ").map(|(at, _)| text[at + 5..].split(')').next().unwrap().parse().unwrap()).collect();
+        assert_eq!(named, (2..=13).rev().collect::<Vec<i64>>(), "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 113 (run 13), turn end 1, at 2026-11-19T10:17:00.000Z; task 112 (run 12), ")), "{text}");
+        until_counts(&t.db, 13, (1, 1, None)).await;
+        assert_eq!(counts(&t.db, 1).await, (1, 0, None), "a run the message did not name was settled by it");
+        turn_over(&mut codex, "t2").await;
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 101 (run 1), turn end 1, at 2026-11-19T10:29:00.000Z. ")), "{text}");
+        until_counts(&t.db, 1, (1, 1, None)).await;
+        turn_over(&mut codex, "t3").await;
+        assert!(codex.hears_nothing().await);
+    }
+
+    /// A turn end that is told while its hook's question is held open names
+    /// its own run with the count the run has then, and is settled by what
+    /// becomes of its own hand-over. Handed over: the Driver was told. Not
+    /// sent (its offer had run out): nothing is settled, and it is told
+    /// later with the others.
+    #[tokio::test]
+    async fn a_turn_end_told_at_once_is_settled_by_its_own_hand_over() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = at_rest(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
+        let _through = t.drivers.turn_ended(PROJECT, ended).await.expect("a Driver at rest took no turn end");
+        let asked = codex.takes("t2").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with("[bot-hq, not the user] The session of task 3 (run 7) has ended a turn.")));
+        until_counts(&t.db, 7, (1, 1, None)).await;
+        assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string())]);
+        // Its turn over, nothing is untold: no second telling of the same turn end.
+        turn_over(&mut codex, "t2").await;
+        assert!(codex.hears_nothing().await, "a turn end that was told at once was told again");
+
+        // The next one's offer runs out before its message leaves: nothing was sent, nothing is settled.
+        another_turn_end(&t.db, 7, "2026-11-19T10:05:00.000Z").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
+        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let _through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free");
+        until("its message to be saved", || t.drivers.saving(PROJECT).is_empty()).await;
+        until_rows(&t.db, 3).await;
+        offer.withdraw();
+        *t.world.before_digest.lock().unwrap() = None;
+        gate.add_permits(1_000);
+        let row = automated(&t.db).await[1].0;
+        until_delivery(&t.db, row, "not_sent").await;
+        assert_eq!((counts(&t.db, 7).await, carried(&t.db).await[1].clone()), ((2, 1, None), Some("[[7,2]]".to_string())));
+        // It is told with what was not told, once the Driver is seen to be at rest again.
+        t.drivers.untold(PROJECT);
+        let asked = codex.takes("t3").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with(&format!("{UNTOLD_OPENS}task 3 (run 7), turn end 2, at 2026-11-19T10:05:00.000Z. "))), "{asked}");
+        until_counts(&t.db, 7, (2, 2, None)).await;
+    }
+
+    /// A message whose hand-over ended with it not known whether Codex took
+    /// it marks what it named as that: it is not known whether the Driver
+    /// was told. Such a turn end is not named again by itself; a later one
+    /// of the same run is.
+    #[tokio::test]
+    async fn a_hand_over_that_is_not_known_marks_what_it_named_and_names_it_no_more() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        turn_over(&mut codex, "t1").await;
+        // Codex answers the message with an error of its own: whether it took it is not known.
+        let asked = codex.refuse("turn/start", -32603, "internal error").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with(UNTOLD_OPENS)));
+        let row = automated(&t.db).await[0].0;
+        until_delivery(&t.db, row, "unknown").await;
+        assert_eq!(counts(&t.db, 7).await, (1, 0, Some(1)));
+        // The doubt whether a turn runs ends with a later turn; the Driver is at rest again, and is not told of that turn end again.
+        let again = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Are you there?").await.unwrap();
+        codex.takes("t2").await;
+        until_delivery(&t.db, again.turn, "submitted").await;
+        turn_over(&mut codex, "t2").await;
+        t.drivers.untold(PROJECT);
+        assert!(codex.hears_nothing().await, "a turn end of which it is not known whether the Driver was told was told again");
+        assert_eq!((automated(&t.db).await.len(), counts(&t.db, 7).await), (1, (1, 0, Some(1))));
+        // A later turn end of the same run is untold, and is told.
+        another_turn_end(&t.db, 7, "2026-11-19T10:09:00.000Z").await;
+        t.drivers.untold(PROJECT);
+        let asked = codex.takes("t3").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (run 7), turn end 2, at 2026-11-19T10:09:00.000Z")), "{asked}");
+        until_counts(&t.db, 7, (2, 2, Some(1))).await;
+    }
+
+    /// The same when the outcome itself could not be written down: the
+    /// record then knows nothing of the hand-over, and the keeper that made
+    /// it does not name those turn ends again in this run of the app.
+    #[tokio::test]
+    async fn what_a_message_named_is_not_named_again_when_its_outcome_could_not_be_written() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        t.drivers.fail_write(Some("outcome"));
+        turn_over(&mut codex, "t1").await;
+        codex.takes("t2").await;
+        until("the hand-over to be through", || t.drivers.status(PROJECT).trouble.as_ref().is_some_and(|trouble| trouble.last.contains("could not be written down"))).await;
+        t.drivers.fail_write(None);
+        // The record: still being handed over, and nothing settled.
+        let row = automated(&t.db).await[0].0;
+        assert_eq!((row_of(&t.db, row).await.0.as_str(), counts(&t.db, 7).await), ("handing", (1, 0, None)));
+        turn_over(&mut codex, "t2").await;
+        t.drivers.untold(PROJECT);
+        assert!(codex.hears_nothing().await, "what a message named was named again though the message may have been taken");
+        // When the conversation ends, the row left as being handed over is marked as not known, and what it named with it.
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        until_delivery(&t.db, row, "unknown").await;
+        assert_eq!(counts(&t.db, 7).await, (1, 0, Some(1)));
+    }
+
+    /// What an earlier run of the app left of bot-hq's own messages is put
+    /// right before a keeper does anything else. One that was left as being
+    /// handed over may have left: what it named is marked as not known
+    /// whether the Driver was told, and is not told again. One that still
+    /// waited never left: it is closed as not sent, and what it named is
+    /// told. A message of the user's that was left is not touched.
+    #[tokio::test]
+    async fn what_an_earlier_run_left_of_its_own_messages_is_put_right_first() {
+        let t = world().await;
+        a_run(&t.db, 3, 7, 2, "2026-11-19T10:00:00.000Z").await;
+        a_run(&t.db, 4, 8, 1, "2026-11-19T10:01:00.000Z").await;
+        for (role, channel, delivery, carries) in [("automated", "automated", "handing", Some("[[7,2]]")), ("automated", "automated", "waiting", Some("[[8,1]]")), ("user", "chat", "waiting", None), ("user", "chat", "handing", None)] {
+            sqlx::query("INSERT INTO driver_turns (project, channel, role, text, created_at, request, conversation, opened, delivery, carries) VALUES ('pilot', ?, ?, 'left', 'then', ?, 'c-earlier', 0, ?, ?)")
+                .bind(channel)
+                .bind(role)
+                .bind(format!("left-{role}-{delivery}"))
+                .bind(delivery)
+                .bind(carries)
+                .execute(t.db.pool())
+                .await
+                .unwrap();
+        }
+        let left = || async { sqlx::query_as::<_, (String, String, Option<String>)>("SELECT role, delivery, delivery_note FROM driver_turns WHERE conversation = 'c-earlier' ORDER BY id").fetch_all(t.db.pool()).await.unwrap() };
+
+        let (mut codex, _seen, _first) = begun(&t).await;
+        let now = left().await;
+        assert_eq!(now.iter().map(|(role, delivery, _)| (role.as_str(), delivery.as_str())).collect::<Vec<_>>(), [("automated", "handing"), ("automated", "not_sent"), ("user", "waiting"), ("user", "handing")], "{now:?}");
+        assert!(now[1].2.as_deref().is_some_and(|note| note.contains("bot-hq was closed first")), "{now:?}");
+        assert_eq!((counts(&t.db, 7).await, counts(&t.db, 8).await), ((2, 0, Some(2)), (1, 0, None)));
+        // Once the first turn is over: the one that never left is told, and the one in doubt is not.
+        turn_over(&mut codex, "t1").await;
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 4 (run 8), turn end 1, at 2026-11-19T10:01:00.000Z. ")) && !text.contains("run 7"), "{text}");
+        until_counts(&t.db, 8, (1, 1, None)).await;
+        assert_eq!(counts(&t.db, 7).await, (2, 0, Some(2)));
+    }
+
+    /// A message of turn ends that were not told is not sent once its
+    /// conversation is ended, and settles nothing then; and nothing is told
+    /// when the Drivers end. What was not told stays on its runs.
+    #[tokio::test]
+    async fn an_end_while_the_message_is_made_ready_sends_nothing_and_settles_nothing() {
+        let t = world().await;
+        let (mut codex, _seen, first) = begun(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        // The message is saved, and waits where its records are gathered.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
+        turn_over(&mut codex, "t1").await;
+        until_rows(&t.db, 2).await;
+        let row = automated(&t.db).await[0].0;
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        *t.world.before_digest.lock().unwrap() = None;
+        gate.add_permits(1_000);
+        let now = until_delivery(&t.db, row, "not_sent").await;
+        assert!(now.1.as_deref().is_some_and(|note| note.contains("never handed over")), "{now:?}");
+        assert_eq!(counts(&t.db, 7).await, (1, 0, None));
+        assert!(codex.hears(Duration::from_millis(200)).await.is_none_or(|heard| heard["method"] != "turn/start"), "a message was handed over after its conversation was ended");
+
+        // And at the Drivers' end nothing is told: a keeper with something untold ends, and the count stays.
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        t.drivers.untold(PROJECT);
+        assert_eq!(t.drivers.end(Instant::now() + Duration::from_secs(5)).await, Ok(()));
+        assert_eq!((automated(&t.db).await.len(), counts(&t.db, 7).await), (0, (1, 0, None)));
+        assert!(codex.hears(Duration::from_millis(100)).await.is_none_or(|heard| heard["method"] != "turn/start"));
     }
 
     /// A message of the user's after a turn end carries the sixth record

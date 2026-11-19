@@ -423,6 +423,15 @@ fn tasks_entry(from: &Gathered) -> String {
                 if run.asking.is_some() {
                     seen.insert("asks".into(), json!(true));
                 }
+                // How many of its turns have ended, and up to which of them bot-hq told the
+                // Driver: so the first message of a conversation shows what it was not told of.
+                if run.turn_ends > 0 {
+                    seen.insert("turn_ends".into(), json!(run.turn_ends));
+                    seen.insert("told".into(), json!(run.told_turn_ends));
+                    if let Some(unsure) = run.told_unsure.filter(|unsure| *unsure > run.told_turn_ends) {
+                        seen.insert("not_known_whether_told".into(), json!(unsure));
+                    }
+                }
                 row.insert("session".into(), Value::Object(seen));
             }
             Value::Object(row)
@@ -794,6 +803,9 @@ mod tests {
             on_their_way: 0,
             uncertain: 0,
             copies: 0,
+            turn_ends: 0,
+            told_turn_ends: 0,
+            told_unsure: None,
         }
     }
 
@@ -883,6 +895,19 @@ mod tests {
         ]), "{tasks}");
         assert_eq!(tasks["tasks_by_status"], json!({"done": 1, "idea": 1, "running": 1}));
         assert!(tasks.get("not_listed").is_none() && !by_key(&digest, "bot_hq_tasks").value.contains("what the session said") && !by_key(&digest, "bot_hq_tasks").value.contains("worktrees"));
+        // A run whose turns have ended says how many, and up to which of them the Driver was told:
+        // so a conversation's first message shows what it was not told of. A count the record
+        // cannot vouch for is said as that, and only where it says more than what is sure.
+        let mut with_ends = gathered();
+        for (turn_ends, told, unsure, shown) in [
+            (4, 1, None, json!({"run": 7, "sight": "working", "asks": true, "turn_ends": 4, "told": 1})),
+            (4, 1, Some(3), json!({"run": 7, "sight": "working", "asks": true, "turn_ends": 4, "told": 1, "not_known_whether_told": 3})),
+            (4, 4, Some(3), json!({"run": 7, "sight": "working", "asks": true, "turn_ends": 4, "told": 4})),
+        ] {
+            let run = with_ends.board.as_mut().unwrap().as_mut().unwrap().tasks.iter_mut().find_map(|task| task.run.as_mut()).expect("the task with a session");
+            (run.turn_ends, run.told_turn_ends, run.told_unsure) = (turn_ends, told, unsure);
+            assert_eq!(read(by_key(&Digest::of(&with_ends), "bot_hq_tasks"))["tasks"][0]["session"], shown);
+        }
         // The library: the task files are told with the tasks.
         let files = read(by_key(&digest, "bot_hq_library"));
         assert_eq!(files["files"], json!([{"path": "decisions.md", "about": "What was decided, and why"}]), "{files}");

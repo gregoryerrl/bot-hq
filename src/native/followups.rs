@@ -228,6 +228,13 @@ pub struct Ended {
 /// its taker's own to finish, or not to make, by what [`Offer::stands`] says.
 pub type Moment = Arc<dyn Fn(Ended) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Whoever is told that a turn's end of the run it names was counted
+/// ([`FollowUps::heard`]): once the hook's question has its answer, whatever
+/// became of the offer. It is a word that something may be there to be told,
+/// and no more: what is there is on the run. It is short: the answer was
+/// written, and only the hook's own last word waits behind it.
+pub type Counted = Arc<dyn Fn(i64) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// What keeps a run's waiting messages back, whichever way they would go
 /// (`r`: the run, `t`: its task).
 const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL";
@@ -665,6 +672,13 @@ impl FollowUps {
         let found = match self.claim(asked.run, Route::TurnEnd).await? {
             Some(claimed) => AtTurnEnd::Claimed(claimed),
             None => {
+                // No message is handed over at this look: the session's turn has ended, and
+                // whoever follows the task for its user is to hear of it. It is counted here, on
+                // the run, before the turn's end is offered to anybody, so that an offer nobody
+                // takes loses nothing; and whatever keeps a message back (a hold, an open view)
+                // keeps no count back. A look that hands a message over is not counted: that
+                // session goes on. What the question is answered with later does not change this.
+                sqlx::query("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ?").bind(now()).bind(asked.run).execute(self.db.pool()).await?;
                 self.looked().await;
                 AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await? }
             }
@@ -691,7 +705,7 @@ mod socket {
     use anyhow::{bail, ensure, Context, Result};
     use tokio::time::Instant;
 
-    use super::{sends_back, AtTurnEnd, Ended, FollowUps, Moment, Offer, Route};
+    use super::{sends_back, AtTurnEnd, Counted, Ended, FollowUps, Moment, Offer, Route};
     use crate::native::hook::{Answer, Report, TurnEnd};
     use crate::native::rest::Word;
 
@@ -701,6 +715,8 @@ mod socket {
     pub struct Offered {
         pub moment: Moment,
         pub wait: Duration,
+        /// Told of every turn's end that was counted, after its answer.
+        pub counted: Option<Counted>,
     }
 
     /// The longest path a Unix socket can be bound to on macOS, with room to spare.
@@ -946,6 +962,8 @@ mod socket {
         // until its answer is written: a claim is made and its answer sent,
         // or neither.
         let (found, place) = follow_ups.heard(&asked).await.ok()?;
+        // A first look that handed nothing over counted the turn's end on its run.
+        let counted = offered.as_ref().and_then(|offered| offered.counted.clone()).filter(|_| matches!(found, AtTurnEnd::Nothing { .. }));
         let claimed = match (found, offered, offer) {
             (AtTurnEnd::Claimed(claimed), ..) => Some(claimed),
             (AtTurnEnd::Nothing { open: true }, Some(offered), Some(offer)) => {
@@ -980,6 +998,11 @@ mod socket {
         // short by a stop, or lost its hook says nothing.
         if let (None, Some(place), true) = (&claimed, place, written) {
             follow_ups.rests().publish(place, Word::of(asked.in_flight, asked.scheduled));
+        }
+        // The turn's end is on its run, and its offer is over: whoever tells of what was not
+        // told hears that something may be there. Whether the offer was taken is theirs to see.
+        if let Some(counted) = counted {
+            counted(asked.run).await;
         }
         let claimed = claimed?;
         // The claim stands whatever comes now. A stop shortens the wait for the report.
@@ -1044,6 +1067,43 @@ mod tests {
 
     fn question(run: i64, session: &str) -> TurnEnd {
         TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()), last_message: Default::default(), in_flight: None, scheduled: None }
+    }
+
+    /// A turn's end that hands no message over is counted on its run, at the
+    /// question's own look, with the time. One that hands a message over is
+    /// not: that session goes on. What keeps a message back (a hold, an open
+    /// view) keeps no count back. And only the run's own session, in this
+    /// version of the words, is counted for.
+    #[tokio::test]
+    async fn a_turn_end_that_hands_no_message_over_is_counted_on_its_run() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let counted = || async { sqlx::query_as::<_, (i64, Option<String>)>("SELECT turn_ends, turn_end_at FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap() };
+        assert_eq!(counted().await, (0, None));
+        // Nothing waits for the session.
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true });
+        let (count, at) = counted().await;
+        assert!(count == 1 && at.as_deref().is_some_and(|at| at.starts_with("20")), "{count} {at:?}");
+        // A message is handed over at the look.
+        f.enqueue(run, "Go on.", Sender::User).await.unwrap();
+        assert!(matches!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Claimed(_)));
+        assert_eq!(counted().await.0, 1, "a turn's end that was answered with a message was counted");
+        // A message waits and is kept back: the task is on hold, then its session is open in a view.
+        f.enqueue(run, "And this.", Sender::User).await.unwrap();
+        sqlx::query("UPDATE tasks SET hold = 1").execute(db.pool()).await.unwrap();
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false });
+        assert_eq!(counted().await.0, 2, "a turn's end of a task on hold was not counted");
+        sqlx::query("UPDATE tasks SET hold = 0").execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET attached = 1").execute(db.pool()).await.unwrap();
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false });
+        assert_eq!(counted().await.0, 3, "a turn's end of a session that is open in a view was not counted");
+        // Another session with the run's settings, and another version of the words: told nothing, and counted for nothing.
+        let mut other_version = question(run, SESSION);
+        other_version.v = PROTOCOL + 1;
+        for not_the_runs in [question(run, "another-session"), other_version] {
+            assert_eq!(f.at_turn_end(&not_the_runs).await.unwrap(), AtTurnEnd::NotTheRuns);
+        }
+        assert_eq!(counted().await.0, 3);
     }
 
     /// What a turn's end is given, and what an acceptance settles, also turn
@@ -1738,7 +1798,7 @@ mod tests {
             let (f, run) = world(&db).await;
             let (told, offered) = tokio::sync::mpsc::unbounded_channel();
             let through = Arc::new(tokio::sync::Semaphore::new(0));
-            let offer = Offered { moment: moment(told, Arc::clone(&through)), wait };
+            let offer = Offered { moment: moment(told, Arc::clone(&through)), wait, counted: None };
             let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(offer)).await.unwrap();
             Held { _dir: dir, f, run, server, offered, through }
         }
@@ -1924,7 +1984,7 @@ mod tests {
                         })
                     })
                 };
-                let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG })).await.unwrap();
+                let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG, counted: None })).await.unwrap();
 
                 let mut older = Caller::asking(server.path(), &naming(run, Some(0), Some(0))).await;
                 for _ in 0..300 {
@@ -1970,6 +2030,54 @@ mod tests {
             h.server.shut_down(Duration::from_secs(5)).await.expect("the held exchange ended with the server");
             assert_eq!(caller.hear().await, "");
             assert_eq!(h.f.rests().standing(h.run).word, None);
+        }
+
+        /// The turn's end is counted at its question's first look, and what
+        /// the question is answered with in the end changes nothing of that:
+        /// a message that is queued while the question is held open is its
+        /// answer, and the turn's end stays counted, once. Whoever is told
+        /// of counted turn ends is told of this one once, after the answer
+        /// was written. A question whose first look hands a message over
+        /// counts nothing, and nobody is told.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_is_counted_at_its_first_look_whatever_it_is_answered_with() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let (told, mut offered) = tokio::sync::mpsc::unbounded_channel();
+            let through = Arc::new(tokio::sync::Semaphore::new(0));
+            let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<i64>();
+            let counted: Counted = Arc::new(move |run| {
+                let said = said.clone();
+                Box::pin(async move {
+                    let _ = said.send(run);
+                })
+            });
+            let offer = Offered { moment: moment(told, Arc::clone(&through)), wait: LONG, counted: Some(counted) };
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(offer)).await.unwrap();
+            let count = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap() };
+
+            let mut caller = Caller::asking(server.path(), &question(run, SESSION)).await;
+            tokio::time::timeout(Duration::from_secs(5), offered.recv()).await.expect("the turn's end was not offered").unwrap();
+            // Counted before it was offered; and nobody is told while the question is still open.
+            assert_eq!(count().await, 1);
+            assert!(heard.try_recv().is_err(), "a counted turn end was said before its question was answered");
+            let tag = f.enqueue(run, "Go on.", Sender::Driver).await.unwrap();
+            assert!(caller.hear().await.contains(&tag), "the message that came meanwhile was not the answer");
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), heard.recv()).await.expect("nobody was told of the counted turn end"), Some(run));
+            assert_eq!(count().await, 1, "the answer changed the count that was made at the first look");
+            // The hook hangs up: its exchange is over.
+            drop(caller);
+            serving_some(&server, 0).await;
+
+            // A message waits when the next question comes: it is the answer at once, nothing is counted, nobody is told.
+            let tag = f.enqueue(run, "And again.", Sender::Driver).await.unwrap();
+            let mut caller = Caller::asking(server.path(), &question(run, SESSION)).await;
+            assert!(caller.hear().await.contains(&tag));
+            drop(caller);
+            serving_some(&server, 0).await;
+            assert!(count().await == 1 && heard.try_recv().is_err(), "a turn's end that was answered at its first look was counted, or said");
+            assert!(offered.try_recv().is_err(), "it was offered");
         }
 
         /// In time: a message that is queued while the turn's end is held
@@ -2094,7 +2202,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
             let (f, run) = world(&db).await;
-            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment: never, wait: LONG })).await.unwrap();
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment: never, wait: LONG, counted: None })).await.unwrap();
             // The look has found nothing and has not answered yet: a message is queued now.
             let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
             *f.after_a_look.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
@@ -2117,7 +2225,7 @@ mod tests {
                 tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async { queues.enqueue(ended.run, "Queued in the gap.", Sender::User).await.unwrap() }));
                 Box::pin(std::future::pending())
             });
-            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG })).await.unwrap();
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(Offered { moment, wait: LONG, counted: None })).await.unwrap();
             let began = std::time::Instant::now();
             let mut caller = Caller::asking(server.path(), &question(run, SESSION)).await;
             assert!(caller.hear().await.contains("Queued in the gap."));

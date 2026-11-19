@@ -49,6 +49,9 @@ function run(over: Partial<RunView> = {}): RunView {
     on_their_way: 0,
     uncertain: 0,
     copies: 0,
+    turn_ends: 0,
+    told_turn_ends: 0,
+    told_unsure: null,
     ...over,
   };
 }
