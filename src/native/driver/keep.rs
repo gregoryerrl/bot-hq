@@ -4748,6 +4748,30 @@ mod tests {
         until_counts(&t.db, 7, (2, 2, Some(1))).await;
     }
 
+    /// A message that Codex refuses before it takes anything was not sent:
+    /// it settles nothing of what it named. Those turn ends stay untold, and
+    /// are named again the next time the keeper looks. (Not at once: a
+    /// refusal is not followed by the same message again and again.)
+    #[tokio::test]
+    async fn a_message_that_was_not_sent_settles_nothing_and_its_turn_ends_are_named_again() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        turn_over(&mut codex, "t1").await;
+        // Refused as invalid: Codex does that before it takes anything.
+        codex.refuse("turn/start", -32600, "invalid request").await;
+        let row = automated(&t.db).await[0].0;
+        until_delivery(&t.db, row, "not_sent").await;
+        assert_eq!(counts(&t.db, 7).await, (1, 0, None), "a message that was not sent settled what it named");
+        assert!(codex.hears_nothing().await, "the same message was sent again at once");
+        // The next time something may be there, it is named again, in another message.
+        t.drivers.untold(PROJECT);
+        let asked = codex.takes("t2").await;
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (run 7), turn end 1, at 2026-11-19T10:00:00.000Z")), "{asked}");
+        until_counts(&t.db, 7, (1, 1, None)).await;
+        assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string()), Some("[[7,1]]".to_string())]);
+    }
+
     /// The same when the outcome itself could not be written down: the
     /// record then knows nothing of the hand-over, and the keeper that made
     /// it does not name those turn ends again in this run of the app.
