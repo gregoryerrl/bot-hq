@@ -416,14 +416,17 @@ const PLAIN_TRANSACTIONS: &[(&str, usize, &str)] = &[
 ];
 
 /// How many plain transactions a file opens outside of its tests: a pool's
-/// `begin()` that is awaited, on a line that is no comment, above the file's
-/// `mod tests`.
+/// `begin()` that is awaited, above the file's `mod tests`, in what is no
+/// comment line. Blanks and line ends are taken out first, so a call that
+/// is written over several lines counts like one that is not.
 fn plain_transactions(src: &str) -> usize {
-    src.lines()
+    let own: String = src
+        .lines()
         .take_while(|line| !["mod tests", "pub(crate) mod tests", "pub mod tests"].iter().any(|opens| line.starts_with(opens)))
         .filter(|line| !line.trim_start().starts_with("//"))
-        .map(|line| line.matches(".begin().await").count() + line.matches(".try_begin().await").count())
-        .sum()
+        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    own.matches(".begin().await").count() + own.matches(".try_begin().await").count()
 }
 
 #[test]
@@ -431,6 +434,7 @@ fn a_change_of_the_areas_database_begins_by_taking_the_writers_place() {
     // The count sees what it must, and not what is a comment or a test's.
     assert_eq!(plain_transactions("fn a() {\n    let mut tx = self.db.pool().begin().await?;\n}\n"), 1);
     assert_eq!(plain_transactions("fn a() {\n    let mut tx = pool.begin().await.context(\"x\")?;\n    let other = db.pool().try_begin().await?;\n}\n"), 2);
+    assert_eq!(plain_transactions("fn a() {\n    let mut tx = self\n        .db\n        .pool()\n        .begin()\n        .await?;\n}\n"), 1);
     assert_eq!(plain_transactions("fn a() {\n    // a plain one: pool().begin().await\n    let mut tx = self.db.begin_writing().await?;\n    let counted = self.works.begin();\n}\n"), 0);
     assert_eq!(plain_transactions("fn a() {}\n#[cfg(test)]\nmod tests {\n    let mut tx = db.pool().begin().await.unwrap();\n}\n"), 0);
 
