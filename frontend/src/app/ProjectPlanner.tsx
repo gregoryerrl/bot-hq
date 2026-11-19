@@ -35,6 +35,7 @@ import {
   type Outcome,
   type TaskAction,
 } from "../lib/nativeTasks";
+import { failureOf, type Failure } from "../lib/nativeDriver";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DriverChat } from "../components/DriverChat";
 import { NoteLines, OutcomeStrip, SightChip } from "../components/PlannerParts";
@@ -215,7 +216,9 @@ function ProjectPlannerOf() {
         </div>
       )}
 
-      {board.data && <RunLimit project={project} limit={board.data.project.max_running} action={action} />}
+      {board.data && (
+        <RunLimit project={project} limit={board.data.project.max_running} action={action} readAgain={() => void board.refetch()} />
+      )}
       {board.data && <GitRule project={project} rule={board.data.project.git_rule} action={action} />}
 
       {board.data && groups.length === 0 && (
@@ -385,8 +388,16 @@ function TaskRow({
 
 type Action = ReturnType<typeof usePlannerAction>;
 
-/** How many of the project's tasks may run at a time. */
-function RunLimit({ project, limit, action }: { project: string; limit: number; action: Action }) {
+/**
+ * How many of the project's tasks may run at a time.
+ *
+ * A save that fails is read for what it proves (`failureOf`). Only the
+ * backend's own refusal says that nothing was changed. Anything else, an
+ * answer that never came back above all, says nothing of what was written: it
+ * is not called unsaved, and what is saved is read again (`readAgain`), so the
+ * block's heading shows it. Saving the same number twice does no harm.
+ */
+function RunLimit({ project, limit, action, readAgain }: { project: string; limit: number; action: Action; readAgain: () => void }) {
   // Like the rule for git below: the box follows the saved limit for as long as nothing is
   // being written in it, and what is written is left alone by a change of the saved one.
   const saved = String(limit);
@@ -401,15 +412,38 @@ function RunLimit({ project, limit, action }: { project: string; limit: number; 
     if (most === null) return;
     return action.run(
       "Save the limit",
-      () => invoke<null>("native_project_set_max_running", { project, most }),
-      (): Outcome => ({
-        tone: "success",
-        headline: most === 1 ? "One of its tasks runs at a time now" : `At most ${most} of its tasks run at a time now`,
-        code: null,
-        lines: [
-          "Lowering the limit stops nothing: a session that runs goes on. A task is started, and a sleeping session woken, only while fewer than this many run.",
-        ],
-      }),
+      async (): Promise<Failure | null> => {
+        try {
+          await invoke<null>("native_project_set_max_running", { project, most });
+          return null;
+        } catch (e) {
+          const failure = failureOf(e);
+          if (!failure.sure) readAgain();
+          return failure;
+        }
+      },
+      (failed): Outcome => {
+        if (failed === null) {
+          return {
+            tone: "success",
+            headline: most === 1 ? "One of its tasks runs at a time now" : `At most ${most} of its tasks run at a time now`,
+            code: null,
+            lines: [
+              "Lowering the limit stops nothing: a session that runs goes on. A task is started, and a sleeping session woken, only while fewer than this many run.",
+            ],
+          };
+        }
+        if (failed.sure) return { tone: "error", headline: "The limit was not saved", code: null, lines: [failed.words] };
+        return {
+          tone: "warning",
+          headline: "Whether the limit was saved is not known",
+          code: null,
+          lines: [
+            failed.words,
+            "No answer came back that says whether it was. The project is being read again; once it has been, the number in this block's heading is the saved one. Saving the same number again does no harm.",
+          ],
+        };
+      },
     );
   };
   return (

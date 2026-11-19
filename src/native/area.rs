@@ -173,6 +173,14 @@ pub const DEFAULT_GIT_RULE: &str =
 /// three at a time (the table's own default).
 pub const MOST_AT_ONCE: std::ops::RangeInclusive<i64> = 1..=12;
 
+/// A limit that was not set, where it is known that nothing was written:
+/// the number is not one a project can have, or the project is not enabled
+/// here. Its words say which. A write that failed is not this: what became
+/// of it is its error's to say, and whoever asked is not told that nothing
+/// changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitRefused(pub String);
+
 /// One task as its page shows it: what the area's database holds of it, and
 /// its file as it is at that moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,17 +505,23 @@ impl Native {
     }
 
     /// Say how many of a project's tasks may run at once: from 1 to 12
-    /// ([`MOST_AT_ONCE`]). A number outside that is refused.
+    /// ([`MOST_AT_ONCE`]). A number outside that, and a project that is not
+    /// enabled here, are refused ([`LimitRefused`]): nothing was written
+    /// then. An error says only that the write failed.
     ///
     /// Lowering it stops nothing. The runner asks for the limit only when a
     /// session is to be set going, a start or a wake, and reads it then.
-    pub async fn set_max_running(&self, project: &str, most: i64) -> anyhow::Result<()> {
-        let (least, largest) = (*MOST_AT_ONCE.start(), *MOST_AT_ONCE.end());
-        anyhow::ensure!(MOST_AT_ONCE.contains(&most), "a project runs {least} to {largest} tasks at a time; {most} is not taken");
+    pub async fn set_max_running(&self, project: &str, most: i64) -> anyhow::Result<Result<(), LimitRefused>> {
+        if !MOST_AT_ONCE.contains(&most) {
+            let (least, largest) = (*MOST_AT_ONCE.start(), *MOST_AT_ONCE.end());
+            return Ok(Err(LimitRefused(format!("a project runs {least} to {largest} tasks at a time; {most} is not taken"))));
+        }
         let done = sqlx::query("UPDATE projects_native SET max_running = ? WHERE project = ?").bind(most).bind(project).execute(self.db.pool()).await?;
-        anyhow::ensure!(done.rows_affected() == 1, "the project `{project}` is not enabled for native tasks");
+        if done.rows_affected() != 1 {
+            return Ok(Err(LimitRefused(format!("the project `{project}` is not enabled for native tasks"))));
+        }
         self.changed(Some(project));
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Look at the project's task files: see [`Tasks::sync`].
@@ -1708,7 +1722,9 @@ mod tests {
     }
 
     /// How many of a project's tasks run at a time is its user's to say,
-    /// from 1 to 12. A number outside that is refused and changes nothing.
+    /// from 1 to 12. A number outside that is refused and changes nothing,
+    /// and so is a project that is not enabled: each as a refusal, which
+    /// says that nothing was written, and not as an error, which does not.
     /// Lowering the limit below what runs stops nothing: the sessions go on,
     /// and the next start is refused for as long as too many run.
     #[tokio::test]
@@ -1722,14 +1738,15 @@ mod tests {
         let pilot = Changed { project: Some("pilot".into()) };
         let mut changes = area.changes();
         for most in [0, -1, 13, i64::MAX, i64::MIN] {
-            let refused = area.set_max_running("pilot", most).await.expect_err("a limit outside 1 to 12 was taken");
-            assert!(format!("{refused:#}").contains("1 to 12"), "{most}: {refused:#}");
+            let refused = area.set_max_running("pilot", most).await.unwrap().expect_err("a limit outside 1 to 12 was taken");
+            assert!(refused.0.contains("1 to 12"), "{most}: {refused:?}");
         }
         assert_eq!((limit().await, said(&mut changes)), (3, vec![]), "a limit that was refused changed something, or was said to");
-        assert!(area.set_max_running("nowhere", 2).await.is_err(), "a project that is not enabled was given a limit");
+        let refused = area.set_max_running("nowhere", 2).await.unwrap().expect_err("a project that is not enabled was given a limit");
+        assert!(refused.0.contains("`nowhere` is not enabled"), "{refused:?}");
         assert_eq!(said(&mut changes), vec![]);
         for most in [1, 12, 3] {
-            area.set_max_running("pilot", most).await.unwrap();
+            assert_eq!(area.set_max_running("pilot", most).await.unwrap(), Ok(()));
             assert_eq!((limit().await, said(&mut changes)), (most, vec![pilot.clone()]), "{most}");
         }
 
@@ -1753,7 +1770,7 @@ mod tests {
         assert_eq!(before, (vec!["start".to_string(), "start".to_string()], 2, 2));
 
         // The limit is lowered to one. Nothing is asked of either session, and the third is not started.
-        area.set_max_running("pilot", 1).await.unwrap();
+        assert_eq!(area.set_max_running("pilot", 1).await.unwrap(), Ok(()));
         assert_eq!(stands().await, before, "lowering the limit did something to a session that runs");
         let refused = area.start(third, Actor::User).await.unwrap();
         assert_eq!((refused.report.state, refused.report.code), (State::Failed, "at_capacity"), "{refused:?}");
@@ -1761,7 +1778,7 @@ mod tests {
         assert_eq!(w.list.launched().len(), 2, "a third session was started over the limit");
         // Raised again, there is room for it. (The second has moved to a worktree of its own meanwhile.)
         w.list.rows.lock().unwrap()[1]["cwd"] = moved_to("second");
-        area.set_max_running("pilot", 3).await.unwrap();
+        assert_eq!(area.set_max_running("pilot", 3).await.unwrap(), Ok(()));
         assert_eq!(area.start(third, Actor::User).await.unwrap().report.code, "started");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }

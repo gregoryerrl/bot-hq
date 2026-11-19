@@ -747,6 +747,10 @@ async nativeProjectSetGitRule(project: string, rule: string) : Promise<Result<nu
 /**
  * Say how many of a project's tasks may run at once: from 1 to 12.
  * Lowering it stops nothing.
+ * 
+ * A number outside that, and a project that is not enabled, are answered
+ * with a refusal ([`limit_refused`]). Any other failure says nothing of
+ * what was written.
  */
 async nativeProjectSetMaxRunning(project: string, most: number) : Promise<Result<null, AppError>> {
     try {

@@ -31,7 +31,7 @@ use specta::Type;
 use tokio::sync::broadcast;
 
 use crate::core::AppState as CoreAppState;
-use crate::native::area::{Changed, Config, Native, NativeHandle, Started, TaskPage};
+use crate::native::area::{Changed, Config, LimitRefused, Native, NativeHandle, Started, TaskPage};
 use crate::native::board::{Board, NativeProjectView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
 use crate::native::library::{self, Library, PushKind, PushSeen};
@@ -548,11 +548,22 @@ pub async fn native_project_set_git_rule(native: tauri::State<'_, Arc<NativeHand
 
 /// Say how many of a project's tasks may run at once: from 1 to 12.
 /// Lowering it stops nothing.
+///
+/// A number outside that, and a project that is not enabled, are answered
+/// with a refusal ([`limit_refused`]). Any other failure says nothing of
+/// what was written.
 #[tauri::command]
 #[specta::specta]
 pub async fn native_project_set_max_running(native: tauri::State<'_, Arc<NativeHandle>>, project: String, most: i64) -> Result<(), AppError> {
     let area = admitted(&native)?;
-    Ok(area.set_max_running(&project, most).await?)
+    area.set_max_running(&project, most).await?.map_err(limit_refused)
+}
+
+/// A limit that was refused, as the window is told it: nothing was changed.
+/// The window reads that from the error's kind, and takes every other kind
+/// as "not known whether it was saved".
+fn limit_refused(refused: LimitRefused) -> AppError {
+    AppError::Validation(format!("{}. Nothing was changed.", refused.0))
 }
 
 /// Look at the project's task files again: a file under `tasks/` is a task
@@ -751,6 +762,15 @@ mod tests {
 
         let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
         assert_eq!((started.report.code.as_str(), started.log.map(|log| log.written), started.left_over.as_deref()), ("started", Some(true), Some("a client has not ended")));
+    }
+
+    /// A limit that was refused reaches the window as a refusal, which says
+    /// that nothing was changed: the window tells it from a failure that
+    /// says nothing of what was written by its kind.
+    #[test]
+    fn a_limit_that_was_refused_is_told_as_a_refusal_with_nothing_changed() {
+        let told = limit_refused(LimitRefused("a project runs 1 to 12 tasks at a time; 13 is not taken".into()));
+        assert!(matches!(&told, AppError::Validation(said) if said == "a project runs 1 to 12 tasks at a time; 13 is not taken. Nothing was changed."), "{told:?}");
     }
 
     /// The two answers of sending again, and of opening a view, each under

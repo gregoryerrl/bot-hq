@@ -505,7 +505,7 @@ describe("ProjectPlanner", () => {
     expect(screen.getByText(/Lowering the limit stops nothing/)).toBeTruthy();
   });
 
-  it("keeps a limit that is being written through a change of the saved one, and says a save that failed", async () => {
+  it("keeps a limit that is being written through a change of the saved one, and says a save that was refused", async () => {
     let limit = 2;
     let refuse!: (why: unknown) => void;
     answers({
@@ -526,16 +526,49 @@ describe("ProjectPlanner", () => {
     await view.again();
     expect(await screen.findByText(/at most 3 at a time/)).toBeTruthy();
     expect(box().value).toBe("7");
-    // While it is being saved the box is locked. A save that failed is said, and what was written stays.
+    // While it is being saved the box is locked. The backend's own refusal says that nothing
+    // was changed: that is said, and what was written stays.
     fireEvent.click(screen.getByRole("button", { name: "Save the limit" }));
     await waitFor(() => expect(box().disabled).toBe(true));
-    refuse({ kind: "Internal", message: "the database is locked" });
+    const read = asked("native_tasks").length;
+    refuse({ kind: "Validation", message: "the project `pilot` is not enabled for native tasks. Nothing was changed." });
     await waitFor(() => expect(box().disabled).toBe(false));
-    expect(screen.getByText("Save the limit: it could not be asked")).toBeTruthy();
-    expect(screen.getByText("the database is locked")).toBeTruthy();
+    expect(screen.getByText("The limit was not saved")).toBeTruthy();
+    expect(screen.getByText("the project `pilot` is not enabled for native tasks. Nothing was changed.")).toBeTruthy();
     expect(box().value).toBe("7");
     expect((screen.getByRole("button", { name: "Save the limit" }) as HTMLButtonElement).disabled).toBe(false);
     expect(asked("native_project_set_max_running")).toEqual([{ project: "pilot", most: 7 }]);
+    expect(asked("native_tasks").length, "a refusal was followed by a reading it did not need").toBe(read);
+  });
+
+  // Advisory 782aaf17: an answer that never came says nothing of what was written.
+  it("does not call a limit unsaved when no answer came back, and reads back what is saved", async () => {
+    for (const lost of [{ kind: "Internal", message: "the native area is closing" }, "IPC connection closed"]) {
+      let limit = 2;
+      answers({
+        native_health: ready,
+        native_tasks: () => ({ ...board([]), project: { ...board([]).project, max_running: limit } }),
+        // The write lands, and its answer is lost on the way back.
+        native_project_set_max_running: (args: unknown) => {
+          limit = (args as { most: number }).most;
+          return Promise.reject(lost);
+        },
+      });
+      const view = renderPlanner();
+      const box = (await screen.findByLabelText("How many of its tasks run at a time")) as HTMLInputElement;
+      fireEvent.change(box, { target: { value: "7" } });
+      const read = asked("native_tasks").length;
+      fireEvent.click(screen.getByRole("button", { name: "Save the limit" }));
+      expect(await screen.findByText("Whether the limit was saved is not known")).toBeTruthy();
+      expect(screen.getByText(typeof lost === "string" ? lost : lost.message)).toBeTruthy();
+      expect(screen.queryByText(/could not be asked|was not saved/)).toBeNull();
+      // What is saved is read again by itself, and shown: here it is what was written.
+      await waitFor(() => expect(asked("native_tasks").length).toBeGreaterThan(read));
+      expect(await screen.findByText("How many of its tasks run at a time (7)")).toBeTruthy();
+      expect(box.value).toBe("7");
+      expect((screen.getByRole("button", { name: "Save the limit" }) as HTMLButtonElement).disabled).toBe(true);
+      view.unmount();
+    }
   });
 
   // Finding 6447225d: nothing of the project that was left shows, or acts, under another.
