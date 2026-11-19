@@ -960,7 +960,7 @@ impl Watcher {
             own_worktree_seen(&self.db, run.id, Path::new(checkout), &run.name, cwd).await?;
         }
         let waiting_for = sight.waiting_for().map(str::to_string);
-        let place = place(registry::row_of(listed, session), run);
+        let place = place(registry::row_of(listed, session), run, &sight);
         if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path {
             return Ok(Some(sight));
         }
@@ -1201,7 +1201,15 @@ impl Watcher {
 /// Where the run's session works, when that is not the project's checkout
 /// itself: the folder its row names. A row that names none, and no row,
 /// leave the place last seen.
-fn place(row: Option<&AgentRow>, run: &Watched) -> Option<String> {
+///
+/// So does the row of a session that has no process. Claude Code's list
+/// names the folder such a session was started from, the checkout, also
+/// when the session worked in a worktree and that worktree is still there
+/// (seen on 2.1.328): it does not say where the session was.
+fn place(row: Option<&AgentRow>, run: &Watched, sight: &Sight) -> Option<String> {
+    if !sight.is_alive() {
+        return run.worktree_path.clone();
+    }
     let Some(cwd) = row.and_then(|row| row.cwd.as_deref()).filter(|cwd| !cwd.is_empty()) else {
         return run.worktree_path.clone();
     };
@@ -1656,9 +1664,14 @@ mod tests {
         w.list.shows(vec![nowhere]);
         assert_eq!(w.tick().await, [sight(1, "no_process")]);
         assert_eq!(w.of_run(1, "worktree_path").await.as_deref(), Some(other.as_str()));
-        // Back in the checkout itself.
+        // A row with no process does not say where either: Claude Code's list names the checkout for a
+        // stopped session whose worktree is still there (seen on 2.1.328). Nothing has changed.
         w.list.shows(vec![stopped(SESSIONS[0])]);
-        assert_eq!(w.tick().await, [sight(1, "no_process")]);
+        assert_eq!(w.tick().await, []);
+        assert_eq!(w.of_run(1, "worktree_path").await.as_deref(), Some(other.as_str()));
+        // Back in the checkout itself, with a process there.
+        w.list.shows(vec![working(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "working")]);
         assert_eq!(w.of_run(1, "worktree_path").await, None);
     }
 
