@@ -216,11 +216,17 @@ pub struct Waits {
     /// How long Claude Code really takes is not measured yet; this is a
     /// guess with room.
     pub settle: Duration,
+    /// For the list to show a session that was just started in its own
+    /// worktree. Claude Code's list names the checkout for it at first, and
+    /// the worktree a moment later (about 0.4 seconds later in three starts
+    /// measured on 2.1.328). A start keeps the project's turn for this long
+    /// at most: see [`Runner::until_placed`].
+    pub placed: Duration,
 }
 
 impl Default for Waits {
     fn default() -> Self {
-        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500), settle: Duration::from_secs(15) }
+        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500), settle: Duration::from_secs(15), placed: Duration::from_secs(10) }
     }
 }
 
@@ -395,6 +401,9 @@ struct Run {
     /// When its session was last started or woken, until the list has shown
     /// it alive since: see [`Waits::settle`].
     set_going_at: Option<String>,
+    /// The run's own worktree, once the list has shown its session there:
+    /// see [`own_worktree_seen`].
+    own_worktree: Option<String>,
 }
 
 /// The name bot-hq gives a run's session: which project, task and run it is,
@@ -424,6 +433,23 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Whether a run's session is in a place of its own, and not in the
+/// project's checkout itself: what the rules about the checkout ask.
+///
+/// A run that has a worktree of its own on record (`own_worktree`) is there,
+/// whatever folder Claude Code's list names for it at the moment. The list
+/// names the checkout for such a session while it has no process, and for a
+/// moment after it was started or woken (measured on 2.1.328); the session
+/// works in its worktree all the same (its turn-end hook names the worktree,
+/// and what it writes is there).
+///
+/// A run with none on record is where the list says (`cwd`): in a place of
+/// its own when that is a folder other than the checkout, and in the
+/// checkout when it is the checkout or the list names no folder.
+fn in_a_place_of_its_own(own_worktree: Option<&str>, cwd: Option<&str>, checkout: &Path) -> bool {
+    own_worktree.is_some() || cwd.is_some_and(|cwd| !same_place(Path::new(cwd), checkout))
 }
 
 /// Where a run's own worktree is: under the project's checkout, in the
@@ -792,10 +818,11 @@ impl Runner {
             task_number: row.try_get("number")?,
             settings: row.try_get("launch_settings_path")?,
             set_going_at: row.try_get("set_going_at")?,
+            own_worktree: row.try_get("own_worktree")?,
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, t.number \
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, t.number \
         FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
@@ -842,7 +869,7 @@ impl Runner {
             };
             // In a place of its own only when the list says where it is, and that is not the checkout.
             let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
-            let in_a_place_of_its_own = cwd.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
+            let in_a_place_of_its_own = in_a_place_of_its_own(other.own_worktree.as_deref(), cwd, &project.checkout_path);
             if holds_no_place {
                 // It is not counted. But a removal of it that is not settled
                 // may still reach the place it was in, and what a removal
@@ -1064,7 +1091,44 @@ impl Runner {
 
         self.follow_ups.rests().moved(run);
         let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
-        self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await
+        let report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
+        if report.state == State::Succeeded {
+            self.until_placed(run, &project.checkout_path, &name).await?;
+        }
+        Ok(report)
+    }
+
+    /// Keep the project's turn until Claude Code's list shows the session
+    /// that was just started in its own worktree, and write that down; for
+    /// [`Waits::placed`] at most.
+    ///
+    /// The list names the checkout for a new session at first, and its own
+    /// worktree a moment later. Until it does, the session counts as being
+    /// in the checkout, and the next task would be kept out of it. And the
+    /// next start brings the checkout to the remote's commit: that is not
+    /// done while Claude Code may still be making this session's worktree
+    /// from it.
+    ///
+    /// A session the list does not show there in time is started all the
+    /// same. It counts as being where the list shows it, and a later look of
+    /// the watcher writes its worktree down if the list comes to show it.
+    async fn until_placed(&self, run: i64, checkout: &Path, name: &str) -> Result<()> {
+        let deadline = Instant::now() + self.waits.placed;
+        loop {
+            let (session, own): (Option<String>, Option<String>) = sqlx::query_as("SELECT claude_session_id, own_worktree FROM runs WHERE id = ?").bind(run).fetch_one(self.db.pool()).await?;
+            if own.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(self.waits.poll).await;
+            let (Some(session), Some(listed)) = (session, self.listed().await) else {
+                continue;
+            };
+            let cwd = registry::row_of(&listed, &session).and_then(|row| row.cwd.as_deref());
+            own_worktree_seen(&self.db, run, checkout, name, cwd).await?;
+        }
     }
 
     /// Say how a start ended, from its reply (when there is one) and from
@@ -1566,7 +1630,7 @@ impl Runner {
         // of its own it disturbs nobody. In the checkout itself, or
         // somewhere the list does not say, only if nobody else is there.
         let own = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
-        let in_its_own_place = own.is_some_and(|cwd| !same_place(Path::new(cwd), &project.checkout_path));
+        let in_its_own_place = in_a_place_of_its_own(run.own_worktree.as_deref(), own, &project.checkout_path);
         if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
             let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now.");
             return Ok(Some(NotNow { code: "checkout_in_use", text }));
@@ -2588,6 +2652,10 @@ mod tests {
         OwnThroughALink,
         /// The same, and the list names the folder the link leads to.
         WhereALinkLeads,
+        /// The run's own worktree, as Claude Code's list really comes to
+        /// show it: the checkout at the first two looks, the worktree from
+        /// the third on.
+        OwnAfterTwoLooks,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2688,6 +2756,9 @@ mod tests {
         remove_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// A row the list will show after so many more looks.
         late: Kept<Option<(usize, Value)>>,
+        /// Sessions the list will show somewhere else after so many more
+        /// looks: the looks left, the session, and where it is then.
+        moves: Kept<Vec<(usize, String, PathBuf)>>,
         /// Every prompt a session took.
         taken: Kept<Vec<String>>,
         /// When set, what the list shows after the next wake that starts a
@@ -2735,6 +2806,7 @@ mod tests {
                 stop_gate: Default::default(),
                 remove_gate: Default::default(),
                 late: Default::default(),
+                moves: Default::default(),
                 taken: Default::default(),
                 copy_rows: Default::default(),
                 copy_of: Default::default(),
@@ -2855,7 +2927,7 @@ mod tests {
                         let own = worktrees.join(name);
                         let elsewhere = cwd.parent().unwrap().join(format!("elsewhere-{name}"));
                         let listed_in = match place {
-                            Place::Own => own.clone(),
+                            Place::Own | Place::OwnAfterTwoLooks => own.clone(),
                             Place::Another => worktrees.join("another"),
                             Place::OwnThroughALink | Place::WhereALinkLeads => elsewhere.clone(),
                         };
@@ -2864,7 +2936,14 @@ mod tests {
                             std::fs::create_dir_all(&worktrees).unwrap();
                             std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
                         }
-                        let shown_as = if place == Place::OwnThroughALink { &own } else { &listed_in };
+                        let shown_as = match place {
+                            Place::OwnThroughALink => own.as_path(),
+                            Place::OwnAfterTwoLooks => {
+                                self.moves.lock().unwrap().push((2, session.to_string(), own.clone()));
+                                cwd
+                            }
+                            _ => listed_in.as_path(),
+                        };
                         self.show(session, Some(name), Shown::Working, shown_as);
                         ok(format!("backgrounded · {} · {name}\n", short(session)))
                     }
@@ -2952,6 +3031,16 @@ mod tests {
                     None => {}
                 }
                 drop(late);
+                let arrived: Vec<(String, PathBuf)> = {
+                    let mut moves = self.moves.lock().unwrap();
+                    let now: Vec<_> = moves.iter().filter(|(looks, _, _)| *looks == 0).map(|(_, session, to)| (session.clone(), to.clone())).collect();
+                    moves.retain(|(looks, _, _)| *looks > 0);
+                    moves.iter_mut().for_each(|(looks, _, _)| *looks -= 1);
+                    now
+                };
+                for (session, to) in arrived {
+                    self.show(&session, None, Shown::Working, &to);
+                }
                 ok(Value::Array(self.rows.lock().unwrap().clone()).to_string())
             })
         }
@@ -3042,6 +3131,16 @@ mod tests {
         /// A world whose runner gives the list `settle` to show the process
         /// of a session that was just started or woken.
         async fn settling(settle: Duration) -> Self {
+            Self::waiting(settle, Duration::ZERO).await
+        }
+
+        /// A world whose runner gives the list `placed` to show a session
+        /// that was just started in its own worktree.
+        async fn placing(placed: Duration) -> Self {
+            Self::waiting(Duration::ZERO, placed).await
+        }
+
+        async fn waiting(settle: Duration, placed: Duration) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
             std::fs::create_dir_all(root.join("seed")).unwrap();
@@ -3063,7 +3162,7 @@ mod tests {
             let fake = Arc::new(Fake::new(db.clone()));
             let queue = FollowUps::new(db.clone());
             let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed };
             let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
             runner.register("pilot", &root.join("user"), None).await.unwrap();
             let mut world = Self { dir, db, fake, runner, queue, task: 0 };
@@ -3138,7 +3237,7 @@ mod tests {
         /// A runner as an app that was restarted has it: a new one, over the same database.
         fn restarted(&self, settle: Duration) -> Runner {
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO };
             Runner::new(self.db.clone(), self.fake.clone(), Checkouts::new(), self.queue.clone(), places).with_waits(waits)
         }
     }
@@ -3461,6 +3560,91 @@ mod tests {
         }
         assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE own_worktree IS NOT NULL AND ended_at IS NULL").await, 3);
         assert_eq!(w.one::<i64>("SELECT COUNT(DISTINCT own_worktree) FROM runs").await, 3, "two runs were given one worktree");
+    }
+
+    /// Claude Code's list names the checkout for a session it has only just
+    /// started, and the session's own worktree a moment later (measured on
+    /// 2.1.328: about 0.4 seconds later). A start keeps the project's turn
+    /// until the list shows its session in its own worktree, and writes that
+    /// down itself. So whatever is set going next in the project finds the
+    /// session where it is: a second task starts right behind the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_keeps_the_projects_turn_until_its_session_shows_in_its_own_worktree() {
+        let w = World::placing(Duration::from_secs(20)).await;
+        let second = w.new_task(2, "agreed").await;
+        for _ in 0..2 {
+            w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::OwnAfterTwoLooks));
+        }
+        let one = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        // The first start is under way; the second waits for its turn in the project.
+        while w.fake.commands().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let two = tokio::spawn({
+            let runner = w.runner.clone();
+            async move { runner.start(second, "brief", Actor::User).await.unwrap() }
+        });
+        let in_time = |handle| tokio::time::timeout(Duration::from_secs(20), handle);
+        let (first, next) = (in_time(one).await.expect("the first start never ended").unwrap(), in_time(two).await.expect("the second start never ended").unwrap());
+        assert_eq!((word(&first), word(&next)), ((State::Succeeded, "started"), (State::Succeeded, "started")), "{first:?} {next:?}");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE own_worktree IS NOT NULL").await, 2, "a start came back before its session's own worktree was written down");
+
+        // The time for it is bounded. A session the list never shows in its own worktree is started
+        // all the same; it counts as being where the list shows it, and keeps the next one out.
+        let w = World::placing(Duration::from_millis(150)).await;
+        let second = w.new_task(2, "agreed").await;
+        let began = Instant::now();
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert!(began.elapsed() >= Duration::from_millis(150) && began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 1").await, None);
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
+    }
+
+    /// Claude Code's list names the checkout for a session that has no
+    /// process, also for one that was started in a worktree of its own and
+    /// whose worktree is still there (measured on 2.1.328). A run that has a
+    /// worktree of its own on record is taken to be there, whatever folder
+    /// the list names for it: its wake is not held to the checkout.
+    #[tokio::test]
+    async fn a_run_with_a_worktree_of_its_own_is_not_held_to_the_checkout_the_list_names_for_it() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        // A is started in its own worktree and stops: the list names the checkout for it now.
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        // B is started, and works in the checkout itself.
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        // A message for A wakes it: it has its own place, whoever is in the checkout.
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+
+        // A run with no worktree of its own on record is held to what the list names, as before.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "checkout_in_use"), "{report:?}");
+    }
+
+    /// Where a run's session is, for the rules about the checkout: in a
+    /// place of its own when the run has a worktree of its own on record, or
+    /// when the list names a folder that is not the checkout.
+    #[test]
+    fn a_run_is_in_a_place_of_its_own_by_its_record_or_by_what_the_list_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (checkout, elsewhere) = (dir.path().join("checkout"), dir.path().join("checkout/.claude/worktrees/x"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (here, there) = (checkout.to_str(), elsewhere.to_str());
+        let own = Some("/on/record");
+        for (recorded, named, in_its_own) in [(None, None, false), (None, here, false), (None, there, true), (own, None, true), (own, here, true), (own, there, true)] {
+            assert_eq!(in_a_place_of_its_own(recorded, named, &checkout), in_its_own, "on record {recorded:?}, the list names {named:?}");
+        }
     }
 
     /// Whatever is already at the place of a run's own worktree is not the

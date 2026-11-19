@@ -1359,7 +1359,7 @@ mod tests {
             // A runner that believes the list at once, with its files in a folder of the test's own.
             let native = projects.path().join("native");
             let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let watcher = Arc::new(Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace));
             let world = Self { db, list, follow_ups, runner, projects, watcher };
