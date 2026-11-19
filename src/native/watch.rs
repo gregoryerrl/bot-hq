@@ -955,13 +955,19 @@ impl Watcher {
         }
         // Which worktree is the run's own is written down the first time the list shows its
         // session there. A start writes it too, when the list shows it that soon.
+        let mut placed = false;
         if let (None, Some(checkout)) = (&run.own_worktree, run.checkout.as_deref()) {
             let cwd = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
-            own_worktree_seen(&self.db, run.id, Path::new(checkout), &run.name, cwd).await?;
+            placed = own_worktree_seen(&self.db, run.id, Path::new(checkout), &run.name, cwd).await?;
         }
         let waiting_for = sight.waiting_for().map(str::to_string);
         let place = place(registry::row_of(listed, session), run, &sight);
         if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path {
+            // Nothing the list shows has changed. But what there is to read of the run has, once
+            // its own worktree is on record (its report can be reached from then on): that is said.
+            if placed {
+                self.say(changes, run.change(What::Sight(sight.as_str())));
+            }
             return Ok(Some(sight));
         }
         // A run that ended since it was read keeps what was last seen of it.
@@ -1718,6 +1724,13 @@ mod tests {
         w.list.shows(vec![seen_in(&checkout.join("sub/../.claude/worktrees/bhq-pilot-t1-r1-a1b2"))]);
         w.tick().await;
         assert_eq!(w.of_run(1, "own_worktree").await.as_deref(), own.to_str(), "what is written is the path as the project's checkout and the run's name give it");
+        // A look that writes down nothing but that says a change all the same: what there is to
+        // read of the run has changed (its report can be reached now), though the list shows
+        // the session as it did.
+        w.run("UPDATE runs SET own_worktree = NULL WHERE id = 1").await;
+        assert_eq!(w.tick().await, [sight(1, "working")], "the run's own worktree was written down, and nobody was told");
+        assert_eq!(w.of_run(1, "own_worktree").await.as_deref(), own.to_str());
+        assert_eq!(w.tick().await, [], "nothing changed, and a change was said");
         // Seen elsewhere later: it stays.
         w.list.shows(vec![seen_in(&other)]);
         w.tick().await;
