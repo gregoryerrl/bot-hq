@@ -2728,8 +2728,10 @@ process, its tools, its fixed instructions, the digest of bot-hq's records
 it is told with a message, and the keepers of the projects' Drivers). A
 keeper starts a project's Driver on the first message for it. The window's
 commands for a Driver (`src/tauri_cmd/native_driver.rs`) and its panel
-beside a project's planner (`DriverChat`) are described below. None of it
-has run against the real Codex yet.
+beside a project's planner (`DriverChat`) are described below. What the
+real Claude Code and the real Codex do is looked at by hand with
+`tests/native_live_test.rs`, on a throwaway project in an isolated data
+folder; its runs are in the Context Library's notes, not here.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
@@ -2742,10 +2744,17 @@ has run against the real Codex yet.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 1). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at a schema version this build
-  does not read is refused as it is, and the area is unavailable in that run
-  of the app (another build that reads the same version opens it). Tables:
+  (schema 2). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1 is brought to 2 when
+  it is opened, in one transaction that only adds columns and then sets the
+  stamp (`runs.own_worktree`, `turn_ends`, `turn_end_at`, `told_turn_ends`,
+  `told_unsure`; `driver_turns.carries`); nothing is removed or rewritten.
+  A file with tables and no stamp is not one this code made (the stamp is
+  written with the tables): it is refused. A file at a schema version this
+  build does not read is refused as it is, and the area is unavailable in
+  that run of the app (another build that reads the same version opens it).
+  So a build of schema 1 no longer opens a file that a build of schema 2 has
+  opened, and nothing puts an older file back over a newer one. Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
   slice 2 `driver_turns` and `driver_requests`. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
@@ -2788,8 +2797,11 @@ has run against the real Codex yet.
   count). The native checkout is never reset, cleaned, stashed or switched to
   another branch: `refresh` fetches, and moves the default branch only as a
   fast-forward of a clean tree that writes over no file of the checkout's
-  own. Per project: `max_running` (3) and `git_rule`, what its tasks are told
-  about git (`DEFAULT_GIT_RULE` until the user says otherwise).
+  own. Per project: `max_running`, how many of its tasks may run at once (3
+  until the user sets it in the planner: 1 to 12, `Native::set_max_running`),
+  and `git_rule`, what its tasks are told about git (`DEFAULT_GIT_RULE` until
+  the user says otherwise). The runner reads the limit inside the project's
+  turn, where a start or a wake decides by it; lowering it stops nothing.
 - **A task is a file; its status is a row.** The file is
   `tasks/<number>-<name>.md` in the project's Context Library: front matter
   (`task:` is the identity, `title:`, `source:`), `## Brief`, `## Decisions`,
@@ -2806,10 +2818,12 @@ has run against the real Codex yet.
   (`Seen`); reads refuse what the meeting's reads refuse; `driver-boundaries.md`
   is never written.
 - **One module runs `claude`** (`claude_cli.rs`): `claude --bg -n <name>
-  --settings <file> -- <prompt>` starts a session, `claude --bg --resume <id>
-  -- <prompt>` wakes one, `claude agents --json --all` lists them, `claude
-  stop`, `claude rm` and (for a task's terminal) `claude attach`. The prompt
-  is always last, after `--`. The command gets `KEPT_VARIABLES` of the app's
+  --settings <file> -w <name> -- <prompt>` starts a session, in a git
+  worktree that Claude Code makes for it under the checkout
+  (`.claude/worktrees/<name>`, on the branch `worktree-<name>`); `claude --bg
+  --resume <id> -- <prompt>` wakes one, `claude agents --json --all` lists
+  them, `claude stop`, `claude rm` and (for a task's terminal) `claude
+  attach`. The prompt is always last, after `--`. The command gets `KEPT_VARIABLES` of the app's
   environment and nothing bot-hq sets for its participants. It runs in a
   process group of its own; one that overruns its time limit is killed alone,
   never its group (the first `claude --bg` starts Claude Code's background
@@ -2844,6 +2858,28 @@ has run against the real Codex yet.
     (`Tasks::brief_at_launch`), and the session is taken from the list by
     that name. A start that was made keeps its run until it is seen, or the
     user gives it up.
+  - **Every session starts in a worktree of its run's own**, named as the
+    run is. Whatever is at that place already (a folder, a file, a link,
+    also one that leads nowhere, or a place that cannot be looked at) is in
+    the way: the start is refused (`worktree_in_the_way`) and the reserved
+    run is over. That the worktree is the run's own is written down
+    (`runs.own_worktree`) once, and only when the list shows the run's
+    session exactly there: the folder it names, with every link followed, is
+    the real checkout followed by `.claude`, `worktrees` and the run's name
+    (`own_worktree_seen`; a start writes it, or a later look of the
+    watcher). `runs.worktree_path` stays what it was: where the session was
+    last seen at work.
+  - **What Claude Code's list says of a session's place, and what it does
+    not.** It names the checkout for a session it has only just started or
+    woken (its worktree a moment later: about 0.4 s in the starts that were
+    measured on 2.1.328), and for a session that has no process, though its
+    worktree is still there. So a start keeps the project's turn until the
+    list shows its session in its own worktree (`until_placed`, for
+    `Waits::placed` at most: 10 s), and whatever is set going next finds it
+    there. And for the rules about the checkout a session is where the list
+    shows it while it has a process; where the list cannot say, a worktree
+    of the run's own on record stands for where it is
+    (`in_a_place_of_its_own`).
   - **A wake** is made only when the list shows exactly "no process". A start,
     a wake and the opening of a task's terminal are activations: one at a
     time in a project, within `max_running`, and never into the checkout
@@ -2892,10 +2928,31 @@ has run against the real Codex yet.
     Codex process up, no turn runs, no message of the user's is on its way,
     no other turn end is being told, and it is known that no turn runs.
     Otherwise it is refused at once and nothing is saved; a turn's end
-    begins no conversation. A Driver that is busy is not told of that turn
-    end later either: it sees the task's observed state in its records with
-    its next message. Of two tasks whose turns end in the same seconds, the
-    first gets the Driver.
+    begins no conversation. Of two tasks whose turns end in the same
+    seconds, the first gets the Driver at once; the other is told later
+    (next point).
+  - **A turn end the Driver was not told of when it came is told later.**
+    Every turn end whose question hands no message over at its first look is
+    counted on its run, before it is offered to anybody (`runs.turn_ends`,
+    `FollowUps::heard`); a task on hold, or with its terminal open, is
+    counted too, and what the question is answered with in the end changes
+    nothing of the count. A run has untold turn ends while that count is
+    above both `told_turn_ends` (told for sure) and `told_unsure` (named in
+    a message of which it is not known what became). Every message of
+    bot-hq's own records which runs' turn ends it names, each with its count
+    (`driver_turns.carries`), and they are settled by that message's own
+    outcome, in the write that records the outcome: handed over, told;
+    not sent, nothing, and they are named again; not known (also a message
+    that an earlier run of the app left as being handed over), marked as
+    not known and never named again by themselves. The keeper looks when
+    the Driver is at rest: after a turn of the Driver's has ended, and when
+    the hook's server says that a turn end was counted
+    (`area.rs::drivers_counted` → `Drivers::untold`). It then tells the
+    Driver in one message of its own (`prompts::turn_ends_untold`), twelve
+    runs at most, the oldest first, saved and handed over like any other,
+    with no hand-over record beside it. With no conversation the counts
+    wait on their runs: a turn's end begins none. A turn end while the app
+    is not running is not counted: its hook reaches nobody.
   - **What the Driver is told.** bot-hq's own message, saved and shown as
     bot-hq's: fixed words that name the task, the run and the hand-over's
     own id (`prompts::turn_end`). What the session last said (the `Stop`
@@ -2920,8 +2977,29 @@ has run against the real Codex yet.
     Driver stays reserved until that turn is over.
   - **What is not there.** Nothing caps how many turn ends in a row the
     Driver answers: the user's brakes are the task's hold, a stop of the
-    Driver's turn and the conversation's end. None of this has run against
-    the real Claude Code or the real Codex yet.
+    Driver's turn and the conversation's end. A message of turn ends that
+    were not told says that turns ended, by task and run: not that a report
+    was read, or a task checked.
+- **A task's report is read for the Driver from its run's own worktree**
+  (`report.rs`; the Driver's tool `task_report`, and `report` beside the
+  run in `task_read`). The report is the one file `REPORT.md` in the root of
+  one run's own worktree: the run is named, and nothing is taken to be "the
+  run the task has now". The path is built anew from the project's checkout
+  and the run's name; what is on record (`runs.own_worktree`) has to be
+  that path, and the checkout a folder of the area's own `checkouts/`. The
+  file is reached by a walk down from `checkouts/` through handles that
+  follow no link (`library::pinned_look`, over the classic pinned reader):
+  a link at the project's folder, at `.claude`, at `worktrees`, at the
+  run's folder or at the file refuses the read. Whether the task's file is
+  for an agent's eyes is asked first, before the run is looked up and
+  before anything of its report, its size included. One reading is one
+  text: the whole file (256 KiB at most) is taken at once, made safe
+  whole, and only then cut into pages; its `revision` (16 hex of the
+  SHA-256 of the made-safe text) is named by every page after the first,
+  and a report that was written again in between is refused. Each case is
+  said as its own word (`read`, `missing`, `unavailable`, `not_a_file`,
+  `oversized`, `unreadable`, `withheld`), and no words name a place on the
+  machine. Nothing is copied: a report goes with its worktree.
 - **A follow-up is never sent a second time on a guess** (`followups.rs`):
   `queued → claimed → accepted | uncertain`, or `cancelled` by the user. Two
   routes carry one: a turn's end through the hook, or a wake of a session
@@ -3000,6 +3078,10 @@ has run against the real Codex yet.
   here. It asks the runner to send a waiting message on or to look again for
   a start's session; the runner decides by its own rules. A session listed
   under a run's name with another id is written to `copies` and left alone.
+  A row with no process leaves the place last seen (the list names the
+  checkout then, whatever worktree the session worked in). A look that
+  finds a run's session in its own worktree writes that down, once, and
+  says a change for it.
   Its health (`Watcher::health`: when the last look ended, whether it could
   read the list, why it failed) is what `native_health` and the menu bar's
   line show.
@@ -3098,12 +3180,13 @@ has run against the real Codex yet.
     safe whole, cut when long, and saying so). The card finds it by the
     item's id. When nothing that names the change's files has come, the
     card says so. Nothing is read from the folder to fill the gap.
-- **Not shown by a real run yet.** Every test uses a stand-in for `claude`
-  and for the window. The real commands through the real window, the real
-  `claude attach` in the pane, a real quit, and the first native start in a
-  real project are checks on an isolated copy of the app before the check-in
-  with the user. How long Claude Code's list lags behind a start or a wake is
-  not measured; the wait for it (`Waits::settle`, 15 s) is a guess.
+- **What the suite does not show.** Every test of the suite uses a stand-in
+  for `claude`, for Codex and for the window. What the real programs do is
+  looked at by hand (`tests/native_live_test.rs`: a task's start, a
+  follow-up at a turn's end, the Driver, a turn's end told to it; and, as a
+  step of its own, a session started in its own worktree). How long Claude
+  Code's list lags behind a start or a wake with "no process" is not
+  measured; the wait for it (`Waits::settle`, 15 s) is a guess.
 
 ## The menu bar (an opt-in preference, macOS)
 

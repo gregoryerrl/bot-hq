@@ -58,9 +58,9 @@ again under the same id, never sent twice on a guess. When a task's session
 ends a turn and the Driver is at rest, bot-hq tells the Driver, with what the
 session last said and the task's brief: the session is kept from going idle
 for at most 20 seconds, and a message the Driver sends it in that time
-reaches it at once. A Driver that is busy is not told of that turn end. A
-conversation ends with the app, or when you end it; the next one is told of
-the last turns. With bot-hq kept in the menu bar, the icon's line says first
+reaches it at once. A Driver that is busy is told of that turn end later
+(below). A conversation ends with the app, or when you end it; the next one
+is told of the last turns. With bot-hq kept in the menu bar, the icon's line says first
 when a Driver waits for your answer.
 
 **A message for a task that has ended its turn (native tasks).** A message for
@@ -92,6 +92,39 @@ have reached the session, also after it was dropped or sent again. A message
 that bot-hq records as yours is your word to that session for that run, and
 part of what the Driver checks its report against. It is nothing more than
 that, and a text that only claims to be yours proves nothing.
+
+**Tasks side by side, a task's report, and turn ends that are kept (native
+tasks).** Four changes to how a project's tasks and its Driver work together.
+- **Every task starts in a worktree of its own.** Claude Code makes it when the
+  session starts, under the name of the task's run. A session used to begin in
+  the project's checkout and move only when it first wrote, so a second task
+  could not start while the first was still reading: it now starts right behind
+  it. A task's branch is named after its worktree, `worktree-<the run's name>`
+  (for example `worktree-bhq-pilot-t2-r1-f46f`); a session can still make a
+  branch of another name for a pull request.
+- **The Driver reads a task's report itself.** A task that gathers information
+  is briefed to write what it found to `REPORT.md` in the root of its worktree.
+  The Driver reads that file for one task and one run, whole, in pages; nobody
+  has to carry it into the library. bot-hq keeps no copy: a report goes with
+  its worktree when the session is removed, unless the Driver wrote what
+  matters into the library. A report over 256 KiB is not read, and the report
+  of a task whose file you hid from agents is not shown.
+- **A turn end is no longer lost on a Driver that was busy or away.** Each turn
+  end of a task's session is counted when it happens. What the Driver was not
+  told of at that moment, bot-hq tells it once it is at rest, in one message of
+  its own that lists them by task and run, twelve at most. A turn end begins no
+  conversation: with none, they wait, and the first turn of your next
+  conversation is followed by that message. When it is not known whether a
+  message reached the Driver, the turn ends it named are not told a second
+  time by themselves. A turn end while bot-hq is not running is not counted.
+- **How many tasks run at a time is yours to set,** per project, from 1 to 12,
+  in the planner (it was three). Lowering it stops nothing: it is asked only
+  when a task is started or a sleeping session woken.
+
+The planner's own database moves to a new layout by itself when this build
+first opens it; nothing in it is removed. A build from before this one cannot
+open it afterwards: with such a build the planner says it is unavailable, and
+the rest of bot-hq works.
 
 **Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
 at the foot of the Projects screen keeps bot-hq running, with an icon in the
