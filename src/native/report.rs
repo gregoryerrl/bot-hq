@@ -342,6 +342,9 @@ mod tests {
         assert_eq!(text_of(w.read()).bytes, MOST_BYTES as u64);
         w.write("x".repeat(MOST_BYTES + 1));
         assert_eq!(w.read(), Report::Oversized(MOST_BYTES as u64 + 1));
+        // The size that is said is the file's own, also far over the limit: it is not read to find out.
+        w.write("x".repeat(MOST_BYTES + 70_000));
+        assert_eq!(w.read(), Report::Oversized(MOST_BYTES as u64 + 70_000));
         w.write([b'a', 0xff, 0xfe, b'\n']);
         assert!(matches!(w.read(), Report::Unreadable(why) if why.contains("UTF-8")));
     }
