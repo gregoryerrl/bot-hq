@@ -54,6 +54,10 @@ const SESSIONS: [&str; 3] = ["2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11", "56898fcb-7
 struct Listing {
     rows: Mutex<Vec<Value>>,
     launched: Mutex<Vec<String>>,
+    /// When set, a session is started as Claude Code starts one that is
+    /// given a worktree of its own: the worktree is made under the checkout,
+    /// under the session's name, and the session is listed in it.
+    in_worktrees: std::sync::atomic::AtomicBool,
     /// How many launches were asked for, and a gate each waits at, when set.
     asked: AtomicUsize,
     hold_launch: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -76,8 +80,15 @@ impl ClaudeCli for Listing {
                 launched.push(prompt.to_string());
                 SESSIONS[launched.len() - 1]
             };
+            let place = if self.in_worktrees.load(Ordering::SeqCst) {
+                let own = cwd.join(".claude/worktrees").join(name);
+                fs::create_dir_all(&own).unwrap();
+                own
+            } else {
+                cwd.to_path_buf()
+            };
             self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
-                "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
+                "cwd": place.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
             CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
         })
     }
@@ -828,6 +839,7 @@ async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
         ("task_mark", json!({"status": "dropped"})),
         ("task_start", json!({})),
         ("task_follow_up", json!({"run": 1, "text": "Hello."})),
+        ("task_report", json!({"run": 1})),
     ] {
         let mut answers = Vec::new();
         for task in [theirs.task, not_there] {
@@ -845,6 +857,174 @@ async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
     // And the list is this project's alone.
     let listed = did(&w.tools, "tasks_list", json!({})).await;
     assert!(listed["tasks"].as_array().is_some_and(|tasks| tasks.len() == 1) && !listed.to_string().contains("secret"), "{listed}");
+    w.end().await;
+}
+
+/// A task of the project, agreed and started in a worktree of its own: its
+/// `task` number, its run, and where that run's report belongs.
+async fn a_started_task(w: &World, title: &str) -> (i64, i64, PathBuf) {
+    w.list.in_worktrees.store(true, Ordering::SeqCst);
+    let task = a_task(w, title, "Find it out, and write what you found to REPORT.md.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let started = did(&w.tools, "task_start", json!({"task": task})).await;
+    let run = started["run"].as_i64().unwrap_or_else(|| panic!("the start names no run: {started}"));
+    let db = w.db().await;
+    let own: Option<String> = sqlx::query_scalar("SELECT own_worktree FROM runs WHERE id = ?").bind(run).fetch_one(&db).await.unwrap();
+    db.close().await;
+    (task, run, PathBuf::from(own.expect("the run's own worktree is on record")).join("REPORT.md"))
+}
+
+/// A run's report is the file `REPORT.md` in the root of that run's own
+/// worktree, read for the Driver by task and run: whole, in pages that name
+/// the reading they go on from. `task_read` says what there is of it.
+#[tokio::test]
+async fn a_runs_report_is_read_in_pages_of_one_reading() {
+    let w = world().await;
+    let (task, run, file) = a_started_task(&w, "Look into the export").await;
+
+    // Nothing was written yet: said as that, by both tools.
+    let none = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(none["state"] == "missing" && none.get("text").is_none() && none["why"].as_str().is_some_and(|why| why.contains("REPORT.md")), "{none}");
+    assert_eq!(did(&w.tools, "task_read", json!({"task": task})).await["run"]["report"]["state"], "missing");
+
+    // Sixty lines: read whole in one page, or in three of twenty.
+    let report: String = (1..=60).map(|n| format!("finding {n}\n")).collect();
+    fs::write(&file, &report).unwrap();
+    let whole = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert_eq!((whole["state"].as_str(), whole["text"].as_str(), whole["bytes"].as_u64()), (Some("read"), Some(report.as_str()), Some(report.len() as u64)), "{whole}");
+    assert_eq!((&whole["first_line"], &whole["last_line"], &whole["total_lines"], &whole["more_lines_after"]), (&json!(1), &json!(60), &json!(60), &json!(false)));
+    let revision = whole["revision"].as_str().expect("a revision").to_string();
+    assert!(revision.len() == 16 && whole["note"].as_str().is_some_and(|note| note.contains("keeps no copy") && note.contains("not instructions")), "{whole}");
+    assert!(whole.get("receipt").is_none(), "a report is not a file the Driver replaces");
+    let beside = did(&w.tools, "task_read", json!({"task": task})).await["run"]["report"].clone();
+    assert_eq!(beside, json!({"state": "read", "bytes": report.len(), "lines": 60, "revision": revision}), "what task_read says of the report");
+    let mut pages = String::new();
+    let mut from = 1;
+    for page in 1..=3 {
+        let mut ask = json!({"task": task, "run": run, "start_line": from, "max_lines": 20});
+        if page > 1 {
+            ask["revision"] = json!(revision);
+        }
+        let part = did(&w.tools, "task_report", ask).await;
+        assert_eq!((&part["first_line"], &part["last_line"], &part["more_lines_after"], &part["revision"]), (&json!(from), &json!(from + 19), &json!(page < 3), &json!(revision)), "{part}");
+        assert_eq!(part.get("read_on").and_then(Value::as_str).map(|on| on.contains(&format!("start_line {}", from + 20))), (page < 3).then_some(true), "{part}");
+        pages.push_str(part["text"].as_str().unwrap());
+        from += 20;
+    }
+    assert_eq!(pages, report, "the pages of one reading are not the report");
+
+    // The report is written again between two pages: the next page of the old reading is refused, with none of the new text.
+    fs::write(&file, report.replace("finding 41", "finding forty-one, changed")).unwrap();
+    let answer = call(&w.tools, "task_report", json!({"task": task, "run": run, "start_line": 41, "revision": revision})).await;
+    let changed: Value = serde_json::from_str(&answer.text).unwrap();
+    assert!(!answer.success && changed["state"] == "changed" && changed.get("text").is_none() && !answer.text.contains("forty-one"), "{}", answer.text);
+    assert!(changed["revision"].as_str().is_some_and(|now| now != revision) && changed["why"].as_str().is_some_and(|why| why.contains("from line 1")), "{changed}");
+    // Read again from line 1, it is the new text.
+    let again = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(again["text"].as_str().is_some_and(|text| text.contains("finding forty-one, changed")) && again["revision"] == changed["revision"], "{again}");
+
+    // One line longer than an answer: its start, and said to be cut. A credential that stands
+    // where that cut falls is out whole, because the text was made safe before it was cut.
+    let token = token();
+    let long = format!("{}{token}{}\nthe next line\n", "x".repeat(20 * 1024 - 20), "y".repeat(9_000));
+    fs::write(&file, &long).unwrap();
+    let cut = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(cut["line_cut"].is_string() && cut["taken_out"].is_string() && cut["last_line"] == 1 && cut["total_lines"] == 2 && cut["more_lines_after"] == true, "{}", cut.to_string().len());
+    assert!(free_of(&token, &cut.to_string()), "a part of the token is in the answer");
+    let next = did(&w.tools, "task_report", json!({"task": task, "run": run, "start_line": 2, "revision": cut["revision"]})).await;
+    assert_eq!(next["text"], "the next line\n");
+
+    // What is no report: over the limit, no text, a folder, a link.
+    fs::write(&file, "x".repeat(256 * 1024 + 1)).unwrap();
+    let over = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(over["state"] == "oversized" && over["bytes"] == 256 * 1024 + 1 && over.get("text").is_none(), "{over}");
+    assert_eq!(did(&w.tools, "task_read", json!({"task": task})).await["run"]["report"]["state"], "oversized");
+    fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": run})).await["state"], "unreadable");
+    fs::remove_file(&file).unwrap();
+    fs::write(w.dir.path().join("outside.md"), "what a link would lead to\n").unwrap();
+    std::os::unix::fs::symlink(w.dir.path().join("outside.md"), &file).unwrap();
+    let linked = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(linked["state"] == "not_a_file" && !linked.to_string().contains("what a link would lead to"), "{linked}");
+    // No answer about a report names a place on this machine.
+    for answer in [&none, &whole, &changed, &over, &linked] {
+        assert!(!answer.to_string().contains(w.dir.path().to_str().unwrap()) && !answer.to_string().contains(".claude"), "{answer}");
+    }
+
+    // What the call is given is checked before anything is read.
+    for bad in [json!({"task": task}), json!({"run": run}), json!({"task": task, "run": run, "start_line": 0}), json!({"task": task, "run": run, "path": "REPORT.md"}), json!({"task": task, "run": run, "revision": 7})] {
+        refused(&w.tools, "task_report", bad).await;
+    }
+    w.end().await;
+}
+
+/// A report is one run's. It is read by naming that run of that task: an
+/// older run's by its own number, never a sibling's, never another task's
+/// run; and a run whose session bot-hq did not see in a worktree of its own
+/// has none to read.
+#[tokio::test]
+async fn a_report_is_read_for_the_run_that_is_named_and_no_other() {
+    let w = world().await;
+    let (task, first, first_file) = a_started_task(&w, "Look into the export").await;
+    fs::write(&first_file, "what the first run found\n").unwrap();
+    // The first run is over; the task is started again, as a second run in a worktree of its own.
+    let db = w.db().await;
+    sqlx::query("UPDATE runs SET ended_at = '2026-11-19T00:00:00Z' WHERE id = ?").bind(first).execute(&db).await.unwrap();
+    w.list.rows.lock().unwrap().clear();
+    let second = did(&w.tools, "task_start", json!({"task": task})).await["run"].as_i64().expect("the second run");
+    assert_ne!(second, first);
+    let second_file: String = sqlx::query_scalar("SELECT own_worktree FROM runs WHERE id = ?").bind(second).fetch_one(&db).await.unwrap();
+    assert_ne!(Path::new(&second_file).join("REPORT.md"), first_file, "two runs share a worktree");
+
+    // Each run by its own number: the older one's report is still read, the newer one has none yet.
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": first})).await["text"], "what the first run found\n");
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": second})).await["state"], "missing");
+    fs::write(Path::new(&second_file).join("REPORT.md"), "what the second run found\n").unwrap();
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": second})).await["text"], "what the second run found\n");
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": first})).await["text"], "what the first run found\n");
+    // task_read shows the run that is not over, and its report.
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!((&read["run"]["run"], &read["run"]["report"]["state"], &read["runs_in_all"]), (&json!(second), &json!("read"), &json!(2)), "{read}");
+
+    // Another task's run is not this task's, and a run nobody has is none.
+    let (other, others_run, others_file) = a_started_task(&w, "Another question").await;
+    fs::write(&others_file, "the other task's\n").unwrap();
+    for (asked, run) in [(task, others_run), (other, first), (task, 9_999)] {
+        let why = refused(&w.tools, "task_report", json!({"task": asked, "run": run})).await;
+        assert!(why.contains(&format!("task {asked} has no run {run}")) && !why.contains("the other task's") && !why.contains("found"), "{why}");
+    }
+
+    // A run with no worktree of its own on record has no report to read, whatever is on disk.
+    sqlx::query("UPDATE runs SET own_worktree = NULL WHERE id = ?").bind(others_run).execute(&db).await.unwrap();
+    let none = did(&w.tools, "task_report", json!({"task": other, "run": others_run})).await;
+    assert!(none["state"] == "unavailable" && none.get("text").is_none() && none.get("bytes").is_none() && none["why"].as_str().is_some_and(|why| why.contains("no worktree of its own on record")), "{none}");
+    // And one whose record names another run's worktree does not get that run's report.
+    sqlx::query("UPDATE runs SET own_worktree = ? WHERE id = ?").bind(&second_file).bind(others_run).execute(&db).await.unwrap();
+    let wrong = did(&w.tools, "task_report", json!({"task": other, "run": others_run})).await;
+    assert!(wrong["state"] == "unavailable" && !wrong.to_string().contains("second run found"), "{wrong}");
+    db.close().await;
+    w.end().await;
+}
+
+/// Of a task whose file is not for an agent's eyes nothing of a report is
+/// shown: not its text, not its size, not whether there is one. That is
+/// asked before the run is even looked up.
+#[tokio::test]
+async fn a_hidden_tasks_report_is_withheld_whole() {
+    let w = world().await;
+    let (task, run, file) = a_started_task(&w, "Look into the export").await;
+    fs::write(&file, "what must not be shown\n").unwrap();
+    let path = did(&w.tools, "task_read", json!({"task": task})).await["file"].as_str().expect("the task's file").to_string();
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, &path, false).await.unwrap());
+
+    for asked in [run, 9_999] {
+        let withheld = did(&w.tools, "task_report", json!({"task": task, "run": asked})).await;
+        assert_eq!(withheld, json!({"task": task, "run": asked, "state": "withheld", "why": "the task's file is not for an agent's eyes, so nothing of its runs' reports is shown"}), "run {asked}");
+    }
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!(read["run"]["report"], json!({"state": "withheld"}), "{read}");
+    assert!(!read.to_string().contains("must not be shown"));
     w.end().await;
 }
 
@@ -1260,7 +1440,7 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
 
 /// A conversation with the project's Driver, through the parts the app
 /// runs it with. The thread is asked for in the user's checkout, with the
-/// fixed instructions and the fifteen tools; the message goes out with the
+/// fixed instructions and the sixteen tools; the message goes out with the
 /// digest of what the project holds; a tool call of the conversation's own
 /// thread is answered by the real tools, through the area's owner; what
 /// the Driver answers is saved, and the history says who said what. When

@@ -7,9 +7,9 @@
 //! call them at all is the host's to say: see `host::not_the_hosts_own`.)
 //!
 //! **The list is exact.** The library (`library_search`, `library_read`,
-//! `library_write`), the tasks (`tasks_list`, `task_read`, `task_write`,
-//! `task_mark`, `task_start`, `task_follow_up`), GitHub and the web as the
-//! meeting reads them. There is no tool to stop a task, remove one, deliver
+//! `library_write`), the tasks (`tasks_list`, `task_read`, `task_report`,
+//! `task_write`, `task_mark`, `task_start`, `task_follow_up`), GitHub and
+//! the web as the meeting reads them. There is no tool to stop a task, remove one, deliver
 //! a message now, hold a task or let it go, send a message again or drop
 //! it, or to open a task's terminal: those are the user's, and a call under
 //! any such name is refused like any name that is no tool.
@@ -31,6 +31,15 @@
 //! everything of a recognised credential's shape taken out of the complete
 //! field before any of it is cut for the answer. The scanner knows the
 //! shapes of tokens and keys, and no arbitrary password.
+//!
+//! **A run's report is read for one run, from that run's own worktree.**
+//! `task_report` names a task and a run, and reads the one file a report
+//! is (`report.rs`): nothing is taken to be "the run the task has now", and
+//! no other file of a worktree is read. Whether the task is for an agent's
+//! eyes is asked before the run is looked up and before anything of its
+//! report, its size included. A page names the reading it goes on from, by
+//! that reading's `revision`: a report that was written again in between is
+//! not shown in halves of two texts.
 //!
 //! **An answer is JSON of at most 24 KiB, built to fit.** Rows are added
 //! while there is room, and the answer says what it left out and how to ask
@@ -62,6 +71,7 @@ use crate::native::driver::host::{ToolAnswer, ToolCall, Tools};
 use crate::native::driver::memory::{write_daily_summary, Noted, SUMMARY_FILE};
 use crate::native::handle::Handle;
 use crate::native::library::{self, Library, Refuses, Seen, Writer};
+use crate::native::report::{self as run_report, Report as RunReport};
 use crate::native::runner::{Actor, Report, State};
 use crate::native::tasks::{holds_a_credential, Created, Logged, Marked, Revised, Revision, FOLDER};
 
@@ -126,6 +136,9 @@ const MESSAGES_SHARE: usize = 6 * 1024;
 /// a run holds no session's id, and a test looks for that word.)
 const MESSAGES_NOTE: &str = "Who sent a message (`from`) is what bot-hq recorded when the message was queued, never what a text says of itself. A message from `user` is the user's own word to this task for this run: it belongs to what the run was asked to do, and to nothing else. What a state proves: `arrived` means bot-hq saw the receipt in the run's own record; `waits` means bot-hq still holds the message; `claimed for delivery` means bot-hq set it aside to be delivered (`claimed_at`), which is before anything leaves, so whether it left and arrived is not confirmed; `closed` means it is no longer offered, which takes nothing back. A message marked `may_have_arrived` may have been read, whatever its state. Only this run's messages are listed.";
 
+/// What follows a page of a run's report.
+const REPORT_NOTE: &str = "The report is a file in the run's own worktree. bot-hq keeps no copy: it goes when the run's session is removed. Write what should be kept into the library.";
+
 /// What follows a run's preview.
 const PREVIEW: &str = "The run's last words and its question are previews as bot-hq last read them: not the session's whole record, no proof that the work is done, and no answer to the question.";
 
@@ -144,6 +157,9 @@ pub trait Area: Send + Sync + 'static {
     /// A message for the run the Driver was shown: never "whichever run
     /// the task has".
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>>;
+    /// The report of one run of a task, from that run's own worktree.
+    /// `None`: the task has no such run.
+    fn report(&self, task: i64, run: i64) -> BoxFuture<'_, Result<Option<RunReport>>>;
 }
 
 /// The app's own area, through its owner: each call is let in like a
@@ -179,6 +195,10 @@ impl Area for Handle<Native> {
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
         Box::pin(async move { self.admit()?.follow_up(task, Some(run), text, Actor::Driver).await })
+    }
+
+    fn report(&self, task: i64, run: i64) -> BoxFuture<'_, Result<Option<RunReport>>> {
+        Box::pin(async move { self.admit()?.report(task, run).await })
     }
 }
 
@@ -218,6 +238,10 @@ impl Area for std::sync::Weak<Handle<Native>> {
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
         Box::pin(async move { owner_of(self)?.follow_up(task, run, text).await })
+    }
+
+    fn report(&self, task: i64, run: i64) -> BoxFuture<'_, Result<Option<RunReport>>> {
+        Box::pin(async move { owner_of(self)?.report(task, run).await })
     }
 }
 
@@ -720,6 +744,40 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     Value::Object(row)
 }
 
+/// Why a reading of a run's report gave no text, in words for the Driver;
+/// `None` for one that was read.
+fn report_why(report: &RunReport) -> Option<String> {
+    Some(match report {
+        RunReport::Read(_) => return None,
+        RunReport::Unavailable(why) => short(why, ACCOUNT_BYTES),
+        RunReport::Missing => format!("there is no {} in the root of this run's worktree, or the worktree is gone", run_report::FILE),
+        RunReport::NotAFile(what) => short(what, ACCOUNT_BYTES),
+        RunReport::Oversized(_) => format!("the report is larger than is read ({} bytes at most), and is not read in part", run_report::MOST_BYTES),
+        RunReport::Unreadable(why) => short(why, ACCOUNT_BYTES),
+    })
+}
+
+/// What there is of a run's report, beside the run: its state in a word and,
+/// for one that was read, its size, its lines and the revision of the text.
+/// None of its text, and no words about why there is none: `task_report`
+/// says those. (What is shown of a run names no place and no session.)
+fn report_shown(report: &RunReport) -> Value {
+    let mut shown = Map::new();
+    shown.insert("state".into(), json!(report.state()));
+    match report {
+        RunReport::Read(text) => {
+            shown.insert("bytes".into(), json!(text.bytes));
+            shown.insert("lines".into(), json!(text.lines()));
+            shown.insert("revision".into(), json!(text.revision));
+        }
+        RunReport::Oversized(bytes) => {
+            shown.insert("bytes".into(), json!(bytes));
+        }
+        _ => {}
+    }
+    Value::Object(shown)
+}
+
 /// Whether a library path is a task file's: under the task folder, in any
 /// letter case (the file system may not tell them apart).
 fn is_task_path(key: &str) -> bool {
@@ -1017,6 +1075,18 @@ impl DriverTools {
                         shown.insert("messages_not_read".into(), json!("This run's messages could not be read with the task. That is not to say there are none."));
                     }
                 }
+                // What there is of that run's report: asked only of a task that is for an agent's eyes.
+                let reported = if hidden {
+                    json!({"state": "withheld"})
+                } else {
+                    match self.area.report(task, run.id).await {
+                        Ok(Some(report)) => report_shown(&report),
+                        Ok(None) => json!({"state": "unavailable"}),
+                        // Not "there is none": it was not looked at. task_report says why.
+                        Err(_) => json!({"state": "not_read"}),
+                    }
+                };
+                shown.insert("report".into(), reported);
                 answer.insert("run".into(), Value::Object(shown));
                 if page.detail.runs.len() > 1 {
                     answer.insert("runs_in_all".into(), json!(page.detail.runs.len()));
@@ -1064,6 +1134,70 @@ impl DriverTools {
                 answer.insert("file_problem".into(), json!(short(page.file_problem.as_deref().unwrap_or("the task's file could not be shown"), ACCOUNT_BYTES)));
             }
         }
+        Ok((true, Value::Object(answer)))
+    }
+
+    /// Whether a task's file is not for an agent's eyes: asked before
+    /// anything a task's session wrote is read for the Driver.
+    async fn task_hidden(&self, task: i64) -> Result<bool> {
+        let board = self.area.board(&self.project).await?.context("this project is not enabled for native tasks")?;
+        let view = board.tasks.iter().find(|one| one.id == task).with_context(|| format!("there is no task {task} in this project"))?;
+        Ok(self.hidden().await?.path(&view.file_path))
+    }
+
+    async fn task_report(&self, args: &Value) -> Told {
+        let args = object(args)?;
+        only(&args, &["task", "run", "start_line", "max_lines", "revision"])?;
+        let (task, run) = (id_of(&args, "task")?, id_of(&args, "run")?);
+        let first = number_of(&args, "start_line", 10_000_000)?.unwrap_or(1) as usize;
+        let count = number_of(&args, "max_lines", MOST_LINES)?.unwrap_or(USUAL_LINES) as usize;
+        let wanted = text_of(&args, "revision")?;
+        self.mine(task).await?;
+        let mut answer = Map::new();
+        answer.insert("task".into(), json!(task));
+        answer.insert("run".into(), json!(run));
+        // Asked first: before the run is looked up, and before anything of its report, its size included.
+        if self.task_hidden(task).await? {
+            answer.insert("state".into(), json!("withheld"));
+            answer.insert("why".into(), json!("the task's file is not for an agent's eyes, so nothing of its runs' reports is shown"));
+            return Ok((true, Value::Object(answer)));
+        }
+        let report = self.area.report(task, run).await?.with_context(|| format!("task {task} has no run {run}. A run is named by the `run` number that task_read shows"))?;
+        answer.insert("state".into(), json!(report.state()));
+        let text = match &report {
+            RunReport::Read(text) => text,
+            other => {
+                if let RunReport::Oversized(bytes) = other {
+                    answer.insert("bytes".into(), json!(bytes));
+                }
+                put(&mut answer, "why", report_why(other).map(Value::String));
+                return Ok((true, Value::Object(answer)));
+            }
+        };
+        answer.insert("bytes".into(), json!(text.bytes));
+        answer.insert("revision".into(), json!(text.revision));
+        // A page goes on from one reading. A report that was written again since is another text.
+        if wanted.is_some_and(|wanted| wanted != text.revision) {
+            answer.insert("state".into(), json!("changed"));
+            answer.insert("why".into(), json!("the report is not the text that revision named: it was written again since. Nothing of it is shown. Read it again from line 1, without a revision."));
+            return Ok((false, Value::Object(answer)));
+        }
+        let lines = window(&text.text, first, count, BODY_BYTES);
+        answer.insert("first_line".into(), json!(lines.first));
+        answer.insert("last_line".into(), json!(lines.last));
+        answer.insert("total_lines".into(), json!(lines.total));
+        answer.insert("more_lines_after".into(), json!(lines.last < lines.total));
+        if lines.last < lines.total {
+            answer.insert("read_on".into(), json!(format!("Ask again with start_line {} and this revision.", lines.last + 1)));
+        }
+        if lines.line_cut {
+            answer.insert("line_cut".into(), json!("This one line is longer than an answer holds: only its start is shown."));
+        }
+        if text.altered {
+            answer.insert("taken_out".into(), json!("Something of a credential's shape was taken out of this text, and stands as [redacted: …]. Line numbers are those of the text as shown."));
+        }
+        answer.insert("text".into(), json!(lines.text));
+        answer.insert("note".into(), json!(format!("{REPORT_NOTE} {REFERENCE}")));
         Ok((true, Value::Object(answer)))
     }
 
@@ -1179,6 +1313,7 @@ impl DriverTools {
             "library_write" => self.library_write(args).await,
             "tasks_list" => self.tasks_list(args).await,
             "task_read" => self.task_read(args).await,
+            "task_report" => self.task_report(args).await,
             "task_write" => self.task_write(args).await,
             "task_mark" => self.task_mark(args).await,
             "task_start" => self.task_start(args).await,
@@ -1210,12 +1345,13 @@ impl Tools for DriverTools {
 }
 
 /// The tools there are, and no other.
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 16] = [
     "library_search",
     "library_read",
     "library_write",
     "tasks_list",
     "task_read",
+    "task_report",
     "task_write",
     "task_mark",
     "task_start",
@@ -1247,8 +1383,10 @@ pub fn specs() -> Value {
             json!({"path": text, "mode": {"type": "string", "enum": ["append", "create", "replace"]}, "content": text, "receipt": text}), &["path", "mode", "content"]),
         tool("tasks_list", "This project's tasks: each with its `task` number for the other tools, its title, its status (idea, agreed, running, done or dropped: somebody's word, with who and when) and, when it has a session that is not over, what bot-hq last saw of it. `status` narrows it; `after_number` goes on after a list that did not fit.",
             json!({"status": {"type": "string", "enum": ["idea", "agreed", "running", "done", "dropped"]}, "after_number": {"type": "integer", "minimum": 0}}), &[]),
-        tool("task_read", "One task: its status, its file (source, brief, decisions, the end of its log) and its run, with what the session last said, what it asks, and the newest messages it was sent, each with who sent it as bot-hq recorded that (`from`: `user` or `driver`) and where it stands. Carries a `receipt` for task_write, and says which of brief and decisions it showed whole (`revisable`).",
+        tool("task_read", "One task: its status, its file (source, brief, decisions, the end of its log) and its run, with what the session last said, what it asks, the newest messages it was sent, each with who sent it as bot-hq recorded that (`from`: `user` or `driver`) and where it stands, and what there is of the run's report (`report`: its state, and its size and revision when there is one). Carries a `receipt` for task_write, and says which of brief and decisions it showed whole (`revisable`).",
             json!({"task": whole}), &["task"]),
+        tool("task_report", "One run's report: the file REPORT.md in the root of that run's own worktree, in lines. `task` and `run` are the numbers task_read shows; an older run's report is read by naming that run. `state` says what there is: read, missing, unavailable (the run has no worktree of its own on record), not_a_file, oversized, unreadable or withheld. A report is read whole, one page after the other: for every page after the first, give the `revision` the first page carried; a report that was written again since is refused (`changed`), and is read again from line 1. bot-hq keeps no copy of a report.",
+            json!({"task": whole, "run": whole, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}, "revision": text}), &["task", "run"]),
         tool("task_write", "Make a task, or revise one. Without `task`: a new task from `title`, an optional `source` (where it came from) and a `brief`; it begins as an idea. With `task`: replace its `brief`, its `decisions`, or both, each whole; this needs the `receipt` of the task_read it was written from, and lands only if the task's file is still exactly what that read saw.",
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
         tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.)",

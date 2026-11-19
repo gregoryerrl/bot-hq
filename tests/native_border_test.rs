@@ -43,16 +43,18 @@ const ALLOWED: &[&str] = &[
 /// For `library.rs` and no other file: the bridge, for the library's guarded
 /// write and its index; what the bridge keeps of the library's last push
 /// (two plain types, so that every kind of outcome is matched by name); the
-/// rule the meeting's reads refuse by; and the pinned reader, for a whole
-/// file from one read and a walk that follows no symlink. All are single
-/// items, not modules. (`crate::signaling::bridge` itself is a private
-/// module and cannot be named from here; the types are re-exported.)
+/// rule the meeting's reads refuse by; and the pinned reader with what one
+/// look of it found, for a whole file from one read and a walk that follows
+/// no symlink. All are single items, not modules. (`crate::signaling::bridge`
+/// itself is a private module and cannot be named from here; the types are
+/// re-exported.)
 const LIBRARY_ONLY: &[&str] = &[
     "crate::signaling::SignalingBridge",
     "crate::signaling::LibraryPushSeen",
     "crate::signaling::LibraryPushKind",
     "crate::meeting::tools::cl_exclusion",
     "crate::agents::helper_reads::RepoReads",
+    "crate::agents::helper_reads::Looked",
 ];
 const LIBRARY_FILE: &str = "src/native/library.rs";
 

@@ -47,6 +47,8 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 
 #[cfg(unix)]
+use crate::agents::helper_reads::Looked;
+#[cfg(unix)]
 use crate::agents::helper_reads::RepoReads;
 use crate::meeting::tools::cl_exclusion;
 use crate::signaling::LibraryPushKind;
@@ -336,6 +338,50 @@ fn pinned(root: &Path, rule: Rule) -> Result<Option<RepoReads>> {
     }
     let reads = RepoReads::new(root).with_context(|| format!("opening the library folder {}", root.display()))?;
     Ok(Some(reads.with_exclusion(rule)))
+}
+
+/// What [`pinned_look`] found at a path: each thing its caller may have to
+/// tell from the others, under a name of its own.
+#[derive(Debug)]
+pub enum Pinned {
+    /// The root, or a part of the path under it, is not there.
+    Missing,
+    /// It could not be opened, and the system's own word says why: a link
+    /// stands on the way or at its end, a part of the way is no folder, or
+    /// the system refuses the read.
+    NotOpened(std::io::Error),
+    /// Something that is no regular file: a folder, a pipe, a device.
+    NotRegular,
+    /// A regular file of more bytes than were asked for: how many.
+    Over(u64),
+    /// The whole file, as its bytes are.
+    Whole(Vec<u8>),
+}
+
+/// Look at the one file `rel` under the folder `root`, through the pinned
+/// reader (`agents::helper_reads`): the walk goes down from `root` one part
+/// at a time and follows no link, at the file or above it.
+///
+/// This is the area's one way to that reader beside the library's own
+/// reads: for a file that is not the library's (a run's report, in its
+/// worktree) and has to be reached as carefully. No rule about hidden or
+/// credential-class files is asked here: whether the thing may be shown at
+/// all is its caller's to ask first. It reads the disk.
+#[cfg(unix)]
+pub fn pinned_look(root: &Path, rel: &str, most: usize) -> Result<Pinned> {
+    match root.canonicalize() {
+        Ok(_) => {}
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => return Ok(Pinned::Missing),
+        Err(failed) => return Err(failed).with_context(|| format!("opening the folder {}", root.display())),
+    }
+    let reads = RepoReads::new(root).with_context(|| format!("opening the folder {}", root.display()))?;
+    Ok(match reads.look(rel, most)? {
+        Looked::Missing => Pinned::Missing,
+        Looked::NotOpened(refused) => Pinned::NotOpened(refused),
+        Looked::NotRegular => Pinned::NotRegular,
+        Looked::Over(size) => Pinned::Over(size),
+        Looked::Whole(bytes) => Pinned::Whole(bytes),
+    })
 }
 
 /// The whole text of one file, from one pinned read: `None` when there is no

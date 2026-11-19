@@ -24,6 +24,25 @@ pub type ExcludeFn = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 pub struct RepoReads { root: PathBuf, directory: File, exclude: Option<ExcludeFn> }
 
+/// What [`RepoReads::look`] found at a path: each thing a caller may have to
+/// tell from the others, under a name of its own.
+#[derive(Debug)]
+pub enum Looked {
+    /// A part of the path is not there.
+    Missing,
+    /// It could not be opened, and the system's own word says why: a link
+    /// stands on the way or at its end, a part of the way is no folder, or
+    /// the system refuses the read.
+    NotOpened(std::io::Error),
+    /// Something that is no regular file: a folder, a pipe, a device.
+    NotRegular,
+    /// A regular file of more bytes than were asked for: how many, as far
+    /// as they were counted.
+    Over(u64),
+    /// The whole file, as its bytes are.
+    Whole(Vec<u8>),
+}
+
 impl RepoReads {
     pub fn new(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
@@ -187,6 +206,36 @@ impl RepoReads {
         file.take(most as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= most, "it is over {most} bytes, and is not read in part");
         Ok(Some(bytes))
+    }
+
+    /// [`Self::snapshot`], with what it found told apart instead of put in
+    /// words: the same pinned walk (no link followed at any part of the
+    /// way), the same exclusion asked first, the same bound. For a caller
+    /// that has to answer differently for a file that is not there, one
+    /// that is no file, one that is too large and one that cannot be read.
+    #[cfg(unix)]
+    pub fn look(&self, raw: &str, most: usize) -> Result<Looked> {
+        let path = self.relative(raw)?;
+        ensure!(!self.excluded(&path), "that path is a credential-class or hidden file");
+        let file = match Self::walk(&self.directory, &path)? {
+            Ok(file) => file,
+            Err(none) if none.kind() == std::io::ErrorKind::NotFound => return Ok(Looked::Missing),
+            Err(refused) => return Ok(Looked::NotOpened(refused)),
+        };
+        let found = file.metadata()?;
+        if !found.is_file() {
+            return Ok(Looked::NotRegular);
+        }
+        if found.len() > most as u64 {
+            return Ok(Looked::Over(found.len()));
+        }
+        let mut bytes = Vec::new();
+        file.take(most as u64 + 1).read_to_end(&mut bytes)?;
+        // It grew between the look at its size and the read.
+        if bytes.len() > most {
+            return Ok(Looked::Over(bytes.len() as u64));
+        }
+        Ok(Looked::Whole(bytes))
     }
 
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {

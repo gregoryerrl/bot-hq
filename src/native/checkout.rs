@@ -121,7 +121,14 @@ pub fn dest_under(native_dir: &Path, project: &str) -> Result<PathBuf> {
         && !project.starts_with('.')
         && project.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     ensure!(plain, "the project name {project:?} cannot be used as a folder name for its native checkout");
-    Ok(native_dir.join("checkouts").join(project))
+    Ok(checkouts_under(native_dir).join(project))
+}
+
+/// The one folder under the area's own that holds every project's native
+/// checkout. It is bot-hq's own place: what is read for a task from a
+/// checkout is reached by walking down from here.
+pub fn checkouts_under(native_dir: &Path) -> PathBuf {
+    native_dir.join("checkouts")
 }
 
 /// Time limits: for a command that touches no network, for a fetch, for a clone.

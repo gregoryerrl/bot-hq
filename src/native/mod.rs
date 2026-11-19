@@ -23,6 +23,7 @@ pub mod hook;
 pub mod launch;
 pub mod library;
 pub mod registry;
+pub mod report;
 pub mod rest;
 pub mod runner;
 pub mod taskfile;

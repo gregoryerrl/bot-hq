@@ -61,6 +61,7 @@ use crate::native::followups::FollowUps;
 use crate::native::followups::{Ended, HookServer, Moment, Offered};
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
+use crate::native::report::{self, Report as RunReport};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
 use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
@@ -222,6 +223,9 @@ pub struct Native {
     watcher: Arc<Watcher>,
     /// The keepers of the projects' Drivers. `None`: this area keeps none.
     drivers: Option<Arc<Drivers>>,
+    /// The one folder that holds every project's native checkout: where a
+    /// run's report is reached from ([`Self::report`]).
+    checkouts_dir: PathBuf,
     /// `None` when the start stopped before the watcher was set to look.
     watching: Option<Watching>,
     /// `None` when the start stopped before the server listened.
@@ -264,7 +268,8 @@ impl Native {
         // They hear the closing word of the app's owner themselves: a conversation is ended at that
         // word, and not only at the area's own end, which waits for every command to leave first.
         let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone()));
-        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, drivers, watching: None,
+        let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
+        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, drivers, checkouts_dir, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -466,6 +471,34 @@ impl Native {
             Err(why) => (None, Some(why), None),
         };
         Ok(Some((TaskPage { detail, file, file_problem }, text)))
+    }
+
+    /// The report of one run of a task: `REPORT.md` in the root of that
+    /// run's own worktree, as [`report::read`] reads it. `None`: the task has
+    /// no such run. The run is named, and never taken to be "the one the
+    /// task has now": an older run's report is read by naming that run.
+    ///
+    /// Whether the task may be shown to an agent is not asked here: whoever
+    /// reads for one asks that first.
+    pub async fn report(&self, task: i64, run: i64) -> anyhow::Result<Option<RunReport>> {
+        use anyhow::Context;
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT r.name_tag, r.own_worktree, p.checkout_path
+               FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
+              WHERE r.id = ? AND r.task_id = ?",
+        )
+        .bind(run)
+        .bind(task)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((name, own_worktree, checkout)) = row else {
+            return Ok(None);
+        };
+        let Some(checkout) = checkout else {
+            return Ok(Some(RunReport::Unavailable("the task's project has no native checkout on record".into())));
+        };
+        let (checkouts, of) = (self.checkouts_dir.clone(), report::Of { checkout: PathBuf::from(checkout), name, own_worktree });
+        Ok(Some(tokio::task::spawn_blocking(move || report::read(&checkouts, &of)).await.context("the read of the report did not finish")?))
     }
 
     /// The project a task is of. `None`: there is no such task. Nothing of

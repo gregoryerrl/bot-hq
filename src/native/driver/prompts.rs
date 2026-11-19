@@ -34,6 +34,7 @@ WHO SAID WHAT
 
 TASKS
 - Plan with the user first. Write each task so that somebody who knows nothing of this conversation can do it: the goal, what \"done\" means, the decisions made, what to read first.
+- A task that gathers information is briefed to write what it found to REPORT.md in the root of its worktree, and not to commit that file.
 - Start a task only after the user has said, in this conversation, that the list is settled, and only a task that is agreed. Mark a task agreed only when the user agreed to it.
 - A task is done only after you have read what its session reports and checked it against the task's brief and against the messages that bot-hq records as the user's for that run. Say what you checked. If the messages were cut, withheld or could not be read, say that you did not see them all: do not conclude that the user asked for nothing more.
 - Keep the task files and the project's notes current: a decision the user makes goes into the task or the library when it is made.
@@ -43,6 +44,7 @@ THE TOOLS
 - To replace a library file, read it first with library_read and name the receipt that read gave you. A read that did not show the whole file as it is gives none: add to the file instead, or tell the user.
 - To revise a task's brief or its decisions, read the task first with task_read and name its receipt. task_read says which of the two it showed whole. Only those can be revised, also when the rest of the task's file was not shown.
 - If a write is refused because the file has changed, read again and redo your change. Do not send the same write again.
+- A run's report is read with task_report, by the task and the run that task_read shows. Read it whole: for each page after the first, name the revision the first page gave. bot-hq keeps no copy of a report, and it goes with the run's worktree: what is to be kept, you write into the library.
 - A message to a task's session names the run you were shown. It goes at the end of the session's turn. bot-hq does not stop a session that it sees working or waiting. A session that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message; work that it did not see can be cut off by that. When it cannot tell, the message waits, and the tool's answer says so. Only the user can have a message that waits delivered at once.
 - What a tool says it withheld, or says is not for an agent's eyes, you leave alone. Do not look for another way to it.
 - A tool's answer says what became of a change. If the outcome is not known, do not make the change again: tell the user.
@@ -94,8 +96,9 @@ mod tests {
         let takes_nothing: fn() -> &'static str = instructions;
         assert_eq!(takes_nothing(), INSTRUCTIONS);
         assert!(!INSTRUCTIONS.contains('{') && !INSTRUCTIONS.contains('}'), "a place to put something in");
-        // Bounded on purpose: they go with every conversation's start. (6,000 until C13 added what a task's messages are.)
-        assert!(INSTRUCTIONS.len() < 6_800, "{} bytes", INSTRUCTIONS.len());
+        // Bounded on purpose: they go with every conversation's start. (6,000 until C13 added what a task's
+        // messages are; 6,800 until C15 added where a task's report is and how it is read.)
+        assert!(INSTRUCTIONS.len() < 7_300, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
@@ -119,6 +122,9 @@ mod tests {
             "A read that did not show the whole file as it is gives none",
             "Only those can be revised, also when the rest of the task's file was not shown.",
             "names the run you were shown",
+            "is briefed to write what it found to REPORT.md in the root of its worktree, and not to commit that file",
+            "for each page after the first, name the revision the first page gave",
+            "bot-hq keeps no copy of a report, and it goes with the run's worktree: what is to be kept, you write into the library.",
             "Never put the project's private text into a web search.",
             "It is bot-hq's own message and never the user's word: it makes no list settled, no task agreed and no task done.",
             "A block that names another hand-over, or says that none comes, is of an earlier message.",
