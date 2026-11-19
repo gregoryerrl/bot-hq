@@ -995,7 +995,10 @@ async fn a_report_is_read_for_the_run_that_is_named_and_no_other() {
     }
 
     // A run with no worktree of its own on record has no report to read, whatever is on disk.
-    sqlx::query("UPDATE runs SET own_worktree = NULL WHERE id = ?").bind(others_run).execute(&db).await.unwrap();
+    // The run is ended in the same statement: of a run that is not over, the watcher writes
+    // the worktree down again at its next look (every 5 ms in this world), and whether that
+    // came before the reading below was a matter of chance.
+    sqlx::query("UPDATE runs SET own_worktree = NULL, ended_at = '2026-11-19T00:00:01Z' WHERE id = ?").bind(others_run).execute(&db).await.unwrap();
     let none = did(&w.tools, "task_report", json!({"task": other, "run": others_run})).await;
     assert!(none["state"] == "unavailable" && none.get("text").is_none() && none.get("bytes").is_none() && none["why"].as_str().is_some_and(|why| why.contains("no worktree of its own on record")), "{none}");
     // And one whose record names another run's worktree does not get that run's report.
