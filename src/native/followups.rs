@@ -458,7 +458,7 @@ impl FollowUps {
     /// names this message. Nothing else settles a wake whose own answer was
     /// not had, short of the user's word.
     pub async fn accept(&self, tag: &str) -> Result<bool> {
-        let mut accepting = self.db.pool().begin().await?;
+        let mut accepting = self.db.begin_writing().await?;
         let done = sqlx::query("UPDATE follow_ups SET state = 'accepted', accepted_at = ? WHERE tag = ? AND state IN ('claimed', 'uncertain')")
             .bind(now())
             .bind(tag)

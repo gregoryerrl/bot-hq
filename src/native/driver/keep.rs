@@ -1719,7 +1719,7 @@ impl Keeper {
                 true => Err(sqlx::Error::PoolClosed),
                 false => {
                     async {
-                        let mut change = db.pool().begin().await?;
+                        let mut change = db.begin_writing().await?;
                         let done = sqlx::query("UPDATE driver_turns SET delivery = ?, delivery_note = ?, turn_id = ? WHERE id = ? AND delivery = 'handing'")
                             .bind(word.word())
                             .bind(note)
@@ -2039,7 +2039,7 @@ impl Keeper {
                     if gate.fails("insert") {
                         return Err(sqlx::Error::PoolClosed);
                     }
-                    let mut change = db.pool().begin().await?;
+                    let mut change = db.begin_writing().await?;
                     let carries: Vec<(i64, i64)> = match &ended {
                         None => Vec::new(),
                         Some(Own::Untold(carries)) => carries.clone(),
@@ -2095,7 +2095,7 @@ impl Keeper {
                 // nothing yet: a message of bot-hq's own that still waits, or is still being handed
                 // over, was left so by an earlier run.
                 let came = async {
-                    let mut change = db.pool().begin().await?;
+                    let mut change = db.begin_writing().await?;
                     let left: Vec<(i64, String, String)> =
                         sqlx::query_as("SELECT id, delivery, carries FROM driver_turns WHERE project = ? AND role = ? AND carries IS NOT NULL AND delivery IN ('waiting', 'handing')")
                             .bind(&project)
@@ -2153,7 +2153,7 @@ impl Keeper {
                 // "not known" here: what it named is marked so with it. Both notes are chosen by
                 // what the row said before the statement.
                 let came = async {
-                    let mut change = db.pool().begin().await?;
+                    let mut change = db.begin_writing().await?;
                     let in_doubt: Vec<String> = sqlx::query_scalar("SELECT carries FROM driver_turns WHERE project = ? AND conversation = ? AND delivery = 'handing' AND carries IS NOT NULL")
                         .bind(&project)
                         .bind(&conversation)

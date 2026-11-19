@@ -941,7 +941,7 @@ impl Runner {
     /// Asked only where the end is beyond doubt: never for a removal that
     /// was refused, or whose answer is not known.
     async fn end_run(&self, run: i64) -> Result<()> {
-        let mut ending = self.db.pool().begin().await?;
+        let mut ending = self.db.begin_writing().await?;
         sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(now()).bind(run).execute(&mut *ending).await?;
         FollowUps::run_ended_within(&mut ending, run).await?;
         ending.commit().await?;
@@ -1069,7 +1069,7 @@ impl Runner {
         // start whose reply is lost can be found again by its name. The run
         // and its operation's link to it are one change: neither without
         // the other.
-        let mut reserving = self.db.pool().begin().await?;
+        let mut reserving = self.db.begin_writing().await?;
         let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
         let name = name_for(&task.project, task.number, nth);
         let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at) VALUES (?, ?, ?, ?)")
@@ -1281,7 +1281,7 @@ impl Runner {
         let _one = self.one_at_a_time(task_id).await;
         // One change: the old message is closed, its text waits again, and the wake that
         // carried it is given up; or none of the three.
-        let mut again = self.db.pool().begin().await?;
+        let mut again = self.db.begin_writing().await?;
         let (new_tag, run) = match FollowUps::send_again_within(&mut again, tag).await? {
             Again::Queued { tag, run_id } => (tag, run_id),
             Again::RunOver { text } => return Ok(SentAgain::RunOver { text }),
@@ -1741,7 +1741,7 @@ impl Runner {
     async fn copy_started(&self, op: i64, task_id: i64, run: &Run, claimed: &Claimed, of: &str, new: &str, before: &[String]) -> Result<Report> {
         let tag = claimed.follow_up.tag.as_str();
         self.follow_ups.mark_uncertain(tag, claimed.offer).await?;
-        let mut recording = self.db.pool().begin().await?;
+        let mut recording = self.db.begin_writing().await?;
         sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(task_id).execute(&mut *recording).await?;
         let record = sqlx::query("INSERT INTO copies (run_id, claude_session_id, first_seen_at, note) VALUES (?, ?, ?, ?)")
             .bind(run.id)
@@ -2156,7 +2156,7 @@ impl Runner {
         }
         // One change: they are given up and what each wake among them
         // carried becomes the user's to decide, or neither.
-        let mut giving_up = self.db.pool().begin().await?;
+        let mut giving_up = self.db.begin_writing().await?;
         let given_up = sqlx::query(
             "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind IN ('resume', 'stop', 'remove', 'deliver_now', 'attach') AND state IN ('running', 'unknown') RETURNING payload",
         )
@@ -2343,7 +2343,7 @@ impl Runner {
         }
         // On record before the client is started, as one change: the
         // operation, and the run as open in a view.
-        let mut writing = self.db.pool().begin().await?;
+        let mut writing = self.db.begin_writing().await?;
         let op = sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, ?, 'attach', 'user', 'running', ?)")
             .bind(task_id)
             .bind(run.id)
@@ -2371,7 +2371,7 @@ impl Runner {
                 // stands whole (a view, an opening under way), which holds
                 // everything back until the user gives that opening up, or
                 // the app is started again.
-                let mut undoing = self.db.pool().begin().await?;
+                let mut undoing = self.db.begin_writing().await?;
                 FollowUps::set_attached_within(&mut undoing, run.id, false).await?;
                 Self::attach_not_known(&mut *undoing, op, &text).await?;
                 undoing.commit().await?;
@@ -2426,7 +2426,7 @@ impl Runner {
     /// [`Self::close_view`]. For whoever holds the run's task.
     async fn write_view_end(&self, run: i64, left_by_itself: bool) -> Result<()> {
         let at = now();
-        let mut writing = self.db.pool().begin().await?;
+        let mut writing = self.db.begin_writing().await?;
         FollowUps::set_attached_within(&mut writing, run, false).await?;
         let (state, outcome) = if left_by_itself {
             ("succeeded", "left: its client ended by itself, without an error")

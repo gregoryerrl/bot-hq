@@ -2754,7 +2754,14 @@ folder; its runs are in the Context Library's notes, not here.
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
   So a build of schema 1 no longer opens a file that a build of schema 2 has
-  opened, and nothing puts an older file back over a newer one. Tables:
+  opened, and nothing puts an older file back over a newer one. The file is
+  used through up to four connections (WAL, a five-second wait for a lock). A
+  change begins by taking the writer's place (`NativeDb::begin_writing`,
+  `BEGIN IMMEDIATE`) and waits its turn there: a plain transaction that reads
+  and then writes is turned away by SQLite at once when another connection
+  wrote in between, and no wait is made for it. A plain transaction is opened
+  only to read (a project's board, a task's page) and by the schema's own
+  making; `tests/native_border_test.rs` holds that. Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
   slice 2 `driver_turns` and `driver_requests`. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch

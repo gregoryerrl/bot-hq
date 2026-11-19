@@ -403,3 +403,53 @@ fn the_drivers_home_check_refuses_the_home_the_participant_connector_writes() {
     );
     assert!(format!("{refused:#}").contains("manages"), "{refused:#}");
 }
+
+/// A change of the area's own database begins by taking the writer's place
+/// (`NativeDb::begin_writing`). A plain transaction that reads and then
+/// writes is turned away by SQLite at once when another connection wrote in
+/// between ("database is locked"), and the area has several connections.
+/// So, outside of its tests, the area opens a plain transaction only where
+/// this list says so, and each entry says why it may.
+const PLAIN_TRANSACTIONS: &[(&str, usize, &str)] = &[
+    ("src/native/board.rs", 2, "a project's board and a task's page: they only read, each from one moment"),
+    ("src/native/db.rs", 2, "the schema's own making and its upgrade: nobody else has the database yet"),
+];
+
+/// How many plain transactions a file opens outside of its tests: a pool's
+/// `begin()` that is awaited, on a line that is no comment, above the file's
+/// `mod tests`.
+fn plain_transactions(src: &str) -> usize {
+    src.lines()
+        .take_while(|line| !["mod tests", "pub(crate) mod tests", "pub mod tests"].iter().any(|opens| line.starts_with(opens)))
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| line.matches(".begin().await").count() + line.matches(".try_begin().await").count())
+        .sum()
+}
+
+#[test]
+fn a_change_of_the_areas_database_begins_by_taking_the_writers_place() {
+    // The count sees what it must, and not what is a comment or a test's.
+    assert_eq!(plain_transactions("fn a() {\n    let mut tx = self.db.pool().begin().await?;\n}\n"), 1);
+    assert_eq!(plain_transactions("fn a() {\n    let mut tx = pool.begin().await.context(\"x\")?;\n    let other = db.pool().try_begin().await?;\n}\n"), 2);
+    assert_eq!(plain_transactions("fn a() {\n    // a plain one: pool().begin().await\n    let mut tx = self.db.begin_writing().await?;\n    let counted = self.works.begin();\n}\n"), 0);
+    assert_eq!(plain_transactions("fn a() {}\n#[cfg(test)]\nmod tests {\n    let mut tx = db.pool().begin().await.unwrap();\n}\n"), 0);
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/native"), &mut files);
+    assert!(!files.is_empty(), "the walk found no file under src/native");
+    let mut bad = Vec::new();
+    let mut writing = 0;
+    for file in files {
+        let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let src = fs::read_to_string(&file).expect("read source");
+        let found = plain_transactions(&src);
+        let may = PLAIN_TRANSACTIONS.iter().find(|(path, ..)| *path == rel).map_or(0, |(_, most, _)| *most);
+        if found != may {
+            bad.push(format!("{rel}: {found} plain transactions outside its tests, where {may} are expected"));
+        }
+        writing += src.matches(".begin_writing().await").count();
+    }
+    assert!(bad.is_empty(), "a change of the native database has to begin with `begin_writing` (or the list above is to say why not):\n{}", bad.join("\n"));
+    assert!(writing >= 15, "only {writing} changes begin with `begin_writing`: was the area read at all?");
+}

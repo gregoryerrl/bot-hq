@@ -517,7 +517,7 @@ impl Tasks {
         let broken: BTreeMap<&str, &str> = found.problems.iter().map(|(path, why)| (path.as_str(), why.as_str())).collect();
 
         let at = now();
-        let mut writing = self.db.pool().begin().await?;
+        let mut writing = self.db.begin_writing().await?;
         for (number, (path, file)) in &found.tasks {
             // One file carries it. Its problem is cleared only by a whole look: a file that was
             // missed may carry the same number.

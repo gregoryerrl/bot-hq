@@ -333,6 +333,15 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **Native tasks: a start, a message or another change no longer fails now and
+  then with "database is locked".** The planner's own database is used through
+  several connections, and a change that read before it wrote was turned away
+  outright when another part of bot-hq (its look at Claude Code's sessions, a
+  turn end's hook) wrote in between; no waiting was done for it. Every change
+  now takes the writer's place as it begins and waits its turn. It was found
+  in tests under load: with a look every 5 milliseconds a task's start failed
+  in 9 of 80 runs, and in none of 120 afterwards. In the app the look comes
+  every 3 seconds, so it will have been rare; no one had reported it.
 - The session **Terminal** tab no longer shows text twice when it is opened
   while output is flowing, and reads the terminal anew when a piece of its
   output did not arrive. It shares one pane with the planner's task terminal.

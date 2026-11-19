@@ -395,6 +395,21 @@ impl NativeDb {
         &self.pool
     }
 
+    /// Begin a change: a transaction that is going to write.
+    ///
+    /// It takes the database's one writer's place as it begins, and waits for
+    /// that place as long as a connection waits for a lock at all. A plain
+    /// transaction (`pool().begin()`) takes the place at its first write, and
+    /// one that has read by then is not let wait: SQLite turns it away at
+    /// once when another connection is writing, or has written since that
+    /// read ("database is locked"). With several connections that happens to
+    /// any change that reads before it writes, now and then.
+    ///
+    /// What only reads begins plainly: it never asks for the writer's place.
+    pub async fn begin_writing(&self) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        self.pool.begin_with("BEGIN IMMEDIATE").await
+    }
+
     /// Close the database for every holder of it: each connection in turn, so
     /// the last one folds the write-ahead log into the file and removes it.
     ///
@@ -605,6 +620,44 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             .execute(db.pool())
             .await
             .map(|done| done.last_insert_rowid())
+    }
+
+    /// A change that reads before it writes is not turned away because
+    /// another connection wrote in the meantime: it holds the writer's place
+    /// from its beginning, and the other write waits until it is done. What it
+    /// is for is shown first, on the same file: a plain transaction that has
+    /// read is turned away at once.
+    #[tokio::test]
+    async fn a_change_that_reads_first_is_not_turned_away_by_a_write_in_between() {
+        const A_PROJECT: &str = "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES (?, '/u/p', '/n/p', 'git@example.invalid:p.git', 'then')";
+        const HOW_MANY: &str = "SELECT COUNT(*) FROM projects_native";
+        let dir = tempfile::tempdir().unwrap();
+        let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+
+        // A plain transaction has read; another connection writes; its own write is refused, and not after a wait.
+        let mut plain = db.pool().begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar(HOW_MANY).fetch_one(&mut *plain).await.unwrap();
+        sqlx::query(A_PROJECT).bind("one").execute(db.pool()).await.unwrap();
+        let asked = std::time::Instant::now();
+        let refused = sqlx::query(A_PROJECT).bind("two").execute(&mut *plain).await.expect_err("a plain transaction that had read wrote after another connection's write");
+        assert!(refused.to_string().contains("database is locked"), "{refused}");
+        assert!(asked.elapsed() < Duration::from_secs(2), "it was refused only after {:?}", asked.elapsed());
+        plain.rollback().await.unwrap();
+
+        // A change has read; another connection's write waits for it; the change's own write lands, and then the other.
+        let mut change = db.begin_writing().await.unwrap();
+        let before: i64 = sqlx::query_scalar(HOW_MANY).fetch_one(&mut *change).await.unwrap();
+        let other = {
+            let db = db.clone();
+            tokio::spawn(async move { sqlx::query(A_PROJECT).bind("three").execute(db.pool()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!other.is_finished(), "another connection wrote while a change that had read was under way");
+        sqlx::query(A_PROJECT).bind("four").execute(&mut *change).await.expect("the change's own write");
+        change.commit().await.unwrap();
+        other.await.unwrap().expect("the write that waited");
+        let after: i64 = sqlx::query_scalar(HOW_MANY).fetch_one(db.pool()).await.unwrap();
+        assert_eq!((before, after), (1, 3));
     }
 
     #[tokio::test]

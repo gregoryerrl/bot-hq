@@ -830,7 +830,7 @@ impl Requests {
     /// transaction's own end undoes what was not committed, and nothing of
     /// it can land later, beside a newer host of the project.
     async fn retire_earlier(&self, project: &str, host: &HostId) -> Result<()> {
-        let mut both = self.db.pool().begin().await.context("beginning to retire what an earlier Driver of the project left open")?;
+        let mut both = self.db.begin_writing().await.context("beginning to retire what an earlier Driver of the project left open")?;
         sqlx::query("UPDATE driver_requests SET state = 'withdrawn', answer = ?, answered_at = ? WHERE project = ? AND state = 'pending' AND host != ?")
             .bind(EARLIER_HOST)
             .bind(now())
