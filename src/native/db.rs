@@ -15,9 +15,21 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// Schema 1. Every statement is safe to run again on a database that has it.
+/// The schema a new file is made with (schema 2). Every statement is safe to
+/// run again on a database that has it.
+///
+/// Schema 2 (2026-11-19) adds columns only, and a file at schema 1 is brought
+/// to it by [`UPGRADE_1_TO_2`] in one transaction. On a run: the worktree its
+/// session was started in (`own_worktree`, written once, when Claude Code's
+/// list has shown the session there), how many of its turn ends found no
+/// message to hand over (`turn_ends`, and when the last was: `turn_end_at`),
+/// and how many of those the project's Driver was told of (`told_turn_ends`
+/// for sure; `told_unsure` is the count named in a message whose hand-over is
+/// not known). On a `driver_turns` row of bot-hq's own: which runs' turn ends
+/// it names (`carries`, as `[[run, count], …]`). A new file has these columns
+/// in the place an upgraded one has them: last in their table.
 ///
 /// Until a build with this area has run on real data, schema 1 itself is
 /// still changed in place (last: what a `driver_turns` row is known by and
@@ -43,6 +55,374 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing
 /// right now is observed, kept on its run (`sight`), and never a status.
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS projects_native (
+    project       TEXT PRIMARY KEY,
+    user_repo     TEXT NOT NULL,
+    checkout_path TEXT NOT NULL,
+    remote_url    TEXT NOT NULL,
+    git_rule      TEXT,
+    max_running   INTEGER NOT NULL DEFAULT 3,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id         INTEGER PRIMARY KEY,
+    project    TEXT NOT NULL,
+    number     INTEGER NOT NULL,
+    file_path  TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('idea','agreed','running','done','dropped')),
+    status_by  TEXT,
+    status_at  TEXT,
+    hold       INTEGER NOT NULL DEFAULT 0,
+    problem    TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project, number)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id                   INTEGER PRIMARY KEY,
+    task_id              INTEGER NOT NULL REFERENCES tasks(id),
+    name_tag             TEXT NOT NULL UNIQUE,
+    claude_session_id    TEXT UNIQUE,
+    short_id             TEXT,
+    base_commit          TEXT,
+    launch_settings_path TEXT,
+    transcript_path      TEXT,
+    worktree_path        TEXT,
+    branch               TEXT,
+    sight                TEXT NOT NULL DEFAULT 'unknown'
+                         CHECK (sight IN ('working','idle','waiting','no_process','gone','unknown')),
+    waiting_for          TEXT,
+    attached             INTEGER NOT NULL DEFAULT 0,
+    last_line            TEXT,
+    asking               TEXT,
+    waits_because        TEXT,
+    last_seen_at         TEXT,
+    started_at           TEXT,
+    set_going_at         TEXT,
+    ended_at             TEXT,
+    own_worktree         TEXT,
+    turn_ends            INTEGER NOT NULL DEFAULT 0,
+    turn_end_at          TEXT,
+    told_turn_ends       INTEGER NOT NULL DEFAULT 0,
+    told_unsure          INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ops (
+    id           INTEGER PRIMARY KEY,
+    task_id      INTEGER NOT NULL,
+    run_id       INTEGER,
+    kind         TEXT NOT NULL CHECK (kind IN ('start','resume','deliver_now','stop','remove','release','attach')),
+    requested_by TEXT NOT NULL CHECK (requested_by IN ('user','driver')),
+    payload      TEXT,
+    state        TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed','unknown')),
+    outcome      TEXT,
+    started_at   TEXT,
+    finished_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS follow_ups (
+    id          INTEGER PRIMARY KEY,
+    run_id      INTEGER NOT NULL REFERENCES runs(id),
+    tag         TEXT NOT NULL UNIQUE,
+    text        TEXT NOT NULL,
+    from_actor  TEXT NOT NULL CHECK (from_actor IN ('user','driver')),
+    state       TEXT NOT NULL CHECK (state IN ('queued','claimed','accepted','uncertain','cancelled')),
+    claim_route TEXT CHECK (claim_route IN ('turn_end','resume')),
+    claimed_at  TEXT,
+    accepted_at TEXT,
+    offers      INTEGER NOT NULL DEFAULT 0,
+    in_place_of INTEGER REFERENCES follow_ups(id),
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS copies (
+    id                INTEGER PRIMARY KEY,
+    run_id            INTEGER NOT NULL,
+    claude_session_id TEXT NOT NULL,
+    cwd               TEXT,
+    first_seen_at     TEXT,
+    stopped_at        TEXT,
+    note              TEXT
+);
+
+CREATE TABLE IF NOT EXISTS driver_turns (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project       TEXT NOT NULL,
+    channel       TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    request       TEXT,
+    conversation  TEXT,
+    opened        INTEGER NOT NULL DEFAULT 0,
+    item_id       TEXT,
+    turn_id       TEXT,
+    phase         TEXT,
+    delivery      TEXT CHECK (delivery IN ('waiting','handing','submitted','not_sent','unknown')),
+    delivery_note TEXT,
+    carries       TEXT,
+    UNIQUE (project, request),
+    UNIQUE (project, conversation, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS driver_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project     TEXT NOT NULL,
+    host        TEXT NOT NULL,
+    native_id   TEXT NOT NULL,
+    thread_id   TEXT,
+    turn_id     TEXT,
+    item_id     TEXT,
+    method      TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    state       TEXT NOT NULL
+                CHECK (state IN ('pending','answered_by_user','refused_unattended','unsupported','withdrawn')),
+    answer      TEXT,
+    sent        TEXT,
+    created_at  TEXT NOT NULL,
+    shown_at    TEXT,
+    answered_at TEXT
+);
+"#;
+
+/// The step from schema 1 to schema 2: columns only, each added last in its
+/// table. Run in one transaction with the new stamp, so a file is at schema 1
+/// as it was or at schema 2 whole.
+const UPGRADE_1_TO_2: &str = "
+ALTER TABLE runs ADD COLUMN own_worktree TEXT;
+ALTER TABLE runs ADD COLUMN turn_ends INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN turn_end_at TEXT;
+ALTER TABLE runs ADD COLUMN told_turn_ends INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN told_unsure INTEGER;
+ALTER TABLE driver_turns ADD COLUMN carries TEXT;
+";
+
+/// The time as this database stores it: UTC, RFC 3339, to the millisecond.
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Create `dir` (and any missing parent) for this user only. The area keeps its
+/// database, its launch files and its socket in such directories.
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        // An existing directory keeps its mode through `create`; make it ours.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(())
+}
+
+/// How [`stamp_of`] reads an existing file.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The file alone: no lock is taken and nothing is created beside it.
+    FileOnly,
+    /// As a reader would see it, with what a journal beside it still holds.
+    /// The connection can write neither the database nor the journal; for a
+    /// write-ahead log SQLite may create its index file (`-shm`).
+    ThroughJournal,
+}
+
+/// The schema stamp of an existing file, read through a connection that
+/// cannot write to it.
+async fn stamp_of(path: &Path, look: Look) -> Result<i64> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(matches!(look, Look::FileOnly))
+        .connect()
+        .await
+        .with_context(|| format!("opening {} to read its schema version", path.display()))?;
+    let found = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut conn).await.with_context(|| {
+        let how = match look {
+            Look::FileOnly => "from the file alone",
+            Look::ThroughJournal => "through the journal beside it",
+        };
+        format!("reading the schema version of {} {how}", path.display())
+    });
+    conn.close().await.ok();
+    found
+}
+
+/// Whether a write-ahead log or a rollback journal sits beside `path`: changes
+/// a writer has not yet folded into the file itself.
+fn journal_beside(path: &Path) -> bool {
+    ["-wal", "-journal"].iter().any(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        Path::new(&name).exists()
+    })
+}
+
+/// A new file (0), this build's schema, and schema 1 (which this build brings
+/// to its own) pass; anything else was written by another build.
+fn refuse_unless_supported(found: i64) -> Result<()> {
+    if (0..=SCHEMA_VERSION).contains(&found) {
+        return Ok(());
+    }
+    bail!(
+        "the native database is at schema {found}; this build reads schema {SCHEMA_VERSION}. \
+         It was written by another build and is left as it is."
+    )
+}
+
+#[derive(Clone)]
+pub struct NativeDb {
+    pool: SqlitePool,
+    /// Held by whoever is closing the database, so there is one closer at a time.
+    closing: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl NativeDb {
+    /// Where the database lives under the app's `.local` directory.
+    pub fn file_under(local_dir: &Path) -> PathBuf {
+        local_dir.join("native").join("native.db")
+    }
+
+    /// Open the database at `path`, creating its directory, the file and the
+    /// schema when missing.
+    pub async fn open(path: &Path) -> Result<Self> {
+        let dir = path.parent().context("the native database path has no directory")?;
+        private_dir(dir)?;
+        // An existing file is judged through a connection that cannot write,
+        // before the one below can change its journal mode. With nothing
+        // beside it the file alone is the whole truth and is read untouched.
+        // With a journal beside it the file alone may be part way through a
+        // checkpoint, so it is read as a reader sees it.
+        let exists = path.try_exists().with_context(|| format!("looking for {}", path.display()))?;
+        if exists {
+            let look = if journal_beside(path) { Look::ThroughJournal } else { Look::FileOnly };
+            refuse_unless_supported(stamp_of(path, look).await?)?;
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .with_context(|| format!("opening the native database at {}", path.display()))?;
+        Self::prepare(pool).await
+    }
+
+    /// An in-memory database with the schema, for tests.
+    pub async fn memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        // One connection, never retired: the database lives in it.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(opts)
+            .await?;
+        Self::prepare(pool).await
+    }
+
+    /// Create the schema on a new file, leave a current one alone, and refuse
+    /// anything else.
+    async fn prepare(pool: SqlitePool) -> Result<Self> {
+        let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .context("reading the native schema version")?;
+        if found == SCHEMA_VERSION {
+            return Ok(Self { pool, closing: Default::default() });
+        }
+        // `open` has already judged an existing file; this second look covers
+        // an in-memory database and a file that changed in between.
+        if let Err(refusal) = refuse_unless_supported(found) {
+            pool.close().await;
+            return Err(refusal);
+        }
+        // A file at schema 1 gets schema 2's columns and the new stamp in one
+        // transaction: it stays at schema 1 as it was, or is at schema 2 whole.
+        if found == 1 {
+            let mut tx = pool.begin().await.context("starting the step to native schema 2")?;
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 2")?;
+            tx.commit().await.context("saving the step to native schema 2")?;
+            return Ok(Self { pool, closing: Default::default() });
+        }
+        // The stamp is written with the tables, so a stamped file is whole. An
+        // unstamped file that already has some of them is not a state this
+        // code leaves behind; if one turns up it is simply finished here.
+        let mut tx = pool.begin().await.context("starting the native schema")?;
+        // Through the executor's own method, which hands back a future that is `Send` as it
+        // stands. `raw_sql(..).execute(..)` is an `async fn` over any executor, and its future
+        // is not found `Send` by whoever opens the database from a task of its own.
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SCHEMA)).await.context("creating the native schema")?;
+        sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .execute(&mut *tx)
+            .await
+            .context("stamping the native schema")?;
+        tx.commit().await.context("saving the native schema")?;
+        Ok(Self { pool, closing: Default::default() })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Close the database for every holder of it: each connection in turn, so
+    /// the last one folds the write-ahead log into the file and removes it.
+    ///
+    /// Safe to call from several places at once (one closes, the others wait
+    /// and find it done) and while the database is in use: work in flight is
+    /// waited for, and whoever asks for a connection after that is refused
+    /// with sqlx's `PoolClosed`. Callers should still stop their own work
+    /// first; a query refused mid-way is theirs to handle.
+    ///
+    /// `Pool::close` alone does not leave the file whole (sqlx 0.8.6, measured
+    /// here): a connection on its way back to the pool when the close starts
+    /// can be left open in the idle queue. So every connection is taken first,
+    /// and the pool is marked closed while all of them are held.
+    pub async fn close(&self) {
+        let _one_closer = self.closing.lock().await;
+        if self.pool.is_closed() {
+            return;
+        }
+        let mut held = Vec::new();
+        for _ in 0..self.pool.options().get_max_connections() {
+            match self.pool.acquire().await {
+                Ok(conn) => held.push(conn),
+                // Someone kept a connection past the pool's own wait. Close
+                // what there is; `Pool::close` below waits for the rest.
+                Err(_) => break,
+            }
+        }
+        // `Pool::close` marks the pool closed when called, before it is
+        // awaited: from here nobody else is given a connection.
+        let rest = self.pool.close();
+        for conn in held {
+            let _ = conn.close().await;
+        }
+        rest.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Schema 1 as the builds up to 2026-11-19 made it: what an upgrade starts from.
+    const SCHEMA_1: &str = r#"
 CREATE TABLE IF NOT EXISTS projects_native (
     project       TEXT PRIMARY KEY,
     user_repo     TEXT NOT NULL,
@@ -170,218 +550,6 @@ CREATE TABLE IF NOT EXISTS driver_requests (
 );
 "#;
 
-/// The time as this database stores it: UTC, RFC 3339, to the millisecond.
-pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-/// Create `dir` (and any missing parent) for this user only. The area keeps its
-/// database, its launch files and its socket in such directories.
-pub(crate) fn private_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-        // An existing directory keeps its mode through `create`; make it ours.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("making {} private", dir.display()))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(())
-}
-
-/// How [`stamp_of`] reads an existing file.
-#[derive(Clone, Copy)]
-enum Look {
-    /// The file alone: no lock is taken and nothing is created beside it.
-    FileOnly,
-    /// As a reader would see it, with what a journal beside it still holds.
-    /// The connection can write neither the database nor the journal; for a
-    /// write-ahead log SQLite may create its index file (`-shm`).
-    ThroughJournal,
-}
-
-/// The schema stamp of an existing file, read through a connection that
-/// cannot write to it.
-async fn stamp_of(path: &Path, look: Look) -> Result<i64> {
-    use sqlx::{ConnectOptions, Connection};
-    let mut conn = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .immutable(matches!(look, Look::FileOnly))
-        .connect()
-        .await
-        .with_context(|| format!("opening {} to read its schema version", path.display()))?;
-    let found = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut conn).await.with_context(|| {
-        let how = match look {
-            Look::FileOnly => "from the file alone",
-            Look::ThroughJournal => "through the journal beside it",
-        };
-        format!("reading the schema version of {} {how}", path.display())
-    });
-    conn.close().await.ok();
-    found
-}
-
-/// Whether a write-ahead log or a rollback journal sits beside `path`: changes
-/// a writer has not yet folded into the file itself.
-fn journal_beside(path: &Path) -> bool {
-    ["-wal", "-journal"].iter().any(|suffix| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        Path::new(&name).exists()
-    })
-}
-
-/// A new file (0) and this build's schema pass; anything else was written by
-/// another build.
-fn refuse_unless_supported(found: i64) -> Result<()> {
-    if found == 0 || found == SCHEMA_VERSION {
-        return Ok(());
-    }
-    bail!(
-        "the native database is at schema {found}; this build reads schema {SCHEMA_VERSION}. \
-         It was written by another build and is left as it is."
-    )
-}
-
-#[derive(Clone)]
-pub struct NativeDb {
-    pool: SqlitePool,
-    /// Held by whoever is closing the database, so there is one closer at a time.
-    closing: std::sync::Arc<tokio::sync::Mutex<()>>,
-}
-
-impl NativeDb {
-    /// Where the database lives under the app's `.local` directory.
-    pub fn file_under(local_dir: &Path) -> PathBuf {
-        local_dir.join("native").join("native.db")
-    }
-
-    /// Open the database at `path`, creating its directory, the file and the
-    /// schema when missing.
-    pub async fn open(path: &Path) -> Result<Self> {
-        let dir = path.parent().context("the native database path has no directory")?;
-        private_dir(dir)?;
-        // An existing file is judged through a connection that cannot write,
-        // before the one below can change its journal mode. With nothing
-        // beside it the file alone is the whole truth and is read untouched.
-        // With a journal beside it the file alone may be part way through a
-        // checkpoint, so it is read as a reader sees it.
-        let exists = path.try_exists().with_context(|| format!("looking for {}", path.display()))?;
-        if exists {
-            let look = if journal_beside(path) { Look::ThroughJournal } else { Look::FileOnly };
-            refuse_unless_supported(stamp_of(path, look).await?)?;
-        }
-        let opts = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(opts)
-            .await
-            .with_context(|| format!("opening the native database at {}", path.display()))?;
-        Self::prepare(pool).await
-    }
-
-    /// An in-memory database with the schema, for tests.
-    pub async fn memory() -> Result<Self> {
-        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-        // One connection, never retired: the database lives in it.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(opts)
-            .await?;
-        Self::prepare(pool).await
-    }
-
-    /// Create the schema on a new file, leave a current one alone, and refuse
-    /// anything else.
-    async fn prepare(pool: SqlitePool) -> Result<Self> {
-        let found: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&pool)
-            .await
-            .context("reading the native schema version")?;
-        if found == SCHEMA_VERSION {
-            return Ok(Self { pool, closing: Default::default() });
-        }
-        // `open` has already judged an existing file; this second look covers
-        // an in-memory database and a file that changed in between.
-        if let Err(refusal) = refuse_unless_supported(found) {
-            pool.close().await;
-            return Err(refusal);
-        }
-        // The stamp is written with the tables, so a stamped file is whole. An
-        // unstamped file that already has some of them is not a state this
-        // code leaves behind; if one turns up it is simply finished here.
-        let mut tx = pool.begin().await.context("starting the native schema")?;
-        // Through the executor's own method, which hands back a future that is `Send` as it
-        // stands. `raw_sql(..).execute(..)` is an `async fn` over any executor, and its future
-        // is not found `Send` by whoever opens the database from a task of its own.
-        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SCHEMA)).await.context("creating the native schema")?;
-        sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-            .execute(&mut *tx)
-            .await
-            .context("stamping the native schema")?;
-        tx.commit().await.context("saving the native schema")?;
-        Ok(Self { pool, closing: Default::default() })
-    }
-
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
-    }
-
-    /// Close the database for every holder of it: each connection in turn, so
-    /// the last one folds the write-ahead log into the file and removes it.
-    ///
-    /// Safe to call from several places at once (one closes, the others wait
-    /// and find it done) and while the database is in use: work in flight is
-    /// waited for, and whoever asks for a connection after that is refused
-    /// with sqlx's `PoolClosed`. Callers should still stop their own work
-    /// first; a query refused mid-way is theirs to handle.
-    ///
-    /// `Pool::close` alone does not leave the file whole (sqlx 0.8.6, measured
-    /// here): a connection on its way back to the pool when the close starts
-    /// can be left open in the idle queue. So every connection is taken first,
-    /// and the pool is marked closed while all of them are held.
-    pub async fn close(&self) {
-        let _one_closer = self.closing.lock().await;
-        if self.pool.is_closed() {
-            return;
-        }
-        let mut held = Vec::new();
-        for _ in 0..self.pool.options().get_max_connections() {
-            match self.pool.acquire().await {
-                Ok(conn) => held.push(conn),
-                // Someone kept a connection past the pool's own wait. Close
-                // what there is; `Pool::close` below waits for the rest.
-                Err(_) => break,
-            }
-        }
-        // `Pool::close` marks the pool closed when called, before it is
-        // awaited: from here nobody else is given a connection.
-        let rest = self.pool.close();
-        for conn in held {
-            let _ = conn.close().await;
-        }
-        rest.await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
     async fn version(db: &NativeDb) -> i64 {
         sqlx::query_scalar("PRAGMA user_version").fetch_one(db.pool()).await.unwrap()
     }
@@ -475,20 +643,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = NativeDb::file_under(dir.path());
         let db = NativeDb::open(&path).await.unwrap();
-        sqlx::query("PRAGMA user_version = 2").execute(db.pool()).await.unwrap();
+        sqlx::query("PRAGMA user_version = 3").execute(db.pool()).await.unwrap();
         db.close().await;
 
         let refused = NativeDb::open(&path).await.err().expect("a newer schema must be refused");
         let text = format!("{refused:#}");
-        assert!(text.contains("schema 2") && text.contains("schema 1"), "unclear refusal: {text}");
+        assert!(text.contains("schema 3") && text.contains("schema 2"), "unclear refusal: {text}");
 
-        // Left as found: still stamped 2, nothing rewritten.
+        // Left as found: still stamped 3, nothing rewritten.
         let raw = SqlitePoolOptions::new()
             .connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&raw).await.unwrap();
-        assert_eq!(stamp, 2);
+        assert_eq!(stamp, 3);
         raw.close().await;
     }
 
@@ -521,14 +689,14 @@ mod tests {
         for (mode, format) in [(SqliteJournalMode::Delete, 1u8), (SqliteJournalMode::Wal, 2u8)] {
             let dir = tempfile::tempdir().unwrap();
             let path = NativeDb::file_under(dir.path());
-            foreign_file(&path, mode, 2).await;
+            foreign_file(&path, mode, 3).await;
             let before = std::fs::read(&path).unwrap();
             assert_eq!(&before[18..20], &[format, format], "{mode:?}: the fixture is not in that journal mode");
             let beside = names_in(path.parent().unwrap());
             assert_eq!(beside, ["native.db"], "{mode:?}: the fixture was not closed cleanly");
 
-            let refused = NativeDb::open(&path).await.err().expect("a file stamped 2 must be refused");
-            assert!(format!("{refused:#}").contains("schema 2"), "{mode:?}: {refused:#}");
+            let refused = NativeDb::open(&path).await.err().expect("a file stamped 3 must be refused");
+            assert!(format!("{refused:#}").contains("schema 3"), "{mode:?}: {refused:#}");
 
             assert!(std::fs::read(&path).unwrap() == before, "{mode:?}: the refused file's bytes changed");
             assert_eq!(names_in(path.parent().unwrap()), beside, "{mode:?}: files appeared beside the refused file");
@@ -551,7 +719,7 @@ mod tests {
             .unwrap();
         sqlx::query("CREATE TABLE theirs (x INTEGER)").execute(&theirs).await.unwrap();
         sqlx::query("INSERT INTO theirs VALUES (1)").execute(&theirs).await.unwrap();
-        sqlx::query("PRAGMA user_version = 2").execute(&theirs).await.unwrap();
+        sqlx::query("PRAGMA user_version = 3").execute(&theirs).await.unwrap();
 
         let log = path.with_file_name("native.db-wal");
         let file_before = std::fs::read(&path).unwrap();
@@ -561,15 +729,15 @@ mod tests {
         // a reader that honours the log sees 2.
         assert_eq!(&file_before[60..64], &[0, 0, 0, 0]);
 
-        let refused = NativeDb::open(&path).await.err().expect("a file stamped 2 in its log must be refused");
-        assert!(format!("{refused:#}").contains("schema 2"), "{refused:#}");
+        let refused = NativeDb::open(&path).await.err().expect("a file stamped 3 in its log must be refused");
+        assert!(format!("{refused:#}").contains("schema 3"), "{refused:#}");
         assert!(std::fs::read(&path).unwrap() == file_before, "the refused file was written");
         assert!(std::fs::read(&log).unwrap() == log_before, "the refused file's log was written");
 
         // Its owner still finds what it wrote.
         let row: i64 = sqlx::query_scalar("SELECT x FROM theirs").fetch_one(&theirs).await.unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&theirs).await.unwrap();
-        assert_eq!((row, stamp), (1, 2));
+        assert_eq!((row, stamp), (1, 3));
         theirs.close().await;
     }
 
@@ -867,5 +1035,116 @@ mod tests {
         let path = NativeDb::file_under(dir.path());
         let db = tokio::spawn(async move { NativeDb::open(&path).await }).await.unwrap().unwrap();
         db.close().await;
+    }
+
+    /// A file as a build of schema 1 left it, with a row in each table.
+    async fn schema_1_file(path: &Path) {
+        private_dir(path.parent().unwrap()).unwrap();
+        let opts = SqliteConnectOptions::new().filename(path).create_if_missing(true).foreign_keys(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        sqlx::Executor::execute(&pool, sqlx::raw_sql(SCHEMA_1)).await.unwrap();
+        for row in [
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:x/y.git', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (7, 'pilot', 3, 'tasks/003-x.md', 'X', 'running', 'then', 'then')",
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, worktree_path, started_at) VALUES (11, 7, 'bhq-pilot-t3-r1-ab12', '2db186c2-7d3d-43d9-9ecd-d75125f27323', 'idle', '/n/pilot/.claude/worktrees/x', 'then')",
+            "INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (5, 7, 11, 'start', 'user', '{}', 'succeeded', 'then')",
+            "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, created_at) VALUES (9, 11, 'fu-000000000001', 'Go on.', 'user', 'queued', 'then')",
+            "INSERT INTO driver_turns (id, project, channel, role, text, created_at, request, delivery) VALUES (21, 'pilot', 'chat', 'user', 'Hello.', 'then', 'r-1', 'submitted')",
+        ] {
+            sqlx::query(row).execute(&pool).await.unwrap_or_else(|failed| panic!("{row}: {failed}"));
+        }
+        sqlx::query("PRAGMA user_version = 1").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// The names of a table's columns, in their order.
+    async fn columns(pool: &SqlitePool, table: &str) -> Vec<String> {
+        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid")).fetch_all(pool).await.unwrap()
+    }
+
+    /// What a raw look at the file finds: its stamp and a table's columns.
+    async fn raw(path: &Path, table: &str) -> (i64, Vec<String>) {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path).read_only(true)).await.unwrap();
+        let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await.unwrap();
+        let found = columns(&pool, table).await;
+        pool.close().await;
+        (stamp, found)
+    }
+
+    #[tokio::test]
+    async fn a_schema_1_file_is_brought_to_schema_2_with_everything_it_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_1_file(&path).await;
+
+        let db = NativeDb::open(&path).await.expect("a schema 1 file was not opened");
+        let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(stamp, 2);
+        // Every row is there under the id it had.
+        let ids: (i64, i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT id FROM tasks), (SELECT id FROM runs), (SELECT id FROM ops), (SELECT id FROM follow_ups), (SELECT id FROM driver_turns)").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(ids, (7, 11, 5, 9, 21));
+        let kept: (String, String, String, String) = sqlx::query_as("SELECT name_tag, claude_session_id, sight, worktree_path FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".to_string(), "2db186c2-7d3d-43d9-9ecd-d75125f27323".to_string(), "idle".to_string(), "/n/pilot/.claude/worktrees/x".to_string()));
+        let said: (String, String) = sqlx::query_as("SELECT text, delivery FROM driver_turns WHERE id = 21").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(said, ("Hello.".to_string(), "submitted".to_string()));
+        // What schema 2 adds says nothing yet: no worktree of its own, no turn end counted or told.
+        let added: (Option<String>, i64, Option<String>, i64, Option<i64>) = sqlx::query_as("SELECT own_worktree, turn_ends, turn_end_at, told_turn_ends, told_unsure FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(added, (None, 0, None, 0, None));
+        let carries: Option<String> = sqlx::query_scalar("SELECT carries FROM driver_turns WHERE id = 21").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(carries, None);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_brought_to_schema_2_opens_again_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_1_file(&path).await;
+        let db = NativeDb::open(&path).await.unwrap();
+        sqlx::query("UPDATE runs SET turn_ends = 4, told_turn_ends = 3, own_worktree = '/n/pilot/.claude/worktrees/bhq-pilot-t3-r1-ab12' WHERE id = 11").execute(db.pool()).await.unwrap();
+        db.close().await;
+
+        // A second opening takes no step: the stamp and what was written since are as they were.
+        let db = NativeDb::open(&path).await.expect("an upgraded file was not opened again");
+        let now: (i64, i64, Option<String>) = sqlx::query_as("SELECT turn_ends, told_turn_ends, own_worktree FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(now, (4, 3, Some("/n/pilot/.claude/worktrees/bhq-pilot-t3-r1-ab12".to_string())));
+        db.close().await;
+        assert_eq!(raw(&path, "runs").await.0, 2);
+    }
+
+    #[tokio::test]
+    async fn a_step_to_schema_2_that_fails_leaves_the_file_at_schema_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_1_file(&path).await;
+        // A schema 1 file that already has a column of one of the names: the step's second
+        // statement fails, after its first has run.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE runs ADD COLUMN turn_ends INTEGER").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = raw(&path, "runs").await;
+        assert_eq!(before.0, 1);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 2's columns"), "{failed:#}");
+        // Nothing of the step stayed: the stamp is 1 and the first statement's column is not there.
+        let after = raw(&path, "runs").await;
+        assert_eq!(after, before);
+        assert!(!after.1.iter().any(|column| column == "own_worktree"), "{:?}", after.1);
+        assert_eq!(raw(&path, "driver_turns").await.1.iter().filter(|column| *column == "carries").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_and_one_brought_from_schema_1_have_the_same_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, old) = (NativeDb::file_under(&dir.path().join("new")), NativeDb::file_under(&dir.path().join("old")));
+        schema_1_file(&old).await;
+        let (made, brought) = (NativeDb::open(&new).await.unwrap(), NativeDb::open(&old).await.unwrap());
+        for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests"] {
+            assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
+        }
+        assert!(columns(made.pool(), "runs").await.ends_with(&["own_worktree".to_string(), "turn_ends".to_string(), "turn_end_at".to_string(), "told_turn_ends".to_string(), "told_unsure".to_string()]));
+        made.close().await;
+        brought.close().await;
     }
 }
