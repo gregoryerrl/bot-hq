@@ -264,7 +264,13 @@ fn checked_short_id(short_id: &str) -> Result<&str, String> {
     }
 }
 
-/// `claude --bg -n <name> --settings <file> -- <prompt>`.
+/// `claude --bg -n <name> --settings <file> -w <name> -- <prompt>`.
+///
+/// `-w <name>` has Claude Code make a git worktree for the session, under
+/// the checkout the command runs in, in `.claude/worktrees/<name>`, on a
+/// branch `worktree-<name>`. The session works there from its start, so it
+/// keeps no other task out of the checkout. The worktree is named as the
+/// session is: one name, which no other run has.
 pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsString>, String> {
     let plain = !name.is_empty()
         && name.len() <= 100
@@ -277,7 +283,7 @@ pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsSt
         return Err(format!("the settings file's path is not absolute: {}", settings.display()));
     }
     let prompt = checked_prompt(prompt)?;
-    Ok(vec!["--bg".into(), "-n".into(), name.into(), "--settings".into(), settings.into(), "--".into(), prompt.into()])
+    Ok(vec!["--bg".into(), "-n".into(), name.into(), "--settings".into(), settings.into(), "-w".into(), name.into(), "--".into(), prompt.into()])
 }
 
 /// `claude --bg --resume <session id> -- <prompt>`.
@@ -329,7 +335,8 @@ pub fn argv_attach(short_id: &str) -> Result<Vec<OsString>, String> {
 /// The `claude` commands the area uses. One implementation runs the real
 /// program; tests use a stand-in.
 pub trait ClaudeCli: Send + Sync {
-    /// Start a new background session in `cwd`.
+    /// Start a new background session from the checkout `cwd`, in a
+    /// worktree of its own that is named as the session is.
     fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply>;
     /// Wake a session that has no process, with a prompt.
     fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply>;
@@ -517,6 +524,9 @@ mod tests {
                 "bhq-pilot-t12-r1-a1b2",
                 "--settings",
                 "/data/.local/native/runs/7/settings.json",
+                // The session's worktree is named as the session is.
+                "-w",
+                "bhq-pilot-t12-r1-a1b2",
                 "--",
                 "Fix the export button.\n\nDone means: a CSV downloads.",
             ]
@@ -819,7 +829,7 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting backgrou
             );
             assert_eq!(
                 s.file("args"),
-                format!("--bg\n-n\nbhq-pilot-t1-r1-a1b2\n--settings\n{}\n--\nDo the task.\nSecond line.\n", settings.display())
+                format!("--bg\n-n\nbhq-pilot-t1-r1-a1b2\n--settings\n{}\n-w\nbhq-pilot-t1-r1-a1b2\n--\nDo the task.\nSecond line.\n", settings.display())
             );
             assert_eq!(std::fs::canonicalize(s.file("cwd").trim()).unwrap(), std::fs::canonicalize(&cwd).unwrap());
             let env: Vec<String> = s.file("env").lines().map(str::to_string).collect();

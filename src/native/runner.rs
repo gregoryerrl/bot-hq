@@ -41,11 +41,20 @@
 //! hold off.
 //!
 //! **A start waits for a checkout that is clean, current, and not sat in.**
-//! A new session begins in the project's native checkout and is expected to
-//! move to a worktree of its own. Until Claude Code's list shows that it
-//! has, no other task is started there; and a start is made only from a
-//! checkout that could be brought to the remote's commit. The commit the
-//! checkout then has is what the run records.
+//! A new session is started from the project's native checkout, in a
+//! worktree of its run's own: Claude Code is asked to make one under the
+//! run's name ([`own_worktree`]), and whatever is at that place already is
+//! in the way of the start. That the worktree is the run's own is written
+//! down (`runs.own_worktree`) only once Claude Code's list shows the run's
+//! session exactly there ([`own_worktree_seen`]).
+//!
+//! A session that is in the checkout itself keeps other tasks out of it:
+//! until the list shows it in a place of its own, no other task is started
+//! there. That holds for a session of an earlier build, which began in the
+//! checkout and moved when it first wrote, and for one whose place the list
+//! does not say. A start is made only from a checkout that could be brought
+//! to the remote's commit. The commit the checkout then has is what the run
+//! records.
 //!
 //! **A wake is an activation like a start.** Both happen one at a time in a
 //! project, both keep to the project's limit of running sessions, and
@@ -415,6 +424,76 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Where a run's own worktree is: under the project's checkout, in the
+/// folder Claude Code keeps its worktrees in, under the name of the run's
+/// session ([`name_for`]), which no other run has. Claude Code makes it,
+/// because the session is started with `-w <that name>`
+/// ([`crate::native::claude_cli::argv_launch`]).
+pub(crate) fn own_worktree(checkout: &Path, name: &str) -> PathBuf {
+    checkout.join(".claude").join("worktrees").join(name)
+}
+
+/// What is in the way of a worktree that is to be made at `own`, in words;
+/// `None` when nothing is there. Anything at that place is in the way, a
+/// link that leads nowhere included: it is not the run's, and a session is
+/// never started into something that was there before it. Not being able to
+/// tell what is there is in the way too.
+fn in_the_way(own: &Path) -> Option<String> {
+    let found = match std::fs::symlink_metadata(own) {
+        Ok(found) => found,
+        Err(nothing) if nothing.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(failed) => return Some(format!("what is at {} cannot be told ({failed}), so no session is started into it", own.display())),
+    };
+    let kind = found.file_type();
+    let what = if kind.is_symlink() {
+        "a link"
+    } else if kind.is_dir() {
+        "a folder"
+    } else if kind.is_file() {
+        "a file"
+    } else {
+        "something"
+    };
+    Some(format!("there is {what} at {} already, where this run's own worktree would be made. It is not this run's, and no session is started into it", own.display()))
+}
+
+/// Write down that a run's worktree is its own, when `cwd`, the folder
+/// Claude Code's list shows the run's session in, is exactly the place the
+/// run's own worktree has ([`own_worktree`]). Returns whether it was written
+/// now.
+///
+/// **Exactly** means: the folder the list names, with every link in its
+/// path followed, is the project's real checkout followed by `.claude`,
+/// `worktrees` and the run's name. A folder reached through a link at any of
+/// those three is another place, whichever of the two the list names. A
+/// folder that is not there is no place.
+///
+/// **What is written** is the path as the project's checkout and the run's
+/// name give it, not the list's spelling of it.
+///
+/// **Once.** A run that has one keeps it, wherever its session is seen
+/// later: this says which worktree was made for the run, not where the
+/// session is (`runs.worktree_path` is that). A session that is never seen
+/// there has none: one that Claude Code started somewhere else, or a run of
+/// a build that did not ask for a worktree.
+///
+/// One function for the runner (a start, when the list shows the session
+/// that soon) and the watcher (every look, until it is written).
+pub(crate) async fn own_worktree_seen(db: &NativeDb, run: i64, checkout: &Path, name: &str, cwd: Option<&str>) -> Result<bool> {
+    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) else {
+        return Ok(false);
+    };
+    let (Ok(seen), Ok(real_checkout)) = (Path::new(cwd).canonicalize(), checkout.canonicalize()) else {
+        return Ok(false);
+    };
+    if seen != own_worktree(&real_checkout, name) {
+        return Ok(false);
+    }
+    let own = own_worktree(checkout, name);
+    let written = sqlx::query("UPDATE runs SET own_worktree = ? WHERE id = ? AND own_worktree IS NULL").bind(own.to_string_lossy().as_ref()).bind(run).execute(db.pool()).await?;
+    Ok(written.rows_affected() == 1)
 }
 
 /// Take the mark `read` off a run whose session the list has shown alive:
@@ -966,6 +1045,13 @@ impl Runner {
             .last_insert_rowid();
         sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name}).to_string()).bind(op).execute(&mut *reserving).await?;
         reserving.commit().await?;
+        // The session is started in a worktree of the run's own, which Claude
+        // Code makes under the run's name. Whatever is at that place already
+        // is not the run's: nothing is started into it.
+        if let Some(what) = in_the_way(&own_worktree(&checkout.path, &name)) {
+            self.end_run(run).await?;
+            return self.finish(op, Some(run), State::Failed, "worktree_in_the_way", what).await;
+        }
         let settings = match launch::write_settings(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket) {
             Ok(settings) => settings,
             Err(failed) => {
@@ -1017,6 +1103,10 @@ impl Runner {
                     }
                 }
                 sqlx::query("UPDATE runs SET claude_session_id = ?, short_id = ? WHERE id = ?").bind(session).bind(short).bind(run).execute(self.db.pool()).await?;
+                // The list may show the session in its own worktree this soon; if not, the watcher's looks will.
+                if let Some(project) = self.project(&task.project).await? {
+                    own_worktree_seen(&self.db, run, &project.checkout_path, name, row.cwd.as_deref()).await?;
+                }
                 sqlx::query("UPDATE tasks SET status = 'running', status_by = ?, status_at = ?, updated_at = ? WHERE id = ?")
                     .bind(by)
                     .bind(now())
@@ -2481,6 +2571,23 @@ mod tests {
         NamesAnotherSessionThanTheList,
         /// The session runs, and the list shows it only at the third look.
         RunsAndIsListedAtTheThirdLook,
+        /// The session runs in a worktree under the checkout, as Claude
+        /// Code makes one for a session it is given `-w` for.
+        RunsInAWorktree(Place),
+    }
+
+    /// Where the stand-in makes the worktree of a session it starts, and
+    /// where the list then shows the session.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Place {
+        /// The folder the run's own name gives: the run's own worktree.
+        Own,
+        /// A folder of another name.
+        Another,
+        /// The run's own folder is a link to a folder somewhere else, and the list names the link.
+        OwnThroughALink,
+        /// The same, and the list names the folder the link leads to.
+        WhereALinkLeads,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2741,6 +2848,24 @@ mod tests {
                         let row = json!({"id": short(session), "sessionId": session, "name": name, "kind": "background", "pid": 4242,
                             "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1});
                         *self.late.lock().unwrap() = Some((2, row));
+                        ok(format!("backgrounded · {} · {name}\n", short(session)))
+                    }
+                    Launch::RunsInAWorktree(place) => {
+                        let worktrees = cwd.join(".claude/worktrees");
+                        let own = worktrees.join(name);
+                        let elsewhere = cwd.parent().unwrap().join(format!("elsewhere-{name}"));
+                        let listed_in = match place {
+                            Place::Own => own.clone(),
+                            Place::Another => worktrees.join("another"),
+                            Place::OwnThroughALink | Place::WhereALinkLeads => elsewhere.clone(),
+                        };
+                        std::fs::create_dir_all(&listed_in).unwrap();
+                        if matches!(place, Place::OwnThroughALink | Place::WhereALinkLeads) {
+                            std::fs::create_dir_all(&worktrees).unwrap();
+                            std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
+                        }
+                        let shown_as = if place == Place::OwnThroughALink { &own } else { &listed_in };
+                        self.show(session, Some(name), Shown::Working, shown_as);
                         ok(format!("backgrounded · {} · {name}\n", short(session)))
                     }
                 }
@@ -3291,6 +3416,102 @@ mod tests {
             let report = tokio::time::timeout(Duration::from_secs(20), starting).await.expect("the start never ended").unwrap();
             assert_eq!(word(&report), comes_to, "the limit went from {before} to {after} while the start waited: {report:?}");
         }
+    }
+
+    /// A session is started in a worktree of its run's own, which Claude
+    /// Code makes. That the worktree is the run's own is written down from
+    /// one thing only: the list showing the run's session exactly there. Not
+    /// from where the session was told to start; not for a session the list
+    /// shows in the checkout, in another worktree, or behind a link. And once
+    /// written, it stays.
+    #[tokio::test]
+    async fn a_runs_own_worktree_is_written_down_only_when_the_list_shows_its_session_there() {
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let name: String = w.one("SELECT name_tag FROM runs WHERE id = 1").await;
+        let own = w.checkout().join(".claude/worktrees").join(&name);
+        assert_eq!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 1").await.as_deref(), own.to_str());
+        // Where the session is shown later does not take it back, and a second start's look at the list writes nothing over it.
+        w.fake.show(SESSIONS[0], None, Shown::Working, &w.checkout().join(".claude/worktrees/another"));
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 1").await.as_deref(), own.to_str());
+        // The second was listed in the checkout itself (a Claude Code that made no worktree): nothing is written for it.
+        assert_eq!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 2").await, None);
+
+        for elsewhere in [Place::Another, Place::OwnThroughALink, Place::WhereALinkLeads] {
+            let w = World::new().await;
+            w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(elsewhere));
+            assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"), "{elsewhere:?}");
+            assert_eq!(w.one::<Option<String>>("SELECT own_worktree FROM runs WHERE id = 1").await, None, "{elsewhere:?}: a worktree was written down as the run's own");
+        }
+    }
+
+    /// Tasks start side by side: a session that is in a worktree of its own
+    /// from its start keeps nobody out of the checkout.
+    #[tokio::test]
+    async fn a_second_task_starts_beside_one_that_began_in_a_worktree_of_its_own() {
+        let w = World::new().await;
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        for task in [w.task, second, third] {
+            w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+            let report = w.runner.start(task, "brief", Actor::User).await.unwrap();
+            assert_eq!(word(&report), (State::Succeeded, "started"), "task {task}: {report:?}");
+        }
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE own_worktree IS NOT NULL AND ended_at IS NULL").await, 3);
+        assert_eq!(w.one::<i64>("SELECT COUNT(DISTINCT own_worktree) FROM runs").await, 3, "two runs were given one worktree");
+    }
+
+    /// Whatever is already at the place of a run's own worktree is not the
+    /// run's: nothing is started there, and the run that was reserved is
+    /// over. Not being able to tell what is there is the same.
+    #[tokio::test]
+    async fn a_start_is_refused_when_something_is_in_the_way_of_the_runs_own_worktree() {
+        let w = World::new().await;
+        // The checkout is there once a first task was started.
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        // Where Claude Code keeps its worktrees is now a file: what is at the next run's place cannot be told.
+        let worktrees = w.checkout().join(".claude/worktrees");
+        std::fs::rename(&worktrees, w.checkout().join(".claude/kept")).unwrap();
+        std::fs::write(&worktrees, "not a folder").unwrap();
+        let second = w.new_task(2, "agreed").await;
+        let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "worktree_in_the_way"), "{report:?}");
+        assert!(report.text.contains(".claude/worktrees/bhq-pilot-t2-r1-"), "{}", report.text);
+        assert_eq!(w.fake.commands().len(), 1, "a session was started with something in the way of its worktree");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE task_id = 2 AND ended_at IS NULL").await, 0, "the run that was reserved was not ended");
+        assert_eq!(w.one::<String>("SELECT status FROM tasks WHERE id = 2").await, "agreed");
+        // With the way free the task is started, as another run.
+        std::fs::remove_file(&worktrees).unwrap();
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert!(w.one::<String>("SELECT own_worktree FROM runs WHERE task_id = 2 AND ended_at IS NULL").await.contains("bhq-pilot-t2-r2-"));
+    }
+
+    /// What is in the way of a worktree that is to be made: anything at its
+    /// place, a link that leads nowhere included, and a place that cannot be
+    /// looked at. Only a place with nothing at it is free.
+    #[test]
+    fn anything_at_the_place_of_a_worktree_is_in_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(".claude/worktrees").join(name);
+        // Nothing is there, and the folders above it are not there either.
+        assert_eq!(in_the_way(&at("free")), None);
+        std::fs::create_dir_all(at("a-folder")).unwrap();
+        std::fs::write(at("a-file"), "x").unwrap();
+        std::os::unix::fs::symlink(at("a-folder"), at("a-link")).unwrap();
+        std::os::unix::fs::symlink(at("nowhere"), at("a-link-to-nothing")).unwrap();
+        assert_eq!(in_the_way(&at("free")), None);
+        for (name, what) in [("a-folder", "a folder"), ("a-file", "a file"), ("a-link", "a link"), ("a-link-to-nothing", "a link")] {
+            let said = in_the_way(&at(name)).unwrap_or_else(|| panic!("{name} was not in the way"));
+            assert!(said.contains(what) && said.contains(name), "{name}: {said}");
+        }
+        // Under a file nothing can be looked at.
+        let said = in_the_way(&at("a-file").join("below")).expect("a place that cannot be looked at was taken to be free");
+        assert!(said.contains("cannot be told"), "{said}");
     }
 
     #[tokio::test]

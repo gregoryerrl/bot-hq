@@ -84,7 +84,7 @@ use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, Registry, Sight};
 use crate::native::rest;
-use crate::native::runner::{list_caught_up, same_place, Runner, State, NAME_OPENS};
+use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
 
 /// Something a look found changed.
@@ -310,6 +310,10 @@ struct Watched {
     asking: Option<String>,
     set_going_at: Option<String>,
     checkout: Option<String>,
+    /// The name of the run's session, which is the name of the run's own worktree too.
+    name: String,
+    /// The run's own worktree, once the list has shown its session there.
+    own_worktree: Option<String>,
 }
 
 impl Watched {
@@ -874,7 +878,8 @@ impl Watcher {
     /// Every run that has not ended, as it is now.
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
-            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path
+            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path,
+                    r.name_tag, r.own_worktree
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -895,6 +900,8 @@ impl Watcher {
                 asking: row.try_get("asking")?,
                 set_going_at: row.try_get("set_going_at")?,
                 checkout: row.try_get("checkout_path")?,
+                name: row.try_get("name_tag")?,
+                own_worktree: row.try_get("own_worktree")?,
             });
         }
         Ok(runs)
@@ -945,6 +952,12 @@ impl Watcher {
             if let Some(read) = &run.set_going_at {
                 list_caught_up(&self.db, run.id, read).await?;
             }
+        }
+        // Which worktree is the run's own is written down the first time the list shows its
+        // session there. A start writes it too, when the list shows it that soon.
+        if let (None, Some(checkout)) = (&run.own_worktree, run.checkout.as_deref()) {
+            let cwd = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
+            own_worktree_seen(&self.db, run.id, Path::new(checkout), &run.name, cwd).await?;
         }
         let waiting_for = sight.waiting_for().map(str::to_string);
         let place = place(registry::row_of(listed, session), run);
@@ -1661,6 +1674,58 @@ mod tests {
         w.list.shows(vec![alive(SESSIONS[0], "busy", roundabout.to_str().unwrap())]);
         assert_eq!(w.tick().await, [sight(1, "working")]);
         assert_eq!(w.of_run(1, "worktree_path").await, None);
+    }
+
+    /// A look writes down that a run's worktree is its own once the list
+    /// shows the run's session exactly there: in the folder its own name
+    /// gives under the project's checkout, however that path is written.
+    /// Another worktree, the checkout, and a folder reached through a link
+    /// are not that. Once written it stays, wherever the session is seen
+    /// later.
+    #[tokio::test]
+    async fn a_look_writes_down_a_runs_own_worktree_once_its_session_is_seen_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let worktrees = checkout.join(".claude/worktrees");
+        let (own, other, elsewhere) = (worktrees.join("bhq-pilot-t1-r1-a1b2"), worktrees.join("bg-one"), dir.path().join("elsewhere"));
+        for folder in [&own, &other, &elsewhere, &checkout.join("sub")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET checkout_path = ?").bind(checkout.to_str().unwrap()).execute(w.db.pool()).await.unwrap();
+        let seen_in = |cwd: &Path| alive(SESSIONS[0], "busy", cwd.to_str().unwrap());
+
+        // In the checkout itself, and in a worktree of another name: not its own.
+        w.list.shows(vec![seen_in(&checkout)]);
+        w.tick().await;
+        w.list.shows(vec![seen_in(&other)]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "own_worktree").await, None);
+        // In the folder its own name gives, written a roundabout way.
+        w.list.shows(vec![seen_in(&checkout.join("sub/../.claude/worktrees/bhq-pilot-t1-r1-a1b2"))]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "own_worktree").await.as_deref(), own.to_str(), "what is written is the path as the project's checkout and the run's name give it");
+        // Seen elsewhere later: it stays.
+        w.list.shows(vec![seen_in(&other)]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "own_worktree").await.as_deref(), own.to_str());
+        assert_eq!(w.of_run(1, "worktree_path").await.as_deref(), other.to_str(), "where the session was last seen is kept apart from which worktree is the run's own");
+
+        // A second run, whose own folder is a link to somewhere else: neither the link nor where it leads is the run's own.
+        w.a_run(2, Some(SESSIONS[1])).await;
+        let linked = worktrees.join("bhq-pilot-t2-r1-a1b2");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        for cwd in [&linked, &elsewhere] {
+            w.list.shows(vec![alive(SESSIONS[1], "busy", cwd.to_str().unwrap())]);
+            w.tick().await;
+            assert_eq!(w.of_run(2, "own_worktree").await, None, "{}", cwd.display());
+        }
+        // And a project whose checkout is not known has no place to compare with.
+        w.run("UPDATE runs SET own_worktree = NULL WHERE id = 1").await;
+        w.run("DELETE FROM projects_native").await;
+        w.list.shows(vec![seen_in(&own), alive(SESSIONS[1], "busy", elsewhere.to_str().unwrap())]);
+        w.tick().await;
+        assert_eq!((w.of_run(1, "own_worktree").await, w.of_run(1, "ended_at").await), (None, None), "the run was looked at, and nothing was written for it");
     }
 
     #[tokio::test]
