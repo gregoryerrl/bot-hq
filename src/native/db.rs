@@ -368,6 +368,21 @@ impl NativeDb {
         // stands. `raw_sql(..).execute(..)` is an `async fn` over any executor, and its future
         // is not found `Send` by whoever opens the database from a task of its own.
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SCHEMA)).await.context("creating the native schema")?;
+        // `CREATE TABLE IF NOT EXISTS` leaves a table that is there as it is. An unstamped file
+        // whose tables have an older layout would be stamped as this schema without its
+        // columns: it is refused instead, and nothing of this transaction is kept.
+        let there: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure'))
+                  + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("looking at the native schema's columns")?;
+        if there != 6 {
+            drop(tx);
+            pool.close().await;
+            bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
+        }
         sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .execute(&mut *tx)
             .await
@@ -1132,6 +1147,39 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(after, before);
         assert!(!after.1.iter().any(|column| column == "own_worktree"), "{:?}", after.1);
         assert_eq!(raw(&path, "driver_turns").await.1.iter().filter(|column| *column == "carries").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_file_with_tables_of_schema_1_is_refused_and_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_1_file(&path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("PRAGMA user_version = 0").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = (raw(&path, "runs").await, raw(&path, "driver_turns").await);
+        assert_eq!(before.0 .0, 0);
+
+        let refused = NativeDb::open(&path).await.err().expect("an unstamped file of an older layout was stamped as this schema");
+        assert!(format!("{refused:#}").contains("older layout"), "{refused:#}");
+        // Left as found: no stamp, and none of schema 2's columns.
+        assert_eq!((raw(&path, "runs").await, raw(&path, "driver_turns").await), before);
+        assert!(!before.0 .1.iter().any(|column| column == "own_worktree"));
+
+        // A part of it: only some of schema 1's tables are there. The missing one would be made
+        // with schema 2's columns, the old one would stay as it is: refused all the same.
+        let part = NativeDb::file_under(&dir.path().join("part"));
+        schema_1_file(&part).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&part)).await.unwrap();
+        sqlx::query("DROP TABLE driver_turns").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 0").execute(&pool).await.unwrap();
+        pool.close().await;
+        let refused = NativeDb::open(&part).await.err().expect("a part of an older layout was stamped as this schema");
+        assert!(format!("{refused:#}").contains("older layout"), "{refused:#}");
+        let after = raw(&part, "runs").await;
+        assert_eq!(after.0, 0);
+        assert!(!after.1.iter().any(|column| column == "own_worktree"));
+        assert!(raw(&part, "driver_turns").await.1.is_empty(), "a table of the refused step was kept");
     }
 
     #[tokio::test]
