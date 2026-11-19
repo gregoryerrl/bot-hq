@@ -546,6 +546,15 @@ pub async fn native_project_set_git_rule(native: tauri::State<'_, Arc<NativeHand
     Ok(area.set_git_rule(&project, &rule).await?)
 }
 
+/// Say how many of a project's tasks may run at once: from 1 to 12.
+/// Lowering it stops nothing.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_project_set_max_running(native: tauri::State<'_, Arc<NativeHandle>>, project: String, most: i64) -> Result<(), AppError> {
+    let area = admitted(&native)?;
+    Ok(area.set_max_running(&project, most).await?)
+}
+
 /// Look at the project's task files again: a file under `tasks/` is a task
 /// by being there.
 #[tauri::command]

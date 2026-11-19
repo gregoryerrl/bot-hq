@@ -484,6 +484,60 @@ describe("ProjectPlanner", () => {
     expect(await screen.findByText("Its tasks are told nothing about git now")).toBeTruthy();
   });
 
+  it("saves how many of the project's tasks run at a time, and only a whole number from 1 to 12", async () => {
+    answers({ native_health: ready, native_tasks: board([]), native_project_set_max_running: null });
+    renderPlanner();
+    const box = (await screen.findByLabelText("How many of its tasks run at a time")) as HTMLInputElement;
+    expect(box.value).toBe("2");
+    const save = screen.getByRole("button", { name: "Save the limit" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    for (const not of ["", "0", "13", "2.5", "-1"]) {
+      fireEvent.change(box, { target: { value: not } });
+      expect(save.disabled, JSON.stringify(not)).toBe(true);
+      expect(screen.getByText("A whole number from 1 to 12.")).toBeTruthy();
+    }
+    fireEvent.change(box, { target: { value: "5" } });
+    expect(screen.queryByText("A whole number from 1 to 12.")).toBeNull();
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(asked("native_project_set_max_running")).toEqual([{ project: "pilot", most: 5 }]));
+    expect(await screen.findByText("At most 5 of its tasks run at a time now")).toBeTruthy();
+    expect(screen.getByText(/Lowering the limit stops nothing/)).toBeTruthy();
+  });
+
+  it("keeps a limit that is being written through a change of the saved one, and says a save that failed", async () => {
+    let limit = 2;
+    let refuse!: (why: unknown) => void;
+    answers({
+      native_health: ready,
+      native_tasks: () => ({ ...board([]), project: { ...board([]).project, max_running: limit } }),
+      native_project_set_max_running: () => new Promise((_, no) => (refuse = no)),
+    });
+    const view = renderPlanner();
+    const box = () => screen.getByLabelText("How many of its tasks run at a time") as HTMLInputElement;
+    await screen.findByLabelText("How many of its tasks run at a time");
+    // Nothing is being written: the box follows the saved limit.
+    limit = 4;
+    await view.again();
+    await waitFor(() => expect(box().value).toBe("4"));
+    // Something is being written: a change of the saved limit leaves it alone.
+    fireEvent.change(box(), { target: { value: "7" } });
+    limit = 3;
+    await view.again();
+    expect(await screen.findByText(/at most 3 at a time/)).toBeTruthy();
+    expect(box().value).toBe("7");
+    // While it is being saved the box is locked. A save that failed is said, and what was written stays.
+    fireEvent.click(screen.getByRole("button", { name: "Save the limit" }));
+    await waitFor(() => expect(box().disabled).toBe(true));
+    refuse({ kind: "Internal", message: "the database is locked" });
+    await waitFor(() => expect(box().disabled).toBe(false));
+    expect(screen.getByText("Save the limit: it could not be asked")).toBeTruthy();
+    expect(screen.getByText("the database is locked")).toBeTruthy();
+    expect(box().value).toBe("7");
+    expect((screen.getByRole("button", { name: "Save the limit" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(asked("native_project_set_max_running")).toEqual([{ project: "pilot", most: 7 }]);
+  });
+
   // Finding 6447225d: nothing of the project that was left shows, or acts, under another.
   it("leaves an asking, a draft and an answer behind with the project they were about", async () => {
     const other: Board = { ...board([task({ id: 9, number: 1, title: "The other's task", status: "running", run: run({ id: 4 }) })]) };

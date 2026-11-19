@@ -26,6 +26,8 @@ import {
   describeMarked,
   describeReport,
   describeStarted,
+  LIMIT_BOUNDS,
+  limitOf,
   messageNotes,
   projectCounts,
   tasksByStatus,
@@ -213,6 +215,7 @@ function ProjectPlannerOf() {
         </div>
       )}
 
+      {board.data && <RunLimit project={project} limit={board.data.project.max_running} action={action} />}
       {board.data && <GitRule project={project} rule={board.data.project.git_rule} action={action} />}
 
       {board.data && groups.length === 0 && (
@@ -381,6 +384,65 @@ function TaskRow({
 }
 
 type Action = ReturnType<typeof usePlannerAction>;
+
+/** How many of the project's tasks may run at a time. */
+function RunLimit({ project, limit, action }: { project: string; limit: number; action: Action }) {
+  // Like the rule for git below: the box follows the saved limit for as long as nothing is
+  // being written in it, and what is written is left alone by a change of the saved one.
+  const saved = String(limit);
+  const [draft, setDraft] = useState(saved);
+  const [base, setBase] = useState(saved);
+  if (saved !== base) {
+    setBase(saved);
+    if (draft === base) setDraft(saved);
+  }
+  const most = limitOf(draft);
+  const save = () => {
+    if (most === null) return;
+    return action.run(
+      "Save the limit",
+      () => invoke<null>("native_project_set_max_running", { project, most }),
+      (): Outcome => ({
+        tone: "success",
+        headline: most === 1 ? "One of its tasks runs at a time now" : `At most ${most} of its tasks run at a time now`,
+        code: null,
+        lines: [
+          "Lowering the limit stops nothing: a session that runs goes on. A task is started, and a sleeping session woken, only while fewer than this many run.",
+        ],
+      }),
+    );
+  };
+  return (
+    <details className="mb-2 rounded border border-outline-variant px-3 py-2">
+      <summary className="cursor-pointer font-code-sm text-code-sm text-on-surface-variant">
+        How many of its tasks run at a time ({limit})
+      </summary>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="w-24">
+          <Input
+            aria-label="How many of its tasks run at a time"
+            type="number"
+            inputMode="numeric"
+            min={LIMIT_BOUNDS.least}
+            max={LIMIT_BOUNDS.most}
+            step={1}
+            value={draft}
+            disabled={action.busy !== null}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+        </div>
+        <Button size="sm" disabled={most === null || most === limit || action.busy !== null} onClick={() => void save()}>
+          Save the limit
+        </Button>
+        <span className="font-code-sm text-code-sm text-muted">
+          {most === null
+            ? `A whole number from ${LIMIT_BOUNDS.least} to ${LIMIT_BOUNDS.most}.`
+            : `From ${LIMIT_BOUNDS.least} to ${LIMIT_BOUNDS.most}. Lowering it stops nothing.`}
+        </span>
+      </div>
+    </details>
+  );
+}
 
 /** What the project's tasks are told about git: nothing, when it is blank. */
 function GitRule({ project, rule, action }: { project: string; rule: string | null; action: Action }) {

@@ -168,6 +168,11 @@ fn native_dir(local_dir: &Path) -> PathBuf {
 pub const DEFAULT_GIT_RULE: &str =
     "Follow this repository's own instructions. Push only this task's own branch. Open a pull request only when this brief says so. Never merge.";
 
+/// How many of a project's tasks may run at once: what its user can set the
+/// limit to ([`Native::set_max_running`]). A project that is new here runs
+/// three at a time (the table's own default).
+pub const MOST_AT_ONCE: std::ops::RangeInclusive<i64> = 1..=12;
+
 /// One task as its page shows it: what the area's database holds of it, and
 /// its file as it is at that moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +496,20 @@ impl Native {
         Ok(())
     }
 
+    /// Say how many of a project's tasks may run at once: from 1 to 12
+    /// ([`MOST_AT_ONCE`]). A number outside that is refused.
+    ///
+    /// Lowering it stops nothing. The runner asks for the limit only when a
+    /// session is to be set going, a start or a wake, and reads it then.
+    pub async fn set_max_running(&self, project: &str, most: i64) -> anyhow::Result<()> {
+        let (least, largest) = (*MOST_AT_ONCE.start(), *MOST_AT_ONCE.end());
+        anyhow::ensure!(MOST_AT_ONCE.contains(&most), "a project runs {least} to {largest} tasks at a time; {most} is not taken");
+        let done = sqlx::query("UPDATE projects_native SET max_running = ? WHERE project = ?").bind(most).bind(project).execute(self.db.pool()).await?;
+        anyhow::ensure!(done.rows_affected() == 1, "the project `{project}` is not enabled for native tasks");
+        self.changed(Some(project));
+        Ok(())
+    }
+
     /// Look at the project's task files: see [`Tasks::sync`].
     ///
     /// Said to whoever shows the project only when the look changed
@@ -768,6 +787,8 @@ mod tests {
     const SESSION: &str = "2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11";
     /// The session of a second launch.
     const SECOND: &str = "56898fcb-79be-4d7b-a1b3-0aa0273a2fab";
+    /// And of a third.
+    const THIRD: &str = "8c1f0e7a-3b52-4d69-9e14-6a7d2c0b5f33";
 
     /// A stand-in client that minds neither its key for leaving nor being
     /// told to end. It writes its process id to `../pid`, and ends by itself
@@ -805,7 +826,7 @@ mod tests {
                 let session = {
                     let mut launched = self.launched.lock().unwrap();
                     launched.push(prompt.to_string());
-                    [SESSION, SECOND][launched.len() - 1]
+                    [SESSION, SECOND, THIRD][launched.len() - 1]
                 };
                 self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
                     "cwd": cwd.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
@@ -1683,6 +1704,65 @@ mod tests {
         area.start(task, Actor::User).await.unwrap();
         assert_eq!(w.list.launched(), ["Task 1: Fix the export button\n\nMake it download a CSV."]);
         assert!(area.set_git_rule("nowhere", "x").await.is_err(), "a project that is not enabled was given a rule");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// How many of a project's tasks run at a time is its user's to say,
+    /// from 1 to 12. A number outside that is refused and changes nothing.
+    /// Lowering the limit below what runs stops nothing: the sessions go on,
+    /// and the next start is refused for as long as too many run.
+    #[tokio::test]
+    async fn a_projects_limit_is_its_users_to_set_and_lowering_it_stops_nothing() {
+        let w = World::new();
+        let (area, first) = w.with_a_task().await;
+        let limit = || async { sqlx::query_scalar::<_, i64>("SELECT max_running FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap() };
+        assert_eq!(limit().await, 3, "a project that is new here runs three tasks at a time");
+        // With the watcher stopped, every notice here is the area's own.
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
+        for most in [0, -1, 13, i64::MAX, i64::MIN] {
+            let refused = area.set_max_running("pilot", most).await.expect_err("a limit outside 1 to 12 was taken");
+            assert!(format!("{refused:#}").contains("1 to 12"), "{most}: {refused:#}");
+        }
+        assert_eq!((limit().await, said(&mut changes)), (3, vec![]), "a limit that was refused changed something, or was said to");
+        assert!(area.set_max_running("nowhere", 2).await.is_err(), "a project that is not enabled was given a limit");
+        assert_eq!(said(&mut changes), vec![]);
+        for most in [1, 12, 3] {
+            area.set_max_running("pilot", most).await.unwrap();
+            assert_eq!((limit().await, said(&mut changes)), (most, vec![pilot.clone()]), "{most}");
+        }
+
+        // Two of its tasks run: the first in a worktree of its own, the second in the checkout.
+        let second = area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap().task;
+        let third = area.create("pilot", "A third one", None, "Do it.", Actor::User).await.unwrap().task;
+        for task in [first, second, third] {
+            area.mark(task, "agreed", Actor::User).await.unwrap();
+        }
+        let checkout: String = sqlx::query_scalar("SELECT checkout_path FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap();
+        let moved_to = |name: &str| json!(Path::new(&checkout).join(".claude/worktrees").join(name).display().to_string());
+        assert_eq!(area.start(first, Actor::User).await.unwrap().report.code, "started");
+        w.list.rows.lock().unwrap()[0]["cwd"] = moved_to("first");
+        assert_eq!(area.start(second, Actor::User).await.unwrap().report.code, "started");
+        let stands = || async {
+            let ops: Vec<String> = sqlx::query_scalar("SELECT kind FROM ops ORDER BY id").fetch_all(area.db.pool()).await.unwrap();
+            let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE ended_at IS NULL").fetch_one(area.db.pool()).await.unwrap();
+            (ops, live, w.list.rows.lock().unwrap().len())
+        };
+        let before = stands().await;
+        assert_eq!(before, (vec!["start".to_string(), "start".to_string()], 2, 2));
+
+        // The limit is lowered to one. Nothing is asked of either session, and the third is not started.
+        area.set_max_running("pilot", 1).await.unwrap();
+        assert_eq!(stands().await, before, "lowering the limit did something to a session that runs");
+        let refused = area.start(third, Actor::User).await.unwrap();
+        assert_eq!((refused.report.state, refused.report.code), (State::Failed, "at_capacity"), "{refused:?}");
+        assert!(refused.report.text.contains("2 tasks of `pilot` are running; its limit is 1"), "{}", refused.report.text);
+        assert_eq!(w.list.launched().len(), 2, "a third session was started over the limit");
+        // Raised again, there is room for it. (The second has moved to a worktree of its own meanwhile.)
+        w.list.rows.lock().unwrap()[1]["cwd"] = moved_to("second");
+        area.set_max_running("pilot", 3).await.unwrap();
+        assert_eq!(area.start(third, Actor::User).await.unwrap().report.code, "started");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

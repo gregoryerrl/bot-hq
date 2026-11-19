@@ -621,6 +621,21 @@ export function projectCounts(project: NativeProjectView): string {
   return `${plural(project.tasks, "task", "tasks")} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
 }
 
+/** How many of a project's tasks may run at a time: what the limit can be set
+ *  to. The backend holds the same bounds and refuses anything else
+ *  (`MOST_AT_ONCE`, `src/native/area.rs`). */
+export const LIMIT_BOUNDS = { least: 1, most: 12 } as const;
+
+/** The limit a draft says, or null when it is not a whole number within the
+ *  bounds: nothing else is sent to be saved. Digits only, so "2.5", "1e1" and
+ *  "-1" say nothing, whatever a number box lets through. */
+export function limitOf(draft: string): number | null {
+  const text = draft.trim();
+  if (!/^[0-9]+$/.test(text)) return null;
+  const limit = Number(text);
+  return limit >= LIMIT_BOUNDS.least && limit <= LIMIT_BOUNDS.most ? limit : null;
+}
+
 // ---------------------------------------------------------------------------
 // A task's terminal.
 // ---------------------------------------------------------------------------

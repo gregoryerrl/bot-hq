@@ -30,6 +30,7 @@ import {
   marksFor,
   messageNotes,
   messageWords,
+  limitOf,
   projectCounts,
   pushWords,
   sightWords,
@@ -800,6 +801,13 @@ describe("where the planner stands", () => {
     expect(projectCounts({ ...project, tasks: 1, running: 0, max_running: 1 })).toBe(
       "1 task · none with a session that is not over · at most 1 at a time",
     );
+  });
+
+  it("reads a limit only from a whole number from 1 to 12", () => {
+    expect(["1", "2", "12", " 7 ", "07"].map(limitOf)).toEqual([1, 2, 12, 7, 7]);
+    for (const not of ["", " ", "0", "13", "100", "9".repeat(400), "-1", "+3", "2.5", "2.0", "1e1", "0x2", "two", "3 4", "٣"]) {
+      expect(limitOf(not), JSON.stringify(not)).toBeNull();
+    }
   });
 });
 

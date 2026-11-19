@@ -95,6 +95,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_projects,
         native::native_project_enable,
         native::native_project_set_git_rule,
+        native::native_project_set_max_running,
         native::native_project_look,
         native::native_tasks,
         native::native_task_create,

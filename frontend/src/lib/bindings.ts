@@ -745,6 +745,18 @@ async nativeProjectSetGitRule(project: string, rule: string) : Promise<Result<nu
 }
 },
 /**
+ * Say how many of a project's tasks may run at once: from 1 to 12.
+ * Lowering it stops nothing.
+ */
+async nativeProjectSetMaxRunning(project: string, most: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_set_max_running", { project, most }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Look at the project's task files again: a file under `tasks/` is a task
  * by being there.
  */

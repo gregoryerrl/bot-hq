@@ -54,6 +54,11 @@
 //! there whatever the checkout holds; one that stopped in the checkout
 //! itself, or whose place is not known, waits until the checkout is free.
 //!
+//! The limit is the project's user's to change at any moment. It is read
+//! inside the project's turn, where it is decided by: whatever waited for
+//! its turn decides by the limit as it is then. Lowering it stops nothing:
+//! the limit is asked only when a session is to be set going.
+//!
 //! **A wake that was begun and is not settled is not made again.** Its
 //! operation is written down before the command is run. Until that
 //! operation is settled the command may still be on its way, however long
@@ -337,10 +342,11 @@ struct Task {
     problem: Option<String>,
 }
 
+/// Where a project is. How many of its tasks may run at once is not kept
+/// with it: see [`Runner::limit_of`].
 struct Project {
     user_repo: PathBuf,
     checkout_path: PathBuf,
-    max_running: i64,
 }
 
 /// Whether a run's session was set going a moment ago: see [`Runner::going`].
@@ -676,15 +682,25 @@ impl Runner {
     }
 
     async fn project(&self, project: &str) -> Result<Option<Project>> {
-        let row = sqlx::query("SELECT user_repo, checkout_path, max_running FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
+        let row = sqlx::query("SELECT user_repo, checkout_path FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
         let Some(row) = row else {
             return Ok(None);
         };
         Ok(Some(Project {
             user_repo: PathBuf::from(row.try_get::<String, _>("user_repo")?),
             checkout_path: PathBuf::from(row.try_get::<String, _>("checkout_path")?),
-            max_running: row.try_get("max_running")?,
         }))
+    }
+
+    /// How many of the project's tasks may run at once, as it is set now.
+    ///
+    /// Its user can change it at any moment ([`crate::native::area::Native::set_max_running`]),
+    /// so it is read where it is decided by and nowhere earlier: inside the
+    /// project's turn ([`Self::one_activation_in`]). A start or a wake that
+    /// waited for its turn decides by the limit as it is when the turn comes.
+    async fn limit_of(&self, project: &str) -> Result<i64> {
+        let limit = sqlx::query_scalar("SELECT max_running FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
+        limit.with_context(|| format!("the project `{project}` is not known"))
     }
 
     fn run_of(row: &sqlx::sqlite::SqliteRow) -> Result<Run> {
@@ -906,8 +922,9 @@ impl Runner {
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
         };
         let others = self.others_in(&task.project, &project, &listed, None).await?;
-        if others.running >= project.max_running {
-            let text = format!("{} tasks of `{}` are running; its limit is {}", others.running, task.project, project.max_running);
+        let limit = self.limit_of(&task.project).await?;
+        if others.running >= limit {
+            let text = format!("{} tasks of `{}` are running; its limit is {limit}", others.running, task.project);
             return self.finish(op, None, State::Failed, "at_capacity", text).await;
         }
         if let Some(number) = others.in_checkout {
@@ -1450,8 +1467,9 @@ impl Runner {
     /// not set going with the old one.
     async fn not_set_going(&self, task: &Task, run: &Run, session: &str, project: &Project, listed: &Registry) -> Result<Option<NotNow>> {
         let others = self.others_in(&task.project, project, listed, Some(run.id)).await?;
-        if others.running >= project.max_running {
-            let text = format!("{} tasks of `{}` are running; its limit is {}.", others.running, task.project, project.max_running);
+        let limit = self.limit_of(&task.project).await?;
+        if others.running >= limit {
+            let text = format!("{} tasks of `{}` are running; its limit is {limit}.", others.running, task.project);
             return Ok(Some(NotNow { code: "at_capacity", text }));
         }
         // Where the session would wake: where it stopped. In a worktree
@@ -2974,6 +2992,19 @@ mod tests {
             self.queue.for_run(run).await.unwrap().iter().map(|m| format!("{} {}", m.state, m.offers)).collect()
         }
 
+        /// Wait until something waits for its turn in the project, behind
+        /// whoever holds it: the project's lock is then held three times, by
+        /// the runner's own table, by the one whose turn it is, and by the
+        /// one that waits.
+        async fn waits_for_its_turn(&self) {
+            let held = || self.runner.projects.lock().unwrap().get("pilot").map_or(0, Arc::strong_count);
+            let limit = Instant::now() + Duration::from_secs(20);
+            while held() < 3 {
+                assert!(Instant::now() < limit, "nothing came to wait for its turn in the project");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
         /// As if every session that was set going had been set going long ago.
         async fn long_ago(&self) {
             sqlx::query("UPDATE runs SET set_going_at = '2020-01-01T00:00:00.000Z' WHERE set_going_at IS NOT NULL").execute(self.db.pool()).await.unwrap();
@@ -3235,6 +3266,31 @@ mod tests {
         w.show(SESSIONS[0], Shown::Absent);
         let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Succeeded, "started"), "a session that is gone held a place: {report:?}");
+    }
+
+    /// The project's limit is its user's to change at any moment. A start
+    /// that waited for its turn in the project decides by the limit as it is
+    /// when its turn comes, not as it was when the start was asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_that_waited_for_its_turn_decides_by_the_limit_as_it_is_then() {
+        for (before, after, comes_to) in [(2, 1, (State::Failed, "at_capacity")), (1, 2, (State::Succeeded, "started"))] {
+            let w = World::new().await;
+            sqlx::query("UPDATE projects_native SET max_running = ?").bind(before).execute(w.db.pool()).await.unwrap();
+            let second = w.new_task(2, "agreed").await;
+            assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+            w.show(SESSIONS[0], Shown::Working);
+            // Something else is being set going in the project: the start waits for its turn.
+            let turn = w.runner.one_activation_in("pilot").await;
+            let starting = tokio::spawn({
+                let runner = w.runner.clone();
+                async move { runner.start(second, "brief", Actor::User).await.unwrap() }
+            });
+            w.waits_for_its_turn().await;
+            sqlx::query("UPDATE projects_native SET max_running = ?").bind(after).execute(w.db.pool()).await.unwrap();
+            drop(turn);
+            let report = tokio::time::timeout(Duration::from_secs(20), starting).await.expect("the start never ended").unwrap();
+            assert_eq!(word(&report), comes_to, "the limit went from {before} to {after} while the start waited: {report:?}");
+        }
     }
 
     #[tokio::test]
@@ -4345,6 +4401,35 @@ mod tests {
         assert_eq!(w.fake.commands().iter().filter(|call| call.starts_with("resume")).count(), 1, "two sessions were woken into one place");
         let states: Vec<String> = sqlx::query_scalar("SELECT state FROM follow_ups ORDER BY state").fetch_all(w.db.pool()).await.unwrap();
         assert_eq!(states, ["claimed", "queued"]);
+    }
+
+    /// And a wake that waited for its turn in the project decides by the
+    /// limit as it is when its turn comes, like a start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wake_that_waited_for_its_turn_decides_by_the_limit_as_it_is_then() {
+        for (before, after, comes_to) in [(2, 1, (State::Nothing, "at_capacity")), (1, 2, (State::Succeeded, "woke"))] {
+            // A has stopped in a worktree of its own, and a message waits for it; B works in its own.
+            let w = World::new().await;
+            let second = w.new_task(2, "agreed").await;
+            w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+            w.show(SESSIONS[0], Shown::NoProcess);
+            w.runner.start(second, "brief", Actor::User).await.unwrap();
+            w.fake.show(SESSIONS[1], None, Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
+            sqlx::query("UPDATE projects_native SET max_running = ?").bind(before).execute(w.db.pool()).await.unwrap();
+            w.queue.enqueue(1, "for the first", Sender::User).await.unwrap();
+            // Something else is being set going in the project: the wake waits for its turn.
+            let turn = w.runner.one_activation_in("pilot").await;
+            let pumping = tokio::spawn({
+                let (runner, task) = (w.runner.clone(), w.task);
+                async move { runner.pump(task).await.unwrap() }
+            });
+            w.waits_for_its_turn().await;
+            sqlx::query("UPDATE projects_native SET max_running = ?").bind(after).execute(w.db.pool()).await.unwrap();
+            drop(turn);
+            let report = tokio::time::timeout(Duration::from_secs(20), pumping).await.expect("the pump never ended").unwrap();
+            assert_eq!(word(&report), comes_to, "the limit went from {before} to {after} while the wake waited: {report:?}");
+            assert_eq!(w.fake.commands().iter().filter(|call| call.starts_with("resume")).count(), usize::from(comes_to.1 == "woke"), "{before} to {after}");
+        }
     }
 
     /// Advisories 74b2e5c5 and f81e2474: Claude Code's list may go on showing
