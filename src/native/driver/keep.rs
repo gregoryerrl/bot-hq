@@ -527,6 +527,7 @@ enum Left {
 /// A task's turn end, as it is offered to the project's Driver.
 #[derive(Debug, Clone)]
 pub struct TaskTurnEnd {
+    pub count: i64,
     /// The task and the run, by their ids: read from bot-hq's own records.
     pub task: i64,
     pub run: i64,
@@ -546,7 +547,7 @@ pub type Through = oneshot::Receiver<()>;
 enum Own {
     /// A task's turn end, told while its hook's question is held open: what
     /// is handed over beside the message, and the offer it was taken for.
-    TurnEnd(HandedOver, Offer),
+    TurnEnd(HandedOver, Offer, i64),
     /// Turn ends the Driver was not told of when they came, in one message:
     /// each run with the count of its turn ends that the message names.
     Untold(Vec<(i64, i64)>),
@@ -555,14 +556,14 @@ enum Own {
 impl Own {
     fn handed(&self) -> Option<&HandedOver> {
         match self {
-            Own::TurnEnd(handed, _) => Some(handed),
+            Own::TurnEnd(handed, _, _) => Some(handed),
             Own::Untold(_) => None,
         }
     }
 
     fn offer(&self) -> Option<&Offer> {
         match self {
-            Own::TurnEnd(_, offer) => Some(offer),
+            Own::TurnEnd(_, offer, _) => Some(offer),
             Own::Untold(_) => None,
         }
     }
@@ -624,6 +625,13 @@ enum Ask {
     Close,
 }
 
+/// Automatic turn-end delivery waits for recovery of earlier handovers.
+enum Recovery {
+    Pending,
+    NeedsRetry,
+    Ready,
+}
+
 /// A write to the database that waits its turn. They are made one at a
 /// time, in the order they were asked for.
 enum Write {
@@ -633,7 +641,7 @@ enum Write {
     /// bot-hq's own, which nobody waits to hear saved.
     Insert { request: String, text: String, conversation: String, opened: bool, ended: Option<Own>, reply: Option<oneshot::Sender<Result<Said, Refused>>> },
     /// Which runs of the project have turn ends the Driver was not told of.
-    Untold,
+    Untold { candidates: i64 },
     /// Put right what an earlier run of the app left of bot-hq's own
     /// messages: asked once, before anything else of this keeper.
     Leftovers,
@@ -1134,6 +1142,7 @@ struct Keeper {
     /// There may be turn ends of the project's runs that the Driver was not
     /// told of: looked for once it is at rest ([`Self::look_for_untold`]).
     untold_due: bool,
+    recovery: Recovery,
     /// A look for them is under way.
     untold_looking: bool,
     /// What this keeper put into a message whose hand-over did not end as
@@ -1260,6 +1269,11 @@ impl Keeper {
                 self.lane.push_back(Write::Lookup { request, asked, text, reply });
             }
             Ask::TurnEnded { ended, reply } => {
+                if !matches!(self.recovery, Recovery::Ready) {
+                    self.untold_due = true;
+                    let _ = reply.send(Err(Refused("earlier turn-end deliveries are being reconciled".into())));
+                    return;
+                }
                 let came = self.at_rest().map(|conversation| {
                     // Reserved here and now: no other turn end is taken until this one is over.
                     let request = format!("turn-end-{}-{}", ended.run, &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -1269,7 +1283,7 @@ impl Keeper {
                     // Told as being saved before its saving begins, like any message.
                     self.saving.insert(request.clone());
                     self.moment = Some(Moment { conversation: conversation.clone(), request: request.clone(), row: None, turn: None, over });
-                    self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some(Own::TurnEnd(handed, ended.offer)), reply: None });
+                    self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some(Own::TurnEnd(handed, ended.offer, ended.count)), reply: None });
                     self.dirty = true;
                     through
                 });
@@ -1495,7 +1509,10 @@ impl Keeper {
                 }
             }
             Written::Leftovers(came) => {
+                self.recovery = Recovery::Ready;
                 if let Err(failed) = came {
+                    self.recovery = Recovery::NeedsRetry;
+                    self.untold_due = false;
                     self.note_trouble(format!("what an earlier run of bot-hq left of its own messages to the Driver could not be put right: {}", said(&failed)));
                 }
             }
@@ -1511,9 +1528,21 @@ impl Keeper {
         if !self.untold_due || self.untold_looking || self.at_rest().is_err() {
             return;
         }
+        match self.recovery {
+            Recovery::NeedsRetry => {
+                self.recovery = Recovery::Pending;
+                self.lane.push_back(Write::Leftovers);
+                self.dirty = true;
+                return;
+            }
+            Recovery::Pending => return,
+            Recovery::Ready => {}
+        }
         self.untold_due = false;
         self.untold_looking = true;
-        self.lane.push_back(Write::Untold);
+        // Each suppressed run can displace at most one candidate in this ordered query.
+        let candidates = UNTOLD_AT_ONCE.saturating_add(self.unrecorded.len());
+        self.lane.push_back(Write::Untold { candidates: i64::try_from(candidates).unwrap_or(i64::MAX) });
         self.dirty = true;
     }
 
@@ -1522,7 +1551,7 @@ impl Keeper {
     /// came meanwhile goes first, and the look is made again after it.
     fn tell_untold(&mut self, found: Vec<Untold>) {
         // What this keeper named already, in a message whose outcome the record does not have.
-        let found: Vec<Untold> = found.into_iter().filter(|one| self.unrecorded.get(&one.run).is_none_or(|named| one.count > *named)).collect();
+        let found: Vec<Untold> = found.into_iter().filter(|one| self.unrecorded.get(&one.run).is_none_or(|named| one.count > *named)).take(UNTOLD_AT_ONCE).collect();
         if found.is_empty() {
             return;
         }
@@ -2043,10 +2072,7 @@ impl Keeper {
                     let carries: Vec<(i64, i64)> = match &ended {
                         None => Vec::new(),
                         Some(Own::Untold(carries)) => carries.clone(),
-                        Some(Own::TurnEnd(handed, _)) => {
-                            let count: Option<i64> = sqlx::query_scalar("SELECT turn_ends FROM runs WHERE id = ?").bind(handed.run).fetch_optional(&mut *change).await?;
-                            count.filter(|count| *count > 0).map(|count| (handed.run, count)).into_iter().collect()
-                        }
+                        Some(Own::TurnEnd(handed, _, count)) => vec![(handed.run, *count)],
                     };
                     let named = (!carries.is_empty()).then(|| carries_as_json(&carries));
                     let row = sqlx::query(
@@ -2072,7 +2098,7 @@ impl Keeper {
                 let row = saved.context("saving the message");
                 Written::Inserted { request, text, conversation, opened, ended, reply, row }
             }),
-            Write::Untold => Box::pin(async move {
+            Write::Untold { candidates } => Box::pin(async move {
                 gate.pass().await;
                 // The oldest first, and so many at most: the others stay untold, and go with the next.
                 let found = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
@@ -2082,7 +2108,7 @@ impl Keeper {
                       ORDER BY r.turn_end_at, r.id LIMIT ?",
                 )
                 .bind(&project)
-                .bind(UNTOLD_AT_ONCE as i64)
+                .bind(candidates)
                 .fetch_all(db.pool())
                 .await
                 .map(|rows| rows.into_iter().map(|(run, task, count, at)| Untold { run, task, count, at }).collect())
@@ -2096,6 +2122,7 @@ impl Keeper {
                 // over, was left so by an earlier run.
                 let came = async {
                     let mut change = db.begin_writing().await?;
+                    if gate.fails("leftovers") { return Err(sqlx::Error::PoolClosed); }
                     let left: Vec<(i64, String, String)> =
                         sqlx::query_as("SELECT id, delivery, carries FROM driver_turns WHERE project = ? AND role = ? AND carries IS NOT NULL AND delivery IN ('waiting', 'handing')")
                             .bind(&project)
@@ -2493,6 +2520,7 @@ impl Drivers {
             own_delivery: false,
             // Looked for once the first conversation has come to rest: what the runs hold from before.
             untold_due: true,
+            recovery: Recovery::Pending,
             untold_looking: false,
             unrecorded: HashMap::new(),
             activity: VecDeque::new(),
@@ -4449,7 +4477,7 @@ mod tests {
     /// offered, and the offer by itself.
     fn turn_end_of_a_task(held_for: Duration) -> (TaskTurnEnd, Offer) {
         let offer = Offer::until(Instant::now() + held_for);
-        (TaskTurnEnd { task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
+        (TaskTurnEnd { count: 1, task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
     }
 
     /// A conversation at rest: begun, and its first turn over.
@@ -4699,7 +4727,8 @@ mod tests {
         another_turn_end(&t.db, 7, "2026-11-19T10:05:00.000Z").await;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *t.world.before_digest.lock().unwrap() = Some(Arc::clone(&gate));
-        let (ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        let (mut ended, offer) = turn_end_of_a_task(Duration::from_secs(30));
+        ended.count = 2;
         let _through = t.drivers.turn_ended(PROJECT, ended).await.expect("the Driver was not free");
         until("its message to be saved", || t.drivers.saving(PROJECT).is_empty()).await;
         until_rows(&t.db, 3).await;
@@ -4714,6 +4743,40 @@ mod tests {
         let asked = codex.takes("t3").await;
         assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with(&format!("{UNTOLD_OPENS}task 3 (run 7), turn end 2, at 2026-11-19T10:05:00.000Z. "))), "{asked}");
         until_counts(&t.db, 7, (2, 2, None)).await;
+    }
+
+    #[tokio::test]
+    async fn a_delayed_live_offer_only_retires_its_captured_count() {
+        let t = world().await;
+        let (mut codex, _, _) = at_rest(&t).await;
+        let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
+        a_run(&t.db, 3, 7, 2, "2026-11-19T10:00:00.000Z").await;
+        let _through = t.drivers.turn_ended(PROJECT, ended).await.unwrap();
+        codex.takes("t2").await;
+        until_counts(&t.db, 7, (2, 1, None)).await;
+        turn_over(&mut codex, "t2").await;
+        codex.takes("t3").await;
+        until_counts(&t.db, 7, (2, 2, None)).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_outcome_does_not_hide_the_next_run() {
+        let t = world().await;
+        let (mut codex, _, _) = begun(&t).await;
+        for run in 1..=13 {
+            a_run(&t.db, run, run, 1, "then").await;
+        }
+        t.drivers.fail_write(Some("outcome"));
+        turn_over(&mut codex, "t1").await;
+        codex.takes("t2").await;
+        until("outcome write failed", || t.drivers.status(PROJECT).trouble.as_ref().is_some_and(|t| t.last.contains("could not be written down"))).await;
+        t.drivers.fail_write(None);
+        turn_over(&mut codex, "t2").await;
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert_eq!(text.matches("(run ").count(), 1);
+        assert!(text.contains("(run 13)"));
+        until_counts(&t.db, 13, (1, 1, None)).await;
     }
 
     /// A message whose hand-over ended with it not known whether Codex took
@@ -4833,6 +4896,23 @@ mod tests {
         assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 4 (run 8), turn end 1, at 2026-11-19T10:01:00.000Z. ")) && !text.contains("run 7"), "{text}");
         until_counts(&t.db, 8, (1, 1, None)).await;
         assert_eq!(counts(&t.db, 7).await, (2, 0, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_startup_reconciliation_holds_automatic_messages_until_retry() {
+        let t = world().await;
+        a_run(&t.db, 3, 7, 1, "then").await;
+        sqlx::query("INSERT INTO driver_turns(project,channel,role,text,created_at,request,conversation,opened,delivery,carries) VALUES ('pilot','automated','automated','earlier','then','left','old',0,'handing','[[7,1]]')")
+            .execute(t.db.pool()).await.unwrap();
+        t.drivers.fail_write(Some("leftovers"));
+        let (mut codex, _, _) = begun(&t).await;
+        turn_over(&mut codex, "t1").await;
+        assert!(codex.hears_nothing().await);
+        assert_eq!(counts(&t.db, 7).await, (1, 0, None));
+        t.drivers.fail_write(None);
+        t.drivers.untold(PROJECT);
+        until_counts(&t.db, 7, (1, 0, Some(1))).await;
+        assert!(codex.hears_nothing().await);
     }
 
     /// A message of turn ends that were not told is not sent once its

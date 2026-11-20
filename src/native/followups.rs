@@ -178,7 +178,7 @@ pub enum AtTurnEnd {
     Claimed(Claimed),
     /// Nothing was taken. `open`: a message that is queued now could be
     /// taken (what keeps a claim back keeps nothing back).
-    Nothing { open: bool },
+    Nothing { open: bool, count: i64 },
 }
 
 /// A turn's end, held open for whoever may answer it: until when, and
@@ -216,6 +216,7 @@ impl Offer {
 /// A turn's end that nothing waited for, as it is offered.
 #[derive(Debug, Clone)]
 pub struct Ended {
+    pub count: i64,
     pub run: i64,
     /// What the session last said, as its hook passed it on.
     pub last_message: LastMessage,
@@ -678,9 +679,9 @@ impl FollowUps {
                 // takes loses nothing; and whatever keeps a message back (a hold, an open view)
                 // keeps no count back. A look that hands a message over is not counted: that
                 // session goes on. What the question is answered with later does not change this.
-                sqlx::query("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ?").bind(now()).bind(asked.run).execute(self.db.pool()).await?;
+                let count = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ? RETURNING turn_ends").bind(now()).bind(asked.run).fetch_one(self.db.pool()).await?;
                 self.looked().await;
-                AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await? }
+                AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await?, count }
             }
         };
         Ok((found, Some(place)))
@@ -966,8 +967,8 @@ mod socket {
         let counted = offered.as_ref().and_then(|offered| offered.counted.clone()).filter(|_| matches!(found, AtTurnEnd::Nothing { .. }));
         let claimed = match (found, offered, offer) {
             (AtTurnEnd::Claimed(claimed), ..) => Some(claimed),
-            (AtTurnEnd::Nothing { open: true }, Some(offered), Some(offer)) => {
-                let through = (offered.moment)(Ended { run: asked.run, last_message: asked.last_message.clone(), offer: offer.clone() });
+            (AtTurnEnd::Nothing { open: true, count }, Some(offered), Some(offer)) => {
+                let through = (offered.moment)(Ended { count, run: asked.run, last_message: asked.last_message.clone(), offer: offer.clone() });
                 // The question is kept open, and nothing is claimed meanwhile: a stop ends this wait at once.
                 let stopped = tokio::select! {
                     biased;
@@ -1081,7 +1082,7 @@ mod tests {
         let counted = || async { sqlx::query_as::<_, (i64, Option<String>)>("SELECT turn_ends, turn_end_at FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap() };
         assert_eq!(counted().await, (0, None));
         // Nothing waits for the session.
-        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true });
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true, count: 1 });
         let (count, at) = counted().await;
         assert!(count == 1 && at.as_deref().is_some_and(|at| at.starts_with("20")), "{count} {at:?}");
         // A message is handed over at the look.
@@ -1091,11 +1092,11 @@ mod tests {
         // A message waits and is kept back: the task is on hold, then its session is open in a view.
         f.enqueue(run, "And this.", Sender::User).await.unwrap();
         sqlx::query("UPDATE tasks SET hold = 1").execute(db.pool()).await.unwrap();
-        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false });
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false, count: 2 });
         assert_eq!(counted().await.0, 2, "a turn's end of a task on hold was not counted");
         sqlx::query("UPDATE tasks SET hold = 0").execute(db.pool()).await.unwrap();
         sqlx::query("UPDATE runs SET attached = 1").execute(db.pool()).await.unwrap();
-        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false });
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false, count: 3 });
         assert_eq!(counted().await.0, 3, "a turn's end of a session that is open in a view was not counted");
         // Another session with the run's settings, and another version of the words: told nothing, and counted for nothing.
         let mut other_version = question(run, SESSION);
@@ -2251,10 +2252,10 @@ mod tests {
                 assert_eq!(caller.hear().await, NOTHING, "{what}");
                 assert!(began.elapsed() < Duration::from_secs(4), "{what}: {:?}", began.elapsed());
                 assert!(h.offered.try_recv().is_err(), "{what}: the turn's end was offered");
-                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false }, "{what}");
+                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false, count: 2 }, "{what}");
                 // Without it, the same turn's end is offered.
                 sqlx::query(undo).execute(h.f.db.pool()).await.unwrap();
-                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true }, "{what}");
+                assert_eq!(h.f.at_turn_end(&question(h.run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: true, count: 3 }, "{what}");
             }
 
             // A message waits: it is the answer, and nobody is offered the turn's end.

@@ -802,7 +802,7 @@ fn drivers_moment(db: NativeDb, drivers: Arc<Drivers>) -> Moment {
         Box::pin(async move {
             let of: Result<Option<(i64, String)>, _> = sqlx::query_as("SELECT t.id, t.project FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").bind(ended.run).fetch_optional(db.pool()).await;
             let Ok(Some((task, project))) = of else { return };
-            let offered = keep::TaskTurnEnd { task, run: ended.run, last_message: ended.last_message, offer: ended.offer };
+            let offered = keep::TaskTurnEnd { task, count: ended.count, run: ended.run, last_message: ended.last_message, offer: ended.offer };
             if let Ok(through) = drivers.turn_ended(&project, offered).await {
                 let _ = through.await;
             }
