@@ -806,6 +806,43 @@ async fn after_turn(w: &mut Worktrees, probe: &Probe, turn: usize) -> Result<()>
     Ok(())
 }
 
+/// Resolve both command selectors against one complete listing immediately before use.
+fn probe_sight(listed: Option<&Registry>, session: &str, short_id: &str, name: &str) -> Sight {
+    let Some(listed) = listed.filter(|list| list.unreadable() == 0) else { return Sight::Unknown };
+    let sight = registry::sight(Some(listed), session);
+    if sight == Sight::Gone {
+        return sight;
+    }
+    let Some(row) = registry::by_short_id(listed, short_id) else { return Sight::Unknown };
+    if short_id.len() == 8 && session.starts_with(short_id) && row.session_id.as_deref() == Some(session)
+        && row.name.as_deref() == Some(name) && row.kind.as_deref() == Some("background")
+        && registry::row_of(listed, session).is_some()
+        && listed.rows.iter().filter(|r| r.session_id.as_deref().is_some_and(|id| id.starts_with(short_id))).count() == 1 {
+        sight
+    } else {
+        Sight::Unknown
+    }
+}
+
+#[test]
+fn cleanup_requires_an_unambiguous_stopped_probe() {
+    let session = "12345678-abcd";
+    let row = serde_json::json!({"id":"12345678","sessionId":session,"kind":"background","name":"probe","state":"done"});
+    let sight = |rows: Vec<serde_json::Value>| {
+        let listed = registry::parse(&serde_json::to_string(&rows).unwrap()).unwrap();
+        probe_sight(Some(&listed), session, "12345678", "probe")
+    };
+    assert_eq!(sight(vec![row.clone()]), Sight::NoProcess);
+    assert_eq!(sight(vec![]), Sight::Gone);
+    assert_eq!(sight(vec![row.clone(), row.clone()]), Sight::Unknown);
+    let mut other = row.clone();
+    other["sessionId"] = "12345678-ffff".into();
+    assert_eq!(sight(vec![row.clone(), other]), Sight::Unknown);
+    let mut renamed = row;
+    renamed["name"] = "different".into();
+    assert_eq!(sight(vec![renamed]), Sight::Unknown);
+}
+
 /// The steps. Returns at the first thing that cannot go on; its caller
 /// takes the way out either way.
 async fn worktree_probe(w: &mut Worktrees, a: &mut Probe, b: &mut Probe) -> Result<()> {
@@ -840,6 +877,9 @@ async fn worktree_probe(w: &mut Worktrees, a: &mut Probe, b: &mut Probe) -> Resu
     );
 
     // ---- A is stopped, seen with no process, and only then woken, from the checkout.
+    if !probe_sight(w.listed().await.as_ref(), &a_session, &a_short, &a.name).is_alive() {
+        bail!("could not verify the first session before stopping it");
+    }
     let stopped = w.claude.stop(&a_short).await;
     w.say(format!("{}: the stop: {}", a.name, reply_said(&stopped)));
     let asleep = w.until(&format!("{}: no process", a.name), Duration::from_secs(120), async || Some(registry::sight(registry::read(&w.claude.agents().await).as_ref(), &a_session)).filter(|sight| *sight == Sight::NoProcess)).await;
@@ -892,16 +932,21 @@ async fn worktree_way_out(w: &mut Worktrees, probes: &mut [&mut Probe]) {
             }
         }
         let (session, short_id) = probe.ids.clone().expect("set above");
-        let stopped = w.claude.stop(&short_id).await;
-        w.say(format!("  {name}: the stop of {short_id}: {}", reply_said(&stopped)));
-        let asleep = w
-            .until(&format!("  {name}: no process"), Duration::from_secs(120), async || {
-                Some(registry::sight(registry::read(&w.claude.agents().await).as_ref(), &session)).filter(|sight| matches!(sight, Sight::NoProcess | Sight::Gone))
-            })
-            .await;
-        if asleep.is_none() {
-            let row = w.listed().await.and_then(|listed| registry::row_of(&listed, &session).map(row_said));
-            w.note(LEFT, false, format!("{name} ({short_id}) MAY STILL RUN: {row:?}. Its removal is not asked for. Stop it by hand, by that short id; keep the folder"));
+        let before = probe_sight(w.listed().await.as_ref(), &session, &short_id, &name);
+        if before.is_alive() {
+            let stopped = w.claude.stop(&short_id).await;
+            w.say(format!("  {name}: the stop of {short_id}: {}", reply_said(&stopped)));
+            w.until(&format!("  {name}: no process"), Duration::from_secs(120), async || {
+                let sight = probe_sight(w.listed().await.as_ref(), &session, &short_id, &name);
+                matches!(sight, Sight::NoProcess | Sight::Gone).then_some(sight)
+            }).await;
+        } else if before != Sight::NoProcess {
+            w.note(LEFT, false, format!("{name} ({session}): {before:?}; cleanup skipped, worktree present: {}", w.own(&name).exists()));
+            continue;
+        }
+        let before_remove = probe_sight(w.listed().await.as_ref(), &session, &short_id, &name);
+        if before_remove != Sight::NoProcess {
+            w.note(LEFT, false, format!("{name} ({session}): {before_remove:?}; removal skipped, worktree present: {}", w.own(&name).exists()));
             continue;
         }
         let removed = w.claude.remove(&short_id, None).await;
