@@ -89,6 +89,9 @@ use bot_hq::storage::Storage;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 
+#[path = "native_live/collect.rs"]
+mod collect;
+
 const PROJECT: &str = "live-pilot";
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -127,6 +130,7 @@ fn said(report: &Report) -> String {
 }
 
 struct Live {
+    cli: Arc<dyn ClaudeCli>,
     dir: PathBuf,
     handle: Arc<NativeHandle>,
     user_repo: PathBuf,
@@ -145,6 +149,10 @@ impl Live {
     /// The same; with `stand_in`, over that in place of the real `claude`,
     /// and with no Drivers.
     async fn up_with(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>) -> Result<Self> {
+        Self::configured(dir, stand_in, None).await
+    }
+
+    async fn configured(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>, trial: Option<Arc<collect::Reports>>) -> Result<Self> {
         let library_root = dir.join("library");
         let fresh = !library_root.join(".git").exists();
         fs::create_dir_all(library_root.join("projects").join(PROJECT))?;
@@ -179,7 +187,7 @@ impl Live {
 
         let handle = NativeHandle::new();
         let exe = PathBuf::from(env!("CARGO_BIN_EXE_bot-hq"));
-        let config = match stand_in {
+        let mut config = match stand_in {
             None => {
                 let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
                 Config::real(dir.join("local"), exe, home, library, Arc::new(TerminalRegistry::new()), Arc::downgrade(&handle), None)
@@ -208,6 +216,10 @@ impl Live {
                 }
             }
         };
+        if let (Some(trial), Some(driver)) = (trial, config.driver.as_mut()) {
+            driver.world = Arc::new(collect::Observed { inner: driver.world.clone(), trial });
+        }
+        let cli = config.claude.clone();
         handle.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         let began = Instant::now();
         while handle.standing() == Standing::Starting {
@@ -219,7 +231,7 @@ impl Live {
         if handle.standing() != Standing::Ready {
             bail!("the area is not ready: {:?}", handle.standing());
         }
-        Ok(Self { dir: dir.to_path_buf(), handle, user_repo, began: Instant::now(), _bridge: bridge, _storage: storage })
+        Ok(Self { cli, dir: dir.to_path_buf(), handle, user_repo, began: Instant::now(), _bridge: bridge, _storage: storage })
     }
 
     fn say(&self, what: impl AsRef<str>) {
@@ -583,6 +595,14 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
             );
             continue;
         }
+        let before = || async {
+            probe_sight(registry::read(&live.cli.agents().await).as_ref(), session.as_deref().unwrap(), short.as_deref().unwrap(), &name)
+        };
+        let sight = before().await;
+        if sight != Sight::NoProcess && !sight.is_alive() {
+            seen.note(live, LEFT, false, format!("run {run} ({name}): {sight:?}; cleanup skipped"));
+            continue;
+        }
         match area.stop(task, Some(run), Actor::User).await {
             Ok(report) => live.say(format!("  stop of run {run}: {}", said(&report))),
             Err(why) => live.say(format!("  the stop of run {run} could not be asked: {why:#}")),
@@ -596,6 +616,10 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
         seen.note(live, LEFT, ended.is_some(), format!("run {run} ({name}): {row:?}"));
         if ended.is_none() {
             live.say("  THE SESSION MAY STILL RUN: its removal is not asked for. Stop it by hand, by the short id above.");
+            continue;
+        }
+        if before().await != Sight::NoProcess {
+            seen.note(live, LEFT, false, format!("run {run} ({name}): identity or stopped state unconfirmed; removal skipped"));
             continue;
         }
         match area.remove(task, Some(run), Actor::User, None).await {
