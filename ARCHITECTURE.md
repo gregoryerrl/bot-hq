@@ -2845,7 +2845,7 @@ folder; its runs are in the Context Library's notes, not here.
   `gone` or `unknown`. What cannot be read is `unknown`, never stopped. "No
   process" lets a session be woken, and waking one that is alive starts a
   copy, so it is said only of the stopped row as recorded (full id, its short
-  id, a background session, state `done`, no process id, status or wait), and
+  id, a background session, state `done` or `stopped`, no process id, status or wait), and
   only when no other entry of the list could contradict it. A row is a task's
   by its session id alone: the list is everyone's.
 - **The runner** (`runner.rs`) makes every start, wake, stop and removal: one

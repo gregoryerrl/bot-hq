@@ -1567,7 +1567,7 @@ impl Runner {
             Told::Done | Told::Refused => {}
         }
         if !self.shows_no_process(session).await {
-            let text = format!("session {short} was told to stop and still shows a process; nothing more was done");
+            let text = format!("session {short} was told to stop; its stopped state could not be confirmed, so nothing more was done");
             return Ok(Some(self.finish(op, Some(run.id), State::Failed, "still_running", text).await?));
         }
         Ok(None)
@@ -1977,7 +1977,7 @@ impl Runner {
                 if self.shows_no_process(&session).await {
                     self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}{note}")).await
                 } else {
-                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop and still shows a process. {HELD}{note}")).await
+                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop; its stopped state could not be confirmed. {HELD}{note}")).await
                 }
             }
         }

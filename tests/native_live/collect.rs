@@ -130,7 +130,10 @@ async fn live_collect() {
     }
     for seen in &tasks {
         for (step, ok, detail) in &seen.looked_for {
-            live.say(format!("cleanup task {:?}, run {:?}, {step}: observed={ok}, {detail}", seen.task, seen.run));
+            live.say(format!(
+                "cleanup task {:?}, run {:?}, {step}: observed={ok}, {detail}",
+                seen.task, seen.run
+            ));
         }
     }
     db.close().await;
@@ -327,5 +330,94 @@ async fn collect(
         sqlx::query_scalar::<_,i64>("SELECT f.id FROM follow_ups f JOIN runs r ON r.id=f.run_id WHERE f.tag=? AND f.run_id=? AND f.claim_route='resume' AND f.state='accepted' AND r.claude_session_id=?")
             .bind(&tag).bind(run).bind(session).fetch_optional(db).await.ok().flatten()
     }).await.context("same-session wake receipt missing")?;
+    Ok(())
+}
+
+/// Finish a collecting trial interrupted after report collection. Accept only the
+/// two recorded session IDs and the single original follow-up in its own fixture.
+/// The production watcher resumes the durable queue; the trial creates no message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: resume the collecting fixture's original wake and cleanup"]
+async fn finish_collect_wake() -> Result<()> {
+    let Some((dir, step)) = live_dir() else {
+        return Ok(());
+    };
+    if step != "collect-finish" {
+        return Ok(());
+    }
+    let expected = std::env::var("BOT_HQ_LIVE_SESSIONS")?;
+    let file = NativeDb::file_under(&dir.join("local"));
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", file.display())).await?;
+    let rows: Vec<(i64, i64, String, String, String)> = sqlx::query_as("SELECT r.task_id,r.id,r.claude_session_id,t.title,t.project FROM runs r JOIN tasks t ON t.id=r.task_id ORDER BY r.id").fetch_all(&db).await?;
+    anyhow::ensure!(
+        rows.len() == 2
+            && rows
+                .iter()
+                .map(|r| r.2.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+                == expected,
+        "fixture run IDs differ"
+    );
+    for (index, row) in rows.iter().enumerate() {
+        anyhow::ensure!(
+            row.3 == format!("Collect report {}", index + 1)
+                && row.4 == PROJECT
+                && uuid::Uuid::parse_str(&row.2).is_ok(),
+            "unexpected fixture task"
+        );
+    }
+    let checkout = dir.join("local/native/checkouts").join(PROJECT);
+    let remote = dir.join("remote.git").canonicalize()?;
+    let projects: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT checkout_path,user_repo,remote_url FROM projects_native")
+            .fetch_all(&db)
+            .await?;
+    anyhow::ensure!(
+        projects.len() == 1
+            && Path::new(&projects[0].0).canonicalize()? == checkout.canonicalize()?
+            && Path::new(&projects[0].1).canonicalize()? == dir.join("user").canonicalize()?
+            && Path::new(&projects[0].2).canonicalize()? == remote
+            && Path::new(&git(&checkout, &["remote", "get-url", "origin"])?).canonicalize()?
+                == remote,
+        "unexpected fixture paths"
+    );
+    let messages: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT tag,run_id,text FROM follow_ups")
+            .fetch_all(&db)
+            .await?;
+    anyhow::ensure!(
+        messages.len() == 1
+            && messages[0].1 == rows[0].1
+            && messages[0].2 == "Reply with just awake. Leave your report as it is.",
+        "unexpected fixture queue"
+    );
+    let live = Live::up(&dir).await?;
+    let accepted = live.until("original message accepted after same-session wake", Duration::from_secs(180), async || {
+        sqlx::query_scalar::<_,String>("SELECT f.tag FROM follow_ups f JOIN runs r ON r.id=f.run_id WHERE f.tag=? AND f.claim_route='resume' AND f.state='accepted' AND r.claude_session_id=?")
+            .bind(&messages[0].0).bind(&rows[0].2).fetch_optional(&db).await.ok().flatten()
+    }).await;
+    live.say(format!("wake receipt {accepted:?} for {}", rows[0].2));
+    let mut clean = true;
+    for (task, run, _, _, _) in rows {
+        let mut seen = Seen {
+            task: Some(task),
+            run: Some(run),
+            ..Seen::default()
+        };
+        way_out(&live, &db, &mut seen).await;
+        for (step, ok, detail) in seen.looked_for {
+            live.say(format!(
+                "cleanup {task}/{run} {step}: observed={ok}, {detail}"
+            ));
+            clean &= ok;
+        }
+    }
+    db.close().await;
+    live.say(format!(
+        "area shutdown: {:?}",
+        live.handle.shut_down(Duration::from_secs(60)).await
+    ));
+    anyhow::ensure!(accepted.is_some() && clean, "wake or cleanup incomplete");
     Ok(())
 }

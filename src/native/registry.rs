@@ -9,8 +9,8 @@
 //!   or "idle". Nothing is resumed and nothing is concluded from them.
 //! - **"No process" is a row that says so, never one that says little.** It
 //!   lets a session be woken, and waking one that is alive starts a copy. So
-//!   it is said only of the stopped row as recorded on 2.1.322: the FULL
-//!   session id, its own short id, a background session, state `done`, and no
+//!   it is said only of the stopped row as recorded on 2.1.322 and 2.1.329: the FULL
+//!   session id, its own short id, a background session, state `done` or `stopped`, and no
 //!   process id, status or wait. A row that merely lacks fields is unknown.
 //! - **An entry that might contradict a row takes its word away.** An entry
 //!   of the same session that cannot be read, or one that names no session at
@@ -184,7 +184,7 @@ pub fn sight(registry: Option<&Registry>, session_id: &str) -> Sight {
     // No process id. That alone says nothing: the row must be the stopped row
     // as it was recorded, and no other entry may be about this session.
     let stopped = row.kind.as_deref() == Some("background")
-        && row.state.as_deref() == Some("done")
+        && matches!(row.state.as_deref(), Some("done" | "stopped"))
         && row.status.is_none()
         && row.waiting_for.is_none()
         && row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short));
@@ -340,6 +340,14 @@ mod tests {
     fn a_row_that_only_lacks_fields_is_not_a_stopped_session() {
         let stopped = format!(r#"{{"id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "sessionId": "{OURS}", "state": "done"}}"#);
         assert_eq!(seen(&stopped), Sight::NoProcess, "the recorded stopped row itself");
+
+        // Claude Code 2.1.329 after an acknowledged stop of a real background session.
+        let new_shape = stopped.replace("done", "stopped");
+        assert_eq!(seen(&new_shape), Sight::NoProcess);
+        for extra in [r#""pid":4242"#, r#""status":"idle""#, r#""waitingFor":"input needed""#] {
+            let row = format!("{}, {extra}}}", new_shape.trim_end_matches('}'));
+            assert_eq!(seen(&row), Sight::Unknown);
+        }
 
         let not_stopped = [
             // The id and nothing else.
