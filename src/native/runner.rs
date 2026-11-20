@@ -438,28 +438,23 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 /// Whether a run's session is in a place of its own, and not in the
 /// project's checkout itself: what the rules about the checkout ask.
 ///
-/// **While the list shows the session with a process (`at_work`), the list
-/// says where it is:** in a place of its own when the folder it names
-/// (`cwd`) is not the checkout, and in the checkout when it is, or when the
-/// list names none. What is on record for the run does not speak against
-/// that: a session can leave the worktree that was made for it and work in
-/// the checkout.
-///
-/// **Where the list cannot say, a worktree of the run's own on record
-/// (`own_worktree`) stands for where the session is.** The list cannot say
-/// for a session with no process, and for one it shows without a state it
-/// tells: it names the checkout for both, also when the session was started
-/// in a worktree of its own and that worktree is still there (measured on
-/// 2.1.328: a stopped session, and a session for a moment after it was
-/// started or woken). A run with nothing on record is then where the list
-/// names, as it always was.
-fn in_a_place_of_its_own(at_work: bool, own_worktree: Option<&str>, cwd: Option<&str>, checkout: &Path) -> bool {
-    let elsewhere = cwd.is_some_and(|cwd| !same_place(Path::new(cwd), checkout));
-    if at_work {
-        elsewhere
-    } else {
-        own_worktree.is_some() || elsewhere
+/// A live process's listed folder takes precedence. For a verified stopped
+/// row or the observed startup row, use the run's recorded worktree if
+/// available. An ambiguous listing keeps the shared checkout reserved.
+fn in_a_place_of_its_own(listed: &Registry, run: &Run, sight: &Sight, checkout: &Path) -> bool {
+    let Some(session) = run.session.as_deref() else { return false };
+    let row = registry::row_of(listed, session);
+    let elsewhere = row.and_then(|r| r.cwd.as_deref()).is_some_and(|cwd| !same_place(Path::new(cwd), checkout));
+    if sight.is_alive() {
+        return elsewhere;
     }
+    let starting = listed.nameless == 0 && row.is_some_and(|r| {
+        r.kind.as_deref() == Some("background") && r.name.as_deref() == Some(run.name.as_str())
+            && r.state.as_deref() == Some("working") && r.status.is_none() && r.waiting_for.is_none()
+            && r.id.as_deref().is_some_and(|id| id.len() == 8 && session.starts_with(id))
+            && r.cwd.is_some() && r.pid.is_none_or(|pid| pid > 0)
+    });
+    (matches!(sight, Sight::NoProcess) || starting) && (run.own_worktree.is_some() || elsewhere)
 }
 
 /// Where a run's own worktree is: under the project's checkout, in the
@@ -878,8 +873,7 @@ impl Runner {
                 _ => false,
             };
             // In a place of its own only when the list says where it is, and that is not the checkout.
-            let cwd = other.session.as_deref().and_then(|session| registry::row_of(listed, session)).and_then(|row| row.cwd.as_deref());
-            let in_a_place_of_its_own = in_a_place_of_its_own(sight.is_alive(), other.own_worktree.as_deref(), cwd, &project.checkout_path);
+            let in_a_place_of_its_own = in_a_place_of_its_own(listed, &other, &sight, &project.checkout_path);
             if holds_no_place {
                 // It is not counted. But a removal of it that is not settled
                 // may still reach the place it was in, and what a removal
@@ -1101,9 +1095,13 @@ impl Runner {
 
         self.follow_ups.rests().moved(run);
         let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
-        let report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
+        let mut report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
         if report.state == State::Succeeded {
-            self.until_placed(run, &project.checkout_path, &name).await?;
+            match tokio::time::timeout(self.waits.placed, self.until_placed(run, &project.checkout_path, &name)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => report.text.push_str(&format!(" Worktree placement could not be confirmed: {error}.")),
+                Err(_) => report.text.push_str(" Worktree placement observation timed out."),
+            }
         }
         Ok(report)
     }
@@ -1123,13 +1121,9 @@ impl Runner {
     /// same. It counts as being where the list shows it, and a later look of
     /// the watcher writes its worktree down if the list comes to show it.
     async fn until_placed(&self, run: i64, checkout: &Path, name: &str) -> Result<()> {
-        let deadline = Instant::now() + self.waits.placed;
         loop {
             let (session, own): (Option<String>, Option<String>) = sqlx::query_as("SELECT claude_session_id, own_worktree FROM runs WHERE id = ?").bind(run).fetch_one(self.db.pool()).await?;
             if own.is_some() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
                 return Ok(());
             }
             tokio::time::sleep(self.waits.poll).await;
@@ -1639,9 +1633,8 @@ impl Runner {
         // Where the session would wake: where it stopped. In a worktree
         // of its own it disturbs nobody. In the checkout itself, or
         // somewhere the list does not say, only if nobody else is there.
-        let own = registry::row_of(listed, session).and_then(|row| row.cwd.as_deref());
-        let at_work = registry::sight(Some(listed), session).is_alive();
-        let in_its_own_place = in_a_place_of_its_own(at_work, run.own_worktree.as_deref(), own, &project.checkout_path);
+        let sight = registry::sight(Some(listed), session);
+        let in_its_own_place = in_a_place_of_its_own(listed, run, &sight, &project.checkout_path);
         if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
             let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now.");
             return Ok(Some(NotNow { code: "checkout_in_use", text }));
@@ -3620,6 +3613,18 @@ mod tests {
         assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
     }
 
+    #[tokio::test]
+    async fn a_placement_write_failure_preserves_the_recorded_start() {
+        let w = World::placing(Duration::from_secs(5)).await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::OwnAfterTwoLooks));
+        sqlx::query("CREATE TRIGGER fail_placement BEFORE UPDATE OF own_worktree ON runs BEGIN SELECT RAISE(FAIL, 'placement write failed'); END")
+            .execute(w.db.pool()).await.unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"));
+        assert!(report.text.contains("placement write failed"), "{}", report.text);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE claude_session_id IS NOT NULL AND ended_at IS NULL").await, 1);
+    }
+
     /// Claude Code's list names the checkout for a session that has no
     /// process, also for one that was started in a worktree of its own and
     /// whose worktree is still there (measured on 2.1.328). A run that has a
@@ -3649,37 +3654,53 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "checkout_in_use"), "{report:?}");
     }
 
-    /// Where a run's session is, for the rules about the checkout. While the
-    /// list shows the session with a process, the list says: the folder it
-    /// names, and the checkout when it names none. What is on record does
-    /// not speak against that. Only where the list cannot say, for a session
-    /// with no process or one whose state it does not tell, a worktree of
-    /// the run's own on record stands for where the session is.
-    #[test]
-    fn a_run_is_where_the_list_shows_it_at_work_and_else_where_its_record_says() {
-        let dir = tempfile::tempdir().unwrap();
-        let (checkout, elsewhere) = (dir.path().join("checkout"), dir.path().join("checkout/.claude/worktrees/x"));
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        let (here, there) = (checkout.to_str(), elsewhere.to_str());
-        let own = Some("/on/record");
-        let cases = [
-            // With a process: the list alone.
-            (true, None, None, false),
-            (true, None, here, false),
-            (true, None, there, true),
-            (true, own, None, false),
-            (true, own, here, false),
-            (true, own, there, true),
-            // Without one, or not told: the record, and without a record the list.
-            (false, None, None, false),
-            (false, None, here, false),
-            (false, None, there, true),
-            (false, own, None, true),
-            (false, own, here, true),
-            (false, own, there, true),
-        ];
-        for (at_work, recorded, named, in_its_own) in cases {
-            assert_eq!(in_a_place_of_its_own(at_work, recorded, named, &checkout), in_its_own, "at work {at_work}, on record {recorded:?}, the list names {named:?}");
+    #[tokio::test]
+    async fn recorded_placement_only_supplements_a_stopped_or_starting_row() {
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        let mut run = w.runner.live_run(w.task).await.unwrap().unwrap();
+        let checkout = w.checkout();
+        let elsewhere = own_worktree(&checkout, &run.name);
+        let own = run.own_worktree.clone();
+        for recorded in [false, true] {
+            run.own_worktree = if recorded { own.clone() } else { None };
+            for place in [None, Some(&checkout), Some(&elsewhere)] {
+                for how in [Shown::Working, Shown::JustSetGoing, Shown::NoProcess] {
+                    w.fake.show(SESSIONS[0], None, how, place.unwrap_or(&checkout));
+                    let mut listed = w.runner.listed().await.unwrap();
+                    if place.is_none() {
+                        listed.rows[0].cwd = None;
+                    }
+                    let sight = registry::sight(Some(&listed), SESSIONS[0]);
+                    let expected = place == Some(&elsewhere) || recorded && match how {
+                        Shown::NoProcess => true,
+                        Shown::JustSetGoing => place.is_some(),
+                        _ => false,
+                    };
+                    assert_eq!(in_a_place_of_its_own(&listed, &run, &sight, &checkout), expected, "{how:?} {place:?} {recorded}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_registry_keeps_the_shared_checkout_reserved() {
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        {
+            let mut rows = w.fake.rows.lock().unwrap();
+            let duplicate = rows[0].clone();
+            rows.push(duplicate);
+        }
+        assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
+        for how in [Shown::JustSetGoing, Shown::NoProcess, Shown::Absent] {
+            w.fake.show(SESSIONS[0], None, how, &w.checkout());
+            w.fake.rows.lock().unwrap().retain(|row| row["sessionId"].is_string());
+            w.fake.rows.lock().unwrap().push(json!({"kind": "background"}));
+            assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"), "{how:?}");
         }
     }
 

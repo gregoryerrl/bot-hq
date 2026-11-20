@@ -2883,10 +2883,11 @@ folder; its runs are in the Context Library's notes, not here.
     worktree is still there. So a start keeps the project's turn until the
     list shows its session in its own worktree (`until_placed`, for
     `Waits::placed` at most: 10 s), and whatever is set going next finds it
-    there. And for the rules about the checkout a session is where the list
-    shows it while it has a process; where the list cannot say, a worktree
-    of the run's own on record stands for where it is
-    (`in_a_place_of_its_own`).
+    there if placement was confirmed. A failed or timed-out observation
+    preserves the successful start. A live process uses its listed folder.
+    A verified stopped row or a unique row matching the observed startup
+    state can use the recorded worktree. An ambiguous listing keeps the
+    shared checkout reserved (`in_a_place_of_its_own`).
   - **A wake** is made only when the list shows exactly "no process". A start,
     a wake and the opening of a task's terminal are activations: one at a
     time in a project, within `max_running`, and never into the checkout
@@ -2947,7 +2948,9 @@ folder; its runs are in the Context Library's notes, not here.
     above both `told_turn_ends` (told for sure) and `told_unsure` (named in
     a message of which it is not known what became). Every message of
     bot-hq's own records which runs' turn ends it names, each with its count
-    (`driver_turns.carries`), and they are settled by that message's own
+    (`driver_turns.carries`). A live hook captures that count at its own
+    increment. Automatic notifications wait until the keeper reconciles
+    earlier handovers, while user chat remains available. Counts are settled by that message's own
     outcome, in the write that records the outcome: handed over, told;
     not sent, nothing, and they are named again; not known (also a message
     that an earlier run of the app left as being handed over), marked as
