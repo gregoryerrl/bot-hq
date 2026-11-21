@@ -3191,6 +3191,9 @@ folder; its runs are in the Context Library's notes, not here.
     The browser owns microphone capture and remote audio playback. Mic,
     Mute Driver and Volume are independent; hiding the window or leaving
     the project releases the local audio link.
+    The voice and its tool-bearing Driver are instructed to read back an
+    ambiguous or consequential execution request and await a new confirmation.
+    This conversational check complements the user's native harness permissions.
   - **Final speech** is redacted and saved under its speaker on the voice
     channel. Captions use a bounded assistant-only delta buffer; only safe
     prefixes are emitted. Typed chat stays available after voice ends.

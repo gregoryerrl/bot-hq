@@ -116,7 +116,7 @@ async fn live_collect() {
         remote
     );
     let reports = Arc::new(Reports::default());
-    let live = Live::configured(&dir, None, Some(reports.clone()))
+    let live = Live::configured(&dir, None, Some(reports.clone()), false)
         .await
         .unwrap();
     let db = live.db().await.unwrap();

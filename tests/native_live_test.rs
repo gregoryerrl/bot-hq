@@ -149,10 +149,10 @@ impl Live {
     /// The same; with `stand_in`, over that in place of the real `claude`,
     /// and with no Drivers.
     async fn up_with(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>) -> Result<Self> {
-        Self::configured(dir, stand_in, None).await
+        Self::configured(dir, stand_in, None, false).await
     }
 
-    async fn configured(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>, trial: Option<Arc<collect::Reports>>) -> Result<Self> {
+    async fn configured(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>, trial: Option<Arc<collect::Reports>>, simulated_task: bool) -> Result<Self> {
         let library_root = dir.join("library");
         let fresh = !library_root.join(".git").exists();
         fs::create_dir_all(library_root.join("projects").join(PROJECT))?;
@@ -216,6 +216,7 @@ impl Live {
                 }
             }
         };
+        if simulated_task { config.claude = Arc::new(StandIn::default()); config.waits.placed = Duration::ZERO; }
         if let (Some(trial), Some(driver)) = (trial, config.driver.as_mut()) {
             driver.world = Arc::new(collect::Observed { inner: driver.world.clone(), trial });
         }
@@ -1238,11 +1239,12 @@ async fn live_voice_briefing() -> Result<()> {
 #[ignore = "live: supplied historical briefing, isolated project and synthetic microphone"]
 async fn live_voice_handoff_rehearsal() -> Result<()> {
     let Some((dir, step)) = live_dir() else { return Ok(()) };
-    if step != "briefing" { return Ok(()) }
+    let confirm = step == "readback";
+    if step != "briefing" && !confirm { return Ok(()) }
     let offer=fs::read_to_string(dir.join("offer.sdp"))?;
     let brief=fs::read_to_string(dir.join("brief.md"))?;
     anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists() && !dir.join("user").exists(), "fresh fixture required");
-    let live=Live::up(&dir).await?;
+    let live=if confirm { Live::configured(&dir, None, None, true).await? } else { Live::up(&dir).await? };
     let area=live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
     area.enable(PROJECT,&live.user_repo).await?;
     let path=dir.join("library/projects").join(PROJECT).join("handoff.md");
@@ -1250,6 +1252,14 @@ async fn live_voice_handoff_rehearsal() -> Result<()> {
     live._bridge.cl_rescan(PROJECT).await?;
     let db=live.db().await?;
     let drivers=live.handle.drivers()?;
+    let mut staged = Vec::new();
+    if confirm {
+        for label in ["Blue rehearsal report", "Green rehearsal report"] {
+            let made = area.create(PROJECT,label,None,"Draft the named report in this isolated rehearsal.",Actor::User).await?;
+            area.mark(made.task,"agreed",Actor::User).await?;
+            staged.push(made.task);
+        }
+    }
     let conversation=drivers.open_voice(PROJECT,None).await?;
     let outcome=async {
         live.until("voice host ready",Duration::from_secs(45),async || matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("no host")?;
@@ -1267,7 +1277,23 @@ async fn live_voice_handoff_rehearsal() -> Result<()> {
         fs::write(dir.join("briefing-answer.md"),format!("{heard}\n\n{answer}"))?;
         anyhow::ensure!(fs::read_to_string(&path)?==brief,"source briefing changed");
         let tasks:i64=sqlx::query_scalar("SELECT count(*) FROM tasks").fetch_one(&db).await?;
-        anyhow::ensure!(tasks==0,"rehearsal launched or created work");
+        anyhow::ensure!(tasks==staged.len() as i64,"unexpected task creation");
+        if confirm {
+            let count_runs = || async { sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM runs").fetch_one(&db).await };
+            anyhow::ensure!(count_runs().await? == 0, "execution before clarification");
+            let clarified = drivers.say(PROJECT,"clarify",Some(&conversation),"I meant the Blue rehearsal report. Read that back before you start.").await?;
+            let reply = live.until("readback after clarification",Duration::from_secs(90),async || {
+                sqlx::query_scalar::<_,String>("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND channel='chat' AND phase='final_answer' ORDER BY id LIMIT 1")
+                    .bind(&conversation).bind(clarified.turn).fetch_optional(&db).await.ok().flatten()
+            }).await.context("clarified instruction was not read back")?;
+            anyhow::ensure!(reply.to_lowercase().contains("blue") && count_runs().await? == 0,"clarification did not wait for confirmation");
+            live.say(format!("readback before execution: {reply}"));
+            drivers.say(PROJECT,"confirm",Some(&conversation),"Confirmed. Start only the Blue rehearsal report task now.").await?;
+            live.until("only confirmed fixture task started",Duration::from_secs(120),async || {
+                let tasks=sqlx::query_scalar::<_,i64>("SELECT task_id FROM runs ORDER BY id").fetch_all(&db).await.ok()?;
+                (tasks==[staged[0]] && drivers.status(PROJECT).turn.is_none()).then_some(())
+            }).await.context("confirmed task start missing or incorrect")?;
+        }
         drivers.stop_voice(PROJECT,conversation.clone(),"handoff-rehearsal").await?;
         anyhow::Ok(())
     }.await;
