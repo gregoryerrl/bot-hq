@@ -7,6 +7,9 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Quick research outside the planner.** A project Driver can start a short lookup through a native Claude research worker. You can keep speaking or typing while it checks the configured read-only MCP sources. The result returns to the same conversation with its source references. Only work you agree to track goes on the planner. Ending the conversation cancels its running lookup.
+
+
 **Spoken conversations with the project Driver.** Opening an enabled project connects its Driver to voice on the same thread as text chat. The microphone and spoken replies start enabled. Mic, Mute Driver and Volume control input and playback independently. The panel shows live captions and keeps finished speech in the conversation. A project tool’s text response preserves exact identifiers for reference.
 
 The Driver can save an explicit decision in the project's `driver/decisions.md`. An entry includes the source turn’s date, the user’s words and the Driver’s interpretation. Corrections link to an earlier entry and preserve it.

@@ -3194,6 +3194,17 @@ folder; its runs are in the Context Library's notes, not here.
     The voice and its tool-bearing Driver are instructed to read back an
     ambiguous or consequential execution request and await a new confirmation.
     This conversational check complements the user's native harness permissions.
+  - **Quick research** uses `research_start`. The keeper accepts one
+    researcher at a time and returns its lookup ID immediately. A separate
+    native Claude print process gets a strict temporary MCP configuration,
+    no built-in tools and a five-minute bound. The project boundary file
+    supplies the allowed source tools and fixed arguments; the adapter
+    resolves the actual server from the user's own Claude configuration.
+    Discord message reads require a fixed channel and a bounded result.
+    For other stdio connectors the selected tool must advertise read-only
+    semantics. The completed report enters the originating thread's
+    untrusted context when the Driver is idle. Ending the conversation
+    discards a pending lookup and cancels the worker.
   - **Final speech** is redacted and saved under its speaker on the voice
     channel. Captions use a bounded assistant-only delta buffer; only safe
     prefixes are emitted. Typed chat stays available after voice ends.

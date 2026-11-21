@@ -267,7 +267,7 @@ impl Native {
         // Nothing of a Driver is started here: a keeper is made by the first word for its project.
         // They hear the closing word of the app's owner themselves: a conversation is ended at that
         // word, and not only at the area's own end, which waits for every command to leave first.
-        let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone()));
+        let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone(), config.home.join(".claude.json")));
         let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
         let mut area = Self { db, follow_ups, runner, tasks, views, watcher, drivers, checkouts_dir, watching: None,
             hooks: None,

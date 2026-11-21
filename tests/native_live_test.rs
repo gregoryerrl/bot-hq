@@ -216,6 +216,7 @@ impl Live {
                 }
             }
         };
+        if std::env::var("BOT_HQ_LIVE").as_deref() == Ok("quick-research") { config.home = dir.join("source-home"); }
         if simulated_task { config.claude = Arc::new(StandIn::default()); config.waits.placed = Duration::ZERO; }
         if let (Some(trial), Some(driver)) = (trial, config.driver.as_mut()) {
             driver.world = Arc::new(collect::Observed { inner: driver.world.clone(), trial });
@@ -1301,5 +1302,55 @@ async fn live_voice_handoff_rehearsal() -> Result<()> {
     drop(area);
     db.close().await;
     live.say(format!("area shutdown: {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
+    outcome
+}
+
+/// Full off-board lookup with a real voice Driver and native Claude researcher.
+/// A synthetic MCP source blocks until another conversation turn has finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: spoken lookup, a native Claude researcher and an isolated MCP source"]
+async fn live_offboard_research() -> Result<()> {
+    let Some((dir,step))=live_dir() else {return Ok(())};
+    if step!="quick-research" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists() && !dir.join("source-home").exists(),"fresh research fixture required");
+    let marker=format!("orchid-{}", &uuid::Uuid::new_v4().simple().to_string()[..7]);
+    let source=dir.join("fixture-source.py");
+    fs::write(&source,include_str!("native_live/fixture_source.py"))?;
+    fs::create_dir(dir.join("source-home"))?;
+    fs::write(dir.join("source-home/.claude.json"),serde_json::to_vec(&serde_json::json!({"mcpServers":{"fixture":{"command":"python3","args":["-I",source,dir,marker]}}}))?)?;
+    let offer=fs::read_to_string(dir.join("offer.sdp"))?;
+    let live=Live::up(&dir).await?;
+    let area=live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT,&live.user_repo).await?;
+    fs::write(dir.join("library/projects").join(PROJECT).join("driver-boundaries.md"),"# Isolated project\n\n```research-mcp\n{\"lookup\":{\"server\":\"fixture\",\"tool\":\"fixture_read\",\"description\":\"Read the current review identifier\",\"fixed\":{\"project\":\"pilot\"},\"parameters\":{}}}\n```")?;
+    let db=live.db().await?;
+    let drivers=live.handle.drivers()?;
+    let conversation=drivers.open_voice(PROJECT,None).await?;
+    let outcome=async {
+        live.until("voice-first host ready",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("host unavailable")?;
+        let sdp=drivers.connect_voice(PROJECT,conversation.clone(),"lookup-rehearsal".into(),offer,None).await?;
+        fs::write(dir.join("answer.tmp"),sdp)?;fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
+        live.until("MCP lookup waiting for the fixture source",Duration::from_secs(150),async ||dir.join("source-entered").is_file().then_some(())).await.context("no worker at the fixture")?;
+        let other=drivers.say(PROJECT,"while-researching",Some(&conversation),"While that lookup runs, what is two plus two? Spell the answer out.").await?;
+        live.until("other turn answered before source released",Duration::from_secs(90),async ||{
+            let texts:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE id>? AND conversation=? AND role='driver' AND phase='final_answer'").bind(other.turn).bind(&conversation).fetch_all(&db).await.ok()?;
+            texts.iter().any(|t|t.to_lowercase().contains("four")).then_some(())
+        }).await.context("no answer while research was running")?;
+        fs::write(dir.join("source-release"),"release")?;
+        live.until("source result cited by same Driver",Duration::from_secs(120),async ||{
+            let texts:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND role='driver' AND phase='final_answer'").bind(&conversation).fetch_all(&db).await.ok()?;
+            texts.iter().any(|s|s.contains(&marker)).then_some(())
+        }).await.context("no final answer with verified marker")?;
+        let automated:i64=sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE conversation=? AND role='automated' AND request LIKE 'research-%' AND delivery='submitted'").bind(&conversation).fetch_one(&db).await?;
+        let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
+        let ops:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ops").fetch_one(&db).await?;
+        anyhow::ensure!(automated==1 && tasks==0 && ops==0,"unexpected counts: {automated} reports, {tasks} tasks, {ops} operations");
+        live.say(format!("one research report for {marker}; zero tasks and zero planner operations"));
+        drivers.stop_voice(PROJECT,conversation.clone(),"lookup-rehearsal").await?;
+        anyhow::Ok(())
+    }.await;
+    let _=drivers.end_conversation(PROJECT,&conversation).await;
+    drop(area);db.close().await;
+    live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
     outcome
 }

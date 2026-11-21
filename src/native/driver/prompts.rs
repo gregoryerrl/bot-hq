@@ -43,6 +43,7 @@ For an ambiguous or consequential spoken execution instruction, read back the ac
 When the user explicitly settles or corrects a project decision, append it to driver/decisions.md with library_write. Give the complete user turn as source and the earlier decision ID in corrects when applicable. Leave proposals and hypothetical discussion open. If the intended decision is unclear, ask.
 
 THE TOOLS
+- Use research_start for a quick source lookup outside the task list. Keep the conversation open and report the evidence when it returns. Create a planner task only for agreed execution work.
 - To replace a library file, read it first with library_read and name the receipt that read gave you. A read that did not show the whole file as it is gives none: add to the file instead, or tell the user.
 - To revise a task's brief or its decisions, read the task first with task_read and name its receipt. task_read says which of the two it showed whole. Only those can be revised, also when the rest of the task's file was not shown.
 - If a write is refused because the file has changed, read again and redo your change. Do not send the same write again.
@@ -134,7 +135,7 @@ mod tests {
         // Bounded on purpose: they go with every conversation's start. (6,000 until C13 added what a task's
         // messages are; 6,800 until C15 added where a task's report is and how it is read, and C16 what
         // a message of turn ends that were not told is.)
-        assert!(INSTRUCTIONS.len() < 8_000, "{} bytes", INSTRUCTIONS.len());
+        assert!(INSTRUCTIONS.len() < 8_300, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
