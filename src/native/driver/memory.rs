@@ -671,6 +671,41 @@ pub enum Noted {
 }
 
 /// How often adding a note is tried when the file changes under it.
+pub const DECISIONS_FILE: &str = "driver/decisions.md";
+
+/// Store the original user turn beside the Driver's interpretation. Row IDs
+/// are project-checked before this call and remain stable across retries.
+pub async fn write_decision(library: &Library, project: &str, row: i64, at: &str, source: &str, decision: &str, corrects: Option<i64>) -> Result<Noted> {
+    ensure!(!decision.trim().is_empty() && decision.len() <= 4000, "decision text must be 1 to 4000 bytes");
+    ensure!(source.len() <= 12000, "the source turn is too long; ask for a concise decision");
+    ensure!(corrects.is_none_or(|id| id > 0 && id < row), "a correction must name an earlier decision row");
+    ensure!(!library.refuses(project).await?.path(DECISIONS_FILE), "decision record is withheld");
+    let literal = |text: &str| clip_chars(text.trim(), usize::MAX).lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
+    let heading = format!("### Decision {row} · {at}");
+    let correction = corrects.map(|id| format!("\n\nCorrects decision {id}.")).unwrap_or_default();
+    let entry = format!("{heading}{correction}\n\nDecision as recorded by the Driver\n\n{}\n\nUser’s words\n\n{}\n", literal(decision), literal(source));
+    for _ in 0..NOTE_TRIES {
+        let previous = library.read(project, DECISIONS_FILE).await?;
+        let old = previous.as_deref().unwrap_or("");
+        ensure!(!crate::native::tasks::holds_a_credential(old), "decision record contains credential-shaped text and needs user review");
+        if old.lines().any(|line| line == heading) {
+            ensure!(old.contains(&entry), "a different entry exists for that source turn; use a later user correction");
+            return Ok(Noted::Already);
+        }
+        if let Some(id) = corrects {
+            ensure!(old.lines().any(|line| line.starts_with(&format!("### Decision {id} · "))), "earlier decision missing from this project's record");
+        }
+        let body = format!("{old}\n{entry}");
+        let seen = previous.as_deref().map_or(Seen::Nothing, Seen::Text);
+        match library.write(project, DECISIONS_FILE, &body, seen, Writer::Driver).await {
+            Ok(account) => return Ok(Noted::Saved(account)),
+            Err(error) if is_conflict(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("the decision record changed during each save")
+}
+
 const NOTE_TRIES: usize = 3;
 
 /// The line a day's notes stand under.

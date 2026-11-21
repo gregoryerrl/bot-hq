@@ -145,6 +145,7 @@ const PREVIEW: &str = "The run's last words and its question are previews as bot
 /// What the Driver's tools ask of the native area. Everything is asked in
 /// the Driver's name: there is no way to ask here in another's.
 pub trait Area: Send + Sync + 'static {
+    fn decision_source<'a>(&'a self, project: &'a str, thread: &'a str, source: &'a str) -> BoxFuture<'a, Result<(i64,String,String)>>;
     /// The project a task is of: `None` when there is no such task.
     fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>>;
     fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<Board>>>;
@@ -165,6 +166,10 @@ pub trait Area: Send + Sync + 'static {
 /// The app's own area, through its owner: each call is let in like a
 /// command of the window's, and the area's end waits for it.
 impl Area for Handle<Native> {
+    fn decision_source<'a>(&'a self, project: &'a str, thread: &'a str, source: &'a str) -> BoxFuture<'a, Result<(i64,String,String)>> {
+        Box::pin(async move { self.drivers()?.decision_source(project, thread, source).await })
+    }
+
     fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { self.admit()?.whose(task).await })
     }
@@ -208,6 +213,10 @@ impl Area for Handle<Native> {
 /// as long as it runs, and is let in like any other. An owner that is gone
 /// is an app that has closed.
 impl Area for std::sync::Weak<Handle<Native>> {
+    fn decision_source<'a>(&'a self, project: &'a str, thread: &'a str, source: &'a str) -> BoxFuture<'a, Result<(i64,String,String)>> {
+        Box::pin(async move { owner_of(self)?.decision_source(project, thread, source).await })
+    }
+
     fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { owner_of(self)?.whose(task).await })
     }
@@ -936,8 +945,20 @@ impl DriverTools {
         Ok((true, Value::Object(answer)))
     }
 
-    async fn library_write(&self, args: &Value) -> Told {
+    async fn library_write(&self, args: &Value, thread: Option<&str>) -> Told {
         let args = object(args)?;
+        if library::key(needed(&args, "path")?)?.eq_ignore_ascii_case(super::memory::DECISIONS_FILE) {
+            only(&args, &["path","mode","content","source","corrects"])?;
+            ensure!(needed(&args,"mode")? == "append", "decisions may only be appended");
+            let source = needed(&args,"source")?;
+            let (row,at,text) = self.area.decision_source(&self.project, thread.context("missing source thread")?, source).await?;
+            let corrects = number_of(&args, "corrects", i64::MAX as u64)?.map(|n| n as i64);
+            let noted = super::memory::write_decision(&self.library,&self.project,row,&at,&text,needed(&args,"content")?,corrects).await?;
+            return Ok((true, match noted {
+                Noted::Saved(said) => json!({"decision":row,"outcome":account_of(&said)}),
+                Noted::Already => json!({"decision":row,"unchanged":true}),
+            }));
+        }
         only(&args, &["path", "mode", "content", "receipt"])?;
         let key = library::key(needed(&args, "path")?)?;
         let (mode, content, named) = (needed(&args, "mode")?, needed(&args, "content")?, text_of(&args, "receipt")?);
@@ -1306,11 +1327,11 @@ impl DriverTools {
     }
 
     /// One call, by its tool's name. The most its answer may hold, beside it.
-    async fn answer(&self, tool: &str, args: &Value) -> (usize, Told) {
+    async fn answer(&self, tool: &str, args: &Value, thread: Option<&str>) -> (usize, Told) {
         let told = match tool {
             "library_search" => self.library_search(args).await,
             "library_read" => self.library_read(args).await,
-            "library_write" => self.library_write(args).await,
+            "library_write" => self.library_write(args, thread).await,
             "tasks_list" => self.tasks_list(args).await,
             "task_read" => self.task_read(args).await,
             "task_report" => self.task_report(args).await,
@@ -1334,7 +1355,7 @@ impl Tools for DriverTools {
     fn call<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolAnswer> {
         Box::pin(async move {
             let began = Instant::now();
-            let (most, told) = self.answer(&call.tool, &call.arguments).await;
+            let (most, told) = self.answer(&call.tool, &call.arguments, call.thread_id.as_deref()).await;
             let answer = answer_of(told, most);
             // What was asked and answered stays out of the log: the tool, how long, how much, how it went.
             let tool = NAMES.iter().find(|name| **name == call.tool).copied().unwrap_or("(no such tool)");
@@ -1379,8 +1400,8 @@ pub fn specs() -> Value {
             json!({"pattern": text, "path": text}), &[]),
         tool("library_read", "Read a file of this project's library, in lines. When the answer shows the whole file as it is, it carries a `receipt`: what library_write needs to replace that file.",
             json!({"path": text, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}}), &["path"]),
-        tool("library_write", "Write a file of this project's library. mode append adds `content` to the end of the file (made if missing). mode create makes a file that is not there yet. mode replace puts `content` in place of the whole file, and needs the `receipt` of the library_read it was written from: it lands only if the file is still exactly what that read saw. The boundaries file, task files (see task_write), credential files and files the user hid are never written. driver/summary.md is only added to: mode append, a note alone without a heading, and bot-hq puts its own date above the day's notes.",
-            json!({"path": text, "mode": {"type": "string", "enum": ["append", "create", "replace"]}, "content": text, "receipt": text}), &["path", "mode", "content"]),
+        tool("library_write", "Write a file of this project's library. mode append adds `content` to the end of the file (made if missing). mode create makes a file that is not there yet. mode replace puts `content` in place of the whole file, and needs the `receipt` of the library_read it was written from: it lands only if the file is still exactly what that read saw. The boundaries file, task files (see task_write), credential files and files the user hid are never written. driver/decisions.md records explicit user decisions in append mode: content is the decision, source must match the complete user turn, and corrects optionally names an earlier decision ID. Keep tentative ideas out. driver/summary.md is only added to: mode append, a note alone without a heading, and bot-hq puts its own date above the day's notes.",
+            json!({"path": text, "mode": {"type": "string", "enum": ["append", "create", "replace"]}, "content": text, "receipt": text, "source": text, "corrects":{"type":"integer","minimum":1}}), &["path", "mode", "content"]),
         tool("tasks_list", "This project's tasks: each with its `task` number for the other tools, its title, its status (idea, agreed, running, done or dropped: somebody's word, with who and when) and, when it has a session that is not over, what bot-hq last saw of it. `status` narrows it; `after_number` goes on after a list that did not fit.",
             json!({"status": {"type": "string", "enum": ["idea", "agreed", "running", "done", "dropped"]}, "after_number": {"type": "integer", "minimum": 0}}), &[]),
         tool("task_read", "One task: its status, its file (source, brief, decisions, the end of its log) and its run, with what the session last said, what it asks, the newest messages it was sent, each with who sent it as bot-hq recorded that (`from`: `user` or `driver`) and where it stands, and what there is of the run's report (`report`: its state, and its size and revision when there is one). Carries a `receipt` for task_write, and says which of brief and decisions it showed whole (`revisable`).",

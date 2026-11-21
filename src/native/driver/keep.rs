@@ -2583,6 +2583,22 @@ impl Drivers {
         answer.await.map_err(|_| Refused::unknown("the Driver's keeper went away before it answered"))?
     }
 
+    pub async fn decision_source(&self, project: &str, thread: &str, source: &str) -> anyhow::Result<(i64,String,String)> {
+        let status = self.status(project);
+        anyhow::ensure!(matches!(&status.standing, Standing::Running(t) if t.id == thread), "decision source belongs to another conversation");
+        // Codex may issue its tool call before the keeper commits the final
+        // transcript or turn/start outcome. Wait briefly for the actual row.
+        for n in 0..=10 {
+            let rows = sqlx::query_as::<_,(i64,String,String)>("SELECT id,created_at,text FROM driver_turns WHERE project=? AND conversation=? AND role='user' AND channel IN ('voice','chat') AND delivery='submitted' AND trim(text)=? ORDER BY id DESC LIMIT 2")
+                .bind(project).bind(&status.conversation).bind(source.trim()).fetch_all(self.db.pool()).await?;
+            if rows.len() == 1 { return Ok(rows.into_iter().next().unwrap()); }
+            if !rows.is_empty() || n == 10 { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("could not uniquely match the complete submitted user turn; no decision saved")
+
+    }
+
     pub async fn connect_voice(&self, project: &str, conversation: String, attempt: String, offer: String) -> Result<String, Refused> {
         let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation, reply }).await?;
         let earlier = earlier_turns(&self.db, project, i64::MAX).await.map_err(|error| format!("{error:#}"));

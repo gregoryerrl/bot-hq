@@ -1749,3 +1749,38 @@ async fn the_windows_commands_carry_a_conversation_with_the_driver() {
     assert!(matches!(&closed, AppError::Internal(said) if said.contains("starting")), "{closed:?}");
 }
 
+
+#[tokio::test]
+async fn decision_record_requires_the_user_source_and_preserves_corrections() {
+    let w = world().await;
+    let (mut codex, _) = w.codex();
+    let drivers = w.handle.drivers().unwrap();
+    let source = "I choose violet for the first draft.";
+    let first = drivers.say(PROJECT, "first", None, source).await.unwrap();
+    codex.answer("initialize", json!({"userAgent":"codex/test"})).await;
+    assert_eq!(codex.hear().await["method"],"initialized");
+    codex.answer("account/read",json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true})).await;
+    codex.answer("thread/start",json!({"thread":{"id":"decision-thread"},"model":"test","approvalPolicy":"on-request","sandbox":{"type":"readOnly"}})).await;
+    codex.answer("turn/start",json!({"turn":{"id":"t1","status":"inProgress","items":[]}})).await;
+    async fn save(c: &mut Codex, id: i64, args: Value) -> Value {
+        c.say(json!({"id":id,"method":"item/tool/call","params":{"threadId":"decision-thread","turnId":"t1","callId":format!("c{id}"),"tool":"library_write","arguments":args}})).await;
+        c.hear().await["result"].clone()
+    }
+    let mut entry = json!({"path":memory::DECISIONS_FILE,"mode":"append","content":"Use violet.","source":"The assistant chose violet."});
+    assert_eq!(save(&mut codex,810,entry.clone()).await["success"],false);
+    entry["source"]=json!(source);
+    assert_eq!(save(&mut codex,811,entry.clone()).await["success"],true);
+    let before = w.on_disk(memory::DECISIONS_FILE);
+    assert!(before.contains(source) && before.contains(&format!("### Decision {} · ",first.turn)));
+    assert_eq!(save(&mut codex,812,entry).await["success"],true);
+    assert_eq!(w.on_disk(memory::DECISIONS_FILE),before);
+    let correction = "Correction: use amber for the first draft.";
+    let second = drivers.say(PROJECT,"second",Some(&first.conversation),correction).await.unwrap();
+    codex.answer("turn/start",json!({"turn":{"id":"t1","status":"inProgress","items":[]}})).await;
+    let revised = json!({"path":memory::DECISIONS_FILE,"mode":"append","content":"Use amber.","source":correction,"corrects":first.turn});
+    let result = save(&mut codex,813,revised).await;
+    assert_eq!(result["success"],true,"{result}");
+    let record=w.on_disk(memory::DECISIONS_FILE);
+    assert!(record.starts_with(&before) && record.contains(&format!("Corrects decision {}.",first.turn)) && record.contains(&format!("### Decision {} · ",second.turn)) && record.contains(correction));
+    drivers.end_conversation(PROJECT,&first.conversation).await.unwrap();
+}

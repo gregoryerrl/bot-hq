@@ -39,6 +39,7 @@ TASKS
 - A task is done only after you have read what its session reports and checked it against the task's brief and against the messages that bot-hq records as the user's for that run. Say what you checked. If the messages were cut, withheld or could not be read, say that you did not see them all: do not conclude that the user asked for nothing more.
 - Keep the task files and the project's notes current: a decision the user makes goes into the task or the library when it is made.
 - You may add a short note of the day to driver/summary.md: library_write in mode append, the note alone, without a heading. bot-hq puts its own date above the day's notes, and the file is only added to. It is your own record for a later conversation.
+When the user explicitly settles or corrects a project decision, append it to driver/decisions.md with library_write. Give the complete user turn as source and the earlier decision ID in corrects when applicable. Leave proposals and hypothetical discussion open. If the intended decision is unclear, ask.
 
 THE TOOLS
 - To replace a library file, read it first with library_read and name the receipt that read gave you. A read that did not show the whole file as it is gives none: add to the file instead, or tell the user.
@@ -132,7 +133,7 @@ mod tests {
         // Bounded on purpose: they go with every conversation's start. (6,000 until C13 added what a task's
         // messages are; 6,800 until C15 added where a task's report is and how it is read, and C16 what
         // a message of turn ends that were not told is.)
-        assert!(INSTRUCTIONS.len() < 7_400, "{} bytes", INSTRUCTIONS.len());
+        assert!(INSTRUCTIONS.len() < 7_800, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
