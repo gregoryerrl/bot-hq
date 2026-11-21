@@ -20,6 +20,8 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
   const audio = useRef<HTMLAudioElement>(null);
   const live = useRef<MeetingLink | null>(null);
   const [mic, setMic] = useState(true);
+  const [input, setInput] = useState<"opening" | "available" | "unavailable" | "retrying">("opening");
+  const [inputProblem, setInputProblem] = useState("");
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [state, setState] = useState("Connecting voice…");
@@ -45,6 +47,39 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
       audio.current.volume = volume;
     }
   }, [muted, volume]);
+  async function retryMicrophone() {
+    const link = live.current;
+    if (!link || link.mic || input !== "unavailable") return;
+    setInput("retrying");
+    setInputProblem("");
+    const retry = holdWindowFor(async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      try {
+        if (live.current !== link || document.hidden) return;
+        const track = stream.getAudioTracks()[0];
+        const tx = link.pc.getTransceivers().find(t => t.receiver.track.kind === "audio");
+        if (!track || !tx || tx.currentDirection === "recvonly" || tx.currentDirection === "inactive")
+          throw new Error("Reconnect voice to negotiate microphone input.");
+        await tx.sender.replaceTrack(track);
+        if (live.current !== link || document.hidden) return;
+        link.mic = stream;
+        link.micError = null;
+        setMic(true);
+        setMicEnabled(link, true);
+        setInput("available");
+        setState("Voice connected");
+      } finally {
+        if (link.mic !== stream) stream.getTracks().forEach(track => track.stop());
+      }
+    });
+    if (!retry) { setInput("unavailable"); return; }
+    try { await retry; }
+    catch (e) {
+      if (live.current === link) {
+        setInputProblem(errorMessage(e)); setInput("unavailable"); setFailed(true);
+      }
+    }
+  }
   // An explicit end in this panel stays ended. Re-entering the project opens voice anew.
   const started = useRef<string | null>(null);
   const intentionallyEnded = status.standing.kind === "ended" && started.current === status.conversation;
@@ -78,6 +113,8 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
     };
     async function connect() {
       setFailed(false);
+      setInput("opening");
+      setInputProblem("");
       setState("Connecting voice…");
       const initial = current.current;
       const named = ["running", "starting"].includes(initial.standing.kind) ? initial.conversation : null;
@@ -95,7 +132,7 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
       }
       if (cancelled || document.hidden) return;
       const pending = holdWindowFor(async () => {
-        const opened = await openLink(player!);
+        const opened = await openLink(player!, null, true);
         if (cancelled || document.hidden) { closeLink(opened, null); return null; }
         return opened;
       });
@@ -124,6 +161,7 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
         }
       };
       await opened.pc.setRemoteDescription({ type: "answer", sdp });
+      if (!cancelled && live.current === opened) setInput(opened.mic ? "available" : "unavailable");
     }
     // Defer until after a transient mount has had the opportunity to release ownership.
     const timer = setTimeout(() => void connect().catch(error => {
@@ -140,7 +178,15 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
   return (
     <div aria-label="Driver voice" className="mt-2 flex flex-wrap items-center gap-2">
       <audio ref={audio} autoPlay />
-      <Button size="sm" aria-pressed={mic} onClick={() => setMic(!mic)}>{mic ? "Mic on" : "Mic off"}</Button>
+      {input === "unavailable" || input === "retrying" ? (
+        <Button size="sm" disabled={input === "retrying"} onClick={() => void retryMicrophone()}>
+          {input === "retrying" ? "Requesting microphone…" : "Retry microphone"}
+        </Button>
+      ) : (
+        <Button size="sm" disabled={input !== "available" || !live.current?.mic} aria-pressed={input === "available" && mic}
+          onClick={() => setMic(!mic)}>{input === "available" && live.current?.mic && mic ? "Mic on" : "Mic off"}</Button>
+      )}
+      {inputProblem && <span role="status" className="font-code-sm text-code-sm">{inputProblem}</span>}
       <Button size="sm" aria-pressed={muted} onClick={() => setMuted(!muted)}>{muted ? "Unmute Driver" : "Mute Driver"}</Button>
       <label className="flex items-center gap-1 font-code-sm text-code-sm">Volume
         <input type="range" min="0" max="1" step="0.05" value={volume} onChange={e => setVolume(Number(e.target.value))} />

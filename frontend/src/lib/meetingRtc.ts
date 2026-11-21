@@ -297,7 +297,7 @@ function gathered(pc: RTCPeerConnection, ms: number): Promise<void> {
  * may play and the meter may run. The returned link owns `ctx`; when this
  * throws, the caller still owns it.
  */
-export async function openLink(audio: HTMLAudioElement, ctx: AudioContext | null = null): Promise<MeetingLink> {
+export async function openLink(audio: HTMLAudioElement, ctx: AudioContext | null = null, retryInput = false): Promise<MeetingLink> {
   let mic: MediaStream | null = null;
   let micError: string | null = null;
   try {
@@ -308,7 +308,7 @@ export async function openLink(audio: HTMLAudioElement, ctx: AudioContext | null
   let pc: RTCPeerConnection | null = null;
   try {
     pc = new RTCPeerConnection();
-    const link = await offer(pc, mic, micError, audio);
+    const link = await offer(pc, mic, micError, audio, retryInput);
     return { ...link, meter: startMeter(ctx, mic), ctx };
   } catch (err) {
     // Setup failed after the microphone opened — the connection's own
@@ -324,11 +324,12 @@ async function offer(
   mic: MediaStream | null,
   micError: string | null,
   audio: HTMLAudioElement,
+  retryInput: boolean,
 ): Promise<Omit<MeetingLink, "meter" | "ctx">> {
   if (mic) {
     for (const track of mic.getAudioTracks()) pc.addTrack(track, mic);
   } else {
-    pc.addTransceiver("audio", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: retryInput ? "sendrecv" : "recvonly" });
   }
   const dc = pc.createDataChannel("oai-events");
   const service = new ServiceTally();
