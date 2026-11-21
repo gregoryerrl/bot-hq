@@ -1045,7 +1045,7 @@ impl Runner {
             Ok(checkout) => checkout,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
         };
-        let base = match self.checkouts.refresh(&checkout.path, None).await {
+        let (base, local_main) = match self.checkouts.task_base(&project.user_repo, &checkout.path).await {
             Ok(base) => base,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
         };
@@ -1083,7 +1083,7 @@ impl Runner {
             self.end_run(run).await?;
             return self.finish(op, Some(run), State::Failed, "worktree_in_the_way", what).await;
         }
-        let settings = match launch::write_settings(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket) {
+        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, local_main) {
             Ok(settings) => settings,
             Err(failed) => {
                 self.end_run(run).await?;
@@ -1094,6 +1094,11 @@ impl Runner {
         sqlx::query("UPDATE runs SET launch_settings_path = ? WHERE id = ?").bind(settings.to_string_lossy().as_ref()).bind(run).execute(self.db.pool()).await?;
 
         self.follow_ups.rests().moved(run);
+        let local_brief;
+        let prompt = if local_main {
+            local_brief = format!("{prompt}\n\nLocal-only task base: committed local main at {}. Keep all commits local. Do not push, publish a branch or open a pull request. This overrides any publication instruction above.", base.head);
+            &local_brief
+        } else { prompt };
         let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
         let mut report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
         if report.state == State::Succeeded {
@@ -3796,6 +3801,35 @@ mod tests {
         w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
         w.runner.start(w.task, "brief", Actor::User).await.unwrap();
         assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
+    }
+
+    #[tokio::test]
+    async fn local_main_tasks_start_at_committed_main_and_keep_their_origin_unpublished() {
+        let w = World::new().await;
+        let user = w.path("user");
+        let remote = w.path("remote.git");
+        let published = git(&remote, &["rev-parse", "refs/heads/main"]);
+        git(&user, &["commit", "--allow-empty", "-qm", "local main only"]);
+        let main = git(&user, &["rev-parse", "refs/heads/main"]);
+        git(&user, &["checkout", "-qb", "other"]);
+        git(&user, &["commit", "--allow-empty", "-qm", "other branch"]);
+        std::fs::write(user.join("uncommitted"), "stay here").unwrap();
+        git(&user, &["config", "--local", "bothq.taskBase", "local-main"]);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded,"started"), "{report:?}");
+        assert_eq!(w.one::<String>("SELECT base_commit FROM runs").await, main);
+        assert_eq!(git(&w.checkout(), &["rev-parse","HEAD"]), main);
+        let settings = w.one::<String>("SELECT launch_settings_path FROM runs").await;
+        let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+        assert_eq!(settings["worktree"]["baseRef"], "head");
+        assert!(w.fake.commands().iter().any(|command| command.contains("Do not push")));
+        assert!(!w.checkout().join("uncommitted").exists());
+        assert_eq!(git(&user,&["branch","--show-current"]), "other");
+        let attempted = std::process::Command::new("git").current_dir(w.checkout())
+            .args(["push","origin","HEAD:refs/heads/fixture-task"]).output().unwrap();
+        assert!(!attempted.status.success());
+        assert_eq!(git(&remote,&["rev-parse","refs/heads/main"]),published);
+        assert!(git(&remote,&["for-each-ref","refs/heads/fixture-task"]).is_empty());
     }
 
     #[tokio::test]

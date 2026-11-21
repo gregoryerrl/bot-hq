@@ -78,8 +78,17 @@ pub fn settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64) -> R
 /// `<runs_dir>/<run>/settings.json`, in a folder of the user's alone. Written
 /// whole, then moved into place, so Claude Code never reads half of it.
 pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path) -> Result<PathBuf> {
+    write_settings_for_start(runs_dir, run, local, exe, socket, false)
+}
+
+pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, local_main: bool) -> Result<PathBuf> {
     use std::io::Write;
-    let made = settings(local, exe, socket, run)?;
+    let mut made = settings(local, exe, socket, run)?;
+    if local_main {
+        let tree = made.as_object_mut().context("launch settings must be an object")?
+            .entry("worktree").or_insert_with(|| serde_json::json!({}));
+        tree.as_object_mut().context("worktree settings must be an object")?.insert("baseRef".into(),Value::String("head".into()));
+    }
     let text = serde_json::to_string_pretty(&made).context("writing the run's settings as JSON")?;
     let dir = runs_dir.join(run.to_string());
     crate::native::db::private_dir(&dir)?;

@@ -7,6 +7,14 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+The native task runner can use committed local `main` for a project with
+unpublished work. Set `bothq.taskBase=local-main` in the registered
+repository's local Git configuration. The runner fast-forwards its own
+checkout, sets the launch worktree base to its current HEAD, and disables
+origin pushes in the native clone. Other projects continue to start from
+the remote default branch.
+
+
 **Quick research outside the planner.** A project Driver can start a short lookup through a native Claude research worker. You can keep speaking or typing while it checks the configured read-only MCP sources. The result returns to the same conversation with its source references. Only work you agree to track goes on the planner. Ending the conversation cancels its running lookup.
 
 

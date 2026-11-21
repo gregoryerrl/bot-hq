@@ -2910,6 +2910,20 @@ folder; its runs are in the Context Library's notes, not here.
     compares it once it has the task to itself, and does nothing for another
     run (`run_changed`). A request that names no run is for the run the task
     has then.
+- **Committed local main as a task base.** A project may set
+  `bothq.taskBase=local-main` in the registered user repository's local
+  Git config. At start the runner fetches only its committed refs/heads/main
+  from that checkout, verifies the fetched SHA and fast-forwards the clean
+  native main under the normal checkout guards. The run records the SHA.
+  Launch settings select Claude Code's `worktree.baseRef=head` so the task
+  branches there even when origin/main is older. The native checkout keeps
+  its fetch origin but gets a disabled origin push URL and a local-only
+  publication instruction. This blocks ordinary origin pushes; native tools
+  run under the user's own harness permissions. The user's checkout is
+  never switched or pushed. A conflicting push override or a second remote
+  in the native checkout stops launch. An unset task base uses the existing
+  remote-default path. The disabled push URL remains until deliberately
+  reconfigured; changing a base preference never silently enables pushes.
 - **Launch settings and the turn-end hook.** A task is started with a settings
   file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
   their checkout, whole, plus one `Stop` hook after any of their own. Nothing

@@ -1354,3 +1354,50 @@ async fn live_offboard_research() -> Result<()> {
     live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
     outcome
 }
+
+/// Confirm Claude Code's own -w worktree starts at the runner's local-only
+/// base even when the remote's advertised default branch is older.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: creates a private local commit and starts one throwaway native task"]
+async fn live_local_main_base() -> Result<()> {
+    let Some((dir,step))=live_dir() else {return Ok(())};
+    if step!="local-main" {return Ok(())}
+    let user=dir.join("user");
+    let remote=dir.join("remote.git").canonicalize()?;
+    let checkout=dir.join("local/native/checkouts").join(PROJECT);
+    for repo in [&user,&checkout] {
+        anyhow::ensure!(Path::new(&git(repo,&["remote","get-url","origin"])?).canonicalize()?==remote,"not the fixture remote");
+        anyhow::ensure!(git(repo,&["branch","--show-current"])?=="main" && git(repo,&["status","--porcelain","--untracked-files=no"])?.is_empty(),"tracked fixture files or branch changed");
+    }
+    let published=git(&remote,&["rev-parse","refs/heads/main"])?;
+    let marker=format!("local-{}",uuid::Uuid::new_v4().simple());
+    fs::write(user.join(&marker),&marker)?;
+    git(&user,&["add","--",&marker])?;
+    git(&user,&["commit","-qm","Add local-only fixture marker"])?;
+    let local=git(&user,&["rev-parse","refs/heads/main"])?;
+    git(&user,&["config","--local","bothq.taskBase","local-main"])?;
+    let live=Live::up(&dir).await?;
+    let db=live.db().await?;
+    let mut seen=Seen::default();
+    let result=async {
+        let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+        let task=area.create(PROJECT,"Check local main",None,"Reply with READY only. Leave the files and Git refs alone.",Actor::User).await?.task;
+        seen.task=Some(task);
+        area.mark(task,"agreed",Actor::User).await?;
+        let started=area.start(task,Actor::User).await?;
+        seen.run=started.report.run;
+        anyhow::ensure!(started.report.state==State::Succeeded,"{}",said(&started.report));
+        let run=seen.run.context("run missing")?;
+        let (base, path):(String,String)=sqlx::query_as("SELECT base_commit,own_worktree FROM runs WHERE id=?").bind(run).fetch_one(&db).await?;
+        let actual=git(Path::new(&path),&["rev-parse","HEAD"])?;
+        live.say(format!("published {published}, local main {local}, recorded {base}, actual task HEAD {actual}"));
+        anyhow::ensure!(actual==local && base==local && fs::read_to_string(Path::new(&path).join(&marker))?==marker,"unexpected native worktree base");
+        anyhow::ensure!(git(Path::new(&path),&["remote","get-url","--push","origin"])?=="/dev/null","task publication route enabled");
+        anyhow::ensure!(git(&remote,&["rev-parse","refs/heads/main"])?==published,"fixture remote moved");
+        anyhow::Ok(())
+    }.await;
+    way_out(&live,&db,&mut seen).await;
+    db.close().await;
+    live.say(format!("shutdown: {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
+    result
+}

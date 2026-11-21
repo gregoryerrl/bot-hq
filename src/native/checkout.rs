@@ -334,6 +334,47 @@ impl Checkouts {
         Ok(managed)
     }
 
+    /// The default follows the project's published branch. A project can opt
+    /// into committed local main in its own Git config; its native clone then
+    /// imports objects locally and disables pushes to origin before launch.
+    pub async fn task_base(&self, user: &Path, checkout: &Path) -> Result<(Base, bool)> {
+        match self.run(user, ["config","--local","--get-all","bothq.taskBase"], LOCAL).await? {
+            (Some(1), _, _) => return Ok((self.refresh(checkout, None).await?, false)),
+            (Some(0), value, _) if value == "local-main" => {}
+            (Some(0), _, _) => bail!("unsupported bothq.taskBase in the registered project's local Git config"),
+            (_, _, reason) => bail!("could not read the project's task base: {reason}"),
+        }
+
+        let _owner = self.own(checkout).await;
+        self.refuse_managed_hooks(checkout).await?;
+        ensure!(self.git(checkout, ["remote"], LOCAL).await? == "origin",
+            "local-main expects only origin in the native checkout; its remotes were left intact");
+        match self.run(checkout, ["config","--get-all","remote.origin.pushurl"], LOCAL).await? {
+            (Some(1), _, _) => {
+                self.git(checkout, ["config","--local","remote.origin.pushurl","/dev/null"], LOCAL).await?;
+            }
+            (Some(0), value, _) if value == "/dev/null" => {}
+            _ => bail!("local-main requires origin pushes disabled in the native checkout; its existing push configuration was preserved"),
+        }
+        ensure!(self.git(checkout, ["remote","get-url","--push","--all","origin"], LOCAL).await? == "/dev/null",
+            "origin's effective push URL must be disabled for a local-main task");
+
+        let source = user.canonicalize().context("locating the registered checkout")?;
+        let expected = self.git(&source, ["rev-parse", "--verify", "refs/heads/main^{commit}"], LOCAL).await
+            .context("reading committed main from the registered local repository")?;
+        self.git(checkout, [
+            OsStr::new("fetch"), OsStr::new("--quiet"), OsStr::new("--no-tags"), OsStr::new("--no-recurse-submodules"),
+            OsStr::new("--"), source.as_os_str(), OsStr::new("refs/heads/main"),
+        ], FETCH).await.context("fetching committed main from the registered local repository")?;
+        let commit = self.git(checkout, ["rev-parse","--verify","FETCH_HEAD^{commit}"], LOCAL).await?;
+        ensure!(commit == expected, "local main changed or the fetched commit differs; retry the start");
+        let before = self.git(checkout, ["rev-parse","--verify","HEAD"], LOCAL).await?;
+        let tree = self.settle(checkout, "main", &commit, &commit, &before).await?;
+        let head = self.git(checkout, ["rev-parse","--verify","HEAD"], LOCAL).await?;
+        ensure!(matches!(tree, Tree::Left { .. }) || head == commit, "native checkout did not settle at the selected local commit");
+        Ok((Base {branch:"main".into(),commit,head,tree},true))
+    }
+
     /// Fetch the remote and say where a task would branch from. The default
     /// branch is moved forward only as a fast-forward of a clean tree, and not
     /// at all when the caller gives a reason to `keep` the tree as it is: a
