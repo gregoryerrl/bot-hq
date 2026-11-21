@@ -957,6 +957,33 @@ async nativeTaskViewClose(task: number, view: number) : Promise<Result<boolean, 
 }
 },
 /**
+ * Open the project Driver for voice without inventing an opening message.
+ */
+async nativeDriverOpenVoice(project: string, conversation: string | null) : Promise<Result<string, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_open_voice", { project, conversation }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async nativeDriverConnectVoice(project: string, conversation: string, attempt: string, offer: string) : Promise<Result<string, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_connect_voice", { project, conversation, attempt, offer }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async nativeDriverStopVoice(project: string, conversation: string, attempt: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_driver_stop_voice", { project, conversation, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Send the project's Driver a message. It is saved first, as the user's,
  * and handed to Codex by the project's keeper; the answer says what is on
  * record of that so far.

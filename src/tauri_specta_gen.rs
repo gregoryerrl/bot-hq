@@ -115,6 +115,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         // A project's Driver: a message for it, what was said, where it
         // stands, Codex's own requests to the user, and the two words that
         // stop it.
+        native_driver::native_driver_open_voice,
+        native_driver::native_driver_connect_voice,
+        native_driver::native_driver_stop_voice,
         native_driver::native_driver_send,
         native_driver::native_driver_history,
         native_driver::native_driver_status,

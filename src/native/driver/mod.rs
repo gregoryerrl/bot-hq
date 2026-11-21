@@ -18,3 +18,5 @@ pub mod memory;
 pub mod prompts;
 pub mod requests;
 pub mod tools;
+
+mod voice;

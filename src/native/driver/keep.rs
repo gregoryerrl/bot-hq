@@ -613,6 +613,8 @@ async fn settle_carried(within: &mut sqlx::SqliteConnection, carries: &[(i64, i6
 
 /// A word for a keeper.
 enum Ask {
+    VoiceEndpoint { conversation: String, reply: oneshot::Sender<Result<super::voice::Endpoint, Refused>> },
+    OpenVoice { conversation: Option<String>, reply: oneshot::Sender<Result<String, Refused>> },
     Say { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
     /// A task's session has ended a turn. Taken only by a Driver at rest.
     TurnEnded { ended: TaskTurnEnd, reply: oneshot::Sender<Result<Through, Refused>> },
@@ -646,7 +648,7 @@ enum Write {
     /// messages: asked once, before anything else of this keeper.
     Leftovers,
     /// Save a finished message of the Driver's.
-    Heard { conversation: String, item: Option<String>, turn: Option<String>, phase: Option<String>, text: String },
+    Heard { conversation: String, channel: Channel, speaker: Speaker, item: Option<String>, turn: Option<String>, phase: Option<String>, text: String },
     /// The conversation is over: mark what of it was never handed over.
     Settle { conversation: String, why: String },
     /// One message was not handed over, and its conversation goes on: mark it.
@@ -754,6 +756,7 @@ struct Moment {
 /// A conversation that is there: from the moment the message that begins it
 /// is taken in until its host's end was seen.
 struct Conv {
+    voice: Arc<super::voice::Voice>,
     id: String,
     /// The host, once it is there and while no job has it.
     host: Option<Host>,
@@ -798,6 +801,7 @@ impl Conv {
         Self {
             id,
             host: None,
+            voice: Arc::new(super::voice::Voice::default()),
             has_host: false,
             client: None,
             own: None,
@@ -1263,6 +1267,21 @@ impl Keeper {
     /// Take a word.
     fn take(&mut self, ask: Ask) {
         match ask {
+            Ask::VoiceEndpoint { conversation, reply } => {
+                let endpoint = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none()).and_then(|conv|
+                    Some(super::voice::Endpoint { voice: conv.voice.clone(), client: conv.client.clone()?, thread: conv.thread_id()?, ended: conv.ended.clone() }));
+                let _ = reply.send(endpoint.ok_or_else(|| Refused("the project Driver is not ready for voice".into())));
+            }
+            Ask::OpenVoice { conversation, reply } => {
+                let result = self.bind(conversation.as_deref()).map(|(id, opened)| {
+                    if opened {
+                        // No opening text row exists. Include all prior project history.
+                        self.open(id.clone(), i64::MAX);
+                    }
+                    id
+                });
+                let _ = reply.send(result);
+            }
             // Whether it is taken is said where it is bound (`bind`), once what is on record under its id is known.
             Ask::Say { request, asked, text, reply } => {
                 self.looking += 1;
@@ -1852,8 +1871,20 @@ impl Keeper {
             // No thread's: the account's, the server's.
             (_, None) => return,
         }
+        conv.voice.heard(&note);
         let words = |pointer: &str| note.params.pointer(pointer).and_then(Value::as_str).map(str::to_string);
         match note.method.as_str() {
+            "thread/realtime/transcript/done" => {
+                let speaker = match note.params["role"].as_str() {
+                    Some("user") => Speaker::User,
+                    Some("assistant") => Speaker::Driver,
+                    _ => return,
+                };
+                let Some(text) = note.params["text"].as_str().filter(|text| !text.trim().is_empty()) else { return };
+                let Some(item) = conv.voice.next_part() else { return };
+                self.lane.push_back(Write::Heard { conversation: conv.id.clone(), channel: Channel::Voice, speaker,
+                    item: Some(item), turn: None, phase: None, text: clip_chars(text, MESSAGE_CHARS) });
+            }
             "turn/started" => {
                 if let Some(turn) = words("/turn/id") {
                     conv.turn_runs(&turn);
@@ -1897,7 +1928,7 @@ impl Keeper {
                         // Codex's own mark, when it is one of the three it has. No mark is no mark.
                         let phase = item.get("phase").and_then(Value::as_str).filter(|phase| ["commentary", "partial_answer", "final_answer"].contains(phase)).map(str::to_string);
                         let conversation = conv.id.clone();
-                        self.lane.push_back(Write::Heard { conversation, item: Some(id), turn, phase, text: clip_chars(text, usize::MAX) });
+                        self.lane.push_back(Write::Heard { conversation, channel: Channel::Chat, speaker: Speaker::Driver, item: Some(id), turn, phase, text: clip_chars(text, usize::MAX) });
                     }
                     Some("contextCompaction") if over => self.compacted(id),
                     _ => {
@@ -2150,22 +2181,23 @@ impl Keeper {
                 .context("putting right what an earlier run left of bot-hq's own messages");
                 Written::Leftovers(came)
             }),
-            Write::Heard { conversation, item, turn, phase, text } => Box::pin(async move {
+            Write::Heard { conversation, channel, speaker, item, turn, phase, text } => Box::pin(async move {
                 gate.pass().await;
                 // `OR IGNORE`: a message Codex reports a second time is the row that is there.
                 let came = sqlx::query(
-                    "INSERT OR IGNORE INTO driver_turns (project, channel, role, text, created_at, conversation, item_id, turn_id, phase)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO driver_turns (project, channel, role, text, created_at, conversation, item_id, turn_id, phase, delivery)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&project)
-                .bind(Channel::Chat.word())
-                .bind(Speaker::Driver.word())
+                .bind(channel.word())
+                .bind(speaker.word())
                 .bind(&text)
                 .bind(now())
                 .bind(&conversation)
                 .bind(&item)
                 .bind(&turn)
                 .bind(&phase)
+                .bind((speaker == Speaker::User).then_some("submitted"))
                 .execute(db.pool())
                 .await
                 .map(|_| ())
@@ -2549,6 +2581,23 @@ impl Drivers {
         asks.send(ask(reply)).map_err(|_| Refused(NOT_SET_UP.to_string()))?;
         // It was handed over, and no answer came: whether it was taken is not known.
         answer.await.map_err(|_| Refused::unknown("the Driver's keeper went away before it answered"))?
+    }
+
+    pub async fn connect_voice(&self, project: &str, conversation: String, attempt: String, offer: String) -> Result<String, Refused> {
+        let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation, reply }).await?;
+        let earlier = earlier_turns(&self.db, project, i64::MAX).await.map_err(|error| format!("{error:#}"));
+        let digest = self.world.digest(project, earlier, &now(), 1, None).await;
+        endpoint.connect(attempt, offer, digest).await.map_err(|e| Refused(e.to_string()))
+    }
+
+    pub async fn stop_voice(&self, project: &str, conversation: String, attempt: &str) -> Result<(), Refused> {
+        let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation, reply }).await?;
+        endpoint.stop(attempt).await.map_err(|e| Refused(e.to_string()))
+    }
+
+    /// Open the host for spoken input, or attach to the named conversation.
+    pub async fn open_voice(&self, project: &str, conversation: Option<String>) -> Result<String, Refused> {
+        self.ask(project, true, move |reply| Ask::OpenVoice { conversation, reply }).await
     }
 
     /// A message of the user's for `project`'s Driver.
@@ -4478,6 +4527,59 @@ mod tests {
     fn turn_end_of_a_task(held_for: Duration) -> (TaskTurnEnd, Offer) {
         let offer = Offer::until(Instant::now() + held_for);
         (TaskTurnEnd { count: 1, task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
+    }
+
+    #[tokio::test]
+    async fn opening_for_voice_starts_the_host_without_a_synthetic_user_message() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        let id = t.drivers.open_voice(PROJECT, None).await.unwrap();
+        codex.first_steps().await;
+        assert_eq!(t.drivers.open_voice(PROJECT, Some(id.clone())).await.unwrap(), id);
+        assert!(t.drivers.open_voice(PROJECT, Some("older".into())).await.is_err());
+        assert!(codex.hears_nothing().await);
+        assert_eq!(rows(&t.db).await, 0);
+        let said = t.drivers.say(PROJECT, "typed-after-opening", Some(&id), "What is on the agenda?").await.unwrap();
+        let params = codex.takes("first").await;
+        assert_eq!(params["threadId"], THREAD);
+        until_delivery(&t.db, said.turn, "submitted").await;
+    }
+
+    #[tokio::test]
+    async fn voice_uses_the_running_thread_and_persists_both_speakers() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let connect = t.drivers.connect_voice(PROJECT, first.conversation.clone(), "attempt".into(), "offer".into());
+        let negotiate = async {
+            let params = codex.answer("thread/realtime/start", json!({})).await;
+            assert_eq!(params["threadId"], THREAD);
+            assert_eq!(params["transport"]["sdp"], "offer");
+            assert_eq!(params["includeStartupContext"], false);
+            let opening = params["initialItems"].as_array().unwrap();
+            assert_eq!(opening.first().unwrap()["role"], "developer");
+            assert_eq!(opening.last().unwrap()["role"], "developer");
+            assert!(opening.iter().any(|item| item["role"] == "user" && item["text"].as_str().unwrap_or("").contains("Project record:")));
+            codex.notify("thread/realtime/sdp", json!({"threadId":"another", "sdp":"wrong"})).await;
+            codex.notify("thread/realtime/sdp", json!({"threadId":THREAD, "sdp":"answer"})).await;
+        };
+        let (result, ()) = tokio::join!(connect, negotiate);
+        assert_eq!(result.unwrap(), "answer");
+        for (role,text) in [("user","Let's choose amber"), ("assistant","Amber it is")] {
+            codex.notify("thread/realtime/transcript/done", json!({"threadId":THREAD, "role":role, "text":text})).await;
+        }
+        until_rows(&t.db, 3).await;
+        let saved: Vec<(String,String,Option<String>)> = sqlx::query_as("SELECT role,text,delivery FROM driver_turns WHERE channel='voice' ORDER BY id").fetch_all(t.db.pool()).await.unwrap();
+        assert_eq!(saved, vec![("user".into(),"Let's choose amber".into(),Some("submitted".into())),("driver".into(),"Amber it is".into(),None)]);
+        t.drivers.stop_voice(PROJECT, first.conversation.clone(), "old-attempt").await.unwrap();
+        assert!(codex.hears_nothing().await);
+        let stop = t.drivers.stop_voice(PROJECT, first.conversation, "attempt");
+        let finish = async {
+            let params = codex.answer("thread/realtime/stop",json!({})).await;
+            assert_eq!(params["threadId"], THREAD);
+            codex.notify("thread/realtime/closed",json!({"threadId":THREAD})).await;
+        };
+        let (result, ()) = tokio::join!(stop, finish);
+        result.unwrap();
     }
 
     /// A conversation at rest: begun, and its first turn over.

@@ -27,6 +27,7 @@ import { useDriverSend } from "../stores/driverSend";
 import type { Note, Outcome } from "../lib/nativeTasks";
 import { cn } from "../lib/cn";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { DriverVoice } from "./DriverVoice";
 import { Markdown } from "./Markdown";
 import { NoteLines, OutcomeStrip } from "./PlannerParts";
 import { RelativeTime } from "./RelativeTime";
@@ -373,6 +374,7 @@ export function DriverChat({ project, ready }: { project: string; ready: boolean
             )}
           </div>
         </div>
+        {enabled && now && typeof RTCPeerConnection !== "undefined" && <DriverVoice key={project} project={project} status={now} />}
         {now?.turn && (
           <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">
             A turn is running, since <RelativeTime iso={now.turn.since} fallback="a time that cannot be read" />

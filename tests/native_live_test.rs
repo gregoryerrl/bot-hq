@@ -1165,3 +1165,50 @@ async fn the_way_out_does_not_take_a_lost_start_result_for_no_session() {
     writes.close().await;
     let _ = live.handle.shut_down(Duration::from_secs(10)).await;
 }
+
+/// A synthetic audio peer writes its offer under a fresh fixture. Exercise
+/// the same Driver calls the installed panel uses, including the first
+/// conversation's memory, its project library tool and post-voice text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: requires an isolated fixture and a synthetic WebRTC peer"]
+async fn live_voice_briefing() -> Result<()> {
+    let Some((dir, step)) = live_dir() else { return Ok(()) };
+    if step != "voice" { return Ok(()) }
+    let offer = fs::read_to_string(dir.join("offer.sdp"))?;
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists() && !dir.join("library").exists(), "voice rehearsal requires a fresh fixture");
+    let live = Live::up(&dir).await?;
+    let area = live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT, &live.user_repo).await?;
+    let db = live.db().await?;
+    let marker = format!("maple-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    fs::write(dir.join("library/projects").join(PROJECT).join("schedule.md"), format!("# Schedule briefing\nThe provisional project color is violet. The review identifier is {marker}.\n"))?;
+    let drivers = live.handle.drivers()?;
+    let conversation = drivers.open_voice(PROJECT, None).await?;
+    let result = async {
+        live.until("voice-first host ready", Duration::from_secs(45), async || {
+            matches!(drivers.status(PROJECT).standing, DriverStanding::Running(_)).then_some(())
+        }).await.context("Driver did not open")?;
+        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "voice-rehearsal".into(), offer).await?;
+        fs::write(dir.join("answer.tmp"), answer)?;
+        fs::rename(dir.join("answer.tmp"), dir.join("answer.sdp"))?;
+        live.until("spoken correction and exact library result recorded", Duration::from_secs(180), async || {
+            let rows: Vec<(String,String,String)> = sqlx::query_as("SELECT channel,role,text FROM driver_turns WHERE project=? AND conversation=?").bind(PROJECT).bind(&conversation).fetch_all(&db).await.ok()?;
+            let heard = rows.iter().any(|(c,r,t)| c=="voice" && r=="user" && t.to_lowercase().contains("amber"));
+            let read = drivers.status(PROJECT).activity.iter().any(|a| a.title=="library_read" && a.over && a.detail.contains(&marker));
+            let answered = rows.iter().any(|(c,r,t)| c=="chat" && r=="driver" && t.contains(&marker));
+            (heard && read && answered && drivers.status(PROJECT).turn.is_none()).then_some(())
+        }).await.context("voice correction, library lookup or exact result missing")?;
+        drivers.stop_voice(PROJECT, conversation.clone(), "voice-rehearsal").await?;
+        let sent = drivers.say(PROJECT, "recall", Some(&conversation), "What project color did I settle on and what is the exact review identifier? Answer from our conversation in one sentence.").await?;
+        live.until("typed recall after voice", Duration::from_secs(100), async || {
+            let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM driver_turns WHERE id>? AND conversation=? AND role='driver' AND channel='chat' AND phase='final_answer'").bind(sent.turn).bind(&conversation).fetch_all(&db).await.ok()?;
+            texts.iter().any(|t| t.to_lowercase().contains("amber") && t.contains(&marker)).then_some(())
+        }).await.context("typed recall did not match both values")?;
+        anyhow::Ok(())
+    }.await;
+    let ended = drivers.end_conversation(PROJECT,&conversation).await;
+    drop(area);
+    db.close().await;
+    live.say(format!("conversation end {ended:?}, shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
+    result
+}

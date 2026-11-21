@@ -504,6 +504,25 @@ pub fn last_words(native: &NativeHandle, project: &str, conversation: &str) -> R
     Ok(native.drivers()?.last_words(project, conversation))
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn native_driver_connect_voice(native: tauri::State<'_, Arc<NativeHandle>>, project: String, conversation: String, attempt: String, offer: String) -> Result<String, AppError> {
+    native.drivers()?.connect_voice(&project, conversation, attempt, offer).await.map_err(refused)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn native_driver_stop_voice(native: tauri::State<'_, Arc<NativeHandle>>, project: String, conversation: String, attempt: String) -> Result<(), AppError> {
+    native.drivers()?.stop_voice(&project, conversation, &attempt).await.map_err(refused)
+}
+
+/// Open the project Driver for voice without inventing an opening message.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_driver_open_voice(native: tauri::State<'_, Arc<NativeHandle>>, project: String, conversation: Option<String>) -> Result<String, AppError> {
+    native.drivers()?.open_voice(&project, conversation).await.map_err(refused)
+}
+
 /// Send the project's Driver a message. It is saved first, as the user's,
 /// and handed to Codex by the project's keeper; the answer says what is on
 /// record of that so far.
