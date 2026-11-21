@@ -122,6 +122,56 @@ mod tests {
         assert!(sources(&fence(&changed)).is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_research_process_releases_its_blocked_mcp_source() {
+        use std::fs;
+        let room = tempfile::tempdir().unwrap();
+        let dir = room.path();
+        fs::write(dir.join("facade.py"), include_str!("research_mcp.py")).unwrap();
+        // Each process holds its own file lock. Reacquiring all three proves
+        // none retains the resource, without probing or signalling a reused PID.
+        let parent = r#"import fcntl,json,subprocess,sys,time
+lock=open('worker.lock','w');fcntl.flock(lock,fcntl.LOCK_EX)
+p=subprocess.Popen([sys.executable,'-I','facade.py','scope.json','registry.json'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{}}}\n');p.stdin.flush()
+p.stdout.readline()
+"#;
+        let source = r#"import fcntl,json,subprocess,sys
+lock=open('source.lock','w');fcntl.flock(lock,fcntl.LOCK_EX)
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r:continue
+ if r['method']=='initialize':v={}
+ elif r['method']=='tools/list':v={'tools':[{'name':'read','annotations':{'readOnlyHint':True}}]}
+ else:
+  subprocess.run([sys.executable,'-c',"import fcntl,time; f=open('nested.lock','w');fcntl.flock(f,fcntl.LOCK_EX);open('ready','w').close();time.sleep(30)"])
+  v={}
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#;
+        fs::write(dir.join("worker.py"),parent).unwrap();
+        fs::write(dir.join("source.py"),source).unwrap();
+        fs::write(dir.join("scope.json"), r#"{"lookup":{"server":"fixture","tool":"read","parameters":{},"fixed":{}}}"#).unwrap();
+        fs::write(dir.join("registry.json"), r#"{"mcpServers":{"fixture":{"command":"python3","args":["-I","source.py"]}}}"#).unwrap();
+        let mut cmd = crate::process::tokio_command("python3");
+        cmd.args(["-I","worker.py"]).current_dir(dir);
+        let worker = tokio::spawn(run_bounded(cmd, 8192, Duration::from_secs(20)));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !dir.join("ready").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("nested source never reached its wait");
+        let released = || ["worker.lock","source.lock","nested.lock"].iter().all(|name| {
+            use std::os::fd::AsRawFd;
+            let file=fs::File::open(dir.join(name)).unwrap();
+            unsafe { libc::flock(file.as_raw_fd(),libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        });
+        assert!(!released());
+        worker.abort();
+        assert!(matches!(worker.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(3),async {
+            while !released() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("cancelled research left a fixture process holding its lock");
+    }
+
     /// Exercise the production native worker with an isolated MCP server.
     /// The marker is known only to the source, never to the research prompt.
     #[tokio::test]
