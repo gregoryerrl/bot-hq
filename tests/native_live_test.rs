@@ -1173,7 +1173,7 @@ async fn the_way_out_does_not_take_a_lost_start_result_for_no_session() {
 #[ignore = "live: requires an isolated fixture and a synthetic WebRTC peer"]
 async fn live_voice_briefing() -> Result<()> {
     let Some((dir, step)) = live_dir() else { return Ok(()) };
-    if step != "voice" { return Ok(()) }
+    if step != "voice" && step != "voice-decisions" { return Ok(()) }
     let offer = fs::read_to_string(dir.join("offer.sdp"))?;
     anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists() && !dir.join("library").exists(), "voice rehearsal requires a fresh fixture");
     let live = Live::up(&dir).await?;
@@ -1188,7 +1188,10 @@ async fn live_voice_briefing() -> Result<()> {
         live.until("voice-first host ready", Duration::from_secs(45), async || {
             matches!(drivers.status(PROJECT).standing, DriverStanding::Running(_)).then_some(())
         }).await.context("Driver did not open")?;
-        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "voice-rehearsal".into(), offer).await?;
+        let captions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = captions.clone();
+        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "voice-rehearsal".into(), offer,
+            Some(Arc::new(move |rev, text| captured.lock().unwrap().push((rev, text))))).await?;
         fs::write(dir.join("answer.tmp"), answer)?;
         fs::rename(dir.join("answer.tmp"), dir.join("answer.sdp"))?;
         live.until("spoken correction and exact library result recorded", Duration::from_secs(180), async || {
@@ -1198,12 +1201,27 @@ async fn live_voice_briefing() -> Result<()> {
             let answered = rows.iter().any(|(c,r,t)| c=="chat" && r=="driver" && t.contains(&marker));
             (heard && read && answered && drivers.status(PROJECT).turn.is_none()).then_some(())
         }).await.context("voice correction, library lookup or exact result missing")?;
+        live.until("multiple caption revisions arrived", Duration::from_secs(20), async || {
+            let captions = captions.lock().unwrap();
+            (captions.len() >= 2 && captions.windows(2).all(|c| c[0].0 < c[1].0)).then_some(())
+        }).await.context("caption stream missing")?;
         drivers.stop_voice(PROJECT, conversation.clone(), "voice-rehearsal").await?;
         let sent = drivers.say(PROJECT, "recall", Some(&conversation), "What project color did I settle on and what is the exact review identifier? Answer from our conversation in one sentence.").await?;
         live.until("typed recall after voice", Duration::from_secs(100), async || {
             let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM driver_turns WHERE id>? AND conversation=? AND role='driver' AND channel='chat' AND phase='final_answer'").bind(sent.turn).bind(&conversation).fetch_all(&db).await.ok()?;
             texts.iter().any(|t| t.to_lowercase().contains("amber") && t.contains(&marker)).then_some(())
         }).await.context("typed recall did not match both values")?;
+        if step == "voice-decisions" {
+            let record = dir.join("library/projects").join(PROJECT).join("driver/decisions.md");
+            let first = live.until("settled spoken decision recorded",Duration::from_secs(60),async || {
+                fs::read_to_string(&record).ok().filter(|s| s.contains("amber") && s.contains("### Decision"))
+            }).await.context("spoken decision was not recorded")?;
+            let correction="Correction: the final project color is teal. Record this correction to my earlier amber decision.";
+            drivers.say(PROJECT,"correct-again",Some(&conversation),correction).await?;
+            live.until("later correction linked to preserved original",Duration::from_secs(120),async || {
+                fs::read_to_string(&record).ok().filter(|s| s.starts_with(&first) && s.contains(correction) && s.contains("Corrects decision"))
+            }).await.context("correction record missing")?;
+        }
         anyhow::Ok(())
     }.await;
     let ended = drivers.end_conversation(PROJECT,&conversation).await;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTauriEvent } from "../hooks/useTauriEvent";
 import { invoke } from "@tauri-apps/api/core";
 import { errorMessage } from "../hooks/useInvoke";
 import type { DriverStatusView } from "../lib/bindings";
@@ -7,6 +8,15 @@ import { closeLink, openLink, setMicEnabled, type MeetingLink } from "../lib/mee
 import { Button } from "./ui/Button";
 
 export function DriverVoice({ project, status }: { project: string; status: DriverStatusView }) {
+  const activeCaption = useRef<{attempt: string; conversation: string; revision: number} | null>(null);
+  const [caption, setCaption] = useState("");
+  useTauriEvent<{project:string; conversation:string; attempt:string; revision:number; text:string}>("native:driver-caption", entry => {
+    const active = activeCaption.current;
+    if (active && entry.project === project && entry.conversation === active.conversation && entry.attempt === active.attempt && entry.revision > active.revision) {
+      active.revision = entry.revision;
+      setCaption(entry.text);
+    }
+  }, [project]);
   const audio = useRef<HTMLAudioElement>(null);
   const live = useRef<MeetingLink | null>(null);
   const [mic, setMic] = useState(true);
@@ -55,6 +65,7 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
       if (requested) void invoke("native_driver_stop_voice", { project, conversation, attempt }).catch(() => {});
     };
     const clean = () => {
+      if (activeCaption.current?.attempt === attempt) { activeCaption.current = null; setCaption(""); }
       clearTimeout(disconnectTimer);
       if (live.current === link) live.current = null;
       if (link) {
@@ -94,6 +105,7 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
       link = opened;
       live.current = opened;
       setMicEnabled(opened, micOn.current);
+      activeCaption.current = { attempt, conversation, revision: 0 };
       requested = true;
       const sdp = await invoke<string>("native_driver_connect_voice", { project, conversation, attempt, offer: opened.offerSdp });
       if (cancelled) { stop(); return; }
@@ -134,6 +146,7 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
         <input type="range" min="0" max="1" step="0.05" value={volume} onChange={e => setVolume(Number(e.target.value))} />
       </label>
       <span role="status" className="text-xs text-muted">{state}</span>
+      {caption && <p aria-label="Driver captions" className="basis-full text-base leading-relaxed">{caption}</p>}
       {failed && <Button size="sm" onClick={() => setRetry(v => v + 1)}>Reconnect voice</Button>}
     </div>
   );

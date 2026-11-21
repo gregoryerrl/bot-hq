@@ -506,8 +506,15 @@ pub fn last_words(native: &NativeHandle, project: &str, conversation: &str) -> R
 
 #[tauri::command]
 #[specta::specta]
-pub async fn native_driver_connect_voice(native: tauri::State<'_, Arc<NativeHandle>>, project: String, conversation: String, attempt: String, offer: String) -> Result<String, AppError> {
-    native.drivers()?.connect_voice(&project, conversation, attempt, offer).await.map_err(refused)
+pub async fn native_driver_connect_voice(window: tauri::WebviewWindow, native: tauri::State<'_, Arc<NativeHandle>>, project: String, conversation: String, attempt: String, offer: String) -> Result<String, AppError> {
+    use tauri::Emitter;
+    let target = (project.clone(), conversation.clone(), attempt.clone());
+    let captions = Arc::new(move |revision: u64, text: String| {
+        let _ = window.emit_to(window.label(), "native:driver-caption", serde_json::json!({
+            "project":target.0, "conversation":target.1, "attempt":target.2, "revision":revision, "text":text
+        }));
+    });
+    native.drivers()?.connect_voice(&project, conversation, attempt, offer, Some(captions)).await.map_err(refused)
 }
 
 #[tauri::command]

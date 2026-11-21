@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use crate::agents::codex::client::{CodexClient, Notification, RequestFailure};
 
 const NEGOTIATION: Duration = Duration::from_secs(20);
+pub type CaptionSink = Arc<dyn Fn(u64, String) + Send + Sync>;
 type Answer = oneshot::Sender<Result<String, String>>;
 
 #[derive(Default)]
@@ -20,6 +21,11 @@ struct Connection {
     answer: Option<Answer>,
     parts: u64,
     stopping: bool,
+    caption: Option<CaptionSink>,
+    partial: String,
+    shown: String,
+    overflowed: bool,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -50,6 +56,45 @@ impl Voice {
         let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
         let Some(link) = current.as_mut() else { return };
         match note.method.as_str() {
+            "thread/realtime/transcript/delta" | "thread/realtime/transcript/done"
+                if link.caption.is_some()
+                    && !link.stopping
+                    && note.params["role"] == "assistant" =>
+            {
+                let text = if note.method.ends_with("/done") {
+                    link.partial.clear();
+                    link.overflowed = false;
+                    crate::meeting::external::clip_chars(
+                        note.params["text"].as_str().unwrap_or(""),
+                        1000,
+                    )
+                } else {
+                    let delta = note.params["delta"].as_str().unwrap_or("");
+                    if link.overflowed {
+                        return;
+                    }
+                    if link.partial.len().saturating_add(delta.len()) > 32768 {
+                        link.partial.clear();
+                        link.overflowed = true;
+                        String::new()
+                    } else {
+                        link.partial.push_str(delta);
+                        let safe = crate::meeting::caption::safe_caption(&link.partial);
+                        safe.chars()
+                            .rev()
+                            .take(1000)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect()
+                    }
+                };
+                if text != link.shown {
+                    link.revision += 1;
+                    link.shown = text.clone();
+                    (link.caption.as_ref().unwrap())(link.revision, text);
+                }
+            }
             "thread/realtime/sdp" => {
                 if let (Some(sdp), Some(answer)) = (note.params["sdp"].as_str(), link.answer.take())
                 {
@@ -93,7 +138,13 @@ fn initial_items(digest: Digest) -> Vec<Value> {
 }
 
 impl Endpoint {
-    pub async fn connect(&self, attempt: String, offer: String, digest: Digest) -> Result<String> {
+    pub async fn connect(
+        &self,
+        attempt: String,
+        offer: String,
+        digest: Digest,
+        caption: Option<CaptionSink>,
+    ) -> Result<String> {
         ensure!(
             !attempt.is_empty()
                 && attempt.len() <= 100
@@ -116,6 +167,11 @@ impl Endpoint {
                     answer: Some(tx),
                     parts: 0,
                     stopping: false,
+                    caption,
+                    partial: String::new(),
+                    shown: String::new(),
+                    overflowed: false,
+                    revision: 0,
                 });
             }
             let request = json!({"threadId": self.thread, "outputModality":"audio", "version":"v3", "model":"gpt-live-1-codex",

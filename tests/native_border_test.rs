@@ -36,6 +36,7 @@ const ALLOWED: &[&str] = &[
     "crate::meeting::github",
     "crate::meeting::web",
     "crate::meeting::external",
+    "crate::meeting::caption::safe_caption",
     "crate::meeting::history",
     "crate::meeting::patch",
     "crate::tauri_cmd::error",

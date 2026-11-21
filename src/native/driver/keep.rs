@@ -132,6 +132,7 @@ use crate::agents::codex::client::{CodexClient, NeverQueued, Notification, Reque
 use crate::meeting::external::clip_chars;
 use crate::meeting::web::{Fetcher, SearchFn, WebTools};
 use crate::native::db::{now, NativeDb};
+pub use super::voice::CaptionSink;
 use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, OwnThread, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
 use crate::native::driver::memory::{self, Channel, Digest, HandedOver, Speaker, Turn, TURNS};
 use crate::native::driver::prompts;
@@ -2599,11 +2600,11 @@ impl Drivers {
 
     }
 
-    pub async fn connect_voice(&self, project: &str, conversation: String, attempt: String, offer: String) -> Result<String, Refused> {
+    pub async fn connect_voice(&self, project: &str, conversation: String, attempt: String, offer: String, caption: Option<CaptionSink>) -> Result<String, Refused> {
         let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation, reply }).await?;
         let earlier = earlier_turns(&self.db, project, i64::MAX).await.map_err(|error| format!("{error:#}"));
         let digest = self.world.digest(project, earlier, &now(), 1, None).await;
-        endpoint.connect(attempt, offer, digest).await.map_err(|e| Refused(e.to_string()))
+        endpoint.connect(attempt, offer, digest, caption).await.map_err(|e| Refused(e.to_string()))
     }
 
     pub async fn stop_voice(&self, project: &str, conversation: String, attempt: &str) -> Result<(), Refused> {
@@ -4565,7 +4566,10 @@ mod tests {
     async fn voice_uses_the_running_thread_and_persists_both_speakers() {
         let t = world().await;
         let (mut codex, _seen, first) = at_rest(&t).await;
-        let connect = t.drivers.connect_voice(PROJECT, first.conversation.clone(), "attempt".into(), "offer".into());
+        let captions = Arc::new(Mutex::new(Vec::new()));
+        let output = captions.clone();
+        let sink: CaptionSink = Arc::new(move |rev, text| output.lock().unwrap().push((rev, text)));
+        let connect = t.drivers.connect_voice(PROJECT, first.conversation.clone(), "attempt".into(), "offer".into(), Some(sink));
         let negotiate = async {
             let params = codex.answer("thread/realtime/start", json!({})).await;
             assert_eq!(params["threadId"], THREAD);
@@ -4580,10 +4584,14 @@ mod tests {
         };
         let (result, ()) = tokio::join!(connect, negotiate);
         assert_eq!(result.unwrap(), "answer");
+        for (thread,role,delta) in [("another","assistant","wrong thread "), (THREAD,"user","wrong speaker "), (THREAD,"assistant","Exact value ")] {
+            codex.notify("thread/realtime/transcript/delta", json!({"threadId":thread,"role":role,"delta":delta})).await;
+        }
         for (role,text) in [("user","Let's choose amber"), ("assistant","Amber it is")] {
             codex.notify("thread/realtime/transcript/done", json!({"threadId":THREAD, "role":role, "text":text})).await;
         }
         until_rows(&t.db, 3).await;
+        assert_eq!(*captions.lock().unwrap(), vec![(1, "Exact value".into()),(2,"Amber it is".into())]);
         let saved: Vec<(String,String,Option<String>)> = sqlx::query_as("SELECT role,text,delivery FROM driver_turns WHERE channel='voice' ORDER BY id").fetch_all(t.db.pool()).await.unwrap();
         assert_eq!(saved, vec![("user".into(),"Let's choose amber".into(),Some("submitted".into())),("driver".into(),"Amber it is".into(),None)]);
         t.drivers.stop_voice(PROJECT, first.conversation.clone(), "old-attempt").await.unwrap();
