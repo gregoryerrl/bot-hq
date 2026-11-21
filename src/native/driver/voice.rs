@@ -13,6 +13,18 @@ use crate::agents::codex::client::{CodexClient, Notification, RequestFailure};
 
 const NEGOTIATION: Duration = Duration::from_secs(20);
 pub type CaptionSink = Arc<dyn Fn(u64, String) + Send + Sync>;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const STOP_RECOVERY: &str = "Codex did not confirm voice shutdown. Use End conversation and open the project again to start a fresh Driver conversation.";
+
+#[derive(Default, PartialEq)]
+enum StopState {
+    #[default]
+    Open,
+    Refused,
+    AwaitingClose,
+}
+
 type Answer = oneshot::Sender<Result<String, String>>;
 
 #[derive(Default)]
@@ -20,7 +32,8 @@ struct Connection {
     attempt: String,
     answer: Option<Answer>,
     parts: u64,
-    stopping: bool,
+    stop: StopState,
+    closed: Option<oneshot::Sender<()>>,
     caption: Option<CaptionSink>,
     partial: String,
     shown: String,
@@ -33,6 +46,7 @@ pub(super) struct Voice {
     // Serialize outgoing start and stop, including the start acknowledgement.
     commands: tokio::sync::Mutex<()>,
     current: Mutex<Option<Connection>>,
+    unknown_stop: AtomicBool,
 }
 
 pub(super) struct Endpoint {
@@ -58,7 +72,7 @@ impl Voice {
         match note.method.as_str() {
             "thread/realtime/transcript/delta" | "thread/realtime/transcript/done"
                 if link.caption.is_some()
-                    && !link.stopping
+                    && link.stop == StopState::Open
                     && note.params["role"] == "assistant" =>
             {
                 let text = if note.method.ends_with("/done") {
@@ -110,6 +124,9 @@ impl Voice {
                 if let Some(answer) = link.answer.take() {
                     let _ = answer.send(Err("Codex closed the realtime connection".into()));
                 }
+                if let Some(closed) = link.closed.take() {
+                    let _ = closed.send(());
+                }
                 *current = None;
             }
             _ => {}
@@ -155,18 +172,35 @@ impl Endpoint {
         let result = {
             let _serial = self.voice.commands.lock().await;
             ensure!(self.ended.get().is_none(), "conversation has ended");
+            ensure!(
+                !self.voice.unknown_stop.load(Ordering::SeqCst),
+                STOP_RECOVERY
+            );
+            let refused = self
+                .voice
+                .current
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .filter(|link| link.stop == StopState::Refused)
+                .map(|link| link.attempt.clone());
+            if let Some(previous) = refused {
+                self.stop_locked(&previous).await?;
+            }
+
             let (tx, rx) = oneshot::channel();
             {
                 let mut current = self.voice.current.lock().unwrap_or_else(|p| p.into_inner());
                 ensure!(
                     current.is_none(),
-                    "a voice connection is already active or closing"
+                    "Voice is already connected or awaiting closure. If it remains blocked, use End conversation and reopen the project."
                 );
                 *current = Some(Connection {
                     attempt: attempt.clone(),
                     answer: Some(tx),
                     parts: 0,
-                    stopping: false,
+                    stop: StopState::Open,
+                    closed: None,
                     caption,
                     partial: String::new(),
                     shown: String::new(),
@@ -212,26 +246,59 @@ impl Endpoint {
 
     pub async fn stop(&self, attempt: &str) -> Result<()> {
         let _serial = self.voice.commands.lock().await;
+        self.stop_locked(attempt).await
+    }
+
+    async fn stop_locked(&self, attempt: &str) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
         {
             let mut current = self.voice.current.lock().unwrap_or_else(|p| p.into_inner());
             let Some(link) = current.as_mut().filter(|link| link.attempt == attempt) else {
                 return Ok(());
             };
-            if link.stopping || self.ended.get().is_some() {
+            ensure!(
+                !self.voice.unknown_stop.load(Ordering::SeqCst),
+                STOP_RECOVERY
+            );
+            ensure!(link.stop != StopState::AwaitingClose, STOP_RECOVERY);
+            if self.ended.get().is_some() {
                 return Ok(());
             }
-            link.stopping = true;
+            link.stop = StopState::AwaitingClose;
+            link.closed = Some(tx);
             if let Some(reply) = link.answer.take() {
                 let _ = reply.send(Err("voice connection cancelled".into()));
             }
         }
-        timeout(
+        match timeout(
             NEGOTIATION,
             self.client
-                .request("thread/realtime/stop", json!({"threadId":self.thread})),
+                .request("thread/realtime/stop", json!({"threadId": self.thread})),
         )
-        .await?
-        .map_err(|_| anyhow!("Codex could not confirm voice stopped"))?;
-        Ok(())
+        .await
+        {
+            Ok(Ok(_)) => {
+                timeout(NEGOTIATION, rx)
+                    .await
+                    .map_err(|_| anyhow!(STOP_RECOVERY))?
+                    .map_err(|_| anyhow!(STOP_RECOVERY))?;
+                Ok(())
+            }
+            Ok(Err(RequestFailure::Rpc { error, .. }))
+                if [-32600, -32601, -32602].contains(&error.code) =>
+            {
+                let mut current = self.voice.current.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(link) = current.as_mut().filter(|link| link.attempt == attempt) {
+                    link.stop = StopState::Refused;
+                    link.closed = None;
+                    anyhow::bail!("Codex refused to stop voice. Reconnect voice to retry closure on this connection.");
+                }
+                Ok(())
+            }
+            _ => {
+                self.voice.unknown_stop.store(true, Ordering::SeqCst);
+                Err(anyhow!(STOP_RECOVERY))
+            }
+        }
     }
 }

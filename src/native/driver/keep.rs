@@ -615,6 +615,7 @@ async fn settle_carried(within: &mut sqlx::SqliteConnection, carries: &[(i64, i6
 
 /// A word for a keeper.
 enum Ask {
+    VoiceStopTrouble {conversation: String, why: String},
     Research { thread: String, worker: BoxFuture<'static, anyhow::Result<String>>, reply: oneshot::Sender<Result<String, Refused>> },
     VoiceEndpoint { conversation: String, reply: oneshot::Sender<Result<super::voice::Endpoint, Refused>> },
     OpenVoice { conversation: Option<String>, reply: oneshot::Sender<Result<String, Refused>> },
@@ -1299,6 +1300,11 @@ impl Keeper {
                     Ok(id)
                 };
                 let _=reply.send(result);
+            }
+            Ask::VoiceStopTrouble { conversation, why } => {
+                if self.conv.as_ref().is_some_and(|conv| conv.id == conversation && conv.over.is_none()) {
+                    self.note_trouble(why);
+                }
             }
             Ask::VoiceEndpoint { conversation, reply } => {
                 let endpoint = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none()).and_then(|conv|
@@ -2673,8 +2679,15 @@ impl Drivers {
     }
 
     pub async fn stop_voice(&self, project: &str, conversation: String, attempt: &str) -> Result<(), Refused> {
-        let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation, reply }).await?;
-        endpoint.stop(attempt).await.map_err(|e| Refused(e.to_string()))
+        let endpoint = self.ask(project, false, |reply| Ask::VoiceEndpoint { conversation: conversation.clone(), reply }).await?;
+        if let Err(failure) = endpoint.stop(attempt).await {
+            let why = failure.to_string();
+            if let Ok(asks) = self.asks_of(project, false) {
+                let _ = asks.send(Ask::VoiceStopTrouble { conversation, why: why.clone() });
+            }
+            return Err(Refused(why));
+        }
+        Ok(())
     }
 
     /// Open the host for spoken input, or attach to the named conversation.
@@ -4697,6 +4710,10 @@ mod tests {
         assert_eq!(saved, vec![("user".into(),"Let's choose amber".into(),Some("submitted".into())),("driver".into(),"Amber it is".into(),None)]);
         t.drivers.stop_voice(PROJECT, first.conversation.clone(), "old-attempt").await.unwrap();
         assert!(codex.hears_nothing().await);
+        let stop = t.drivers.stop_voice(PROJECT, first.conversation.clone(), "attempt");
+        let refused = codex.refuse("thread/realtime/stop",-32602,"invalid stop");
+        let (result, _) = tokio::join!(stop, refused);
+        assert!(result.unwrap_err().0.contains("retry"), "a refused stop needs a usable retry");
         let stop = t.drivers.stop_voice(PROJECT, first.conversation, "attempt");
         let finish = async {
             let params = codex.answer("thread/realtime/stop",json!({})).await;
@@ -4705,6 +4722,63 @@ mod tests {
         };
         let (result, ()) = tokio::join!(stop, finish);
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_voice_stop_requires_a_new_host_even_after_a_late_close() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let start = t.drivers.connect_voice(PROJECT, first.conversation.clone(), "first".into(), "offer".into(), None);
+        let accept = async {
+            codex.answer("thread/realtime/start",json!({})).await;
+            codex.notify("thread/realtime/sdp",json!({"threadId":THREAD,"sdp":"answer"})).await;
+        };
+        let (result,()) = tokio::join!(start,accept);
+        result.unwrap();
+        let stop = t.drivers.stop_voice(PROJECT,first.conversation.clone(),"first");
+        let unknown = codex.refuse("thread/realtime/stop",-32603,"internal error");
+        let (result,_) = tokio::join!(stop,unknown);
+        assert!(result.unwrap_err().0.contains("End conversation"));
+        codex.notify("thread/realtime/closed",json!({"threadId":THREAD})).await;
+        let retry = t.drivers.connect_voice(PROJECT,first.conversation.clone(),"replacement".into(),"offer".into(),None).await;
+        assert!(retry.unwrap_err().0.contains("End conversation"));
+        assert!(codex.hears_nothing().await);
+        until("recovery action visible to the returning panel", || t.drivers.status(PROJECT).trouble.is_some_and(|t|t.last.contains("End conversation"))).await;
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_voice_stop_stays_fenced_until_the_close_arrives() {
+        let t=world().await;
+        let (mut codex,_seen,first)=at_rest(&t).await;
+        let start=t.drivers.connect_voice(PROJECT,first.conversation.clone(),"first".into(),"offer".into(),None);
+        let accept=async {
+            codex.answer("thread/realtime/start",json!({})).await;
+            codex.notify("thread/realtime/sdp",json!({"threadId":THREAD,"sdp":"answer"})).await;
+        };
+        let (result,())=tokio::join!(start,accept);
+        result.unwrap();
+        let stop=t.drivers.stop_voice(PROJECT,first.conversation.clone(),"first");
+        let acknowledged=async {
+            codex.answer("thread/realtime/stop",json!({})).await;
+            tokio::task::yield_now().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(21)).await;
+        };
+        let (result,())=tokio::join!(stop,acknowledged);
+        tokio::time::resume();
+        assert!(result.unwrap_err().0.contains("End conversation"));
+        assert!(t.drivers.connect_voice(PROJECT,first.conversation.clone(),"second".into(),"offer".into(),None).await.is_err());
+        codex.notify("thread/realtime/closed",json!({"threadId":THREAD})).await;
+        // A same-stream notification provides a barrier for the close above.
+        codex.driver_says(THREAD,"barrier","after-close",None,"Closed.").await;
+        until_rows(&t.db,2).await;
+        let reconnect=t.drivers.connect_voice(PROJECT,first.conversation,"third".into(),"offer".into(),None);
+        let accept=async {
+            codex.answer("thread/realtime/start",json!({})).await;
+            codex.notify("thread/realtime/sdp",json!({"threadId":THREAD,"sdp":"fresh"})).await;
+        };
+        let (result,())=tokio::join!(reconnect,accept);
+        assert_eq!(result.unwrap(),"fresh");
     }
 
     /// A conversation at rest: begun, and its first turn over.
