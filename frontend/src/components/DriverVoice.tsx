@@ -142,11 +142,11 @@ export function DriverVoice({ project, status }: { project: string; status: Driv
       <audio ref={audio} autoPlay />
       <Button size="sm" aria-pressed={mic} onClick={() => setMic(!mic)}>{mic ? "Mic on" : "Mic off"}</Button>
       <Button size="sm" aria-pressed={muted} onClick={() => setMuted(!muted)}>{muted ? "Unmute Driver" : "Mute Driver"}</Button>
-      <label className="flex items-center gap-1 text-xs">Volume
+      <label className="flex items-center gap-1 font-code-sm text-code-sm">Volume
         <input type="range" min="0" max="1" step="0.05" value={volume} onChange={e => setVolume(Number(e.target.value))} />
       </label>
-      <span role="status" className="text-xs text-muted">{state}</span>
-      {caption && <p aria-label="Driver captions" className="basis-full text-base leading-relaxed">{caption}</p>}
+      <span role="status" className="font-code-sm text-code-sm text-muted">{state}</span>
+      {caption && <p aria-label="Driver captions" className="basis-full font-body-md text-body-md leading-relaxed">{caption}</p>}
       {failed && <Button size="sm" onClick={() => setRetry(v => v + 1)}>Reconnect voice</Button>}
     </div>
   );

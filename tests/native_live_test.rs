@@ -1230,3 +1230,50 @@ async fn live_voice_briefing() -> Result<()> {
     live.say(format!("conversation end {ended:?}, shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
     result
 }
+
+/// A dated project handoff supplied to a fresh isolated test folder.
+/// Rehearses a spoken briefing against known historical evidence. No live
+/// business status is inferred from the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: supplied historical briefing, isolated project and synthetic microphone"]
+async fn live_voice_handoff_rehearsal() -> Result<()> {
+    let Some((dir, step)) = live_dir() else { return Ok(()) };
+    if step != "briefing" { return Ok(()) }
+    let offer=fs::read_to_string(dir.join("offer.sdp"))?;
+    let brief=fs::read_to_string(dir.join("brief.md"))?;
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists() && !dir.join("user").exists(), "fresh fixture required");
+    let live=Live::up(&dir).await?;
+    let area=live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT,&live.user_repo).await?;
+    let path=dir.join("library/projects").join(PROJECT).join("handoff.md");
+    fs::write(&path,&brief)?;
+    live._bridge.cl_rescan(PROJECT).await?;
+    let db=live.db().await?;
+    let drivers=live.handle.drivers()?;
+    let conversation=drivers.open_voice(PROJECT,None).await?;
+    let outcome=async {
+        live.until("voice host ready",Duration::from_secs(45),async || matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("no host")?;
+        let sdp=drivers.connect_voice(PROJECT,conversation.clone(),"handoff-rehearsal".into(),offer,None).await?;
+        fs::write(dir.join("answer.tmp"),sdp)?;
+        fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
+        let (heard,answer)=live.until("spoken briefing read the handoff and returned a final answer",Duration::from_secs(180),async || {
+            let status=drivers.status(PROJECT);
+            if status.turn.is_some() || !status.activity.iter().any(|a| a.over && a.title=="library_read" && a.detail.contains("handoff.md")) {return None}
+            let rows:Vec<(String,String,String)> =sqlx::query_as("SELECT channel,role,text FROM driver_turns WHERE conversation=? AND (phase='final_answer' OR phase IS NULL) ORDER BY id").bind(&conversation).fetch_all(&db).await.ok()?;
+            let user=rows.iter().find(|(c,r,_)|c=="voice" && r=="user")?;
+            let answer=rows.iter().rev().find(|(c,r,_)|c=="chat" && r=="driver")?;
+            Some((user.2.clone(),answer.2.clone()))
+        }).await.context("missing source read or final answer")?;
+        fs::write(dir.join("briefing-answer.md"),format!("{heard}\n\n{answer}"))?;
+        anyhow::ensure!(fs::read_to_string(&path)?==brief,"source briefing changed");
+        let tasks:i64=sqlx::query_scalar("SELECT count(*) FROM tasks").fetch_one(&db).await?;
+        anyhow::ensure!(tasks==0,"rehearsal launched or created work");
+        drivers.stop_voice(PROJECT,conversation.clone(),"handoff-rehearsal").await?;
+        anyhow::Ok(())
+    }.await;
+    let _=drivers.end_conversation(PROJECT,&conversation).await;
+    drop(area);
+    db.close().await;
+    live.say(format!("area shutdown: {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
+    outcome
+}

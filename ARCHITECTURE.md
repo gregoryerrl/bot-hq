@@ -3182,8 +3182,23 @@ folder; its runs are in the Context Library's notes, not here.
     only on a click, and shown under no other conversation.
   - **The panel reads when it is told to** (`native:driver`), one reading at
     a time: a change that is said while a reading is under way is followed
-    by exactly one more. No text is shown while the Driver is still writing
-    it.
+    by exactly one more. Text turns appear when completed. Live voice captions
+    use a separate transient event tagged with the project, conversation,
+    connection attempt and revision.
+  - **Opening voice** starts the project host without an invented user
+    message. The keeper negotiates a WebRTC connection on the existing
+    thread. Project digest entries reach voice as bounded reference items.
+    The browser owns microphone capture and remote audio playback. Mic,
+    Mute Driver and Volume are independent; hiding the window or leaving
+    the project releases the local audio link.
+  - **Final speech** is redacted and saved under its speaker on the voice
+    channel. Captions use a bounded assistant-only delta buffer; only safe
+    prefixes are emitted. Typed chat stays available after voice ends.
+  - **Explicit decisions** use a guarded append to `driver/decisions.md`.
+    The tool checks the active thread and matches a complete submitted user
+    turn in that project's conversation. Its row ID and timestamp identify
+    the entry. A correction cites an existing earlier entry. The recorded
+    interpretation and the original words are displayed separately.
   - **A change to files is shown as Codex reported it.** The request to
     approve one carries no patch; the item Codex reports for the change
     does, and the keeper keeps it with the files' kinds and paths (made

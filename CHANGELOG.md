@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Spoken conversations with the project Driver.** Opening an enabled project connects its Driver to voice on the same thread as text chat. The microphone and spoken replies start enabled. Mic, Mute Driver and Volume control input and playback independently. The panel shows live captions and keeps finished speech in the conversation. A project tool’s text response preserves exact identifiers for reference.
+
+The Driver can save an explicit decision in the project's `driver/decisions.md`. An entry includes the source turn’s date, the user’s words and the Driver’s interpretation. Corrections link to an earlier entry and preserve it.
+
 **Project planner (native tasks), slice 1.** A **Projects** link in the top
 bar opens a planner per project, over Claude Code's own background sessions:
 bot-hq runs no agent of its own there. Enable a project and bot-hq keeps a
