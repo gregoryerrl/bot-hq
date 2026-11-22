@@ -387,8 +387,12 @@ fn tasks_entry(from: &Gathered) -> String {
         }
     };
     entry.insert("state".into(), json!(if board.tasks.is_empty() { "none: the project has no task yet" } else { "read" }));
+    // As the planner: archived tasks are counted, and left out of the list, but for one whose
+    // session is not over. Archiving stops nothing, so what that session does stays in sight.
+    let current: Vec<&TaskView> = board.tasks.iter().filter(|task| task.archived_at.is_none() || task.run.is_some()).collect();
+    let archived = board.tasks.iter().filter(|task| task.archived_at.is_some()).count();
     let mut by_status: BTreeMap<&str, usize> = BTreeMap::new();
-    for task in &board.tasks {
+    for task in current.iter().filter(|task| task.archived_at.is_none()) {
         *by_status.entry(task.status.as_str()).or_default() += 1;
     }
     entry.insert("tasks_by_status".into(), json!(by_status.into_iter().map(|(status, many)| (kept(status, 40), many)).collect::<BTreeMap<_, _>>()));
@@ -396,7 +400,10 @@ fn tasks_entry(from: &Gathered) -> String {
     if let Err(why) = &from.hidden {
         entry.insert("titles".into(), json!(format!("withheld: which task files are not for an agent's eyes could not be told ({})", kept(why, WHY_BYTES))));
     }
-    let mut tasks: Vec<&TaskView> = board.tasks.iter().collect();
+    if archived > 0 {
+        entry.insert("archived".into(), json!(format!("{archived} done task(s) archived, not listed here but for one whose session is not over (marked archived): tasks_list with archived true lists them all")));
+    }
+    let mut tasks: Vec<&TaskView> = current;
     tasks.sort_by_key(|task| told_before(task));
     let rows = tasks
         .into_iter()
@@ -405,6 +412,9 @@ fn tasks_entry(from: &Gathered) -> String {
             row.insert("task".into(), json!(task.id));
             row.insert("number".into(), json!(task.number));
             row.insert("status".into(), json!(kept(&task.status, 40)));
+            if task.archived_at.is_some() {
+                row.insert("archived".into(), json!(true));
+            }
             if task.trust_failure.is_some() && task.run.is_none() {
                 row.insert("start_blocker".into(),json!("needs checkout trust; user can choose Trust checkout then Retry task in the planner"));
             }
@@ -440,7 +450,7 @@ fn tasks_entry(from: &Gathered) -> String {
             Value::Object(row)
         })
         .collect();
-    filled(entry, "tasks", rows, "not_listed", "tasks_list shows every task, and task_read one of them")
+    filled(entry, "tasks", rows, "not_listed", "tasks_list shows the tasks (with archived true, the archived ones), and task_read one of them")
 }
 
 fn library_entry(from: &Gathered) -> String {
@@ -1088,6 +1098,8 @@ mod tests {
             undecided: 0,
             unsettled: Vec::new(),
             run: None,
+            archived_at: None,
+            archived_by: None,
         }
     }
 
@@ -1131,6 +1143,7 @@ mod tests {
                 max_running: 3,
                 tasks: tasks.len() as i64,
                 running,
+                archived: tasks.iter().filter(|task| task.archived_at.is_some()).count() as i64,
             },
             tasks,
         }
@@ -1175,6 +1188,34 @@ mod tests {
 
     fn by_key<'a>(digest: &'a Digest, key: &str) -> &'a Entry {
         digest.entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("no entry {key}"))
+    }
+
+    /// An archived task is counted in the digest's tasks and not listed, as
+    /// the planner leaves it out; the entry says where it is listed.
+    #[test]
+    fn an_archived_task_is_counted_and_not_listed_in_the_digest() {
+        let mut from = gathered();
+        if let Ok(Some(board)) = &mut from.board {
+            let done = board.tasks.iter_mut().find(|task| task.id == 3).unwrap();
+            done.archived_at = Some("2026-11-12T22:00:00.000Z".into());
+            done.archived_by = Some("user".into());
+        }
+        let digest = Digest::of(&from);
+        let tasks = read(by_key(&digest, "bot_hq_tasks"));
+        assert_eq!(tasks["tasks"].as_array().unwrap().iter().map(|row| row["task"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 1], "{tasks}");
+        assert_eq!(tasks["tasks_by_status"], json!({"idea": 1, "running": 1}));
+        assert!(tasks["archived"].as_str().is_some_and(|said| said.starts_with("1 done task(s) archived") && said.contains("archived true")), "{tasks}");
+        assert!(read(by_key(&Digest::of(&gathered()), "bot_hq_tasks")).get("archived").is_none());
+
+        // Archiving stops nothing: an archived task whose session is not over stays in sight,
+        // marked archived, with what its session asks; it is still not counted by status.
+        if let Ok(Some(board)) = &mut from.board {
+            board.tasks.iter_mut().find(|task| task.id == 3).unwrap().run = Some(run(8, "waiting", true));
+        }
+        let tasks = read(by_key(&Digest::of(&from), "bot_hq_tasks"));
+        let live = tasks["tasks"].as_array().unwrap().iter().find(|row| row["task"] == 3).expect("the archived task with a live session is listed");
+        assert_eq!((live["archived"].as_bool(), live["session"]["sight"].as_str(), live["session"]["asks"].as_bool()), (Some(true), Some("waiting"), Some(true)), "{tasks}");
+        assert_eq!(tasks["tasks_by_status"], json!({"idea": 1, "running": 1}));
     }
 
     /// The digest is its six entries under their fixed keys, in their

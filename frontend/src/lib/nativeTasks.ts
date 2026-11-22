@@ -14,6 +14,7 @@
 //   true when it was read. Only what could not go through anyway is left out.
 
 import type {
+  ArchiveEventView,
   CreatedView,
   FollowUpView,
   LibraryPushView,
@@ -28,6 +29,7 @@ import type {
   RequestedView,
   RunView,
   SentAgainView,
+  ShelvedView,
   TaskStartedView,
   TaskView,
 } from "./bindings";
@@ -125,6 +127,72 @@ export function ideaNote(task: TaskView): string | null {
     return "This task is an idea while its session is not over. It is not started again from here: mark it agreed, done or dropped to put it right. That leaves the session as it is.";
   }
   return "Back to an idea is offered once its session is over: a task is replanned only when no session of it is going.";
+}
+
+// ---------------------------------------------------------------------------
+// The archive: done tasks put away. Organization only: an archived task's
+// session, terminal and worktree are as they were, and its session counts
+// against the project's limit as before (`src/native/archive.rs`).
+// ---------------------------------------------------------------------------
+
+/** Which of a project's tasks the planner shows: those not archived (its
+ *  default), or the archived ones. */
+export type Shelf = "current" | "archived";
+
+/** The planner's tasks on one shelf, in the order they came. */
+export function tasksOn(tasks: TaskView[], shelf: Shelf): TaskView[] {
+  return tasks.filter((task) => (task.archived_at != null) === (shelf === "archived"));
+}
+
+/** The shelf an address asks for: the archive only when it says so. */
+export function shelfOf(view: string | null): Shelf {
+  return view === "archived" ? "archived" : "current";
+}
+
+/** Whether a task is offered "Archive": a done task that is not archived.
+ *  The backend decides again when it is asked (a stale screen is refused). */
+export function canArchive(task: TaskView): boolean {
+  return task.status === "done" && task.archived_at == null;
+}
+
+/** Who did something to a task, in the planner's words. */
+function whoWord(by: string | null): string {
+  if (by === "user") return "you";
+  if (by === "driver") return "the Driver";
+  return by ?? "nobody on record";
+}
+
+/** Who archived the task, for its row and its page. */
+export function archivedBy(task: Pick<TaskView, "archived_by">): string {
+  return whoWord(task.archived_by);
+}
+
+const SHELVED: Record<string, { tone: Tone; headline: string }> = {
+  archived: { tone: "success", headline: "The task is archived" },
+  already_archived: { tone: "neutral", headline: "The task was archived already" },
+  restored: { tone: "success", headline: "The task is restored" },
+  not_archived: { tone: "neutral", headline: "The task is not archived" },
+  not_done: { tone: "error", headline: "The task was not archived" },
+  no_such_task: { tone: "error", headline: "There is no such task in this project" },
+};
+
+/** What an archiving or a restoring came to: its word, and its own words. */
+export function describeShelved(shelved: ShelvedView): Outcome {
+  const said = SHELVED[shelved.code] ?? { tone: "neutral" as Tone, headline: shelved.code };
+  return { tone: said.tone, headline: said.headline, code: shelved.code, lines: [shelved.text] };
+}
+
+const ARCHIVE_ACTION: Record<string, string> = {
+  archived: "Archived",
+  restored: "Restored",
+  reopened: "Taken out of the archive by a status",
+};
+
+/** One line of a task's archive history: what, by whom, and the status. */
+export function archiveEventWords(event: ArchiveEventView): string {
+  const what = ARCHIVE_ACTION[event.action] ?? event.action;
+  const status = event.status ? ` · ${statusWord(event.status).label.toLowerCase()}` : "";
+  return `${what} · by ${whoWord(event.by)}${status}`;
 }
 
 /** A mark's button. */
@@ -490,7 +558,8 @@ export function describeMarked(marked: MarkedView): Outcome {
     return { tone: "neutral", headline: `The task is ${what} already`, code: null, lines: ["Nothing was changed, and nothing was noted."] };
   }
   const log = logLines(marked.log);
-  return { tone: log.bad ? "warning" : "success", headline: `The task is ${what} now`, code: null, lines: log.lines };
+  const lines = marked.unarchived ? ["It is no longer archived: only a done task stays in the archive.", ...log.lines] : log.lines;
+  return { tone: log.bad ? "warning" : "success", headline: `The task is ${what} now`, code: null, lines };
 }
 
 export function describeCreated(created: CreatedView): Outcome {
@@ -648,7 +717,8 @@ export function pushWords(push: LibraryPushView | null): Note & { at: string | n
  *  not over: not processes, and not what is free of the project's limit. */
 export function projectCounts(project: NativeProjectView): string {
   const withSession = project.running === 0 ? "none" : String(project.running);
-  return `${plural(project.tasks, "task", "tasks")} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
+  const archived = project.archived > 0 ? ` (${project.archived} archived)` : "";
+  return `${plural(project.tasks, "task", "tasks")}${archived} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
 }
 
 /** How many of a project's tasks may run at a time: what the limit can be set

@@ -150,6 +150,9 @@ pub struct Marked {
     /// What became of the line for the task's log. `None` when the task had
     /// that status already: nothing was changed, and nothing written.
     pub logged: Option<Logged>,
+    /// The task was archived, and this change of its status took it out of
+    /// the archive, in the same statement (`archive.rs`).
+    pub unarchived: bool,
 }
 
 /// What a task is started with, or why it is not to be started now.
@@ -437,6 +440,10 @@ impl Tasks {
     /// A task that is an idea already, with a run that has not ended (from
     /// before this rule), is left as it is: it is put right by marking it
     /// agreed, done or dropped, which touches no run.
+    ///
+    /// **A task that leaves done leaves the archive.** An archived task that
+    /// is given any other status is no longer archived, in the same write
+    /// (`Marked::unarchived`); nothing of its runs is touched by that either.
     pub async fn set_status(&self, task: i64, status: &str, by: Actor) -> Result<Marked> {
         let what = match status {
             "idea" => "back to an idea",
@@ -446,9 +453,14 @@ impl Tasks {
         };
         let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
-        let had: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?").bind(task).fetch_one(self.db.pool()).await?;
+        // Read and written in the writer's place: what the task had, archive included, is what the
+        // write changes. The database takes an archived task out of the archive in the same statement
+        // when its status leaves done (`archive.rs`).
+        let mut writing = self.db.begin_writing().await?;
+        let (had, archived): (String, Option<String>) = sqlx::query_as("SELECT status, archived_at FROM tasks WHERE id = ?").bind(task).fetch_one(&mut *writing).await?;
         if had == status {
-            return Ok(Marked { status: had, logged: None });
+            writing.rollback().await?;
+            return Ok(Marked { status: had, logged: None, unarchived: false });
         }
         let at = now();
         // Back to an idea only while no run of the task is unended: tested where it is written, in one
@@ -461,9 +473,14 @@ impl Tasks {
         .bind(by.word())
         .bind(&at)
         .bind(task)
-        .execute(self.db.pool())
+        .execute(&mut *writing)
         .await?
         .rows_affected();
+        if written == 1 {
+            writing.commit().await?;
+        } else {
+            writing.rollback().await?;
+        }
         if written == 0 {
             let unended: Option<String> = sqlx::query_scalar("SELECT name_tag FROM runs WHERE task_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1").bind(task).fetch_optional(self.db.pool()).await?;
             let run = unended.map(|name| format!("its run {name}")).unwrap_or_else(|| "a run of it".to_string());
@@ -472,7 +489,7 @@ impl Tasks {
             );
         }
         let logged = self.log_held(&project, task, number, by, what).await;
-        Ok(Marked { status: status.to_string(), logged: Some(logged) })
+        Ok(Marked { status: status.to_string(), logged: Some(logged), unarchived: archived.is_some() && status != "done" })
     }
 
     /// Add a line to the task's log: who, and what.

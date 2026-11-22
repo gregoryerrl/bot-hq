@@ -31,6 +31,7 @@ use specta::Type;
 use tokio::sync::broadcast;
 
 use crate::core::AppState as CoreAppState;
+use crate::native::archive::ShelvedView;
 use crate::native::area::{Changed, Config, LimitRefused, Native, NativeHandle, Started, TaskPage};
 use crate::native::board::{Board, NativeProjectView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
@@ -102,6 +103,9 @@ pub struct MarkedView {
     pub status: String,
     /// `null` when the task had the status already: nothing was noted.
     pub log: Option<LogLineView>,
+    /// The task was archived, and this change of its status took it out of
+    /// the archive.
+    pub unarchived: bool,
 }
 
 /// What became of a start.
@@ -272,7 +276,7 @@ impl From<Created> for CreatedView {
 
 impl From<Marked> for MarkedView {
     fn from(marked: Marked) -> Self {
-        Self { status: marked.status, log: marked.logged.map(log_line) }
+        Self { status: marked.status, log: marked.logged.map(log_line), unarchived: marked.unarchived }
     }
 }
 
@@ -607,6 +611,28 @@ pub async fn native_task_set_status(native: tauri::State<'_, Arc<NativeHandle>>,
     Ok(area.mark(task, &status, Actor::User).await?.into())
 }
 
+/// Archive a done task of the project: organization only. The task is named
+/// with the project the window shows it under, and a task of another project
+/// is answered as one that is not there. A task that is not done is refused
+/// (`not_done`), and one that is archived already is left as it is
+/// (`already_archived`): in both, nothing was changed.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_task_archive(native: tauri::State<'_, Arc<NativeHandle>>, project: String, task: i64) -> Result<ShelvedView, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.archive(&project, task, Actor::User).await?)
+}
+
+/// Restore an archived task of the project: the same task, done, among the
+/// planner's tasks again. One that is not archived is left as it is
+/// (`not_archived`).
+#[tauri::command]
+#[specta::specta]
+pub async fn native_task_restore(native: tauri::State<'_, Arc<NativeHandle>>, project: String, task: i64) -> Result<ShelvedView, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.restore(&project, task, Actor::User).await?)
+}
+
 /// Start the task's session, from its file as it is now.
 #[tauri::command]
 #[specta::specta]
@@ -848,9 +874,9 @@ mod tests {
         assert_eq!(log_line(Logged::Written(missed.clone())), LogLineView { written: true, account: Some(missed), why_not: None, warning: Some(library::NOT_INDEXED_ADVICE.into()) });
         assert_eq!(log_line(Logged::NotWritten("the file has changed".into())), LogLineView { written: false, account: None, why_not: Some("the file has changed".into()), warning: None });
 
-        let marked = MarkedView::from(Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("no".into())) });
-        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}}));
-        assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None }).log, None);
+        let marked = MarkedView::from(Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("no".into())), unarchived: false });
+        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}, "unarchived": false}));
+        assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None, unarchived: false }).log, None);
 
         let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
         assert_eq!((started.report.code.as_str(), started.log.map(|log| log.written), started.left_over.as_deref()), ("started", Some(true), Some("a client has not ended")));
@@ -894,8 +920,8 @@ mod tests {
         let look = LookView::from(Synced { problems: vec![("tasks/notes.md".into(), "it has no front matter".into())], complete: false });
         assert_eq!(serde_json::to_value(&look).unwrap(), json!({"problems": [{"path": "tasks/notes.md", "why": "it has no front matter"}], "complete": false}));
 
-        let task = TaskView { trust_failure: None, id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None };
-        let detail = TaskDetail { project: "pilot".into(), task, runs: vec![], ops: vec![] };
+        let task = TaskView { trust_failure: None, archived_at: None, archived_by: None, id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None };
+        let detail = TaskDetail { project: "pilot".into(), task, runs: vec![], ops: vec![], archive: vec![] };
         let file = FileRead { path: "tasks/001-a.md".into(), source: Some("https://example.invalid/1".into()), brief: "Do it.".into(), decisions: String::new(), log: "- a line".into() };
         let page = TaskPageView::from(TaskPage { detail: detail.clone(), file: Some(file), file_problem: None });
         assert_eq!(serde_json::to_value(&page).unwrap()["file"], json!({"path": "tasks/001-a.md", "source": "https://example.invalid/1", "brief": "Do it.", "decisions": "", "log": "- a line"}));

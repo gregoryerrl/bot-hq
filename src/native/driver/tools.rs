@@ -8,7 +8,8 @@
 //!
 //! **The list is exact.** The library (`library_search`, `library_read`,
 //! `library_write`), the tasks (`tasks_list`, `task_read`, `task_report`,
-//! `task_write`, `task_mark`, `task_start`, `task_follow_up`), GitHub and
+//! `task_write`, `task_mark`, `task_archive`, `task_restore`, `task_start`,
+//! `task_follow_up`), GitHub and
 //! the web as the meeting reads them. There is no tool to stop a task, remove one, deliver
 //! a message now, hold a task or let it go, send a message again or drop
 //! it, or to open a task's terminal: those are the user's, and a call under
@@ -46,6 +47,17 @@
 //! for it; serialised JSON is never cut. What an answer quotes from files
 //! and sessions is reference data. Saying so is framing, not a guard.
 //!
+//! **The archive is the project's, and organization only.** `tasks_list`
+//! leaves archived tasks out unless it is asked for them (`archived`), as
+//! the planner does; `task_read` reads an archived task like any other, with
+//! the archive's history. `task_archive` archives a done task and
+//! `task_restore` brings one back, in the Driver's name and for this project
+//! alone (the area is told the project as well as the task, and answers a
+//! task of another as one that is not there). Asked twice, each changes
+//! nothing the second time and says so; a task that is not done is refused
+//! with nothing changed. Neither touches a session, a terminal, a worktree
+//! or a run.
+//!
 //! **A change says all that became of it.** What the library said of a
 //! write (saved, saved but not indexed), a status that holds though its log
 //! line could not be written, a message that is saved whatever became of
@@ -65,6 +77,7 @@ use serde_json::{json, Map, Value};
 use crate::meeting::external::clip_chars;
 use crate::meeting::github;
 use crate::meeting::web::WebTools;
+use crate::native::archive::ShelvedView;
 use crate::native::area::{Native, Started, TaskPage};
 use crate::native::board::{Board, MessageView, RunView, TaskView};
 use crate::native::driver::host::{ToolAnswer, ToolCall, Tools};
@@ -110,6 +123,36 @@ const QUESTION_BYTES: usize = 500;
 const OPTIONS: usize = 6;
 const OPTION_BYTES: usize = 160;
 
+/// How much of what a session last said, and of the text of each of its
+/// questions and options, a preview shows. `task_read` begins with
+/// [`PREVIEWS`]`[0]` and takes the next, shorter one only while the task's
+/// own file would otherwise get less than [`FILE_FLOOR`]. A shortened text
+/// ends in `…`, and the run says that it was shortened for room
+/// (`shortened_for_room`); how many questions and options there are is
+/// never shortened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Preview {
+    said: usize,
+    question: usize,
+    option: usize,
+}
+
+const PREVIEWS: [Preview; 3] = [
+    Preview { said: SAID_BYTES, question: QUESTION_BYTES, option: OPTION_BYTES },
+    Preview { said: SAID_BYTES / 3, question: QUESTION_BYTES / 2, option: OPTION_BYTES / 2 },
+    Preview { said: 200, question: 120, option: 40 },
+];
+
+/// The least a task's read keeps for the task's own file: its brief and its
+/// decisions together, in bytes of JSON (the decisions get a third of what
+/// is left, the brief the rest). Whatever the run, its messages and the
+/// archive's history hold, the session's preview is shortened and then the
+/// history's oldest shown lines are left out before the file gets less. The
+/// most of everything else stays below `ANSWER_BYTES - TASK_MARKS_BYTES -
+/// FILE_FLOOR` at the shortest preview with one history line. The worst
+/// case of every field is built and held in `tests/native_driver_tools_test.rs`; within today's bounds a shorter preview is always enough there, and the history's trim (`keep_room`) is held by this file's own test.
+const FILE_FLOOR: usize = 7 * 1024;
+
 /// The most bytes of a title, a path, a word of the area's, an account or a
 /// refusal.
 const TITLE_BYTES: usize = 300;
@@ -139,6 +182,13 @@ const MESSAGES_NOTE: &str = "Who sent a message (`from`) is what bot-hq recorded
 /// What follows a page of a run's report.
 const REPORT_NOTE: &str = "The report is a file in the run's own worktree. bot-hq keeps no copy: it goes when the run's session is removed. Write what should be kept into the library.";
 
+/// How many of the archive's history lines `task_read` shows: the newest.
+const ARCHIVE_EVENTS: usize = 6;
+
+/// How many archived tasks whose session is not over the default `tasks_list`
+/// names beside its list (each row is bounded: a title, words, a run's marks).
+const ARCHIVED_LIVE: usize = 6;
+
 /// What follows a run's preview.
 const PREVIEW: &str = "The run's last words and its question are previews as bot-hq last read them: not the session's whole record, no proof that the work is done, and no answer to the question.";
 
@@ -155,6 +205,11 @@ pub trait Area: Send + Sync + 'static {
     fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>>;
     fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: Revision<'a>) -> BoxFuture<'a, Result<Revised>>;
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>>;
+    /// Archive a done task of `project`; a task of another project is
+    /// answered as one that is not there.
+    fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>>;
+    /// Restore an archived task of `project`.
+    fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>>;
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>>;
     /// A message for the run the Driver was shown: never "whichever run
     /// the task has".
@@ -198,6 +253,14 @@ impl Area for Handle<Native> {
 
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>> {
         Box::pin(async move { self.admit()?.mark(task, status, Actor::Driver).await })
+    }
+
+    fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { self.admit()?.archive(project, task, Actor::Driver).await })
+    }
+
+    fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { self.admit()?.restore(project, task, Actor::Driver).await })
     }
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
@@ -248,6 +311,14 @@ impl Area for std::sync::Weak<Handle<Native>> {
 
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>> {
         Box::pin(async move { owner_of(self)?.mark(task, status).await })
+    }
+
+    fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { owner_of(self)?.archive(project, task).await })
+    }
+
+    fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { owner_of(self)?.restore(project, task).await })
     }
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
@@ -583,7 +654,7 @@ fn report(report: &Report) -> Map<String, Value> {
 /// Of a task whose file is not for an agent's eyes (`hidden`), only what
 /// bot-hq itself records of the run is shown: what the session said and
 /// asks, and the name of its branch, can quote the task.
-fn run_shown(run: &RunView, hidden: bool) -> Value {
+fn run_shown(run: &RunView, hidden: bool, preview: Preview) -> Value {
     let mut shown = Map::new();
     shown.insert("run".into(), json!(run.id));
     shown.insert("current".into(), json!(run.ended_at.is_none()));
@@ -598,13 +669,13 @@ fn run_shown(run: &RunView, hidden: bool) -> Value {
         put(&mut shown, "branch", run.branch.as_deref().map(|branch| json!(short(branch, TITLE_BYTES))));
         if let Some(said) = run.last_line.as_deref().filter(|said| !said.is_empty()) {
             // Kept safe where it was read; made safe once more here, whole, before it is cut.
-            let said = field_end(said, SAID_BYTES);
+            let said = field_end(said, preview.said);
             shown.insert("last_said".into(), json!(said.text));
             if said.cut {
                 shown.insert("last_said_is_the_end_only".into(), json!(true));
             }
         }
-        put(&mut shown, "asks", run.asking.as_deref().and_then(asks_shown));
+        put(&mut shown, "asks", run.asking.as_deref().and_then(|kept| asks_shown(kept, preview)));
     }
     for (name, count) in [("messages_waiting", run.waiting), ("messages_on_their_way", run.on_their_way), ("messages_never_seen_to_arrive", run.uncertain)] {
         if count > 0 {
@@ -707,7 +778,7 @@ fn messages_shown(messages: &[MessageView], hidden: bool) -> Map<String, Value> 
 /// What a session asks its user, from what is kept of it: when it was
 /// asked, and each question with its options, cut to size. More questions
 /// or options than are passed on are said to be there.
-fn asks_shown(kept: &str) -> Option<Value> {
+fn asks_shown(kept: &str, preview: Preview) -> Option<Value> {
     let kept: Value = serde_json::from_str(kept).ok()?;
     let all = kept["asked"].as_array()?;
     let mut left_out = all.len() > QUESTIONS;
@@ -717,8 +788,8 @@ fn asks_shown(kept: &str) -> Option<Value> {
         .map(|one| {
             let options: Vec<&str> = one["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             left_out |= options.len() > OPTIONS;
-            let options: Vec<Value> = options.into_iter().take(OPTIONS).map(|option| json!(short(option, OPTION_BYTES))).collect();
-            json!({"question": short(one["question"].as_str().unwrap_or_default(), QUESTION_BYTES), "options": options})
+            let options: Vec<Value> = options.into_iter().take(OPTIONS).map(|option| json!(short(option, preview.option))).collect();
+            json!({"question": short(one["question"].as_str().unwrap_or_default(), preview.question), "options": options})
         })
         .collect();
     let mut shown = json!({"at": kept["at"].as_str(), "asked": asked});
@@ -726,6 +797,49 @@ fn asks_shown(kept: &str) -> Option<Value> {
         shown["not_all"] = json!("There are more questions or options than are shown here.");
     }
     Some(shown)
+}
+
+/// What of a task's read is left for the task's own file: the answer's most,
+/// less what it holds now and the marks that follow the file.
+fn room_left(answer: &Map<String, Value>) -> usize {
+    ANSWER_BYTES.saturating_sub(Value::Object(answer.clone()).to_string().len() + TASK_MARKS_BYTES)
+}
+
+/// The archive's history as a task's read shows it: the lines in `history`
+/// (the newest last), and, when that is fewer than the `in_all` there are,
+/// how many there are and where all of them are shown.
+fn put_history(answer: &mut Map<String, Value>, history: &[Value], in_all: usize) {
+    if history.is_empty() {
+        return;
+    }
+    answer.insert("archive_history".into(), json!(history));
+    if in_all > history.len() {
+        answer.insert("archive_history_in_all".into(), json!(in_all));
+        answer.insert("archive_history_rest".into(), json!("Only the newest lines of the archive's history are shown here; the task's page in the planner shows all of it."));
+    }
+}
+
+/// Make room for the task's own file in a task's read, until at least
+/// `floor` is left ([`room_left`]): first the run's preview is taken one
+/// level shorter at a time (`block`, at each of [`PREVIEWS`] after the
+/// first; none when there is no run), then the history's oldest shown line
+/// is left out, one at a time, down to its newest one. It stops as soon as
+/// there is room, or when there is nothing left to shorten. Gives the
+/// preview level it left the run at.
+fn keep_room(answer: &mut Map<String, Value>, block: Option<&(dyn Fn(Preview) -> Value + Send + Sync + '_)>, history: &mut Vec<Value>, in_all: usize, floor: usize) -> usize {
+    let mut preview = 0;
+    while room_left(answer) < floor {
+        if let (Some(block), true) = (block, preview + 1 < PREVIEWS.len()) {
+            preview += 1;
+            answer.insert("run".into(), block(PREVIEWS[preview]));
+        } else if history.len() > 1 {
+            history.remove(0);
+            put_history(answer, history, in_all);
+        } else {
+            break;
+        }
+    }
+    preview
 }
 
 /// One task as a list shows it. Of a task whose file is not for an agent's
@@ -746,6 +860,9 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     put(&mut row, "status_at", task.status_at.clone().map(Value::String));
     if task.hold {
         row.insert("hold".into(), json!(true));
+    }
+    if let Some(at) = &task.archived_at {
+        row.insert("archived".into(), json!({"at": at, "by": task.archived_by.as_deref().map(|by| short(by, WORD_BYTES))}));
     }
     if task.trust_failure.is_some() && task.run.is_none() {
         row.insert("start_blocker".into(),json!("Claude needs checkout trust. The user can select Trust checkout on this task in the planner, then Retry task."));
@@ -821,7 +938,7 @@ type Told = Result<(bool, Value)>;
 /// The tools that change something. What one of them came to is told to
 /// the voice of the Driver (`ground.rs`), and a change's answer that does
 /// not fit still says what it came to ([`answer_of`]).
-pub(super) const CHANGES: [&str; 6] = ["library_write", "task_write", "task_mark", "task_start", "task_follow_up", "research_start"];
+pub(super) const CHANGES: [&str; 8] = ["library_write", "task_write", "task_mark", "task_archive", "task_restore", "task_start", "task_follow_up", "research_start"];
 
 /// A write's failure, in words that say what is known of it: one marked
 /// [`library::NotKnown`] (the write's task broke off: `library::made`) may
@@ -1102,19 +1219,41 @@ impl DriverTools {
 
     async fn tasks_list(&self, args: &Value) -> Told {
         let args = object(args)?;
-        only(&args, &["status", "after_number"])?;
+        only(&args, &["status", "after_number", "archived"])?;
         // Nought is "from the start", as no number is.
         let after = match args.get("after_number").and_then(Value::as_u64) {
             Some(0) => 0,
             _ => number_of(&args, "after_number", i64::MAX as u64)?.unwrap_or(0) as i64,
         };
         let status = text_of(&args, "status")?;
+        // As the planner: the tasks that are not archived, unless the archive is asked for.
+        let archived = match args.get("archived") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(archived)) => *archived,
+            Some(_) => bail!("`archived` is true or false"),
+        };
         let board = self.area.board(&self.project).await?.context("this project is not enabled for native tasks")?;
         let hidden = self.hidden().await?;
-        let mut rows = Vec::new();
+        // Archiving stops nothing: the default list names the archived tasks whose session is not
+        // over, with what bot-hq last saw of it, so that session stays in sight. They take their
+        // room first; the list fills what is left.
+        let mut live = Vec::new();
         let mut used = 0;
+        let live_in_all = if !archived && after == 0 { board.tasks.iter().filter(|task| task.archived_at.is_some() && task.run.is_some()).count() } else { 0 };
+        if live_in_all > 0 {
+            for task in board.tasks.iter().filter(|task| task.archived_at.is_some() && task.run.is_some()).take(ARCHIVED_LIVE) {
+                let row = row_shown(task, hidden.path(&task.file_path));
+                used += row.to_string().len() + 1;
+                live.push(row);
+            }
+        }
+        let mut rows = Vec::new();
         let mut more_after = None;
-        let wanted: Vec<&TaskView> = board.tasks.iter().filter(|task| task.number > after && status.is_none_or(|status| task.status == status)).collect();
+        let wanted: Vec<&TaskView> = board
+            .tasks
+            .iter()
+            .filter(|task| task.archived_at.is_some() == archived && task.number > after && status.is_none_or(|status| task.status == status))
+            .collect();
         for task in &wanted {
             let row = row_shown(task, hidden.path(&task.file_path));
             used += row.to_string().len() + 1;
@@ -1127,13 +1266,22 @@ impl DriverTools {
         let mut answer = Map::new();
         answer.insert("project".into(), json!(short(&self.project, TITLE_BYTES)));
         answer.insert("tasks_in_all".into(), json!(board.tasks.len()));
+        answer.insert("archived_in_all".into(), json!(board.project.archived));
+        if !live.is_empty() {
+            answer.insert("archived_with_a_session_not_over".into(), json!(live));
+            if live_in_all > live.len() {
+                answer.insert("archived_with_a_session_not_over_in_all".into(), json!(live_in_all));
+                answer.insert("archived_more".into(), json!("More archived tasks have a session that is not over: tasks_list with archived true lists them all."));
+            }
+        }
+        answer.insert("listed".into(), json!(if archived { "the archived tasks" } else { "the tasks that are not archived" }));
         answer.insert("running_now".into(), json!(board.project.running));
         answer.insert("may_run_at_once".into(), json!(board.project.max_running));
         answer.insert("tasks".into(), json!(rows));
         if let Some(number) = more_after {
             answer.insert("more".into(), json!(format!("There are more: ask again with after_number {number}.")));
         }
-        answer.insert("note".into(), json!(format!("A status is somebody's word about a task, never what its session is doing. {REFERENCE}")));
+        answer.insert("note".into(), json!(format!("A status is somebody's word about a task, never what its session is doing. An archived task is a done task put away; its session, terminal and worktree, if it has any, are as they were. {REFERENCE}")));
         Ok((true, Value::Object(answer)))
     }
 
@@ -1153,21 +1301,30 @@ impl DriverTools {
         if !hidden {
             answer.insert("file".into(), json!(short(&view.file_path, PATH_BYTES)));
         }
-        // The run that is not over, or else the newest that is.
+        // The archive's history, the newest few: who archived, restored or reopened it, and when. Of
+        // a longer one, how many lines there are in all, and where the whole of it is.
+        let events = &page.detail.archive;
+        let mut history: Vec<Value> = events
+            .iter()
+            .skip(events.len().saturating_sub(ARCHIVE_EVENTS))
+            .map(|event| json!({"action": short(&event.action, WORD_BYTES), "by": event.by.as_deref().map(|by| short(by, WORD_BYTES)), "status": event.status.as_deref().map(|status| short(status, WORD_BYTES)), "at": short(&event.at, WORD_BYTES)}))
+            .collect();
+        put_history(&mut answer, &history, events.len());
+        // The run that is not over, or else the newest that is: its preview at the first length, until
+        // the room the task's file needs asks for a shorter one (below).
         let run = view.run.as_ref().or_else(|| page.detail.runs.first().map(|run| &run.run));
+        let mut run_block: Option<Box<dyn Fn(Preview) -> Value + Send + Sync + '_>> = None;
         match run {
             Some(run) => {
-                let mut shown = match run_shown(run, hidden) {
-                    Value::Object(shown) => shown,
-                    _ => Map::new(),
-                };
                 // The messages that run's session was sent, from the same read as the run.
-                match page.detail.runs.iter().find(|one| one.run.id == run.id) {
-                    Some(one) => shown.extend(messages_shown(&one.messages, hidden)),
+                let messages = match page.detail.runs.iter().find(|one| one.run.id == run.id) {
+                    Some(one) => messages_shown(&one.messages, hidden),
                     None => {
-                        shown.insert("messages_not_read".into(), json!("This run's messages could not be read with the task. That is not to say there are none."));
+                        let mut none = Map::new();
+                        none.insert("messages_not_read".into(), json!("This run's messages could not be read with the task. That is not to say there are none."));
+                        none
                     }
-                }
+                };
                 // What there is of that run's report: asked only of a task that is for an agent's eyes.
                 let reported = if hidden {
                     json!({"state": "withheld"})
@@ -1179,8 +1336,21 @@ impl DriverTools {
                         Err(_) => json!({"state": "not_read"}),
                     }
                 };
-                shown.insert("report".into(), reported);
-                answer.insert("run".into(), Value::Object(shown));
+                let block = move |preview: Preview| {
+                    let mut shown = match run_shown(run, hidden, preview) {
+                        Value::Object(shown) => shown,
+                        _ => Map::new(),
+                    };
+                    shown.extend(messages.clone());
+                    shown.insert("report".into(), reported.clone());
+                    // Said only when this preview did cut a text that the first one shows longer.
+                    if preview != PREVIEWS[0] && run_shown(run, hidden, preview) != run_shown(run, hidden, PREVIEWS[0]) {
+                        shown.insert("shortened_for_room".into(), json!("What the session last said and the text of its questions and options are shown shorter than usual, to leave room for the task's own file. A text that ends in … was cut."));
+                    }
+                    Value::Object(shown)
+                };
+                answer.insert("run".into(), block(PREVIEWS[0]));
+                run_block = Some(Box::new(block));
                 if page.detail.runs.len() > 1 {
                     answer.insert("runs_in_all".into(), json!(page.detail.runs.len()));
                 }
@@ -1197,8 +1367,11 @@ impl DriverTools {
                 let log = field_end(&file.log, LOG_BYTES);
                 answer.insert("log_end".into(), json!(log.text));
                 // What is left of the answer is the file's: the decisions up to a third of it, the
-                // brief the rest. So the answer fits, whatever the task holds.
-                let room = ANSWER_BYTES.saturating_sub(Value::Object(answer.clone()).to_string().len() + TASK_MARKS_BYTES);
+                // brief the rest. So the answer fits, whatever the task holds. The file keeps at least
+                // FILE_FLOOR: the session's preview is shortened first, then the history's oldest
+                // shown lines are left out (the newest stays, with how many there are in all).
+                keep_room(&mut answer, run_block.as_deref(), &mut history, events.len(), FILE_FLOOR);
+                let room = room_left(&answer);
                 let decisions = field(&file.decisions, room / 3);
                 let brief = field(&file.brief, room - json_bytes(&decisions.text));
                 answer.insert("brief".into(), json!(brief.text));
@@ -1351,6 +1524,9 @@ impl DriverTools {
             }
             some => {
                 answer.insert("marked_by".into(), json!("driver"));
+                if marked.unarchived {
+                    answer.insert("unarchived".into(), json!("the task was archived; it is no longer, as it is no longer done"));
+                }
                 answer.insert("log_line".into(), logged(some));
                 if matches!(some, Some(Logged::NotWritten(_))) {
                     answer.insert("holds".into(), json!("The status holds all the same: the line in the task's file is a note of it."));
@@ -1358,6 +1534,26 @@ impl DriverTools {
             }
         }
         Ok((true, Value::Object(answer)))
+    }
+
+    /// `task_archive` and `task_restore`: one word for what it came to, as
+    /// the area said it. A refusal (not done, no such task here) is an answer
+    /// that did nothing, never an error: it says what the task is.
+    async fn task_shelve(&self, args: &Value, restore: bool) -> Told {
+        let args = object(args)?;
+        only(&args, &["task"])?;
+        let task = id_of(&args, "task")?;
+        self.mine(task).await?;
+        let shelved = if restore { self.area.restore(&self.project, task).await? } else { self.area.archive(&self.project, task).await? };
+        let mut answer = Map::new();
+        answer.insert("task".into(), json!(task));
+        answer.insert("outcome".into(), json!(short(&shelved.code, WORD_BYTES)));
+        answer.insert("changed".into(), json!(shelved.changed));
+        put(&mut answer, "status", shelved.status.as_deref().map(|status| json!(short(status, WORD_BYTES))));
+        put(&mut answer, "archived_at", shelved.archived_at.clone().map(Value::String));
+        put(&mut answer, "archived_by", shelved.archived_by.as_deref().map(|by| json!(short(by, WORD_BYTES))));
+        answer.insert("text".into(), json!(short(&shelved.text, ACCOUNT_BYTES)));
+        Ok((!shelved.refused(), Value::Object(answer)))
     }
 
     async fn task_start(&self, args: &Value) -> Told {
@@ -1459,6 +1655,8 @@ impl DriverTools {
             "task_report" => self.task_report(args).await,
             "task_write" => self.task_write(args).await,
             "task_mark" => self.task_mark(args).await,
+            "task_archive" => self.task_shelve(args, false).await,
+            "task_restore" => self.task_shelve(args, true).await,
             "task_start" => self.task_start(args).await,
             "task_follow_up" => self.task_follow_up(args).await,
             "github_issue" | "github_pr" | "github_list" | "github_text" => return (READER_BYTES, self.github(tool, args).await),
@@ -1488,7 +1686,7 @@ impl Tools for DriverTools {
 }
 
 /// The tools there are, and no other.
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 19] = [
     "research_start",
     "library_search",
     "library_read",
@@ -1498,6 +1696,8 @@ pub const NAMES: [&str; 17] = [
     "task_report",
     "task_write",
     "task_mark",
+    "task_archive",
+    "task_restore",
     "task_start",
     "task_follow_up",
     "github_issue",
@@ -1526,8 +1726,8 @@ pub fn specs() -> Value {
             json!({"path": text, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}}), &["path"]),
         tool("library_write", "Write a file of this project's library. mode append adds `content` to the end of the file (made if missing). mode create makes a file that is not there yet. mode replace puts `content` in place of the whole file, and needs the `receipt` of the library_read it was written from: it lands only if the file is still exactly what that read saw. The boundaries file, task files (see task_write), credential files and files the user hid are never written. driver/decisions.md records explicit user decisions in append mode: content is the decision, source must match the complete user turn, and corrects optionally names an earlier decision ID. Keep tentative ideas out. driver/summary.md is only added to: mode append, a note alone without a heading, and bot-hq puts its own date above the day's notes.",
             json!({"path": text, "mode": {"type": "string", "enum": ["append", "create", "replace"]}, "content": text, "receipt": text, "source": text, "corrects":{"type":"integer","minimum":1}}), &["path", "mode", "content"]),
-        tool("tasks_list", "This project's tasks: each with its `task` number for the other tools, its title, its status (idea, agreed, running, done or dropped: somebody's word, with who and when) and, when it has a session that is not over, what bot-hq last saw of it. `status` narrows it; `after_number` goes on after a list that did not fit.",
-            json!({"status": {"type": "string", "enum": ["idea", "agreed", "running", "done", "dropped"]}, "after_number": {"type": "integer", "minimum": 0}}), &[]),
+        tool("tasks_list", "This project's tasks: each with its `task` number for the other tools, its title, its status (idea, agreed, running, done or dropped: somebody's word, with who and when) and, when it has a session that is not over, what bot-hq last saw of it. Archived tasks are left out, as in the planner, but for one whose session is not over (named beside the list in `archived_with_a_session_not_over`, whatever `status` says, since archiving stops nothing): `archived` true lists them alone, each with when it was archived and by whom. `status` narrows it; `after_number` goes on after a list that did not fit.",
+            json!({"status": {"type": "string", "enum": ["idea", "agreed", "running", "done", "dropped"]}, "after_number": {"type": "integer", "minimum": 0}, "archived": {"type": "boolean"}}), &[]),
         tool("task_read", "One task: its status, its file (source, brief, decisions, the end of its log) and its run, with what the session last said, what it asks, the newest messages it was sent, each with who sent it as bot-hq recorded that (`from`: `user` or `driver`) and where it stands, and what there is of the run's report (`report`: its state, and its size and revision when there is one). Carries a `receipt` for task_write, and says which of brief and decisions it showed whole (`revisable`).",
             json!({"task": whole}), &["task"]),
         tool("task_report", "One run's report: the file REPORT.md in the root of that run's own worktree, in lines. `task` and `run` are the numbers task_read shows; an older run's report is read by naming that run. `state` says what there is: read, missing, unavailable (the run has no worktree of its own on record), not_a_file, oversized, unreadable or withheld. A report is read whole, one page after the other: for every page after the first, give the `revision` the first page carried; a report that was written again since is refused (`changed`), and is read again from line 1. bot-hq keeps no copy of a report.",
@@ -1536,6 +1736,10 @@ pub fn specs() -> Value {
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
         tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.) idea is refused, with nothing changed, while the task has a session that is not over, whatever that session is doing.",
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
+        tool("task_archive", "Archive a done task of this project: it is put away from the planner's tasks and listed under Archived (tasks_list with archived true). Organization only: its file, runs, session, terminal and worktree stay as they are. Only a done task is archived: any other is refused (`not_done`) with nothing changed. One that is archived already is left as it is (`already_archived`). A task that is marked anything but done later leaves the archive by itself.",
+            json!({"task": whole}), &["task"]),
+        tool("task_restore", "Restore an archived task of this project: the same task, still done, back among the planner's tasks. One that is not archived is left as it is (`not_archived`).",
+            json!({"task": whole}), &["task"]),
         tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started, and only while the project has room for one more.",
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
@@ -2055,23 +2259,89 @@ mod tests {
         }
     }
 
+    /// Room for a task's file is made in its order and no further: the
+    /// preview a level at a time, stopping at the first that is enough; then
+    /// the history's oldest shown line, one at a time, keeping the newest,
+    /// and saying how many there are and where the rest is; and never below
+    /// one line. Each line here costs the same, so how many go is exact.
+    #[test]
+    fn room_for_a_tasks_file_is_made_in_order_and_no_further() {
+        let line = |n: usize| json!({"line": format!("{n:02}{}", "a".repeat(98))});
+        let lines = |count: usize| (40 - count..40).map(line).collect::<Vec<_>>();
+        let start = |history: &[Value]| {
+            let mut answer = Map::new();
+            answer.insert("filler".into(), json!("f".repeat(9 * 1024)));
+            put_history(&mut answer, history, 40);
+            answer
+        };
+        let block = |preview: Preview| json!({"said": "s".repeat(preview.said), "q": "q".repeat(preview.question)});
+        let with_run = |answer: &mut Map<String, Value>| {
+            answer.insert("run".into(), block(PREVIEWS[0]));
+        };
+        let each = line(0).to_string().len() + 1;
+
+        // Room enough: nothing changes.
+        let mut history = lines(6);
+        let mut answer = start(&history);
+        with_run(&mut answer);
+        let before = answer.clone();
+        assert_eq!(keep_room(&mut answer, Some(&block), &mut history, 40, room_left(&before)), 0);
+        assert_eq!((answer, history.len()), (before.clone(), 6));
+
+        // One preview level is enough: it stops there, and the history is whole.
+        let mut level_1 = before.clone();
+        level_1.insert("run".into(), block(PREVIEWS[1]));
+        let mut history = lines(6);
+        let mut answer = before.clone();
+        assert_eq!(keep_room(&mut answer, Some(&block), &mut history, 40, room_left(&level_1)), 1);
+        assert_eq!((answer["run"].clone(), history.len()), (block(PREVIEWS[1]), 6));
+
+        // Past the last preview level, exactly as many of the oldest lines go as the room asks for.
+        let mut level_2 = before.clone();
+        level_2.insert("run".into(), block(PREVIEWS[2]));
+        let floor = room_left(&level_2) + 2 * each;
+        let mut history = lines(6);
+        let mut answer = before.clone();
+        assert_eq!(keep_room(&mut answer, Some(&block), &mut history, 40, floor), 2);
+        assert_eq!(room_left(&answer), floor);
+        let shown: Vec<&str> = answer["archive_history"].as_array().unwrap().iter().map(|one| &one["line"].as_str().unwrap()[..2]).collect();
+        assert_eq!(shown, ["36", "37", "38", "39"], "the newest are not the ones kept");
+        assert_eq!((answer["archive_history_in_all"].as_u64(), answer["archive_history_rest"].is_string()), (Some(40), true));
+
+        // However little room there is, the newest line stays, and it ends.
+        let mut history = lines(6);
+        let mut answer = before.clone();
+        assert_eq!(keep_room(&mut answer, Some(&block), &mut history, 40, usize::MAX), 2);
+        assert_eq!(answer["archive_history"], json!([line(39)]));
+        // With no run, only the history is shortened; and a history at its count says no count.
+        let mut history = lines(3);
+        let mut answer = start(&history);
+        assert!(answer.get("archive_history_in_all").is_some());
+        put_history(&mut answer, &history, 3);
+        let mut whole = Map::new();
+        put_history(&mut whole, &history, 3);
+        assert!(whole.get("archive_history_in_all").is_none() && whole.get("archive_history_rest").is_none());
+        assert_eq!(keep_room(&mut answer, None, &mut history, 3, usize::MAX), 0);
+        assert_eq!((answer["archive_history"].clone(), answer["archive_history_in_all"].as_u64()), (json!([line(39)]), Some(3)));
+    }
+
     /// What a session asks is passed on by its questions and options, cut
     /// to size, and more of them than are passed on are said to be there;
     /// what is no such record is not passed on.
     #[test]
     fn what_a_session_asks_is_passed_on_cut_to_size() {
         let kept = json!({"at": "2026-11-12T10:00:00.000Z", "asked": [{"question": "q".repeat(QUESTION_BYTES + 50), "options": ["yes", "o".repeat(OPTION_BYTES + 50)]}]}).to_string();
-        let shown = asks_shown(&kept).unwrap();
+        let shown = asks_shown(&kept, PREVIEWS[0]).unwrap();
         assert_eq!(shown["at"], "2026-11-12T10:00:00.000Z");
         assert_eq!(shown["asked"][0]["question"], format!("{}…", "q".repeat(QUESTION_BYTES)));
         assert_eq!(shown["asked"][0]["options"], json!(["yes", format!("{}…", "o".repeat(OPTION_BYTES))]));
         assert!(shown.get("not_all").is_none(), "{shown}");
         let many = json!({"at": null, "asked": (0..QUESTIONS + 2).map(|n| json!({"question": format!("question {n}"), "options": (0..OPTIONS + 3).map(|o| format!("option {o}")).collect::<Vec<_>>()})).collect::<Vec<_>>()}).to_string();
-        let shown = asks_shown(&many).unwrap();
+        let shown = asks_shown(&many, PREVIEWS[0]).unwrap();
         assert_eq!((shown["asked"].as_array().map(Vec::len), shown["asked"][0]["options"].as_array().map(Vec::len), shown["not_all"].is_string()), (Some(QUESTIONS), Some(OPTIONS), true), "{shown}");
         // Whatever it holds, it stays within what a task's read has room for.
         let widest = json!({"at": "2026-11-12T10:00:00.000Z", "asked": (0..9).map(|_| json!({"question": "\u{10348}".repeat(2_000), "options": (0..9).map(|_| "\u{10348}".repeat(2_000)).collect::<Vec<_>>()})).collect::<Vec<_>>()}).to_string();
-        assert!(asks_shown(&widest).unwrap().to_string().len() < 7 * 1024);
-        assert!(asks_shown("not json").is_none() && asks_shown("{}").is_none());
+        assert!(asks_shown(&widest, PREVIEWS[0]).unwrap().to_string().len() < 7 * 1024);
+        assert!(asks_shown("not json", PREVIEWS[0]).is_none() && asks_shown("{}", PREVIEWS[0]).is_none());
     }
 }

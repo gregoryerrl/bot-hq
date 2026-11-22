@@ -15,10 +15,74 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
-/// The schema a new file is made with (schema 2). Every statement is safe to
+/// What schema 3 makes beside the two columns of `tasks`: a new file and an
+/// upgraded one get the same text.
+///
+/// - `task_archive_events` is the archive's history, never rewritten: each
+///   archiving (`archived`) and each restoring (`restored`) with who asked
+///   (`user` or `driver`) and when, and each archive that a change of the
+///   task's status took away (`reopened`, with the status's own `status_by`,
+///   the status it was given and its time). Its id is never an earlier
+///   row's (`AUTOINCREMENT`).
+/// - **Archived implies done**, held by the database whatever writes the
+///   row: a task cannot be made or marked archived unless it is `done`
+///   (`archived_requires_done`), and a change of a task's status away from
+///   `done` takes its archive away in the same statement, with its line in
+///   the history. So a start, a mark of the user's or the Driver's, and an
+///   archiving that race are ordered by SQLite's one writer, and whichever
+///   comes second sees what the first left.
+macro_rules! archive_objects {
+    () => {
+        r#"
+CREATE TABLE IF NOT EXISTS task_archive_events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    action  TEXT NOT NULL CHECK (action IN ('archived','restored','reopened')),
+    actor   TEXT,
+    status  TEXT,
+    at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS task_archive_events_of_task ON task_archive_events (task_id, id);
+
+CREATE TRIGGER IF NOT EXISTS tasks_archived_requires_done_insert
+BEFORE INSERT ON tasks
+WHEN NEW.archived_at IS NOT NULL AND NEW.status <> 'done'
+BEGIN
+    SELECT RAISE(ABORT, 'archived_requires_done');
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_archived_requires_done
+BEFORE UPDATE OF archived_at ON tasks
+WHEN NEW.archived_at IS NOT NULL AND NEW.status <> 'done'
+BEGIN
+    SELECT RAISE(ABORT, 'archived_requires_done');
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_reopen_leaves_the_archive
+AFTER UPDATE OF status ON tasks
+WHEN NEW.status <> 'done' AND OLD.archived_at IS NOT NULL
+BEGIN
+    UPDATE tasks SET archived_at = NULL, archived_by = NULL WHERE id = NEW.id;
+    INSERT INTO task_archive_events (task_id, action, actor, status, at)
+    VALUES (NEW.id, 'reopened', NEW.status_by, NEW.status, COALESCE(NEW.status_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')));
+END;
+"#
+    };
+}
+
+/// The schema a new file is made with (schema 3). Every statement is safe to
 /// run again on a database that has it.
+///
+/// Schema 3 (2026-11-22) adds the archive of done tasks: on a task, when it
+/// was archived and by whom (`archived_at`, `archived_by`, last in `tasks`),
+/// the history of its archiving (`task_archive_events`), and the triggers
+/// that hold "archived implies done" in the database itself
+/// ([`archive_objects!`]). A file at schema 2 is brought to it by
+/// [`UPGRADE_2_TO_3`], and one at schema 1 by both steps, in one
+/// transaction.
 ///
 /// Schema 2 (2026-11-19) adds columns only, and a file at schema 1 is brought
 /// to it by [`UPGRADE_1_TO_2`] in one transaction. On a run: the worktree its
@@ -54,7 +118,7 @@ pub const SCHEMA_VERSION: i64 = 2;
 /// Stored task status is the user's (or the Driver's) word about a task:
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing
 /// right now is observed, kept on its run (`sight`), and never a status.
-const SCHEMA: &str = r#"
+const SCHEMA: &str = concat!(r#"
 CREATE TABLE IF NOT EXISTS projects_native (
     project       TEXT PRIMARY KEY,
     user_repo     TEXT NOT NULL,
@@ -78,6 +142,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     problem    TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    archived_at TEXT,
+    archived_by TEXT,
     UNIQUE (project, number)
 );
 
@@ -186,7 +252,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
     shown_at    TEXT,
     answered_at TEXT
 );
-"#;
+"#, archive_objects!());
 
 /// The step from schema 1 to schema 2: columns only, each added last in its
 /// table. Run in one transaction with the new stamp, so a file is at schema 1
@@ -199,6 +265,17 @@ ALTER TABLE runs ADD COLUMN told_turn_ends INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE runs ADD COLUMN told_unsure INTEGER;
 ALTER TABLE driver_turns ADD COLUMN carries TEXT;
 ";
+
+/// The step from schema 2 to schema 3: two columns added last in `tasks`,
+/// then [`archive_objects!`]. Run in one transaction with the new stamp. No
+/// task is archived by it: an archive is somebody's explicit word.
+const UPGRADE_2_TO_3: &str = concat!(
+    "
+ALTER TABLE tasks ADD COLUMN archived_at TEXT;
+ALTER TABLE tasks ADD COLUMN archived_by TEXT;
+",
+    archive_objects!()
+);
 
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
@@ -268,8 +345,8 @@ fn journal_beside(path: &Path) -> bool {
     })
 }
 
-/// A new file (0), this build's schema, and schema 1 (which this build brings
-/// to its own) pass; anything else was written by another build.
+/// A new file (0), this build's schema, and schemas 1 and 2 (which this build
+/// brings to its own) pass; anything else was written by another build.
 fn refuse_unless_supported(found: i64) -> Result<()> {
     if (0..=SCHEMA_VERSION).contains(&found) {
         return Ok(());
@@ -351,13 +428,16 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 gets schema 2's columns and the new stamp in one
-        // transaction: it stays at schema 1 as it was, or is at schema 2 whole.
-        if found == 1 {
-            let mut tx = pool.begin().await.context("starting the step to native schema 2")?;
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 2")?;
-            tx.commit().await.context("saving the step to native schema 2")?;
+        // A file at schema 1 or 2 takes every step up to this schema and the new stamp in one
+        // transaction: it stays at the schema it had, as it was, or is at this schema whole.
+        if found == 1 || found == 2 {
+            let mut tx = pool.begin().await.context("starting the step to native schema 3")?;
+            if found == 1 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_2_TO_3)).await.context("adding native schema 3's archive")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 3")?;
+            tx.commit().await.context("saving the step to native schema 3")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -373,12 +453,13 @@ impl NativeDb {
         // columns: it is refused instead, and nothing of this transaction is kept.
         let there: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure'))
-                  + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')",
+                  + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')
+                  + (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('archived_at', 'archived_by'))",
         )
         .fetch_one(&mut *tx)
         .await
         .context("looking at the native schema's columns")?;
-        if there != 6 {
+        if there != 8 {
             drop(tx);
             pool.close().await;
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
@@ -711,20 +792,20 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let dir = tempfile::tempdir().unwrap();
         let path = NativeDb::file_under(dir.path());
         let db = NativeDb::open(&path).await.unwrap();
-        sqlx::query("PRAGMA user_version = 3").execute(db.pool()).await.unwrap();
+        sqlx::query("PRAGMA user_version = 4").execute(db.pool()).await.unwrap();
         db.close().await;
 
         let refused = NativeDb::open(&path).await.err().expect("a newer schema must be refused");
         let text = format!("{refused:#}");
-        assert!(text.contains("schema 3") && text.contains("schema 2"), "unclear refusal: {text}");
+        assert!(text.contains("schema 4") && text.contains("schema 3"), "unclear refusal: {text}");
 
-        // Left as found: still stamped 3, nothing rewritten.
+        // Left as found: still stamped 4, nothing rewritten.
         let raw = SqlitePoolOptions::new()
             .connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&raw).await.unwrap();
-        assert_eq!(stamp, 3);
+        assert_eq!(stamp, 4);
         raw.close().await;
     }
 
@@ -757,14 +838,14 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         for (mode, format) in [(SqliteJournalMode::Delete, 1u8), (SqliteJournalMode::Wal, 2u8)] {
             let dir = tempfile::tempdir().unwrap();
             let path = NativeDb::file_under(dir.path());
-            foreign_file(&path, mode, 3).await;
+            foreign_file(&path, mode, 4).await;
             let before = std::fs::read(&path).unwrap();
             assert_eq!(&before[18..20], &[format, format], "{mode:?}: the fixture is not in that journal mode");
             let beside = names_in(path.parent().unwrap());
             assert_eq!(beside, ["native.db"], "{mode:?}: the fixture was not closed cleanly");
 
-            let refused = NativeDb::open(&path).await.err().expect("a file stamped 3 must be refused");
-            assert!(format!("{refused:#}").contains("schema 3"), "{mode:?}: {refused:#}");
+            let refused = NativeDb::open(&path).await.err().expect("a file stamped 4 must be refused");
+            assert!(format!("{refused:#}").contains("schema 4"), "{mode:?}: {refused:#}");
 
             assert!(std::fs::read(&path).unwrap() == before, "{mode:?}: the refused file's bytes changed");
             assert_eq!(names_in(path.parent().unwrap()), beside, "{mode:?}: files appeared beside the refused file");
@@ -787,7 +868,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             .unwrap();
         sqlx::query("CREATE TABLE theirs (x INTEGER)").execute(&theirs).await.unwrap();
         sqlx::query("INSERT INTO theirs VALUES (1)").execute(&theirs).await.unwrap();
-        sqlx::query("PRAGMA user_version = 3").execute(&theirs).await.unwrap();
+        sqlx::query("PRAGMA user_version = 4").execute(&theirs).await.unwrap();
 
         let log = path.with_file_name("native.db-wal");
         let file_before = std::fs::read(&path).unwrap();
@@ -797,15 +878,15 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         // a reader that honours the log sees 2.
         assert_eq!(&file_before[60..64], &[0, 0, 0, 0]);
 
-        let refused = NativeDb::open(&path).await.err().expect("a file stamped 3 in its log must be refused");
-        assert!(format!("{refused:#}").contains("schema 3"), "{refused:#}");
+        let refused = NativeDb::open(&path).await.err().expect("a file stamped 4 in its log must be refused");
+        assert!(format!("{refused:#}").contains("schema 4"), "{refused:#}");
         assert!(std::fs::read(&path).unwrap() == file_before, "the refused file was written");
         assert!(std::fs::read(&log).unwrap() == log_before, "the refused file's log was written");
 
         // Its owner still finds what it wrote.
         let row: i64 = sqlx::query_scalar("SELECT x FROM theirs").fetch_one(&theirs).await.unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&theirs).await.unwrap();
-        assert_eq!((row, stamp), (1, 3));
+        assert_eq!((row, stamp), (1, 4));
         theirs.close().await;
     }
 
@@ -1147,7 +1228,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
 
         let db = NativeDb::open(&path).await.expect("a schema 1 file was not opened");
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(db.pool()).await.unwrap();
-        assert_eq!(stamp, 2);
+        assert_eq!(stamp, SCHEMA_VERSION);
         // Every row is there under the id it had.
         let ids: (i64, i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT id FROM tasks), (SELECT id FROM runs), (SELECT id FROM ops), (SELECT id FROM follow_ups), (SELECT id FROM driver_turns)").fetch_one(db.pool()).await.unwrap();
         assert_eq!(ids, (7, 11, 5, 9, 21));
@@ -1177,7 +1258,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let now: (i64, i64, Option<String>) = sqlx::query_as("SELECT turn_ends, told_turn_ends, own_worktree FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(now, (4, 3, Some("/n/pilot/.claude/worktrees/bhq-pilot-t3-r1-ab12".to_string())));
         db.close().await;
-        assert_eq!(raw(&path, "runs").await.0, 2);
+        assert_eq!(raw(&path, "runs").await.0, SCHEMA_VERSION);
     }
 
     #[tokio::test]
@@ -1241,11 +1322,162 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let (new, old) = (NativeDb::file_under(&dir.path().join("new")), NativeDb::file_under(&dir.path().join("old")));
         schema_1_file(&old).await;
         let (made, brought) = (NativeDb::open(&new).await.unwrap(), NativeDb::open(&old).await.unwrap());
-        for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests"] {
+        for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests", "task_archive_events"] {
             assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
         }
         assert!(columns(made.pool(), "runs").await.ends_with(&["own_worktree".to_string(), "turn_ends".to_string(), "turn_end_at".to_string(), "told_turn_ends".to_string(), "told_unsure".to_string()]));
         made.close().await;
         brought.close().await;
+    }
+
+    /// A file as a build of schema 2 left it: schema 1's file taken one step,
+    /// with a task of every status beside the one schema 1's file has.
+    async fn schema_2_file(path: &Path) {
+        schema_1_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path).foreign_keys(true)).await.unwrap();
+        sqlx::Executor::execute(&pool, sqlx::raw_sql(UPGRADE_1_TO_2)).await.unwrap();
+        for (id, number, status) in [(8, 4, "done"), (9, 5, "idea"), (10, 6, "agreed"), (12, 7, "dropped"), (13, 8, "done")] {
+            sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, status_by, status_at, created_at, updated_at) VALUES (?, 'pilot', ?, ?, 'T', ?, 'user', 'then', 'then', 'then')")
+                .bind(id)
+                .bind(number)
+                .bind(format!("tasks/{number:03}-t.md"))
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE runs SET turn_ends = 2, own_worktree = '/n/pilot/.claude/worktrees/bhq-pilot-t3-r1-ab12' WHERE id = 11").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 2").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// The archive's objects as SQLite holds them: its table, its index and its triggers.
+    async fn archive_objects_of(pool: &SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as("SELECT type, name, sql FROM sqlite_master WHERE name = 'task_archive_events' OR type IN ('trigger', 'index') AND sql IS NOT NULL ORDER BY type, name")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A schema 2 file is brought to schema 3 with every row as it was, and
+    /// no task archived: an archive is somebody's word, never the upgrade's,
+    /// done tasks included. What is archived afterwards outlives a restart.
+    #[tokio::test]
+    async fn a_schema_2_file_is_brought_to_schema_3_with_nothing_archived_and_an_archive_outlives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_2_file(&path).await;
+        assert_eq!(raw(&path, "tasks").await.0, 2);
+
+        let db = NativeDb::open(&path).await.expect("a schema 2 file was not opened");
+        assert_eq!(version(&db).await, SCHEMA_VERSION);
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, status, archived_at, archived_by FROM tasks ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(rows.iter().map(|row| (row.0, row.1.as_str())).collect::<Vec<_>>(), [(7, "running"), (8, "done"), (9, "idea"), (10, "agreed"), (12, "dropped"), (13, "done")]);
+        assert!(rows.iter().all(|row| row.2.is_none() && row.3.is_none()), "the upgrade archived a task: {rows:?}");
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_archive_events").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(events, 0);
+        // What schema 2 held is as it was.
+        let run: (i64, Option<String>) = sqlx::query_as("SELECT turn_ends, own_worktree FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(run, (2, Some("/n/pilot/.claude/worktrees/bhq-pilot-t3-r1-ab12".to_string())));
+        assert!(columns(db.pool(), "tasks").await.ends_with(&["archived_at".to_string(), "archived_by".to_string()]));
+
+        // An archive written now is there after the file is closed and opened again: a restart.
+        sqlx::query("UPDATE tasks SET archived_at = 't1', archived_by = 'user' WHERE id = 8").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO task_archive_events (task_id, action, actor, status, at) VALUES (8, 'archived', 'user', 'done', 't1')").execute(db.pool()).await.unwrap();
+        db.close().await;
+        let db = NativeDb::open(&path).await.expect("the upgraded file was not opened again");
+        assert_eq!(version(&db).await, SCHEMA_VERSION);
+        let kept: (Option<String>, Option<String>) = sqlx::query_as("SELECT archived_at, archived_by FROM tasks WHERE id = 8").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(kept, (Some("t1".to_string()), Some("user".to_string())));
+        let other: Option<String> = sqlx::query_scalar("SELECT archived_at FROM tasks WHERE id = 13").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(other, None, "a done task nobody archived is archived after a restart");
+        db.close().await;
+    }
+
+    /// A new file, one brought from schema 1 and one brought from schema 2
+    /// have the same archive: the same columns, table, index and triggers.
+    #[tokio::test]
+    async fn a_new_file_and_files_brought_from_schemas_1_and_2_have_the_same_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, one, two) = (NativeDb::file_under(&dir.path().join("new")), NativeDb::file_under(&dir.path().join("one")), NativeDb::file_under(&dir.path().join("two")));
+        schema_1_file(&one).await;
+        schema_2_file(&two).await;
+        let (made, from_1, from_2) = (NativeDb::open(&new).await.unwrap(), NativeDb::open(&one).await.unwrap(), NativeDb::open(&two).await.unwrap());
+        let objects = archive_objects_of(made.pool()).await;
+        assert_eq!(objects.iter().map(|(kind, name, _)| format!("{kind} {name}")).collect::<Vec<_>>(), [
+            "index task_archive_events_of_task",
+            "table task_archive_events",
+            "trigger tasks_archived_requires_done",
+            "trigger tasks_archived_requires_done_insert",
+            "trigger tasks_reopen_leaves_the_archive",
+        ]);
+        for brought in [&from_1, &from_2] {
+            assert_eq!(archive_objects_of(brought.pool()).await, objects);
+            for table in ["tasks", "task_archive_events"] {
+                assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
+            }
+        }
+        for db in [made, from_1, from_2] {
+            db.close().await;
+        }
+    }
+
+    /// A step to schema 3 that cannot be taken whole leaves the file at
+    /// schema 2, as it was: no column, table or trigger of the step stays.
+    #[tokio::test]
+    async fn a_step_to_schema_3_that_fails_leaves_the_file_at_schema_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_2_file(&path).await;
+        // The step's second statement fails, after its first has run.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE tasks ADD COLUMN archived_by TEXT").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = raw(&path, "tasks").await;
+        assert_eq!(before.0, 2);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 3's archive"), "{failed:#}");
+        assert_eq!(raw(&path, "tasks").await, before);
+        assert!(raw(&path, "task_archive_events").await.1.is_empty(), "the step's table was kept");
+    }
+
+    /// Archived implies done, whatever writes the row: a task is neither made
+    /// nor marked archived unless it is done, and a change of its status
+    /// away from done takes the archive away in the same statement, with
+    /// who and when in the history. A change that keeps it done keeps it.
+    #[tokio::test]
+    async fn the_database_holds_that_an_archived_task_is_done() {
+        let db = NativeDb::memory().await.unwrap();
+        let (done, agreed) = (task(&db, "pilot", 1, "done").await.unwrap(), task(&db, "pilot", 2, "agreed").await.unwrap());
+
+        let refused = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at, archived_at, archived_by) VALUES ('pilot', 3, 'f', 't', 'idea', 'now', 'now', 't', 'user')")
+            .execute(db.pool())
+            .await
+            .expect_err("an idea was made archived");
+        assert!(refused.to_string().contains("archived_requires_done"), "{refused}");
+        let refused = sqlx::query("UPDATE tasks SET archived_at = 't', archived_by = 'user' WHERE id = ?").bind(agreed).execute(db.pool()).await.expect_err("an agreed task was archived");
+        assert!(refused.to_string().contains("archived_requires_done"), "{refused}");
+        // A status and an archive written together are held to the same rule.
+        let refused = sqlx::query("UPDATE tasks SET status = 'idea', archived_at = 't' WHERE id = ?").bind(done).execute(db.pool()).await.expect_err("an idea was archived");
+        assert!(refused.to_string().contains("archived_requires_done"), "{refused}");
+
+        sqlx::query("UPDATE tasks SET archived_at = 't1', archived_by = 'driver' WHERE id = ?").bind(done).execute(db.pool()).await.unwrap();
+        // Done again keeps it.
+        sqlx::query("UPDATE tasks SET status = 'done', status_by = 'user', status_at = 't2' WHERE id = ?").bind(done).execute(db.pool()).await.unwrap();
+        let kept: Option<String> = sqlx::query_scalar("SELECT archived_at FROM tasks WHERE id = ?").bind(done).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(kept.as_deref(), Some("t1"));
+        // Any other status takes it away, in the same statement, and says who and when.
+        sqlx::query("UPDATE tasks SET status = 'running', status_by = 'user', status_at = 't3' WHERE id = ?").bind(done).execute(db.pool()).await.unwrap();
+        let row: (String, Option<String>, Option<String>) = sqlx::query_as("SELECT status, archived_at, archived_by FROM tasks WHERE id = ?").bind(done).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(row, ("running".to_string(), None, None));
+        let events: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as("SELECT action, actor, status, at FROM task_archive_events WHERE task_id = ? ORDER BY id").bind(done).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(events, [("reopened".to_string(), Some("user".to_string()), Some("running".to_string()), "t3".to_string())]);
+        // A change of a task that was not archived writes no history.
+        sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = ?").bind(agreed).execute(db.pool()).await.unwrap();
+        let all: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_archive_events").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(all, 1);
+        let wrong: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE archived_at IS NOT NULL AND status <> 'done'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(wrong, 0);
     }
 }

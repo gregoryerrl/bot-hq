@@ -817,6 +817,34 @@ async nativeTaskSetStatus(task: number, status: string) : Promise<Result<MarkedV
 }
 },
 /**
+ * Archive a done task of the project: organization only. The task is named
+ * with the project the window shows it under, and a task of another project
+ * is answered as one that is not there. A task that is not done is refused
+ * (`not_done`), and one that is archived already is left as it is
+ * (`already_archived`): in both, nothing was changed.
+ */
+async nativeTaskArchive(project: string, task: number) : Promise<Result<ShelvedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_archive", { project, task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Restore an archived task of the project: the same task, done, among the
+ * planner's tasks again. One that is not archived is left as it is
+ * (`not_archived`).
+ */
+async nativeTaskRestore(project: string, task: number) : Promise<Result<ShelvedView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_task_restore", { project, task }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Start the task's session, from its file as it is now.
  */
 async nativeTaskStart(task: number, failure: number | null) : Promise<Result<TaskStartedView, AppError>> {
@@ -2469,6 +2497,24 @@ export type AppError =
  */
 { kind: "Conflict"; message: string }
 /**
+ * What the archive's history keeps of one change, for a task's page.
+ */
+export type ArchiveEventView = { id: number; 
+/**
+ * `archived`, `restored`, or `reopened` (a change of the task's status
+ * away from done took the archive away).
+ */
+action: string; 
+/**
+ * Who: `user` or `driver`; for `reopened`, whoever the status change
+ * names.
+ */
+by: string | null; 
+/**
+ * The task's status at that change.
+ */
+status: string | null; at: string }
+/**
  * A project with its tasks, by number.
  */
 export type Board = { project: NativeProjectView; tasks: TaskView[] }
@@ -3132,7 +3178,12 @@ export type MarkedView = { status: string;
 /**
  * `null` when the task had the status already: nothing was noted.
  */
-log: LogLineView | null }
+log: LogLineView | null; 
+/**
+ * The task was archived, and this change of its status took it out of
+ * the archive.
+ */
+unarchived: boolean }
 /**
  * One MCP server visible to the user's claude-code, with the trap flagged.
  */
@@ -3387,11 +3438,20 @@ export type NativeProjectView = { project: string; user_repo: string; checkout_p
 /**
  * What its tasks are told about git. `null`: nothing.
  */
-git_rule: string | null; max_running: number; tasks: number; 
+git_rule: string | null; max_running: number; 
 /**
- * How many of its tasks have a run that is not over.
+ * How many tasks it has, archived ones included.
  */
-running: number }
+tasks: number; 
+/**
+ * How many of its tasks have a run that is not over, archived ones
+ * included: an archive changes nothing of a session or of the limit.
+ */
+running: number; 
+/**
+ * How many of its tasks are archived.
+ */
+archived: number }
 /**
  * One draft of a meeting's notes, waiting for the user's Save.
  */
@@ -4272,6 +4332,42 @@ source: string; inheritance: Inheritance }
  */
 export type Shell = "sh" | "powershell"
 /**
+ * What an archiving or a restoring came to.
+ */
+export type ShelvedView = { 
+/**
+ * The task the call named.
+ */
+task: number; 
+/**
+ * One fixed word: `archived` and `restored` (this call changed it),
+ * `already_archived` and `not_archived` (it was so already: nothing was
+ * changed), `not_done` and `no_such_task` (refused: nothing was
+ * changed).
+ */
+code: string; 
+/**
+ * Whether this call changed the task.
+ */
+changed: boolean; 
+/**
+ * The task's number as the planner shows it. `null` for `no_such_task`.
+ */
+number: number | null; 
+/**
+ * The task's status as the call left it. `null` for `no_such_task`.
+ */
+status: string | null; 
+/**
+ * When the task was archived and by whom, as the call left it: `null`
+ * when it is not archived.
+ */
+archived_at: string | null; archived_by: string | null; 
+/**
+ * The outcome in words.
+ */
+text: string }
+/**
  * One skill (user-dir skill or plugin-bundled skill).
  */
 export type SkillItem = { name: string; 
@@ -4340,7 +4436,12 @@ runs: RunDetail[];
  * The newest operations of the task, the newest first: at most
  * [`OPS_SHOWN`].
  */
-ops: OpView[] }
+ops: OpView[]; 
+/**
+ * The archive's history of the task, the oldest first: each archiving,
+ * restoring and reopening, with who and when.
+ */
+archive: ArchiveEventView[] }
 /**
  * A task's file as it is now.
  */
@@ -4393,7 +4494,13 @@ unsettled: UnsettledView[];
 /**
  * Its run that is not over, when it has one.
  */
-run: RunView | null; trust_failure?: number | null }
+run: RunView | null; trust_failure?: number | null; 
+/**
+ * When the task was archived, and by whom (`user` or `driver`): `null`
+ * while it is not. Only a done task is archived; the planner lists an
+ * archived task apart from the others (`src/native/archive.rs`).
+ */
+archived_at: string | null; archived_by: string | null }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**

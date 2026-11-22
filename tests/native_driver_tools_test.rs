@@ -827,6 +827,307 @@ async fn a_tasks_read_fits_an_answer_whatever_the_task_holds() {
     w.end().await;
 }
 
+/// The app's own area, with what a read of it shows pushed to a case set
+/// here: so that a test of what an answer holds does not hang on when the
+/// watcher or the message pump last wrote a run's words. Everything else is
+/// asked of the area itself.
+struct Pushed {
+    area: Arc<dyn Area>,
+    page: Box<dyn Fn(&mut bot_hq::native::area::TaskPage) + Send + Sync>,
+    board: Box<dyn Fn(&mut bot_hq::native::board::Board) + Send + Sync>,
+}
+
+impl Area for Pushed {
+    fn research<'a>(&'a self, project: &'a str, thread: String, question: String, rules: Value, repo: Option<(PathBuf, bot_hq::native::library::Refuses)>) -> BoxFuture<'a, anyhow::Result<String>> {
+        self.area.research(project, thread, question, rules, repo)
+    }
+    fn decision_source<'a>(&'a self, project: &'a str, thread: &'a str, source: &'a str) -> BoxFuture<'a, anyhow::Result<(i64, String, String)>> {
+        self.area.decision_source(project, thread, source)
+    }
+    fn whose(&self, task: i64) -> BoxFuture<'_, anyhow::Result<Option<String>>> {
+        self.area.whose(task)
+    }
+    fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, anyhow::Result<Option<bot_hq::native::board::Board>>> {
+        Box::pin(async move {
+            let mut board = self.area.board(project).await?;
+            if let Some(board) = &mut board {
+                (self.board)(board);
+            }
+            Ok(board)
+        })
+    }
+    fn page(&self, task: i64) -> BoxFuture<'_, anyhow::Result<Option<(bot_hq::native::area::TaskPage, Option<String>)>>> {
+        Box::pin(async move {
+            let mut page = self.area.page(task).await?;
+            if let Some((page, _)) = &mut page {
+                (self.page)(page);
+            }
+            Ok(page)
+        })
+    }
+    fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, anyhow::Result<bot_hq::native::tasks::Created>> {
+        self.area.create(project, title, source, brief)
+    }
+    fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: bot_hq::native::tasks::Revision<'a>) -> BoxFuture<'a, anyhow::Result<bot_hq::native::tasks::Revised>> {
+        self.area.revise(task, seen_path, seen, change)
+    }
+    fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, anyhow::Result<bot_hq::native::tasks::Marked>> {
+        self.area.mark(task, status)
+    }
+    fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, anyhow::Result<bot_hq::native::archive::ShelvedView>> {
+        self.area.archive(project, task)
+    }
+    fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, anyhow::Result<bot_hq::native::archive::ShelvedView>> {
+        self.area.restore(project, task)
+    }
+    fn start(&self, task: i64, selection: bot_hq::native::claude_cli::TaskSelection) -> BoxFuture<'_, anyhow::Result<bot_hq::native::area::Started>> {
+        self.area.start(task, selection)
+    }
+    fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, anyhow::Result<(String, bot_hq::native::runner::Report)>> {
+        self.area.follow_up(task, run, text)
+    }
+    fn report(&self, task: i64, run: i64) -> BoxFuture<'_, anyhow::Result<Option<bot_hq::native::report::Report>>> {
+        self.area.report(task, run)
+    }
+}
+
+/// `count` lines of an archive's history, each of its words far longer than a word is shown.
+fn long_history(count: usize) -> Vec<bot_hq::native::archive::ArchiveEventView> {
+    let word = "\u{10348}".repeat(100);
+    (0..count).map(|n| bot_hq::native::archive::ArchiveEventView { id: n as i64 + 1, action: format!("{n}{word}"), by: Some(word.clone()), status: Some(word.clone()), at: word.clone() }).collect()
+}
+
+/// A task's read keeps its file's least room in the worst case there is,
+/// set here and not left to the watcher: every word of the run at its
+/// longest, the most messages at their costliest, a row with a problem and
+/// what is not settled, and an archive history at its cap and past it. The
+/// session's preview is shortened (and says so) before the brief and the
+/// decisions get less than they always had; the history keeps at most its
+/// cap, says how many lines there are past it and where the rest is (its trim
+/// is held by `keep_room`'s own test): the same least as `a_tasks_read_fits_an_answer_whatever_the_task_holds`.
+#[tokio::test]
+async fn a_tasks_read_keeps_the_files_room_in_the_worst_case_with_a_capped_archive_history() {
+    use bot_hq::native::board::{MessageView, UnsettledView};
+    let w = world().await;
+    let wide = |many: usize| "\u{10348}".repeat(many);
+    w.put("tasks/001-wide.md", format!("---\ntask: 1\ntitle: {}\nsource: {}\n---\n\n## Brief\n\n{}\n\n## Decisions\n\n{}\n\n## Log\n\n- {}\n", wide(2_000), wide(2_000), wide(30_000), wide(30_000), wide(30_000)));
+    w.handle.admit().unwrap().look(PROJECT).await.unwrap();
+    let task = did(&w.tools, "tasks_list", json!({})).await["tasks"][0]["task"].as_i64().unwrap();
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let run = did(&w.tools, "task_start", json!({"task": task})).await["run"].as_i64().unwrap();
+
+    let asks = json!({"at": "2026-11-12T10:00:00.000Z", "asked": (0..6).map(|_| json!({"question": wide(2_000), "options": (0..9).map(|_| wide(2_000)).collect::<Vec<_>>()})).collect::<Vec<_>>()}).to_string();
+    let message = |n: i64| MessageView {
+        id: n,
+        tag: format!("fu-{:012x}", 0xa000 + n),
+        text: "\u{1}".repeat(4_000),
+        from: "user".into(),
+        state: "accepted".into(),
+        route: Some("resume".into()),
+        offers: 1,
+        created_at: "2026-11-12T10:00:00.000Z".into(),
+        claimed_at: Some("2026-11-12T10:00:01.000Z".into()),
+        accepted_at: Some("2026-11-12T10:00:02.000Z".into()),
+        sent_again: false,
+    };
+    for (events, shown_at_most) in [(0, 0), (6, 6), (7, 6), (40, 6)] {
+        let (asks, wide_500, wide_2000) = (asks.clone(), wide(500), wide(2_000));
+        let pushed = Pushed {
+            area: w.handle.clone(),
+            page: Box::new(move |page| {
+                let worst = |one: &mut bot_hq::native::board::RunView| {
+                    one.last_line = Some(wide_2000.clone());
+                    one.asking = Some(asks.clone());
+                    one.waiting_for = Some(wide_500.clone());
+                    one.branch = Some(wide_500.clone());
+                    one.waits_because = Some(wide_500.clone());
+                    one.waiting = 3;
+                    one.on_their_way = 2;
+                    one.uncertain = 4;
+                };
+                let row = &mut page.detail.task;
+                row.problem = Some(wide_500.clone());
+                row.undecided = 9;
+                row.hold = true;
+                row.unsettled = (0..6).map(|op| UnsettledView { op, kind: wide_500.clone(), state: wide_500.clone(), run: Some(run), started_at: None }).collect();
+                row.run.as_mut().map(worst);
+                for one in &mut page.detail.runs {
+                    worst(&mut one.run);
+                    one.messages = (1..=17).map(message).collect();
+                }
+                page.detail.archive = long_history(events);
+            }),
+            board: Box::new(|_| {}),
+        };
+        let tools = DriverTools::new(PROJECT, &w.user_repo, w.library.clone(), Arc::new(pushed), None);
+        // `did` holds every answer to what an answer may be: 24 KiB, whole JSON.
+        let read = did(&tools, "task_read", json!({"task": task})).await;
+        let whole = read.to_string().len();
+        assert!(read["brief"].as_str().is_some_and(|brief| brief.len() > 4 * 1024) && read["decisions"].as_str().is_some_and(|decisions| decisions.len() > 2 * 1024), "{events} lines: the file's text was given too little room: brief {}, decisions {}, the run {}, the whole {whole}", read["brief"].as_str().map_or(0, str::len), read["decisions"].as_str().map_or(0, str::len), read["run"].to_string().len());
+        assert_eq!(read["not_whole"], json!(["brief", "decisions", "log_end"]));
+        // The run is all there, shortened for room and saying so; the messages as many as ever.
+        let messages = read["run"]["messages"].as_array().expect("the run's messages");
+        assert!((6..12).contains(&messages.len()), "{events} lines: {} messages are shown", messages.len());
+        assert_eq!(read["run"]["messages_older_not_shown"].as_u64(), Some(17 - messages.len() as u64));
+        assert!(read["run"]["shortened_for_room"].is_string() && read["run"]["asks"]["not_all"].is_string() && read["run"]["last_said"].is_string() && read["run"]["waits_because"].is_string(), "{events} lines: {}", read["run"]);
+        assert!(read["run"]["last_said"].as_str().unwrap().len() < 2 * 1024, "the preview was not shortened");
+        // The history: at most its cap, at least its newest line; past what is shown, how many there are and where.
+        let history = read["archive_history"].as_array().map_or(0, Vec::len);
+        assert!(history <= shown_at_most && (events == 0 || history >= 1), "{events} lines: {history} shown");
+        if events > 0 {
+            assert!(read["archive_history"].as_array().unwrap().last().unwrap()["action"].as_str().unwrap().starts_with(&(events - 1).to_string()), "the newest line is not the one kept");
+        }
+        if history < events {
+            assert_eq!(read["archive_history_in_all"].as_u64(), Some(events as u64));
+            assert!(read["archive_history_rest"].as_str().is_some_and(|rest| rest.contains("page")), "{read}");
+        } else {
+            assert!(read.get("archive_history_in_all").is_none() && read.get("archive_history_rest").is_none());
+        }
+    }
+
+    // With no pressure, nothing is shortened: the preview is whole, and a history at its cap is all
+    // shown, one past it shown to the cap with how many there are.
+    let plain = a_task(&w, "A plain one", "Do it.").await;
+    for (events, shown) in [(6, 6), (7, 6)] {
+        let pushed = Pushed { area: w.handle.clone(), page: Box::new(move |page| page.detail.archive = long_history(events)), board: Box::new(|_| {}) };
+        let tools = DriverTools::new(PROJECT, &w.user_repo, w.library.clone(), Arc::new(pushed), None);
+        let read = did(&tools, "task_read", json!({"task": plain})).await;
+        assert_eq!(read["archive_history"].as_array().map(Vec::len), Some(shown), "{read}");
+        assert_eq!(read["archive_history_in_all"].as_u64(), (events > shown).then_some(events as u64));
+        assert!(read.get("not_whole").is_none() && read["brief"] == "Do it.", "{read}");
+    }
+    w.end().await;
+}
+
+/// The default list names at most `ARCHIVED_LIVE` (six) archived tasks whose
+/// session is not over; past that, how many there are and where all of them
+/// are listed. Set here, not by starting that many sessions.
+#[tokio::test]
+async fn the_default_list_says_how_many_archived_tasks_with_a_session_there_are_past_its_cap() {
+    let w = world().await;
+    let real = a_task(&w, "A real one", "Do it.").await;
+    did(&w.tools, "task_mark", json!({"task": real, "status": "agreed"})).await;
+    let run = did(&w.tools, "task_start", json!({"task": real})).await["run"].as_i64().unwrap();
+    for (live, shown) in [(6usize, 6usize), (7, 6), (12, 6)] {
+        let pushed = Pushed {
+            area: w.handle.clone(),
+            page: Box::new(|_| {}),
+            board: Box::new(move |board| {
+                let model = board.tasks[0].clone();
+                for n in 0..live as i64 {
+                    let mut one = model.clone();
+                    one.id = 9_000 + n;
+                    one.number = 100 + n;
+                    one.status = "done".into();
+                    one.archived_at = Some("2026-11-22T10:00:00.000Z".into());
+                    one.archived_by = Some("user".into());
+                    one.run.as_mut().map(|r| r.id = run + 1_000 + n);
+                    board.tasks.push(one);
+                }
+                board.project.archived += live as i64;
+            }),
+        };
+        let tools = DriverTools::new(PROJECT, &w.user_repo, w.library.clone(), Arc::new(pushed), None);
+        let listed = did(&tools, "tasks_list", json!({})).await;
+        let beside = listed["archived_with_a_session_not_over"].as_array().expect("the archived tasks with a session");
+        assert_eq!(beside.len(), shown, "{listed}");
+        assert!(beside.iter().all(|row| row["archived"]["by"] == "user" && row["run"]["run"].is_i64()), "{listed}");
+        assert_eq!(listed["tasks"].as_array().map(Vec::len), Some(1), "an archived task is in the list: {listed}");
+        if live > shown {
+            assert_eq!(listed["archived_with_a_session_not_over_in_all"].as_u64(), Some(live as u64));
+            assert!(listed["archived_more"].as_str().is_some_and(|more| more.contains("archived true")), "{listed}");
+        } else {
+            assert!(listed.get("archived_with_a_session_not_over_in_all").is_none() && listed.get("archived_more").is_none(), "{listed}");
+        }
+        // Asked for the archive, every one of them is listed, and nothing is named beside it.
+        let shelf = did(&tools, "tasks_list", json!({"archived": true})).await;
+        assert_eq!(shelf["tasks"].as_array().map(Vec::len), Some(live));
+        assert!(shelf.get("archived_with_a_session_not_over").is_none());
+    }
+    w.end().await;
+}
+
+/// The Driver archives and restores as the window does, in its own name:
+/// only a done task, once, saying when it was asked twice; the archive is
+/// left out of `tasks_list` unless asked for, and an archived task is read
+/// whole with its history. A task the user archived is the same archive
+/// for the Driver, and a mark that reopens one takes it out, and says so.
+/// Nothing of the task's file is changed by any of it.
+#[tokio::test]
+async fn the_driver_archives_and_restores_a_done_task_as_the_window_does() {
+    let w = world().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let open = a_task(&w, "Another one", "Its own brief.").await;
+    let file = did(&w.tools, "task_read", json!({"task": task})).await["file"].as_str().unwrap().to_string();
+
+    // Not done: refused, with nothing changed and what the task is said.
+    let answer = call(&w.tools, "task_archive", json!({"task": task})).await;
+    assert!(!answer.success, "{}", answer.text);
+    let refusal: Value = serde_json::from_str(&answer.text).unwrap();
+    assert_eq!((refusal["outcome"].as_str(), refusal["changed"].as_bool(), refusal["status"].as_str()), (Some("not_done"), Some(false), Some("idea")), "{refusal}");
+    assert!(refusal["text"].as_str().unwrap().contains("nothing was changed"), "{refusal}");
+    did(&w.tools, "task_mark", json!({"task": task, "status": "done"})).await;
+    let marked_file = w.on_disk(&file);
+
+    let archived = did(&w.tools, "task_archive", json!({"task": task})).await;
+    assert_eq!((archived["outcome"].as_str(), archived["changed"].as_bool(), archived["status"].as_str(), archived["archived_by"].as_str()), (Some("archived"), Some(true), Some("done"), Some("driver")), "{archived}");
+    let at = archived["archived_at"].as_str().unwrap().to_string();
+    let again = did(&w.tools, "task_archive", json!({"task": task})).await;
+    assert_eq!((again["outcome"].as_str(), again["changed"].as_bool(), again["archived_at"].as_str()), (Some("already_archived"), Some(false), Some(at.as_str())), "{again}");
+
+    // The planner's list leaves it out; the archive lists it alone, with when and by whom.
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    assert_eq!(listed["tasks"].as_array().unwrap().iter().map(|row| row["task"].as_i64().unwrap()).collect::<Vec<_>>(), [open], "{listed}");
+    assert_eq!((listed["tasks_in_all"].as_u64(), listed["archived_in_all"].as_u64()), (Some(2), Some(1)), "{listed}");
+    let shelf = did(&w.tools, "tasks_list", json!({"archived": true})).await;
+    assert_eq!(shelf["tasks"], json!([{"task": task, "number": 1, "title": "Fix the export button", "status": "done", "status_by": "driver", "status_at": shelf["tasks"][0]["status_at"], "archived": {"at": at, "by": "driver"}}]), "{shelf}");
+    assert_eq!(did(&w.tools, "tasks_list", json!({"archived": true, "status": "idea"})).await["tasks"], json!([]));
+    assert!(refused(&w.tools, "tasks_list", json!({"archived": "yes"})).await.contains("true or false"));
+    // The window's board shows the same: the task is there, archived by the Driver.
+    let board = w.handle.admit().unwrap().board(PROJECT).await.unwrap().unwrap();
+    let row = board.tasks.iter().find(|row| row.id == task).unwrap();
+    assert_eq!((row.archived_at.as_deref(), row.archived_by.as_deref(), board.project.archived), (Some(at.as_str()), Some("driver"), 1));
+
+    // Read directly, whole, with its history.
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert_eq!((read["status"].as_str(), read["archived"]["by"].as_str(), read["brief"].as_str()), (Some("done"), Some("driver"), Some("Make it download a CSV.")), "{read}");
+    assert_eq!(read["archive_history"], json!([{"action": "archived", "by": "driver", "status": "done", "at": at}]), "{read}");
+
+    // Restored by the Driver, archived by the user: one archive, whoever asks.
+    let restored = did(&w.tools, "task_restore", json!({"task": task})).await;
+    assert_eq!((restored["outcome"].as_str(), restored["changed"].as_bool(), restored["status"].as_str(), restored.get("archived_at")), (Some("restored"), Some(true), Some("done"), None), "{restored}");
+    let again = did(&w.tools, "task_restore", json!({"task": task})).await;
+    assert_eq!((again["outcome"].as_str(), again["changed"].as_bool()), (Some("not_archived"), Some(false)), "{again}");
+    assert_eq!(w.handle.admit().unwrap().archive(PROJECT, task, Actor::User).await.unwrap().code, "archived");
+    assert_eq!(did(&w.tools, "task_archive", json!({"task": task})).await["archived_by"], json!("user"));
+
+    // A mark that reopens it takes it out of the archive, and says so.
+    let reopened = did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    assert!(reopened["unarchived"].is_string(), "{reopened}");
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    assert!(read.get("archived").is_none(), "{read}");
+    let history: Vec<(&str, &str)> = read["archive_history"].as_array().unwrap().iter().map(|event| (event["action"].as_str().unwrap(), event["by"].as_str().unwrap())).collect();
+    assert_eq!(history, [("archived", "driver"), ("restored", "driver"), ("archived", "user"), ("reopened", "driver")]);
+    assert_eq!(did(&w.tools, "tasks_list", json!({"archived": true})).await["tasks"], json!([]));
+    // Only the mark's own line was added to the task's file: archiving writes nothing into it.
+    let now = w.on_disk(&file);
+    assert!(now.starts_with(marked_file.trim_end()) && now.trim_end().ends_with("· driver · agreed"), "{now}");
+    assert!(w.list.launched.lock().unwrap().is_empty());
+
+    // Archiving stops nothing, and the Driver keeps sight of a session that goes on: started, marked
+    // done and archived, the task is out of the list but named beside it with its run.
+    let run = did(&w.tools, "task_start", json!({"task": task})).await["run"].as_i64().expect("the run");
+    did(&w.tools, "task_mark", json!({"task": task, "status": "done"})).await;
+    assert_eq!(did(&w.tools, "task_archive", json!({"task": task})).await["outcome"], "archived");
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    assert!(listed["tasks"].as_array().unwrap().iter().all(|row| row["task"] != task), "{listed}");
+    let live = &listed["archived_with_a_session_not_over"];
+    assert_eq!((live[0]["task"].as_i64(), live[0]["run"]["run"].as_i64(), live[0]["archived"]["by"].as_str()), (Some(task), Some(run), Some("driver")), "{listed}");
+    assert_eq!(listed["running_now"].as_u64(), Some(1));
+    assert!(did(&w.tools, "tasks_list", json!({"archived": true})).await.get("archived_with_a_session_not_over").is_none());
+    w.end().await;
+}
+
 /// A task of another project is none of the Driver's: every tool that names
 /// a task refuses it in the words it has for a task that is not there, and
 /// nothing of it is read out or changed.
@@ -844,6 +1145,8 @@ async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
         ("task_read", json!({})),
         ("task_write", json!({"receipt": receipt, "brief": "The Driver's brief."})),
         ("task_mark", json!({"status": "dropped"})),
+        ("task_archive", json!({})),
+        ("task_restore", json!({})),
         ("task_start", json!({})),
         ("task_follow_up", json!({"run": 1, "text": "Hello."})),
         ("task_report", json!({"run": 1})),
@@ -857,8 +1160,16 @@ async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
         assert_eq!(answers[0], answers[1], "{tool} tells a task of another project from one that is not there");
         assert!(answers[0].contains("there is no task N in this project") && !answers[0].contains("secret") && !answers[0].contains(OTHER), "{tool}: {}", answers[0]);
     }
+    // Below the tools, the area itself is told the project: another project's task is not there for it either.
+    for shelved in [
+        w.handle.admit().unwrap().archive(PROJECT, theirs.task, Actor::Driver).await.unwrap(),
+        w.handle.admit().unwrap().restore(PROJECT, theirs.task, Actor::Driver).await.unwrap(),
+    ] {
+        assert_eq!((shelved.code.as_str(), shelved.changed, shelved.status.as_deref()), ("no_such_task", false, None), "{shelved:?}");
+    }
     let page = w.handle.admit().unwrap().page(theirs.task).await.unwrap().unwrap();
     assert_eq!((page.detail.task.status.as_str(), page.detail.task.status_by.as_deref(), page.detail.runs.len()), ("agreed", Some("user"), 0), "{page:?}");
+    assert!(page.detail.task.archived_at.is_none() && page.detail.archive.is_empty(), "{page:?}");
     assert_eq!(fs::read_to_string(w.root(OTHER).join(&theirs.path)).unwrap(), their_file);
     assert!(w.list.launched.lock().unwrap().is_empty(), "a session was started for another project's task");
     // And the list is this project's alone.

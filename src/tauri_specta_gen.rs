@@ -101,6 +101,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_task_create,
         native::native_task_detail,
         native::native_task_set_status,
+        native::native_task_archive,
+        native::native_task_restore,
         native::native_task_start,
         native::native_task_follow_up,
         native::native_task_hold,

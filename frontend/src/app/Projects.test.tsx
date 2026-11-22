@@ -34,6 +34,7 @@ const pilot: NativeProjectView = {
   max_running: 2,
   tasks: 3,
   running: 1,
+  archived: 0,
 };
 const registered = (name: string, repo: string | null): ProjectView => ({
   name,

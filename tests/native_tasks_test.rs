@@ -426,7 +426,7 @@ async fn a_status_is_the_rows_and_is_noted_in_the_tasks_log() {
     assert!(line.starts_with("- 2") && line.ends_with(&line_for("you", "agreed")) && line.len() == "- 2026-11-10T09:00Z · you · agreed\n".len(), "{line}");
 
     // It is agreed already: nothing changes, whoever says it.
-    assert_eq!(f.tasks.set_status(task, "agreed", Actor::Driver).await.unwrap(), Marked { status: "agreed".into(), logged: None });
+    assert_eq!(f.tasks.set_status(task, "agreed", Actor::Driver).await.unwrap(), Marked { status: "agreed".into(), logged: None, unarchived: false });
     assert_eq!((f.status(1).await.1, f.on_disk("001-export.md"), f.writes()), (Some("user".to_string()), agreed.clone(), 1));
 
     // The Driver says it is done: its word, in the row, in the log, and in the library's history.
@@ -494,7 +494,7 @@ async fn a_log_line_goes_only_into_the_file_that_is_the_tasks_at_that_moment() {
         None
     });
     let marked = f.tasks.set_status(f.id(1).await, "agreed", Actor::User).await.unwrap();
-    assert_eq!(marked, Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("its file is gone: it was tasks/001-export.md".into())) });
+    assert_eq!(marked, Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("its file is gone: it was tasks/001-export.md".into())), unarchived: false });
     assert_eq!(f.on_disk("001-export.md"), other, "a line for task 1 was written into the file of task 7");
     assert_eq!((f.status(1).await.0.as_str(), f.writes()), ("agreed", 1));
 
