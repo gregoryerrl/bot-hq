@@ -18,6 +18,7 @@ import {
   describeFollowUp,
   describeHold,
   describeLook,
+  ideaNote,
   describeMarked,
   describeReport,
   describeSentAgain,
@@ -33,6 +34,7 @@ import {
   limitOf,
   projectCounts,
   pushWords,
+  requestedWords,
   sightWords,
   statusWord,
   tasksByStatus,
@@ -395,15 +397,35 @@ describe("which buttons show", () => {
     expect(actionsFor(lost)).toEqual(["hold", "give_up"]);
   });
 
-  it("offers every other status, whatever the task's session is doing", () => {
+  it("offers every other status, and an idea only while the task has no run that is not over", () => {
     expect(marksFor(task({ status: "idea" }))).toEqual(["agreed", "done", "dropped"]);
     expect(marksFor(task({ status: "agreed" }))).toEqual(["idea", "done", "dropped"]);
     expect(marksFor(task({ status: "running" }))).toEqual(["idea", "agreed", "done", "dropped"]);
     expect(marksFor(task({ status: "dropped" }))).toEqual(["idea", "agreed", "done"]);
     // A status is somebody's word about the task, and a word said by mistake can be taken back:
     // a task marked done while its session remains is reopened without touching the session.
-    expect(marksFor(task({ status: "done", run: run() }))).toEqual(["idea", "agreed", "dropped"]);
-    expect(marksFor(task({ status: "running", run: run() }))).toEqual(["idea", "agreed", "done", "dropped"]);
+    expect(marksFor(task({ status: "done", run: run() }))).toEqual(["agreed", "dropped"]);
+    expect(marksFor(task({ status: "running", run: run() }))).toEqual(["agreed", "done", "dropped"]);
+    for (const status of ["idea", "agreed", "running", "done", "dropped"]) {
+      expect(ideaNote(task({ status }))).toBeNull();
+    }
+  });
+
+  it("does not offer an idea while the task has a run that is not over, whatever its session was seen doing", () => {
+    for (const sight of ["working", "idle", "waiting", "no_process", "gone", "unknown"]) {
+      for (const status of ["agreed", "running", "done", "dropped"]) {
+        const live = task({ status, run: run({ sight }) });
+        expect(marksFor(live)).not.toContain("idea");
+        expect(ideaNote(live)).toMatch(/^Back to an idea is offered once its session is over/);
+      }
+    }
+    // A start that was never seen to arrive keeps its run all the same.
+    expect(marksFor(task({ status: "running", run: run({ session: null, short: null }) }))).toEqual(["agreed", "done", "dropped"]);
+    // An idea already, from before: put right by an ordinary mark, and not started again from here.
+    const stranded = task({ status: "idea", run: run({ sight: "idle" }) });
+    expect(marksFor(stranded)).toEqual(["agreed", "done", "dropped"]);
+    expect(actionsFor(stranded)).not.toContain("start");
+    expect(ideaNote(stranded)).toMatch(/mark it agreed, done or dropped/);
   });
 });
 
@@ -469,6 +491,17 @@ describe("a message, in its place in line", () => {
     expect(opWords(op({ trigger: "at_rest", by: "driver" }))).toEqual({ what: "delivery at rest, tried by bot-hq itself", by: "for the Driver's message" });
     // What set it going is said as it is recorded when it is nothing this window knows.
     expect(opWords(op({ trigger: "something_new" }))).toEqual({ what: "deliver_now (set going by: something_new)", by: "You" });
+  });
+
+  // What a run's start asked Claude Code for is said as requested, field by field: a field the
+  // start left out is said to be left out, and a start that saved nothing is said to have saved
+  // nothing. No model or effort is ever made up for it.
+  it("says what a run's start requested, and only that", () => {
+    expect(requestedWords({ model: "opus", effort: "high" })).toEqual({ model: "opus", effort: "high", recorded: true });
+    expect(requestedWords({ model: "opus", effort: null })).toEqual({ model: "opus", effort: "none requested", recorded: true });
+    expect(requestedWords({ model: null, effort: "low" })).toEqual({ model: "none requested", effort: "low", recorded: true });
+    expect(requestedWords({ model: null, effort: null })).toEqual({ model: "none requested", effort: "none requested", recorded: true });
+    expect(requestedWords(null)).toEqual({ model: "not recorded", effort: "not recorded", recorded: false });
   });
 
   // Nobody sends a message on for a run that is over.

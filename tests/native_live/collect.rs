@@ -5,7 +5,7 @@ use super::*;
 use bot_hq::native::driver::{
     host::{ToolAnswer, ToolCall, Tools, Wires},
     keep::World,
-    memory::{Digest, HandedOver, Turn},
+    memory::{Digest, HandedOver, Startup, Turn},
 };
 use std::sync::Mutex;
 use tokio::sync::Notify;
@@ -24,6 +24,9 @@ pub(super) struct Observed {
 }
 
 impl World for Observed {
+    fn startup<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Startup> {
+        self.inner.startup(project)
+    }
     fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>> {
         self.inner.user_repo(project)
     }

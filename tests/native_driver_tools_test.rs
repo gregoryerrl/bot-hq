@@ -61,6 +61,10 @@ struct Listing {
     /// How many launches were asked for, and a gate each waits at, when set.
     asked: AtomicUsize,
     hold_launch: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// When set, a start's reply names a session other than the one the
+    /// list shows under its name: whether the session the list shows is
+    /// the one that was started cannot be told.
+    says_another_id: std::sync::atomic::AtomicBool,
 }
 
 fn never() -> CliReply {
@@ -89,7 +93,8 @@ impl ClaudeCli for Listing {
             };
             self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
                 "cwd": place.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
-            CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
+            let told = if self.says_another_id.load(Ordering::SeqCst) { "0badc0de" } else { &session[..8] };
+            CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {told} · {name}\n"), stderr: String::new() }
         })
     }
 
@@ -661,9 +666,10 @@ async fn a_task_is_made_read_and_revised_in_the_drivers_name() {
     assert_eq!(second["decisions"], "- Semicolons, for the German office.");
     let second = second["receipt"].as_str().unwrap().to_string();
 
-    // Written from the first read: refused, and the user's line stays.
+    // Written from the first read: refused, and the user's line stays. A refusal made before anything was
+    // written says so in plain words: never bot-hq's word that what became of it is not known.
     let why = refused(&w.tools, "task_write", json!({"task": task, "receipt": first, "decisions": "- XLSX after all."})).await;
-    assert!(why.contains("read the task again"), "{why}");
+    assert!(why.starts_with("nothing was written: ") && why.contains("read the task again") && serde_json::from_str::<Value>(&why).is_err(), "{why}");
     assert_eq!(w.on_disk(&file), by_hand);
     // What a revision is not: without a receipt, with a made-up one, with a library file's, with nothing to change, of the title.
     w.put("notes/plan.md", "Ship on Friday.\n");
@@ -700,7 +706,8 @@ async fn a_task_is_made_read_and_revised_in_the_drivers_name() {
     assert_eq!(w.on_disk(&file), by_hand.replace("Make it download a CSV.\n", "Make it download a CSV,\nwith a header row.\n"));
     assert!(w.history()[0].contains("native-driver") && w.history()[0].contains(&file), "{:?}", w.history());
     // The same once more is no change, from a fresh read; from the old one it is refused.
-    assert!(refused(&w.tools, "task_write", json!({"task": task, "receipt": second, "brief": "Another."})).await.contains("read the task again"));
+    let why = refused(&w.tools, "task_write", json!({"task": task, "receipt": second, "brief": "Another."})).await;
+    assert!(why.starts_with("nothing was written: ") && why.contains("read the task again") && serde_json::from_str::<Value>(&why).is_err(), "{why}");
     let third = did(&w.tools, "task_read", json!({"task": task})).await["receipt"].as_str().unwrap().to_string();
     let same = did(&w.tools, "task_write", json!({"task": task, "receipt": third, "brief": "Make it download a CSV,\nwith a header row."})).await;
     assert_eq!((same["saved"].as_bool(), same["unchanged"].is_string()), (Some(false), true), "{same}");
@@ -1441,6 +1448,57 @@ async fn the_digest_is_made_of_what_the_project_holds_and_says_what_it_could_not
     assert_eq!(entry(&digest, "bot_hq_library")["state"], "read");
 }
 
+/// bot-hq's startup record, made of what the project really holds. With
+/// neither handoff file it says that no handoff was read; the classic
+/// transfer guide is read only while the current handoff is not there; the
+/// current one is read whole and made safe; one the user hid is withheld,
+/// and one replaced by a link is unavailable, and in neither case is the
+/// other file read in its place. The board's blockers are read from the
+/// area itself.
+#[tokio::test]
+async fn the_startup_record_reads_the_handoff_the_project_holds_and_says_when_it_could_not() {
+    let w = world().await;
+    let token = token();
+    a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    let at = "2026-11-22T02:50:00.000Z";
+    let made = || async {
+        let startup = memory::startup(PROJECT, &*w.handle, &w.library, at).await;
+        assert!(startup.value.len() <= memory::STARTUP_BYTES && !startup.value.contains('<') && !startup.value.contains('\n'), "{}", startup.value);
+        (startup.handoff.is_some(), serde_json::from_str::<Value>(&startup.value).expect("the startup record is JSON"))
+    };
+
+    let (read, none) = made().await;
+    assert!(!read && none["handoff"]["state"].as_str().is_some_and(|state| state.starts_with("none: ") && state.contains("No handoff was read")), "{none}");
+    assert_eq!((none["read_at"].as_str(), none["project"].as_str()), (Some(at), Some(PROJECT)));
+    assert!(none["blockers"]["state"].as_str().is_some_and(|state| state.starts_with("none: of the 1 task(s)")), "{}", none["blockers"]);
+
+    w.put("driver/classic-session-handoff.md", "# Transfer guide\nThe archive is a local snapshot.\n");
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    let (read, classic) = made().await;
+    assert!(read, "{classic}");
+    assert_eq!((classic["handoff"]["state"].as_str(), classic["handoff"]["path"].as_str(), classic["handoff"]["text"].as_str()), (Some("read"), Some("driver/classic-session-handoff.md"), Some("# Transfer guide\nThe archive is a local snapshot.\n")));
+
+    w.put("driver/handoff.md", &format!("# Current handoff\nThe native planner is built. The old key {token} is revoked.\n"));
+    w.bridge.cl_rescan(PROJECT).await.unwrap();
+    let (_, current) = made().await;
+    let handoff = &current["handoff"];
+    assert_eq!((handoff["path"].as_str(), handoff["coverage"].as_str(), handoff["redacted"].as_bool()), (Some("driver/handoff.md"), Some("whole"), Some(true)), "{handoff}");
+    assert!(handoff["text"].as_str().is_some_and(|text| text.starts_with("# Current handoff") && text.contains("[redacted: ")), "{handoff}");
+    assert!(free_of(&token, &current.to_string()) && !current.to_string().contains("Transfer guide"));
+
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "driver/handoff.md", false).await.unwrap());
+    let (read, hidden) = made().await;
+    assert!(!read && hidden["handoff"]["state"].as_str().is_some_and(|state| state.starts_with("withheld: ")) && hidden["handoff"]["path"] == "driver/handoff.md", "{hidden}");
+    assert!(hidden["handoff"].get("text").is_none() && !hidden.to_string().contains("Transfer guide") && !hidden.to_string().contains("native planner is built"));
+
+    assert!(w.storage.set_cl_agent_visibility(PROJECT, "driver/handoff.md", true).await.unwrap());
+    fs::remove_file(w.root(PROJECT).join("driver/handoff.md")).unwrap();
+    std::os::unix::fs::symlink(w.root(PROJECT).join("driver/classic-session-handoff.md"), w.root(PROJECT).join("driver/handoff.md")).unwrap();
+    let (read, linked) = made().await;
+    assert!(!read && linked["handoff"]["state"].as_str().is_some_and(|state| state.starts_with("unavailable: ")) && linked["handoff"].get("text").is_none(), "{linked}");
+    assert!(!linked.to_string().contains("Transfer guide"), "the classic guide was read in the place of a handoff that could not be read");
+}
+
 /// A conversation with the project's Driver, through the parts the app
 /// runs it with. The thread is asked for in the user's checkout, with the
 /// fixed instructions and the sixteen tools; the message goes out with the
@@ -1466,6 +1524,14 @@ async fn a_conversation_runs_through_the_apps_own_parts() {
     let offered: Vec<&str> = thread["dynamicTools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     assert_eq!(offered, NAMES);
     assert_eq!(*w.started_in.lock().unwrap(), [w.user_repo.clone()]);
+    // Before the first turn: bot-hq's startup record of what the project really holds, given to that thread.
+    let given = codex.answer("thread/inject_items", json!({})).await;
+    assert_eq!(given["threadId"], THREAD);
+    let wrapped = given["items"][0]["content"][0]["text"].as_str().expect("the startup record");
+    let startup: Value = serde_json::from_str(wrapped.strip_prefix("<external_bot_hq_startup>").and_then(|rest| rest.strip_suffix("</external_bot_hq_startup>")).expect("in its wrapper")).unwrap();
+    assert!(startup["handoff"]["state"].as_str().is_some_and(|state| state.starts_with("none: ") && state.contains("No handoff was read")), "{startup}");
+    assert!(startup["blockers"]["state"].as_str().is_some_and(|state| state.starts_with("none: of the 1 task(s)")), "{startup}");
+    assert_eq!(startup["controls"]["tools"].as_array().map(Vec::len), Some(NAMES.len()));
 
     let asked = codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
     assert_eq!((&asked["threadId"], &asked["input"][0]["text"]), (&json!(THREAD), &json!("What is open?")));
@@ -1549,6 +1615,7 @@ async fn the_apps_closing_word_ends_a_conversation_while_a_tool_call_is_still_in
     assert_eq!(codex.hear().await["method"], "initialized");
     codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
     codex.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra"})).await;
+    codex.answer("thread/inject_items", json!({})).await;
     codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
 
     // The Driver starts the task, and Claude Code takes its time: the call is let into the area and stays.
@@ -1586,6 +1653,301 @@ async fn the_apps_closing_word_ends_a_conversation_while_a_tool_call_is_still_in
     let _ = said;
 }
 
+/// A call of one of bot-hq's tools in the conversation's thread, made as
+/// Codex makes one, and passed on as Codex passes it on once it is answered:
+/// the item carries bot-hq's own `success` and answer, as they came back
+/// (codex-rs, app-server-protocol `item_event_to_server_notification`).
+/// What bot-hq answered: its `success`, and the answer.
+async fn called_and_passed_on(codex: &mut Codex, thread: &str, turn: &str, id: i64, tool: &str, arguments: Value) -> (bool, Value) {
+    codex.say(json!({"id": id, "method": "item/tool/call", "params": {"threadId": thread, "turnId": turn, "callId": format!("call_{id}"), "tool": tool, "arguments": arguments}})).await;
+    let heard = codex.hear().await;
+    assert_eq!(heard["id"], json!(id), "Codex heard something else before the call's answer: {heard}");
+    let result = heard["result"].clone();
+    let success = result["success"].as_bool().unwrap_or_else(|| panic!("bot-hq's answer has no success: {heard}"));
+    codex.say(json!({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "completedAtMs": 1, "item": {
+        "type": "dynamicToolCall", "id": format!("call_{id}"), "tool": tool, "arguments": arguments,
+        "status": if success { "completed" } else { "failed" }, "contentItems": result["contentItems"], "success": success}}})).await;
+    let text = result["contentItems"][0]["text"].as_str().unwrap_or_else(|| panic!("bot-hq's answer has no text: {heard}"));
+    (success, serde_json::from_str(text).unwrap_or_else(|_| json!({"words": text})))
+}
+
+/// A conversation with the Driver at rest after its first turn, with a live
+/// voice: the stand-in for its Codex, and the conversation.
+async fn a_live_voice(w: &World, thread: &str) -> (Codex, String) {
+    let drivers = w.handle.drivers().unwrap();
+    let (mut codex, _kills) = w.codex();
+    let said = drivers.say(PROJECT, "r-1", None, "Start what is agreed.").await.expect("the first message");
+    first_steps(&mut codex, thread).await;
+    codex.answer("turn/start", json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "t1", "status": "completed"}}})).await;
+    status_once(w, "the first turn is over", |status| status.turn.is_none()).await;
+    let connect = drivers.connect_voice(PROJECT, said.conversation.clone(), "attempt".into(), "offer".into(), None);
+    let accept = async {
+        codex.answer("thread/realtime/start", json!({})).await;
+        codex.say(json!({"method": "thread/realtime/sdp", "params": {"threadId": thread, "sdp": "answer"}})).await;
+    };
+    let (connected, ()) = tokio::join!(connect, accept);
+    connected.expect("the voice");
+    (codex, said.conversation)
+}
+
+/// What bot-hq told the live voice next: its words.
+async fn told_the_voice(codex: &mut Codex, thread: &str) -> String {
+    let told = codex.answer("thread/realtime/appendText", json!({})).await;
+    assert_eq!((&told["threadId"], &told["role"]), (&json!(thread), &json!("developer")));
+    told["text"].as_str().expect("words for the voice").to_string()
+}
+
+/// A start whose outcome the runner could not establish reaches a live
+/// voice from bot-hq's own answer, through the parts the app runs: the
+/// runner's word goes out as the tool's answer, Codex passes it on as the
+/// call's item, the conversation's keeper reads it there, and the voice is
+/// told. The start may have been made: it is told as not known, never as
+/// failed, with the word not to try it again; and a spoken claim that it was
+/// started is answered the same way, never with an offer to start it again.
+#[tokio::test]
+async fn a_start_of_an_outcome_not_known_reaches_the_voice_as_not_known() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    w.list.in_worktrees.store(true, Ordering::SeqCst);
+    let task = a_task(&w, "Started, it may be", "Find it out.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let (mut codex, _conversation) = a_live_voice(&w, THREAD).await;
+
+    // A turn the voice asked for: Codex starts it itself. Claude Code's reply names a session other than
+    // the one its list shows under the run's name, so the runner cannot say whether the start was made.
+    codex.say(json!({"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}}})).await;
+    w.list.says_another_id.store(true, Ordering::SeqCst);
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 901, "task_start", json!({"task": task})).await;
+    assert!(!success && answer["state"] == "unknown" && answer["code"] == "outcome_unknown" && answer["do_not_repeat"].is_string(), "{answer}");
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1, "the launch was made: the session may have started");
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "completed"}}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.starts_with("[bot-hq status]") && text.contains(&format!("starting task id {task}: outcome not known")), "{text}");
+    assert!(text.contains("do not call it failed") && text.contains("do not try it again"), "{text}");
+    assert!(!text.contains("refused") && !text.contains("not done"), "a start that may have been made was told as not made: {text}");
+
+    // The voice says that it was started: nothing confirms it, and nothing says that it failed.
+    codex.say(json!({"method": "thread/realtime/transcript/done", "params": {"threadId": THREAD, "role": "assistant", "text": "I started the task."}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.starts_with("[bot-hq check]") && text.contains("could not confirm whether it happened") && text.contains("do not try it again"), "{text}");
+    assert!(!text.contains("failed") && !text.contains("offer to do it"), "{text}");
+    w.end().await;
+}
+
+/// In one turn the voice asked for, a start the runner made, one it refused,
+/// one whose outcome it could not establish, and a second start of a task
+/// that has a run reach the voice, each as it came out of bot-hq's own
+/// answer: done, refused, not known, and not started again.
+#[tokio::test]
+async fn a_made_a_refused_and_an_unknown_start_reach_the_voice_as_each_came_out() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    w.list.in_worktrees.store(true, Ordering::SeqCst);
+    let made = a_task(&w, "Started", "Find it out.").await;
+    let not_agreed = a_task(&w, "Not agreed", "Find it out.").await;
+    let unknown = a_task(&w, "Started, it may be", "Find it out.").await;
+    for task in [made, unknown] {
+        did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    }
+    let (mut codex, _conversation) = a_live_voice(&w, THREAD).await;
+
+    codex.say(json!({"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}}})).await;
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 901, "task_start", json!({"task": made})).await;
+    assert!(success && answer["state"] == "succeeded", "{answer}");
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 902, "task_start", json!({"task": not_agreed})).await;
+    assert!(!success && answer["state"] == "failed" && answer["code"] == "not_agreed", "{answer}");
+    w.list.says_another_id.store(true, Ordering::SeqCst);
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 903, "task_start", json!({"task": unknown})).await;
+    assert!(!success && answer["state"] == "unknown" && answer["code"] == "outcome_unknown", "{answer}");
+    w.list.says_another_id.store(false, Ordering::SeqCst);
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 904, "task_start", json!({"task": made})).await;
+    assert!(!success && answer["state"] == "failed" && answer["code"] == "already_started", "{answer}");
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "completed"}}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.starts_with("[bot-hq status]"), "{text}");
+    for (task, came) in [(made, "done, then not started again, as it already has a run"), (not_agreed, "refused"), (unknown, "outcome not known")] {
+        assert!(text.contains(&format!("starting task id {task}: {came}")), "task {task} was not told as {came}: {text}");
+    }
+    assert!(!text.contains(&format!("starting task id {unknown}: refused")) && !text.contains(&format!("starting task id {made}: refused")), "{text}");
+    assert!(text.contains("what is done is done") && text.contains("what was refused was not done") && text.contains("do not call it failed"), "{text}");
+    assert!(text.contains("what already has a run was not started again"), "{text}");
+    w.end().await;
+}
+
+/// A start that Codex cut off when the Driver's turn was interrupted goes on
+/// in bot-hq: Codex reports the call as failed with no answer, and bot-hq's
+/// work on it runs to its end. The voice is told that its outcome is not
+/// known, never that it was refused, and the start is then made.
+#[tokio::test]
+async fn a_start_cut_off_by_an_interrupt_is_told_as_not_known_and_goes_on() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    w.list.in_worktrees.store(true, Ordering::SeqCst);
+    let task = a_task(&w, "Started after the interrupt", "Find it out.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let (mut codex, _conversation) = a_live_voice(&w, THREAD).await;
+
+    // Claude Code takes its time: the start is let into the area and waits there.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *w.list.hold_launch.lock().unwrap() = Some(Arc::clone(&gate));
+    codex.say(json!({"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}}})).await;
+    codex.say(json!({"id": 901, "method": "item/tool/call", "params": {"threadId": THREAD, "turnId": "t2", "callId": "call_901", "tool": "task_start", "arguments": {"task": task}}})).await;
+    for _ in 0..600 {
+        if w.list.asked.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(w.list.asked.load(Ordering::SeqCst), 1, "the task's start never reached Claude Code");
+    // The user interrupts: Codex stops waiting for the call and reports it as it does (codex-rs core,
+    // `tools/handlers/dynamic.rs`): failed, with no answer. Then the turn ends as interrupted.
+    codex.say(json!({"method": "item/completed", "params": {"threadId": THREAD, "turnId": "t2", "completedAtMs": 1, "item": {
+        "type": "dynamicToolCall", "id": "call_901", "tool": "task_start", "arguments": {"task": task}, "status": "failed", "contentItems": [], "success": false}}})).await;
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "interrupted"}}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.contains("was interrupted") && text.contains(&format!("starting task id {task}: outcome not known")) && text.contains("do not try it again"), "{text}");
+    assert!(!text.contains("refused") && !text.contains("Nothing it was working on is confirmed done"), "a start that goes on was told as not made: {text}");
+
+    // bot-hq's work goes on: the start is made, and its answer comes after all.
+    gate.add_permits(1);
+    let late = codex.hear().await;
+    assert_eq!((&late["id"], &late["result"]["success"]), (&json!(901), &json!(true)), "{late}");
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1, "the start that was cut off was not made");
+    w.end().await;
+}
+
+/// A start that failed once the area let it in is answered with bot-hq's
+/// word that its outcome is not known, never as a refusal. Such a failure
+/// can come after the launch: here the runner cannot write down how the
+/// start ended, after Claude Code was asked to start it, which it did. One
+/// that came before it is answered so too, as bot-hq does not tell which
+/// side of the launch a failure of the start came from: here the runner
+/// cannot write down that a start begins. A start refused by the tool's own
+/// checks, before the area is asked, is a refusal in plain words.
+#[tokio::test]
+async fn an_error_of_the_areas_own_start_is_answered_as_not_known() {
+    let w = world().await;
+    w.list.in_worktrees.store(true, Ordering::SeqCst);
+    let (after, before) = (a_task(&w, "Started, its end not written", "Find it out.").await, a_task(&w, "Not begun", "Find it out.").await);
+    for task in [after, before] {
+        did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    }
+    let not_known = |answer: &ToolAnswer| -> Value {
+        let said: Value = serde_json::from_str(&answer.text).unwrap_or_else(|_| panic!("not bot-hq's word, as JSON: {}", answer.text));
+        assert!(!answer.success && said["state"] == "unknown" && said["do_not_repeat"].is_string(), "{said}");
+        assert!(said["text"].as_str().is_some_and(|text| text.starts_with("what became of the start is not known")), "{said}");
+        said
+    };
+    let db = w.db().await;
+    sqlx::query("CREATE TRIGGER no_end BEFORE UPDATE OF state ON ops WHEN NEW.state IS NOT OLD.state BEGIN SELECT RAISE(ABORT, 'no room'); END").execute(&db).await.unwrap();
+    not_known(&call(&w.tools, "task_start", json!({"task": after})).await);
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1, "the start was made before its end could not be written down");
+    sqlx::query("DROP TRIGGER no_end").execute(&db).await.unwrap();
+    sqlx::query("DROP TABLE ops").execute(&db).await.unwrap();
+    db.close().await;
+    not_known(&call(&w.tools, "task_start", json!({"task": before})).await);
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1, "a start that could not be begun was made");
+    let refused = call(&w.tools, "task_start", json!({"task": before, "effort": "everything"})).await;
+    assert!(!refused.success && serde_json::from_str::<Value>(&refused.text).is_err(), "{}", refused.text);
+}
+
+/// A new task whose row could not be written after its file was saved is a
+/// making whose outcome bot-hq cannot show. Through the parts the app runs,
+/// the Driver is answered with bot-hq's word `unknown`; the live voice is
+/// told that it is not known and may have happened, never that it was
+/// refused, failed or not written, with the word not to try it again; and a
+/// spoken claim of it is answered the same way. (A library save is not
+/// known only when its write broke off, which a test cannot bring about
+/// through the bridge: `library.rs` and `tools.rs` take that one through the
+/// same functions.)
+#[tokio::test]
+async fn a_making_of_an_outcome_not_known_reaches_the_voice_as_not_known() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    let (mut codex, _conversation) = a_live_voice(&w, THREAD).await;
+    let db = w.db().await;
+    sqlx::query("CREATE TRIGGER no_room BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'no room'); END").execute(&db).await.unwrap();
+    db.close().await;
+
+    codex.say(json!({"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}}})).await;
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 901, "task_write", json!({"title": "Saved, its row not", "brief": "Find it out."})).await;
+    assert!(!success && answer["state"] == "unknown" && answer["do_not_repeat"].is_string(), "{answer}");
+    assert!(answer["text"].as_str().is_some_and(|text| text.contains("was saved as") && text.contains("It is not to be made a second time")), "{answer}");
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "completed"}}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.contains("writing a new task: outcome not known") && text.contains("may have happened"), "{text}");
+    assert!(text.contains("do not call it failed") && text.contains("do not try it again"), "{text}");
+    for never in ["refused", "not done", "not written"] {
+        assert!(!text.contains(never), "{never:?} in: {text}");
+    }
+    // The voice says that it made it: not confirmed, and never failed.
+    codex.say(json!({"method": "thread/realtime/transcript/done", "params": {"threadId": THREAD, "role": "assistant", "text": "I created the task."}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    assert!(text.starts_with("[bot-hq check]") && text.contains("could not confirm whether it happened") && text.contains("do not try it again"), "{text}");
+    assert!(!text.contains("failed") && !text.contains("offer to do it"), "{text}");
+}
+
+/// The library's refusals, the bridge's own before it writes among them,
+/// reach the voice as refused through the parts the app runs: a replace
+/// that would drop more than half of a file (the bridge's shrink guard), a
+/// create where a file is, and a write whose temporary file cannot be put
+/// down. Each says to the Driver that nothing was written, in plain words.
+/// A write that is made is done, and different writes (another file, or
+/// another mode for the same file) are told apart, never as attempts at one
+/// another.
+#[tokio::test]
+async fn the_librarys_refusals_reach_the_voice_as_refused_and_each_write_apart() {
+    const THREAD: &str = "thr_driver";
+    let w = world().await;
+    let plan = format!("{}\n", "Ship it on Friday, with the export button fixed. ".repeat(40));
+    w.put("plan.md", &plan);
+    fs::create_dir_all(w.root(PROJECT).join("blocked.md.bot-hq-tmp")).unwrap();
+    let (mut codex, _conversation) = a_live_voice(&w, THREAD).await;
+
+    codex.say(json!({"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}}})).await;
+    let (success, read) = called_and_passed_on(&mut codex, THREAD, "t2", 900, "library_read", json!({"path": "plan.md"})).await;
+    let receipt = read["receipt"].as_str().filter(|_| success).unwrap_or_else(|| panic!("no receipt: {read}")).to_string();
+    let plain = |answer: &Value, says: &str| answer["words"].as_str().is_some_and(|words| words.starts_with("nothing was written: ") && words.contains(says));
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 901, "library_write", json!({"path": "plan.md", "mode": "replace", "content": "Ship it.", "receipt": receipt})).await;
+    assert!(!success && plain(&answer, "refusing to shrink"), "{answer}");
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 902, "library_write", json!({"path": "plan.md", "mode": "create", "content": "Ship it on Monday."})).await;
+    assert!(!success && plain(&answer, "there is a file at this path already"), "{answer}");
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 903, "library_write", json!({"path": "blocked.md", "mode": "append", "content": "A note."})).await;
+    assert!(!success && plain(&answer, ""), "{answer}");
+    let (success, answer) = called_and_passed_on(&mut codex, THREAD, "t2", 904, "library_write", json!({"path": "notes.md", "mode": "append", "content": "A note."})).await;
+    assert!(success, "{answer}");
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t2", "status": "completed"}}})).await;
+    let text = told_the_voice(&mut codex, THREAD).await;
+    for (nth, came) in [("1st", "refused"), ("2nd", "refused"), ("3rd", "refused"), ("4th", "done")] {
+        assert!(text.contains(&format!("writing to the project's library (the {nth}): {came}")), "the {nth} write was not told as {came}: {text}");
+    }
+    assert!(text.contains("what was refused was not done") && text.contains("what is done is done") && !text.contains("not known"), "{text}");
+    assert_eq!(w.on_disk("plan.md"), plan, "a refused write changed the file");
+    w.end().await;
+}
+
+/// A new task whose row could not be written after its file was saved is
+/// answered with bot-hq's word `unknown`, the making's own account (its
+/// file was saved; it is not to be made a second time), and the word not to
+/// ask for it again: never as a refusal. A making refused before its file
+/// was saved is a refusal in plain words.
+#[tokio::test]
+async fn a_new_task_whose_row_failed_after_its_file_was_saved_is_not_known() {
+    let w = world().await;
+    let db = w.db().await;
+    sqlx::query("CREATE TRIGGER no_room BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'no room'); END").execute(&db).await.unwrap();
+    db.close().await;
+    let answer = call(&w.tools, "task_write", json!({"title": "Saved, its row not", "brief": "Find it out."})).await;
+    let said: Value = serde_json::from_str(&answer.text).unwrap_or_else(|_| panic!("not bot-hq's word, as JSON: {}", answer.text));
+    assert!(!answer.success && said["state"] == "unknown" && said["do_not_repeat"].is_string(), "{said}");
+    assert!(said["text"].as_str().is_some_and(|text| text.contains("was saved as") && text.contains("It is not to be made a second time")), "{said}");
+    assert_eq!(fs::read_dir(w.root(PROJECT).join("tasks")).unwrap().count(), 1, "the task's file was saved");
+    // Refused before its file was saved: plain words.
+    let refused = call(&w.tools, "task_write", json!({"title": " ", "brief": "Find it out."})).await;
+    assert!(!refused.success && serde_json::from_str::<Value>(&refused.text).is_err(), "{}", refused.text);
+}
+
 /// What a command of the window's was refused with: the kind, and the words.
 fn conflict<T: std::fmt::Debug>(came: Result<T, AppError>) -> String {
     match came {
@@ -1607,6 +1969,7 @@ async fn first_steps(codex: &mut Codex, thread: &str) {
     assert_eq!(codex.hear().await["method"], "initialized");
     codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
     codex.answer("thread/start", json!({"thread": {"id": thread}, "model": "gpt-6-astra", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}})).await;
+    codex.answer("thread/inject_items", json!({})).await;
 }
 
 /// The Driver's status, once `holds` of it.
@@ -1761,6 +2124,7 @@ async fn decision_record_requires_the_user_source_and_preserves_corrections() {
     assert_eq!(codex.hear().await["method"],"initialized");
     codex.answer("account/read",json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true})).await;
     codex.answer("thread/start",json!({"thread":{"id":"decision-thread"},"model":"test","approvalPolicy":"on-request","sandbox":{"type":"readOnly"}})).await;
+    codex.answer("thread/inject_items",json!({})).await;
     codex.answer("turn/start",json!({"turn":{"id":"t1","status":"inProgress","items":[]}})).await;
     async fn save(c: &mut Codex, id: i64, args: Value) -> Value {
         c.say(json!({"id":id,"method":"item/tool/call","params":{"threadId":"decision-thread","turnId":"t1","callId":format!("c{id}"),"tool":"library_write","arguments":args}})).await;

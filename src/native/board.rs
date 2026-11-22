@@ -183,12 +183,41 @@ pub struct OpView {
     pub finished_at: Option<String>,
 }
 
+/// The Claude model and effort a run's start ASKED Claude Code for, as that
+/// start saved them. Only what was requested: nothing here says what the
+/// session runs with, which bot-hq does not read back. `null` in a field:
+/// the start asked for none (the session's own settings or Claude Code's
+/// default decide, and bot-hq does not know which).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RequestedView {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// A run with its messages, as they stand in line, and its copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct RunDetail {
     pub run: RunView,
     pub messages: Vec<MessageView>,
     pub copies: Vec<CopyView>,
+    /// What the run's own start requested. `null`: its start saved no
+    /// selection that can be read (a run started before bot-hq saved one).
+    pub requested: Option<RequestedView>,
+}
+
+/// The selection a run's start saved, from that start's payload: `None`
+/// when there is none, or when what is there is no selection. A field that
+/// is neither text nor `null` makes the whole unreadable, so that nothing
+/// is shown as asked for that was not.
+fn requested_of(payload: &str) -> Option<RequestedView> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let selection = value.get("selection")?.as_object()?;
+    let field = |name: &str| match selection.get(name) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(text)) => Some(Some(text.clone())),
+        Some(_) => None,
+    };
+    Some(RequestedView { model: field("model")?, effort: field("effort")? })
 }
 
 /// One task, whole.
@@ -392,7 +421,18 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
             .iter()
             .map(|row| Ok(CopyView { session: row.try_get("claude_session_id")?, cwd: row.try_get("cwd")?, first_seen_at: row.try_get("first_seen_at")?, stopped_at: row.try_get("stopped_at")?, note: row.try_get("note")? }))
             .collect::<Result<Vec<_>>>()?;
-        runs.push(RunDetail { run, messages, copies });
+        // The start that made the run wrote the run's name into its payload when it reserved the run. A
+        // later start that was refused because this run went on is linked to the run too, and names none.
+        let started: Option<String> = sqlx::query_scalar(
+            "SELECT payload FROM ops WHERE run_id = ? AND kind = 'start' AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.name') END = ? ORDER BY id LIMIT 1",
+        )
+        .bind(run.id)
+        .bind(&run.name)
+        .fetch_optional(&mut *read)
+        .await?
+        .flatten();
+        let requested = started.as_deref().and_then(requested_of);
+        runs.push(RunDetail { run, messages, copies, requested });
     }
     // What set an operation going is read from its payload when that is JSON which names it: a payload is whatever its writer wrote.
     let ops = sqlx::query(
@@ -642,5 +682,62 @@ mod tests {
         let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
         assert_eq!(whole["runs"][0]["messages"][1], json!({"id": 7, "tag": "fu-0000000000a2", "text": "A", "from": "user", "state": "queued", "route": null, "offers": 0, "created_at": "m7", "claimed_at": null, "accepted_at": null, "sent_again": true}));
         assert_eq!(whole["ops"][2], json!({"id": 1, "kind": "start", "by": "user", "state": "succeeded", "outcome": "started: ok", "trigger": null, "run": 2, "started_at": "s1", "finished_at": "f1"}));
+    }
+
+    /// What each run's own start asked Claude Code for: read from the start
+    /// operation that reserved the run (its payload names the run), never
+    /// from a later start that was refused because the run went on.
+    #[tokio::test]
+    async fn each_run_shows_the_model_and_effort_its_own_start_requested() {
+        let db = world().await;
+        // Run 2: its start asked for both. A later start, refused because run 2 went on, asked for others and is linked to run 2 too.
+        sqlx::query("UPDATE ops SET payload = ? WHERE id = 1").bind(json!({"name": "bhq-pilot-t1-r2-bbbb", "selection": {"model": "opus", "effort": "high"}}).to_string()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, outcome) VALUES (1, 2, 'start', 'driver', ?, 'failed', 'already_started: it goes on')")
+            .bind(json!({"selection": {"model": "haiku", "effort": "max"}}).to_string()).execute(db.pool()).await.unwrap();
+        // Run 1: a start that names no run is linked to it with a lower id than its own, so that
+        // neither order nor link alone picks the right one. Its own start asked for an effort and no model.
+        sqlx::query("INSERT INTO ops (id, task_id, run_id, kind, requested_by, payload, state, outcome) VALUES (0, 1, 1, 'start', 'driver', ?, 'failed', 'already_started: it goes on')")
+            .bind(json!({"selection": {"model": "sonnet", "effort": "medium"}}).to_string()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state) VALUES (1, 1, 'start', 'user', ?, 'succeeded')")
+            .bind(json!({"name": "bhq-pilot-t1-r1-aaaa", "selection": {"model": null, "effort": "low"}}).to_string()).execute(db.pool()).await.unwrap();
+        let runs = detail(&db, 1).await.unwrap().unwrap().runs;
+        let requested: Vec<_> = runs.iter().map(|r| (r.run.id, r.requested.clone())).collect();
+        assert_eq!(requested, [
+            (2, Some(RequestedView { model: Some("opus".into()), effort: Some("high".into()) })),
+            (1, Some(RequestedView { model: None, effort: Some("low".into()) })),
+        ]);
+        let sent = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
+        assert_eq!((&sent["runs"][0]["requested"], &sent["runs"][1]["requested"]), (&json!({"model": "opus", "effort": "high"}), &json!({"model": null, "effort": "low"})));
+    }
+
+    /// A run started before bot-hq saved a selection has none: nothing is
+    /// made up for it. A start that saved one with neither field asked for
+    /// says so, which is not the same as having saved nothing.
+    #[tokio::test]
+    async fn a_run_whose_start_saved_no_selection_shows_none() {
+        let db = world().await;
+        // Run 3's start, from before selections were saved: it names the run and nothing more.
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state) VALUES (3, 3, 'start', 'user', ?, 'succeeded')")
+            .bind(json!({"name": "bhq-pilot-t3-r1-cccc"}).to_string()).execute(db.pool()).await.unwrap();
+        let read = detail(&db, 3).await.unwrap().unwrap();
+        assert_eq!(read.runs[0].requested, None);
+        assert_eq!(serde_json::to_value(&read).unwrap()["runs"][0]["requested"], json!(null));
+        // Run 2's start in the world has an empty payload; run 1 has no start at all.
+        let read = detail(&db, 1).await.unwrap().unwrap();
+        assert_eq!(read.runs.iter().map(|r| r.requested.clone()).collect::<Vec<_>>(), [None, None]);
+
+        // Saved, with nothing asked for: both fields are absent, and that is said.
+        sqlx::query("UPDATE ops SET payload = ? WHERE run_id = 3").bind(json!({"name": "bhq-pilot-t3-r1-cccc", "selection": {"model": null, "effort": null}}).to_string()).execute(db.pool()).await.unwrap();
+        assert_eq!(detail(&db, 3).await.unwrap().unwrap().runs[0].requested, Some(RequestedView { model: None, effort: None }));
+
+        // What cannot be read as a selection is not shown as one.
+        for payload in [
+            "not json".to_string(),
+            json!({"name": "bhq-pilot-t3-r1-cccc", "selection": "opus"}).to_string(),
+            json!({"name": "bhq-pilot-t3-r1-cccc", "selection": {"model": 4, "effort": "high"}}).to_string(),
+        ] {
+            sqlx::query("UPDATE ops SET payload = ? WHERE run_id = 3").bind(&payload).execute(db.pool()).await.unwrap();
+            assert_eq!(detail(&db, 3).await.unwrap().unwrap().runs[0].requested, None, "{payload}");
+        }
     }
 }

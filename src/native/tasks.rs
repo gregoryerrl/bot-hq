@@ -299,7 +299,9 @@ impl Tasks {
             .bind(&at)
             .execute(self.db.pool())
             .await
-            .with_context(|| format!("the file of task {number} was saved as {path}, and its row could not be written. The task is not lost: the next look at the project's tasks makes its row. It is not to be made a second time"))?
+            .with_context(|| format!("the file of task {number} was saved as {path}, and its row could not be written. The task is not lost: the next look at the project's tasks makes its row. It is not to be made a second time"))
+            // After the file was saved: what became of the making is not known to whoever asked for it.
+            .map_err(crate::native::library::unsettled)?
             .last_insert_rowid();
         Ok(Created { task, number, path, said })
     }
@@ -423,6 +425,18 @@ impl Tasks {
     /// What became of that line is told beside the status: a line that could
     /// not be written takes nothing back. A task that has the status already
     /// is left as it is.
+    ///
+    /// **No task goes back to an idea while a run of it has not ended**,
+    /// whatever its session was last seen doing: a session that is idle,
+    /// asleep, not seen, or not yet seen to start is still the run's. The
+    /// refusal writes nothing. The run's end is the one that settles it, and
+    /// is tested in the same statement that writes the status, so a start
+    /// that reserves its run at the same moment is either seen here or sees
+    /// the idea itself (the runner asks again, as it reserves, whether the
+    /// task is an idea).
+    /// A task that is an idea already, with a run that has not ended (from
+    /// before this rule), is left as it is: it is put right by marking it
+    /// agreed, done or dropped, which touches no run.
     pub async fn set_status(&self, task: i64, status: &str, by: Actor) -> Result<Marked> {
         let what = match status {
             "idea" => "back to an idea",
@@ -437,7 +451,26 @@ impl Tasks {
             return Ok(Marked { status: had, logged: None });
         }
         let at = now();
-        sqlx::query("UPDATE tasks SET status = ?, status_by = ?, status_at = ?, updated_at = ? WHERE id = ?").bind(status).bind(by.word()).bind(&at).bind(&at).bind(task).execute(self.db.pool()).await?;
+        // Back to an idea only while no run of the task is unended: tested where it is written, in one
+        // statement, so that no run reserved meanwhile is missed.
+        let written = sqlx::query(
+            "UPDATE tasks SET status = ?1, status_by = ?2, status_at = ?3, updated_at = ?3 WHERE id = ?4
+               AND (?1 <> 'idea' OR NOT EXISTS (SELECT 1 FROM runs WHERE runs.task_id = tasks.id AND runs.ended_at IS NULL))",
+        )
+        .bind(status)
+        .bind(by.word())
+        .bind(&at)
+        .bind(task)
+        .execute(self.db.pool())
+        .await?
+        .rows_affected();
+        if written == 0 {
+            let unended: Option<String> = sqlx::query_scalar("SELECT name_tag FROM runs WHERE task_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1").bind(task).fetch_optional(self.db.pool()).await?;
+            let run = unended.map(|name| format!("its run {name}")).unwrap_or_else(|| "a run of it".to_string());
+            anyhow::bail!(
+                "task {number} is not put back to an idea while {run} has not ended, whatever its session was last seen doing: nothing was changed. It can still be marked agreed, done or dropped, and can go back to an idea once the run has ended"
+            );
+        }
         let logged = self.log_held(&project, task, number, by, what).await;
         Ok(Marked { status: status.to_string(), logged: Some(logged) })
     }

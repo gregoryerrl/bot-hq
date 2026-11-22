@@ -25,6 +25,7 @@ import type {
   NativeHealthView,
   NativeProjectView,
   ReportView,
+  RequestedView,
   RunView,
   SentAgainView,
   TaskStartedView,
@@ -104,11 +105,26 @@ export function tasksByStatus(tasks: TaskView[]): TaskGroup[] {
 }
 
 /** The statuses that can be said of the task now: every other one, whatever
- *  its session is doing. A status is somebody's word about the task, and a
- *  word said by mistake is taken back the same way (a task marked done while
- *  its session remains is reopened without touching the session). */
+ *  its session is doing, except an idea while it has a run that is not over
+ *  (`task.run`), however that run's session was last seen. A status is
+ *  somebody's word about the task, and a word said by mistake is taken back
+ *  the same way (a task marked done while its session remains is reopened
+ *  without touching the session). bot-hq refuses the idea itself as well:
+ *  this only keeps the button away. */
 export function marksFor(task: TaskView): string[] {
-  return ["idea", "agreed", "done", "dropped"].filter((status) => status !== task.status);
+  return ["idea", "agreed", "done", "dropped"].filter((status) => status !== task.status && !(status === "idea" && task.run !== null));
+}
+
+/** Why the task is not offered "Back to an idea" now, or `null` when it is
+ *  (or is an idea already, and nothing is wrong with that). A task that is an
+ *  idea while its run is not over (put back before bot-hq refused that) is
+ *  told how it is put right: an ordinary mark, which touches no session. */
+export function ideaNote(task: TaskView): string | null {
+  if (task.run === null) return null;
+  if (task.status === "idea") {
+    return "This task is an idea while its session is not over. It is not started again from here: mark it agreed, done or dropped to put it right. That leaves the session as it is.";
+  }
+  return "Back to an idea is offered once its session is over: a task is replanned only when no session of it is going.";
 }
 
 /** A mark's button. */
@@ -397,6 +413,20 @@ export function opWords(op: Pick<OpView, "kind" | "by" | "trigger">): { what: st
     return { what: "delivery at rest, tried by bot-hq itself", by: `for ${whose} message` };
   }
   return { what: op.trigger ? `${op.kind} (set going by: ${op.trigger})` : op.kind, by: fromWord(op.by) };
+}
+
+/** Said beside a run's requested model and effort: they are what was asked, not what runs. */
+export const REQUESTED_NOTE =
+  "What its start asked Claude Code for. bot-hq does not read back which model or effort the session actually runs with.";
+
+/**
+ * The Claude model and effort a run's start requested, in words, each as it was saved. A field
+ * the start left out is "none requested"; a start that saved no selection that can be read, as one
+ * from before bot-hq saved them, has both "not recorded". Nothing is made up.
+ */
+export function requestedWords(requested: RequestedView | null): { model: string; effort: string; recorded: boolean } {
+  if (requested === null) return { model: "not recorded", effort: "not recorded", recorded: false };
+  return { model: requested.model ?? "none requested", effort: requested.effort ?? "none requested", recorded: true };
 }
 
 /** What sending again can do, for whoever is about to. */

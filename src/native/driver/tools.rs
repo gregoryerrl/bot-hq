@@ -167,7 +167,9 @@ pub trait Area: Send + Sync + 'static {
 /// The app's own area, through its owner: each call is let in like a
 /// command of the window's, and the area's end waits for it.
 impl Area for Handle<Native> {
-    fn research<'a>(&'a self, project: &'a str, thread: String, question: String, rules: Value, repo: Option<(PathBuf,Refuses)>) -> BoxFuture<'a,Result<String>> { Box::pin(async move { Ok(self.drivers()?.research(project,thread,question,rules,repo).await?) }) }
+    fn research<'a>(&'a self, project: &'a str, thread: String, question: String, rules: Value, repo: Option<(PathBuf,Refuses)>) -> BoxFuture<'a,Result<String>> {
+        Box::pin(async move { self.drivers()?.research(project, thread, question, rules, repo).await.map_err(lookup_refused) })
+    }
     fn decision_source<'a>(&'a self, project: &'a str, thread: &'a str, source: &'a str) -> BoxFuture<'a, Result<(i64,String,String)>> {
         Box::pin(async move { self.drivers()?.decision_source(project, thread, source).await })
     }
@@ -184,6 +186,8 @@ impl Area for Handle<Native> {
         Box::pin(async move { self.admit()?.page_with_text(task).await })
     }
 
+    // A making and a revision mark their failures that come after a save (the library's write, a new
+    // task's row after its file was saved); every other failure of theirs is a refusal made before it.
     fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>> {
         Box::pin(async move { self.admit()?.create(project, title, source, brief, Actor::Driver).await })
     }
@@ -197,7 +201,9 @@ impl Area for Handle<Native> {
     }
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
-        Box::pin(async move { self.admit()?.start_selected(task, Actor::Driver, selection,None).await })
+        // Once let in, a start can fail after its launch: what became of it is not known. A refusal to let
+        // it in at all is a refusal; the runner's own refusals are its report, not a failure.
+        Box::pin(async move { self.admit()?.start_selected(task, Actor::Driver, selection,None).await.map_err(|failed| library::unsettled(failed.context("what became of the start is not known"))) })
     }
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
@@ -812,21 +818,71 @@ fn is_task_path(key: &str) -> bool {
 /// What a call came to: whether it did what it was for, and what to say.
 type Told = Result<(bool, Value)>;
 
+/// The tools that change something. What one of them came to is told to
+/// the voice of the Driver (`ground.rs`), and a change's answer that does
+/// not fit still says what it came to ([`answer_of`]).
+pub(super) const CHANGES: [&str; 6] = ["library_write", "task_write", "task_mark", "task_start", "task_follow_up", "research_start"];
+
+/// A write's failure, in words that say what is known of it: one marked
+/// [`library::NotKnown`] (the write's task broke off: `library::made`) may
+/// have saved something, and any other saved nothing.
+fn as_written(failed: anyhow::Error) -> anyhow::Error {
+    if library::not_known(&failed) {
+        failed.context("nothing is known to have been written")
+    } else {
+        failed.context("nothing was written")
+    }
+}
+
+/// A lookup's start that the keeper did not take: one whose keeper went
+/// away without answering may have been started, so what became of it is
+/// not known; any other is a refusal.
+fn lookup_refused(refused: super::keep::Refused) -> anyhow::Error {
+    if refused.is_unknown() {
+        library::unsettled(anyhow::Error::from(refused).context("what became of the lookup is not known"))
+    } else {
+        refused.into()
+    }
+}
+
+/// What bot-hq answers a call whose outcome is not known: the word the
+/// runner gives a start it cannot settle, the failure's own words made safe,
+/// and the word, as the Driver's instructions have it, not to make it
+/// again but to tell the user. The host answers so for a call whose work
+/// broke off.
+pub(super) fn answer_not_known(failed: &anyhow::Error) -> Value {
+    json!({
+        "state": "unknown",
+        "code": "outcome_unknown",
+        "text": short(&format!("{failed:#}"), ACCOUNT_BYTES),
+        "do_not_repeat": "What became of this is not known: it may have been done. It is not to be made again: tell the user, and read what it would have changed to see what became of it.",
+    })
+}
+
 /// What a call came to, as its answer: its JSON when that is within `most`
-/// bytes, or the refusal's own words, made safe and cut to size. An answer
-/// that is over is refused whole and never cut: a part of a JSON text is no
-/// JSON. (Every tool of bot-hq's own builds its answer to fit; this is for
-/// what the meeting's readers hand back.)
-fn answer_of(told: Told, most: usize) -> ToolAnswer {
+/// bytes, or the refusal's own words, made safe and cut to size, or, for a
+/// failure marked [`library::NotKnown`], bot-hq's word that its outcome is
+/// not known. An answer that is over is refused whole and never cut: a part
+/// of a JSON text is no JSON. (Every tool of bot-hq's own builds its answer
+/// to fit; this is for what the meeting's readers hand back.) A `change`'s
+/// answer that is over still says what the change came to: one that was
+/// made is done, and one that was not is not known, as its words that would
+/// say why cannot be given.
+fn answer_of(told: Told, most: usize, change: bool) -> ToolAnswer {
     match told {
         Ok((did, value)) => {
             let text = value.to_string();
             if text.len() <= most {
-                ToolAnswer { success: did, text }
-            } else {
-                ToolAnswer { success: false, text: format!("the answer was {} bytes, more than a tool's answer holds ({most}): ask for less at once", text.len()) }
+                return ToolAnswer { success: did, text };
+            }
+            let over = format!("the answer was {} bytes, more than a tool's answer holds ({most})", text.len());
+            match (change, did) {
+                (false, _) => ToolAnswer { success: false, text: format!("{over}: ask for less at once") },
+                (true, true) => ToolAnswer { success: true, text: json!({"done": true, "answer": over, "next": "Read what it changed to see what became of it."}).to_string() },
+                (true, false) => ToolAnswer { success: false, text: answer_not_known(&anyhow::anyhow!(over)).to_string() },
             }
         }
+        Err(failed) if library::not_known(&failed) => ToolAnswer { success: false, text: answer_not_known(&failed).to_string() },
         Err(refused) => ToolAnswer { success: false, text: short(&format!("{refused:#}"), ACCOUNT_BYTES) },
     }
 }
@@ -969,7 +1025,7 @@ impl DriverTools {
             let source = needed(&args,"source")?;
             let (row,at,text) = self.area.decision_source(&self.project, thread.context("missing source thread")?, source).await?;
             let corrects = number_of(&args, "corrects", i64::MAX as u64)?.map(|n| n as i64);
-            let noted = super::memory::write_decision(&self.library,&self.project,row,&at,&text,needed(&args,"content")?,corrects).await?;
+            let noted = super::memory::write_decision(&self.library,&self.project,row,&at,&text,needed(&args,"content")?,corrects).await.map_err(as_written)?;
             return Ok((true, match noted {
                 Noted::Saved(said) => json!({"decision":row,"outcome":account_of(&said)}),
                 Noted::Already => json!({"decision":row,"unchanged":true}),
@@ -1016,7 +1072,7 @@ impl DriverTools {
             Err(refused) if library::is_conflict(&refused) => {
                 bail!("nothing was written: the file is not as the read behind this write saw it ({refused:#}). Read it again, and redo the change over what it holds now")
             }
-            Err(refused) => Err(refused.context("nothing is known to have been written")),
+            Err(failed) => Err(as_written(failed)),
         }
     }
 
@@ -1027,7 +1083,7 @@ impl DriverTools {
     async fn note_of_the_day(&self, mode: &str, content: &str, receipt: Option<&str>) -> Told {
         ensure!(mode == "append", "`{SUMMARY_FILE}` is only added to, a note at a time: use mode append with the note alone, without a heading. bot-hq puts its own date above the day's notes");
         ensure!(receipt.is_none(), "a receipt is for mode replace only: append takes none");
-        let noted = write_daily_summary(&self.library, &self.project, chrono::Utc::now().date_naive(), content).await?;
+        let noted = write_daily_summary(&self.library, &self.project, chrono::Utc::now().date_naive(), content).await.map_err(as_written)?;
         match noted {
             Noted::Saved(said) => {
                 let mut answer = account_of(&said);
@@ -1244,7 +1300,8 @@ impl DriverTools {
         if args.get("task").is_none_or(Value::is_null) {
             ensure!(text_of(&args, "receipt")?.is_none() && text_of(&args, "decisions")?.is_none(), "a new task takes a title, a source and a brief. (To revise a task, name it as `task`.)");
             let (title, source, brief) = (needed(&args, "title")?, text_of(&args, "source")?.filter(|source| !source.trim().is_empty()), text_of(&args, "brief")?.unwrap_or_default());
-            // A refusal that says the task's file was saved says so itself, and that the task is not to be made twice.
+            // A failure after the task's file was saved says so itself, and that the task is not to be made
+            // twice; it is marked, and answered as not known.
             let made = self.area.create(&self.project, title, source, brief).await?;
             let mut answer = account_of(&made.said);
             answer.insert("task".into(), json!(made.task));
@@ -1268,7 +1325,7 @@ impl DriverTools {
         for (name, given, shown) in [("brief", brief.is_some(), brief_shown), ("decisions", decisions.is_some(), decisions_shown)] {
             ensure!(!given || shown, "that read did not show the task's {name} whole and as they are (they are too long for one answer), so nothing can replace them from it. The user can edit the file");
         }
-        match self.area.revise(task, &receipt.path, &receipt.raw, Revision { brief, decisions }).await.context("nothing is known to have been written")? {
+        match self.area.revise(task, &receipt.path, &receipt.raw, Revision { brief, decisions }).await.map_err(as_written)? {
             Revised::Saved(said) => {
                 let mut answer = account_of(&said);
                 answer.insert("task".into(), json!(task));
@@ -1421,7 +1478,7 @@ impl Tools for DriverTools {
         Box::pin(async move {
             let began = Instant::now();
             let (most, told) = self.answer(&call.tool, &call.arguments, call.thread_id.as_deref()).await;
-            let answer = answer_of(told, most);
+            let answer = answer_of(told, most, CHANGES.contains(&call.tool.as_str()));
             // What was asked and answered stays out of the log: the tool, how long, how much, how it went.
             let tool = NAMES.iter().find(|name| **name == call.tool).copied().unwrap_or("(no such tool)");
             tracing::info!(target: "native_driver", tool, ms = began.elapsed().as_millis() as u64, bytes = answer.text.len(), did = answer.success, "a tool call of the Driver's");
@@ -1477,7 +1534,7 @@ pub fn specs() -> Value {
             json!({"task": whole, "run": whole, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}, "revision": text}), &["task", "run"]),
         tool("task_write", "Make a task, or revise one. Without `task`: a new task from `title`, an optional `source` (where it came from) and a `brief`; it begins as an idea. With `task`: replace its `brief`, its `decisions`, or both, each whole; this needs the `receipt` of the task_read it was written from, and lands only if the task's file is still exactly what that read saw.",
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
-        tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.)",
+        tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.) idea is refused, with nothing changed, while the task has a session that is not over, whatever that session is doing.",
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
         tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started, and only while the project has room for one more.",
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
@@ -1867,19 +1924,124 @@ mod tests {
 
     /// An answer is a call's JSON when it fits, and is refused whole when
     /// it does not: never a part of it. A refusal is its own words, made
-    /// safe and cut to size.
+    /// safe and cut to size. A change's answer that does not fit keeps what
+    /// the change came to: one that was made is done, and one that was not
+    /// is not known, as its words cannot be given.
     #[test]
     fn an_answer_that_does_not_fit_is_refused_whole() {
         let fits = json!({"text": "x".repeat(40)});
-        assert_eq!(answer_of(Ok((true, fits.clone())), fits.to_string().len()), ToolAnswer { success: true, text: fits.to_string() });
+        assert_eq!(answer_of(Ok((true, fits.clone())), fits.to_string().len(), false), ToolAnswer { success: true, text: fits.to_string() });
         // What the call came to is kept: one that did not do it says so, with its account.
-        assert_eq!(answer_of(Ok((false, fits.clone())), 1_000), ToolAnswer { success: false, text: fits.to_string() });
-        let over = answer_of(Ok((true, fits.clone())), fits.to_string().len() - 1);
+        assert_eq!(answer_of(Ok((false, fits.clone())), 1_000, false), ToolAnswer { success: false, text: fits.to_string() });
+        let over = answer_of(Ok((true, fits.clone())), fits.to_string().len() - 1, false);
         assert!(!over.success && over.text.contains("more than a tool's answer holds") && !over.text.contains("xxxx"), "{over:?}");
         let token = token();
-        let refused = answer_of(Err(anyhow::anyhow!("the file holds {token} {}", "r".repeat(5_000)).context("nothing was written")), 1_000);
+        let refused = answer_of(Err(anyhow::anyhow!("the file holds {token} {}", "r".repeat(5_000)).context("nothing was written")), 1_000, false);
         assert!(!refused.success && refused.text.starts_with("nothing was written: the file holds [redacted: ") && free_of(&token, &refused.text), "{}", &refused.text[..80]);
         assert!(refused.text.len() <= ACCOUNT_BYTES + 3 && refused.text.ends_with('…'));
+        // A change: made, it is done; not made, it is not known.
+        let made = answer_of(Ok((true, fits.clone())), fits.to_string().len() - 1, true);
+        let said: Value = serde_json::from_str(&made.text).expect("bot-hq's own words, as JSON");
+        assert!(made.success && said["done"] == true && said["answer"].as_str().is_some_and(|why| why.contains("more than a tool's answer holds")) && !made.text.contains("xxxx"), "{made:?}");
+        let unmade = answer_of(Ok((false, fits.clone())), fits.to_string().len() - 1, true);
+        let said: Value = serde_json::from_str(&unmade.text).expect("bot-hq's own words, as JSON");
+        assert!(!unmade.success && said["state"] == "unknown" && said["do_not_repeat"].is_string() && !unmade.text.contains("xxxx"), "{unmade:?}");
+    }
+
+    /// A change whose own operation failed in a way that may have come after
+    /// the change was made carries the library's mark, and is answered with
+    /// bot-hq's word `unknown`, its words made safe, and the word not to ask
+    /// for it again, also under further words; any other failure is a
+    /// refusal in plain words. A write's failure says which it was.
+    #[test]
+    fn a_change_that_may_have_been_made_is_answered_as_not_known() {
+        let token = token();
+        for failed in [
+            library::unsettled(anyhow::anyhow!("database is locked {token}").context("what became of the start is not known")),
+            library::unsettled(anyhow::anyhow!("database is locked {token}").context("what became of the start is not known")).context("and more words"),
+        ] {
+            let answer = answer_of(Err(failed), 1_000, true);
+            let said: Value = serde_json::from_str(&answer.text).unwrap_or_else(|_| panic!("not bot-hq's word, as JSON: {}", answer.text));
+            assert!(!answer.success && said["state"] == "unknown" && said["do_not_repeat"].is_string(), "{said}");
+            let text = said["text"].as_str().unwrap_or_default();
+            assert!(text.contains("what became of the start is not known") && text.contains("database is locked") && free_of(&token, text), "{said}");
+        }
+        let refused = answer_of(Err(anyhow::anyhow!("`task` is needed")), 1_000, true);
+        assert!(!refused.success && serde_json::from_str::<Value>(&refused.text).is_err(), "{}", refused.text);
+        let saved_or_not = as_written(library::unsettled(anyhow::anyhow!("Is a directory")));
+        assert!(format!("{saved_or_not:#}").starts_with("nothing is known to have been written: ") && library::not_known(&saved_or_not));
+        let refused = as_written(anyhow::anyhow!("'notes.md' is not written: it is a file the Driver may not read"));
+        assert!(format!("{refused:#}").starts_with("nothing was written: ") && !library::not_known(&refused));
+    }
+
+    /// A lookup whose keeper went away without answering may have been
+    /// started: not known. A lookup the keeper refused is a refusal.
+    #[test]
+    fn a_lookup_whose_keeper_never_answered_is_not_known() {
+        let gone = lookup_refused(super::super::keep::Refused::unknown("the keeper's work broke off"));
+        assert!(library::not_known(&gone) && format!("{gone:#}").starts_with("what became of the lookup is not known: "), "{gone:#}");
+        let refused = lookup_refused(super::super::keep::Refused("a lookup runs already".to_string()));
+        assert!(!library::not_known(&refused), "{refused:#}");
+    }
+
+    /// What bot-hq answers a change goes on to the voice as it is, from the
+    /// library's own word through `answer_of` and Codex's item to the
+    /// ledger's note and its answer to a spoken claim. A library save whose
+    /// write broke off (the bridge's blocking task ended: a `JoinError`,
+    /// wrapped as the bridge wraps it) may have saved the file: a library
+    /// write and a task's revision that failed so are told as not known,
+    /// with the word not to try them again, and a spoken claim of them is
+    /// answered so; never as refused, failed or not written. A conflict and
+    /// the bridge's refusal before it writes (the shrink guard) are refused,
+    /// as is a refusal of the tool's own checks; a change made whose answer
+    /// was too long to give whole is done. Writes to different files are
+    /// told apart.
+    #[tokio::test]
+    async fn what_bot_hq_answers_a_change_reaches_the_voice_as_it_is() {
+        use super::super::ground::Ledger;
+        let passed_on = |id: &str, turn: &str, tool: &str, arguments: Value, answer: &ToolAnswer| {
+            json!({"threadId": "thr", "turnId": turn, "item": {"type": "dynamicToolCall", "id": id, "tool": tool, "arguments": arguments,
+                "status": if answer.success { "completed" } else { "failed" }, "success": answer.success, "contentItems": [{"type": "inputText", "text": answer.text}]}})
+        };
+        let turn = |id: &str, status: &str| json!({"threadId": "thr", "turn": {"id": id, "status": status}});
+        let broke_off = || async {
+            let cut = tokio::spawn(std::future::pending::<()>());
+            cut.abort();
+            let joined = cut.await.expect_err("ended from outside");
+            library::made(Err::<String, _>(joined).context("CL write task panicked")).expect_err("a write that broke off was told as made")
+        };
+        let (write, revision) = (answer_of(Err(as_written(broke_off().await)), ANSWER_BYTES, true), answer_of(Err(as_written(broke_off().await)), ANSWER_BYTES, true));
+        let mut ledger = Ledger::default();
+        ledger.observe("turn/started", &turn("t1", "inProgress"));
+        ledger.observe("item/completed", &passed_on("c1", "t1", "library_write", json!({"path": "notes.md", "mode": "append", "content": "A note."}), &write));
+        ledger.observe("item/completed", &passed_on("c2", "t1", "task_write", json!({"task": 4, "receipt": "r-1", "brief": "Say how."}), &revision));
+        let note = ledger.observe("turn/completed", &turn("t1", "completed")).expect("a status note");
+        assert!(note.contains("writing to the project's library: outcome not known") && note.contains("writing task id 4: outcome not known"), "{note}");
+        assert!(note.contains("may have happened") && note.contains("do not call it failed") && note.contains("do not try it again"), "{note}");
+        for never in ["refused", "not done", "not written", "failed:"] {
+            assert!(!note.contains(never), "{never:?} in: {note}");
+        }
+        let verdict = ledger.verdict("I saved the note and updated the task.").expect("a check");
+        assert!(verdict.note().contains("could not confirm whether it happened") && verdict.note().contains("do not try it again"), "{}", verdict.note());
+        assert!(!verdict.note().contains("tell the user it failed") && !verdict.note().contains("offer to do it") && verdict.row().contains("it may have"), "{}", verdict.row());
+        // Controls: the library's word for a conflict and for the bridge's own refusal before it writes, a
+        // refusal of the tool's own checks, and a change made whose answer was too long.
+        let conflict = library::made(Err(library::a_conflict("'plan.md' changed since it was read"))).expect_err("a conflict was told as made");
+        assert!(library::is_conflict(&conflict) && !library::not_known(&conflict), "{conflict:#}");
+        let conflict = answer_of(Err(anyhow::anyhow!("nothing was written: there is a file at this path already ({conflict:#})")), ANSWER_BYTES, true);
+        let shrink = library::made(Err(anyhow::anyhow!("refusing to shrink 'plan.md' from 2000 to 600 bytes (more than half of it would go)"))).expect_err("a refusal was told as made");
+        let shrink = answer_of(Err(as_written(shrink)), ANSWER_BYTES, true);
+        assert!(shrink.text.starts_with("nothing was written: refusing to shrink"), "{}", shrink.text);
+        let own_check = answer_of(Err(anyhow::anyhow!("`modes` is no argument of library_write")), ANSWER_BYTES, true);
+        let made = answer_of(Ok((true, json!({"saved": "todo.md", "account": "x".repeat(ANSWER_BYTES)}))), ANSWER_BYTES, true);
+        let mut ledger = Ledger::default();
+        for (id, path, answer) in [("c3", "plan.md", &conflict), ("c4", "plan.md", &shrink), ("c5", "notes.md", &own_check), ("c6", "todo.md", &made)] {
+            ledger.observe("item/completed", &passed_on(id, "t2", "library_write", json!({"path": path, "mode": "replace"}), answer));
+        }
+        let note = ledger.observe("turn/completed", &turn("t2", "completed")).expect("a status note");
+        assert!(note.contains("writing to the project's library (the 1st): refused") && note.contains("writing to the project's library (the 2nd): refused"), "{note}");
+        assert!(note.contains("writing to the project's library (the 3rd): done") && note.contains("what is done is done") && !note.contains("not known"), "{note}");
+        assert_eq!(ledger.verdict("I saved the note."), None, "a write was made");
     }
 
     /// A task file is one under the task folder, in any letter case.

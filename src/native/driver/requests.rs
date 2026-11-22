@@ -1151,8 +1151,17 @@ impl Requests {
         let failed = format!("bot-hq could not handle {}. Nothing was answered in the user's name.", request.method);
         // Codex still waits when nothing was sent for it and it has not cleared the request itself.
         let codex_waits = already_sent.is_none() && !matches!(was, Stage::Settled(Settled::Cleared | Settled::Ended(_)));
+        // A call of a tool whose work broke off is answered as a tool's answer: an error would reach the
+        // Driver's thread as words of Codex's own. A change may have been made: its answer is bot-hq's word
+        // that what became of it is not known. A read made nothing, and can be asked for again.
+        let tool = request.params.get("tool").and_then(Value::as_str).unwrap_or_default();
+        let answer = match (request.method.as_str(), super::tools::CHANGES.contains(&tool)) {
+            (TOOL_CALL, true) => ServerAnswer::Result(json!({"success": false, "contentItems": [{"type": "inputText", "text": super::tools::answer_not_known(&anyhow::anyhow!(failed.clone())).to_string()}]})),
+            (TOOL_CALL, false) => ServerAnswer::Result(json!({"success": false, "contentItems": [{"type": "inputText", "text": format!("{failed} It can be asked for again.")}]})),
+            _ => ServerAnswer::Error { code: -32603, message: failed.clone() },
+        };
         let told = match codex_waits {
-            true => Some(sent_word(&reply.send(&request.id, &ServerAnswer::Error { code: -32603, message: failed.clone() }).await)),
+            true => Some(sent_word(&reply.send(&request.id, &answer).await)),
             false => None,
         };
         let (state, kept, sent) = match was {

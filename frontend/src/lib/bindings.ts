@@ -3915,6 +3915,14 @@ code: string;
  */
 text: string }
 /**
+ * The Claude model and effort a run's start ASKED Claude Code for, as that
+ * start saved them. Only what was requested: nothing here says what the
+ * session runs with, which bot-hq does not read back. `null` in a field:
+ * the start asked for none (the session's own settings or Claude Code's
+ * default decide, and bot-hq does not know which).
+ */
+export type RequestedView = { model: string | null; effort: string | null }
+/**
  * Outcome of resolving a choice. `NeedsStaleConfirm` means the pick would run a
  * gated command whose requesting agent has moved on (client timeout / restart)
  * — nothing ran; the UI must confirm (the command may be invalid/destructive
@@ -3971,7 +3979,12 @@ builtin: boolean; archived: boolean }
 /**
  * A run with its messages, as they stand in line, and its copies.
  */
-export type RunDetail = { run: RunView; messages: MessageView[]; copies: CopyView[] }
+export type RunDetail = { run: RunView; messages: MessageView[]; copies: CopyView[]; 
+/**
+ * What the run's own start requested. `null`: its start saved no
+ * selection that can be read (a run started before bot-hq saved one).
+ */
+requested: RequestedView | null }
 /**
  * Where a meeting is in its life.
  */

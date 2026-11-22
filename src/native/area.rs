@@ -1633,6 +1633,110 @@ mod tests {
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
+    /// What a refused mark must leave as it was: the task's row, its file
+    /// (and so its log), and every run of it.
+    async fn record_of(area: &Native, w: &World, task: i64) -> ((String, Option<String>, Option<String>, String), String, Vec<(i64, String, Option<String>, Option<String>)>) {
+        let row = sqlx::query_as("SELECT status, status_by, status_at, updated_at FROM tasks WHERE id = ?").bind(task).fetch_one(area.db.pool()).await.unwrap();
+        let runs = sqlx::query_as("SELECT id, name_tag, claude_session_id, ended_at FROM runs WHERE task_id = ? ORDER BY id").bind(task).fetch_all(area.db.pool()).await.unwrap();
+        (row, w.shelf.get("tasks/001-export.md"), runs)
+    }
+
+    /// No task goes back to an idea while a run of it has not ended: not by
+    /// the user's button, not by the Driver, and not whatever its session
+    /// was last seen doing, or when it was never seen at all. The refusal
+    /// changes nothing: not the status, not who said it or when, not the
+    /// log, not the run. Every other status is said as before, and once
+    /// the run has ended the task goes back to an idea as it always did.
+    #[tokio::test]
+    async fn a_task_does_not_go_back_to_an_idea_while_a_run_of_it_has_not_ended() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        let started = area.start(task, Actor::User).await.unwrap();
+        assert_eq!(started.report.code, "started", "{started:?}");
+        let run = started.report.run.unwrap();
+        // What the session is seen doing is set by hand from here on.
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pool = area.db.pool();
+
+        let mut seen: Vec<(&str, Option<&str>)> = ["working", "idle", "waiting", "no_process", "gone", "unknown"].into_iter().map(|sight| (sight, Some(SESSION))).collect();
+        // A start whose session was never seen to arrive: its run keeps its place all the same.
+        seen.push(("unknown", None));
+        for (sight, session) in seen {
+            sqlx::query("UPDATE runs SET sight = ?, claude_session_id = ? WHERE id = ?").bind(sight).bind(session).bind(run).execute(pool).await.unwrap();
+            for by in [Actor::User, Actor::Driver] {
+                let before = record_of(&area, &w, task).await;
+                let refused = area.mark(task, "idea", by).await.expect_err("a task with a run that has not ended went back to an idea");
+                let words = format!("{refused:#}");
+                assert!(words.contains("not put back to an idea") && words.contains("bhq-pilot-t1-r1-") && words.contains("nothing was changed"), "{words}");
+                assert_eq!(record_of(&area, &w, task).await, before, "a refused mark changed something ({sight}, session {session:?})");
+            }
+        }
+
+        // Every other status is said as before, and touches no run.
+        let runs = record_of(&area, &w, task).await.2;
+        for status in ["done", "dropped", "agreed"] {
+            assert_eq!(area.mark(task, status, Actor::User).await.unwrap().status, status);
+            assert_eq!(record_of(&area, &w, task).await.2, runs);
+        }
+        assert!(area.mark(task, "idea", Actor::Driver).await.is_err(), "an agreed task with a run that has not ended went back to an idea");
+
+        // Once the run has ended, back to an idea as before: said, and noted in the log.
+        sqlx::query("UPDATE runs SET ended_at = 'then' WHERE id = ?").bind(run).execute(pool).await.unwrap();
+        let marked = area.mark(task, "idea", Actor::Driver).await.unwrap();
+        assert!(marked.status == "idea" && matches!(marked.logged, Some(Logged::Written(_))), "{marked:?}");
+        assert!(w.shelf.get("tasks/001-export.md").ends_with(" · driver · back to an idea\n"));
+        assert_eq!(status(&area, task).await, ("idea".to_string(), Some("driver".to_string())));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A task that is an idea already while a run of it has not ended (it
+    /// was put back before the rule): marking it an idea changes nothing, it
+    /// is not started a second time, and it is put right by marking it
+    /// agreed, done or dropped, which leaves its run as it was. Its run is
+    /// neither stopped nor ended, and its log is not rewritten.
+    #[tokio::test]
+    async fn a_task_that_is_an_idea_with_a_run_that_has_not_ended_is_put_right_by_an_ordinary_mark() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let pool = area.db.pool();
+        sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, sight, started_at) VALUES (?, 'bhq-pilot-t1-r1-0a0a', ?, ?, 'idle', 'then')")
+            .bind(task)
+            .bind(SESSION)
+            .bind(&SESSION[..8])
+            .execute(pool)
+            .await
+            .unwrap();
+        let run_count = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runs").fetch_one(area.db.pool()).await.unwrap() };
+        let before = record_of(&area, &w, task).await;
+        assert_eq!(before.0 .0, "idea");
+
+        // Said again: nothing is written.
+        assert_eq!(area.mark(task, "idea", Actor::User).await.unwrap(), Marked { status: "idea".into(), logged: None });
+        assert_eq!(record_of(&area, &w, task).await, before);
+        // Not started from here: not a second run, not a second session.
+        let refused = area.start(task, Actor::User).await.unwrap();
+        assert_eq!((refused.report.code, refused.report.run), ("not_agreed", None), "{refused:?}");
+        assert_eq!((run_count().await, w.list.launched().len()), (1, 0));
+        assert_eq!(record_of(&area, &w, task).await.2, before.2);
+
+        // Put right by an ordinary mark; the run is the task's still, and no second start is made.
+        let agreed = area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert!(agreed.status == "agreed" && matches!(agreed.logged, Some(Logged::Written(_))), "{agreed:?}");
+        let again = area.start(task, Actor::User).await.unwrap();
+        assert_eq!(again.report.code, "already_started", "{again:?}");
+        assert_eq!((run_count().await, w.list.launched().len()), (1, 0));
+        assert_eq!(record_of(&area, &w, task).await.2, before.2, "the run was touched");
+        // The log keeps what it had, with the new line after it.
+        let log = w.shelf.get("tasks/001-export.md");
+        assert!(log.starts_with(before.1.trim_end()) && log.ends_with(" · you · agreed\n"), "{log}");
+        // And it does not go back.
+        assert!(area.mark(task, "idea", Actor::User).await.is_err());
+        assert_eq!(status(&area, task).await.0, "agreed");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
     /// Whoever asks is passed on with the asking: what is the user's alone
     /// is refused for the Driver, by the runner. And whoever shows the
     /// project is told that something may have changed: once for each thing

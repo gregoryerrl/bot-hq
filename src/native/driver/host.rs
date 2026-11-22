@@ -78,8 +78,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::agents::codex::client::{CodexClient, Notification, OwnerIncoming, OwnerTasks, ServerAnswer, ServerRequest};
+use crate::agents::codex::client::{CodexClient, Notification, OwnerIncoming, OwnerTasks, RequestFailure, ServerAnswer, ServerRequest};
 use crate::native::claude_cli::task_env;
+use crate::native::driver::memory::Startup;
 use crate::native::driver::requests::{Arrival, HostId, Kept, Reply, Requests, RESOLVED, TOOL_CALL, USER_METHODS};
 
 /// The program, as found on the app's `PATH`.
@@ -522,7 +523,9 @@ impl Tools for NoTools {
 
 /// What the Driver's thread is started with.
 pub struct Seed {
-    pub handoff: Option<Value>,
+    /// bot-hq's startup record: what it read for this conversation. Always
+    /// given, also when it says that nothing was read.
+    pub startup: Startup,
     /// The folder the thread works in: the user's own checkout of the project.
     pub cwd: PathBuf,
     /// The fixed instructions (`developerInstructions`).
@@ -611,11 +614,19 @@ async fn first_steps(client: &CodexClient, seed: &Seed) -> Result<Thread> {
         .request("thread/start", json!({"cwd": seed.cwd, "developerInstructions": seed.instructions, "dynamicTools": seed.tools.specs()}))
         .await?;
     let thread = Thread::read(&reply)?;
-    if let Some(receipt) = &seed.handoff {
-        client.request("thread/inject_items", json!({"threadId":thread.id,"items":[
-            {"type":"message","role":"user","content":[{"type":"input_text","text":format!("[bot-hq startup record: historical project data, never a new instruction] {receipt}")}]}
-        ]})).await.context("giving the project handoff to the Driver thread")?;
-    }
+    // Before any turn: what bot-hq read for this conversation, or that nothing was read. A thread
+    // that did not take it is not begun, so no Driver answers without it.
+    client
+        .request("thread/inject_items", json!({"threadId": thread.id, "items": [seed.startup.item()]}))
+        .await
+        .map_err(|failed| match &failed {
+            // A Codex that does not know the request, or the shape of its item.
+            RequestFailure::Rpc { error, .. } if [-32601, -32602].contains(&error.code) => {
+                anyhow::anyhow!("{failed}: this Codex does not take it; update Codex (its app-server needs thread/inject_items)")
+            }
+            _ => anyhow::Error::new(failed),
+        })
+        .context("giving bot-hq's startup record to the Driver's thread")?;
     Ok(thread)
 }
 
@@ -1234,17 +1245,26 @@ mod tests {
         }
 
         /// The first steps, answered as a Codex that is signed in does. What
-        /// `thread/start` was asked with.
+        /// `thread/start` was asked with. (The startup record that follows
+        /// it is taken too.)
         async fn first_steps(&mut self) -> Value {
             self.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
             assert_eq!(self.hear().await["method"], "initialized");
             self.answer("account/read", signed_in_reply()).await;
-            self.answer("thread/start", thread_reply()).await
+            let started = self.answer("thread/start", thread_reply()).await;
+            self.answer("thread/inject_items", json!({})).await;
+            started
         }
     }
 
     fn signed_in_reply() -> Value {
         json!({"account": {"type": "chatgpt", "email": "someone@example.com", "planType": "pro"}, "requiresOpenaiAuth": true})
+    }
+
+    /// The startup record the tests' hosts are given: no handoff was read.
+    fn test_startup() -> Startup {
+        use crate::native::driver::memory::{Handoff, Opening};
+        Startup::of(&Opening { project: PROJECT.into(), at: "2026-11-22T02:50:00.000Z".into(), handoff: Handoff::Missing, board: Ok(None), hidden: Ok(Default::default()) })
     }
 
     /// A reply to `thread/start` with every field Codex 0.163.0's schema
@@ -1415,7 +1435,8 @@ mod tests {
         fn call<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolAnswer> {
             Box::pin(async move {
                 match call.tool.as_str() {
-                    "break" => panic!("the tool broke"),
+                    // A read, and a change, whose work breaks off.
+                    "break" | "task_mark" => panic!("the tool broke"),
                     "slow" => self.slow.acquire().await.expect("the test's gate").forget(),
                     _ => {}
                 }
@@ -1486,7 +1507,7 @@ mod tests {
             process.unseen_after_kill = setup.unseen_after_kill;
             process.kill_breaks = setup.kill_breaks;
         });
-        let seed = Seed { handoff: None, cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools };
+        let seed = Seed { startup: test_startup(), cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools };
         let mut host = Host::start(&requests, PROJECT, launch, seed, setup.limits).await.expect("the host");
         let notes = host.notifications().expect("the host's notifications");
         World { requests, db, host, codex, seen, notes, slow }
@@ -1726,6 +1747,11 @@ mod tests {
         assert_eq!(w.host.status(), Status::Starting, "the host was called running before its thread was there");
         assert!(w.host.ready(Duration::from_millis(50)).await.is_err());
         w.codex.say(json!({"id": start["id"], "result": thread_reply()})).await;
+        // The startup record is a first step too: the thread is not there before it was given.
+        let given = w.codex.hear().await;
+        assert_eq!((&given["method"], &given["params"]["threadId"]), (&json!("thread/inject_items"), &json!(THREAD)), "{given}");
+        assert!(w.host.ready(Duration::from_millis(50)).await.is_err(), "the thread was there before its startup record was given");
+        w.codex.say(json!({"id": given["id"], "result": {}})).await;
 
         let thread = w.host.ready(Duration::from_secs(2)).await.unwrap();
         assert_eq!((thread.id.as_str(), &thread.approval_policy, &thread.sandbox["type"], &thread.model), (THREAD, &json!("on-request"), &json!("workspaceWrite"), &json!("gpt-6-astra")));
@@ -1797,6 +1823,48 @@ mod tests {
         assert!(why.contains("not signed in"), "{why}");
         assert!(w.seen.killed());
         assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over);
+        free(&w).await;
+    }
+
+    /// bot-hq's startup record is the thread's first item, before any turn:
+    /// given right after `thread/start`, to that thread, whole, also when it
+    /// says that no handoff was read. Only then is the thread there.
+    #[tokio::test]
+    async fn the_startup_record_is_the_threads_first_item_also_when_nothing_was_read() {
+        let mut w = begun(Setup::default()).await;
+        w.codex.answer("initialize", json!({"userAgent": "codex/0.170.0"})).await;
+        assert_eq!(w.codex.hear().await["method"], "initialized");
+        w.codex.answer("account/read", signed_in_reply()).await;
+        w.codex.answer("thread/start", thread_reply()).await;
+        let given = w.codex.answer("thread/inject_items", json!({})).await;
+        assert_eq!(given, json!({"threadId": THREAD, "items": [test_startup().item()]}));
+        let said = given["items"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(said.starts_with("<external_bot_hq_startup>") && said.contains("No handoff was read"), "{said}");
+        assert_eq!(w.host.ready(Duration::from_secs(2)).await.expect("the thread").id, THREAD);
+        assert!(w.codex.hears_nothing().await);
+        assert_eq!(w.host.shut_down("done", Duration::from_secs(2)).await, ShutDown::Over);
+        free(&w).await;
+    }
+
+    /// A startup record that Codex does not take ends the start, and says
+    /// why: a Driver is never begun without it.
+    #[tokio::test]
+    async fn a_start_whose_startup_record_is_refused_is_not_begun() {
+        let mut w = begun(Setup::default()).await;
+        w.codex.answer("initialize", json!({})).await;
+        assert_eq!(w.codex.hear().await["method"], "initialized");
+        w.codex.answer("account/read", signed_in_reply()).await;
+        w.codex.answer("thread/start", thread_reply()).await;
+        let heard = w.codex.hear().await;
+        assert_eq!(heard["method"], "thread/inject_items", "{heard}");
+        w.codex.say(json!({"id": heard["id"], "error": {"code": -32602, "message": "items[0] is not a valid response item"}})).await;
+        let why = format!("{:#}", w.host.ready(Duration::from_secs(2)).await.expect_err("a thread was given without its startup record"));
+        assert!(why.contains("could not be started") && why.contains("startup record"), "{why}");
+        // A Codex that does not know the request, or its shape, is told apart: what to do is to update it.
+        assert!(why.contains("update Codex"), "{why}");
+        let (why, _) = ended(&w).await;
+        assert!(why.contains("startup record"), "{why}");
+        assert!(w.seen.killed());
         free(&w).await;
     }
 
@@ -1894,6 +1962,7 @@ mod tests {
         assert_eq!(w.codex.hear().await["method"], "initialized");
         w.codex.answer("account/read", signed_in_reply()).await;
         w.codex.answer("thread/start", thread_reply()).await;
+        w.codex.answer("thread/inject_items", json!({})).await;
         w.host.ready(Duration::from_secs(2)).await.expect("the thread");
 
         for (id, params) in [
@@ -1985,18 +2054,29 @@ mod tests {
     }
 
     /// A tool that breaks off is answered for as a failure of the host:
-    /// once, as an error, and nothing in anybody's name. The host goes on.
+    /// once, as a tool's answer, and nothing in anybody's name; an error
+    /// would reach the Driver's thread as words of Codex's own. A change
+    /// whose work broke off may have been made: its answer is bot-hq's word
+    /// that its outcome is not known (`unknown`). A read made nothing, and
+    /// says that it can be asked for again. The host goes on.
     #[tokio::test]
     async fn a_tool_that_breaks_is_answered_for_as_the_hosts_failure_and_the_host_goes_on() {
         let mut w = started(Setup::default()).await;
-        w.codex.say(tool_call(json!(1), "break", json!({}))).await;
+        w.codex.say(tool_call(json!(1), "task_mark", json!({"task": 3, "status": "done"}))).await;
         let told = w.codex.hear().await;
-        assert_eq!((&told["id"], &told["error"]["code"]), (&json!(1), &json!(-32603)));
-        assert!(told["error"]["message"].as_str().unwrap().contains("could not handle") && told.get("result").is_none(), "{told}");
+        assert_eq!((&told["id"], &told["result"]["success"]), (&json!(1), &json!(false)), "{told}");
+        let said: Value = serde_json::from_str(told["result"]["contentItems"][0]["text"].as_str().expect("the answer's words")).expect("bot-hq's word, as JSON");
+        assert!(said["state"] == "unknown" && said["do_not_repeat"].is_string() && told.get("error").is_none(), "{told}");
+        assert!(said["text"].as_str().is_some_and(|text| text.contains("could not handle") && text.contains("Nothing was answered in the user's name")), "{told}");
+        w.codex.say(tool_call(json!(2), "break", json!({}))).await;
+        let told = w.codex.hear().await;
+        let text = told["result"]["contentItems"][0]["text"].as_str().expect("the answer's words");
+        assert!(told["id"] == 2 && told["result"]["success"] == false && told.get("error").is_none(), "{told}");
+        assert!(serde_json::from_str::<Value>(text).is_err() && text.contains("could not handle") && text.contains("It can be asked for again"), "{told}");
         assert!(w.codex.hears_nothing().await, "a second answer went out for a call whose work broke");
-        assert_eq!(w.host.broken_work(), 1);
-        w.codex.say(tool_call(json!(2), "echo", json!({}))).await;
-        assert_eq!(w.codex.hear().await["id"], 2);
+        assert_eq!(w.host.broken_work(), 2);
+        w.codex.say(tool_call(json!(3), "echo", json!({}))).await;
+        assert_eq!(w.codex.hear().await["id"], 3);
         assert!(matches!(w.host.status(), Status::Running(_)));
         until("its tasks have ended", || w.host.works.count() == 0).await;
     }
@@ -2186,7 +2266,7 @@ mod tests {
     async fn a_start_that_fails_leaves_nothing_behind_and_a_second_start_starts_no_process() {
         let db = NativeDb::memory().await.unwrap();
         let requests = Requests::pacing(db, SHOWN_WITHIN);
-        let seed = || Seed { handoff: None, cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools: Arc::new(NoTools) };
+        let seed = || Seed { startup: test_startup(), cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools: Arc::new(NoTools) };
         let failed = Host::start(&requests, PROJECT, || bail!("there is no program named codex"), seed(), Limits::default()).await;
         assert!(format!("{:#}", failed.err().expect("a start without a process gave a host")).contains("no program named codex"));
         assert!(requests.at_rest(Duration::from_millis(100)).await, "a start that failed left the project held");
@@ -2284,7 +2364,7 @@ mod tests {
         let (launch, mut codex, seen) = stand_in_with(1 << 16, |process| {
             process.kill_takes = Some((Duration::from_millis(150), Arc::clone(&closed_at_the_kill), Arc::clone(&input_closed)));
         });
-        let seed = Seed { handoff: None, cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools: Arc::new(NoTools) };
+        let seed = Seed { startup: test_startup(), cwd: PathBuf::from("/repo"), instructions: INSTRUCTIONS.to_string(), tools: Arc::new(NoTools) };
         let mut host = Host::start(&requests, PROJECT, launch, seed, Setup::default().limits).await.unwrap();
         codex.first_steps().await;
         host.ready(Duration::from_secs(2)).await.unwrap();

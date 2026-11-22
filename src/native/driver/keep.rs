@@ -14,7 +14,9 @@
 //! **The keeper never waits where it would stop hearing.** Everything that
 //! can take time is a job the keeper owns and looks after while it goes on
 //! taking words: a write to the database, the start of Codex, a message's
-//! hand-over, an interrupt, the host's end. So "end this conversation" acts
+//! hand-over, an interrupt, the host's end, and what bot-hq tells the
+//! conversation that is no turn (its startup record given again after a
+//! compaction, a note to the live voice: [`Tell`]). So "end this conversation" acts
 //! at once, also while Codex answers nothing. No job is cut off: what was
 //! begun is seen to its last write, and none runs on with no owner.
 //!
@@ -134,7 +136,7 @@ use crate::meeting::web::{Fetcher, SearchFn, WebTools};
 use crate::native::db::{now, NativeDb};
 pub use super::voice::CaptionSink;
 use crate::native::driver::host::{check_home, spawn, Host, LastWords, Launch, Limits, OwnThread, Seed, ShutDown, Status, Thread, Tools, UnderIt, Wires};
-use crate::native::driver::memory::{self, Channel, Digest, HandedOver, Speaker, Turn, TURNS};
+use crate::native::driver::memory::{self, Channel, Digest, HandedOver, Speaker, Startup, Turn, TURNS};
 use crate::native::driver::prompts;
 use crate::native::driver::requests::{Requests, Trouble};
 use crate::native::driver::tools::{safe_all, Area, DriverTools};
@@ -201,7 +203,9 @@ const KEEPER_BROKE: &str = "the keeper of this project's Driver broke off, and i
 
 /// What a keeper needs of the app around it.
 pub trait World: Send + Sync + 'static {
-    fn opening_handoff<'a>(&'a self, _project: &'a str) -> BoxFuture<'a, Option<Value>> { Box::pin(async {None}) }
+    /// bot-hq's startup record for a conversation of `project`, read now:
+    /// always made, and saying what could not be read.
+    fn startup<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Startup>;
     /// The user's own checkout of `project`: `None` when the project is not
     /// enabled for native tasks.
     fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>>;
@@ -245,8 +249,8 @@ pub struct Real {
 }
 
 impl World for Real {
-    fn opening_handoff<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Option<Value>> {
-        Box::pin(memory::opening_handoff(&self.library,project))
+    fn startup<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Startup> {
+        Box::pin(async move { memory::startup(project, &*self.area, &self.library, &now()).await })
     }
     fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>> {
         Box::pin(async move { Ok(self.area.board(project).await?.map(|board| PathBuf::from(board.project.user_repo))) })
@@ -340,7 +344,7 @@ impl Refused {
     }
 
     /// A word of which it is not known whether it was done, and why.
-    fn unknown(why: impl std::fmt::Display) -> Self {
+    pub(super) fn unknown(why: impl std::fmt::Display) -> Self {
         Self(format!("{NOT_KNOWN}{why}"))
     }
 }
@@ -687,7 +691,7 @@ enum Written {
 /// What came of starting a conversation's host.
 struct Opened {
     conversation: String,
-    came: Result<(Host, Result<Vec<Turn>, String>, Option<Value>)>,
+    came: Result<(Host, Result<Vec<Turn>, String>, Startup)>,
 }
 
 /// What became of handing a message over.
@@ -764,7 +768,10 @@ struct Moment {
 /// A conversation that is there: from the moment the message that begins it
 /// is taken in until its host's end was seen.
 struct Conv {
-    handoff: Option<Value>,
+    /// bot-hq's startup record, as the thread was last given it.
+    startup: Option<Startup>,
+    /// What actually ran in this conversation, for what the voice says of it.
+    ledger: super::ground::Ledger,
     voice: Arc<super::voice::Voice>,
     id: String,
     /// The host, once it is there and while no job has it.
@@ -810,7 +817,8 @@ impl Conv {
         Self {
             id,
             host: None,
-            handoff: None,
+            startup: None,
+            ledger: super::ground::Ledger::default(),
             voice: Arc::new(super::voice::Voice::default()),
             has_host: false,
             client: None,
@@ -1117,7 +1125,37 @@ struct ResearchResult {
     conversation: String,
     request: String,
     report: String,
+    /// The lookup gave its report; else the report says why it did not.
+    ok: bool,
 }
+
+/// What bot-hq tells a conversation that is no turn of its own: each one a
+/// job the keeper owns, one at a time, in order, and only for the
+/// conversation it was asked for while that conversation goes on.
+enum Tell {
+    /// Codex compacted the conversation: read bot-hq's startup record again
+    /// and give it to the thread again, so that it does not go with the
+    /// compaction.
+    Startup { conversation: String },
+    /// One of bot-hq's own fixed notes to the live voice (`ground.rs`), for
+    /// the connection `attempt` that was live when it was made, at `at`:
+    /// `about` says what it is, for the activity.
+    Voice { conversation: String, attempt: String, text: String, about: &'static str, at: Instant },
+}
+
+/// What came of a [`Tell`].
+enum Told {
+    /// `startup` is the record that was read, when it was read in time.
+    Startup { conversation: String, startup: Option<Startup>, given: Result<(), String> },
+    Voice { conversation: String, about: &'static str, noted: super::voice::Noted },
+}
+
+/// How long a telling of the startup record may take, its reading included.
+const TELL_WAIT: Duration = Duration::from_secs(20);
+
+/// How old a note to the voice may be when its turn comes: one that waited
+/// longer is about a reply long past, and is not sent.
+const NOTE_STALE: Duration = Duration::from_secs(20);
 
 struct Keeper {
     research: Option<BoxFuture<'static, ResearchResult>>,
@@ -1143,6 +1181,9 @@ struct Keeper {
     delivery: Option<BoxFuture<'static, Delivered>>,
     interrupting: Option<BoxFuture<'static, Interrupted>>,
     closing_host: Option<BoxFuture<'static, (Host, ShutDown)>>,
+    /// What waits to be told to the conversation, and the telling under way.
+    tells: VecDeque<Tell>,
+    telling: Option<BoxFuture<'static, Told>>,
     /// The word that the app has begun to close, until it has come.
     unwanted: Option<BoxFuture<'static, ()>>,
     /// The rows this keeper holds, each with its conversation.
@@ -1194,6 +1235,7 @@ enum Woke {
     Delivered(Delivered),
     Interrupted(Interrupted),
     HostClosed(Host, ShutDown),
+    Told(Told),
     Note(Option<Notification>),
     Stood(bool),
     /// The app has begun to close.
@@ -1222,6 +1264,7 @@ async fn wake(
     delivery: &mut Option<BoxFuture<'static, Delivered>>,
     interrupting: &mut Option<BoxFuture<'static, Interrupted>>,
     closing_host: &mut Option<BoxFuture<'static, (Host, ShutDown)>>,
+    telling: &mut Option<BoxFuture<'static, Told>>,
     unwanted: &mut Option<BoxFuture<'static, ()>>,
     notes: Option<&mut mpsc::UnboundedReceiver<Notification>>,
     standing: Option<&mut watch::Receiver<Status>>,
@@ -1237,6 +1280,7 @@ async fn wake(
         done = job(delivery) => Woke::Delivered(done),
         done = job(interrupting) => Woke::Interrupted(done),
         (host, word) = job(closing_host) => Woke::HostClosed(host, word),
+        done = job(telling) => Woke::Told(done),
         () = job(unwanted) => Woke::Unwanted,
     }
 }
@@ -1299,10 +1343,16 @@ impl Keeper {
                     let id = format!("research-{}", uuid::Uuid::new_v4().simple());
                     let request = id.clone();
                     self.research = Some(Box::pin(async move {
-                        let report = worker.await.unwrap_or_else(|error|format!("Source lookup incomplete: {error}"));
-                        ResearchResult {conversation, request, report}
+                        let (report, ok) = match worker.await {
+                            Ok(report) => (report, true),
+                            Err(error) => (format!("Source lookup incomplete: {error}"), false),
+                        };
+                        ResearchResult {conversation, request, report, ok}
                     }));
                     self.note("note",None,false,"Research started",&id);
+                    if let Some(conv) = self.conv.as_mut() {
+                        conv.ledger.lookup_started();
+                    }
                     Ok(id)
                 };
                 let _=reply.send(result);
@@ -1314,7 +1364,7 @@ impl Keeper {
             }
             Ask::VoiceEndpoint { conversation, reply } => {
                 let endpoint = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none()).and_then(|conv|
-                    Some(super::voice::Endpoint { handoff: conv.handoff.clone(), voice: conv.voice.clone(), client: conv.client.clone()?, thread: conv.thread_id()?, ended: conv.ended.clone() }));
+                    Some(super::voice::Endpoint { startup: conv.startup.clone()?, voice: conv.voice.clone(), client: conv.client.clone()?, thread: conv.thread_id()?, ended: conv.ended.clone() }));
                 let _ = reply.send(endpoint.ok_or_else(|| Refused("the project Driver is not ready for voice".into())));
             }
             Ask::OpenVoice { conversation, reply } => {
@@ -1667,8 +1717,8 @@ impl Keeper {
                 if over() {
                     anyhow::bail!(ENDED_FIRST);
                 }
-                let handoff = world.opening_handoff(&project).await;
-                let seed = Seed { handoff: handoff.clone(), cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
+                let startup = world.startup(&project).await;
+                let seed = Seed { startup: startup.clone(), cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
                 let launch = {
                     let world = Arc::clone(&world);
                     // Asked again where Codex is started, after the wait for the requests' broker:
@@ -1679,7 +1729,7 @@ impl Keeper {
                     }
                 };
                 let host = Host::start(&requests, &project, launch, seed, limits).await?;
-                anyhow::Ok((host, earlier, handoff))
+                anyhow::Ok((host, earlier, startup))
             }
             .await;
             Opened { conversation, came }
@@ -1696,8 +1746,9 @@ impl Keeper {
             return;
         };
         match opened.came {
-            Ok((mut host, earlier, handoff)) => {
-                conv.handoff = handoff;
+            Ok((mut host, earlier, startup)) => {
+                conv.ledger.supplied(startup.handoff, startup.blockers_read);
+                conv.startup = Some(startup);
                 self.notes = host.notifications();
                 self.standing = Some(host.watch());
                 conv.own = Some(host.own_thread());
@@ -1927,6 +1978,14 @@ impl Keeper {
             (_, None) => return,
         }
         conv.voice.heard(&note);
+        // What ran, for what the voice says of it: a turn that did not finish, or a change bot-hq
+        // refused or could not confirm, is told to a voice that listens, with what was done in that
+        // turn: Codex passes on what the Driver says, and nothing of how such a turn ended.
+        if let Some(status) = conv.ledger.observe(&note.method, &note.params) {
+            if let Some(attempt) = conv.voice.live_attempt() {
+                self.tells.push_back(Tell::Voice { conversation: conv.id.clone(), attempt, text: status, about: "a turn that did not finish, or a change bot-hq refused or could not confirm", at: Instant::now() });
+            }
+        }
         let words = |pointer: &str| note.params.pointer(pointer).and_then(Value::as_str).map(str::to_string);
         match note.method.as_str() {
             "thread/realtime/transcript/done" => {
@@ -1938,7 +1997,16 @@ impl Keeper {
                 let Some(text) = note.params["text"].as_str().filter(|text| !text.trim().is_empty()) else { return };
                 let Some(item) = conv.voice.next_part() else { return };
                 self.lane.push_back(Write::Heard { conversation: conv.id.clone(), channel: Channel::Voice, speaker,
-                    item: Some(item), turn: None, phase: None, text: clip_chars(text, MESSAGE_CHARS) });
+                    item: Some(item.clone()), turn: None, phase: None, text: clip_chars(text, MESSAGE_CHARS) });
+                // A finished spoken reply that says something was done which nothing on record
+                // supports: bot-hq's own line beside it, and a note that asks the voice to correct it.
+                if let Some(verdict) = (speaker == Speaker::Driver).then(|| conv.ledger.verdict(text)).flatten() {
+                    self.lane.push_back(Write::Heard { conversation: conv.id.clone(), channel: Channel::Voice, speaker: Speaker::Automated,
+                        item: Some(format!("{item}-check")), turn: None, phase: None, text: verdict.row() });
+                    if let Some(attempt) = conv.voice.live_attempt() {
+                        self.tells.push_back(Tell::Voice { conversation: conv.id.clone(), attempt, text: verdict.note(), about: "a spoken claim that nothing on record supports", at: Instant::now() });
+                    }
+                }
             }
             "turn/started" => {
                 if let Some(turn) = words("/turn/id") {
@@ -2031,7 +2099,104 @@ impl Keeper {
             }
         }
         conv.generation.fetch_add(1, Ordering::SeqCst);
-        self.note("note", None, true, "Codex compacted the conversation's context", "bot-hq's records are sent again, all of them, with your next message. They are not sent into the turn that was running.");
+        let conversation = conv.id.clone();
+        // The startup record is given back at once: a turn the voice hands over carries no digest.
+        if !self.tells.iter().any(|tell| matches!(tell, Tell::Startup { conversation: of } if *of == conversation)) {
+            self.tells.push_back(Tell::Startup { conversation });
+        }
+        self.note("note", None, true, "Codex compacted the conversation's context", "bot-hq's records are sent again, all of them, with your next message. They are not sent into the turn that was running. bot-hq's startup record is read again and given to the thread now.");
+    }
+
+    /// Begin the next telling, when none is under way: one for a
+    /// conversation that is over, lost or no longer there is let go of.
+    fn tell(&mut self) {
+        if self.telling.is_some() || self.closing {
+            return;
+        }
+        while let Some(next) = self.tells.pop_front() {
+            match next {
+                Tell::Startup { conversation } => {
+                    let Some(conv) = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none() && conv.lost.is_none()) else { continue };
+                    let (Some(client), Some(thread)) = (conv.client.clone(), conv.thread_id()) else { continue };
+                    let (world, project) = (Arc::clone(&self.world), self.project.clone());
+                    self.telling = Some(Box::pin(async move {
+                        let mut read = None;
+                        let given = tokio::time::timeout(TELL_WAIT, async {
+                            let startup = world.startup(&project).await;
+                            let item = startup.item();
+                            read = Some(startup);
+                            client.request("thread/inject_items", json!({"threadId": thread, "items": [item]})).await.map(|_| ()).map_err(|failed| kept(&failed.to_string(), WHY_BYTES))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(format!("it was not taken within {} seconds", TELL_WAIT.as_secs())));
+                        Told::Startup { conversation, startup: read, given }
+                    }));
+                    return;
+                }
+                Tell::Voice { conversation, attempt, text, about, at } => {
+                    let Some(conv) = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none() && conv.lost.is_none()) else { continue };
+                    let (Some(client), Some(thread)) = (conv.client.clone(), conv.thread_id()) else { continue };
+                    if at.elapsed() > NOTE_STALE {
+                        self.note("note", None, true, "bot-hq did not tell the voice", &format!("{about}: by its turn it was about a reply long past"));
+                        continue;
+                    }
+                    let voice = Arc::clone(&conv.voice);
+                    self.telling = Some(Box::pin(async move {
+                        let noted = voice.note(&client, &thread, &attempt, &text).await;
+                        Told::Voice { conversation, about, noted }
+                    }));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What a telling came to.
+    fn told(&mut self, done: Told) {
+        self.dirty = true;
+        match done {
+            Told::Startup { conversation, startup, given } => {
+                let goes_on = self.conv.as_ref().is_some_and(|conv| conv.id == conversation && conv.over.is_none() && conv.lost.is_none());
+                match (given, startup) {
+                    (Ok(()), Some(startup)) => {
+                        let detail = match self.conv.as_mut().filter(|conv| conv.id == conversation) {
+                            Some(conv) => {
+                                conv.ledger.supplied(startup.handoff, startup.blockers_read);
+                                conv.startup = Some(startup);
+                                "after Codex compacted the conversation: read again, and given to the Driver's thread as its own item"
+                            }
+                            None => "after Codex compacted the conversation, which has ended since",
+                        };
+                        self.note("note", None, true, "bot-hq's startup record was given again", detail);
+                    }
+                    (Err(why), _) if goes_on => {
+                        self.note("note", None, true, "bot-hq's startup record could not be given again", &why);
+                        self.note_trouble(format!("bot-hq's startup record could not be given again after a compaction: {why}"));
+                    }
+                    // What failed with a conversation that is over went with that conversation: no trouble.
+                    (Err(_), _) => self.note("note", None, true, "bot-hq's startup record was not given again", "its conversation had ended meanwhile"),
+                    (Ok(()), None) => {}
+                }
+            }
+            Told::Voice { conversation, about, noted } => {
+                let goes_on = self.conv.as_ref().is_some_and(|conv| conv.id == conversation && conv.over.is_none() && conv.lost.is_none());
+                match noted {
+                    super::voice::Noted::Taken => self.note("note", None, true, "bot-hq told the voice", about),
+                    super::voice::Noted::NotLive => self.note("note", None, true, "bot-hq did not tell the voice", &format!("{about}: the voice connection it was for was no longer open")),
+                    super::voice::Noted::Refused(why) if goes_on => {
+                        self.note("note", None, true, "bot-hq could not tell the voice", &format!("{about}: {why}"));
+                        self.note_trouble(format!("a note of bot-hq's to the voice was refused ({about}): {why}"));
+                    }
+                    super::voice::Noted::Unknown(why) if goes_on => {
+                        self.note("note", None, true, "It is not known whether the voice was told", &format!("{about}: {why}"));
+                        self.note_trouble(format!("it is not known whether a note of bot-hq's reached the voice ({about}): {why}"));
+                    }
+                    super::voice::Noted::Refused(_) | super::voice::Noted::Unknown(_) => {
+                        self.note("note", None, true, "bot-hq did not tell the voice", &format!("{about}: its conversation had ended meanwhile"))
+                    }
+                }
+            }
+        }
     }
 
     /// The host's standing changed.
@@ -2099,6 +2264,7 @@ impl Keeper {
                 self.writing = Some(self.write(next));
             }
         }
+        self.tell();
         let Some(conv) = self.conv.as_mut() else { return };
         if conv.lost.is_some() {
             return;
@@ -2355,6 +2521,7 @@ impl Keeper {
                 (self.delivery.is_some(), "a message's hand-over"),
                 (self.interrupting.is_some(), "an interrupt"),
                 (self.closing_host.is_some(), "the end of its Codex process"),
+                (self.telling.is_some(), "a note to the voice, or bot-hq's startup record given again"),
             ] {
                 if there {
                     jobs.push(what);
@@ -2401,7 +2568,7 @@ impl Keeper {
         loop {
             self.advance();
             self.publish();
-            let nothing_under_way = self.writing.is_none() && self.lane.is_empty() && self.opening.is_none() && self.delivery.is_none() && self.interrupting.is_none() && self.closing_host.is_none();
+            let nothing_under_way = self.writing.is_none() && self.lane.is_empty() && self.opening.is_none() && self.delivery.is_none() && self.interrupting.is_none() && self.closing_host.is_none() && self.telling.is_none();
             if self.closing && nothing_under_way {
                 match &self.conv {
                     None => return Left::Clean,
@@ -2420,6 +2587,7 @@ impl Keeper {
                 &mut self.delivery,
                 &mut self.interrupting,
                 &mut self.closing_host,
+                &mut self.telling,
                 &mut self.unwanted,
                 self.notes.as_mut(),
                 self.standing.as_mut(),
@@ -2434,9 +2602,13 @@ impl Keeper {
                 }
                 Woke::Research(done) => {
                     self.note("note",None,true,"Research finished",&done.request);
+                    if let Some(conv) = self.conv.as_mut().filter(|conv| conv.id == done.conversation) {
+                        conv.ledger.lookup_finished(done.ok);
+                    }
                     self.research_result = Some(done);
                 }
                 Woke::Written(done) => self.written(done),
+                Woke::Told(done) => self.told(done),
                 Woke::Opened(opened) => self.opened(opened),
                 Woke::Delivered(done) => self.delivered(done),
                 // What is known of it, and no more: that the turn was interrupted is the turn's own end to say.
@@ -2617,6 +2789,8 @@ impl Drivers {
             delivery: None,
             interrupting: None,
             closing_host: None,
+            tells: VecDeque::new(),
+            telling: None,
             unwanted: Some(self.wanted.no_longer()),
             held: HashMap::new(),
             saving: HashSet::new(),
@@ -2902,7 +3076,7 @@ pub(in crate::native) mod stand_in {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use crate::native::driver::host::{End, Exit, NoTools, Process};
-    use crate::native::driver::memory::{Gathered, Summary};
+    use crate::native::driver::memory::{Gathered, Handoff, Opening, Summary};
 
     pub(in crate::native) const PROJECT: &str = "pilot";
     pub(in crate::native) const THREAD: &str = "thr_driver";
@@ -2961,6 +3135,9 @@ pub(in crate::native) mod stand_in {
             assert_eq!(self.hear().await["method"], "initialized");
             self.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
             self.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}})).await;
+            let given = self.answer("thread/inject_items", json!({})).await;
+            let said = given["items"][0]["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(given["threadId"] == THREAD && said.starts_with("<external_bot_hq_startup>"), "the thread was not given its startup record first: {given}");
         }
 
         /// Take a message for the turn `turn`, as Codex does: the answer names the turn.
@@ -3065,6 +3242,12 @@ pub(in crate::native) mod stand_in {
         pub(in crate::native) before_digest: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         /// Waited at before the user's checkout is told, when set: the first step of a start.
         pub(in crate::native) before_start: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// The handoff the startup record tells of; none when not set.
+        pub(in crate::native) handoff: Mutex<Option<Handoff>>,
+        /// Waited at before a startup record is read, when set.
+        pub(in crate::native) before_startup: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// How many startup records were made.
+        pub(in crate::native) startups: AtomicUsize,
     }
 
     impl TestWorld {
@@ -3097,6 +3280,18 @@ pub(in crate::native) mod stand_in {
 
         fn tools(&self, _project: &str, _user_repo: &Path) -> Arc<dyn Tools> {
             Arc::new(NoTools)
+        }
+
+        fn startup<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Startup> {
+            Box::pin(async move {
+                let gate = self.before_startup.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.expect("the test's gate").forget();
+                }
+                let made = self.startups.fetch_add(1, Ordering::SeqCst) + 1;
+                let handoff = self.handoff.lock().unwrap().clone().unwrap_or(Handoff::Missing);
+                Startup::of(&Opening { project: project.to_string(), at: format!("2026-11-22T02:50:{made:02}.000Z"), handoff, board: Ok(None), hidden: Ok(Default::default()) })
+            })
         }
 
         fn digest<'a>(&'a self, project: &'a str, earlier: Result<Vec<Turn>, String>, at: &'a str, generation: u64, ended: Option<&'a HandedOver>) -> BoxFuture<'a, Digest> {
@@ -3153,7 +3348,7 @@ mod tests {
     use super::stand_in::*;
     use super::*;
 
-    use crate::native::driver::memory::KEYS;
+    use crate::native::driver::memory::{Handoff, KEYS};
 
     struct T {
         db: NativeDb,
@@ -3825,6 +4020,7 @@ mod tests {
         assert_eq!(codex.hear().await["method"], "initialized");
         codex.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
         codex.answer("thread/start", json!({"thread": {"id": THREAD}, "model": "gpt-6-astra"})).await;
+        codex.answer("thread/inject_items", json!({})).await;
         codex.driver_says(THREAD, "t1", "item-1", Some("final_answer"), "The last word.").await;
         codex.driver_says("thr_sub_agent", "t7", "item-2", Some("final_answer"), "A sub-agent's word.").await;
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -3849,6 +4045,239 @@ mod tests {
         assert_eq!(now.0.as_deref(), Some("not_sent"), "{now:?}");
     }
 
+    /// What a compaction may take away of bot-hq's startup record is given
+    /// back: the record is read again and given to the conversation's own
+    /// thread again, once per compaction, and the conversation keeps the
+    /// newer record (for a voice that connects later). A compaction told a
+    /// second time under its id, or another thread's, gives nothing.
+    #[tokio::test]
+    async fn a_compaction_gives_the_thread_its_startup_record_again() {
+        let t = world().await;
+        *t.world.handoff.lock().unwrap() = Some(Handoff::Read { path: memory::HANDOFF_FILES[0], text: "We already use the native planner.".into(), redacted: false });
+        let (mut codex, _seen, _first) = at_rest(&t).await;
+        assert_eq!(t.world.startups.load(Ordering::SeqCst), 1);
+        let compaction = json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}});
+        codex.notify("item/completed", compaction.clone()).await;
+        let given = codex.answer("thread/inject_items", json!({})).await;
+        assert_eq!(given["threadId"], THREAD);
+        let said = given["items"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(said.starts_with("<external_bot_hq_startup>") && said.contains("We already use the native planner.") && said.contains("2026-11-22T02:50:02.000Z"), "{said}");
+        until("the record to be noted as given again", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title.contains("startup record was given again"))).await;
+        assert_eq!(t.world.startups.load(Ordering::SeqCst), 2);
+        codex.notify("item/completed", compaction).await;
+        codex.notify("thread/compacted", json!({"threadId": "thr_sub_agent", "turnId": "t9"})).await;
+        assert!(codex.hears_nothing().await, "a compaction told twice, or another thread's, gave the record again");
+        assert!(t.drivers.status(PROJECT).trouble.is_none());
+    }
+
+    /// The voice opens with the record its conversation's thread was given:
+    /// the first one, and after a compaction the one that was read and given
+    /// again.
+    #[tokio::test]
+    async fn the_voice_opens_with_the_record_its_thread_was_given() {
+        let t = world().await;
+        *t.world.handoff.lock().unwrap() = Some(Handoff::Read { path: memory::HANDOFF_FILES[0], text: "We already use the native planner.".into(), redacted: false });
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let opening = |params: &Value| -> String {
+            let items = params["initialItems"].as_array().expect("the opening").clone();
+            items.into_iter().filter_map(|item| item["text"].as_str().and_then(|text| text.strip_prefix("[Startup record: bot_hq_startup] ")).map(str::to_string)).next().expect("the startup record in the opening")
+        };
+        let params = voice_connected(&t, &mut codex, &first.conversation, "first").await;
+        let record = opening(&params);
+        assert!(record.contains("We already use the native planner.") && record.contains("2026-11-22T02:50:01.000Z"), "{record}");
+        let stop = t.drivers.stop_voice(PROJECT, first.conversation.clone(), "first");
+        let closed = async {
+            codex.answer("thread/realtime/stop", json!({})).await;
+            codex.notify("thread/realtime/closed", json!({"threadId": THREAD})).await;
+        };
+        let (stopped, ()) = tokio::join!(stop, closed);
+        stopped.unwrap();
+        // A compaction: the record is read again (its time tells it apart) and given again.
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}})).await;
+        codex.answer("thread/inject_items", json!({})).await;
+        until("the record to be noted as given again", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title.contains("startup record was given again"))).await;
+        let params = voice_connected(&t, &mut codex, &first.conversation, "second").await;
+        assert!(opening(&params).contains("2026-11-22T02:50:02.000Z"), "the voice opened with the record from before the compaction");
+    }
+
+    /// A turn of the Driver's that ends with a change bot-hq refused, or that
+    /// does not finish at all, is told to the live voice in bot-hq's own
+    /// words: Codex tells the voice nothing of how such a turn ended. A change
+    /// that was done before the turn failed or was interrupted is told as
+    /// done: the turn's end does not take it back.
+    #[tokio::test]
+    async fn a_refused_change_or_an_unfinished_turn_is_told_to_the_live_voice() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        // A start the runner refused, as bot-hq answers it and Codex passes the answer on.
+        let refused = json!({"state": "failed", "code": "not_agreed", "text": "task 3 is `proposed`; a task is started once it is agreed", "task": 3}).to_string();
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t-voice", "status": "inProgress"}})).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t-voice", "item": {"type": "dynamicToolCall", "id": "call-1", "tool": "task_start", "arguments": {"task": 3}, "status": "failed", "success": false, "contentItems": [{"type": "inputText", "text": refused}]}})).await;
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t-voice", "status": "completed"}})).await;
+        let told = codex.answer("thread/realtime/appendText", json!({})).await;
+        assert_eq!((&told["threadId"], &told["role"]), (&json!(THREAD), &json!("developer")));
+        let text = told["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq status]") && text.contains("starting task id 3: refused") && text.contains("what was refused was not done"), "{text}");
+        assert!(!text.contains("not known"), "a refusal was told as an outcome not known: {text}");
+        // A write that was done, and then the turn failed, or was interrupted: the write stands.
+        for (turn, status, words) in [("t-2", "failed", "failed before it finished"), ("t-3", "interrupted", "was interrupted before it finished")] {
+            codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": turn, "status": "inProgress"}})).await;
+            codex.notify("item/completed", json!({"threadId": THREAD, "turnId": turn, "item": {"type": "dynamicToolCall", "id": format!("call-{turn}"), "tool": "library_write", "arguments": {"path": "notes.md", "mode": "append", "content": "A note."}, "status": "completed", "success": true, "contentItems": [{"type": "inputText", "text": "{\"saved\":\"notes.md\"}"}]}})).await;
+            let ended = if status == "failed" { json!({"id": turn, "status": status, "error": {"message": "the model is overloaded"}}) } else { json!({"id": turn, "status": status}) };
+            codex.notify("turn/completed", json!({"threadId": THREAD, "turn": ended})).await;
+            let told = codex.answer("thread/realtime/appendText", json!({})).await;
+            let text = told["text"].as_str().unwrap();
+            assert!(text.contains(words) && text.contains("writing to the project's library: done") && text.contains("what is done is done"), "{status}: {text}");
+            assert!(text.contains("Anything else it was working on is not confirmed done") && !text.contains("Nothing it was working on is confirmed done"), "{status}: {text}");
+        }
+        until("the notes to be on record", || t.drivers.status(PROJECT).activity.iter().filter(|entry| entry.title == "bot-hq told the voice").count() == 3).await;
+        assert!(codex.hears_nothing().await);
+    }
+
+    /// Without a live voice, nothing is said to one: a turn that fails in a
+    /// typed conversation is the activity's to show, as before.
+    #[tokio::test]
+    async fn without_a_live_voice_nothing_is_appended() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = begun(&t).await;
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t1", "status": "failed", "error": {"message": "the model is overloaded"}}})).await;
+        until("the failure to be noted", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "The Driver's turn failed")).await;
+        assert!(codex.hears_nothing().await, "something was said to a voice that is not there");
+    }
+
+    /// A finished spoken reply that says a check was made, with no result
+    /// on record that supports it, is answered beside it in the panel (a
+    /// row of bot-hq's own) and with a note that asks the voice to correct
+    /// it. The handoff the startup record supplied supports reading it, and
+    /// nothing more.
+    #[tokio::test]
+    async fn a_spoken_claim_that_nothing_supports_is_answered_beside_it_and_to_the_voice() {
+        let t = world().await;
+        *t.world.handoff.lock().unwrap() = Some(Handoff::Read { path: memory::HANDOFF_FILES[1], text: "Read the local archive when a question needs it.".into(), redacted: false });
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        codex.notify("thread/realtime/transcript/done", json!({"threadId": THREAD, "role": "assistant", "text": "Yes. I read the classic-session handoff and checked the local snapshot files."})).await;
+        let told = codex.answer("thread/realtime/appendText", json!({})).await;
+        let text = told["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq check]") && text.contains("checked or looked up") && text.contains("no tool or lookup result in this conversation supports that"), "{text}");
+        assert!(!text.contains("snapshot"), "what was spoken went back into bot-hq's note: {text}");
+        // The user's first message, the spoken reply, and bot-hq's line beside it.
+        until_rows(&t.db, 3).await;
+        let saved: Vec<(String, String)> = sqlx::query_as("SELECT role, text FROM driver_turns WHERE channel = 'voice' ORDER BY id").fetch_all(t.db.pool()).await.unwrap();
+        assert_eq!(saved[0], ("driver".to_string(), "Yes. I read the classic-session handoff and checked the local snapshot files.".to_string()));
+        assert!(saved[1].0 == "automated" && saved[1].1.starts_with("bot-hq check: the spoken reply above says something was checked or looked up"), "{saved:?}");
+        until("the note to be on record", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "bot-hq told the voice")).await;
+    }
+
+    /// A spoken claim that a result of this conversation supports passes
+    /// without a word: no row, no note.
+    #[tokio::test]
+    async fn a_spoken_claim_that_a_result_supports_passes_without_a_word() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t-voice", "status": "inProgress"}})).await;
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t-voice", "item": {"type": "dynamicToolCall", "id": "call-1", "tool": "library_read", "status": "completed", "success": true}})).await;
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t-voice", "status": "completed"}})).await;
+        codex.notify("thread/realtime/transcript/done", json!({"threadId": THREAD, "role": "assistant", "text": "I read the notes and checked the decisions."})).await;
+        until_rows(&t.db, 2).await;
+        assert!(codex.hears_nothing().await, "a supported claim was answered");
+        let checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE role = 'automated'").fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(checks, 0);
+    }
+
+    /// A lookup that was started is pending until its report: a spoken
+    /// claim of what it found is answered as pending, and after a lookup
+    /// that failed, as failed.
+    #[tokio::test]
+    async fn a_claim_about_a_lookup_is_pending_until_it_reports_and_failed_when_it_failed() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        let (finish, result) = oneshot::channel::<Result<String, String>>();
+        let worker = Box::pin(async move { result.await.map_err(|_| anyhow::anyhow!("the worker went away"))?.map_err(|why| anyhow::anyhow!(why)) });
+        t.drivers.ask(PROJECT, false, |reply| Ask::Research { thread: THREAD.into(), worker, reply }).await.unwrap();
+        codex.notify("thread/realtime/transcript/done", json!({"threadId": THREAD, "role": "assistant", "text": "I found it in two places."})).await;
+        let told = codex.answer("thread/realtime/appendText", json!({})).await;
+        assert!(told["text"].as_str().unwrap().contains("still pending"), "{told}");
+        finish.send(Err("no source answered".into())).unwrap();
+        until("the lookup to end", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "Research finished")).await;
+        // Its report goes to the Driver as bot-hq's own message once it is free, and that turn runs.
+        codex.takes("t2").await;
+        codex.notify("turn/started", json!({"threadId": THREAD, "turn": {"id": "t2", "status": "inProgress"}})).await;
+        codex.notify("thread/realtime/transcript/done", json!({"threadId": THREAD, "role": "assistant", "text": "I found it in two places."})).await;
+        let told = codex.answer("thread/realtime/appendText", json!({})).await;
+        let text = told["text"].as_str().unwrap();
+        assert!(text.contains("still pending"), "the research turn runs: {text}");
+        turn_over(&mut codex, "t2").await;
+        codex.notify("thread/realtime/transcript/done", json!({"threadId": THREAD, "role": "assistant", "text": "I found it in two places."})).await;
+        let told = codex.answer("thread/realtime/appendText", json!({})).await;
+        assert!(told["text"].as_str().unwrap().contains("the attempt failed"), "{told}");
+    }
+
+    /// What waits to be told to a conversation that has ended is let go of:
+    /// a note behind a startup record still being read is never sent once
+    /// its conversation is over, and the record that then cannot be given
+    /// is no trouble, for it went with its conversation.
+    #[tokio::test]
+    async fn what_waits_to_be_told_to_an_ended_conversation_is_let_go_of() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_startup.lock().unwrap() = Some(Arc::clone(&gate));
+        codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c"}})).await;
+        // Counted, and in the same step its record is being read again: held at the test's gate.
+        until("the compaction to be counted", || t.drivers.status(PROJECT).generation == 2).await;
+        assert_eq!(t.world.startups.load(Ordering::SeqCst), 1, "the record was read again past the test's gate");
+        // A turn that fails now: its note to the voice waits behind the record.
+        codex.notify("turn/completed", json!({"threadId": THREAD, "turn": {"id": "t9", "status": "failed"}})).await;
+        until("the failure to be noted", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "The Driver's turn failed")).await;
+        t.drivers.end_conversation(PROJECT, &first.conversation).await.unwrap();
+        until("the conversation's end", || matches!(t.drivers.status(PROJECT).standing, Standing::Ended { .. })).await;
+        gate.add_permits(1);
+        until("the record's telling to be over", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "bot-hq's startup record was not given again")).await;
+        while let Some(heard) = codex.hears(Duration::from_millis(200)).await {
+            assert_ne!(heard["method"], "thread/realtime/appendText", "a note went to a conversation that had ended: {heard}");
+        }
+        assert!(t.drivers.status(PROJECT).trouble.is_none(), "{:?}", t.drivers.status(PROJECT).trouble);
+        assert!(!t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "bot-hq told the voice"));
+    }
+
+    /// The area's end waits for a telling under way, and says that this is
+    /// what it waits for.
+    #[tokio::test]
+    async fn an_end_waits_for_a_telling_under_way_and_names_it() {
+        let t = world().await;
+        let (mut codex, _seen, _first) = at_rest(&t).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *t.world.before_startup.lock().unwrap() = Some(Arc::clone(&gate));
+        codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t1"})).await;
+        // Counted, and in the same step its record is being read again: held at the test's gate.
+        until("the compaction to be counted", || t.drivers.status(PROJECT).generation == 2).await;
+        assert_eq!(t.world.startups.load(Ordering::SeqCst), 1, "the record was read again past the test's gate");
+        let late = t.drivers.end(Instant::now() + Duration::from_millis(300)).await.unwrap_err();
+        assert!(late.contains("had not ended") && late.contains("bot-hq's startup record given again"), "{late}");
+        gate.add_permits(1);
+        t.drivers.end(Instant::now() + Duration::from_secs(3)).await.expect("the end, asked again");
+    }
+
+    /// A startup record that cannot be given again after a compaction is
+    /// said, as trouble and in the activity, and the conversation goes on.
+    #[tokio::test]
+    async fn a_startup_record_that_cannot_be_given_again_is_said_and_the_conversation_goes_on() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t1"})).await;
+        codex.refuse("thread/inject_items", -32603, "the history is being rewritten").await;
+        until("the trouble to be said", || t.drivers.status(PROJECT).trouble.is_some_and(|trouble| trouble.last.contains("startup record") && trouble.last.contains("the history is being rewritten"))).await;
+        assert!(t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title.contains("startup record could not be given again")));
+        let said = t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
+        codex.takes("t2").await;
+        until_delivery(&t.db, said.turn, "submitted").await;
+    }
+
     /// Each compaction is counted, also a second one in the same turn
     /// (`323e7b4f`): a message that went out between the two carried the
     /// first one's generation, so the next has to carry a newer one. A
@@ -3861,6 +4290,8 @@ mod tests {
         let compaction = |thread: &str, item: &str| json!({"threadId": thread, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": item}});
         codex.notify("item/completed", compaction(THREAD, "item-c1")).await;
         until("the first compaction", || t.drivers.status(PROJECT).generation == 2).await;
+        // Each compaction gives the thread bot-hq's startup record again.
+        codex.answer("thread/inject_items", json!({})).await;
         t.drivers.say(PROJECT, "r-2", Some(&first.conversation), "Go on.").await.unwrap();
         assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2; 6]);
         // A second compaction in the same turn, told twice, and one of another thread.
@@ -3868,6 +4299,7 @@ mod tests {
         codex.notify("item/completed", compaction(THREAD, "item-c2")).await;
         codex.notify("item/completed", compaction("thr_sub_agent", "item-c9")).await;
         until("the second compaction", || t.drivers.status(PROJECT).generation == 3).await;
+        codex.answer("thread/inject_items", json!({})).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(t.drivers.status(PROJECT).generation, 3, "one compaction was counted twice, or another thread's was counted");
         t.drivers.say(PROJECT, "r-3", Some(&first.conversation), "And on.").await.unwrap();
@@ -3887,6 +4319,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         codex.notify("item/completed", json!({"threadId": THREAD, "turnId": "t1", "completedAtMs": 1, "item": {"type": "contextCompaction", "id": "item-c1"}})).await;
         until("the compaction", || t.drivers.status(PROJECT).generation == 2).await;
+        codex.answer("thread/inject_items", json!({})).await;
         gate.add_permits(10);
         assert_eq!(generations(&codex.takes("t1").await["additionalContext"]), [2; 6], "a message went out with the generation from before a compaction");
     }
@@ -4069,6 +4502,7 @@ mod tests {
         // Another thread's compaction is not this conversation's.
         codex.notify("thread/compacted", json!({"threadId": "thr_sub_agent", "turnId": "t9"})).await;
         until("the compaction to be counted", || t.drivers.status(PROJECT).generation == 2).await;
+        codex.answer("thread/inject_items", json!({})).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let status = t.drivers.status(PROJECT);
         assert_eq!(status.generation, 2, "one compaction was counted twice, or another thread's was counted");
@@ -4079,6 +4513,7 @@ mod tests {
         // The older word, of the conversation's own thread: counted, for it names no item to tell it by.
         codex.notify("thread/compacted", json!({"threadId": THREAD, "turnId": "t2"})).await;
         until("the older word to be counted", || t.drivers.status(PROJECT).generation == 3).await;
+        codex.answer("thread/inject_items", json!({})).await;
     }
 
     /// What the Driver did is told as Codex reported it, in a list that is
@@ -4304,7 +4739,7 @@ mod tests {
         // A host on the same requests that no keeper of these Drivers owns.
         let (mut codex, _seen) = t.world.prepare();
         let wires = t.world.ready.lock().unwrap().pop_front().unwrap();
-        let seed = Seed { handoff: None, cwd: PathBuf::from("/u/other"), instructions: String::new(), tools: Arc::new(NoTools) };
+        let seed = Seed { startup: t.world.startup("other").await, cwd: PathBuf::from("/u/other"), instructions: String::new(), tools: Arc::new(NoTools) };
         let mut host = Host::start(t.drivers.requests(), "other", move || Ok(wires), seed, limits()).await.unwrap();
         codex.first_steps().await;
         host.ready(Duration::from_secs(2)).await.unwrap();
@@ -4787,6 +5222,20 @@ mod tests {
         };
         let (result,())=tokio::join!(reconnect,accept);
         assert_eq!(result.unwrap(),"fresh");
+    }
+
+    /// A voice connection of `conversation`, as Codex accepts one: what
+    /// `thread/realtime/start` was asked with.
+    async fn voice_connected(t: &T, codex: &mut Codex, conversation: &str, attempt: &str) -> Value {
+        let connect = t.drivers.connect_voice(PROJECT, conversation.to_string(), attempt.into(), "offer".into(), None);
+        let accept = async {
+            let params = codex.answer("thread/realtime/start", json!({})).await;
+            codex.notify("thread/realtime/sdp", json!({"threadId": THREAD, "sdp": "answer"})).await;
+            params
+        };
+        let (result, params) = tokio::join!(connect, accept);
+        result.expect("the voice");
+        params
     }
 
     /// A conversation at rest: begun, and its first turn over.

@@ -10,6 +10,7 @@ import type {
   MessageView,
   OpView,
   ReportView,
+  RequestedView,
   RunDetail,
   SentAgainView,
   TaskPageView,
@@ -22,6 +23,7 @@ import {
   GIVE_UP_UNDER_WAY_WORDS,
   GIVE_UP_WORDS,
   MARK_LABEL,
+  REQUESTED_NOTE,
   SEND_AGAIN_WORDS,
   STOP_WORDS,
   actionsFor,
@@ -29,6 +31,7 @@ import {
   describeCancel,
   describeFollowUp,
   describeHold,
+  ideaNote,
   describeMarked,
   describeReport,
   describeSentAgain,
@@ -38,6 +41,7 @@ import {
   fromWord,
   opWords,
   marksFor,
+  requestedWords,
   messageNotes,
   messageWords,
   statusWord,
@@ -148,6 +152,8 @@ function TaskPageOf() {
   const detail = page?.detail ?? null;
   const row: TaskView | null = detail?.task ?? null;
   const live = row?.run ?? null;
+  // Why the task is not offered its way back to an idea now, if it is not.
+  const idea = row ? ideaNote(row) : null;
 
   // The offer to throw work away stands under Claude Code's own words about
   // it, and under nothing else: whatever is asked or shown next takes it away.
@@ -356,6 +362,9 @@ function TaskPageOf() {
   const unsettled = row ? unsettledNotes(row) : null;
   const busy = action.busy !== null;
   const closing = action.busy === "Close the terminal";
+  // The live run's own detail, for what its start requested; every other run is an earlier one.
+  const liveDetail = live ? (detail?.runs.find((one) => one.run.id === live.id) ?? null) : null;
+  const earlier = detail?.runs.filter((one) => one.run.id !== live?.id) ?? [];
 
   return (
     <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
@@ -451,6 +460,7 @@ function TaskPageOf() {
             <p className="mt-1 font-code-sm text-code-sm text-muted">
               A status is somebody's word about the task. It starts and stops nothing: a session that runs keeps running.
             </p>
+            {idea && <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{idea}</p>}
           </section>
 
           <section className="mb-6" aria-label="The task's session">
@@ -495,6 +505,7 @@ function TaskPageOf() {
                     {live.worktree_path}
                   </p>
                 )}
+                {liveDetail && <RequestedLine run={liveDetail.run.id} requested={liveDetail.requested} className="mt-1" />}
                 <NoteLines notes={[...messageNotes(row), ...unsettled.notes]} className="mt-1" />
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {actions.includes("deliver_now") && (
@@ -530,6 +541,28 @@ function TaskPageOf() {
                 </div>
               </div>
             )}
+            {earlier.length > 0 && (
+              <details className="mt-2 rounded border border-outline-variant px-3 py-2">
+                <summary className="cursor-pointer font-code-sm text-code-sm text-on-surface-variant">
+                  Earlier sessions ({earlier.length}, the newest first)
+                </summary>
+                <ul className="mt-2 space-y-2">
+                  {earlier.map((one) => (
+                    <li key={one.run.id} data-testid={`earlier-${one.run.id}`} className="break-words font-code-sm text-code-sm text-on-surface-variant">
+                      {one.run.name}
+                      {one.run.ended_at && (
+                        <>
+                          {" · over "}
+                          <RelativeTime iso={one.run.ended_at} fallback="at a time that cannot be read" />
+                        </>
+                      )}
+                      <RequestedLine run={one.run.id} requested={one.requested} />
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {(liveDetail || earlier.length > 0) && <p className="mt-1 font-code-sm text-code-sm text-muted">{REQUESTED_NOTE}</p>}
             {actions.includes("unhold") && (
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <Button size="sm" disabled={busy} onClick={() => void hold(false)}>
@@ -807,6 +840,18 @@ function RunMessages({
         </p>
       ))}
     </div>
+  );
+}
+
+/** The Claude model and effort a run's start requested, as that start saved them. Only what
+ *  was asked: bot-hq does not read back what the session runs with, and says so beside it. */
+function RequestedLine({ run, requested, className = "" }: { run: number; requested: RequestedView | null; className?: string }) {
+  const words = requestedWords(requested);
+  return (
+    <span data-testid={`requested-${run}`} className={`block break-words font-code-sm text-code-sm text-on-surface-variant ${className}`}>
+      Requested at start: model {words.model} · effort {words.effort}
+      {!words.recorded && <span className="text-muted"> (its start saved no selection that can be read)</span>}
+    </span>
   );
 }
 

@@ -142,7 +142,7 @@ function page(
     detail: {
       project: "pilot",
       task: t,
-      runs: over.runs ?? (t.run ? [{ run: t.run, messages: [], copies: [] }] : []),
+      runs: over.runs ?? (t.run ? [{ run: t.run, messages: [], copies: [], requested: null }] : []),
       ops: over.ops ?? [],
     },
     file:
@@ -305,12 +305,67 @@ describe("TaskPage — the task", () => {
     });
     renderPage();
     const status = await screen.findByRole("region", { name: "The task's status" });
-    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to an idea", "Agree", "Drop"]);
+    // Not back to an idea: its session is not over.
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Drop"]);
     fireEvent.click(within(status).getByRole("button", { name: "Agree" }));
     await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "agreed" }]));
     expect(await screen.findByText("The task is agreed now")).toBeTruthy();
     // Nothing of the session was asked for.
     expect(mockInvoke.mock.calls.map(([c]) => c).filter((c) => /stop|remove|hold/.test(c))).toEqual([]);
+  });
+
+  // A task is replanned only when no session of it is going, however that session was last seen.
+  it("offers no way back to an idea while the task's session is not over, and says why", async () => {
+    answers({ native_task_detail: page(task({ status: "running", run: run({ sight: "no_process" }) })) });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Done", "Drop"]);
+    expect(within(status).getByText(/Back to an idea is offered once its session is over/)).toBeTruthy();
+  });
+
+  it("offers the way back to an idea once the task has no session that is not over", async () => {
+    answers({
+      native_task_detail: page(task({ status: "done", run: null })),
+      native_task_set_status: { status: "idea", log: { written: true, account: "wrote tasks/0001.md", why_not: null, warning: null } },
+    });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to an idea", "Agree", "Drop"]);
+    expect(within(status).queryByText(/Back to an idea is offered once/)).toBeNull();
+    fireEvent.click(within(status).getByRole("button", { name: "Back to an idea" }));
+    await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "idea" }]));
+  });
+
+  // A page read before the session started still shows the button: bot-hq refuses, and the refusal is said.
+  it("says bot-hq's refusal when a page from before the start asks for an idea", async () => {
+    const refusal = "task 1 is not put back to an idea while its run bhq-pilot-t1-r1-a1b2 has not ended, whatever its session was last seen doing: nothing was changed.";
+    answers({
+      native_task_detail: page(task({ status: "agreed", run: null })),
+      native_task_set_status: () => Promise.reject({ kind: "Internal", message: refusal }),
+    });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    fireEvent.click(within(status).getByRole("button", { name: "Back to an idea" }));
+    expect(await screen.findByText("Mark: it could not be asked")).toBeTruthy();
+    expect(screen.getByText(refusal)).toBeTruthy();
+    expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "idea" }]);
+  });
+
+  // An idea already, with a session that is not over (from before bot-hq refused that): put right by an
+  // ordinary mark, and never started a second time from here.
+  it("puts right a task that is an idea while its session is not over, by an ordinary mark", async () => {
+    answers({
+      native_task_detail: page(task({ status: "idea", run: run({ sight: "idle" }) })),
+      native_task_set_status: { status: "agreed", log: { written: true, account: "wrote tasks/0001.md", why_not: null, warning: null } },
+    });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Done", "Drop"]);
+    expect(within(status).getByText(/This task is an idea while its session is not over/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start its session" })).toBeNull();
+    fireEvent.click(within(status).getByRole("button", { name: "Agree" }));
+    await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "agreed" }]));
+    expect(mockInvoke.mock.calls.map(([c]) => c).filter((c) => /start|stop|remove|hold|release/.test(c))).toEqual([]);
   });
 
   it("starts a task that has no session, and shows what the start answered", async () => {
@@ -410,8 +465,8 @@ describe("TaskPage — messages", () => {
     answers({
       native_task_detail: page(t, {
         runs: [
-          { run: t.run as RunView, messages: [], copies: [] },
-          { run: over, messages: [message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [] },
+          { run: t.run as RunView, messages: [], copies: [], requested: null },
+          { run: over, messages: [message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [], requested: null },
         ],
       }),
       native_task_follow_up: () => sending.promise,
@@ -441,8 +496,8 @@ describe("TaskPage — messages", () => {
     answers({
       native_task_detail: page(t, {
         runs: [
-          { run: t.run as RunView, messages: [], copies: [] },
-          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" }), message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [] },
+          { run: t.run as RunView, messages: [], copies: [], requested: null },
+          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" }), message({ tag: "never", text: "And spaces.", state: "queued" })], copies: [], requested: null },
         ],
       }),
       native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." },
@@ -491,6 +546,7 @@ describe("TaskPage — messages", () => {
               message({ tag: "m3", text: "Third.", state: "queued", from: "driver" }),
             ],
             copies: [],
+            requested: null,
           },
         ],
       }),
@@ -513,7 +569,7 @@ describe("TaskPage — messages", () => {
   it("asks before it sends a message again, and says that the session may be told twice", async () => {
     const t = task({ run: run({ uncertain: 1 }), undecided: 1 });
     answers({
-      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m2", state: "uncertain" })], copies: [] }] }),
+      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m2", state: "uncertain" })], copies: [], requested: null }] }),
       native_follow_up_send_again: { outcome: "queued", tag: "bhq-fu-cccc", report: report("nothing", "session_alive", "it goes at the next turn end") },
     });
     renderPage();
@@ -537,8 +593,8 @@ describe("TaskPage — messages", () => {
     answers({
       native_task_detail: page(t, {
         runs: [
-          { run: t.run as RunView, messages: [], copies: [] },
-          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" })], copies: [] },
+          { run: t.run as RunView, messages: [], copies: [], requested: null },
+          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "uncertain" })], copies: [], requested: null },
         ],
       }),
       native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." },
@@ -559,7 +615,7 @@ describe("TaskPage — messages", () => {
   it("says that there is no session to write to when a message is handed back to a task without one", async () => {
     const over = run({ id: 7, name: "bothq-pilot-1-0000", ended_at: "2026-11-11T20:00:00Z" });
     const messages = [message({ tag: "old", text: "Use tabs.", state: "uncertain" }), message({ tag: "never", text: "And spaces.", state: "queued" })];
-    let now = page(task({ run: null, undecided: 1 }), { runs: [{ run: over, messages, copies: [] }] });
+    let now = page(task({ run: null, undecided: 1 }), { runs: [{ run: over, messages, copies: [], requested: null }] });
     answers({ native_task_detail: () => now, native_follow_up_send_again: { outcome: "run_over", text: "Use tabs." } });
     renderPage();
     fireEvent.click(within(await screen.findByTestId("message-old")).getByRole("button", { name: "Send again…" }));
@@ -570,7 +626,7 @@ describe("TaskPage — messages", () => {
     expect(within(screen.getByTestId("message-never")).queryByRole("button", { name: "Use its text for a new message" })).toBeNull();
     // The text was not kept for a box that is not there: a session that comes later finds its box empty.
     const live = run({ id: 8, name: "bothq-pilot-1-c3d4" });
-    now = page(task({ run: live }), { runs: [{ run: live, messages: [], copies: [] }, { run: over, messages, copies: [] }] });
+    now = page(task({ run: live }), { runs: [{ run: live, messages: [], copies: [], requested: null }, { run: over, messages, copies: [], requested: null }] });
     await readAgain();
     expect(((await screen.findByLabelText("A message for the session")) as HTMLTextAreaElement).value).toBe("");
   });
@@ -581,8 +637,8 @@ describe("TaskPage — messages", () => {
     answers({
       native_task_detail: page(t, {
         runs: [
-          { run: t.run as RunView, messages: [], copies: [] },
-          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "queued" })], copies: [] },
+          { run: t.run as RunView, messages: [], copies: [], requested: null },
+          { run: over, messages: [message({ tag: "old", text: "Use tabs.", state: "queued" })], copies: [], requested: null },
         ],
       }),
     });
@@ -609,6 +665,7 @@ describe("TaskPage — messages", () => {
               { session: "9f8e7d6c-0000-4000-8000-00000000000a", cwd: "/c/.claude/worktrees/tidy", first_seen_at: "2026-11-12T00:50:00Z", stopped_at: null, note: "seen in Claude Code's list under the run's name" },
               { session: "1a2b3c4d-0000-4000-8000-00000000000b", cwd: null, first_seen_at: "2026-11-12T00:51:00Z", stopped_at: "2026-11-12T00:52:00Z", note: "a wake of 2db186c2 started this copy, which got bhq-fu-aaaa. It was stopped, and nothing of it was removed." },
             ],
+            requested: null,
           },
         ],
       }),
@@ -623,10 +680,49 @@ describe("TaskPage — messages", () => {
     expect(second.textContent).not.toContain("bot-hq has not stopped it.");
   });
 
+  // What each run's start asked Claude Code for is shown as requested, never as what the session
+  // runs with: the live one in its card, and every earlier one in its own line. A partial
+  // selection stays partial, and a start that saved none says so.
+  it("shows the model and effort each run's start requested, labelled as requested", async () => {
+    const t = task();
+    const partial = run({ id: 7, name: "bothq-pilot-1-0007", ended_at: "2026-11-11T20:00:00Z" });
+    const legacy = run({ id: 6, name: "bothq-pilot-1-0006", ended_at: "2026-11-10T20:00:00Z" });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          { run: t.run as RunView, messages: [], copies: [], requested: { model: "opus", effort: "high" } },
+          { run: partial, messages: [], copies: [], requested: { model: null, effort: "low" } },
+          { run: legacy, messages: [], copies: [], requested: null },
+        ],
+      }),
+    });
+    renderPage();
+    const session = within(await screen.findByRole("region", { name: "The task's session" }));
+    const live = session.getByTestId("requested-1");
+    expect(live.textContent).toContain("Requested at start: model opus · effort high");
+    expect(session.getByText(/does not read back which model or effort the session actually runs with/)).toBeTruthy();
+    expect(session.getByTestId("requested-7").textContent).toContain("Requested at start: model none requested · effort low");
+    expect(session.getByTestId("requested-6").textContent).toContain("Requested at start: model not recorded · effort not recorded");
+    expect(session.getByTestId("earlier-6").textContent).toContain("bothq-pilot-1-0006");
+    // Nothing is said to be in effect.
+    expect(screen.queryByText(/running with|in effect|effective/i)).toBeNull();
+  });
+
+  // A task whose only run was started before selections were saved is shown with nothing made up.
+  it("shows no model or effort for a run whose start saved no selection", async () => {
+    const t = task();
+    answers({ native_task_detail: page(t) });
+    renderPage();
+    const session = within(await screen.findByRole("region", { name: "The task's session" }));
+    expect(session.getByTestId("requested-1").textContent).toContain("Requested at start: model not recorded · effort not recorded");
+    expect(session.queryByText(/opus|sonnet|haiku|fable|xhigh|medium|max\b/i)).toBeNull();
+    expect(session.queryByTestId(/^earlier-/)).toBeNull();
+  });
+
   it("drops a message only after it was asked", async () => {
     const t = task({ run: run({ waiting: 1 }) });
     answers({
-      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m3" })], copies: [] }] }),
+      native_task_detail: page(t, { runs: [{ run: t.run as RunView, messages: [message({ tag: "m3" })], copies: [], requested: null }] }),
       native_follow_up_cancel: true,
     });
     renderPage();

@@ -516,6 +516,9 @@ impl SignalingBridge {
                 }
             }
             atomic_write(&target, &final_content)?;
+            // The last step of this write that may fail: past it, nothing may, but by this task breaking
+            // off. The native library takes every other failure of a write for one made before anything
+            // was saved (`native::library::made`), and tells the Driver so.
             // The snapshot names the session and the kind of write (feedback
             // #65, #86): `git log` answers "who wrote this line, from which
             // session", and the replace guard reads the kind back to find
@@ -540,6 +543,9 @@ impl SignalingBridge {
         })
         .await
         .context("CL write task panicked")??;
+        // The file is saved: from here to this write's end nothing may return a failure but the word that
+        // the index did not take it up (`CL_WRITTEN_NOT_INDEXED`), which the native library takes for a
+        // save made (`native::library::made`; see the note at `atomic_write`).
         let Written { done, lint, retired, pre, outside, snapshot, changed, bytes } = outcome;
         self.record_retired_terms(&session_id, &project, retired, Some(&file_path)).await;
         self.record_cl_write(&session_id, &project, &file_path).await;

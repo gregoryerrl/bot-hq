@@ -1140,6 +1140,16 @@ impl Runner {
         // and its operation's link to it are one change: neither without
         // the other.
         let mut reserving = self.db.begin_writing().await?;
+        // Whether the task went back to an idea since its status was read above, asked in the one change
+        // that reserves the run: either that mark comes first and is seen here, or this run does and the
+        // mark sees it (`Tasks::set_status`). Only the idea: every other status goes on as before.
+        let now_idea: bool = sqlx::query_scalar("SELECT status = 'idea' FROM tasks WHERE id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
+        if now_idea {
+            // Nothing was written in it: dropping it rolls it back.
+            drop(reserving);
+            let text = format!("task {} went back to an idea while its start waited; a task is started once it is agreed", task.number);
+            return self.finish(op, None, State::Failed, "not_agreed", text).await;
+        }
         let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
         let name = name_for(&task.project, task.number, nth);
         let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at) VALUES (?, ?, ?, ?)")
@@ -3482,6 +3492,31 @@ mod tests {
         assert_eq!(again.code,"start_changed");
     }
 
+    /// What a start saves is what the task's page reads back for the run it
+    /// reserved: a partial selection stays partial, a start with none says
+    /// none was asked for, and a start refused because a run goes on does
+    /// not stand in for that run's own.
+    #[tokio::test]
+    async fn the_task_page_reads_back_what_each_runs_own_start_requested() {
+        use crate::native::board::{detail, RequestedView};
+        use crate::native::claude_cli::TaskSelection;
+        let w = World::new().await;
+        // The stand-in cannot launch with a selection, but the run is reserved, with what was asked, first.
+        let first = w.runner.start_selected(w.task, "brief", Actor::Driver, TaskSelection { model: Some("opus".into()), effort: None }, None).await.unwrap();
+        assert_eq!(first.code, "not_started", "{first:?}");
+        let second = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(second.state, State::Succeeded, "{second:?}");
+        let refused = w.runner.start_selected(w.task, "brief", Actor::Driver, TaskSelection { model: Some("haiku".into()), effort: Some("max".into()) }, None).await.unwrap();
+        assert_eq!((refused.code, refused.run), ("already_started", second.run));
+
+        let runs = detail(&w.db, w.task).await.unwrap().unwrap().runs;
+        let read: Vec<_> = runs.iter().map(|r| (r.run.id, r.requested.clone())).collect();
+        assert_eq!(read, [
+            (second.run.unwrap(), Some(RequestedView { model: None, effort: None })),
+            (first.run.unwrap(), Some(RequestedView { model: Some("opus".into()), effort: None })),
+        ]);
+    }
+
     #[tokio::test]
     async fn a_start_that_fails_or_is_refused_by_claude_code_leaves_nothing_running() {
         // A folder Claude Code does not trust yet: said so, and bot-hq does not trust it for the user.
@@ -3629,6 +3664,80 @@ mod tests {
             let report = tokio::time::timeout(Duration::from_secs(20), starting).await.expect("the start never ended").unwrap();
             assert_eq!(word(&report), comes_to, "the limit went from {before} to {after} while the start waited: {report:?}");
         }
+    }
+
+    /// The task files of the world's first task, as the library would keep
+    /// them: for the task list's own marks.
+    struct OneTaskFile(Kept<String>);
+
+    impl crate::native::tasks::Files for OneTaskFile {
+        fn list<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+            Box::pin(async { Ok(vec!["tasks/001.md".to_string()]) })
+        }
+        fn read<'a>(&'a self, _: &'a str, rel: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async move { Ok((rel == "tasks/001.md").then(|| self.0.lock().unwrap().clone())) })
+        }
+        fn write<'a>(&'a self, _: &'a str, _: &'a str, content: &'a str, _: crate::native::library::Seen<'a>, _: crate::native::library::Writer) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                *self.0.lock().unwrap() = content.to_string();
+                Ok("written".to_string())
+            })
+        }
+    }
+
+    /// A start reads the task's status before it waits for its turn in the
+    /// project. A task put back to an idea while it waits (the mark found no
+    /// run that has not ended: none was reserved yet) is not started from
+    /// that stale read: the status is read again in the change that reserves
+    /// the run, and no run is left unended under an idea. Once the run is
+    /// reserved, the mark is the one refused. Either order, never both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_put_back_to_an_idea_while_its_start_waits_is_not_started_and_a_reserved_run_keeps_it_from_going_back() {
+        use crate::native::tasks::Tasks;
+        let w = World::new().await;
+        let file = "---\ntask: 1\ntitle: Task 1\n---\n\n## Brief\n\nbrief\n";
+        let tasks = Tasks::new(w.db.clone(), Arc::new(OneTaskFile(Kept::new(file.to_string()))));
+        let runs = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runs").fetch_one(w.db.pool()).await.unwrap() };
+
+        // The mark comes while the start waits for its turn: the start is refused, and nothing is reserved or launched.
+        let turn = w.runner.one_activation_in("pilot").await;
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        w.waits_for_its_turn().await;
+        assert_eq!(tasks.set_status(w.task, "idea", Actor::User).await.unwrap().status, "idea");
+        drop(turn);
+        let report = tokio::time::timeout(Duration::from_secs(20), starting).await.expect("the start never ended").unwrap();
+        assert_eq!((word(&report), report.run), ((State::Failed, "not_agreed"), None), "{report:?}");
+        assert_eq!((runs().await, w.fake.commands()), (0, Vec::<String>::new()), "a run was reserved, or a session launched, for an idea");
+        assert_eq!(w.ops().await, ["start user failed not_agreed"]);
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "idea");
+
+        // The other order: the run is reserved, and the launch is held before the session is taken
+        // and the status written. The mark comes in that gap, while the task is still `agreed`, and is
+        // refused with nothing changed; the start then goes on.
+        assert_eq!(tasks.set_status(w.task, "agreed", Actor::User).await.unwrap().status, "agreed");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.gate.lock().unwrap() = Some(gate.clone());
+        let starting = tokio::spawn({
+            let (runner, task) = (w.runner.clone(), w.task);
+            async move { runner.start(task, "brief", Actor::User).await.unwrap() }
+        });
+        let limit = Instant::now() + Duration::from_secs(20);
+        while runs().await == 0 {
+            assert!(Instant::now() < limit, "the start never reserved its run");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let row = || async { sqlx::query_as::<_, (String, Option<String>, Option<String>)>("SELECT status, status_by, status_at FROM tasks WHERE id = ?").bind(w.task).fetch_one(w.db.pool()).await.unwrap() };
+        let before = row().await;
+        assert_eq!(before.0, "agreed", "the start went past its launch");
+        assert!(tasks.set_status(w.task, "idea", Actor::Driver).await.is_err(), "a task whose run was reserved went back to an idea");
+        assert_eq!((row().await, w.one::<Option<String>>("SELECT ended_at FROM runs").await), (before, None));
+        gate.add_permits(1);
+        let report = tokio::time::timeout(Duration::from_secs(20), starting).await.expect("the start never ended").unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert_eq!((runs().await, w.one::<String>("SELECT status FROM tasks").await), (1, "running".to_string()));
     }
 
     /// A session is started in a worktree of its run's own, which Claude

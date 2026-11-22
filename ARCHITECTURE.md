@@ -2819,7 +2819,15 @@ folder; its runs are in the Context Library's notes, not here.
   for it; only a look that read every file clears a problem. A status
   (`idea`, `agreed`, `running`, `done`, `dropped`) is somebody's word about
   the task (`status_by`): `set_status` and a start change it, what the
-  session does never does, and it starts and stops nothing. Library writes go
+  session does never does, and it starts and stops nothing. One transition
+  is refused: back to `idea` while any run of the task has `ended_at IS
+  NULL`, whatever its `sight` (tested inside the one `UPDATE`; the start
+  asks again whether the task is an `idea` inside its `BEGIN IMMEDIATE` run
+  reservation, so a mark and a start racing are serialized and never both
+  land). A task that is
+  already an `idea` with an unended run is left alone; `agreed`/`done`/
+  `dropped` put it right, and the start refuses it (`not_agreed`, then
+  `already_started`). Library writes go
   through the bridge's guarded write under the writer's own name (`planner`,
   `driver`) and land only over exactly the text the writer last read
   (`Seen`); reads refuse what the meeting's reads refuse; `driver-boundaries.md`
@@ -3208,12 +3216,100 @@ folder; its runs are in the Context Library's notes, not here.
     The voice and its tool-bearing Driver are instructed to read back an
     ambiguous or consequential execution request and await a new confirmation.
     This conversational check complements the user's native harness permissions.
-  - **First use.** A newly opened Driver reads `driver/handoff.md` through the
-    guarded library reader, falling back to `driver/classic-session-handoff.md`
-    when the first file is absent. Source, read time and coverage accompany
-    the redacted body. The same opening record goes to the backend thread
-    and the realtime voice. An index description or an earlier turn is
-    not evidence that its source was freshly read.
+  - **The startup record** (`memory.rs`, `STARTUP_KEY`). Before the first
+    reply of every conversation, bot-hq gives the thread one record of what
+    it read itself: the handoff, the board's unresolved blockers (a start
+    that needs checkout trust, a hold, a file problem, operations not
+    settled, messages never seen to arrive, a session that asks or waits)
+    and the controls (the Driver's tools by name, and what is the user's
+    alone), each part with its own state and the time it was read. The
+    handoff is `driver/handoff.md`, else `driver/classic-session-handoff.md`
+    when the first is not there; one that is withheld or cannot be read is
+    said to be so and nothing is read in its place, and with neither file
+    the record says that no handoff was read. It is at most 9,000 bytes,
+    made safe whole, with the handoff cut from its end when long (and
+    saying so): what a handoff only names (an archive, a file) is not read
+    for it. The host gives it with `thread/inject_items` right after
+    `thread/start`, in the wrapper `<external_bot_hq_startup>` that the
+    instructions name as a record's, and a thread that does not take it is
+    not begun. A turn that the voice hands over is started by Codex itself
+    and carries none of the digest, so this record is what such a turn
+    knows of the project before it reads anything. After each compaction
+    the keeper reads it again and gives it to the thread again, and keeps
+    the newer one; the voice opens with the conversation's current record,
+    whole. An index description or an earlier turn is not evidence that its
+    source was freshly read.
+  - **What the voice may say was done** (`ground.rs`). The voice's audio
+    goes from OpenAI to the window; bot-hq hears its words only as a
+    transcript, after they were spoken, and cannot hold them back. So
+    bot-hq keeps, per conversation, what actually ran (`Ledger`: every turn
+    of the thread with how it ended, each tool call as bot-hq answered it,
+    Codex's own commands and file changes, and a lookup until its report
+    comes) and does two things with it while a voice is connected. A turn
+    that failed or was interrupted (Codex streams the Driver's messages to
+    the voice as they are made, but tells it nothing of how such a turn
+    ended) and a turn that ended with a change bot-hq refused or could not
+    confirm are told to the voice in fixed words (`[bot-hq status]`), each
+    change of the turn (by the task id the tools use; changes to different
+    files or new tasks told apart by their place in the turn, never as
+    attempts at one another) with what each attempt at it came to: done,
+    refused, outcome not known, or, for a second start
+    of a task that has a run (`already_started`), not started again (the
+    task has a run, so a claim that it was started stands). What Codex's own
+    file changes, MCP calls and commands (but for those it parsed as only
+    reading, listing or searching) did before such a turn broke off is named
+    too: a turn that did not finish never takes back what was done in it.
+    What a call came to is bot-hq's own word, read in the answer Codex
+    passes on in the call's item. A refusal in plain words was made before
+    anything was: the tools' own checks, a task's (a stale read), the
+    library's, the bridge's own before it writes (a shrink of more than
+    half, the size cap), a conflict. bot-hq's word `unknown` is not known:
+    the runner's, for a start it cannot settle from Claude Code's list, and
+    the tools', for a failure that carries the mark `library::NotKnown`,
+    which the change that failed puts on it where its failure does not show
+    that nothing was made: the library on a save whose write broke off (the
+    bridge renames its temporary file into place as its write's last step
+    that can fail, and nothing after it can fail but by its task breaking
+    off: `made`), a new task's row that failed after its file was saved, a
+    start that failed once the area let it in, a lookup whose keeper went
+    away without answering. A call whose work broke off in bot-hq is
+    answered with that word too, not with an error, which would reach the
+    thread as Codex's own words. A change's answer too long to give whole
+    keeps what it came to: done when it was made, not known when it was not.
+    And a call that Codex cut off at an interrupt (reported with no answer,
+    while bot-hq's work on it goes on) is not known either. The voice is told that
+    what is not known may have happened, not to call it failed and not to
+    try it again. A finished spoken reply that says,
+    in one of a few plain ways in the first person singular, that something
+    was read, checked, started, changed or done, when nothing of that kind
+    ran in the conversation, gets a row of bot-hq's own beside it in the
+    conversation and a fixed note (`[bot-hq check]`) that says whether the
+    work is pending, of an outcome not known, failed, or was never done, and
+    asks the voice to correct
+    itself if it meant work of its own now, or else to say where its words
+    come from. A clause that reports the past or a record ("the handoff
+    says", "last week") is left alone, and the startup record supports
+    reading or checking what it supplied: the very handoff file it held,
+    and the blockers it listed. The notes go by
+    `thread/realtime/appendText`, serialized with the voice's starts and
+    stops and only to the connection they were made for, while it is open
+    (`Voice::note`); a note that waited more than 20 seconds is not sent.
+    In realtime V3 such text is context the voice may speak about, so
+    whether it corrects itself is the model's, and the voice is told that a
+    note only ever says how something came out (done, pending, refused or
+    failed, not known, or not started again because the task has a run), or
+    asks it to correct a claim (a message of the Driver's could begin with
+    the same words). The look for claims is narrow on purpose and is no
+    filter: a claim worded otherwise is not caught, and any result of a kind
+    supports every claim of that kind; words that say a start as often as a
+    change ("queued", "set up", "scheduled", "submitted") are supported by a
+    result of either, so a start that was made is not called not done for
+    one of those words (a start told as "ran" is still a check's word). Pending is what bot-hq has seen
+    begin: a spoken reply whose transcript comes before Codex says that the
+    turn it handed over has started is held against what has run so far.
+    `delegationAckFiller` stays off, so the realtime service adds no
+    acknowledgement of its own to a hand-over, and Codex still passes the
+    Driver's messages to the voice by itself.
   - **Checkout approval.** The latest start refusal for trust is visible
     beside the agreed task in the planner and on its page. Trust checkout
     opens Claude's actual interactive prompt with the registered checkout

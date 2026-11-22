@@ -223,6 +223,53 @@ pub fn is_conflict(refusal: &anyhow::Error) -> bool {
     refusal.chain().any(|cause| cause.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT))
 }
 
+/// A failure after which what became of a change is not known: nothing in
+/// it shows that the change was not made. A library save marks its own
+/// ([`made`]): a write whose task broke off. Every other failure of a save
+/// (the library's own checks, the bridge's refusals before it writes, a
+/// conflict) came before anything was saved, and carries no mark. Whoever
+/// makes a change of another kind marks a failure of its own so
+/// ([`unsettled`]): the Driver's tools answer a marked failure as bot-hq's
+/// word `unknown`, and what is told to the voice of it says that it may have
+/// happened.
+///
+/// It reads as the failure it holds, word for word, and keeps its causes;
+/// [`not_known`] finds it under whatever words are put on it after.
+#[derive(Debug)]
+pub struct NotKnown(anyhow::Error);
+
+impl std::fmt::Display for NotKnown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for NotKnown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// The bridge's refusal of a write whose file is not as its writer saw it,
+/// in the bridge's own words: for the tests of the native area, which
+/// reaches the bridge only through the library.
+#[cfg(test)]
+pub(crate) fn a_conflict(words: &str) -> anyhow::Error {
+    anyhow::anyhow!("{}: {words}", SignalingBridge::CL_WRITE_CONFLICT)
+}
+
+/// `failed`, marked as a failure after which what became of its change is
+/// not known ([`NotKnown`]).
+pub fn unsettled(failed: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(NotKnown(failed))
+}
+
+/// Whether `failed` carries the mark that what became of its change is not
+/// known ([`NotKnown`]).
+pub fn not_known(failed: &anyhow::Error) -> bool {
+    failed.chain().any(|cause| cause.is::<NotKnown>())
+}
+
 /// The bridge's word about a push, as the area passes it on.
 fn push_seen(theirs: LibraryPushSeen) -> PushSeen {
     let kind = match theirs.kind {
@@ -243,7 +290,15 @@ fn push_seen(theirs: LibraryPushSeen) -> PushSeen {
 ///
 /// That account begins with the bridge's own word for it, whatever the
 /// bridge wrapped around its refusal: [`not_indexed`] reads it there.
-fn made(outcome: Result<String>) -> Result<String> {
+///
+/// The bridge's write puts a temporary file down and renames it into place
+/// as its last step that can fail, in a task of its own: nothing after the
+/// rename can fail but by that task breaking off (`cl_write.rs`, `write_cl`).
+/// So a failure of the write whose task broke off (its `JoinError`) may have
+/// saved the file, and is marked [`NotKnown`]; every other failure of it,
+/// its refusals and a conflict among them, was made before anything was
+/// saved.
+pub(crate) fn made(outcome: Result<String>) -> Result<String> {
     let refusal = match outcome {
         Ok(said) => return Ok(said),
         Err(refusal) => refusal,
@@ -251,6 +306,7 @@ fn made(outcome: Result<String>) -> Result<String> {
     let causes: Vec<String> = refusal.chain().map(|cause| cause.to_string()).collect();
     match causes.iter().position(|cause| cause.starts_with(SignalingBridge::CL_WRITTEN_NOT_INDEXED)) {
         Some(at) => Ok(causes[at..].join(": ")),
+        None if refusal.chain().any(|cause| cause.is::<tokio::task::JoinError>()) => Err(unsettled(refusal)),
         None => Err(refusal),
     }
 }
@@ -738,8 +794,9 @@ impl Library {
     /// not as `seen` says ([`is_conflict`]). Returns the bridge's account of
     /// the write. `Ok` is "the file holds it", also when the library's index
     /// could not be brought up to date after (the account then says so). An
-    /// `Err` is a refusal made before anything was saved; only when the
-    /// write's own task broke off is what became of the file not known.
+    /// `Err` is a refusal made before anything was saved (the library's own
+    /// checks, the bridge's, or a conflict), or, marked [`NotKnown`], a write
+    /// whose task broke off: what became of the file is not known ([`made`]).
     ///
     /// What lands can differ from `content`: secret-shaped text is redacted on
     /// the way. Read the file again before writing it again.
@@ -771,7 +828,7 @@ impl Library {
     /// Add `addition` to the end of a library file, after a blank line,
     /// creating the file when it is missing. The bridge joins it to the file
     /// as it is at that moment, so an addition never replaces anything and
-    /// needs no [`Seen`].
+    /// needs no [`Seen`]. Its failures are as [`Self::write`]'s.
     pub async fn append(&self, project: &str, rel: &str, addition: &str, by: Writer) -> Result<String> {
         let path = self.writable(project, rel, by).await?;
         let outcome = self
@@ -794,6 +851,42 @@ impl Library {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The bridge's write ends with renaming its temporary file into place,
+    /// and nothing after that can fail but by its task breaking off. So a
+    /// write whose task broke off (its `JoinError`, as the bridge wraps it)
+    /// may have saved the file: it carries the mark that what became of the
+    /// file is not known, and reads exactly as it did. Any other failure of
+    /// the bridge's write, its own refusals and a conflict among them, came
+    /// before anything was saved, and carries no mark.
+    #[tokio::test]
+    async fn only_a_write_that_broke_off_is_marked_not_known() {
+        let broke_off = || async {
+            let cut = tokio::spawn(std::future::pending::<()>());
+            cut.abort();
+            Err::<String, _>(cut.await.expect_err("ended from outside")).context("CL write task panicked")
+        };
+        let failed = broke_off().await;
+        let said = failed.as_ref().map_err(|failed| (format!("{failed}"), format!("{failed:#}"))).expect_err("it broke off");
+        let marked = made(failed).expect_err("a write that broke off was told as made");
+        assert!(not_known(&marked), "{marked:#}");
+        assert_eq!((format!("{marked}"), format!("{marked:#}")), said, "the mark changed what the failure says");
+        assert!(not_known(&marked.context("nothing is known to have been written")), "the mark is lost under further words");
+        for refused in [
+            anyhow::anyhow!("Is a directory (os error 21)").context("writing temp file notes.md.bot-hq-tmp"),
+            anyhow::anyhow!("refusing to shrink 'notes.md' from 2000 to 600 bytes (more than half of it would go)"),
+            anyhow::anyhow!("'notes.md' holds content that was never versioned, and snapshotting it failed: nothing was written"),
+        ] {
+            let refused = made(Err(refused)).expect_err("a refusal was told as made");
+            assert!(!not_known(&refused), "{refused:#}");
+        }
+        let conflict = made(Err(anyhow::anyhow!("{}: 'notes.md' changed since it was read", SignalingBridge::CL_WRITE_CONFLICT))).expect_err("a conflict was told as made");
+        assert!(is_conflict(&conflict) && !not_known(&conflict), "{conflict:#}");
+        assert!(!not_known(&anyhow::anyhow!("'notes.md' is not written: it is a file the Driver may not read")));
+        // Anything else that may have been made after all can be marked so too, and reads as it did.
+        let row = unsettled(anyhow::anyhow!("database is locked").context("the file of task 4 was saved as tasks/004-a.md, and its row could not be written"));
+        assert!(not_known(&row) && format!("{row:#}") == "the file of task 4 was saved as tasks/004-a.md, and its row could not be written: database is locked", "{row:#}");
+    }
 
     /// A write that was saved while the index could not follow is told as
     /// made, and its account begins with the bridge's own word for that,
