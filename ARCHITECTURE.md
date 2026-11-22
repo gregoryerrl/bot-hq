@@ -3226,6 +3226,14 @@ folder; its runs are in the Context Library's notes, not here.
     with selected effort also pins it in its own settings environment,
     including on wake. Omitted settings follow the native defaults except
     when a retry inherits a blocked start's explicit choices.
+  - **Project preparation.** An enabled project can open checkout setup
+    before creating any task. The project-only command accepts the project
+    and setup attempt, with no task ID or executable supplied by the page.
+    Only the task-specific entry can retry a previously failed task.
+  - **Linked GitHub PRs.** `github_pr` can accept a repository override for
+    an exact canonical `linked-pr https://github.com/OWNER/REPO/pull/N`
+    entry in the project's user-owned boundaries file. The returned URL and
+    number must match that entry. Other GitHub tools keep their original scope.
   - **Quick research** uses `research_start`. The keeper accepts one
     researcher at a time and returns its lookup ID immediately. A separate
     native Claude print process gets a strict temporary MCP configuration,

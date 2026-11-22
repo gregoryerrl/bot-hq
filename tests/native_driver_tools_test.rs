@@ -1784,3 +1784,31 @@ async fn decision_record_requires_the_user_source_and_preserves_corrections() {
     assert!(record.starts_with(&before) && record.contains(&format!("Corrects decision {}.",first.turn)) && record.contains(&format!("### Decision {} · ",second.turn)) && record.contains(correction));
     drivers.end_conversation(PROJECT,&first.conversation).await.unwrap();
 }
+
+/// Use only with a specifically authorized URL. Receipts contain identity
+/// only. The fixture policy and test repository are temporary.
+#[tokio::test]
+#[ignore = "live: read a specifically authorized GitHub PR through the native tool"]
+async fn a_linked_pull_request_is_read_only_at_its_authorized_number() {
+    let Ok(url) = std::env::var("BOT_HQ_LIVE_LINKED_PR") else { return };
+    let (repository, number) = url.strip_prefix("https://github.com/").unwrap().split_once("/pull/").unwrap();
+    let number: i64 = number.parse().unwrap();
+    let w = world().await;
+    git(&w.user_repo,&["remote","set-url","origin","https://github.com/example/primary"]);
+    w.put(BOUNDARIES_FILE,format!("linked-pr {url}\n"));
+    for (tool,args) in [
+        ("github_pr",json!({"repository":repository,"number":number+1})),
+        ("github_pr",json!({"repository":"example/unrelated","number":number})),
+        ("github_list",json!({"repository":repository,"kind":"pull_requests"}))
+    ] {
+        assert!(!call(&w.tools,tool,args).await.success);
+    }
+    let found=call(&w.tools,"github_pr",json!({"repository":repository,"number":number})).await;
+    assert!(found.success,"authorized PR read failed: {}",if found.text.len()<500 {found.text.as_str()} else {"see gh authentication and repository scope"});
+    let result:Value=serde_json::from_str(&found.text).unwrap();
+    assert_eq!(result["url"],url);
+    assert_eq!(result["number"],number);
+    assert_eq!(result["repository"],repository);
+    println!("Verified {}#{}; neighbor, unrelated repo and repository listing refused",repository,number);
+    w.end().await;
+}
