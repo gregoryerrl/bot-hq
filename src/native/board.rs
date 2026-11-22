@@ -19,6 +19,7 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::native::archive::{self, ArchiveEventView};
 use crate::native::db::NativeDb;
+use crate::native::deferred::{self, StartRequestView};
 
 /// The most operations of one task that are passed on with it: the newest.
 /// Every one that is not settled is on the task itself, whatever its age.
@@ -86,6 +87,9 @@ pub struct TaskView {
     /// archived task apart from the others (`src/native/archive.rs`).
     pub archived_at: Option<String>,
     pub archived_by: Option<String>,
+    /// Its start request that is not over (`pending`, `claimed` or
+    /// `uncertain`), when it has one: a start that waits for room.
+    pub start_request: Option<StartRequestView>,
 }
 
 /// A run of a task: its session, as bot-hq last saw it.
@@ -243,6 +247,8 @@ pub struct TaskDetail {
     /// The archive's history of the task, the oldest first: each archiving,
     /// restoring and reopening, with who and when.
     pub archive: Vec<ArchiveEventView>,
+    /// Its start requests, the newest first: at most [`deferred::SHOWN`].
+    pub start_requests: Vec<StartRequestView>,
 }
 
 const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running,
@@ -323,6 +329,7 @@ fn task_of(row: &SqliteRow) -> Result<TaskView> {
         run: None,
         archived_at: row.try_get("archived_at")?,
         archived_by: row.try_get("archived_by")?,
+        start_request: None,
     })
 }
 
@@ -371,6 +378,12 @@ async fn tasks_of(read: &mut SqliteConnection, which: Which<'_>) -> Result<Vec<(
         let task: i64 = row.try_get("task_id")?;
         if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == task) {
             of.unsettled.push(UnsettledView { op: row.try_get("id")?, kind: row.try_get("kind")?, state: row.try_get("state")?, run: row.try_get("run_id")?, started_at: row.try_get("started_at")? });
+        }
+    }
+    for row in which.given(&format!("SELECT {} FROM start_requests r JOIN tasks t ON t.id = r.task_id AND t.project = r.project WHERE r.state IN ('pending','claimed','uncertain') AND {condition} ORDER BY r.id", deferred::COLUMNS)).fetch_all(&mut *read).await? {
+        let request = deferred::view_of(&row)?;
+        if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == request.task) {
+            of.start_request = Some(request);
         }
     }
     // Oldest first: should a task ever have two runs that are not over, the newest is the one shown.
@@ -479,7 +492,8 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
         })
         .collect::<Result<Vec<_>>>()?;
     let archive = archive::history(&mut read, task).await?;
-    Ok(Some(TaskDetail { project, task: view, runs, ops, archive }))
+    let start_requests = deferred::of_task(&mut *read, task).await?;
+    Ok(Some(TaskDetail { project, task: view, runs, ops, archive, start_requests }))
 }
 
 #[cfg(test)]
@@ -526,6 +540,32 @@ mod tests {
             sqlx::query(sql).execute(db.pool()).await.unwrap_or_else(|failed| panic!("{sql}: {failed}"));
         }
         db
+    }
+
+    /// A task's start request that is not over is on its row, with why it
+    /// waits; one that is over is only on its page, newest first, with what
+    /// came of it. A request's words are passed on as they are.
+    #[tokio::test]
+    async fn a_start_that_waits_is_on_its_tasks_row_and_every_request_on_its_page() {
+        let db = world().await;
+        for sql in [
+            "INSERT INTO start_requests (id, project, task_id, requested_by, selection, checkout_path, request_op, state, outcome, outcome_text, claim_op, next_check_at, created_at, ended_at) VALUES (1, 'other', 4, 'user', '{}', '/n/other', NULL, 'settled', 'stale', 'on_hold: held', NULL, 'n0', 'c0', 'e0')",
+            "INSERT INTO start_requests (id, project, task_id, requested_by, selection, checkout_path, request_op, state, waits_because, wait_text, checks, next_check_at, created_at) VALUES (2, 'other', 4, 'driver', '{\"model\":\"opus\",\"effort\":\"high\"}', '/n/other', 4, 'pending', 'at_capacity', '2 tasks of `other` are running; its limit is 2', 3, 'n1', 'c1')",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.unwrap();
+        }
+        let task = board(&db, "other").await.unwrap().unwrap().tasks.remove(0);
+        let waiting = task.start_request.expect("the waiting start is not on its row");
+        assert_eq!((waiting.id, waiting.state.as_str(), waiting.by.as_str(), waiting.waits_because.as_deref(), waiting.checks, waiting.next_check_at.as_deref()), (2, "pending", "driver", Some("at_capacity"), 3, Some("n1")));
+        assert_eq!((waiting.model.as_deref(), waiting.effort.as_deref(), waiting.request_op), (Some("opus"), Some("high"), Some(4)));
+        assert!(board(&db, "pilot").await.unwrap().unwrap().tasks.iter().all(|task| task.start_request.is_none()), "a request was shown under another project");
+
+        sqlx::query("UPDATE start_requests SET state = 'cancelled', cancelled_by = 'user', ended_at = 'e1' WHERE id = 2").execute(db.pool()).await.unwrap();
+        assert!(board(&db, "other").await.unwrap().unwrap().tasks[0].start_request.is_none(), "a request that is over is shown as waiting");
+        let page = detail(&db, 4).await.unwrap().unwrap();
+        let said: Vec<_> = page.start_requests.iter().map(|one| (one.id, one.state.as_str(), one.outcome.as_deref(), one.cancelled_by.as_deref(), one.waits_because.as_deref())).collect();
+        assert_eq!(said, [(2, "cancelled", None, Some("user"), None), (1, "settled", Some("stale"), None, None)]);
+        assert!(detail(&db, 1).await.unwrap().unwrap().start_requests.is_empty());
     }
 
     #[tokio::test]

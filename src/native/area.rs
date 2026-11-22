@@ -62,8 +62,9 @@ use crate::native::followups::{Counted, Ended, HookServer, Moment, Offered};
 use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
 use crate::native::report::{self, Report as RunReport};
-use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
 use crate::native::archive::{self, ShelvedView};
+use crate::native::deferred::{self, Cancelled};
+use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits, WhenBusy};
 use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
 use crate::native::transcript;
@@ -205,6 +206,8 @@ pub struct Started {
     /// A client in the view of the task's last session that has still not
     /// ended, in words.
     pub left_over: Option<String>,
+    /// The start request it waits as, when it waits for room.
+    pub request: Option<i64>,
 }
 
 /// Something of the area has changed: whoever shows it reads again.
@@ -219,7 +222,12 @@ pub struct Native {
     db: NativeDb,
     follow_ups: FollowUps,
     pub(crate) runner: Arc<Runner>,
-    tasks: Tasks,
+    tasks: Arc<Tasks>,
+    /// What tries the starts that wait for room, once the watcher looks.
+    /// `None` before that.
+    serving: Option<deferred::Serving>,
+    /// How often the starts that wait are looked at.
+    waiting_tick: Duration,
     views: Arc<Views>,
     watcher: Arc<Watcher>,
     /// The keepers of the projects' Drivers. `None`: this area keeps none.
@@ -263,14 +271,15 @@ impl Native {
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
-        let tasks = Tasks::new(db.clone(), config.files);
+        let tasks = Arc::new(Tasks::new(db.clone(), config.files));
+        let waiting_tick = config.watch_pace.look;
         let (last_push, library_pace) = (config.last_push, config.library_pace);
         // Nothing of a Driver is started here: a keeper is made by the first word for its project.
         // They hear the closing word of the app's owner themselves: a conversation is ended at that
         // word, and not only at the area's own end, which waits for every command to leave first.
         let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone(), config.home.join(".claude.json")));
         let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
-        let mut area = Self { db, follow_ups, runner, tasks, views, watcher, drivers, checkouts_dir, watching: None,
+        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, drivers, checkouts_dir, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -349,7 +358,17 @@ impl Native {
                         Changed { project: None }
                     }
                     heard = heard.recv() => match heard {
-                        Ok(watch::Change::Run { project, .. }) => Changed { project: Some(project) },
+                        Ok(watch::Change::Run { project, what, .. }) => {
+                            // A session seen with no process, or gone from the list, may have made
+                            // room: the project's starts that wait are looked at sooner. Nothing else
+                            // the watcher sees brings a look forward, so their pace holds.
+                            if matches!(what, watch::What::Sight("no_process" | "gone")) {
+                                if let Err(failed) = deferred::nudge(&db, &project).await {
+                                    tracing::warn!("the starts that wait in a project could not be looked at sooner: {failed:#}");
+                                }
+                            }
+                            Changed { project: Some(project) }
+                        }
                         // The list as a whole, or more changes than were kept: read everything again.
                         Ok(watch::Change::List { .. }) | Err(RecvError::Lagged(_)) => Changed { project: None },
                         Err(RecvError::Closed) => break,
@@ -374,6 +393,11 @@ impl Native {
         });
         *self.passing_on.get_mut() = Some(passing_on);
         self.watching = Some(Arc::clone(&self.watcher).run());
+        // The starts that wait for room: tried once everything they could meet is up, and
+        // after what the last run of the app left was put right (a claim whose launch was cut
+        // short follows its operation as that was settled, and is never made again).
+        let serve = Arc::new(Waiters { runner: Arc::clone(&self.runner), tasks: Arc::clone(&self.tasks), changes: self.changes.clone() });
+        self.serving = Some(deferred::serve(self.db.clone(), serve, self.waiting_tick));
         Ok(())
     }
 
@@ -559,6 +583,8 @@ impl Native {
         if done.rows_affected() != 1 {
             return Ok(Err(LimitRefused(format!("the project `{project}` is not enabled for native tasks"))));
         }
+        // A new limit may have made room for a start that waits.
+        self.nudge_project(project).await;
         self.changed(Some(project));
         Ok(Ok(()))
     }
@@ -624,10 +650,11 @@ impl Native {
 
     /// Start the task's session.
     ///
-    /// What is left of the view of the task's last session is ended first.
-    /// Then the task's file is read, as it is at that moment, and the
-    /// session is started with what it holds; a task that cannot be started
-    /// from its file is refused here, with nothing written down. A start
+    /// The task's file is read, as it is at that moment, and the session is
+    /// started with what it holds; a task that cannot be started from its
+    /// file is refused here, with nothing written down. What is left of the
+    /// view of the task's last session is ended by the runner just before
+    /// the launch, and only by a start that launches. A start
     /// that was made is noted in the task's log. The task's status is the
     /// runner's to write, and is not written here.
     pub async fn start(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
@@ -635,24 +662,65 @@ impl Native {
     }
 
     pub async fn start_selected(&self,task:i64,by:Actor,selection:crate::native::claude_cli::TaskSelection,expected_failure:Option<i64>)->anyhow::Result<Started> {
-        let started = self.start_in_order(task, by,selection,expected_failure).await;
+        self.start_when(task, by, selection, expected_failure, WhenBusy::Refuse).await
+    }
+
+    /// A start the user or the Driver asks for: the planner's Start (and its
+    /// Retry after checkout trust) and the Driver's `task_start`. When the
+    /// project has no room for it now, it waits for room as a start request
+    /// ([`WhenBusy::Wait`]), with no further word asked of anybody; every
+    /// other refusal is as it was.
+    pub async fn start_asked(&self, task: i64, by: Actor, selection: crate::native::claude_cli::TaskSelection, expected_failure: Option<i64>) -> anyhow::Result<Started> {
+        self.start_when(task, by, selection, expected_failure, WhenBusy::Wait).await
+    }
+
+    /// [`Self::start_selected`], saying whether a start that finds no room
+    /// in the project may wait for it: see [`Runner::start_when`].
+    pub async fn start_when(&self,task:i64,by:Actor,selection:crate::native::claude_cli::TaskSelection,expected_failure:Option<i64>,when_busy:WhenBusy)->anyhow::Result<Started> {
+        let started = self.start_in_order(task, by,selection,expected_failure,when_busy).await;
         // Said last, after everything a start writes, and whatever became of it: its look at the
         // task's file may have written a problem down even when nothing was started.
         self.changed_task(task).await;
         started
     }
 
-    async fn start_in_order(&self, task: i64, by: Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>) -> anyhow::Result<Started> {
-        let left_over = self.runner.end_last_view(task).await?;
-        // Read after that wait, so that the session is started with the file as it is now.
+    /// Cancel a start request that waits for room: see [`deferred::cancel`].
+    /// Only a request of `project`: whoever asks names the project it acts
+    /// for, and a request of another project is not found. The Driver
+    /// cancels only what it asked for. A request that was claimed is not
+    /// cancelled: its launch may be under way, and nothing of it is undone.
+    pub async fn cancel_start(&self, project: &str, request: i64, by: Actor) -> anyhow::Result<Cancelled> {
+        let cancelled = deferred::cancel(&self.db, project, request, by).await;
+        self.changed(Some(project));
+        cancelled
+    }
+
+    /// Look at the project's starts that wait sooner: something may have
+    /// made room. A failure only delays them to their own next look.
+    async fn nudge_project(&self, project: &str) {
+        if let Err(failed) = deferred::nudge(&self.db, project).await {
+            tracing::warn!("the starts that wait in a project could not be looked at sooner: {failed:#}");
+        }
+    }
+
+    /// The same, for the task's project.
+    async fn nudge_task(&self, task: i64) {
+        if let Some(project) = project_of(&self.db, task).await {
+            self.nudge_project(&project).await;
+        }
+    }
+
+    async fn start_in_order(&self, task: i64, by: Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>, when_busy: WhenBusy) -> anyhow::Result<Started> {
+        // What is left of the view of the task's last run is ended by the runner, and only by a
+        // start that is about to launch: one that waits for room, or is refused, leaves it be.
         let brief = match self.tasks.brief_at_launch(task).await? {
             AtLaunch::Brief(brief) => brief,
             AtLaunch::Refused(code, text) => {
                 let report = Report { op: None, run: None, state: State::Failed, code, text };
-                return Ok(Started { report, logged: None, left_over });
+                return Ok(Started { report, logged: None, left_over: None, request: None });
             }
         };
-        let report = self.runner.start_selected(task, &brief, by,selection,expected_failure).await?;
+        let (report, left_over) = self.runner.start_when_viewed(task, &brief, by,selection,expected_failure,when_busy).await?;
         // Only a start that was made is noted. One whose outcome is not known is not: the
         // task's status says what is known of it.
         let logged = match report.code {
@@ -664,7 +732,9 @@ impl Native {
             }
             _ => None,
         };
-        Ok(Started { report, logged, left_over })
+        // A start that waits says which request it waits as.
+        let request = if report.state == State::Waiting { deferred::open_of(self.db.pool(), task).await?.map(|(id, _)| id) } else { None };
+        Ok(Started { report, logged, left_over, request })
     }
 
     /// Send the task's session a message: see [`Runner::follow_up_of`].
@@ -713,6 +783,7 @@ impl Native {
     /// See [`Runner::stop_of`].
     pub async fn stop(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
         let report = self.runner.stop_of(task, of, by).await;
+        self.nudge_task(task).await;
         self.changed_task(task).await;
         report
     }
@@ -720,6 +791,7 @@ impl Native {
     /// See [`Runner::remove_of`].
     pub async fn remove(&self, task: i64, of: Option<i64>, by: Actor, discard: Option<&str>) -> anyhow::Result<Report> {
         let report = self.runner.remove_of(task, of, by, discard).await;
+        self.nudge_task(task).await;
         self.changed_task(task).await;
         report
     }
@@ -727,6 +799,7 @@ impl Native {
     /// See [`Runner::release_of`].
     pub async fn release(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
         let report = self.runner.release_of(task, of, by).await;
+        self.nudge_task(task).await;
         self.changed_task(task).await;
         report
     }
@@ -781,6 +854,11 @@ impl Ends for Native {
             // out and the hosts' requests are at rest, the ending goes no further.
             if let Some(drivers) = &self.drivers {
                 drivers.end(deadline).await?;
+            }
+            // Then what tries the starts that wait: it sets the runner to work too. A launch it
+            // has under way is waited for; a request it has not claimed stays pending on record.
+            if let Some(serving) = &self.serving {
+                serving.stop(left()).await.map_err(|_| "a start that waited for room was still being tried when the time for ending was up".to_string())?;
             }
             // Then the watcher: it sets the runner to work.
             if let Some(watching) = &self.watching {
@@ -860,6 +938,48 @@ fn drivers_counted(db: NativeDb, drivers: Arc<Drivers>) -> Counted {
 /// is told then reads every project again.
 async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
     sqlx::query_scalar("SELECT project FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await.ok().flatten()
+}
+
+/// What tries the starts that wait for room, for [`deferred::serve`]: the
+/// runner decides and launches ([`Runner::try_waiting`]), with the task's
+/// brief read from its file once there is room, as a start reads it. A
+/// start that was made is noted in the task's log, as a start is. Unlike
+/// a start that is asked for now, nothing of a view is ended here: a client
+/// left in the view of the task's last run stays as it is, and the new run
+/// gets a view of its own (a launch that comes from a claim never sees a
+/// view out).
+struct Waiters {
+    runner: Arc<Runner>,
+    tasks: Arc<Tasks>,
+    changes: broadcast::Sender<Changed>,
+}
+
+impl deferred::Serve for Waiters {
+    fn try_one(&self, request: i64) -> BoxFuture<'_, anyhow::Result<deferred::Tried>> {
+        Box::pin(async move {
+            let tasks = Arc::clone(&self.tasks);
+            let tried = self.runner.try_waiting(request, move |task| async move { tasks.brief_at_launch(task).await }).await?;
+            if let deferred::Tried::Launched(report) = &tried {
+                if report.code == "started" {
+                    if let Some(op) = report.op {
+                        let asked: Option<(i64, String)> = sqlx::query_as("SELECT task_id, requested_by FROM ops WHERE id = ?").bind(op).fetch_optional(self.runner.db().pool()).await?;
+                        if let Some((task, by)) = asked {
+                            let by = if by == "driver" { Actor::Driver } else { Actor::User };
+                            // The start was made, whatever becomes of its note.
+                            if let Err(failed) = self.tasks.log(task, by, "started (a start that had waited for room)").await {
+                                tracing::warn!(task, "the start of a task that waited for room was not noted in its log: {failed:#}");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(tried)
+        })
+    }
+
+    fn changed(&self, project: &str) {
+        let _ = self.changes.send(Changed { project: Some(project.to_string()) });
+    }
 }
 
 /// The clients of task views that the area's end left running, in words.
@@ -2014,6 +2134,63 @@ mod tests {
         w.list.rows.lock().unwrap()[1]["cwd"] = moved_to("second");
         assert_eq!(area.set_max_running("pilot", 3).await.unwrap(), Ok(()));
         assert_eq!(area.start(third, Actor::User).await.unwrap().report.code, "started");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A start that may wait, in a full project, waits as a request the
+    /// planner shows. Nothing is launched while there is no room. When room
+    /// is made (here: a higher limit, which brings its look forward), the
+    /// area launches it by itself, once, as its asker, from the task's file
+    /// as it is then, and notes the start in the task's log. A start that
+    /// may not wait is refused as before. The area's end stops the server.
+    #[tokio::test]
+    async fn a_start_that_waits_is_launched_by_the_area_once_there_is_room() {
+        let w = World::new();
+        let (area, first) = w.with_a_task().await;
+        let second = area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap().task;
+        for task in [first, second] {
+            area.mark(task, "agreed", Actor::User).await.unwrap();
+        }
+        assert_eq!(area.set_max_running("pilot", 1).await.unwrap(), Ok(()));
+        let checkout: String = sqlx::query_scalar("SELECT checkout_path FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!(area.start(first, Actor::User).await.unwrap().report.code, "started");
+        w.list.rows.lock().unwrap()[0]["cwd"] = json!(Path::new(&checkout).join(".claude/worktrees/first").display().to_string());
+
+        // An earlier start that was refused for room is never taken up by itself.
+        let refused = area.start(second, Actor::Driver).await.unwrap();
+        assert_eq!((refused.report.state, refused.report.code, refused.request), (State::Failed, "at_capacity", None));
+        sqlx::query("UPDATE projects_native SET max_running = 2").execute(area.db.pool()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.list.launched().len(), 1, "a refused start was launched once there was room");
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(area.db.pool()).await.unwrap();
+        // The ordinary start of the window and of the Driver waits, with nothing more asked.
+        let waits = area.start_asked(second, Actor::Driver, Default::default(), None).await.unwrap();
+        assert_eq!((waits.report.state, waits.report.code, waits.request, waits.logged.is_none()), (State::Waiting, "waiting_for_room", Some(1), true), "{waits:?}");
+        let shown = area.board("pilot").await.unwrap().unwrap().tasks.into_iter().find(|task| task.id == second).unwrap().start_request.expect("the waiting start is not on the board");
+        assert_eq!((shown.state.as_str(), shown.by.as_str(), shown.waits_because.as_deref()), ("pending", "driver", Some("at_capacity")));
+        let state = || async { sqlx::query_as::<_, (String, Option<String>)>("SELECT state, outcome FROM start_requests WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
+        sqlx::query("UPDATE start_requests SET next_check_at = '2000-01-01T00:00:00.000Z'").execute(area.db.pool()).await.unwrap();
+        // The server looks, finds no room, and leaves it pending with why.
+        eventually_async("the server looks at the waiting start", || async {
+            sqlx::query_scalar::<_, i64>("SELECT checks FROM start_requests WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() >= 1
+        })
+        .await;
+        let because: String = sqlx::query_scalar("SELECT waits_because FROM start_requests WHERE id = 1").fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!((w.list.launched().len(), state().await.0, because.as_str()), (1, "pending".to_string(), "at_capacity"), "a start was launched over the limit");
+
+        // The file changes while it waits: the launch reads it as it is then.
+        let path: String = sqlx::query_scalar("SELECT file_path FROM tasks WHERE id = ?").bind(second).fetch_one(area.db.pool()).await.unwrap();
+        w.shelf.put(&path, &w.shelf.get(&path).replace("Do it.", "Do it, as it reads now."));
+        assert_eq!(area.set_max_running("pilot", 2).await.unwrap(), Ok(()));
+        eventually_async("the waiting start is launched and settled", || async { state().await == ("settled".to_string(), Some("started".to_string())) }).await;
+        let launched = w.list.launched();
+        assert_eq!(launched.len(), 2, "{launched:?}");
+        assert!(launched[1].contains("Do it, as it reads now."), "{}", launched[1]);
+        let status: (String, String) = sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(second).fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!(status, ("running".to_string(), "driver".to_string()));
+        eventually("the start is noted in the task's log", || w.shelf.get(&path).contains("started (a start that had waited for room)")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(w.list.launched().len(), 2, "the waiting start was launched twice");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

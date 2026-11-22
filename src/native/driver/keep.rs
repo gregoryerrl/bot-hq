@@ -3316,7 +3316,7 @@ pub(in crate::native) mod stand_in {
                         running: 1,
                         archived: 0,
                     },
-                    tasks: vec![crate::native::board::TaskView { trust_failure: None, archived_at: None, archived_by: None,
+                    tasks: vec![crate::native::board::TaskView { trust_failure: None, start_request: None, archived_at: None, archived_by: None,
                         id: handed.task,
                         number: handed.task + 100,
                         title: "A task".into(),

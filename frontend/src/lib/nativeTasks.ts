@@ -30,6 +30,8 @@ import type {
   RunView,
   SentAgainView,
   ShelvedView,
+  StartCancelView,
+  StartRequestView,
   TaskStartedView,
   TaskView,
 } from "./bindings";
@@ -376,7 +378,17 @@ export const GIVE_UP_UNDER_WAY_WORDS =
 // Which buttons show.
 // ---------------------------------------------------------------------------
 
-export type TaskAction = "start" | "open" | "message" | "deliver_now" | "hold" | "unhold" | "stop" | "remove" | "give_up";
+export type TaskAction =
+  | "start"
+  | "cancel_start"
+  | "open"
+  | "message"
+  | "deliver_now"
+  | "hold"
+  | "unhold"
+  | "stop"
+  | "remove"
+  | "give_up";
 
 /** The sights a session may be running under: what a stop is offered for. */
 const MAY_RUN = ["working", "idle", "waiting", "unknown"];
@@ -399,7 +411,11 @@ export function actionsFor(task: TaskView): TaskAction[] {
   const run = task.run;
   const session = run !== null && run.session !== null;
   const actions: TaskAction[] = [];
-  if (run === null && (task.status === "agreed" || task.status === "running") && !task.problem) actions.push("start");
+  const startable = run === null && (task.status === "agreed" || task.status === "running") && !task.problem;
+  // A task whose start waits for room, or was just claimed, is not offered a second start.
+  if (startable && task.start_request === null) actions.push("start");
+  // Only a request that still waits can be cancelled: a claim is not undone.
+  if (task.start_request?.state === "pending") actions.push("cancel_start");
   if (session) actions.push("open");
   if (session) actions.push("message");
   if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold) actions.push("deliver_now");
@@ -409,6 +425,97 @@ export function actionsFor(task: TaskView): TaskAction[] {
   if (session) actions.push("remove");
   if (unsettledNotes(task).canGiveUp) actions.push("give_up");
   return actions;
+}
+
+// ---------------------------------------------------------------------------
+// A start that waits for room.
+// ---------------------------------------------------------------------------
+
+/** What a start does when the project is busy, for whoever is about to ask for it. */
+export const START_WORDS =
+  "If the project has room, the task starts now. If it is at its limit, or its checkout is taken, the start waits instead of being refused: bot-hq starts it by itself once there is room, oldest start first, after checking the task again. You can cancel it while it waits.";
+
+/** What cancelling a waiting start does. */
+export const CANCEL_START_WORDS =
+  "The start that waits is cancelled: nothing has been launched for it, and nothing will be. If bot-hq has claimed it in the meantime, its launch goes on and is not undone.";
+
+const WAITS_BECAUSE: Record<string, string> = {
+  at_capacity: "the project is running as many tasks as its limit allows",
+  checkout_in_use: "another task's session is in the project's checkout itself",
+  checkout_setup_open: "checkout setup is open in this project",
+  queued_behind: "earlier starts in this project wait for room first",
+  registry_unreadable: "Claude Code's list of sessions could not be read at the last look",
+  task_files_unread: "the project's task files could not all be read at the last look",
+  brief_unread: "the task's brief could not be read at the last look",
+  check_failed: "the last look could not be made",
+  rechecking: "something it needs changed as it was about to start; it is looked at again",
+};
+
+const whoAsked = (by: string) => (by === "user" ? "you" : by === "driver" ? "the Driver" : by);
+
+/**
+ * A task's start request that is not over, in words: why it waits and that nothing was
+ * launched; or that it was claimed and its launch is bot-hq's now; or that its launch's
+ * outcome is not known and it is never repeated by itself. Nothing is said for a request
+ * that is over: the task's page lists those.
+ */
+export function startRequestNotes(request: StartRequestView | null): Note[] {
+  if (request === null) return [];
+  const asked = `asked for by ${whoAsked(request.by)}`;
+  switch (request.state) {
+    case "pending": {
+      const why = (request.waits_because && WAITS_BECAUSE[request.waits_because]) ?? request.waits_because ?? "no room yet";
+      const notes: Note[] = [{ tone: "tertiary", text: `Waiting to start (request ${request.id}, ${asked}): ${why}. Nothing has been launched yet.` }];
+      // bot-hq's own words at its last look: what holds the project's places, when it is full.
+      if (request.wait_text) notes.push({ tone: "neutral", text: request.wait_text });
+      return notes;
+    }
+    case "claimed":
+      return [{ tone: "neutral", text: `Its start that waited (request ${request.id}) is being launched now. It can no longer be cancelled.` }];
+    case "uncertain":
+      return [
+        {
+          tone: "warning",
+          text: `Whether its start that waited (request ${request.id}) launched is not known. It is not tried again by itself: bot-hq looks for its session, or you can give it up.`,
+        },
+      ];
+    default:
+      return [];
+  }
+}
+
+const REQUEST_OUTCOME: Record<string, string> = {
+  started: "started",
+  not_started: "its launch did not start a session",
+  stale: "not started: the task changed while it waited",
+  superseded: "not started by this request: the task was started otherwise",
+};
+
+/** A start request of a task's page, in words: what it is, and what came of it. */
+export function startRequestWords(request: StartRequestView): { what: string; state: Worded; detail: string | null } {
+  const what = `Request ${request.id}, ${`asked for by ${whoAsked(request.by)}`}`;
+  switch (request.state) {
+    case "pending":
+      return { what, state: { label: "waiting", tone: "tertiary" }, detail: request.wait_text };
+    case "claimed":
+      return { what, state: { label: "being launched", tone: "neutral" }, detail: null };
+    case "uncertain":
+      return { what, state: { label: "not known", tone: "warning" }, detail: request.outcome_text };
+    case "cancelled":
+      return { what, state: { label: `cancelled by ${whoAsked(request.cancelled_by ?? "someone")}`, tone: "neutral" }, detail: null };
+    default: {
+      const outcome = request.outcome ?? "settled";
+      const tone: Tone = outcome === "started" ? "success" : "neutral";
+      return { what, state: { label: REQUEST_OUTCOME[outcome] ?? outcome, tone }, detail: request.outcome_text };
+    }
+  }
+}
+
+/** The answer to cancelling a waiting start, for the strip that shows it. */
+export function describeStartCancel(cancelled: StartCancelView): Outcome {
+  return cancelled.cancelled
+    ? { tone: "success", headline: "Cancel the waiting start: done", code: null, lines: [cancelled.text] }
+    : { tone: "warning", headline: "Cancel the waiting start: not done", code: cancelled.state, lines: [cancelled.text] };
 }
 
 /** What a stop does, for whoever is about to ask for it. */
@@ -512,6 +619,8 @@ const STATE_WORDS: Record<string, { word: string; tone: Tone }> = {
   failed: { word: "not done", tone: "error" },
   unknown: { word: "not known", tone: "warning" },
   nothing: { word: "nothing was done", tone: "neutral" },
+  // Nothing was launched now: the start waits for room as a request.
+  waiting: { word: "waiting for room", tone: "tertiary" },
 };
 
 const stateWords = (state: string) => STATE_WORDS[state] ?? { word: state, tone: "neutral" as Tone };

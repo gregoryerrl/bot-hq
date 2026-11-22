@@ -15,6 +15,8 @@ import type {
   RunDetail,
   SentAgainView,
   ShelvedView,
+  StartCancelView,
+  StartRequestView,
   TaskPageView,
   TaskStartedView,
   TaskView,
@@ -27,6 +29,7 @@ import {
   MARK_LABEL,
   REQUESTED_NOTE,
   SEND_AGAIN_WORDS,
+  START_WORDS,
   STOP_WORDS,
   actionsFor,
   archiveEventWords,
@@ -41,6 +44,7 @@ import {
   describeReport,
   describeSentAgain,
   describeShelved,
+  describeStartCancel,
   describeStarted,
   describeViewClose,
   discardWord,
@@ -49,6 +53,8 @@ import {
   marksFor,
   requestedWords,
   messageNotes,
+  startRequestNotes,
+  startRequestWords,
   messageWords,
   statusWord,
   tick,
@@ -461,9 +467,23 @@ function TaskPageOf() {
                   size="sm"
                   variant="primary"
                   disabled={busy}
+                  title={START_WORDS}
                   onClick={() => void run("Start", () => invoke<TaskStartedView>("native_task_start", { task }), describeStarted)}
                 >
                   Start its session
+                </Button>
+              )}
+              {actions.includes("cancel_start") && row.start_request && (
+                <Button
+                  size="sm"
+                  tone="warning"
+                  disabled={busy}
+                  onClick={() => {
+                    const request = row.start_request!.id;
+                    void run("Cancel the waiting start", () => invoke<StartCancelView>("native_start_request_cancel", { project: itsProject, request }), describeStartCancel);
+                  }}
+                >
+                  Cancel the waiting start
                 </Button>
               )}
               {marksFor(row).map((status) => (
@@ -504,6 +524,7 @@ function TaskPageOf() {
                 are. Marking it anything but done takes it out of the archive.
               </p>
             )}
+            <NoteLines notes={startRequestNotes(row.start_request)} className="mt-1" />
           </section>
 
           <section className="mb-6" aria-label="The task's session">
@@ -737,6 +758,7 @@ function TaskPageOf() {
           </section>
 
           <ArchiveHistory events={detail.archive} />
+          <StartRequests requests={detail.start_requests} />
           <History ops={detail.ops} />
         </>
       )}
@@ -931,6 +953,32 @@ function ArchiveHistory({ events }: { events: ArchiveEventView[] }) {
             <RelativeTime iso={event.at} fallback="at a time that cannot be read" />
           </li>
         ))}
+      </ul>
+    </details>
+  );
+}
+
+/** The task's starts that waited for room, the newest first, each with what came of it. */
+function StartRequests({ requests }: { requests: StartRequestView[] }) {
+  if (requests.length === 0) return null;
+  return (
+    <details className="mb-6 rounded border border-outline-variant px-3 py-2">
+      <summary className="cursor-pointer font-code-sm text-code-sm text-on-surface-variant">
+        Starts that waited for room ({requests.length}, the newest first)
+      </summary>
+      <ul className="mt-2 space-y-1">
+        {requests.map((request) => {
+          const words = startRequestWords(request);
+          return (
+            <li key={request.id} className="break-words font-code-sm text-code-sm text-on-surface-variant" data-testid={`start-request-${request.id}`}>
+              <span className="text-on-surface">{words.what}</span> · {words.state.label}
+              {request.claim_op !== null && ` · operation ${request.claim_op}`}
+              {" · "}
+              <RelativeTime iso={request.created_at} fallback="at a time that cannot be read" />
+              {words.detail && <span className="block whitespace-pre-wrap text-muted">{words.detail}</span>}
+            </li>
+          );
+        })}
       </ul>
     </details>
   );

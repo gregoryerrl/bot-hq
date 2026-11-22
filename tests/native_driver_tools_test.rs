@@ -838,6 +838,9 @@ struct Pushed {
 }
 
 impl Area for Pushed {
+    fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, anyhow::Result<bot_hq::native::deferred::Cancelled>> {
+        self.area.withdraw_start(project, request)
+    }
     fn research<'a>(&'a self, project: &'a str, thread: String, question: String, rules: Value, repo: Option<(PathBuf, bot_hq::native::library::Refuses)>) -> BoxFuture<'a, anyhow::Result<String>> {
         self.area.research(project, thread, question, rules, repo)
     }
@@ -1175,6 +1178,64 @@ async fn a_task_of_another_project_is_refused_like_one_that_is_not_there() {
     // And the list is this project's alone.
     let listed = did(&w.tools, "tasks_list", json!({})).await;
     assert!(listed["tasks"].as_array().is_some_and(|tasks| tasks.len() == 1) && !listed.to_string().contains("secret"), "{listed}");
+    w.end().await;
+}
+
+/// The Driver's ordinary start waits for room when the project has none: the
+/// answer says that nothing was started and names the request, and a second
+/// start of the task makes nothing new; the list and
+/// the task show it waiting, with why. The Driver withdraws its own request
+/// and no other: not the user's, and not one of another project, which is
+/// not there for it. A request that no longer waits is not withdrawn again.
+#[tokio::test]
+async fn the_drivers_start_waits_for_room_is_shown_waiting_and_withdrawn_only_by_its_own_word() {
+    let w = world().await;
+    assert_eq!(w.handle.admit().unwrap().set_max_running(PROJECT, 1).await.unwrap(), Ok(()));
+    a_started_task(&w, "The first").await;
+    let second = a_task(&w, "The second", "Do it.").await;
+    did(&w.tools, "task_mark", json!({"task": second, "status": "agreed"})).await;
+
+    // The ordinary start: no word of waiting is asked for.
+    assert!(refused(&w.tools, "task_start", json!({"task": second, "when_busy": "wait"})).await.contains("when_busy"), "a word that is no argument was taken");
+    let waits = call(&w.tools, "task_start", json!({"task": second, "model": "opus"})).await;
+    assert!(!waits.success, "a start that waits was told as done: {}", waits.text);
+    let waits: Value = serde_json::from_str(&waits.text).unwrap();
+    assert_eq!((waits["state"].as_str(), waits["code"].as_str(), waits["request"].as_i64()), (Some("waiting"), Some("waiting_for_room"), Some(1)), "{waits}");
+    assert!(waits["means"].as_str().is_some_and(|means| means.starts_with("Not started.")), "{waits}");
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1, "a start that waits was launched");
+    let again: Value = serde_json::from_str(&call(&w.tools, "task_start", json!({"task": second})).await.text).unwrap();
+    assert_eq!((again["state"].as_str(), again["code"].as_str()), (Some("waiting"), Some("already_waiting")), "{again}");
+
+    let listed = did(&w.tools, "tasks_list", json!({})).await;
+    let row = listed["tasks"].as_array().unwrap().iter().find(|row| row["task"] == second).unwrap().clone();
+    let shown = &row["start_request"];
+    assert_eq!((shown["request"].as_i64(), shown["state"].as_str(), shown["asked_by"].as_str(), shown["waits_because"].as_str(), shown["model"].as_str()), (Some(1), Some("pending"), Some("driver"), Some("at_capacity"), Some("opus")), "{row}");
+    assert!(shown["means"].as_str().is_some_and(|means| means.starts_with("Nothing has been launched")), "{row}");
+    assert_eq!(did(&w.tools, "task_read", json!({"task": second})).await["start_request"]["request"].as_i64(), Some(1));
+
+    // A request of the user's, and one of another project.
+    let third = a_task(&w, "The third", "Do it too.").await;
+    did(&w.tools, "task_mark", json!({"task": third, "status": "agreed"})).await;
+    let users = w.handle.admit().unwrap().start_asked(third, Actor::User, Default::default(), None).await.unwrap();
+    assert_eq!(users.request, Some(2));
+    let db = w.db().await;
+    sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES (?, 999, 'driver', '{}', '/n/other', 'pending', '2999-01-01T00:00:00.000Z', 'now')")
+        .bind(OTHER).execute(&db).await.unwrap();
+    assert!(refused(&w.tools, "task_start_withdraw", json!({"request": 2})).await.contains("was the user's"));
+    let theirs = refused(&w.tools, "task_start_withdraw", json!({"request": 3})).await;
+    assert!(theirs.contains("no start request 3 in this project") && !theirs.contains(OTHER), "{theirs}");
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM start_requests ORDER BY id").fetch_all(&db).await.unwrap();
+    assert_eq!(states, ["pending", "pending", "pending"]);
+
+    let withdrawn = did(&w.tools, "task_start_withdraw", json!({"request": 1})).await;
+    assert_eq!(withdrawn["withdrawn"], json!(true));
+    let again = call(&w.tools, "task_start_withdraw", json!({"request": 1})).await;
+    assert!(!again.success && again.text.contains("\"state\":\"cancelled\""), "{}", again.text);
+    let (state, by): (String, String) = sqlx::query_as("SELECT state, cancelled_by FROM start_requests WHERE id = 1").fetch_one(&db).await.unwrap();
+    assert_eq!((state.as_str(), by.as_str()), ("cancelled", "driver"));
+    assert!(did(&w.tools, "tasks_list", json!({})).await["tasks"].as_array().unwrap().iter().find(|row| row["task"] == second).unwrap().get("start_request").is_none());
+    db.close().await;
+    assert_eq!(w.list.launched.lock().unwrap().len(), 1);
     w.end().await;
 }
 

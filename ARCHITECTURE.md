@@ -2744,19 +2744,19 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 3). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1 or 2 is brought to 3
+  (schema 4). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1, 2 or 3 is brought to 4
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
   `tasks.archived_at`, `archived_by`, the table `task_archive_events` and the
-  archive's triggers, below); nothing is removed or rewritten, and no task
+  archive's triggers, below. Schema 4: durable start requests and their indexes); nothing is removed or rewritten, and no task
   is archived by the step.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1 or 2 no longer opens a file that a build of schema 3
+  So a build of schema 1, 2 or 3 no longer opens a file that a build of schema 4
   has opened, and nothing puts an older file back over a newer one. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
@@ -2766,7 +2766,7 @@ folder; its runs are in the Context Library's notes, not here.
   only to read (a project's board, a task's page) and by the schema's own
   making; `tests/native_border_test.rs` holds that. Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`,
-  `task_archive_events`, and for slice 2 `driver_turns` and
+  `task_archive_events`, `start_requests`, and for slice 2 `driver_turns` and
   `driver_requests`. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
   settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
@@ -2970,6 +2970,111 @@ folder; its runs are in the Context Library's notes, not here.
     compares it once it has the task to itself, and does nothing for another
     run (`run_changed`). A request that names no run is for the run the task
     has then.
+- **A start can wait for room** (`deferred.rs`, `Runner::start_when`,
+  `Runner::try_waiting`). The user's Start in the planner (and its Retry
+  after checkout trust) and the Driver's `task_start` are explicit starts
+  that wait for room (`Native::start_asked`, `WhenBusy::Wait`), with no
+  further word asked of anybody. A start that is turned away for room
+  (`at_capacity`, `checkout_in_use`, `checkout_setup_open`, or earlier
+  requests of the project that wait: `queued_behind`) becomes a pending
+  `start_requests` row, in one change with the refusal of its operation
+  (whose outcome names the request), with its asker and its model and
+  effort. Every other refusal is as before, and a held task's start does not
+  wait (the hold is the user's brake on what bot-hq does by itself). No
+  operation that failed earlier, and no task because it is agreed, ever
+  becomes a request. A task has one open request at most; asking again gives
+  that request's word (`already_waiting`).
+  - **States.** `pending` (nothing launched; cancellable) → `claimed` (its
+    start operation `claim_op` was written in the same change; the launch is
+    that operation's) → `settled` (`started` or `not_started`, as the
+    operation settled), or → `uncertain` (the operation's outcome is not
+    known) → `settled` when the runner settles the operation (by the run's
+    name in Claude Code's list, or the user's "give it up"). `pending` →
+    `cancelled`, or → `settled` with no claim: `superseded` (the task got a
+    run otherwise: written in the change that reserves that run, so a
+    request never launches a task a second time) or `stale` (the task's
+    status, hold or problem, its project or the project's checkout changed
+    while it waited, or its brief cannot be launched from; the code says
+    which). A pending request is never ended by its age, by app downtime, or
+    by any number of looks that could not be made. The rows are the
+    history; the task's page lists them.
+  - **The claim.** The area's server (`deferred::serve`, ticking at the
+    watcher's pace, started after `reconcile`, stopped before the watcher
+    at the area's end) tries each project's first pending request whose look
+    is due. Inside the task's turn and then the project's activation turn
+    the runner asks everything again (above), then the setup, the list and
+    the room, then reads the brief from the task's file as it is then; and
+    only then claims, in one `BEGIN IMMEDIATE` change that inserts its start
+    operation and moves the request from `pending` only if it is still
+    pending, still first in its project, of the same project and checkout,
+    its task agreed or running, not held, with no problem and no run. The
+    launch follows with the same steps as any start (`launch_from`), inside
+    the same turns. A claim is spent once: whatever its launch comes to, the
+    request is never launched again; an unknown outcome is never repeated,
+    and the planner and the Driver show it as not known. A launch that breaks
+    off in bot-hq (an error) settles its operation at once from what is on
+    record (`cut_short`, as `reconcile` would). A claim the app went away
+    under before its launch is settled by `reconcile` (the start "was written
+    down and never made") and so the request as `not_started`; one whose
+    launch may have left is `uncertain` until its session's name settles it.
+  - **Bounded polling: how often, never how long.** One look per project
+    per round, at its first request only, and only when due; after a look
+    that finds no room or that could not be made, the next comes after a
+    pause that doubles from 5 s to 30 s (`pause_after`). A round that has
+    nothing to follow and nothing due only reads. A new limit and a stop,
+    removal or giving up in the project bring its next look forward
+    (`nudge`). Oldest first in a project; an explicit start goes behind the
+    requests that wait already. Room is the project's, so the first request
+    waits for nothing a later one would not; what is wrong with one task
+    alone settles that request. Projects are tried side by side (a round
+    ends when each project's try has); a cancel names its project.
+  - **Cancel.** One conditional statement: whichever of a cancel and a claim
+    lands first is the one. The user cancels any request, the Driver only
+    its own (`task_start_withdraw`). A claimed request is not cancelled, and
+    nothing launched is undone; cancelling touches no run, worktree, view or
+    conversation.
+  - **What is not done.** No session is stopped, attached, woken or resumed
+    for a waiting start; a client left in the view of the task's last run is
+    left as it is (a start made at once ends it first). The waiting start
+    runs under its asker's own name and goes through every check a start
+    of that asker's does; there is no separate permission of the Driver's
+    to start that could be withdrawn in between.
+  - **What makes room, and what does not.** A place is held by every run
+    of the project that is not over whose session the list shows alive
+    (working, idle or waiting), or whose state cannot be told, or that was
+    set going a moment ago, is open in a view, or has a wake or an opening
+    not settled (`others_in`). A session that has ended its turn and that
+    the list shows idle, with a process, holds its place for as long as its
+    process lives: idle is not at rest (that is the turn-end hook's word
+    that nothing is in flight or scheduled, kept in memory and fenced by the
+    run's generation), and a session at rest, or a task marked done, is no
+    proof that nothing remains for it. Room is made by the process ending
+    by itself, by the user's Stop or Remove, or by a higher limit; a
+    delivery at rest stops and wakes a session again in one activation, and
+    "give it up" frees no live session. **Nothing that runs unattended
+    stops an idle session to make room for a waiting start, and the waiting
+    start never does:** until the user decides otherwise, such a project's
+    waiting starts stay pending, saying which sessions hold the places and
+    that bot-hq does not stop them (`no_room`'s words). Two designs were put
+    forward and neither is built: not counting a session that is at rest by
+    a standing word, idle under its own short id, unattached, with nothing
+    unsettled and no message waiting, whose task is marked done; or, opted
+    into per project, stopping such a session through a fenced sequence like
+    the delivery at rest's. Neither helps after a restart, when no word of
+    rest stands.
+  - **The line keeps its order.** A request whose look could not be made
+    keeps its place and the line's order: the cause (the list, the
+    database, the project's files) is not known to be its task's alone. Its
+    reason is on view, and it can be cancelled. A claim that its own
+    statement turns away is looked at again on its pace (`rechecking`); a
+    try that panics is a look that failed, and the server goes on; a launch
+    that panics after its claim settles its operation as one that broke off
+    (`cut_short`).
+  - **Views.** Only a start made at once, about to launch, sees out what is
+    left of the view of the task's last run (`end_last_view_held`, inside
+    its turns): a start that waits for room, or is refused, ends no view,
+    and neither does the later launch of a claimed request.
+  - Schema 4 stores deferred launches in `start_requests`. Each task can have one open request, and each launch operation can claim one request. The upgrade preserves archive history and existing run identities. A pending request for a task marked done is refused when the scheduler next checks eligibility.
 - **Committed local main as a task base.** A project may set
   `bothq.taskBase=local-main` in the registered user repository's local
   Git config. At start the runner fetches only its committed refs/heads/main
