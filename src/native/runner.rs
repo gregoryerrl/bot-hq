@@ -1169,8 +1169,10 @@ impl Runner {
         let Some(project) = self.project(&task.project).await? else {
             return self.finish(op, None, State::Failed, "no_project", format!("the project `{}` has no native checkout yet", task.project)).await;
         };
-        if when_busy == WhenBusy::Wait {
-            // Fair: a start that may wait goes behind the starts that already wait in the project.
+        // Fair: a start that may wait goes behind the starts that already wait in the project. A held
+        // task's start cannot wait (`defer`), so it is not put behind them: it starts if there is
+        // room, as it did before starts could wait, and is refused for room otherwise.
+        if when_busy == WhenBusy::Wait && !task.hold {
             let before = deferred::waiting_before(self.db.pool(), &task.project, task_id).await?;
             if before > 0 {
                 let text = format!("{before} earlier start request(s) of `{}` wait for room", task.project);
@@ -3117,6 +3119,8 @@ mod tests {
         /// The session runs in a worktree under the checkout, as Claude
         /// Code makes one for a session it is given `-w` for.
         RunsInAWorktree(Place),
+        /// The launch panics in bot-hq, after the command may have been run.
+        Panics,
     }
 
     /// Where the stand-in makes the worktree of a session it starts, and
@@ -3407,6 +3411,7 @@ mod tests {
                         *self.late.lock().unwrap() = Some((2, row));
                         ok(format!("backgrounded · {} · {name}\n", short(session)))
                     }
+                    Launch::Panics => panic!("a launch that broke off in bot-hq"),
                     Launch::RunsInAWorktree(place) => {
                         let worktrees = cwd.join(".claude/worktrees");
                         let own = worktrees.join(name);
@@ -8918,5 +8923,139 @@ mod tests {
         assert_eq!(w.requests().await, ["1 settled started", "2 pending -"]);
         let launched: Vec<String> = w.fake.commands().into_iter().filter(|call| call.starts_with("launch ")).collect();
         assert!(launched[1].starts_with("launch bhq-pilot-t2-"), "{launched:?}");
+    }
+
+    /// A launch that panics in bot-hq after its claim is caught, and its
+    /// operation is settled from what is on record: its run and launch were
+    /// written down, so it may have left; it is not known, never made again.
+    #[tokio::test]
+    async fn a_launch_that_panics_after_its_claim_is_settled_and_never_made_again() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        w.fake.launches.lock().unwrap().push_back(Launch::Panics);
+        let failed = w.runner.try_waiting(1, brief).await.expect_err("a launch that panicked was told as made");
+        assert!(format!("{failed:#}").contains("broke off"), "{failed:#}");
+        assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start' ORDER BY id DESC LIMIT 1").await, "unknown");
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 uncertain -"]);
+        w.due_now().await;
+        for _ in 0..3 {
+            waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        }
+        assert_eq!(w.launches(), 2, "a launch that may have left was made again");
+    }
+
+    /// A try that panics is a look that failed: the round goes on, and the
+    /// request keeps its place, paced, with why.
+    #[tokio::test]
+    async fn a_try_that_panics_leaves_the_round_and_the_request_standing() {
+        struct Panicky;
+        impl waiting::Serve for Panicky {
+            fn try_one(&self, _: i64) -> BoxFuture<'_, Result<Tried>> {
+                Box::pin(async { panic!("a try that broke off") })
+            }
+            fn changed(&self, _: &str) {}
+        }
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.due_now().await;
+        assert_eq!(waiting::round(&w.db, &Panicky).await.unwrap(), 1);
+        let (state, because, faults): (String, String, i64) = sqlx::query_as("SELECT state, waits_because, faults FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), because.as_str(), faults), ("pending", "check_failed", 1));
+        assert!(waiting::due(&w.db).await.unwrap().is_empty(), "a look that failed was not paced");
+    }
+
+    /// Two runners with no lock in common (as two app processes over one
+    /// database would be): the claim's own statement lets one of them claim,
+    /// and the other launches nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn runners_with_no_lock_in_common_claim_a_request_once() {
+        for _ in 0..3 {
+            let w = World::full().await;
+            let second = w.new_task(2, "agreed").await;
+            w.start_waiting(second, Actor::User).await;
+            w.room();
+            let (a, b) = (w.runner.clone(), w.reborn());
+            // Both are past every check before either claims: the brief is read last before the claim.
+            let both = Arc::new(tokio::sync::Barrier::new(2));
+            let at_the_claim = |both: Arc<tokio::sync::Barrier>| {
+                move |_task: i64| async move {
+                    both.wait().await;
+                    Ok(AtLaunch::Brief("brief".to_string()))
+                }
+            };
+            let (brief_a, brief_b) = (at_the_claim(both.clone()), at_the_claim(both));
+            let (one, two) = tokio::join!(tokio::spawn(async move { a.try_waiting(1, brief_a).await.unwrap() }), tokio::spawn(async move { b.try_waiting(1, brief_b).await.unwrap() }));
+            let tried = [one.unwrap(), two.unwrap()];
+            assert_eq!(tried.iter().filter(|tried| matches!(tried, Tried::Launched(_))).count(), 1, "{tried:?}");
+            assert_eq!(w.launches(), 2);
+            assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE kind = 'start' AND payload LIKE '%\"request\":1%'").await, 1);
+        }
+    }
+
+    /// The claim's own statement keeps the line: an older request that waits
+    /// at the moment of the claim (here put back by hand, as nothing in
+    /// bot-hq does) turns the newer one's claim away.
+    #[tokio::test]
+    async fn the_claims_own_statement_keeps_the_line() {
+        let w = World::full().await;
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        w.start_waiting(second, Actor::User).await;
+        w.start_waiting(third, Actor::User).await;
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
+        w.room();
+        let ops = w.ops().await.len();
+        let db = w.db.clone();
+        let older_waits_again = move |_task: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query("UPDATE start_requests SET state = 'pending', cancelled_by = NULL, ended_at = NULL WHERE id = 1").execute(db.pool()).await.unwrap();
+                Ok(AtLaunch::Brief("brief".to_string()))
+            }
+        };
+        assert_eq!(w.runner.try_waiting(2, older_waits_again).await.unwrap(), Tried::Nothing);
+        assert_eq!((w.ops().await.len(), w.launches()), (ops, 1), "a newer request was claimed past an older one");
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests WHERE id = 2").await, "rechecking");
+    }
+
+    /// Only a session seen with no process, or gone, brings a project's
+    /// waiting starts forward; nothing else the watcher sees does.
+    #[test]
+    fn only_a_session_seen_ending_brings_waiting_starts_forward() {
+        use crate::native::watch::What;
+        for (what, makes_room) in [
+            (What::Sight("no_process"), true),
+            (What::Sight("gone"), true),
+            (What::Sight("idle"), false),
+            (What::Sight("working"), false),
+            (What::Sight("waiting"), false),
+            (What::Sight("unknown"), false),
+            (What::Said, false),
+            (What::Waits, false),
+            (What::Wake("woke"), false),
+            (What::Start("started"), false),
+            (What::Message { tag: "fu-000000000001".into(), state: "accepted" }, false),
+            (What::Stray { session: "x".into() }, false),
+        ] {
+            assert_eq!(waiting::may_make_room(&what), makes_room, "{what:?}");
+        }
+        // The words it matches are the list's own.
+        assert_eq!((Sight::NoProcess.as_str(), Sight::Gone.as_str()), ("no_process", "gone"));
+    }
+
+    /// A held task's start cannot wait, so it is not put behind the starts
+    /// that wait: with room it starts, as it did before starts could wait.
+    #[tokio::test]
+    async fn a_held_tasks_start_is_not_put_behind_waiting_starts() {
+        let w = World::full().await;
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        w.start_waiting(second, Actor::User).await;
+        sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(third).execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.start_waiting(third, Actor::User).await), (State::Succeeded, "started"));
+        assert_eq!(w.requests().await, ["1 pending -"]);
     }
 }
