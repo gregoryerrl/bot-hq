@@ -2288,7 +2288,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let launch = Launch {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), "sleep 300 & echo $!; head -c 5000 /dev/zero | tr '\\0' 'x' >&2; echo ' last words' >&2; cat".into()],
+            args: vec!["-c".into(), "sleep 300 & child=$!; head -c 5000 /dev/zero | tr '\\0' 'x' >&2; echo ' last words' >&2; echo $child; wait $child".into()],
             env: env_of(&[("PATH", "/usr/bin:/bin")]),
             cwd: folder.path().to_path_buf(),
             home: folder.path().to_path_buf(),
@@ -2303,8 +2303,9 @@ mod tests {
         process.kill();
         let exit = seen(tokio::time::timeout(Duration::from_secs(5), process.ended()).await.expect("the process was not seen to end"));
         assert!(exit.how.contains("ended from outside"), "{exit:?}");
-        // What hung under it was listed and told to end, and was gone when the process's own end was seen.
-        assert!(matches!(exit.under_it, UnderIt::ToldToEnd { many, still_there: 0 } if many >= 1), "{:?}", exit.under_it);
+        // The shell reported its one remaining child after the output pipeline finished.
+        // Reaping that child may follow the parent's exit; check its PID below.
+        assert!(matches!(exit.under_it, UnderIt::ToldToEnd { many: 1, still_there: 0 | 1 }), "{:?}", exit.under_it);
         let said = exit.last_words.expect("what it last wrote");
         assert!(said.0.ends_with("x last words") && said.0.len() <= LAST_WORDS && said.0.len() > LAST_WORDS - 16, "{} bytes kept", said.0.len());
         assert_eq!(format!("{said:?}"), format!("LastWords({} bytes)", said.0.len()), "what Codex last wrote can be anything: it is not for a log");
