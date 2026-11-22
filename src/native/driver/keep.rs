@@ -201,6 +201,7 @@ const KEEPER_BROKE: &str = "the keeper of this project's Driver broke off, and i
 
 /// What a keeper needs of the app around it.
 pub trait World: Send + Sync + 'static {
+    fn opening_handoff<'a>(&'a self, _project: &'a str) -> BoxFuture<'a, Option<Value>> { Box::pin(async {None}) }
     /// The user's own checkout of `project`: `None` when the project is not
     /// enabled for native tasks.
     fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>>;
@@ -244,6 +245,9 @@ pub struct Real {
 }
 
 impl World for Real {
+    fn opening_handoff<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(memory::opening_handoff(&self.library,project))
+    }
     fn user_repo<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<PathBuf>>> {
         Box::pin(async move { Ok(self.area.board(project).await?.map(|board| PathBuf::from(board.project.user_repo))) })
     }
@@ -683,7 +687,7 @@ enum Written {
 /// What came of starting a conversation's host.
 struct Opened {
     conversation: String,
-    came: Result<(Host, Result<Vec<Turn>, String>)>,
+    came: Result<(Host, Result<Vec<Turn>, String>, Option<Value>)>,
 }
 
 /// What became of handing a message over.
@@ -760,6 +764,7 @@ struct Moment {
 /// A conversation that is there: from the moment the message that begins it
 /// is taken in until its host's end was seen.
 struct Conv {
+    handoff: Option<Value>,
     voice: Arc<super::voice::Voice>,
     id: String,
     /// The host, once it is there and while no job has it.
@@ -805,6 +810,7 @@ impl Conv {
         Self {
             id,
             host: None,
+            handoff: None,
             voice: Arc::new(super::voice::Voice::default()),
             has_host: false,
             client: None,
@@ -1308,7 +1314,7 @@ impl Keeper {
             }
             Ask::VoiceEndpoint { conversation, reply } => {
                 let endpoint = self.conv.as_ref().filter(|conv| conv.id == conversation && conv.over.is_none()).and_then(|conv|
-                    Some(super::voice::Endpoint { voice: conv.voice.clone(), client: conv.client.clone()?, thread: conv.thread_id()?, ended: conv.ended.clone() }));
+                    Some(super::voice::Endpoint { handoff: conv.handoff.clone(), voice: conv.voice.clone(), client: conv.client.clone()?, thread: conv.thread_id()?, ended: conv.ended.clone() }));
                 let _ = reply.send(endpoint.ok_or_else(|| Refused("the project Driver is not ready for voice".into())));
             }
             Ask::OpenVoice { conversation, reply } => {
@@ -1661,7 +1667,8 @@ impl Keeper {
                 if over() {
                     anyhow::bail!(ENDED_FIRST);
                 }
-                let seed = Seed { cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
+                let handoff = world.opening_handoff(&project).await;
+                let seed = Seed { handoff: handoff.clone(), cwd: user_repo.clone(), instructions: prompts::instructions().to_string(), tools: world.tools(&project, &user_repo) };
                 let launch = {
                     let world = Arc::clone(&world);
                     // Asked again where Codex is started, after the wait for the requests' broker:
@@ -1672,7 +1679,7 @@ impl Keeper {
                     }
                 };
                 let host = Host::start(&requests, &project, launch, seed, limits).await?;
-                anyhow::Ok((host, earlier))
+                anyhow::Ok((host, earlier, handoff))
             }
             .await;
             Opened { conversation, came }
@@ -1689,7 +1696,8 @@ impl Keeper {
             return;
         };
         match opened.came {
-            Ok((mut host, earlier)) => {
+            Ok((mut host, earlier, handoff)) => {
+                conv.handoff = handoff;
                 self.notes = host.notifications();
                 self.standing = Some(host.watch());
                 conv.own = Some(host.own_thread());
@@ -4296,7 +4304,7 @@ mod tests {
         // A host on the same requests that no keeper of these Drivers owns.
         let (mut codex, _seen) = t.world.prepare();
         let wires = t.world.ready.lock().unwrap().pop_front().unwrap();
-        let seed = Seed { cwd: PathBuf::from("/u/other"), instructions: String::new(), tools: Arc::new(NoTools) };
+        let seed = Seed { handoff: None, cwd: PathBuf::from("/u/other"), instructions: String::new(), tools: Arc::new(NoTools) };
         let mut host = Host::start(t.drivers.requests(), "other", move || Ok(wires), seed, limits()).await.unwrap();
         codex.first_steps().await;
         host.ready(Duration::from_secs(2)).await.unwrap();

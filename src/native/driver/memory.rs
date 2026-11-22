@@ -615,6 +615,23 @@ impl Digest {
     }
 }
 
+/// Actual content read for a fresh Driver, with a bounded, attributable receipt.
+pub async fn opening_handoff(library: &Library, project: &str) -> Option<Value> {
+    for path in ["driver/handoff.md", "driver/classic-session-handoff.md"] {
+        match library.shown(project,path).await {
+            Ok(None) => continue,
+            Ok(Some(file)) => {
+                let shown = fit(&file.text, 8000);
+                return Some(json!({"project":project,"path":path,"read_at":crate::native::db::now(),
+                    "state":if shown.len()==file.text.len() {"full"} else {"partial"},
+                    "safe_bytes":file.text.len(),"included_bytes":shown.len(),"redacted":file.altered,"text":shown}));
+            }
+            Err(_) => return Some(json!({"project":project,"path":path,"read_at":crate::native::db::now(),"state":"unavailable"})),
+        }
+    }
+    None
+}
+
 /// Read what a digest is made of, and make it. A source that cannot be read
 /// is said to be unavailable in its own entry: the digest itself is always
 /// made.

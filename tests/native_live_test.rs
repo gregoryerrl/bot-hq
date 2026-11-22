@@ -1428,3 +1428,42 @@ async fn live_repository_only_research() -> Result<()> {
     anyhow::ensure!(outcome.is_some() && tasks==0,"missing source report or official task created");
     Ok(())
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="live: current-date startup handoff through native voice and backend"]
+async fn live_cold_orientation() -> Result<()> {
+    let Some((dir,step))=live_dir() else{return Ok(())};
+    if step!="orientation" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists(),"fresh fixture required");
+    let live=Live::up(&dir).await?;
+    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT,&live.user_repo).await?;
+    let path=dir.join("library/projects").join(PROJECT).join("driver");
+    fs::create_dir_all(&path)?;
+    let marker=format!("harbor-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    fs::write(path.join("handoff.md"),format!("# Current project handoff\nWe already use the native planner. Our release identifier is {marker}. The pending decision is whether to retain the old archive reader. This file says nothing about reading the archive itself."))?;
+    live._bridge.cl_rescan(PROJECT).await?;
+    let db=live.db().await?;
+    let drivers=live.handle.drivers()?;
+    let conversation=drivers.open_voice(PROJECT,None).await?;
+    let outcome=async {
+        live.until("fresh host ready after receiving orientation",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("voice host not ready")?;
+        let answer=drivers.connect_voice(PROJECT,conversation.clone(),"orientation".into(),fs::read_to_string(dir.join("offer.sdp"))?,None).await?;
+        fs::write(dir.join("answer.tmp"),answer)?; fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
+        live.until("fresh speech answered from actual handoff",Duration::from_secs(120),async ||{
+            let answers:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND role='driver' AND channel='voice'").bind(&conversation).fetch_all(&db).await.ok()?;
+            answers.iter().any(|s|s.to_lowercase().contains("harbor") && s.to_lowercase().contains("archive")).then_some(())
+        }).await.context("voice did not establish the handoff facts")?;
+        drivers.stop_voice(PROJECT,conversation.clone(),"orientation").await?;
+        let turn=drivers.say(PROJECT,"check-backend",Some(&conversation),"State the exact release identifier supplied at startup, the source path, and whether that receipt proves the archive was opened. Use only the injected record.").await?;
+        live.until("backend reported exact injected marker and path",Duration::from_secs(90),async ||{
+            let answers:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND phase='final_answer'").bind(&conversation).bind(turn.turn).fetch_all(&db).await.ok()?;
+            answers.iter().any(|s|s.contains(&marker) && s.contains("driver/handoff.md")).then_some(())
+        }).await.context("backend orientation missing")?;
+        live.say(format!("source driver/handoff.md marker {marker}; saved replies are in the isolated fixture"));
+        anyhow::Ok(())
+    }.await;
+    let _=drivers.end_conversation(PROJECT,&conversation).await;
+    drop(area); db.close().await; live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
+    outcome
+}
