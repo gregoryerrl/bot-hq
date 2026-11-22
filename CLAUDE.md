@@ -89,10 +89,31 @@ done; work is now incremental.
 - **Commit conventions are config-driven, not shipped here.** Subject
   style and the forbidden-word list resolve from the project `policy.yaml`
   + the user's `custom-general-rules.md` in the Context Library — personal
-  / per-project config, not product rules baked into this repo. Whatever
-  the resolved policy forbids is enforced by the `commit-msg` git hook +
-  the `check_commit_message` MCP tool; call that tool before every commit,
-  and don't bypass the hooks (`--no-verify` / hook-skipping).
+  / per-project config, not product rules baked into this repo.
+- **Classic session participants** call `check_commit_message` and
+  `check_open_findings` before every commit, resolve blocking findings,
+  and use the installed Git hooks as usual.
+- **Native bot-hq tasks** obtain independent review of the actual diff and
+  resolve substantive findings. Before committing, run both checks below
+  from the task worktree root. Set `BOT_HQ_BIN` to the absolute path of a
+  built bot-hq executable, `BOT_HQ_DATA_DIR` to the project's data directory
+  (default `~/.bot-hq`), and `MSG_FILE` to the exact proposed message file.
+
+  ```sh
+  "$BOT_HQ_BIN" policy-check commit-msg --data-dir "$BOT_HQ_DATA_DIR" --project bot-hq --msg-file "$MSG_FILE"
+  "$BOT_HQ_BIN" policy-check pre-commit --data-dir "$BOT_HQ_DATA_DIR" --project bot-hq
+  ```
+
+  Run in the native task's own environment. Never borrow a classic session
+  ID or skip a hook. Check stderr as well as the exit code: these CLI
+  commands can return zero on an internal error. Verify the controls in a
+  disposable repository or index: a policy-compliant message and staged
+  change must pass, and a deliberately forbidden message and staged line
+  must each produce a policy rejection. Keep the negative fixtures out of
+  the task's actual commit. In `REPORT.md`, record the reviewed revision
+  or patch hash, findings and resolutions, commands, exit codes and
+  diagnostics. Repeat the applicable checks if the message or diff changes,
+  then commit the checked index using `git commit -F "$MSG_FILE"`.
 - **Push is governed by the session's `push_gate` policy toggle**
   (`auto` | `ask`, inherited general→project→session, editable in the
   gear tab). Under `ask`, just run `git push` — the pre-push hook
