@@ -2980,7 +2980,8 @@ folder; its runs are in the Context Library's notes, not here.
   `start_requests` row, in one change with the refusal of its operation
   (whose outcome names the request), with its asker and its model and
   effort. Every other refusal is as before, and a held task's start does not
-  wait (the hold is the user's brake on what bot-hq does by itself). No
+  wait (the hold is the user's brake on what bot-hq does by itself), nor is
+  it put behind the starts that wait: with room it starts, as before. No
   operation that failed earlier, and no task because it is agreed, ever
   becomes a request. A task has one open request at most; asking again gives
   that request's word (`already_waiting`).

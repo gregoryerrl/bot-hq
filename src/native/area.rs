@@ -362,7 +362,7 @@ impl Native {
                             // A session seen with no process, or gone from the list, may have made
                             // room: the project's starts that wait are looked at sooner. Nothing else
                             // the watcher sees brings a look forward, so their pace holds.
-                            if matches!(what, watch::What::Sight("no_process" | "gone")) {
+                            if deferred::may_make_room(&what) {
                                 if let Err(failed) = deferred::nudge(&db, &project).await {
                                     tracing::warn!("the starts that wait in a project could not be looked at sooner: {failed:#}");
                                 }
@@ -2191,6 +2191,42 @@ mod tests {
         eventually("the start is noted in the task's log", || w.shelf.get(&path).contains("started (a start that had waited for room)")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(w.list.launched().len(), 2, "the waiting start was launched twice");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A session that the watcher sees end (no process) brings the project's
+    /// waiting starts forward: a start whose next look was far off is
+    /// launched at once, through the watcher and the worker that passes its
+    /// changes on, with nobody asking.
+    #[tokio::test]
+    async fn a_session_seen_ending_brings_a_waiting_start_forward() {
+        let w = World::new();
+        let (area, first) = w.with_a_task().await;
+        let second = area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap().task;
+        for task in [first, second] {
+            area.mark(task, "agreed", Actor::User).await.unwrap();
+        }
+        assert_eq!(area.set_max_running("pilot", 1).await.unwrap(), Ok(()));
+        let checkout: String = sqlx::query_scalar("SELECT checkout_path FROM projects_native WHERE project = 'pilot'").fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!(area.start(first, Actor::User).await.unwrap().report.code, "started");
+        w.list.rows.lock().unwrap()[0]["cwd"] = json!(Path::new(&checkout).join(".claude/worktrees/first").display().to_string());
+        let waits = area.start_asked(second, Actor::User, Default::default(), None).await.unwrap();
+        assert_eq!(waits.report.code, "waiting_for_room");
+        // Its next look is far off: only a nudge can bring it forward.
+        sqlx::query("UPDATE start_requests SET next_check_at = '2999-01-01T00:00:00.000Z'").execute(area.db.pool()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.list.launched().len(), 1);
+        // The first session's process ends: the list shows it with no process.
+        {
+            let mut rows = w.list.rows.lock().unwrap();
+            let row = rows[0].as_object_mut().unwrap();
+            row.remove("pid");
+            row.remove("status");
+            row.insert("state".into(), json!("done"));
+        }
+        let state = || async { sqlx::query_as::<_, (String, Option<String>)>("SELECT state, outcome FROM start_requests WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
+        eventually_async("the waiting start is brought forward and launched", || async { state().await == ("settled".to_string(), Some("started".to_string())) }).await;
+        assert_eq!(w.list.launched().len(), 2);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

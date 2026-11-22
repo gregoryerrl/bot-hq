@@ -462,8 +462,11 @@ pub fn serve<S: Serve>(db: NativeDb, serving: Arc<S>, tick: Duration) -> Serving
                 if *stopped.borrow() {
                     break;
                 }
-                if let Err(failed) = round(&db, serving.as_ref()).await {
-                    tracing::warn!("a round of the waiting starts failed: {failed:#}");
+                // A round that fails, or panics, is logged, and the next round comes at its tick.
+                match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(round(&db, serving.as_ref()))).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(failed)) => tracing::warn!("a round of the waiting starts failed: {failed:#}"),
+                    Err(_) => tracing::warn!("a round of the waiting starts broke off"),
                 }
             }
             tokio::select! {
@@ -477,6 +480,14 @@ pub fn serve<S: Serve>(db: NativeDb, serving: Arc<S>, tick: Duration) -> Serving
         }
     });
     Serving { stop, working }
+}
+
+/// Whether what the watcher saw change of a run may have made room in its
+/// project: its session seen with no process, or gone from the list. Only
+/// then are the project's waiting starts looked at sooner ([`nudge`]);
+/// nothing else the watcher sees moves their pace.
+pub fn may_make_room(what: &crate::native::watch::What) -> bool {
+    matches!(what, crate::native::watch::What::Sight("no_process" | "gone"))
 }
 
 /// Every request of a task, the newest first: at most [`SHOWN`].
