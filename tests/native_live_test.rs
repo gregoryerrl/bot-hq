@@ -1401,3 +1401,30 @@ async fn live_local_main_base() -> Result<()> {
     live.say(format!("shutdown: {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
     result
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="live: real Driver and researcher reading a fresh project with no external MCP source"]
+async fn live_repository_only_research() -> Result<()> {
+    let Some((dir,step))=live_dir() else{return Ok(())};
+    if step!="repo-only" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists(),"fresh fixture required");
+    let live=Live::up(&dir).await?;
+    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT,&live.user_repo).await?;
+    let marker=format!("route-{}",&uuid::Uuid::new_v4().simple().to_string()[..6]);
+    fs::write(live.user_repo.join("planner.rs"),format!("pub const RESEARCH_ROUTE: &str = \"{marker}\";\n"))?;
+    git(&live.user_repo,&["add","planner.rs"])?;
+    let drivers=live.handle.drivers()?;
+    let db=live.db().await?;
+    let sent=drivers.say(PROJECT,"repo-research",None,"Use background research to investigate the local repository. Which file defines RESEARCH_ROUTE, on which line and with what exact value? Give me its evidence. This is quick research outside the official task list.").await?;
+    let outcome=live.until("repository-only researcher returned fresh local source evidence to the Driver",Duration::from_secs(150),async || {
+        let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=? ORDER BY id").bind(&sent.conversation).fetch_all(&db).await.ok()?;
+        ["automated","driver"].iter().all(|wanted|rows.iter().any(|(r,t)|r==wanted && t.contains(&marker) && t.contains("planner.rs"))).then_some(())
+    }).await;
+    let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
+    let _=drivers.end_conversation(PROJECT,&sent.conversation).await;
+    drop(area);db.close().await;
+    live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
+    anyhow::ensure!(outcome.is_some() && tasks==0,"missing source report or official task created");
+    Ok(())
+}

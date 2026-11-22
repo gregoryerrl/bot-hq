@@ -10,17 +10,18 @@ use std::{
 
 /// A single fenced JSON object in the project's existing user-owned boundary file.
 pub fn sources(boundaries: &str) -> Result<Value> {
-    let mut blocks = boundaries.split("\n```research-mcp\n").skip(1);
-    let raw = blocks
-        .next()
-        .and_then(|s| s.split_once("\n```"))
-        .context("no research MCP sources configured for this project")?
-        .0;
-    ensure!(
-        blocks.next().is_none() && raw.len() <= 24000,
-        "invalid research source configuration"
-    );
-    let rules: Value = serde_json::from_str(raw)?;
+    let mut lines=boundaries.lines();
+    ensure!(lines.by_ref().any(|line|line=="```research-mcp"),"no research MCP sources configured for this project");
+    let mut raw=String::new();
+    loop {
+        let line=lines.next().context("unterminated research MCP configuration")?;
+        if line=="```"{break}
+        raw.push_str(line);
+        raw.push('\n');
+        ensure!(raw.len()<=24000,"research source configuration too large");
+    }
+    ensure!(!lines.any(|line|line=="```research-mcp"),"multiple research source configurations");
+    let rules: Value = serde_json::from_str(&raw)?;
     let map = rules
         .as_object()
         .context("research sources must be an object")?;
@@ -59,17 +60,33 @@ pub fn sources(boundaries: &str) -> Result<Value> {
     Ok(rules)
 }
 
-pub(super) async fn run(question: String, rules: Value, registry: PathBuf) -> Result<String> {
+pub(super) async fn run(question: String, mut rules: Value, registry: PathBuf, repo: Option<(PathBuf,crate::native::library::Refuses)>) -> Result<String> {
     let room = tempfile::tempdir()?;
     let proxy = room.path().join("source.py");
     let scope = room.path().join("scope.json");
     let config = room.path().join("mcp.json");
     std::fs::write(&proxy, include_str!("research_mcp.py"))?;
+    let mut proxy_args=json!(["-I",proxy,scope,registry]);
+    if let Some((root,refuses))=repo {
+        let mut git=crate::process::tokio_command("git");
+        git.env_clear().envs(task_env(std::env::vars_os())).current_dir(&root).args(["ls-files","--cached","-z"]);
+        let listed=run_bounded(git,4*1024*1024,Duration::from_secs(15)).await?;
+        ensure!(listed.code==Some(0) && !listed.truncated,"could not enumerate the registered repository");
+        let snapshot=room.path().join("repository.json");
+        let destination=snapshot.clone();
+        tokio::task::spawn_blocking(move || snapshot_files(&root,&listed.stdout,|name|refuses.path(name),&destination)).await??;
+        rules=json!({
+            "repo_list":{"description":"List tracked text files in the project snapshot, optionally by path prefix","parameters":{"path":{"type":"string"}}},
+            "repo_search":{"description":"Search tracked text for a literal pattern, optionally by path prefix","parameters":{"pattern":{"type":"string"},"path":{"type":"string"}}},
+            "repo_read":{"description":"Read a file by path and line for citation","parameters":{"path":{"type":"string"},"start_line":{"type":"integer"}}}
+        });
+        proxy_args.as_array_mut().unwrap().push(json!(snapshot));
+    }
     std::fs::write(&scope, serde_json::to_vec(&rules)?)?;
     std::fs::write(
         &config,
         serde_json::to_vec(
-            &json!({"mcpServers":{"research":{"command":"python3","args":["-I",proxy,scope,registry]}}}),
+            &json!({"mcpServers":{"research":{"command":"python3","args":proxy_args}}}),
         )?,
     )?;
     let allowed = rules
@@ -106,15 +123,62 @@ pub(super) async fn run(question: String, rules: Value, registry: PathBuf) -> Re
     ))
 }
 
+#[cfg(unix)]
+fn snapshot_files(root:&Path, listed:&[u8], forbidden:impl Fn(&str)->bool, dest:&Path)->Result<()> {
+    use crate::native::library::{pinned_look,Pinned};
+    let mut files=std::collections::BTreeMap::new();
+    let mut bytes=0usize;
+    let mut skipped=0;
+    for raw in listed.split(|c|*c==0).filter(|s|!s.is_empty()) {
+        let Ok(name)=std::str::from_utf8(raw) else {skipped+=1;continue};
+        if forbidden(name) || clip_chars(name,usize::MAX)!=name || !Path::new(name).components().all(|c|matches!(c,std::path::Component::Normal(_))) {continue}
+        if bytes>=48*1024*1024 || files.len()>=15000 {skipped+=1;continue}
+        let Pinned::Whole(data)=pinned_look(root,name,1024*1024)? else {skipped+=1;continue};
+        let Ok(text)=String::from_utf8(data) else {skipped+=1;continue};
+        if text.contains('\0') {skipped+=1;continue}
+        let safe=clip_chars(&text,usize::MAX);
+        if safe.len() > (48usize*1024*1024).saturating_sub(bytes) { skipped+=1; continue; }
+        bytes+=safe.len();
+        files.insert(name.to_owned(),safe);
+    }
+    std::fs::write(dest,serde_json::to_vec(&json!({"files":files,"skipped":skipped}))?)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn snapshot_files(_: &Path,_: &[u8],_: impl Fn(&str)->bool,_: &Path)->Result<()> {
+    anyhow::bail!("pinned repository reads are unavailable on this platform")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_snapshot_respects_tracking_exclusions_links_and_whole_file_redaction() {
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let token=format!("ghp_{}","a1B2c3D4".repeat(5));
+        std::fs::write(root.join("code"),format!("{} {token} end","a".repeat(2200))).unwrap();
+        for name in ["hidden","untracked"] {std::fs::write(root.join(name),"private").unwrap();}
+        std::os::unix::fs::symlink(root.join("untracked"),root.join("alias")).unwrap();
+        let out=dir.path().join("snapshot");
+        snapshot_files(&root,b"code\0hidden\0alias\0missing\0",|p|p=="hidden",&out).unwrap();
+        let data:Value=serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+        let files=data["files"].as_object().unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(),["code"]);
+        let safe=files["code"].as_str().unwrap();
+        assert!(!safe.contains(&token) && safe.contains("[redacted") && safe.ends_with(" end"));
+    }
 
     #[test]
     fn sources_require_user_configuration_and_preserve_the_fixed_scope() {
         let config = json!({"channel":{"server":"discord","tool":"discord_get_messages","description":"Read channel","fixed":{"channel_id":"123"},"parameters":{"before":{"type":"string"}}}});
         let fence = |c: &Value| format!("# Read sources\n\n```research-mcp\n{c}\n```");
         assert_eq!(sources(&fence(&config)).unwrap(), config);
+        assert_eq!(sources(&format!("```research-mcp\r\n{config}\r\n```")).unwrap(),config);
         assert!(sources("No sources").is_err());
         assert!(sources(&(fence(&config) + &fence(&config))).is_err());
         let mut changed = config;
@@ -200,7 +264,7 @@ for line in sys.stdin:
         let answer = run(
             "Use fixture_lookup and return its exact marker.".into(),
             rules,
-            registry,
+            registry, None,
         )
         .await
         .unwrap();

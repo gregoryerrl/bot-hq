@@ -2650,8 +2650,8 @@ impl Drivers {
         answer.await.map_err(|_| Refused::unknown("the Driver's keeper went away before it answered"))?
     }
 
-    pub async fn research(&self, project: &str, thread: String, question: String, rules: Value) -> Result<String,Refused> {
-        let worker = Box::pin(super::research::run(question, rules, self.research_registry.clone()));
+    pub async fn research(&self, project: &str, thread: String, question: String, rules: Value, repo: Option<(PathBuf,crate::native::library::Refuses)>) -> Result<String,Refused> {
+        let worker = Box::pin(super::research::run(question, rules, self.research_registry.clone(),repo));
         self.ask(project, false, |reply| Ask::Research {thread, worker, reply}).await
     }
 

@@ -74,8 +74,65 @@ def call(spec, args):
     return upstream(spec["server"], spec["tool"], args)
 
 
+def repo_lookup(snapshot, tool, args):
+    files = snapshot["files"]
+    path = args.get("path", "")
+    if not isinstance(path, str):
+        raise ValueError("invalid path")
+    def lines_of(text):
+        lines = text.split("\n")
+        if lines and not lines[-1]:
+            lines.pop()
+        return [line.removesuffix("\r") for line in lines]
+
+    if path.startswith("./"):
+        path = path[2:]
+    def under(name):
+        return not path or name == path or name.startswith(path.rstrip("/") + "/")
+
+    if tool == "repo_read":
+        start = args.get("start_line", 1)
+        if type(start) is not int or start < 1 or path not in files:
+            raise ValueError("invalid file or line")
+        lines = lines_of(files[path])
+        rows = []
+        remaining = 16000
+        for n, line in enumerate(lines[start-1:start+149], start):
+            if remaining <= 0:
+                break
+            shown = line[:min(remaining, 2000)]
+            rows.append({"line": n, "text": shown, "clipped": len(shown) != len(line)})
+            remaining -= len(shown) + 20
+        value = {"path": path, "lines": rows, "total_lines": len(lines)}
+    elif tool == "repo_list":
+        names = [name for name in files if under(name)]
+        value = {"paths": names[:200], "more": len(names) > 200}
+    elif tool == "repo_search":
+        pattern = args.get("pattern")
+        if not isinstance(pattern, str) or not 0 < len(pattern) <= 1024:
+            raise ValueError("invalid pattern")
+        hits = []
+        for name, text in files.items():
+            if not under(name):
+                continue
+            for n, line in enumerate(lines_of(text), 1):
+                pos = line.find(pattern)
+                if pos >= 0:
+                    hits.append({"path": name, "line": n, "excerpt": line[max(0,pos-80):pos+320]})
+                    if len(hits) == 40:
+                        break
+            if len(hits) == 40:
+                break
+        value = {"hits": hits, "limit_reached": len(hits) == 40}
+    else:
+        raise ValueError("unexpected repository tool")
+    value["skipped_files"] = snapshot["skipped"]
+    return {"content": [{"type":"text","text":json.dumps(value)}]}
+
+
 def main():
     rules = json.loads(Path(sys.argv[1]).read_text())
+    snapshot = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) == 4 else None
     for line in sys.stdin.buffer:
         msg = json.loads(line)
         if "id" not in msg:
@@ -92,7 +149,13 @@ def main():
             try:
                 params = msg["params"]
                 spec = rules[params["name"]]
-                result = call(spec, params.get("arguments", {}))
+                args = params.get("arguments", {})
+                if snapshot is not None:
+                    if not isinstance(args, dict) or set(args) - set(spec["parameters"]):
+                        raise ValueError("unexpected repository parameters")
+                    result = repo_lookup(snapshot, params["name"], args)
+                else:
+                    result = call(spec, args)
                 if not result.get("isError"):
                     with (Path(sys.argv[1]).parent / "sources-used").open("a") as audit:
                         audit.write(params["name"] + "\n")

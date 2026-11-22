@@ -17,6 +17,12 @@ class ResearchScope(unittest.TestCase):
     def setUp(self):
         self.discord = {"server":"discord","tool":"discord_get_messages","fixed":{"channel_id":"123"},"parameters":{"before":{},"limit":{}}}
 
+    def test_repo_citations_match_git_lines_and_directory_boundaries(self):
+        snapshot={"files":{"src/file":"a\fb\nc\r\n","src-old/file":"c"},"skipped":0}
+        result=facade.repo_lookup(snapshot,"repo_search",{"path":"./src","pattern":"c"})
+        hits=json.loads(result["content"][0]["text"])["hits"]
+        self.assertEqual(hits,[{"path":"src/file","line":2,"excerpt":"c"}])
+
     def test_channel_cannot_be_overridden_and_bad_arguments_never_reach_source(self):
         with patch.object(facade,"upstream") as upstream:
             for args in [{"channel_id":"456"},{"limit":21},{"limit":True},{"before":"not an ID"}]:
