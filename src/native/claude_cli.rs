@@ -271,7 +271,31 @@ fn checked_short_id(short_id: &str) -> Result<&str, String> {
 /// branch `worktree-<name>`. The session works there from its start, so it
 /// keeps no other task out of the checkout. The worktree is named as the
 /// session is: one name, which no other run has.
+#[derive(Default,Debug,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct TaskSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl TaskSelection {
+    pub fn validate(&self) -> Result<(),String> {
+        if self.model.as_deref().is_some_and(|m| m.is_empty() || m.len()>128 || !m.as_bytes()[0].is_ascii_alphanumeric() ||
+            !m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b))) {
+            return Err("invalid Claude model name or alias".into());
+        }
+        if self.effort.as_deref().is_some_and(|e| !matches!(e,"low"|"medium"|"high"|"xhigh"|"max")) {
+            return Err("invalid Claude effort level".into());
+        }
+        Ok(())
+    }
+}
+
 pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsString>, String> {
+    argv_launch_selected(name,settings,prompt,&TaskSelection::default())
+}
+
+fn argv_launch_selected(name:&str,settings:&Path,prompt:&str,selection:&TaskSelection)->Result<Vec<OsString>,String> {
+    selection.validate()?;
     let plain = !name.is_empty()
         && name.len() <= 100
         && !name.starts_with('-')
@@ -283,7 +307,11 @@ pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsSt
         return Err(format!("the settings file's path is not absolute: {}", settings.display()));
     }
     let prompt = checked_prompt(prompt)?;
-    Ok(vec!["--bg".into(), "-n".into(), name.into(), "--settings".into(), settings.into(), "-w".into(), name.into(), "--".into(), prompt.into()])
+    let mut args=vec!["--bg".into(), "-n".into(), name.into(), "--settings".into(), settings.into(), "-w".into(), name.into()];
+    if let Some(model)=&selection.model {args.extend(["--model".into(),model.into()]);}
+    if let Some(effort)=&selection.effort {args.extend(["--effort".into(),effort.into()]);}
+    args.extend(["--".into(),prompt.into()]);
+    Ok(args)
 }
 
 /// `claude --bg --resume <session id> -- <prompt>`.
@@ -338,6 +366,10 @@ pub trait ClaudeCli: Send + Sync {
     /// Start a new background session from the checkout `cwd`, in a
     /// worktree of its own that is named as the session is.
     fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply>;
+    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection)->BoxFuture<'a,CliReply> {
+        if selection == &TaskSelection::default() {return self.launch(cwd,name,settings,prompt)}
+        Box::pin(async {CliReply::not_started("this Claude connector cannot select model/effort")})
+    }
     /// Wake a session that has no process, with a prompt.
     fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply>;
     /// The registry, as JSON on stdout.
@@ -462,6 +494,10 @@ fn read_back(path: &Path, cap: u64) -> String {
 }
 
 impl ClaudeCli for RealClaude {
+    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection)->BoxFuture<'a,CliReply> {
+        Box::pin(self.run(cwd,argv_launch_selected(name,settings,prompt,selection),self.limits.start))
+    }
+
     fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
         Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start))
     }
@@ -489,6 +525,17 @@ mod tests {
 
     fn strings(args: &[OsString]) -> Vec<String> {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn selected_model_and_effort_precede_the_literal_prompt() {
+        let selection=TaskSelection {model:Some("opus".into()),effort:Some("high".into())};
+        let argv=argv_launch_selected("task",Path::new("/settings"),"--user supplied", &selection).unwrap();
+        assert_eq!(strings(&argv)[7..],["--model","opus","--effort","high","--","--user supplied"]);
+        for invalid in ["--help","x y","x\nmore",""] {
+            assert!(TaskSelection{model:Some(invalid.into()),effort:None}.validate().is_err());
+        }
+        assert!(TaskSelection{model:None,effort:Some("unknown".into())}.validate().is_err());
     }
 
     #[test]

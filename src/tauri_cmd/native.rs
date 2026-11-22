@@ -610,9 +610,9 @@ pub async fn native_task_set_status(native: tauri::State<'_, Arc<NativeHandle>>,
 /// Start the task's session, from its file as it is now.
 #[tauri::command]
 #[specta::specta]
-pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task: i64) -> Result<TaskStartedView, AppError> {
+pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, failure: Option<i64>) -> Result<TaskStartedView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.start(task, Actor::User).await?.into())
+    Ok(area.start_selected(task, Actor::User, Default::default(),failure).await?.into())
 }
 
 /// Send the task's session a message. It is saved first; the answer says
@@ -694,6 +694,87 @@ pub async fn native_follow_up_send_again(native: tauri::State<'_, Arc<NativeHand
 pub async fn native_follow_up_cancel(native: tauri::State<'_, Arc<NativeHandle>>, tag: String) -> Result<bool, AppError> {
     let area = admitted(&native)?;
     Ok(area.cancel(&tag, Actor::User).await?)
+}
+
+fn setup_terminal_key(attempt: &str) -> Result<String, AppError> {
+    let id = uuid::Uuid::parse_str(attempt).map_err(|_| AppError::Validation("invalid setup attempt".into()))?;
+    Ok(format!("native:checkout-trust:{id}"))
+}
+
+/// Open Claude's own interactive workspace trust prompt. The checkout and
+/// executable come from the host, and only the user types in this terminal.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_checkout_trust_open(app: tauri::AppHandle, core: tauri::State<'_, Arc<CoreAppState>>,
+    native: tauri::State<'_, Arc<NativeHandle>>, project: String, task: i64, failure: i64, attempt: String)
+    -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
+    checkout_trust_open(Arc::clone(&core.terminals),&native,Some(app),&project,task,failure,&attempt,std::env::vars_os().collect::<Vec<_>>()).await
+}
+
+pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRegistry>, native: &NativeHandle,
+    app: Option<tauri::AppHandle>, project: &str, task: i64, failure: i64, attempt: &str,
+    env: impl IntoIterator<Item=(std::ffi::OsString,std::ffi::OsString)>)
+    -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
+    let key = setup_terminal_key(&attempt)?;
+    let area = admitted(&native)?;
+    let _activation = area.runner.one_activation_in(project).await;
+    if area.runner.setup_live(project) {
+        return Err(AppError::Conflict("Checkout setup is already open for this project.".into()));
+    }
+    let board = area.board(&project).await?.ok_or_else(|| AppError::NotFound("project unavailable".into()))?;
+    if !board.tasks.iter().any(|t| t.id == task && t.trust_failure == Some(failure) && t.run.is_none()) {
+        return Err(AppError::Conflict("this task no longer has that checkout trust failure".into()));
+    }
+    let checkout = Path::new(&board.project.checkout_path);
+    let metadata = std::fs::symlink_metadata(checkout).map_err(|_| AppError::Conflict("registered checkout is missing".into()))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(AppError::Conflict("registered checkout is no longer its original directory".into()));
+    }
+    let mut command = portable_pty::CommandBuilder::new("claude");
+    command.env_clear();
+    for (name,value) in crate::native::claude_cli::task_env(env) { command.env(name,value); }
+    let (terminal, _) = registry.ensure_command(&key, command, Some(board.project.checkout_path.into()), app).await?;
+    area.runner.remember_setup(project,Arc::clone(&terminal));
+    let runner=Arc::downgrade(&area.runner);
+    let project_name=project.to_owned();
+    let owned=Arc::clone(&terminal);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _=owned.wait_dead()=>break,
+                _=tokio::time::sleep(Duration::from_secs(5))=>{
+                    match runner.upgrade() {
+                        Some(r)=>r.expire_setup(&project_name,owned.id()),
+                        None=>owned.kill(),
+                    }
+                }
+            }
+        }
+        if let Some(r)=runner.upgrade() {r.forget_setup(&project_name,owned.id());}
+        registry.end_same(&key,&owned).await;
+    });
+    Ok(terminal.shown().into())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn native_checkout_trust_ping(native:tauri::State<'_,Arc<NativeHandle>>, project:String, terminal:u64)->Result<bool,AppError> {
+    Ok(admitted(&native)?.runner.setup_ping(&project,terminal))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn native_checkout_trust_close(core: tauri::State<'_, Arc<CoreAppState>>, attempt: String, terminal: u64) -> Result<(), AppError> {
+    let key = setup_terminal_key(&attempt)?;
+    if let Some(found) = core.terminals.get_any(&key).await {
+        if found.id() == terminal {
+            if !found.is_dead() { found.kill(); }
+            tokio::time::timeout(Duration::from_secs(5),found.wait_dead()).await
+                .map_err(|_| AppError::Conflict("checkout setup has not exited yet; retry closing it".into()))?;
+            core.terminals.end_same(&key,&found).await;
+        }
+    }
+    Ok(())
 }
 
 /// Open the task's session in a terminal: the session of `run`, and of no
@@ -802,7 +883,7 @@ mod tests {
         let look = LookView::from(Synced { problems: vec![("tasks/notes.md".into(), "it has no front matter".into())], complete: false });
         assert_eq!(serde_json::to_value(&look).unwrap(), json!({"problems": [{"path": "tasks/notes.md", "why": "it has no front matter"}], "complete": false}));
 
-        let task = TaskView { id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None };
+        let task = TaskView { trust_failure: None, id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None };
         let detail = TaskDetail { project: "pilot".into(), task, runs: vec![], ops: vec![] };
         let file = FileRead { path: "tasks/001-a.md".into(), source: Some("https://example.invalid/1".into()), brief: "Do it.".into(), decisions: String::new(), log: "- a line".into() };
         let page = TaskPageView::from(TaskPage { detail: detail.clone(), file: Some(file), file_problem: None });

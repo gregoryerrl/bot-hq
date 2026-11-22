@@ -78,12 +78,18 @@ pub fn settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64) -> R
 /// `<runs_dir>/<run>/settings.json`, in a folder of the user's alone. Written
 /// whole, then moved into place, so Claude Code never reads half of it.
 pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path) -> Result<PathBuf> {
-    write_settings_for_start(runs_dir, run, local, exe, socket, false)
+    write_settings_for_start(runs_dir, run, local, exe, socket, false, None)
 }
 
-pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, local_main: bool) -> Result<PathBuf> {
+pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, local_main: bool, selected_effort: Option<&str>) -> Result<PathBuf> {
     use std::io::Write;
     let mut made = settings(local, exe, socket, run)?;
+    if let Some(effort) = selected_effort {
+        let env = made.as_object_mut().context("launch settings must be an object")?
+            .entry("env").or_insert_with(|| serde_json::json!({}));
+        env.as_object_mut().context("task environment settings must be an object")?
+            .insert("CLAUDE_CODE_EFFORT_LEVEL".into(), Value::String(effort.into()));
+    }
     if local_main {
         let tree = made.as_object_mut().context("launch settings must be an object")?
             .entry("worktree").or_insert_with(|| serde_json::json!({}));

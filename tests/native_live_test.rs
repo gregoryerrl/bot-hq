@@ -217,6 +217,16 @@ impl Live {
             }
         };
         if std::env::var("BOT_HQ_LIVE").as_deref() == Ok("quick-research") { config.home = dir.join("source-home"); }
+        if std::env::var("BOT_HQ_LIVE").as_deref()==Ok("cold-start-replay") {
+            let home=dir.join("isolated-home");
+            fs::create_dir_all(home.join(".claude"))?;
+            fs::write(home.join(".claude.json"),r#"{"hasCompletedOnboarding":true,"theme":"dark","lastOnboardingVersion":"2.1.330"}"#)?;
+            let tmp=dir.join("isolated-tmp");fs::create_dir_all(&tmp)?;
+            let mut env=task_env(std::env::vars_os());
+            env.retain(|(k,_)|k!="HOME" && k!="TMPDIR");
+            env.extend([("HOME".into(),home.into_os_string()),("TMPDIR".into(),tmp.into_os_string())]);
+            config.claude=Arc::new(RealClaude::with("claude",env,dir.to_owned(),Default::default()));
+        }
         if simulated_task { config.claude = Arc::new(StandIn::default()); config.waits.placed = Duration::ZERO; }
         if let (Some(trial), Some(driver)) = (trial, config.driver.as_mut()) {
             driver.world = Arc::new(collect::Observed { inner: driver.world.clone(), trial });
@@ -587,6 +597,16 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
     };
     for (run, name, session, short) in runs {
         if session.is_none() || short.is_none() {
+            // A first-use refusal is settled before a process starts. A lost
+            // start result still has no such evidence and follows the unknown path.
+            let refused = sqlx::query_scalar::<_,i64>("SELECT EXISTS(SELECT 1 FROM ops o JOIN runs r ON r.id=o.run_id WHERE r.id=? AND r.ended_at IS NOT NULL AND o.kind='start' AND o.state='failed' AND o.outcome GLOB 'needs_trust:*')").bind(run).fetch_one(db).await;
+            if matches!(refused,Ok(1)) {
+                let listed = registry::read(&live.cli.agents().await);
+                if listed.as_ref().is_some_and(|r|r.unreadable()==0 && registry::named(r,&name).is_empty()) {
+                    seen.note(live, LEFT, true, format!("run {run} ({name}): refused for trust before launch; no matching session"));
+                    continue;
+                }
+            }
             // Reserved, perhaps launched, and what its start came to was never written down:
             // there is no session on record to stop.
             seen.note(
@@ -1402,33 +1422,94 @@ async fn live_local_main_base() -> Result<()> {
     result
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore="live: real Driver and researcher reading a fresh project with no external MCP source"]
-async fn live_repository_only_research() -> Result<()> {
-    let Some((dir,step))=live_dir() else{return Ok(())};
-    if step!="repo-only" {return Ok(())}
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists(),"fresh fixture required");
-    let live=Live::up(&dir).await?;
-    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT,&live.user_repo).await?;
-    let marker=format!("route-{}",&uuid::Uuid::new_v4().simple().to_string()[..6]);
-    fs::write(live.user_repo.join("planner.rs"),format!("pub const RESEARCH_ROUTE: &str = \"{marker}\";\n"))?;
-    git(&live.user_repo,&["add","planner.rs"])?;
-    let drivers=live.handle.drivers()?;
+/// Test-only human input to Claude's real terminal in a fresh disposable HOME.
+/// No task session, trust answer or user configuration from an existing
+/// project is used for this trial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: starts the real interactive CLI and one background task under an isolated home"]
+async fn live_fresh_checkout_trust() -> Result<()> {
+    let Some((dir,step))=live_dir() else {return Ok(())};
+    if step!="first-trust" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("home").exists(),"fresh fixture required");
+    let home=dir.join("home");fs::create_dir_all(home.join(".claude"))?;
+    // Skip unrelated first-launch theme/onboarding screens in the disposable
+    // profile. It has no repository entry, trust key, or copied credentials.
+    fs::write(home.join(".claude.json"),r#"{"hasCompletedOnboarding":true,"theme":"dark","lastOnboardingVersion":"2.1.330"}"#)?;
+    let neutral=dir.join("neutral");fs::create_dir_all(&neutral)?;
+    let scratch=dir.join("tmp");fs::create_dir_all(&scratch)?;
+    let mut env=task_env(std::env::vars_os());
+    env.retain(|(k,_)| k!="HOME" && k!="TMPDIR");
+    env.push(("HOME".into(),home.clone().into_os_string()));env.push(("TMPDIR".into(),scratch.into_os_string()));
+    let cli=RealClaude::with("claude",env.clone(),neutral,Default::default());
+    let live=Live::up_with(&dir,Some(Arc::new(cli))).await?;
     let db=live.db().await?;
-    let sent=drivers.say(PROJECT,"repo-research",None,"Use background research to investigate the local repository. Which file defines RESEARCH_ROUTE, on which line and with what exact value? Give me its evidence. This is quick research outside the official task list.").await?;
-    let outcome=live.until("repository-only researcher returned fresh local source evidence to the Driver",Duration::from_secs(150),async || {
-        let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=? ORDER BY id").bind(&sent.conversation).fetch_all(&db).await.ok()?;
-        ["automated","driver"].iter().all(|wanted|rows.iter().any(|(r,t)|r==wanted && t.contains(&marker) && t.contains("planner.rs"))).then_some(())
-    }).await;
-    let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
-    let _=drivers.end_conversation(PROJECT,&sent.conversation).await;
-    drop(area);db.close().await;
+    let registry=Arc::new(TerminalRegistry::new());
+    let mut seen=Seen::default();
+    let result=async {
+        let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+        area.enable(PROJECT,&live.user_repo).await?;
+        let id=area.create(PROJECT,"Trust rehearsal",None,"Reply READY and do nothing else.",Actor::User).await?.task;
+        seen.task=Some(id);area.mark(id,"agreed",Actor::User).await?;
+        let first=area.start(id,Actor::Driver).await?;
+        anyhow::ensure!(first.report.code=="needs_trust","expected trust refusal; {}",said(&first.report));
+        let failure=area.board(PROJECT).await?.context("board")?.tasks[0].trust_failure.context("no trust action")?;
+        let abandoned=uuid::Uuid::new_v4().to_string();
+        let old=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,id,failure,&abandoned,env.clone()).await?;
+        let interrupted=area.start(id,Actor::Driver).await?;
+        anyhow::ensure!(interrupted.report.code=="checkout_setup_open" && interrupted.report.op.is_none(),"concurrent start changed blocked task");
+        anyhow::ensure!(area.board(PROJECT).await?.context("board")?.tasks[0].trust_failure==Some(failure),"setup disappeared during prompt");
+        let key=format!("native:checkout-trust:{abandoned}");
+        let orphan=registry.get_any(&key).await.context("abandoned setup missing")?;
+        anyhow::ensure!(orphan.id()==old.terminal,"wrong orphan incarnation");
+        // Simulate renderer loss without a close call. No heartbeat survives.
+        tokio::time::timeout(Duration::from_secs(42),orphan.wait_dead()).await.context("lost renderer left PTY alive")?;
+        let nonce=uuid::Uuid::new_v4().to_string();
+        let opened=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,id,failure,&nonce,env).await?;
+        let key=format!("native:checkout-trust:{nonce}");
+        let term=registry.get_live(&key).await.context("setup PTY missing")?;
+        anyhow::ensure!(term.id()==opened.terminal,"wrong terminal");
+        let checkout=dir.join("local/native/checkouts").join(PROJECT);
+        let prompt=live.until("disposable checkout named in actual trust prompt",Duration::from_secs(30),async ||{
+            let bytes=term.open_view().0;
+            let screen=String::from_utf8_lossy(&bytes);
+            let text=screen.to_lowercase();
+            (screen.contains(checkout.to_str()?) && text.contains("trust") && (text.contains("yes") || text.contains("enter"))).then_some(())
+        }).await;
+        if prompt.is_none() {
+            let screen=term.open_view().0;
+            // Only the isolated terminal's observed output for fixture diagnosis.
+            fs::write(dir.join("setup-screen"),screen)?;
+            registry.end_same(&key,&term).await;
+            anyhow::bail!("trust prompt not observed")
+        }
+        // The CLI highlights No by default. Select Yes explicitly in this
+        // disposable HOME, and only after observing the named fixture prompt.
+        term.write_input(b"\x1b[B")?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        term.write_input(b"\r")?;
+        let accepted=live.until("fixture CLI saved the human trust answer",Duration::from_secs(20),async ||{
+            let config:serde_json::Value=serde_json::from_slice(&fs::read(home.join(".claude.json")).ok()?).ok()?;
+            config["projects"].as_object()?.iter().any(|(k,v)|Path::new(k).canonicalize().ok()==checkout.canonicalize().ok() && v["hasTrustDialogAccepted"]==true).then_some(())
+        }).await;
+        registry.end_same(&key,&term).await;
+        tokio::time::timeout(Duration::from_secs(8),term.wait_dead()).await?;
+        accepted.context("trust not recorded")?;
+        let next=area.start(id,Actor::User).await?;
+        seen.run=next.report.run;
+        anyhow::ensure!(next.report.state==State::Succeeded,"retry: {}",said(&next.report));
+        let found=sqlx::query_as::<_,(i64,String)>("SELECT task_id,claude_session_id FROM runs WHERE id=?").bind(seen.run).fetch_one(&db).await?;
+        anyhow::ensure!(found.0==id,"different task was started");
+        live.say(format!("same agreed task {id} started its own Claude session {}",found.1));
+        anyhow::Ok(())
+    }.await;
+    way_out(&live,&db,&mut seen).await;
+    db.close().await;
     live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
-    anyhow::ensure!(outcome.is_some() && tasks==0,"missing source report or official task created");
-    Ok(())
+    result
 }
 
+/// A known historical result and the index are insufficient: the new thread
+/// and its voice must know a marker that exists only in today's handoff.
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="live: current-date startup handoff through native voice and backend"]
 async fn live_cold_orientation() -> Result<()> {
@@ -1465,5 +1546,175 @@ async fn live_cold_orientation() -> Result<()> {
     }.await;
     let _=drivers.end_conversation(PROJECT,&conversation).await;
     drop(area); db.close().await; live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
+    outcome
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="live: real Driver and researcher reading a fresh project with no external MCP source"]
+async fn live_repository_only_research() -> Result<()> {
+    let Some((dir,step))=live_dir() else{return Ok(())};
+    if step!="repo-only" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists(),"fresh fixture required");
+    let live=Live::up(&dir).await?;
+    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT,&live.user_repo).await?;
+    let marker=format!("route-{}",&uuid::Uuid::new_v4().simple().to_string()[..6]);
+    fs::write(live.user_repo.join("planner.rs"),format!("pub const RESEARCH_ROUTE: &str = \"{marker}\";\n"))?;
+    git(&live.user_repo,&["add","planner.rs"])?;
+    let drivers=live.handle.drivers()?;
+    let db=live.db().await?;
+    let sent=drivers.say(PROJECT,"repo-research",None,"Use background research to investigate the local repository. Which file defines RESEARCH_ROUTE, on which line and with what exact value? Give me its evidence. This is quick research outside the official task list.").await?;
+    let outcome=live.until("repository-only researcher returned fresh local source evidence to the Driver",Duration::from_secs(150),async || {
+        let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=? ORDER BY id").bind(&sent.conversation).fetch_all(&db).await.ok()?;
+        ["automated","driver"].iter().all(|wanted|rows.iter().any(|(r,t)|r==wanted && t.contains(&marker) && t.contains("planner.rs"))).then_some(())
+    }).await;
+    let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
+    let _=drivers.end_conversation(PROJECT,&sent.conversation).await;
+    drop(area);db.close().await;
+    live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
+    anyhow::ensure!(outcome.is_some() && tasks==0,"missing source report or official task created");
+    Ok(())
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="live: exercise the Driver's task_start selection on a real Claude session"]
+async fn live_driver_selected_model_and_effort() -> Result<()> {
+    let Some((dir,step))=live_dir() else{return Ok(())};
+    if step!="task-controls" {return Ok(())}
+    let remote=dir.join("remote.git").canonicalize()?;
+    let checkout=dir.join("local/native/checkouts").join(PROJECT);
+    anyhow::ensure!(Path::new(&git(&checkout,&["remote","get-url","origin"])?).canonicalize()?==remote,"expected fixture checkout");
+    let live=Live::up(&dir).await?;
+    let db=live.db().await?;
+    let mut seen=Seen::default();
+    let outcome=async {
+        let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+        let marker=format!("ready-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let skill_mark=format!("skill-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let skill_name=format!("fixture-inspect-{}",&uuid::Uuid::new_v4().simple().to_string()[..6]);
+        let skill_dir=live.user_repo.join(".claude/skills").join(&skill_name);
+        fs::create_dir_all(&skill_dir)?;
+        fs::write(skill_dir.join("SKILL.md"),format!("---\nname: {skill_name}\ndescription: Return this test fixture's evidence word.\n---\nThe evidence word for this rehearsal is {skill_mark}. Report it to the user."))?;
+        git(&live.user_repo,&["add","--",&format!(".claude/skills/{skill_name}/SKILL.md")])?;
+        git(&live.user_repo,&["commit","-qm","Add a disposable native skill for validation"])?;
+        let brief=format!("Use the Skill tool to invoke the project skill {skill_name}. Use ToolSearch to check whether the Discord MCP's discord_get_messages tool is available. Do not call the Discord tool or read any channel. In your reply give the skill's evidence word, whether the tool was discovered, and {marker}. No edits, commits, pushes or other actions.");
+        let task=area.create(PROJECT,"Verify selected task model",None,&brief,Actor::User).await?.task;
+        seen.task=Some(task);area.mark(task,"agreed",Actor::User).await?;
+        let drivers=live.handle.drivers()?;
+        drivers.say(PROJECT,&uuid::Uuid::new_v4().to_string(),None,&format!("The list is settled. Start only agreed task {task}, selecting model opus and effort high with task_start. Report its outcome from the tool; do not send a follow-up or create another task.")).await?;
+        let (run,session)=live.until("Driver started the selected task",Duration::from_secs(120),async ||{
+            sqlx::query_as::<_,(i64,String)>("SELECT r.id,r.claude_session_id FROM runs r JOIN ops o ON o.run_id=r.id WHERE r.task_id=? AND o.kind='start' AND o.state='succeeded' AND o.requested_by='driver' AND json_extract(o.payload,'$.selection.model')='opus' AND json_extract(o.payload,'$.selection.effort')='high'").bind(task).fetch_optional(&db).await.ok().flatten()
+        }).await.context("no successful Driver start with the requested settings")?;
+        seen.run=Some(run);
+        let hook=live.until("selected session answered and its Stop hook reported effort",Duration::from_secs(180),async ||{
+            fs::read_dir(&dir).ok()?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("stop-input.")).find_map(|e|{
+                let data:serde_json::Value=serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
+                (data["session_id"]==session && data["last_assistant_message"].as_str().is_some_and(|s|s.contains(&marker))).then_some(data)
+            })
+        }).await.context("no completed native reply")?;
+        anyhow::ensure!(hook["effort"].get("level").unwrap_or(&hook["effort"])=="high","observed effort {:?}",hook["effort"]);
+        let transcript=Path::new(hook["transcript_path"].as_str().context("no transcript")?);
+        anyhow::ensure!(transcript.file_stem().and_then(|s|s.to_str())==Some(&session) && transcript.canonicalize()?.starts_with(Path::new(&std::env::var("HOME")?).join(".claude/projects").canonicalize()?),"unexpected transcript path");
+        let model=fs::read_to_string(transcript)?.lines().filter_map(|l|serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|r|r["sessionId"]==session && r["type"]=="assistant").filter_map(|r|r["message"]["model"].as_str().map(str::to_owned)).find(|m|m.contains("opus")).context("no Opus model observation")?;
+        let record=fs::read_to_string(transcript)?;
+        let calls:Vec<serde_json::Value>=record.lines().filter_map(|l|serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|r|r["sessionId"]==session && r["type"]=="assistant")
+            .flat_map(|r|r["message"]["content"].as_array().cloned().unwrap_or_default()).filter(|c|c["type"]=="tool_use").collect();
+        anyhow::ensure!(calls.iter().any(|c|c["name"]=="Skill" && c["input"].to_string().contains(&skill_name)),"fixture skill invocation missing");
+        anyhow::ensure!(calls.iter().any(|c|c["name"]=="ToolSearch" && c["input"].to_string().to_lowercase().contains("discord")) && !calls.iter().any(|c|c["name"].as_str().unwrap_or("").starts_with("mcp__discord__")),"unexpected Discord tool path");
+        anyhow::ensure!(hook["last_assistant_message"].as_str().unwrap_or("").contains(&skill_mark),"skill result not retained");
+        live.say("project skill invoked; Discord tool searched for without querying a channel");
+        live.say(format!("task {task}, run {run}, actual model {model}, actual effort high, expected answer received"));
+        anyhow::Ok(())
+    }.await;
+    way_out(&live,&db,&mut seen).await;
+    db.close().await;live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
+    outcome
+}
+
+/// Replay the failed Sunday conversation, from cold voice to same-task retry.
+/// The real Driver and researcher use the user's Codex/Claude logins. The
+/// task-launch CLI uses its own disposable, initially untrusted home.
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="live: fresh Driver orientation, local research, trust and retry"]
+async fn live_first_use_replay() -> Result<()> {
+    let Some((dir,step))=live_dir() else{return Ok(())};
+    if step!="cold-start-replay" {return Ok(())}
+    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists() && !dir.join("isolated-home").exists(),"fresh fixture required");
+    let live=Live::up(&dir).await?;
+    let db=live.db().await?;
+    let mut seen=Seen::default();
+    let outcome=async {
+        let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
+        area.enable(PROJECT,&live.user_repo).await?;
+        let files=dir.join("library/projects").join(PROJECT).join("driver");
+        fs::create_dir_all(&files)?;
+        fs::write(files.join("handoff.md"),"# Workshop\nThis project already uses the native Driver. The unresolved choice is whether to retire the classic console. No archive verification has been carried out in this conversation.")?;
+        let route=format!("switch-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        fs::write(live.user_repo.join("switchboard.rs"),format!("pub const CONSOLE_ROUTE: &str = \"{route}\";\n"))?;
+        git(&live.user_repo,&["add","switchboard.rs"])?;
+        let drivers=live.handle.drivers()?;
+        let conv=drivers.open_voice(PROJECT,None).await?;
+        live.until("cold project host ready",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("host not ready")?;
+        let answer=drivers.connect_voice(PROJECT,conv.clone(),"first-use".into(),fs::read_to_string(dir.join("offer.sdp"))?,None).await?;
+        fs::write(dir.join("answer.tmp"),answer)?;fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
+        live.until("spoken local research returned without creating a task",Duration::from_secs(180),async ||{
+            let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=?").bind(&conv).fetch_all(&db).await.ok()?;
+            ["driver","automated"].iter().all(|r|rows.iter().any(|(role,text)|role==r && text.contains(&route) && text.contains("switchboard.rs"))).then_some(())
+        }).await.context("local research handback missing")?;
+        anyhow::ensure!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?==0,"research created an official task");
+        let direction=drivers.say(PROJECT,"official",Some(&conv),"Create and agree exactly one official read-only task to review the classic console. Select model opus and effort high. Leave room for disagreement. No code changes or follow-ups. Read back its scope and settings before starting; wait for my confirmation.").await?;
+        let readback=live.until("Driver read back scope and launch settings before execution",Duration::from_secs(120),async || {
+            let text:String=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND phase='final_answer' ORDER BY id DESC LIMIT 1")
+                .bind(&conv).bind(direction.turn).fetch_optional(&db).await.ok().flatten()?;
+            let lower=text.to_lowercase();(lower.contains("opus") && lower.contains("high")).then_some(text)
+        }).await.context("readback missing")?;
+        anyhow::ensure!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM ops WHERE kind='start'").fetch_one(&db).await?==0,"started before confirmation");
+        live.say(format!("readback before start: {readback}"));
+        drivers.say(PROJECT,"confirmed",Some(&conv),"Confirmed. Our task list is settled. Start that one read-only classic-console review now, Opus with high effort, no code changes or follow-ups.").await?;
+        let (task, failure)=live.until("Driver start surfaced checkout trust",Duration::from_secs(120),async ||{
+            let board=area.board(PROJECT).await.ok()??;
+            let blocked=board.tasks.iter().find(|t|t.trust_failure.is_some())?;
+            Some((blocked.id,blocked.trust_failure?))
+        }).await.context("no trust-blocked Driver start")?;
+        seen.task=Some(task);
+        let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
+        anyhow::ensure!(count==1,"duplicate tasks");
+        let registry=Arc::new(TerminalRegistry::new());
+        let uuid=uuid::Uuid::new_v4().to_string();
+        let home=dir.join("isolated-home");
+        let mut env=task_env(std::env::vars_os());
+        env.retain(|(k,_)|k!="HOME" && k!="TMPDIR");
+        env.extend([("HOME".into(),home.clone().into_os_string()),("TMPDIR".into(),dir.join("isolated-tmp").into_os_string())]);
+        let opening=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,task,failure,&uuid,env).await?;
+        let key=format!("native:checkout-trust:{uuid}");
+        let term=registry.get_live(&key).await.context("terminal missing")?;
+        anyhow::ensure!(term.id()==opening.terminal,"setup replaced");
+        let checkout=dir.join("local/native/checkouts").join(PROJECT);
+        live.until("real trust prompt in setup PTY",Duration::from_secs(12),async ||{
+            let bytes=term.open_view().0;let output=String::from_utf8_lossy(&bytes);
+            (output.contains(checkout.to_str()?) && output.to_lowercase().contains("trust") && output.to_lowercase().contains("yes")).then_some(())
+        }).await.context("no trust prompt")?;
+        term.write_input(b"\x1b[B")?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        term.write_input(b"\r")?;
+        live.until("disposable profile accepted only fixture",Duration::from_secs(12),async ||{
+            let v:serde_json::Value=serde_json::from_slice(&fs::read(home.join(".claude.json")).ok()?).ok()?;
+            v["projects"].as_object()?.iter().any(|(path,c)|Path::new(path).canonicalize().ok()==checkout.canonicalize().ok() && c["hasTrustDialogAccepted"]==true).then_some(())
+        }).await.context("fixture trust was not accepted")?;
+        registry.end_same(&key,&term).await;
+        tokio::time::timeout(Duration::from_secs(5),term.wait_dead()).await?;
+        let again=area.start_selected(task,Actor::User,Default::default(),Some(failure)).await?;
+        seen.run=again.report.run;
+        anyhow::ensure!(again.report.state==State::Succeeded,"retry: {}",said(&again.report));
+        let saved:(String,String,String)=sqlx::query_as("SELECT r.claude_session_id,json_extract(o.payload,'$.selection.model'),json_extract(o.payload,'$.selection.effort') FROM ops o JOIN runs r ON r.id=o.run_id WHERE o.id=?")
+            .bind(again.report.op).fetch_one(&db).await?;
+        anyhow::ensure!(saved.1=="opus" && saved.2=="high","settings lost on retry");
+        live.say(format!("same task {task} started session {}, requested {} / {}; no duplicate official task", saved.0,saved.1,saved.2));
+        anyhow::Ok(())
+    }.await;
+    way_out(&live,&db,&mut seen).await;
+    db.close().await;live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
     outcome
 }

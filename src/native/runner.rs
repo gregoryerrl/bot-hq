@@ -589,6 +589,7 @@ pub struct Runner {
     follow_ups: FollowUps,
     places: Places,
     waits: Waits,
+    setups: std::sync::Mutex<HashMap<String,(Arc<crate::core::terminal::SessionTerminal>,Instant)>>,
     tasks: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     projects: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// See [`Self::set_detach`].
@@ -611,6 +612,7 @@ impl Runner {
             waits: Waits::default(),
             tasks: Default::default(),
             projects: Default::default(),
+            setups: Default::default(),
             detach: Default::default(),
             #[cfg(test)]
             after_the_journal: Default::default(),
@@ -765,9 +767,46 @@ impl Runner {
 
     /// Wait to be the one start or wake in `project`, from the look at what
     /// else runs there to the session's showing in the list.
-    async fn one_activation_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn one_activation_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self.projects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(project.to_string()).or_default().clone();
         lock.lock_owned().await
+    }
+
+    pub(crate) fn setup_live(&self, project:&str) -> bool {
+        let mut setups=self.setups.lock().unwrap_or_else(|p|p.into_inner());
+        setups.retain(|_,(term,_)|!term.is_dead());
+        setups.contains_key(project)
+    }
+
+    pub(crate) fn remember_setup(&self, project:&str, term:Arc<crate::core::terminal::SessionTerminal>) {
+        self.setups.lock().unwrap_or_else(|p|p.into_inner()).insert(project.into(),(term,Instant::now()));
+    }
+
+    pub(crate) fn setup_ping(&self, project:&str, terminal:u64) -> bool {
+        let mut setups=self.setups.lock().unwrap_or_else(|p|p.into_inner());
+        let Some((term,last))=setups.get_mut(project) else {return false};
+        if term.id()!=terminal || term.is_dead(){return false}
+        *last=Instant::now();
+        true
+    }
+
+    pub(crate) fn forget_setup(&self, project:&str, terminal:u64) {
+        let mut setups=self.setups.lock().unwrap_or_else(|p|p.into_inner());
+        if setups.get(project).is_some_and(|(t,_)|t.id()==terminal && t.is_dead()) {
+            setups.remove(project);
+        }
+    }
+
+    pub(crate) fn expire_setup(&self, project:&str, terminal:u64) {
+        if let Some((term,last))=self.setups.lock().unwrap_or_else(|p|p.into_inner()).get(project) {
+            if term.id()==terminal && last.elapsed() >= Duration::from_secs(30) && !term.is_dead(){term.kill();}
+        }
+    }
+
+    pub(crate) fn close_setups(&self) {
+        for (term,_) in self.setups.lock().unwrap_or_else(|p|p.into_inner()).values() {
+            if !term.is_dead(){term.kill();}
+        }
     }
 
     /// Claude Code's list of sessions, or `None` when it cannot be read.
@@ -1004,19 +1043,44 @@ impl Runner {
 
     /// Start a session for the task, with `prompt` as its brief.
     pub async fn start(&self, task_id: i64, prompt: &str, by: Actor) -> Result<Report> {
+        self.start_selected(task_id,prompt,by,Default::default(),None).await
+    }
+
+    pub async fn start_selected(&self, task_id:i64, prompt:&str, by:Actor, mut selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>)->Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         let task = self.task(task_id).await?;
-        let op = self.begin(task_id, None, "start", by.word(), json!({})).await?;
-        if let Some(problem) = &task.problem {
-            return self.finish(op, None, State::Failed, "task_problem", problem.clone()).await;
+        if selection == Default::default() || expected_failure.is_some() {
+            let previous:Option<(i64,String,Option<String>,Option<String>)>=sqlx::query_as("SELECT id,state,outcome,payload FROM ops WHERE task_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
+                .bind(task_id).fetch_optional(self.db.pool()).await?;
+            let blocked = previous.filter(|(_,state,outcome,_)| state=="failed" && outcome.as_deref().is_some_and(|reason|reason.starts_with("needs_trust:")));
+            if expected_failure.is_some() && blocked.as_ref().map(|row|row.0)!=expected_failure {
+                return Ok(Report {op:None,run:None,state:State::Failed,code:"start_changed",text:"This task has had another start attempt. Refresh its status before retrying.".into()});
+            }
+            if selection == Default::default() {
+                if let Some((_,_,_,Some(payload)))=blocked {
+                    if let Some(saved)=serde_json::from_str::<serde_json::Value>(&payload)?.get("selection") {
+                        selection=serde_json::from_value(saved.clone())?;
+                    }
+                }
+            }
         }
-        if !matches!(task.status.as_str(), "agreed" | "running") {
-            let text = format!("task {} is `{}`; a task is started once it is agreed", task.number, task.status);
-            return self.finish(op, None, State::Failed, "not_agreed", text).await;
+        selection.validate().map_err(anyhow::Error::msg)?;
+        let refusal = if let Some(problem) = &task.problem {
+            Some(("task_problem", problem.clone()))
+        } else if !matches!(task.status.as_str(), "agreed" | "running") {
+            Some(("not_agreed", format!("task {} is `{}`; a task is started once it is agreed", task.number, task.status)))
+        } else if prompt.trim().is_empty() {
+            Some(("no_brief", "a session cannot be started with nothing to do".into()))
+        } else { None };
+        if let Some((code, text)) = refusal {
+            let op = self.begin(task_id, None, "start", by.word(), json!({"selection":selection})).await?;
+            return self.finish(op, None, State::Failed, code, text).await;
         }
-        if prompt.trim().is_empty() {
-            return self.finish(op, None, State::Failed, "no_brief", "a session cannot be started with nothing to do").await;
+        let _activating = self.one_activation_in(&task.project).await;
+        if self.setup_live(&task.project) {
+            return Ok(Report::nothing("checkout_setup_open","Checkout setup is open in this project. Finish or close setup before starting a task."));
         }
+        let op = self.begin(task_id, None, "start", by.word(), json!({"selection":selection})).await?;
         if let Some(run) = self.live_run(task_id).await? {
             let text = format!("task {} already has a run that has not ended ({})", task.number, run.name);
             return self.finish(op, Some(run.id), State::Failed, "already_started", text).await;
@@ -1026,7 +1090,7 @@ impl Runner {
         };
 
         // From the look at the checkout to the new session's listing, one activation in the project at a time.
-        let _activating = self.one_activation_in(&task.project).await;
+
         let Some(listed) = self.listed().await else {
             let text = "Claude Code's list of sessions cannot be read, so what else runs in the project is not known";
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
@@ -1074,7 +1138,7 @@ impl Runner {
             .execute(&mut *reserving)
             .await?
             .last_insert_rowid();
-        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name}).to_string()).bind(op).execute(&mut *reserving).await?;
+        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name,"selection":selection}).to_string()).bind(op).execute(&mut *reserving).await?;
         reserving.commit().await?;
         // The session is started in a worktree of the run's own, which Claude
         // Code makes under the run's name. Whatever is at that place already
@@ -1083,7 +1147,7 @@ impl Runner {
             self.end_run(run).await?;
             return self.finish(op, Some(run), State::Failed, "worktree_in_the_way", what).await;
         }
-        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, local_main) {
+        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, local_main, selection.effort.as_deref()) {
             Ok(settings) => settings,
             Err(failed) => {
                 self.end_run(run).await?;
@@ -1099,7 +1163,7 @@ impl Runner {
             local_brief = format!("{prompt}\n\nLocal-only task base: committed local main at {}. Keep all commits local. Do not push, publish a branch or open a pull request. This overrides any publication instruction above.", base.head);
             &local_brief
         } else { prompt };
-        let reply = self.claude.launch(&checkout.path, &name, &settings, prompt).await;
+        let reply = self.claude.launch_selected(&checkout.path, &name, &settings, prompt,&selection).await;
         let mut report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
         if report.state == State::Succeeded {
             match tokio::time::timeout(self.waits.placed, self.until_placed(run, &project.checkout_path, &name)).await {
@@ -1146,7 +1210,7 @@ impl Runner {
         let read = reply.map(read_reply);
         if let Some(Reply::NotTrusted { dir }) = &read {
             self.end_run(run).await?;
-            let text = format!("Claude Code does not trust {dir} yet. Run `claude` there once, then start the task again.");
+            let text = format!("Claude Code needs your approval for {dir}. Choose Trust checkout on this task in the project planner, answer the prompt there, then choose Retry task.");
             return self.finish(op, Some(run), State::Failed, "needs_trust", text).await;
         }
         let never_ran = matches!(reply.map(|reply| &reply.ran), Some(Ran::NotStarted));
@@ -1629,6 +1693,9 @@ impl Runner {
     /// changed. If it cannot be written as it should be now, the session is
     /// not set going with the old one.
     async fn not_set_going(&self, task: &Task, run: &Run, session: &str, project: &Project, listed: &Registry) -> Result<Option<NotNow>> {
+        if self.setup_live(&task.project) {
+            return Ok(Some(NotNow {code:"checkout_setup_open",text:"Checkout setup is open in this project.".into()}));
+        }
         let others = self.others_in(&task.project, project, listed, Some(run.id)).await?;
         let limit = self.limit_of(&task.project).await?;
         if others.running >= limit {
@@ -1649,7 +1716,9 @@ impl Runner {
             LocalSettings::Some(local) => Some(local),
             LocalSettings::Broken(why) => return Ok(Some(NotNow { code: "local_settings_broken", text: format!("{why}.") })),
         };
-        if let Err(failed) = launch::write_settings(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket) {
+        let effort: Option<String> = sqlx::query_scalar("SELECT CASE WHEN json_valid(payload) THEN json_extract(payload,'$.selection.effort') END FROM ops WHERE run_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
+            .bind(run.id).fetch_optional(self.db.pool()).await?.flatten();
+        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, false, effort.as_deref()) {
             return Ok(Some(NotNow { code: "settings_failed", text: format!("the run's settings file could not be written: {failed:#}.") }));
         }
         Ok(None)
@@ -3381,6 +3450,24 @@ mod tests {
         w.fake.unreadable.store(true, Ordering::SeqCst);
         assert!(w.runner.reconcile().await.unwrap().iter().all(|report| report.state == State::Unknown));
         assert_eq!(w.ops().await, ["start user unknown outcome_unknown"]);
+    }
+
+    #[tokio::test]
+    async fn trust_retry_checks_the_start_it_was_shown_and_keeps_the_selected_settings() {
+        let w=World::new().await;
+        let op=sqlx::query("INSERT INTO ops(task_id,kind,requested_by,state,outcome,payload) VALUES (?,'start','driver','failed','needs_trust: checkout',?)")
+            .bind(w.task).bind(json!({"selection":{"model":"opus","effort":"low"}}).to_string()).execute(w.db.pool()).await.unwrap().last_insert_rowid();
+        let stale=w.runner.start_selected(w.task,"brief",Actor::User,Default::default(),Some(op+1)).await.unwrap();
+        assert_eq!(stale.code,"start_changed");
+        assert!(w.fake.commands().is_empty());
+        // The stand-in has no selected launcher. The real CLI test verifies
+        // that wire; here the saved request must survive the trust retry.
+        let retried=w.runner.start_selected(w.task,"brief",Actor::User,Default::default(),Some(op)).await.unwrap();
+        assert_eq!(retried.code,"not_started");
+        let recorded:String=sqlx::query_scalar("SELECT payload FROM ops WHERE id=?").bind(retried.op).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&recorded).unwrap()["selection"],json!({"model":"opus","effort":"low"}));
+        let again=w.runner.start_selected(w.task,"brief",Actor::User,Default::default(),Some(op)).await.unwrap();
+        assert_eq!(again.code,"start_changed");
     }
 
     #[tokio::test]

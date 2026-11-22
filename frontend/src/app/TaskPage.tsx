@@ -1,3 +1,4 @@
+import { CheckoutTrust } from "../components/CheckoutTrust";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -425,7 +426,8 @@ function TaskPageOf() {
 
           <section className="mb-6" aria-label="The task's status">
             <div className="flex flex-wrap items-center gap-2">
-              {actions.includes("start") && (
+              {row.trust_failure && actions.includes("start") && <CheckoutTrust key={row.trust_failure} project={itsProject} task={task} failure={row.trust_failure} busy={busy} retry={()=>void run("Start", () => invoke<TaskStartedView>("native_task_start", { task, failure:row.trust_failure }), describeStarted)} />}
+              {!row.trust_failure && actions.includes("start") && (
                 <Button
                   size="sm"
                   variant="primary"

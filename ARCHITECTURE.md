@@ -3208,10 +3208,31 @@ folder; its runs are in the Context Library's notes, not here.
     The voice and its tool-bearing Driver are instructed to read back an
     ambiguous or consequential execution request and await a new confirmation.
     This conversational check complements the user's native harness permissions.
+  - **First use.** A newly opened Driver reads `driver/handoff.md` through the
+    guarded library reader, falling back to `driver/classic-session-handoff.md`
+    when the first file is absent. Source, read time and coverage accompany
+    the redacted body. The same opening record goes to the backend thread
+    and the realtime voice. An index description or an earlier turn is
+    not evidence that its source was freshly read.
+  - **Checkout approval.** The latest start refusal for trust is visible
+    beside the agreed task in the planner and on its page. Trust checkout
+    opens Claude's actual interactive prompt with the registered checkout
+    as its working directory. Only the user answers it. The runner reserves
+    the project checkout while setup is open. Close and navigation release
+    the terminal; a lost renderer's setup lease expires. Retry compares
+    the failed operation ID before starting the existing task.
+  - **Task launch controls.** Optional model and effort parameters become
+    individual CLI arguments and are recorded as requested settings. A run
+    with selected effort also pins it in its own settings environment,
+    including on wake. Omitted settings follow the native defaults except
+    when a retry inherits a blocked start's explicit choices.
   - **Quick research** uses `research_start`. The keeper accepts one
     researcher at a time and returns its lookup ID immediately. A separate
     native Claude print process gets a strict temporary MCP configuration,
-    no built-in tools and a five-minute bound. The project boundary file
+    no built-in tools and a five-minute bound. Local code research uses
+    a bounded snapshot of tracked working-tree text, with pinned reads,
+    credential and visibility exclusions, and redaction before clipping.
+    It requires no configured external MCP source. The project boundary file
     supplies the allowed source tools and fixed arguments; the adapter
     resolves the actual server from the user's own Claude configuration.
     Discord message reads require a fixed channel and a bounded result.

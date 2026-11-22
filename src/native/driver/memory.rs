@@ -405,6 +405,9 @@ fn tasks_entry(from: &Gathered) -> String {
             row.insert("task".into(), json!(task.id));
             row.insert("number".into(), json!(task.number));
             row.insert("status".into(), json!(kept(&task.status, 40)));
+            if task.trust_failure.is_some() && task.run.is_none() {
+                row.insert("start_blocker".into(),json!("needs checkout trust; user can choose Trust checkout then Retry task in the planner"));
+            }
             if let Some(by) = &task.status_by {
                 row.insert("by".into(), json!(kept(by, 40)));
             }
@@ -818,6 +821,7 @@ mod tests {
 
     fn task(id: i64, status: &str, title: &str) -> TaskView {
         TaskView {
+            trust_failure: None,
             id,
             number: id,
             title: title.to_string(),

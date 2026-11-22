@@ -1,3 +1,4 @@
+import { CheckoutTrust } from "../components/CheckoutTrust";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -99,7 +100,7 @@ function ProjectPlannerOf() {
   const act = (task: TaskView, what: RowAction) => {
     switch (what) {
       case "start":
-        return void action.run("Start", () => invoke<TaskStartedView>("native_task_start", { task: task.id }), describeStarted);
+        return void action.run("Start", () => invoke<TaskStartedView>("native_task_start", task.trust_failure ? {task:task.id,failure:task.trust_failure} : { task: task.id }), describeStarted);
       case "open":
         // The click is carried to the task's page, which opens the terminal for it: of the
         // run this row showed, and of no other the task may have by then.
@@ -339,6 +340,7 @@ function TaskRow({
         )}
       </div>
 
+      {task.trust_failure && actions.includes("start") && <CheckoutTrust key={task.trust_failure} project={project} task={task.id} failure={task.trust_failure} busy={busy} retry={()=>onAct("start")} />}
       {task.problem && <p className="mt-1 break-words font-code-sm text-code-sm text-error">{task.problem}</p>}
 
       {run && (run.last_line || run.last_seen_at) && (
@@ -368,7 +370,7 @@ function TaskRow({
               Agree
             </Button>
           )}
-          {actions.map((what) => (
+          {actions.filter(what => !(what === "start" && task.trust_failure)).map((what) => (
             <Button
               key={what}
               size="sm"

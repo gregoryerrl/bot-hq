@@ -73,6 +73,9 @@ pub struct TaskView {
     pub unsettled: Vec<UnsettledView>,
     /// Its run that is not over, when it has one.
     pub run: Option<RunView>,
+    // Latest start operation if it ended at the checkout trust prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_failure: Option<i64>,
 }
 
 /// A run of a task: its session, as bot-hq last saw it.
@@ -206,6 +209,8 @@ const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote
    FROM projects_native p";
 
 const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.status, t.status_by, t.status_at, t.hold, t.problem,
+        (SELECT CASE WHEN o.state='failed' AND o.outcome GLOB 'needs_trust:*' THEN o.id END
+         FROM ops o WHERE o.task_id=t.id AND o.kind='start' ORDER BY o.id DESC LIMIT 1) AS trust_failure,
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
    FROM tasks t";
 
@@ -259,6 +264,7 @@ fn project_of(row: &SqliteRow) -> Result<NativeProjectView> {
 
 fn task_of(row: &SqliteRow) -> Result<TaskView> {
     Ok(TaskView {
+        trust_failure: row.try_get("trust_failure")?,
         id: row.try_get("id")?,
         number: row.try_get("number")?,
         title: row.try_get("title")?,
@@ -461,6 +467,17 @@ mod tests {
             sqlx::query(sql).execute(db.pool()).await.unwrap_or_else(|failed| panic!("{sql}: {failed}"));
         }
         db
+    }
+
+    #[tokio::test]
+    async fn the_planner_retains_a_driver_start_trust_failure_until_a_later_attempt() {
+        let db = world().await;
+        sqlx::query("UPDATE ops SET state='failed', outcome='needs_trust: not trusted' WHERE id=4").execute(db.pool()).await.unwrap();
+        let task = board(&db,"other").await.unwrap().unwrap().tasks.remove(0);
+        assert_eq!(task.trust_failure,Some(4));
+        assert!(task.run.is_none());
+        sqlx::query("INSERT INTO ops (task_id,kind,requested_by,state,outcome) VALUES (4,'start','user','succeeded','started: verified')").execute(db.pool()).await.unwrap();
+        assert!(board(&db,"other").await.unwrap().unwrap().tasks[0].trust_failure.is_none());
     }
 
     #[tokio::test]

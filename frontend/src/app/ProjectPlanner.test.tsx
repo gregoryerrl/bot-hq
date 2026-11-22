@@ -190,6 +190,14 @@ describe("ProjectPlanner", () => {
     expect(asked("native_tasks")).toEqual([{ project: "pilot" }]);
   });
 
+  it("surfaces checkout setup for both blocked tasks without treating either as running", async () => {
+    answers({native_health:ready,native_tasks:board([task({id:7,number:1,trust_failure:71}),task({id:8,number:2,trust_failure:72})])});
+    renderPlanner();
+    expect(await screen.findAllByRole("button",{name:"Trust checkout"})).toHaveLength(2);
+    expect(screen.queryByRole("button",{name:"Start"})).toBeNull();
+    expect(asked("native_task_start")).toEqual([]);
+  });
+
   it("offers each task what can be asked of it now", async () => {
     answers({
       native_health: ready,

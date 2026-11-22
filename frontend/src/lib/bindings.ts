@@ -819,9 +819,9 @@ async nativeTaskSetStatus(task: number, status: string) : Promise<Result<MarkedV
 /**
  * Start the task's session, from its file as it is now.
  */
-async nativeTaskStart(task: number) : Promise<Result<TaskStartedView, AppError>> {
+async nativeTaskStart(task: number, failure: number | null) : Promise<Result<TaskStartedView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("native_task_start", { task }) };
+    return { status: "ok", data: await TAURI_INVOKE("native_task_start", { task, failure }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -926,6 +926,34 @@ async nativeFollowUpSendAgain(tag: string) : Promise<Result<SentAgainView, AppEr
 async nativeFollowUpCancel(tag: string) : Promise<Result<boolean, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("native_follow_up_cancel", { tag }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Open Claude's own interactive workspace trust prompt. The checkout and
+ * executable come from the host, and only the user types in this terminal.
+ */
+async nativeCheckoutTrustOpen(project: string, task: number, failure: number, attempt: string) : Promise<Result<TerminalOpenView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_checkout_trust_open", { project, task, failure, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async nativeCheckoutTrustClose(attempt: string, terminal: number) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_checkout_trust_close", { attempt, terminal }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async nativeCheckoutTrustPing(project: string, terminal: number) : Promise<Result<boolean, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_checkout_trust_ping", { project, terminal }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -4341,7 +4369,7 @@ unsettled: UnsettledView[];
 /**
  * Its run that is not over, when it has one.
  */
-run: RunView | null }
+run: RunView | null; trust_failure?: number | null }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**

@@ -110,6 +110,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_task_release,
         native::native_follow_up_send_again,
         native::native_follow_up_cancel,
+        native::native_checkout_trust_open,
+        native::native_checkout_trust_close,
+        native::native_checkout_trust_ping,
         native::native_task_view_open,
         native::native_task_view_close,
         // A project's Driver: a message for it, what was said, where it

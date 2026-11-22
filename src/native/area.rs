@@ -217,7 +217,7 @@ pub struct Changed {
 pub struct Native {
     db: NativeDb,
     follow_ups: FollowUps,
-    runner: Arc<Runner>,
+    pub(crate) runner: Arc<Runner>,
     tasks: Tasks,
     views: Arc<Views>,
     watcher: Arc<Watcher>,
@@ -609,14 +609,18 @@ impl Native {
     /// that was made is noted in the task's log. The task's status is the
     /// runner's to write, and is not written here.
     pub async fn start(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
-        let started = self.start_in_order(task, by).await;
+        self.start_selected(task,by,Default::default(),None).await
+    }
+
+    pub async fn start_selected(&self,task:i64,by:Actor,selection:crate::native::claude_cli::TaskSelection,expected_failure:Option<i64>)->anyhow::Result<Started> {
+        let started = self.start_in_order(task, by,selection,expected_failure).await;
         // Said last, after everything a start writes, and whatever became of it: its look at the
         // task's file may have written a problem down even when nothing was started.
         self.changed_task(task).await;
         started
     }
 
-    async fn start_in_order(&self, task: i64, by: Actor) -> anyhow::Result<Started> {
+    async fn start_in_order(&self, task: i64, by: Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>) -> anyhow::Result<Started> {
         let left_over = self.runner.end_last_view(task).await?;
         // Read after that wait, so that the session is started with the file as it is now.
         let brief = match self.tasks.brief_at_launch(task).await? {
@@ -626,7 +630,7 @@ impl Native {
                 return Ok(Started { report, logged: None, left_over });
             }
         };
-        let report = self.runner.start(task, &brief, by).await?;
+        let report = self.runner.start_selected(task, &brief, by,selection,expected_failure).await?;
         // Only a start that was made is noted. One whose outcome is not known is not: the
         // task's status says what is known of it.
         let logged = match report.code {
@@ -748,6 +752,7 @@ impl Native {
 impl Ends for Native {
     fn end(&self, deadline: Instant) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async move {
+            self.runner.close_setups();
             let left = || deadline.saturating_duration_since(Instant::now());
             // The Drivers first: their keepers and their hosts write to the database, and a
             // Driver's tools set everything else to work. Until every keeper has been seen

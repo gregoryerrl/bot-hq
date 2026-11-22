@@ -155,7 +155,7 @@ pub trait Area: Send + Sync + 'static {
     fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>>;
     fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: Revision<'a>) -> BoxFuture<'a, Result<Revised>>;
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>>;
-    fn start(&self, task: i64) -> BoxFuture<'_, Result<Started>>;
+    fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>>;
     /// A message for the run the Driver was shown: never "whichever run
     /// the task has".
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>>;
@@ -196,8 +196,8 @@ impl Area for Handle<Native> {
         Box::pin(async move { self.admit()?.mark(task, status, Actor::Driver).await })
     }
 
-    fn start(&self, task: i64) -> BoxFuture<'_, Result<Started>> {
-        Box::pin(async move { self.admit()?.start(task, Actor::Driver).await })
+    fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
+        Box::pin(async move { self.admit()?.start_selected(task, Actor::Driver, selection,None).await })
     }
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
@@ -244,8 +244,8 @@ impl Area for std::sync::Weak<Handle<Native>> {
         Box::pin(async move { owner_of(self)?.mark(task, status).await })
     }
 
-    fn start(&self, task: i64) -> BoxFuture<'_, Result<Started>> {
-        Box::pin(async move { owner_of(self)?.start(task).await })
+    fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
+        Box::pin(async move { owner_of(self)?.start(task,selection).await })
     }
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
@@ -730,6 +730,9 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     put(&mut row, "status_at", task.status_at.clone().map(Value::String));
     if task.hold {
         row.insert("hold".into(), json!(true));
+    }
+    if task.trust_failure.is_some() && task.run.is_none() {
+        row.insert("start_blocker".into(),json!("Claude needs checkout trust. The user can select Trust checkout on this task in the planner, then Retry task."));
     }
     put(&mut row, "problem", task.problem.as_deref().map(|problem| if hidden { json!("there is a problem with the task's file") } else { json!(short(problem, PATH_BYTES)) }));
     if task.undecided > 0 {
@@ -1292,12 +1295,18 @@ impl DriverTools {
 
     async fn task_start(&self, args: &Value) -> Told {
         let args = object(args)?;
-        only(&args, &["task"])?;
+        only(&args, &["task","model","effort"])?;
         let task = id_of(&args, "task")?;
         self.mine(task).await?;
-        let started = self.area.start(task).await?;
+        let selection=crate::native::claude_cli::TaskSelection {model:text_of(&args,"model")?.map(str::to_owned),effort:text_of(&args,"effort")?.map(str::to_owned)};
+        selection.validate().map_err(anyhow::Error::msg)?;
+        let started = self.area.start(task,selection.clone()).await?;
         let mut answer = report(&started.report);
         answer.insert("task".into(), json!(task));
+        if selection != Default::default() {
+            answer.insert("requested_settings".into(),json!(selection));
+        }
+        answer.insert("settings_evidence".into(),json!("Launch arguments describe the request. A successful session start does not itself verify effective settings."));
         put(&mut answer, "log_line", Some(logged(&started.logged)));
         put(&mut answer, "left_over", started.left_over.as_deref().map(|left| json!(short(left, ACCOUNT_BYTES))));
         Ok((started.report.state == State::Succeeded, Value::Object(answer)))
@@ -1442,8 +1451,8 @@ pub fn specs() -> Value {
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
         tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.)",
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
-        tool("task_start", "Start a task's session, from its file as it is at that moment. Only a task that is agreed is started, and only while the project has room for one more.",
-            json!({"task": whole}), &["task"]),
+        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started, and only while the project has room for one more.",
+            json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
         // The four GitHub tools and the two of the web are the meeting's readers: what each takes is the reader's to say.

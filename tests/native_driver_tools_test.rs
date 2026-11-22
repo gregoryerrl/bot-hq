@@ -1527,7 +1527,7 @@ async fn the_weak_hold_of_the_owner_lets_in_and_keeps_nothing_alive() {
     drop(handle);
     let gone = door.board(PROJECT).await.expect_err("a call was let in with no owner").to_string();
     assert!(gone.contains("has closed"), "{gone}");
-    assert!(door.start(1).await.is_err() && door.mark(1, "agreed").await.is_err());
+    assert!(door.start(1,Default::default()).await.is_err() && door.mark(1, "agreed").await.is_err());
 }
 
 /// The closing word of the app's owner reaches a Driver's conversation at
