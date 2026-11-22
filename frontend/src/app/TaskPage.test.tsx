@@ -93,6 +93,7 @@ function run(over: Partial<RunView> = {}): RunView {
 function task(over: Partial<TaskView> = {}): TaskView {
   return {
     id: 10,
+    start_request: null,
     number: 1,
     title: "Tidy the README",
     file_path: "tasks/0001-tidy-the-readme.md",
@@ -142,6 +143,7 @@ function page(
     detail: {
       project: "pilot",
       task: t,
+      start_requests: [],
       runs: over.runs ?? (t.run ? [{ run: t.run, messages: [], copies: [], requested: null }] : []),
       ops: over.ops ?? [],
     },
@@ -378,6 +380,39 @@ describe("TaskPage — the task", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start its session" }));
     expect(await screen.findByText("Start: not done")).toBeTruthy();
     expect(screen.getByText("checkout_in_use")).toBeTruthy();
+    expect(asked("native_task_start")).toEqual([{ task: 10 }]);
+  });
+
+  it("asks a start to wait for room, shows it waiting with its cancel, and lists every request with what came of it", async () => {
+    const asked_for = { by: "user", model: null, effort: null, wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, claimed_at: null, ended_at: null };
+    const waiting = { ...asked_for, id: 7, task: 10, state: "pending", by: "driver", waits_because: "checkout_in_use", created_at: "2026-11-12T02:00:00Z" };
+    const earlier = { ...asked_for, id: 3, task: 10, state: "settled", waits_because: null, outcome: "stale", outcome_text: "on_hold: task 1 was put on hold while its start waited", created_at: "2026-11-12T01:00:00Z" };
+    const shown = page(task({ status: "agreed", run: null, start_request: waiting }));
+    shown.detail.start_requests = [waiting, earlier];
+    answers({
+      native_task_detail: shown,
+      native_start_request_cancel: { cancelled: true, state: "cancelled", text: "Start request 7 is cancelled: nothing was launched for it, and nothing will be." },
+    });
+    renderPage();
+    expect(await screen.findByText(/Waiting to start \(request 7, asked for by the Driver\): another task's session is in the project's checkout itself\./)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start its session" })).toBeNull();
+    expect(screen.getByTestId("start-request-3").textContent).toContain("not started: the task changed while it waited");
+    expect(screen.getByTestId("start-request-3").textContent).toContain("on_hold: task 1 was put on hold");
+    expect(screen.getByTestId("start-request-7").textContent).toContain("waiting");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel the waiting start" }));
+    expect(await screen.findByText("Cancel the waiting start: done")).toBeTruthy();
+    expect(asked("native_start_request_cancel")).toEqual([{ project: "pilot", request: 7 }]);
+    expect(asked("native_task_start")).toEqual([]);
+  });
+
+  it("starts with the ordinary Start, which waits for room when the project has none", async () => {
+    answers({
+      native_task_detail: page(task({ status: "agreed", run: null })),
+      native_task_start: { report: report("waiting", "waiting_for_room", "Nothing was launched: the start waits for room as start request 4.", null), log: null, left_over: null, request: 4 },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Start its session" }));
+    expect(await screen.findByText("Start: waiting for room")).toBeTruthy();
     expect(asked("native_task_start")).toEqual([{ task: 10 }]);
   });
 });

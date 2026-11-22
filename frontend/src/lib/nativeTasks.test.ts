@@ -7,11 +7,15 @@ import type {
   OpView,
   ReportView,
   RunView,
+  StartRequestView,
   TaskView,
   UnsettledView,
 } from "./bindings";
 import {
   actionsFor,
+  describeStartCancel,
+  startRequestNotes,
+  startRequestWords,
   askingWords,
   describeCancel,
   describeCreated,
@@ -75,6 +79,7 @@ function run(over: Partial<RunView> = {}): RunView {
 function task(over: Partial<TaskView> = {}): TaskView {
   return {
     id: 10,
+    start_request: null,
     number: 1,
     title: "Tidy the README",
     file_path: "tasks/0001-tidy-the-readme.md",
@@ -560,6 +565,7 @@ describe("what a command answered with", () => {
         report: report("succeeded", "started", "session 2db186c2 was started."),
         log: written,
         left_over: "a client of the last session has not ended",
+        request: null,
       }),
     ).toEqual({
       tone: "success",
@@ -572,14 +578,14 @@ describe("what a command answered with", () => {
       ],
     });
     // No start, no line.
-    expect(describeStarted({ report: report("failed", "not_agreed", "task 1 is `idea`"), log: null, left_over: null }).lines).toEqual([
+    expect(describeStarted({ report: report("failed", "not_agreed", "task 1 is `idea`"), log: null, left_over: null, request: null }).lines).toEqual([
       "task 1 is `idea`",
     ]);
   });
 
   it("says when a line for the task's log was not written, and that it is not tried again", () => {
     const lost: LogLineView = { written: false, account: null, why_not: "the library could not be written", warning: null };
-    const started = describeStarted({ report: report("succeeded", "started", "started."), log: lost, left_over: null });
+    const started = describeStarted({ report: report("succeeded", "started", "started."), log: lost, left_over: null, request: null });
     expect(started.lines).toEqual([
       "started.",
       "The line for the task's log was NOT written: the library could not be written. It is not tried again by itself: a write that broke off may have landed.",
@@ -887,5 +893,77 @@ describe("whether a task's terminal has ended", () => {
     const before = { issued: 9, run: 7, attached: false };
     const after = { issued: 12, run: 7, attached: true };
     expect([viewHasEnded(opening, after), viewHasEnded(opening, before), viewHasEnded(opening, after)]).toEqual([false, false, false]);
+  });
+});
+
+function request(over: Partial<StartRequestView> = {}): StartRequestView {
+  return {
+    id: 5,
+    task: 10,
+    by: "user",
+    state: "pending",
+    model: null,
+    effort: null,
+    waits_because: "at_capacity",
+    wait_text: "2 tasks of `pilot` are running; its limit is 2",
+    checks: 1,
+    next_check_at: "2026-11-12T01:00:30Z",
+    request_op: 4,
+    claim_op: null,
+    outcome: null,
+    outcome_text: null,
+    cancelled_by: null,
+    created_at: "2026-11-12T01:00:00Z",
+    claimed_at: null,
+    ended_at: null,
+    ...over,
+  };
+}
+
+describe("a start that waits for room", () => {
+  it("offers a start, and no second one while a request is open", () => {
+    expect(actionsFor(task({ status: "agreed" }))).toEqual(["start"]);
+    // It waits: only its cancel.
+    expect(actionsFor(task({ status: "agreed", start_request: request() }))).toEqual(["cancel_start"]);
+    // Claimed, or of an outcome not known: no second start, and nothing to cancel.
+    expect(actionsFor(task({ status: "agreed", start_request: request({ state: "claimed", claim_op: 9 }) }))).toEqual([]);
+    expect(actionsFor(task({ status: "agreed", start_request: request({ state: "uncertain", claim_op: 9 }) }))).toEqual([]);
+  });
+
+  it("says why a start waits, that nothing was launched, and what a claim means", () => {
+    expect(startRequestNotes(null)).toEqual([]);
+    expect(startRequestNotes(request())).toEqual([
+      { tone: "tertiary", text: "Waiting to start (request 5, asked for by you): the project is running as many tasks as its limit allows. Nothing has been launched yet." },
+      { tone: "neutral", text: "2 tasks of `pilot` are running; its limit is 2" },
+    ]);
+    expect(startRequestNotes(request({ by: "driver", waits_because: "queued_behind" }))[0].text).toContain("asked for by the Driver): earlier starts in this project wait for room first.");
+    expect(startRequestNotes(request({ waits_because: "something_new" }))[0].text).toContain(": something_new. Nothing has been launched yet.");
+    expect(startRequestNotes(request({ state: "claimed", claim_op: 9 }))[0].text).toContain("It can no longer be cancelled.");
+    const unsure = startRequestNotes(request({ state: "uncertain", claim_op: 9 }))[0];
+    expect(unsure.tone).toBe("warning");
+    expect(unsure.text).toContain("It is not tried again by itself");
+    // A request that is over is the page's history, not the row's.
+    expect(startRequestNotes(request({ state: "settled", outcome: "started" }))).toEqual([]);
+    expect(startRequestNotes(request({ state: "cancelled", cancelled_by: "user" }))).toEqual([]);
+  });
+
+  it("tells each request of a task's page as it came out", () => {
+    expect(startRequestWords(request()).state).toEqual({ label: "waiting", tone: "tertiary" });
+    expect(startRequestWords(request({ state: "settled", outcome: "started", outcome_text: "started: session 2db186c2 started" })).state).toEqual({ label: "started", tone: "success" });
+    expect(startRequestWords(request({ state: "settled", outcome: "stale", outcome_text: "on_hold: held" }))).toMatchObject({ state: { label: "not started: the task changed while it waited" }, detail: "on_hold: held" });
+    expect(startRequestWords(request({ state: "settled", outcome: "superseded" })).state.label).toBe("not started by this request: the task was started otherwise");
+    expect(startRequestWords(request({ state: "settled", outcome: "not_started" })).state.label).toBe("its launch did not start a session");
+    expect(startRequestWords(request({ state: "cancelled", cancelled_by: "driver" })).state.label).toBe("cancelled by the Driver");
+    expect(startRequestWords(request({ by: "driver" })).what).toBe("Request 5, asked for by the Driver");
+  });
+
+  it("says a start that waits as waiting, never as done or refused", () => {
+    const said = describeStarted({ report: report("waiting", "waiting_for_room", "Nothing was launched."), log: null, left_over: null, request: 5 });
+    expect(said).toMatchObject({ tone: "tertiary", headline: "Start: waiting for room", code: "waiting_for_room" });
+  });
+
+  it("says what came of a cancel, and that a claim is not undone", () => {
+    expect(describeStartCancel({ cancelled: true, state: "cancelled", text: "cancelled." })).toEqual({ tone: "success", headline: "Cancel the waiting start: done", code: null, lines: ["cancelled."] });
+    expect(describeStartCancel({ cancelled: false, state: "claimed", text: "already claimed." })).toEqual({ tone: "warning", headline: "Cancel the waiting start: not done", code: "claimed", lines: ["already claimed."] });
   });
 });

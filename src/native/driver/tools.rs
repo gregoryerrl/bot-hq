@@ -72,6 +72,7 @@ use crate::native::driver::memory::{write_daily_summary, Noted, SUMMARY_FILE};
 use crate::native::handle::Handle;
 use crate::native::library::{self, Library, Refuses, Seen, Writer};
 use crate::native::report::{self as run_report, Report as RunReport};
+use crate::native::deferred::Cancelled;
 use crate::native::runner::{Actor, Report, State};
 use crate::native::tasks::{holds_a_credential, Created, Logged, Marked, Revised, Revision, FOLDER};
 
@@ -155,7 +156,11 @@ pub trait Area: Send + Sync + 'static {
     fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>>;
     fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: Revision<'a>) -> BoxFuture<'a, Result<Revised>>;
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>>;
+    /// A start of the Driver's: it waits for room when the project has none.
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>>;
+    /// Withdraw a start request of the project's that waits for room, and
+    /// that the Driver asked for.
+    fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, Result<Cancelled>>;
     /// A message for the run the Driver was shown: never "whichever run
     /// the task has".
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>>;
@@ -203,7 +208,11 @@ impl Area for Handle<Native> {
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
         // Once let in, a start can fail after its launch: what became of it is not known. A refusal to let
         // it in at all is a refusal; the runner's own refusals are its report, not a failure.
-        Box::pin(async move { self.admit()?.start_selected(task, Actor::Driver, selection,None).await.map_err(|failed| library::unsettled(failed.context("what became of the start is not known"))) })
+        Box::pin(async move { self.admit()?.start_asked(task, Actor::Driver, selection, None).await.map_err(|failed| library::unsettled(failed.context("what became of the start is not known"))) })
+    }
+
+    fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, Result<Cancelled>> {
+        Box::pin(async move { self.admit()?.cancel_start(project, request, Actor::Driver).await })
     }
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
@@ -252,6 +261,10 @@ impl Area for std::sync::Weak<Handle<Native>> {
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
         Box::pin(async move { owner_of(self)?.start(task,selection).await })
+    }
+
+    fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, Result<Cancelled>> {
+        Box::pin(async move { owner_of(self)?.withdraw_start(project, request).await })
     }
 
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
@@ -560,6 +573,7 @@ fn state_word(state: State) -> &'static str {
         State::Failed => "failed",
         State::Unknown => "unknown",
         State::Nothing => "nothing_to_do",
+        State::Waiting => "waiting",
     }
 }
 
@@ -728,6 +742,29 @@ fn asks_shown(kept: &str) -> Option<Value> {
     Some(shown)
 }
 
+/// A start request that is not over, as the Driver is shown it: what it
+/// waits for, or that it was claimed, and what that means.
+fn start_request_shown(request: &crate::native::deferred::StartRequestView) -> Value {
+    let mut shown = Map::new();
+    shown.insert("request".into(), json!(request.id));
+    shown.insert("state".into(), json!(short(&request.state, WORD_BYTES)));
+    shown.insert("asked_by".into(), json!(short(&request.by, WORD_BYTES)));
+    shown.insert("asked_at".into(), json!(request.created_at));
+    put(&mut shown, "model", request.model.as_deref().map(|model| json!(short(model, WORD_BYTES))));
+    put(&mut shown, "effort", request.effort.as_deref().map(|effort| json!(short(effort, WORD_BYTES))));
+    put(&mut shown, "waits_because", request.waits_because.as_deref().map(|code| json!(short(code, WORD_BYTES))));
+    put(&mut shown, "wait_text", request.wait_text.as_deref().map(|text| json!(short(text, ACCOUNT_BYTES))));
+    put(&mut shown, "next_look_at", request.next_check_at.clone().map(Value::String));
+    put(&mut shown, "claim_op", request.claim_op.map(|op| json!(op)));
+    let means = match request.state.as_str() {
+        "pending" => "Nothing has been launched for it. bot-hq launches it by itself when the project has room, oldest request first, after checking the task again. It can be withdrawn until then (task_start_withdraw, for a request the Driver made; the user can cancel any).",
+        "claimed" => "bot-hq has claimed it and its launch is under way or just made: it can no longer be withdrawn, and withdrawing would not undo a launch. The task shows what came of it.",
+        _ => "Its launch's outcome is not known. It is never launched again by itself. bot-hq looks for its session by name; the user can give it up.",
+    };
+    shown.insert("means".into(), json!(means));
+    Value::Object(shown)
+}
+
 /// One task as a list shows it. Of a task whose file is not for an agent's
 /// eyes (`hidden`): its number, its status and what bot-hq records of its
 /// run, and nothing that is the file's (its title; a problem's words, which
@@ -749,6 +786,9 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     }
     if task.trust_failure.is_some() && task.run.is_none() {
         row.insert("start_blocker".into(),json!("Claude needs checkout trust. The user can select Trust checkout on this task in the planner, then Retry task."));
+    }
+    if let Some(request) = &task.start_request {
+        row.insert("start_request".into(), start_request_shown(request));
     }
     put(&mut row, "problem", task.problem.as_deref().map(|problem| if hidden { json!("there is a problem with the task's file") } else { json!(short(problem, PATH_BYTES)) }));
     if task.undecided > 0 {
@@ -821,7 +861,7 @@ type Told = Result<(bool, Value)>;
 /// The tools that change something. What one of them came to is told to
 /// the voice of the Driver (`ground.rs`), and a change's answer that does
 /// not fit still says what it came to ([`answer_of`]).
-pub(super) const CHANGES: [&str; 6] = ["library_write", "task_write", "task_mark", "task_start", "task_follow_up", "research_start"];
+pub(super) const CHANGES: [&str; 7] = ["library_write", "task_write", "task_mark", "task_start", "task_start_withdraw", "task_follow_up", "research_start"];
 
 /// A write's failure, in words that say what is known of it: one marked
 /// [`library::NotKnown`] (the write's task broke off: `library::made`) may
@@ -1370,6 +1410,10 @@ impl DriverTools {
         let started = self.area.start(task,selection.clone()).await?;
         let mut answer = report(&started.report);
         answer.insert("task".into(), json!(task));
+        if started.report.state == State::Waiting {
+            put(&mut answer, "request", started.request.map(|request| json!(request)));
+            answer.insert("means".into(), json!("Not started. The start waits for room in the project as this request; nothing has been launched. Do not say that the task was started. bot-hq launches it by itself when there is room, unless it is withdrawn first."));
+        }
         if selection != Default::default() {
             answer.insert("requested_settings".into(),json!(selection));
         }
@@ -1377,6 +1421,26 @@ impl DriverTools {
         put(&mut answer, "log_line", Some(logged(&started.logged)));
         put(&mut answer, "left_over", started.left_over.as_deref().map(|left| json!(short(left, ACCOUNT_BYTES))));
         Ok((started.report.state == State::Succeeded, Value::Object(answer)))
+    }
+
+    async fn task_start_withdraw(&self, args: &Value) -> Told {
+        let args = object(args)?;
+        only(&args, &["request"])?;
+        let request = id_of(&args, "request")?;
+        let answer = match self.area.withdraw_start(&self.project, request).await? {
+            Cancelled::Done => json!({"request": request, "withdrawn": true, "means": "Nothing was launched for it, and nothing will be."}),
+            Cancelled::NotWaiting(state) => {
+                let means = if matches!(state.as_str(), "claimed" | "uncertain") {
+                    "It was claimed already: its launch may be under way, and is not undone. Read the task to see what came of it."
+                } else {
+                    "It no longer waits: nothing was changed."
+                };
+                return Ok((false, json!({"request": request, "withdrawn": false, "state": short(&state, WORD_BYTES), "means": means})));
+            }
+            Cancelled::NotFound => bail!("there is no start request {request} in this project"),
+            Cancelled::NotTheDrivers => bail!("start request {request} was the user's: only the user cancels it"),
+        };
+        Ok((true, answer))
     }
 
     async fn task_follow_up(&self, args: &Value) -> Told {
@@ -1460,6 +1524,7 @@ impl DriverTools {
             "task_write" => self.task_write(args).await,
             "task_mark" => self.task_mark(args).await,
             "task_start" => self.task_start(args).await,
+            "task_start_withdraw" => self.task_start_withdraw(args).await,
             "task_follow_up" => self.task_follow_up(args).await,
             "github_issue" | "github_pr" | "github_list" | "github_text" => return (READER_BYTES, self.github(tool, args).await),
             "web_search" | "web_fetch" => return (READER_BYTES, self.web(tool, args).await),
@@ -1488,7 +1553,7 @@ impl Tools for DriverTools {
 }
 
 /// The tools there are, and no other.
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 18] = [
     "research_start",
     "library_search",
     "library_read",
@@ -1499,6 +1564,7 @@ pub const NAMES: [&str; 17] = [
     "task_write",
     "task_mark",
     "task_start",
+    "task_start_withdraw",
     "task_follow_up",
     "github_issue",
     "github_pr",
@@ -1536,8 +1602,10 @@ pub fn specs() -> Value {
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
         tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.) idea is refused, with nothing changed, while the task has a session that is not over, whatever that session is doing.",
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
-        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started, and only while the project has room for one more.",
+        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started. When the project has no room for it now (at its limit, or its checkout taken), the start waits as a start request (state waiting, with its request id): nothing is launched until bot-hq launches it by itself when there is room, oldest request first; do not start it again.",
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
+        tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone.",
+            json!({"request": whole}), &["request"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
         // The four GitHub tools and the two of the web are the meeting's readers: what each takes is the reader's to say.

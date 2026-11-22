@@ -1076,6 +1076,7 @@ mod tests {
     fn task(id: i64, status: &str, title: &str) -> TaskView {
         TaskView {
             trust_failure: None,
+            start_request: None,
             id,
             number: id,
             title: title.to_string(),

@@ -155,6 +155,7 @@ use sqlx::Row;
 use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
 use crate::native::claude_cli::{read_removal, read_reply, read_stop, ClaudeCli, CliReply, Ran, Reply, Told};
 use crate::native::db::{now, NativeDb};
+use crate::native::deferred;
 use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
@@ -242,6 +243,20 @@ pub enum State {
     Unknown,
     /// There was nothing to do, and nothing was written down.
     Nothing,
+    /// Nothing was launched now: the start waits for room in its project,
+    /// as a start request (`deferred.rs`) that is written down.
+    Waiting,
+}
+
+/// What a start asks for when its project has no room for it right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WhenBusy {
+    /// It is refused, as it always was.
+    #[default]
+    Refuse,
+    /// It waits, written down as a start request, and is launched when
+    /// there is room, unless it is cancelled first ([`Runner::try_waiting`]).
+    Wait,
 }
 
 /// What an operation did, for whoever asked.
@@ -386,6 +401,9 @@ struct NotNow {
 struct Others {
     running: i64,
     in_checkout: Option<i64>,
+    /// Who holds the places that are counted: task number and what the
+    /// list shows of its session, for saying why there is no room.
+    holders: Vec<(i64, &'static str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +617,11 @@ pub struct Runner {
     /// last question and stops anything.
     #[cfg(test)]
     after_the_journal: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+    /// For the tests: when set, a claim of a waiting start says so on the
+    /// first once it is written down, and waits at the second before its
+    /// launch.
+    #[cfg(test)]
+    after_the_claim: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl Runner {
@@ -616,6 +639,8 @@ impl Runner {
             detach: Default::default(),
             #[cfg(test)]
             after_the_journal: Default::default(),
+            #[cfg(test)]
+            after_the_claim: Default::default(),
         }
     }
 
@@ -752,6 +777,11 @@ impl Runner {
         // A time ahead of the clock (the clock was set back) is as good as now.
         let just = chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle);
         Ok(if just { Going::Just } else { Going::No })
+    }
+
+    /// The area's database, as this runner writes it.
+    pub(crate) fn db(&self) -> &NativeDb {
+        &self.db
     }
 
     pub fn with_waits(mut self, waits: Waits) -> Self {
@@ -905,7 +935,7 @@ impl Runner {
     /// that is not counted still keeps others out of the checkout it was
     /// in while a removal of it is not settled.
     async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
-        let mut others = Others { running: 0, in_checkout: None };
+        let mut others = Others { running: 0, in_checkout: None, holders: Vec::new() };
         for other in self.live_runs_in(name).await? {
             if Some(other.id) == except {
                 continue;
@@ -937,6 +967,7 @@ impl Runner {
                 continue;
             }
             others.running += 1;
+            others.holders.push((other.task_number, sight.as_str()));
             if !in_a_place_of_its_own {
                 others.in_checkout.get_or_insert(other.task_number);
             }
@@ -1014,7 +1045,7 @@ impl Runner {
         let word = match state {
             State::Succeeded => "succeeded",
             State::Failed => "failed",
-            State::Unknown | State::Nothing => "unknown",
+            State::Unknown | State::Nothing | State::Waiting => "unknown",
         };
         sqlx::query("UPDATE ops SET state = ?, outcome = ?, finished_at = ?, run_id = COALESCE(?, run_id) WHERE id = ?")
             .bind(word)
@@ -1058,9 +1089,41 @@ impl Runner {
         self.start_selected(task_id,prompt,by,Default::default(),None).await
     }
 
-    pub async fn start_selected(&self, task_id:i64, prompt:&str, by:Actor, mut selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>)->Result<Report> {
+    pub async fn start_selected(&self, task_id:i64, prompt:&str, by:Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>)->Result<Report> {
+        self.start_when(task_id, prompt, by, selection, expected_failure, WhenBusy::Refuse).await
+    }
+
+    /// [`Self::start_selected`], saying what is to become of a start that
+    /// finds no room in its project. With [`WhenBusy::Wait`], and only for
+    /// a lack of room (`deferred::ROOM`), the start is written down as a
+    /// request that waits, in the one change that writes down why it was
+    /// refused now. Every other refusal is as it was. A task that has a
+    /// request open already gets that request's word, and nothing new.
+    pub async fn start_when(&self, task_id:i64, prompt:&str, by:Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>, when_busy: WhenBusy)->Result<Report> {
+        let mut left_over = None;
+        self.start_inner(task_id, prompt, by, selection, expected_failure, when_busy, &mut left_over).await
+    }
+
+    /// [`Self::start_when`], with what is left of the view of the task's last
+    /// run ([`Self::end_last_view`]). That view is ended only by a start that
+    /// is about to launch, inside its turns: a start that waits for room, or
+    /// is refused, leaves it as it is.
+    pub async fn start_when_viewed(&self, task_id:i64, prompt:&str, by:Actor, selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>, when_busy: WhenBusy)->Result<(Report, Option<String>)> {
+        let mut left_over = None;
+        let report = self.start_inner(task_id, prompt, by, selection, expected_failure, when_busy, &mut left_over).await?;
+        Ok((report, left_over))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(&self, task_id:i64, prompt:&str, by:Actor, mut selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>, when_busy: WhenBusy, left_over: &mut Option<String>)->Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
         let task = self.task(task_id).await?;
+        if when_busy == WhenBusy::Wait {
+            if let Some((id, state)) = deferred::open_of(self.db.pool(), task_id).await? {
+                let text = format!("task {} has start request {id} already ({state}); nothing new was asked for", task.number);
+                return Ok(Report { op: None, run: None, state: State::Waiting, code: "already_waiting", text });
+            }
+        }
         if selection == Default::default() || expected_failure.is_some() {
             let previous:Option<(i64,String,Option<String>,Option<String>)>=sqlx::query_as("SELECT id,state,outcome,payload FROM ops WHERE task_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
                 .bind(task_id).fetch_optional(self.db.pool()).await?;
@@ -1090,7 +1153,13 @@ impl Runner {
         }
         let _activating = self.one_activation_in(&task.project).await;
         if self.setup_live(&task.project) {
-            return Ok(Report::nothing("checkout_setup_open","Checkout setup is open in this project. Finish or close setup before starting a task."));
+            let text = "Checkout setup is open in this project. Finish or close setup before starting a task.";
+            if when_busy == WhenBusy::Wait && self.live_run(task_id).await?.is_none() {
+                if let Some(project) = self.project(&task.project).await? {
+                    return self.defer(None, &task, &project, by, &selection, "checkout_setup_open", text).await;
+                }
+            }
+            return Ok(Report::nothing("checkout_setup_open", text));
         }
         let op = self.begin(task_id, None, "start", by.word(), json!({"selection":selection})).await?;
         if let Some(run) = self.live_run(task_id).await? {
@@ -1100,6 +1169,14 @@ impl Runner {
         let Some(project) = self.project(&task.project).await? else {
             return self.finish(op, None, State::Failed, "no_project", format!("the project `{}` has no native checkout yet", task.project)).await;
         };
+        if when_busy == WhenBusy::Wait {
+            // Fair: a start that may wait goes behind the starts that already wait in the project.
+            let before = deferred::waiting_before(self.db.pool(), &task.project, task_id).await?;
+            if before > 0 {
+                let text = format!("{before} earlier start request(s) of `{}` wait for room", task.project);
+                return self.defer(Some(op), &task, &project, by, &selection, "queued_behind", &text).await;
+            }
+        }
 
         // From the look at the checkout to the new session's listing, one activation in the project at a time.
 
@@ -1107,16 +1184,298 @@ impl Runner {
             let text = "Claude Code's list of sessions cannot be read, so what else runs in the project is not known";
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
         };
-        let others = self.others_in(&task.project, &project, &listed, None).await?;
-        let limit = self.limit_of(&task.project).await?;
+        if let Some((code, text)) = self.no_room(&task.project, &project, &listed).await? {
+            if when_busy == WhenBusy::Wait {
+                return self.defer(Some(op), &task, &project, by, &selection, code, &text).await;
+            }
+            return self.finish(op, None, State::Failed, code, text).await;
+        }
+        // About to launch: only now is what is left of the last run's view ended.
+        match self.end_last_view_held(task_id).await {
+            Ok(left) => *left_over = left,
+            Err(failed) => return self.finish(op, None, State::Failed, "view_not_ended", format!("{failed:#}")).await,
+        }
+        self.launch_from(op, &task, &project, selection, prompt, by, None).await
+    }
+
+    /// Whether the project has no room for one more session now, as the
+    /// list shows it: its limit is reached, or another task's session is in
+    /// the checkout itself. Asked inside the project's turn.
+    async fn no_room(&self, name: &str, project: &Project, listed: &Registry) -> Result<Option<(&'static str, String)>> {
+        let others = self.others_in(name, project, listed, None).await?;
+        let limit = self.limit_of(name).await?;
         if others.running >= limit {
-            let text = format!("{} tasks of `{}` are running; its limit is {limit}", others.running, task.project);
-            return self.finish(op, None, State::Failed, "at_capacity", text).await;
+            // Which sessions hold the places, as the list shows them: a session that is idle holds
+            // its place as long as its process lives, and nothing here stops it.
+            let holders = others.holders.iter().map(|(number, sight)| format!("task {number} ({sight})")).collect::<Vec<_>>().join(", ");
+            let mut text = format!("{} tasks of `{name}` are running; its limit is {limit}. Holding places: {holders}", others.running);
+            if others.holders.iter().any(|(_, sight)| *sight == "idle") {
+                text.push_str(". An idle session holds its place until its process ends or it is stopped: bot-hq does not stop it to make room");
+            }
+            return Ok(Some(("at_capacity", text)));
         }
         if let Some(number) = others.in_checkout {
             let text = format!("task {number} is still in the project's checkout itself, not in a worktree of its own; another task is started once it has moved, or stopped");
-            return self.finish(op, None, State::Failed, "checkout_in_use", text).await;
+            return Ok(Some(("checkout_in_use", text)));
         }
+        Ok(None)
+    }
+
+    /// A start that may wait and found no room: written down as a pending
+    /// request, in one change with the refusal of its operation (when one
+    /// was written), so that neither is there without the other. Nothing is
+    /// launched.
+    #[allow(clippy::too_many_arguments)]
+    async fn defer(&self, op: Option<i64>, task: &Task, project: &Project, by: Actor, selection: &crate::native::claude_cli::TaskSelection, code: &'static str, text: &str) -> Result<Report> {
+        // A hold is the user's brake on what bot-hq does by itself: a start
+        // that would be launched later, by itself, is not taken while it holds.
+        if task.hold {
+            let text = format!("{text}. Task {} is on hold, so its start does not wait for room: take the hold off and start it again.", task.number);
+            return match op {
+                Some(op) => self.finish(op, None, State::Failed, code, text).await,
+                None => Ok(Report::nothing(code, text)),
+            };
+        }
+        let mut writing = self.db.begin_writing().await?;
+        let made = sqlx::query(
+            "INSERT OR IGNORE INTO start_requests (project, task_id, requested_by, selection, checkout_path, request_op, state, waits_because, wait_text, next_check_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+        )
+        .bind(&task.project)
+        .bind(task.id)
+        .bind(by.word())
+        .bind(json!(selection).to_string())
+        .bind(project.checkout_path.to_string_lossy().as_ref())
+        .bind(op)
+        .bind(code)
+        .bind(text)
+        .bind(deferred::at(deferred::FIRST_PAUSE))
+        .bind(now())
+        .execute(&mut *writing)
+        .await?;
+        let (id, state) = deferred::open_of(&mut *writing, task.id).await?.context("the start request was neither made nor found")?;
+        if let Some(op) = op {
+            // Refused now, and on record as such: the history says which request waits instead.
+            let said = if made.rows_affected() == 0 { format!("{code}: {text}. Start request {id} was open already.") } else { format!("{code}: {text}. The start waits for room as start request {id}.") };
+            sqlx::query("UPDATE ops SET state = 'failed', outcome = ?, finished_at = ? WHERE id = ?").bind(said).bind(now()).bind(op).execute(&mut *writing).await?;
+        }
+        writing.commit().await?;
+        if made.rows_affected() == 0 {
+            let text = format!("task {} has start request {id} already ({state}); nothing new was asked for", task.number);
+            return Ok(Report { op, run: None, state: State::Waiting, code: "already_waiting", text });
+        }
+        if code == "queued_behind" {
+            // The line may have room by now: its first request is looked at without waiting for its pace.
+            deferred::nudge(&self.db, &task.project).await?;
+        }
+        let text = format!("{text}. Nothing was launched: the start waits for room as start request {id}, and is launched when the project has room, unless it is cancelled first.");
+        Ok(Report { op, run: None, state: State::Waiting, code: "waiting_for_room", text })
+    }
+
+    /// Try a request that waits for room, when its turn has come: everything
+    /// a start checks is checked again, now, inside the task's turn and the
+    /// project's; and only then is it claimed, in one change with its start
+    /// operation, before anything is launched. `brief` reads the task's
+    /// brief as it is at that moment, once it is known that there is room.
+    ///
+    /// A request that no longer waits, or that is not the project's first,
+    /// is left alone. One whose task, run, hold, project or checkout is no
+    /// longer what a start needs is settled without a claim. One that still
+    /// finds no room waits on, paced. A claim is spent once: it is never
+    /// made again for the same request, whatever its launch comes to.
+    pub(crate) async fn try_waiting<B, BF>(&self, request: i64, brief: B) -> Result<deferred::Tried>
+    where
+        B: FnOnce(i64) -> BF,
+        BF: std::future::Future<Output = Result<crate::native::tasks::AtLaunch>>,
+    {
+        use crate::native::tasks::AtLaunch;
+        use deferred::Tried;
+        let Some(first) = deferred::waiting(self.db.pool(), request).await? else {
+            return Ok(Tried::Nothing);
+        };
+        let _one = self.one_at_a_time(first.task).await;
+        // Read again once the task is this try's own: a cancel or a claim may have come first.
+        let Some(asked) = deferred::waiting(self.db.pool(), request).await?.filter(|asked| asked.state == "pending") else {
+            return Ok(Tried::Nothing);
+        };
+        let _activating = self.one_activation_in(&asked.project).await;
+        let first_in_line: bool = sqlx::query_scalar(&format!("SELECT NOT EXISTS (SELECT 1 FROM start_requests o WHERE o.project = ? AND {} AND o.id < ?)", deferred::IN_LINE))
+            .bind(&asked.project)
+            .bind(asked.id)
+            .fetch_one(self.db.pool())
+            .await?;
+        if !first_in_line {
+            return Ok(Tried::Nothing);
+        }
+        if let Some((code, text)) = self.stale(&asked).await? {
+            return self.settle_stale(request, code, &text).await;
+        }
+        let Some(selection) = asked.selection.clone() else {
+            return self.settle_stale(request, "selection_unreadable", "the model and effort it asked for cannot be read, so it cannot be launched as it was asked").await;
+        };
+        let (task, project) = (self.task(asked.task).await?, self.project(&asked.project).await?.context("the project went away")?);
+        let waits = |code: &'static str, text: String, fault: bool| async move {
+            deferred::still_waits(&self.db, request, code, &text, fault).await?;
+            Ok::<_, anyhow::Error>(Tried::Waits { code: code.to_string(), faulted: fault })
+        };
+        if self.setup_live(&asked.project) {
+            return waits("checkout_setup_open", "Checkout setup is open in this project".into(), false).await;
+        }
+        let Some(listed) = self.listed().await else {
+            return waits("registry_unreadable", "Claude Code's list of sessions cannot be read, so what else runs in the project is not known".into(), true).await;
+        };
+        if let Some((code, text)) = self.no_room(&asked.project, &project, &listed).await? {
+            return waits(code, text, false).await;
+        }
+        let prompt = match brief(task.id).await {
+            Ok(AtLaunch::Brief(prompt)) if !prompt.trim().is_empty() => prompt,
+            Ok(AtLaunch::Brief(_)) => return self.settle_stale(request, "no_brief", "a session cannot be started with nothing to do").await,
+            Ok(AtLaunch::Refused("task_files_unread", text)) => return waits("task_files_unread", text, true).await,
+            Ok(AtLaunch::Refused(code, text)) => return self.settle_stale(request, code, &text).await,
+            Err(failed) => return waits("brief_unread", format!("{failed:#}"), true).await,
+        };
+        // The claim: its start operation and the request's new state in one change, which asks
+        // once more, in its own statement, everything that may have changed outside the task's
+        // turn (a cancel, a status, a hold, a run, the line). All of it lands, or none of it.
+        let mut claiming = self.db.begin_writing().await?;
+        let op = sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, NULL, 'start', ?, ?, 'running', ?)")
+            .bind(task.id)
+            .bind(asked.by.word())
+            .bind(json!({"selection": selection, "request": asked.id}).to_string())
+            .bind(now())
+            .execute(&mut *claiming)
+            .await?
+            .last_insert_rowid();
+        let claimed = sqlx::query(&format!(
+            "UPDATE start_requests SET state = 'claimed', claim_op = ?1, claimed_at = ?2, waits_because = NULL, wait_text = NULL
+              WHERE id = ?3 AND state = 'pending' AND project = ?4 AND checkout_path = ?6
+                AND NOT EXISTS (SELECT 1 FROM start_requests o WHERE o.project = ?4 AND {} AND o.id < ?3)
+                AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = ?5 AND t.project = ?4 AND t.status IN ('agreed','running') AND t.hold = 0 AND t.problem IS NULL)
+                AND EXISTS (SELECT 1 FROM projects_native p WHERE p.project = ?4 AND p.checkout_path = ?6)
+                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?5 AND r.ended_at IS NULL)",
+            deferred::IN_LINE
+        ))
+        .bind(op)
+        .bind(now())
+        .bind(asked.id)
+        .bind(&asked.project)
+        .bind(task.id)
+        .bind(&asked.checkout_path)
+        .execute(&mut *claiming)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            // Nothing of it is kept: no operation, no claim. Something changed between the checks
+            // and the claim; the next look, on the request's own pace, says what.
+            drop(claiming);
+            deferred::still_waits(&self.db, request, "rechecking", "something it needs changed as it was about to be claimed; it is looked at again", false).await?;
+            return Ok(Tried::Nothing);
+        }
+        claiming.commit().await?;
+        #[cfg(test)]
+        self.claimed_gate().await;
+        let launched = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(self.launch_from(op, &task, &project, selection, &prompt, asked.by, Some(asked.id))))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the launch of start request {} broke off", asked.id)));
+        match launched {
+            Ok(report) => Ok(Tried::Launched(report)),
+            Err(failed) => {
+                // The launch broke off in bot-hq. Its operation is settled now from its own
+                // evidence, as `reconcile` would after a restart, so that the claim follows it
+                // and does not stay claimed until then. Nothing is launched again.
+                if let Err(also) = self.cut_short(op).await {
+                    tracing::warn!(op, "a claimed start that broke off could not be settled: {also:#}");
+                }
+                Err(failed)
+            }
+        }
+    }
+
+    /// Settle a start operation whose own launch broke off in bot-hq (an
+    /// error, not an answer), by what is on record of it, as [`Self::reconcile`]
+    /// does for one the app went away under: no run reserved, or a run with
+    /// no launch written, never left (failed); a run with its session
+    /// recorded started; anything else may have left (unknown, never
+    /// repeated). Asked while the task is the caller's.
+    async fn cut_short(&self, op: i64) -> Result<()> {
+        let row: Option<(Option<i64>, String)> = sqlx::query_as("SELECT run_id, state FROM ops WHERE id = ?").bind(op).fetch_optional(self.db.pool()).await?;
+        let Some((run_id, _)) = row.filter(|(_, state)| state == "running") else {
+            return Ok(());
+        };
+        let run = match run_id {
+            Some(run_id) => sqlx::query(&format!("{} WHERE r.id = ?", Self::RUNS)).bind(run_id).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()?,
+            None => None,
+        };
+        match run {
+            None => self.finish(op, None, State::Failed, "not_started", "the start broke off in bot-hq before its run was written down").await?,
+            Some(run) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
+            Some(run) if run.settings.is_none() => {
+                self.end_run(run.id).await?;
+                self.finish(op, Some(run.id), State::Failed, "not_started", "the start broke off in bot-hq before its launch was made").await?
+            }
+            Some(run) => self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", "the start broke off in bot-hq after its launch may have been made: it is looked for by its name, and not made again").await?,
+        };
+        Ok(())
+    }
+
+    /// A waiting request is over, with no claim: the task got a run
+    /// otherwise (`superseded`), or something else it needs changed (`stale`).
+    async fn settle_stale(&self, request: i64, code: &'static str, text: &str) -> Result<deferred::Tried> {
+        let outcome = if code == "already_started" { "superseded" } else { "stale" };
+        let settled = deferred::settle_pending(&self.db, request, outcome, &format!("{code}: {text}")).await?;
+        Ok(if settled { deferred::Tried::Settled { outcome, code: code.to_string() } } else { deferred::Tried::Nothing })
+    }
+
+    /// Held here in the tests, once a claim is written down and before its
+    /// launch: see `after_the_claim`.
+    #[cfg(test)]
+    async fn claimed_gate(&self) {
+        let gate = self.after_the_claim.lock().unwrap().clone();
+        if let Some((reached, go_on)) = gate {
+            reached.add_permits(1);
+            go_on.acquire().await.expect("the test's gate").forget();
+        }
+    }
+
+    /// Why a waiting request can no longer be started as it was asked, if
+    /// it cannot: its task, its project, its checkout, or the task's
+    /// status, hold or run changed. Asked inside the task's turn.
+    async fn stale(&self, asked: &deferred::Waiting) -> Result<Option<(&'static str, String)>> {
+        // Only a row that is not there means no task: a read that failed is a look that could not be made.
+        let there: Option<i64> = sqlx::query_scalar("SELECT id FROM tasks WHERE id = ?").bind(asked.task).fetch_optional(self.db.pool()).await?;
+        if there.is_none() {
+            return Ok(Some(("no_task", format!("there is no task {} any more", asked.task))));
+        }
+        let task = self.task(asked.task).await?;
+        if task.project != asked.project {
+            return Ok(Some(("project_changed", format!("task {} is of `{}` now, not of `{}`", task.number, task.project, asked.project))));
+        }
+        if let Some(problem) = &task.problem {
+            return Ok(Some(("task_problem", problem.clone())));
+        }
+        if !matches!(task.status.as_str(), "agreed" | "running") {
+            return Ok(Some(("not_agreed", format!("task {} is `{}` now; a task is started once it is agreed", task.number, task.status))));
+        }
+        if task.hold {
+            return Ok(Some(("on_hold", format!("task {} was put on hold while its start waited", task.number))));
+        }
+        if let Some(run) = self.live_run(task.id).await? {
+            return Ok(Some(("already_started", format!("task {} has a run that has not ended ({})", task.number, run.name))));
+        }
+        let Some(project) = self.project(&asked.project).await? else {
+            return Ok(Some(("no_project", format!("the project `{}` has no native checkout any more", asked.project))));
+        };
+        if project.checkout_path.to_string_lossy() != asked.checkout_path {
+            let text = format!("the project's checkout is {} now, not {} as when the start was asked for", project.checkout_path.display(), asked.checkout_path);
+            return Ok(Some(("checkout_changed", text)));
+        }
+        Ok(None)
+    }
+
+    /// The launch of a start whose operation is written down, inside the
+    /// task's turn and the project's, once there is room: from the checkout
+    /// to the session's place in its own worktree.
+    async fn launch_from(&self, op: i64, task: &Task, project: &Project, selection: crate::native::claude_cli::TaskSelection, prompt: &str, by: Actor, request: Option<i64>) -> Result<Report> {
+        let task_id = task.id;
         let checkout = match self.checkouts.ensure(&project.user_repo, &project.checkout_path).await {
             Ok(checkout) => checkout,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
@@ -1160,7 +1519,20 @@ impl Runner {
             .execute(&mut *reserving)
             .await?
             .last_insert_rowid();
-        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(json!({"name": name,"selection":selection}).to_string()).bind(op).execute(&mut *reserving).await?;
+        let mut payload = json!({"name": name,"selection":selection});
+        if let Some(request) = request {
+            payload["request"] = json!(request);
+        }
+        sqlx::query("UPDATE ops SET run_id = ?, payload = ? WHERE id = ?").bind(run).bind(payload.to_string()).bind(op).execute(&mut *reserving).await?;
+        // A request of the task's that still waits is superseded by this run, in the change that
+        // reserves it: it is never launched for the task later. (A claimed request, this start's
+        // own, is not pending and is left alone.)
+        sqlx::query("UPDATE start_requests SET state = 'settled', outcome = 'superseded', outcome_text = ?, ended_at = ? WHERE task_id = ? AND state = 'pending'")
+            .bind(format!("already_started: start operation {op} reserved run {name} for the task"))
+            .bind(now())
+            .bind(task_id)
+            .execute(&mut *reserving)
+            .await?;
         reserving.commit().await?;
         // The session is started in a worktree of the run's own, which Claude
         // Code makes under the run's name. Whatever is at that place already
@@ -1186,7 +1558,7 @@ impl Runner {
             &local_brief
         } else { prompt };
         let reply = self.claude.launch_selected(&checkout.path, &name, &settings, prompt,&selection).await;
-        let mut report = self.settle_start(op, &task, run, &name, by.word(), Some(&reply)).await?;
+        let mut report = self.settle_start(op, task, run, &name, by.word(), Some(&reply)).await?;
         if report.state == State::Succeeded {
             match tokio::time::timeout(self.waits.placed, self.until_placed(run, &project.checkout_path, &name)).await {
                 Ok(Ok(())) => {}
@@ -2583,6 +2955,13 @@ impl Runner {
     /// ended is not touched: its start refuses by itself.
     pub async fn end_last_view(&self, task_id: i64) -> Result<Option<String>> {
         let _one = self.one_at_a_time(task_id).await;
+        self.end_last_view_held(task_id).await
+    }
+
+    /// [`Self::end_last_view`], while the task is the caller's already: a
+    /// start asks it only once it is about to launch, so a start that waits
+    /// for room, or is refused, ends no view.
+    async fn end_last_view_held(&self, task_id: i64) -> Result<Option<String>> {
         if self.live_run(task_id).await?.is_some() {
             return Ok(None);
         }
@@ -7584,12 +7963,14 @@ mod tests {
 
         // A second run, removed with its client still there: it is that run's view, the last one's.
         assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        // The start itself saw the last run's view out, just before its launch.
+        assert_eq!(views.asked()[5..], ["see out 1 1", "give up 1 1"]);
         w.show(SESSIONS[1], Shown::Working);
         *views.seen.lock().unwrap() = Seen::StillRuns;
         assert!(w.open(w.task).await.0.is_ok());
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
         assert!(w.runner.end_last_view(w.task).await.unwrap().is_some());
-        assert_eq!(views.asked()[5..], ["see out 1 2", "see out 1 2"], "the view of an earlier run was taken for the last one's");
+        assert_eq!(views.asked()[7..], ["see out 1 2", "see out 1 2"], "the view of an earlier run was taken for the last one's");
     }
 
     /// The reviewer's condition on finding 4ad4b7fa. A client that was asked
@@ -7746,5 +8127,796 @@ mod tests {
         }
         assert!(name_for(&"x".repeat(300), 1, 1).len() <= 100);
         assert_ne!(name_for("pilot", 1, 1), name_for("pilot", 1, 1), "two runs got one name");
+    }
+
+    // ------------------------------------------------------------------
+    // Starts that wait for room (`deferred.rs`).
+    // ------------------------------------------------------------------
+
+    use crate::native::deferred::{self as waiting, Cancelled, Tried};
+    use crate::native::tasks::AtLaunch;
+
+    /// A brief as a task's file gives it.
+    async fn brief(_task: i64) -> Result<AtLaunch> {
+        Ok(AtLaunch::Brief("The brief, as its file has it now.".to_string()))
+    }
+
+    impl World {
+        /// A world whose project runs one task at a time, with the first
+        /// task's session at work in a worktree of its own: no room.
+        async fn full() -> Self {
+            let w = World::new().await;
+            sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+            assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+            w.show(SESSIONS[0], Shown::Working);
+            w
+        }
+
+        /// The first task's session stops: there is room.
+        fn room(&self) {
+            self.show(SESSIONS[0], Shown::NoProcess);
+        }
+
+        /// A start of `task` that may wait.
+        async fn start_waiting(&self, task: i64, by: Actor) -> Report {
+            self.runner.start_when(task, "brief", by, Default::default(), None, WhenBusy::Wait).await.unwrap()
+        }
+
+        /// Every start request: `id state outcome-code`.
+        async fn requests(&self) -> Vec<String> {
+            let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as("SELECT id, state, outcome FROM start_requests ORDER BY id").fetch_all(self.db.pool()).await.unwrap();
+            rows.into_iter().map(|(id, state, outcome)| format!("{id} {state} {}", outcome.unwrap_or_else(|| "-".into()))).collect()
+        }
+
+        /// Every request's next look is due now.
+        async fn due_now(&self) {
+            sqlx::query("UPDATE start_requests SET next_check_at = '2000-01-01T00:00:00.000Z' WHERE state = 'pending'").execute(self.db.pool()).await.unwrap();
+        }
+
+        fn launches(&self) -> usize {
+            self.fake.commands().iter().filter(|call| call.starts_with("launch ")).count()
+        }
+
+        /// A runner as an app that was restarted has it, with git kept apart
+        /// from the user's configuration as the first one had it.
+        fn reborn(&self) -> Arc<Runner> {
+            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.path("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
+            Arc::new(Runner::new(self.db.clone(), self.fake.clone(), Checkouts::with_env(env), self.queue.clone(), places).with_waits(waits))
+        }
+    }
+
+    /// What a round of the server is asked, over the runner alone.
+    struct Bare(Arc<Runner>);
+
+    impl waiting::Serve for Bare {
+        fn try_one(&self, request: i64) -> BoxFuture<'_, Result<Tried>> {
+            Box::pin(async move { self.0.try_waiting(request, brief).await })
+        }
+        fn changed(&self, _: &str) {}
+    }
+
+    /// A start that may wait, and finds the project full or its checkout
+    /// taken, waits as a request written down with its refusal, its asker
+    /// and its settings; nothing is launched for it. A start that may not
+    /// wait is refused as before and leaves no request.
+    #[tokio::test]
+    async fn a_start_that_may_wait_and_finds_no_room_waits_and_launches_nothing() {
+        use crate::native::claude_cli::TaskSelection;
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        let refused = w.runner.start(second, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&refused), (State::Failed, "at_capacity"));
+        assert!(w.requests().await.is_empty(), "a refusal that may not wait became a request");
+
+        let selection = TaskSelection { model: Some("opus".into()), effort: Some("high".into()) };
+        let waits = w.runner.start_when(second, "brief", Actor::Driver, selection.clone(), None, WhenBusy::Wait).await.unwrap();
+        assert_eq!(word(&waits), (State::Waiting, "waiting_for_room"), "{waits:?}");
+        assert!(waits.text.contains("start request 1") && waits.text.contains("Nothing was launched"), "{}", waits.text);
+        assert_eq!(w.launches(), 1);
+        assert_eq!(w.ops().await, ["start user succeeded started", "start user failed at_capacity", "start driver failed at_capacity"]);
+        let row: (String, String, String, i64, String, String) =
+            sqlx::query_as("SELECT project, requested_by, selection, request_op, state, waits_because FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(row, ("pilot".into(), "driver".into(), json!(selection).to_string(), waits.op.unwrap(), "pending".into(), "at_capacity".into()));
+        // Asked again: the one request stands, and nothing new is written.
+        let again = w.start_waiting(second, Actor::User).await;
+        assert_eq!(word(&again), (State::Waiting, "already_waiting"));
+        assert_eq!((w.requests().await, w.ops().await.len()), (vec!["1 pending -".to_string()], 3));
+
+        // The checkout taken by another task's session is room too.
+        let w = World::new().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let waits = w.start_waiting(second, Actor::User).await;
+        assert_eq!(word(&waits), (State::Waiting, "waiting_for_room"));
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests").await, "checkout_in_use");
+    }
+
+    /// Only a lack of room makes a start wait. A task that is not agreed,
+    /// has a problem or a run, or a list that cannot be read, refuses as
+    /// ever, with no request. Operations that failed for room before, and
+    /// tasks that are merely agreed, are never taken up by themselves.
+    #[tokio::test]
+    async fn nothing_but_a_new_start_that_finds_no_room_ever_waits() {
+        let w = World::full().await;
+        let idea = w.new_task(2, "idea").await;
+        assert_eq!(word(&w.start_waiting(idea, Actor::User).await), (State::Failed, "not_agreed"));
+        let troubled = w.new_task(3, "agreed").await;
+        sqlx::query("UPDATE tasks SET problem = 'its file is gone' WHERE id = ?").bind(troubled).execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.start_waiting(troubled, Actor::User).await), (State::Failed, "task_problem"));
+        assert_eq!(word(&w.start_waiting(w.task, Actor::User).await), (State::Failed, "already_started"));
+        let unread = w.new_task(4, "agreed").await;
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(word(&w.start_waiting(unread, Actor::User).await), (State::Failed, "registry_unreadable"));
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        // An earlier start that was refused for room, and an agreed task nobody started.
+        assert_eq!(word(&w.runner.start(unread, "brief", Actor::User).await.unwrap()), (State::Failed, "at_capacity"));
+        w.new_task(5, "agreed").await;
+        assert!(w.requests().await.is_empty());
+        // Room, and a round of the server: nothing is started that was not asked to wait.
+        w.room();
+        assert_eq!(waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap(), 0);
+        assert_eq!((w.launches(), w.requests().await.len()), (1, 0));
+    }
+
+    /// Once there is room the request is tried again inside the task's turn
+    /// and the project's, claimed with its start operation in one change,
+    /// and launched once, as its asker, with the settings it asked for.
+    #[tokio::test]
+    async fn a_waiting_start_is_claimed_then_launched_once_there_is_room() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.start_waiting(second, Actor::Driver).await), (State::Waiting, "waiting_for_room"));
+        // No room yet: it waits on, paced, and nothing is claimed.
+        let tried = w.runner.try_waiting(1, brief).await.unwrap();
+        assert_eq!(tried, Tried::Waits { code: "at_capacity".into(), faulted: false });
+        let (checks, next): (i64, String) = sqlx::query_as("SELECT checks, next_check_at FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+        assert!(checks == 1 && next > now(), "{checks} {next}");
+        assert!(waiting::due(&w.db).await.unwrap().is_empty(), "a request that was just looked at is due again at once");
+
+        w.room();
+        let Tried::Launched(report) = w.runner.try_waiting(1, brief).await.unwrap() else { panic!("not launched") };
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert_eq!(w.launches(), 2);
+        let launch = w.fake.commands().into_iter().filter(|call| call.starts_with("launch ")).last().unwrap();
+        assert!(launch.ends_with(": The brief, as its file has it now."), "{launch}");
+        // When the launch was made, the claim and its operation were written down.
+        let seen = w.fake.seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(seen.0.last().map(String::as_str), Some("start running"));
+        let (state, op, by): (String, i64, String) = sqlx::query_as("SELECT r.state, r.claim_op, o.requested_by FROM start_requests r JOIN ops o ON o.id = r.claim_op").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), Some(op), by.as_str()), ("claimed", report.op, "driver"));
+        let payload: String = w.one(&format!("SELECT payload FROM ops WHERE id = {op}")).await;
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap()["request"], json!(1));
+        // The claim follows its operation: started.
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled started"]);
+        let status: (String, String) = sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(second).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(status, ("running".into(), "driver".into()));
+        // A claim is spent once.
+        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Nothing);
+        assert_eq!(w.launches(), 2);
+    }
+
+    /// The settings a start asked for are what its claim launches with, and
+    /// what its run's page reads back. (The stand-in has no selected
+    /// launcher: a launch with settings is turned away by it, which shows
+    /// that they were passed on.)
+    #[tokio::test]
+    async fn a_waiting_start_keeps_the_settings_it_asked_for() {
+        use crate::native::board::{detail, RequestedView};
+        use crate::native::claude_cli::TaskSelection;
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        let selection = TaskSelection { model: Some("opus".into()), effort: Some("low".into()) };
+        assert_eq!(w.runner.start_when(second, "brief", Actor::User, selection, None, WhenBusy::Wait).await.unwrap().state, State::Waiting);
+        w.room();
+        let Tried::Launched(report) = w.runner.try_waiting(1, brief).await.unwrap() else { panic!("not launched") };
+        assert_eq!(report.code, "not_started", "{report:?}");
+        let page = detail(&w.db, second).await.unwrap().unwrap();
+        assert_eq!(page.runs[0].requested, Some(RequestedView { model: Some("opus".into()), effort: Some("low".into()) }));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled not_started"]);
+        assert_eq!(page.start_requests[0].model.as_deref(), Some("opus"));
+    }
+
+    /// Two tries at one request, at once: one claim, one launch. Two
+    /// requests in a project: the older first, and a newer one is never
+    /// claimed past it, nor a new start that may wait past them both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn competing_tries_claim_a_request_once_and_the_oldest_goes_first() {
+        let w = World::full().await;
+        let (second, third, fourth) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await, w.new_task(4, "agreed").await);
+        assert_eq!(word(&w.start_waiting(second, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        assert_eq!(word(&w.start_waiting(third, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests WHERE id = 2").await, "queued_behind");
+        w.room();
+        // The newer is not first: left alone.
+        assert_eq!(w.runner.try_waiting(2, brief).await.unwrap(), Tried::Nothing);
+        // Room for one, and a start that may wait comes along: it goes behind the two.
+        assert_eq!(word(&w.start_waiting(fourth, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests WHERE id = 3").await, "queued_behind");
+        assert_eq!(w.launches(), 1);
+
+        let (a, b) = (w.runner.clone(), w.runner.clone());
+        let (one, two) = tokio::join!(tokio::spawn(async move { a.try_waiting(1, brief).await.unwrap() }), tokio::spawn(async move { b.try_waiting(1, brief).await.unwrap() }));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(matches!((&one, &two), (Tried::Launched(_), Tried::Nothing) | (Tried::Nothing, Tried::Launched(_))), "{one:?} {two:?}");
+        assert_eq!(w.launches(), 2);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE kind = 'start' AND payload LIKE '%\"request\":1%'").await, 1);
+        // The next is first now, and finds the project full again.
+        w.due_now().await;
+        assert_eq!(waiting::due(&w.db).await.unwrap(), [2]);
+        w.fake.show(SESSIONS[1], None, Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
+        assert_eq!(w.runner.try_waiting(2, brief).await.unwrap(), Tried::Waits { code: "at_capacity".into(), faulted: false });
+        assert_eq!(w.requests().await[1..], ["2 pending -".to_string(), "3 pending -".to_string()]);
+    }
+
+    /// Rounds of the server, side by side: a waiting request is launched by
+    /// the round that finds room, and never by a second round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rounds_at_once_launch_a_waiting_start_once() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        w.due_now().await;
+        let serve = Arc::new(Bare(w.runner.clone()));
+        let rounds: Vec<_> = (0..4).map(|_| {
+            let (db, serve) = (w.db.clone(), serve.clone());
+            tokio::spawn(async move { waiting::round(&db, serve.as_ref()).await.unwrap() })
+        }).collect();
+        for round in rounds {
+            round.await.unwrap();
+        }
+        assert_eq!(w.launches(), 2);
+        assert_eq!(w.requests().await, ["1 settled started"]);
+    }
+
+    /// A cancel and a claim: whichever lands first is the one. A request
+    /// that was cancelled is never launched; one that was claimed is not
+    /// cancelled, and its launch goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_and_a_claim_never_both_land() {
+        // Cancelled while it waits.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::Driver).await;
+        assert_eq!(waiting::cancel(&w.db, "other", 1, Actor::User).await.unwrap(), Cancelled::NotFound, "a request of another project was found");
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::NotWaiting("cancelled".into()));
+        w.room();
+        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Nothing);
+        assert_eq!((w.launches(), w.requests().await), (1, vec!["1 cancelled -".to_string()]));
+        // The run, the worktree and the first task's session are as they were.
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs").await, 1);
+
+        // Cancelled while its try reads the list, inside the task's turn: the claim finds it gone.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let before = w.list_reads();
+        let gate = w.hold_the_list_after(0);
+        let runner = w.runner.clone();
+        let trying = tokio::spawn(async move { runner.try_waiting(1, brief).await.unwrap() });
+        w.reading_the_list(before + 1).await;
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
+        gate.add_permits(100);
+        assert_eq!(trying.await.unwrap(), Tried::Nothing);
+        assert_eq!((w.launches(), w.ops().await.len()), (1, 2), "a cancelled request was claimed");
+
+        // Claimed first: the cancel is too late, and the launch goes on.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::Driver).await;
+        w.room();
+        let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        *w.runner.after_the_claim.lock().unwrap() = Some((reached.clone(), go_on.clone()));
+        let runner = w.runner.clone();
+        let trying = tokio::spawn(async move { runner.try_waiting(1, brief).await.unwrap() });
+        reached.acquire().await.unwrap().forget();
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::Driver).await.unwrap(), Cancelled::NotWaiting("claimed".into()));
+        go_on.add_permits(1);
+        assert!(matches!(trying.await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.launches(), w.requests().await), (2, vec!["1 settled started".to_string()]));
+    }
+
+    /// The Driver withdraws only what it asked for; the user cancels any.
+    #[tokio::test]
+    async fn the_driver_cancels_only_its_own_requests() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::Driver).await.unwrap(), Cancelled::NotTheDrivers);
+        assert_eq!(w.requests().await, ["1 pending -"]);
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
+        assert_eq!(w.one::<String>("SELECT cancelled_by FROM start_requests").await, "user");
+    }
+
+    /// A request whose task, run, hold, project or checkout changed while it
+    /// waited is settled without a claim when its turn comes: nothing is
+    /// launched, nothing is written for a start, and why is kept.
+    #[tokio::test]
+    async fn a_request_that_went_stale_is_settled_and_launches_nothing() {
+        let changes: [(&str, &str); 9] = [
+            ("UPDATE tasks SET status = 'dropped' WHERE number = 2", "not_agreed"),
+            ("UPDATE tasks SET status = 'idea' WHERE number = 2", "not_agreed"),
+            ("UPDATE tasks SET hold = 1 WHERE number = 2", "on_hold"),
+            ("UPDATE tasks SET problem = 'its file is gone' WHERE number = 2", "task_problem"),
+            ("UPDATE projects_native SET checkout_path = '/somewhere/else'", "checkout_changed"),
+            ("UPDATE tasks SET project = 'other' WHERE number = 2", "project_changed"),
+            ("INSERT INTO runs (task_id, name_tag, started_at) SELECT id, 'bhq-pilot-t2-r9-0000', 'now' FROM tasks WHERE number = 2", "already_started"),
+            ("DELETE FROM tasks WHERE number = 2", "no_task"),
+            ("UPDATE start_requests SET selection = 'not json'", "selection_unreadable"),
+        ];
+        for (change, code) in changes {
+            let w = World::full().await;
+            let second = w.new_task(2, "agreed").await;
+            w.start_waiting(second, Actor::User).await;
+            let ops = w.ops().await.len();
+            sqlx::query(change).execute(w.db.pool()).await.unwrap();
+            w.room();
+            let tried = w.runner.try_waiting(1, brief).await.unwrap();
+            let outcome = if code == "already_started" { "superseded" } else { "stale" };
+            assert_eq!(tried, Tried::Settled { outcome, code: code.into() }, "{change}");
+            assert_eq!((w.launches(), w.ops().await.len()), (1, ops), "{change}");
+            let text: String = w.one("SELECT outcome_text FROM start_requests").await;
+            assert!(text.starts_with(&format!("{code}: ")), "{change}: {text}");
+            assert_eq!(w.requests().await, [format!("1 settled {outcome}")], "{change}");
+        }
+        // A brief that cannot be launched from is stale too; files that cannot be read are a fault.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let unread = w.runner.try_waiting(1, |_| async { Ok(AtLaunch::Refused("task_files_unread", "a file cannot be read".into())) }).await.unwrap();
+        assert_eq!(unread, Tried::Waits { code: "task_files_unread".into(), faulted: true });
+        let none = w.runner.try_waiting(1, |_| async { Ok(AtLaunch::Refused("no_brief", "nothing under ## Brief".into())) }).await.unwrap();
+        assert_eq!(none, Tried::Settled { outcome: "stale", code: "no_brief".into() });
+        assert_eq!(w.launches(), 1);
+    }
+
+    /// A launch whose outcome is not known is never made again: its request
+    /// is uncertain, follows its operation, and is settled by the session's
+    /// name in the list or by the user's word.
+    #[tokio::test]
+    async fn a_claim_whose_launch_is_not_known_is_never_repeated() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        let Tried::Launched(report) = w.runner.try_waiting(1, brief).await.unwrap() else { panic!("not launched") };
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 uncertain -"]);
+        // Rounds and tries change nothing of it.
+        w.due_now().await;
+        for _ in 0..3 {
+            waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Nothing);
+        }
+        assert_eq!(w.launches(), 2);
+        // A cancel does not undo it.
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::NotWaiting("uncertain".into()));
+        // The user gives it up: settled, not started; still nothing launched again.
+        assert_eq!(w.runner.release(second, Actor::User).await.unwrap().code, "released");
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled not_started"]);
+        waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        assert_eq!(w.launches(), 2);
+
+        // Its session turns up by its name: the start is found, and the request settled as started.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        w.fake.launches.lock().unwrap().push_back(Launch::IsLostAndNothingRuns);
+        w.runner.try_waiting(1, brief).await.unwrap();
+        let name: String = w.one("SELECT name_tag FROM runs WHERE task_id = 2").await;
+        w.fake.show(SESSIONS[2], Some(&name), Shown::Working, &w.checkout().join(".claude/worktrees").join(&name));
+        assert_eq!(w.runner.look_again(second).await.unwrap().map(|report| report.code), Some("started"));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled started"]);
+        assert_eq!(w.launches(), 2);
+    }
+
+    /// What survives a restart of the app: a request that was not claimed
+    /// waits on, and is launched once by the new app; one whose claim was
+    /// written down and whose launch never left is settled as not started
+    /// and never launched; one whose launch may have left is uncertain until
+    /// its session's name settles it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_starts_survive_a_restart_on_either_side_of_their_claim_and_launch() {
+        // Before the claim: it is on file, and the new app launches it once.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::Driver).await;
+        let reopened = NativeDb::open(&NativeDb::file_under(&w.path("data"))).await.unwrap();
+        let (state, by): (String, String) = sqlx::query_as("SELECT state, requested_by FROM start_requests").fetch_one(reopened.pool()).await.unwrap();
+        assert_eq!((state.as_str(), by.as_str()), ("pending", "driver"));
+        w.room();
+        let after = w.reborn();
+        after.reconcile().await.unwrap();
+        assert!(matches!(after.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.launches(), w.requests().await), (2, vec!["1 settled started".to_string()]));
+
+        // After the claim, before the launch: the app goes away at that moment.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        *w.runner.after_the_claim.lock().unwrap() = Some((reached.clone(), go_on));
+        let runner = w.runner.clone();
+        let cut = tokio::spawn(async move { runner.try_waiting(1, brief).await });
+        reached.acquire().await.unwrap().forget();
+        cut.abort();
+        let _ = cut.await;
+        assert_eq!(w.requests().await, ["1 claimed -"]);
+        let after = w.reborn();
+        after.reconcile().await.unwrap();
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled not_started"]);
+        waiting::round(&w.db, &Bare(after.clone())).await.unwrap();
+        assert_eq!(after.try_waiting(1, brief).await.unwrap(), Tried::Nothing);
+        assert_eq!(w.launches(), 1, "a claim that never launched was launched after the restart");
+
+        // After the launch left, before its answer: uncertain, and never launched again.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.fake.gate.lock().unwrap() = Some(gate.clone());
+        let runner = w.runner.clone();
+        let cut = tokio::spawn(async move { runner.try_waiting(1, brief).await });
+        let limit = Instant::now() + Duration::from_secs(10);
+        while w.launches() < 2 {
+            assert!(Instant::now() < limit, "the launch was never made");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cut.abort();
+        let _ = cut.await;
+        *w.fake.gate.lock().unwrap() = None;
+        let after = w.reborn();
+        after.reconcile().await.unwrap();
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 uncertain -"]);
+        w.due_now().await;
+        waiting::round(&w.db, &Bare(after.clone())).await.unwrap();
+        assert_eq!(w.launches(), 2);
+        // The launch had been handed on: its session shows under its name.
+        let name: String = w.one("SELECT name_tag FROM runs WHERE task_id = 2").await;
+        w.fake.show(SESSIONS[2], Some(&name), Shown::Working, &w.checkout().join(".claude/worktrees").join(&name));
+        after.reconcile().await.unwrap();
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.launches(), w.requests().await), (2, vec!["1 settled started".to_string()]));
+    }
+
+    /// What is bounded is how often a request is looked at, never how long
+    /// it waits. Looks are paced, up to the longest pause; any number of
+    /// looks that cannot be made leaves it pending, its reason on view and
+    /// its pause no longer than the longest; and a request older than any
+    /// downtime is launched once there is room.
+    #[tokio::test]
+    async fn waiting_is_paced_and_never_abandoned() {
+        assert_eq!((waiting::pause_after(0), waiting::pause_after(1), waiting::pause_after(2)), (waiting::FIRST_PAUSE, waiting::FIRST_PAUSE * 2, waiting::FIRST_PAUSE * 4));
+        assert_eq!((waiting::pause_after(6), waiting::pause_after(60), waiting::pause_after(i64::MAX)), (waiting::LONGEST_PAUSE, waiting::LONGEST_PAUSE, waiting::LONGEST_PAUSE));
+
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        for n in 1..=40 {
+            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "registry_unreadable".into(), faulted: true }, "{n}");
+        }
+        let (state, because, faults, checks, next): (String, String, i64, i64, String) =
+            sqlx::query_as("SELECT state, waits_because, faults, checks, next_check_at FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), because.as_str(), faults, checks), ("pending", "registry_unreadable", 40, 40));
+        assert!(next <= deferred::at(waiting::LONGEST_PAUSE + Duration::from_secs(1)), "the pause grew past the longest: {next}");
+        // Many rounds in a row while the list cannot be read: the request is looked at only when due.
+        let reads = w.list_reads();
+        for _ in 0..10 {
+            waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        }
+        assert_eq!(w.list_reads(), reads, "a request that is not due was looked at");
+        // A look that was made clears the count; the room comes, and it is launched.
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "at_capacity".into(), faulted: false });
+        assert_eq!(w.one::<i64>("SELECT faults FROM start_requests").await, 0);
+        w.room();
+        assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
+        assert_eq!(w.launches(), 2);
+
+        // Asked for days ago, with the app away for all of it: still pending, and launched once there is room.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        sqlx::query("UPDATE start_requests SET created_at = '2020-01-01T00:00:00.000Z', next_check_at = '2020-01-01T00:00:05.000Z', checks = 900")
+            .execute(w.db.pool()).await.unwrap();
+        let after = w.reborn();
+        after.reconcile().await.unwrap();
+        assert_eq!(waiting::due(&w.db).await.unwrap(), [1]);
+        assert_eq!(after.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "at_capacity".into(), faulted: false });
+        assert_eq!(w.requests().await, ["1 pending -"]);
+        w.room();
+        assert!(matches!(after.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
+        assert_eq!(w.launches(), 2);
+
+        // A nudge brings the next look forward and touches only its own project.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES ('other', 99, 'user', '{}', '/n/other', 'pending', '2999-01-01T00:00:00.000Z', 'now')")
+            .execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE start_requests SET next_check_at = '2999-01-01T00:00:00.000Z'").execute(w.db.pool()).await.unwrap();
+        assert!(waiting::due(&w.db).await.unwrap().is_empty());
+        waiting::nudge(&w.db, "pilot").await.unwrap();
+        assert_eq!(waiting::due(&w.db).await.unwrap(), [1]);
+    }
+
+    /// Projects do not wait for each other: each one's first request is due
+    /// on its own, a cancel names its project, and a claim in one project
+    /// is not held back by requests of another.
+    #[tokio::test]
+    async fn projects_keep_their_waiting_starts_to_themselves() {
+        let w = World::full().await;
+        // Another project's requests: older than this project's, and pending.
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('other', '/u/other', '/n/other', 'x', 'now')").execute(w.db.pool()).await.unwrap();
+        let theirs = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('other', 1, 'tasks/001.md', 'X', 'agreed', 'now', 'now')").execute(w.db.pool()).await.unwrap().last_insert_rowid();
+        sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES ('other', ?, 'user', '{}', '/n/other', 'pending', '2000-01-01T00:00:00.000Z', 'now')")
+            .bind(theirs).execute(w.db.pool()).await.unwrap();
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(word(&w.start_waiting(second, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests WHERE id = 2").await, "at_capacity", "a request of another project put this one in line behind it");
+        w.due_now().await;
+        assert_eq!(waiting::due(&w.db).await.unwrap(), [1, 2]);
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::NotFound);
+        w.room();
+        assert!(matches!(w.runner.try_waiting(2, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
+        assert_eq!(w.one::<String>("SELECT state FROM start_requests WHERE id = 1").await, "pending");
+    }
+
+    /// A start made otherwise while a request of the task waits supersedes
+    /// that request in the change that reserves its run: the task is never
+    /// given a second session from it, also once that run is over and the
+    /// request would pass every other check.
+    #[tokio::test]
+    async fn a_start_made_otherwise_supersedes_the_tasks_waiting_request() {
+        let w = World::full().await;
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        w.start_waiting(second, Actor::User).await;
+        w.start_waiting(third, Actor::User).await;
+        w.room();
+        // Task 3 is started now, past the line, by a start that does not wait.
+        assert_eq!(word(&w.runner.start(third, "brief", Actor::Driver).await.unwrap()), (State::Succeeded, "started"));
+        assert_eq!(w.requests().await, ["1 pending -", "2 settled superseded"]);
+        let text: String = w.one("SELECT outcome_text FROM start_requests WHERE id = 2").await;
+        assert!(text.starts_with("already_started: start operation"), "{text}");
+        // Its session is removed, its status stays `running`, and it is not held: nothing of request 2 comes back.
+        assert_eq!(w.runner.remove(third, Actor::User, None).await.unwrap().code, "removed");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE task_id = 3 AND ended_at IS NULL").await, 0);
+        w.fake.show(SESSIONS[1], None, Shown::NoProcess, &w.checkout().join(".claude/worktrees/c-task"));
+        w.due_now().await;
+        for _ in 0..3 {
+            waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+            w.due_now().await;
+        }
+        let launched_for_third = w.fake.commands().iter().filter(|call| call.starts_with("launch bhq-pilot-t3-")).count();
+        assert_eq!(launched_for_third, 1, "the superseded request launched task 3 again");
+        assert_eq!(w.one::<String>("SELECT state FROM start_requests WHERE id = 2").await, "settled");
+    }
+
+    /// Stand-in evidence (a fake list, not a real Claude Code worker) of what
+    /// holds a project's place today. A session the list shows idle and done
+    /// with a process (`pid`) is alive, and counts toward the limit
+    /// (`others_in`): a start that waits behind it stays pending, looked at
+    /// on its pace, and nothing is stopped for it. Not even when the
+    /// session's last turn end said that nothing is in flight or scheduled
+    /// (`Word::AtRest`): idle is not at rest, at rest is not "no work left",
+    /// and freeing the place would mean stopping a session, which a waiting
+    /// start never does. Only the process going away (here: shown with no
+    /// process, as a stop, an exit or a removal leaves it) makes room.
+    #[tokio::test]
+    async fn an_idle_done_worker_with_a_process_keeps_its_place_and_nothing_stops_it() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.show(SESSIONS[0], Shown::Idle);
+        w.told(Word::AtRest).await;
+        assert_eq!(word(&w.start_waiting(second, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        for _ in 0..5 {
+            w.due_now().await;
+            waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        }
+        let (state, because, checks, said): (String, String, i64, String) = sqlx::query_as("SELECT state, waits_because, checks, wait_text FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), because.as_str()), ("pending", "at_capacity"));
+        assert!(checks >= 5, "{checks}");
+        // Why it waits names what holds the place, and that bot-hq does not stop it.
+        assert!(said.contains("Holding places: task 1 (idle)") && said.contains("bot-hq does not stop it to make room"), "{said}");
+        assert!(w.fake.commands().iter().all(|call| call.starts_with("launch bhq-pilot-t1-")), "something was done to a session for a waiting start: {:?}", w.fake.commands());
+        let row = w.fake.rows.lock().unwrap()[0].clone();
+        assert_eq!((row["pid"].as_i64(), row["status"].as_str(), row["state"].as_str()), (Some(4242), Some("idle"), Some("done")));
+        // The process goes away: the next look finds room, and the start is made.
+        w.room();
+        w.due_now().await;
+        waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled started"]);
+        assert_eq!(w.launches(), 2);
+    }
+
+    /// A hold is the user's brake on what bot-hq does by itself: a start of a
+    /// held task that finds no room does not wait, and says why; a start of
+    /// it when there is room is as before.
+    #[tokio::test]
+    async fn a_held_tasks_start_does_not_wait_for_room() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = ?").bind(second).execute(w.db.pool()).await.unwrap();
+        let refused = w.start_waiting(second, Actor::User).await;
+        assert_eq!(word(&refused), (State::Failed, "at_capacity"), "{refused:?}");
+        assert!(refused.text.contains("on hold, so its start does not wait"), "{}", refused.text);
+        assert!(w.requests().await.is_empty());
+        w.room();
+        assert_eq!(word(&w.start_waiting(second, Actor::User).await), (State::Succeeded, "started"));
+    }
+
+    /// A launch that breaks off in bot-hq after its claim (an error, not an
+    /// answer) settles its operation at once from what is on record, and the
+    /// request follows: it does not stay claimed until a restart, and it is
+    /// not launched again.
+    #[tokio::test]
+    async fn a_claim_whose_launch_breaks_off_in_bot_hq_is_settled_at_once() {
+        for (trigger, expect) in [
+            ("CREATE TRIGGER no_run BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'the run could not be written'); END", "settled not_started"),
+            ("CREATE TRIGGER no_launch BEFORE UPDATE OF launch_settings_path ON runs BEGIN SELECT RAISE(ABORT, 'the launch could not be written'); END", "settled not_started"),
+        ] {
+            let w = World::full().await;
+            let second = w.new_task(2, "agreed").await;
+            w.start_waiting(second, Actor::User).await;
+            w.room();
+            sqlx::query(trigger).execute(w.db.pool()).await.unwrap();
+            assert!(w.runner.try_waiting(1, brief).await.is_err(), "{trigger}");
+            assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start' ORDER BY id DESC LIMIT 1").await, "failed", "{trigger}");
+            waiting::follow_claims(&w.db).await.unwrap();
+            assert_eq!(w.requests().await, [expect.replace("settled", "1 settled")], "{trigger}");
+            assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE task_id = 2 AND ended_at IS NULL").await, 0, "{trigger}");
+            assert_eq!(w.launches(), 1, "{trigger}");
+            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Nothing);
+        }
+    }
+
+    /// The claim's own statement asks everything again: a change that comes
+    /// after the checks and before the claim (here: while the brief is read)
+    /// lands no claim and writes no operation; the request is looked at
+    /// again on its pace, and that look settles it.
+    #[tokio::test]
+    async fn the_claim_itself_turns_away_what_changed_after_the_checks() {
+        let changes: [(&str, &str, &str); 5] = [
+            ("UPDATE tasks SET hold = 1 WHERE number = 2", "stale", "on_hold"),
+            ("UPDATE tasks SET status = 'done' WHERE number = 2", "stale", "not_agreed"),
+            ("UPDATE tasks SET problem = 'gone' WHERE number = 2", "stale", "task_problem"),
+            ("UPDATE projects_native SET checkout_path = '/somewhere/else'", "stale", "checkout_changed"),
+            ("INSERT INTO runs (task_id, name_tag, started_at) SELECT id, 'bhq-pilot-t2-r9-0000', 'now' FROM tasks WHERE number = 2", "superseded", "already_started"),
+        ];
+        for (change, outcome, code) in changes {
+            let w = World::full().await;
+            let second = w.new_task(2, "agreed").await;
+            w.start_waiting(second, Actor::User).await;
+            w.room();
+            let ops = w.ops().await.len();
+            let db = w.db.clone();
+            let meanwhile = move |_task: i64| {
+                let db = db.clone();
+                async move {
+                    sqlx::query(change).execute(db.pool()).await.unwrap();
+                    Ok(AtLaunch::Brief("brief".to_string()))
+                }
+            };
+            assert_eq!(w.runner.try_waiting(1, meanwhile).await.unwrap(), Tried::Nothing, "{change}");
+            assert_eq!((w.ops().await.len(), w.launches()), (ops, 1), "{change}: a claim or a launch was made");
+            let (state, because): (String, String) = sqlx::query_as("SELECT state, waits_because FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
+            assert_eq!((state.as_str(), because.as_str()), ("pending", "rechecking"), "{change}");
+            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Settled { outcome, code: code.into() }, "{change}");
+        }
+        // A cancel in the same moment: no claim either, and the request stays cancelled.
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let db = w.db.clone();
+        let cancelling = move |_task: i64| {
+            let db = db.clone();
+            async move {
+                assert_eq!(waiting::cancel(&db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
+                Ok(AtLaunch::Brief("brief".to_string()))
+            }
+        };
+        assert_eq!(w.runner.try_waiting(1, cancelling).await.unwrap(), Tried::Nothing);
+        assert_eq!((w.requests().await, w.launches()), (vec!["1 cancelled -".to_string()], 1));
+    }
+
+    /// A launch that breaks off in bot-hq after it may have left is not known,
+    /// never made again, and settled by the session's name; one that broke off
+    /// after its session was recorded is started.
+    #[tokio::test]
+    async fn a_launch_that_breaks_off_after_it_left_is_never_made_again() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        sqlx::query("CREATE TRIGGER no_session BEFORE UPDATE OF claude_session_id ON runs BEGIN SELECT RAISE(ABORT, 'the session could not be written'); END").execute(w.db.pool()).await.unwrap();
+        assert!(w.runner.try_waiting(1, brief).await.is_err());
+        assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start' ORDER BY id DESC LIMIT 1").await, "unknown");
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!(w.requests().await, ["1 uncertain -"]);
+        w.due_now().await;
+        waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        assert_eq!(w.launches(), 2, "a launch that may have left was made again");
+        sqlx::query("DROP TRIGGER no_session").execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.runner.look_again(second).await.unwrap().map(|report| report.code), Some("started"));
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.requests().await, w.launches()), (vec!["1 settled started".to_string()], 2));
+
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        sqlx::query("CREATE TRIGGER no_status BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'the status could not be written'); END").execute(w.db.pool()).await.unwrap();
+        assert!(w.runner.try_waiting(1, brief).await.is_err());
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.requests().await, w.launches()), (vec!["1 settled started".to_string()], 2));
+    }
+
+    /// A start that waits for room, or is refused, ends no view: the client
+    /// left in the view of the task's last run stays as it is. Only a start
+    /// that launches sees it out, just before its launch.
+    #[tokio::test]
+    async fn only_a_start_that_launches_ends_the_last_runs_view() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at, ended_at) VALUES (?, 'bhq-pilot-t2-r1-0000', 'old-session', 'old-sess', 'then', 'then')")
+            .bind(second).execute(w.db.pool()).await.unwrap();
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        let (report, left) = w.runner.start_when_viewed(second, "brief", Actor::User, Default::default(), None, WhenBusy::Wait).await.unwrap();
+        assert_eq!((word(&report), left), ((State::Waiting, "waiting_for_room"), None));
+        assert_eq!(w.runner.start_when_viewed(second, "brief", Actor::Driver, Default::default(), None, WhenBusy::Wait).await.unwrap().0.code, "already_waiting");
+        assert!(views.asked().is_empty(), "a start that waits ended a view: {:?}", views.asked());
+        waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap();
+        w.room();
+        let (report, _) = w.runner.start_when_viewed(second, "brief", Actor::User, Default::default(), None, WhenBusy::Wait).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"));
+        assert!(!views.asked().is_empty(), "a start that launched did not see the last run's view out");
+    }
+
+    /// A look that could not be made keeps the line's order: the request
+    /// keeps its place, a newer start waits behind it (`queued_behind`) even
+    /// with room, no round and no try passes it, and once its look can be
+    /// made again it is the one launched.
+    #[tokio::test]
+    async fn a_fault_at_the_head_keeps_the_lines_order() {
+        let w = World::full().await;
+        let (second, third) = (w.new_task(2, "agreed").await, w.new_task(3, "agreed").await);
+        w.start_waiting(second, Actor::User).await;
+        w.room();
+        let unread = w.runner.try_waiting(1, |_| async { anyhow::bail!("the library could not be read") }).await.unwrap();
+        assert_eq!(unread, Tried::Waits { code: "brief_unread".into(), faulted: true });
+        assert_eq!(word(&w.start_waiting(third, Actor::User).await), (State::Waiting, "waiting_for_room"));
+        assert_eq!(w.one::<String>("SELECT waits_because FROM start_requests WHERE id = 2").await, "queued_behind");
+        // The newer one is neither due nor claimable while the older waits.
+        w.due_now().await;
+        assert_eq!(waiting::due(&w.db).await.unwrap(), [1]);
+        assert_eq!(w.runner.try_waiting(2, brief).await.unwrap(), Tried::Nothing);
+        assert_eq!(w.launches(), 1);
+        // Its look can be made again: the older one is launched, and the newer waits for room.
+        waiting::round(&w.db, &Bare(w.runner.clone())).await.unwrap();
+        assert_eq!(w.requests().await, ["1 settled started", "2 pending -"]);
+        let launched: Vec<String> = w.fake.commands().into_iter().filter(|call| call.starts_with("launch ")).collect();
+        assert!(launched[1].starts_with("launch bhq-pilot-t2-"), "{launched:?}");
     }
 }

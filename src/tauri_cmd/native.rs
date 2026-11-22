@@ -35,6 +35,7 @@ use crate::native::area::{Changed, Config, LimitRefused, Native, NativeHandle, S
 use crate::native::board::{Board, NativeProjectView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
 use crate::native::library::{self, Library, PushKind, PushSeen};
+use crate::native::deferred::Cancelled;
 use crate::native::runner::{Actor, Report, SentAgain, State};
 use crate::native::tasks::{Created, FileRead, Logged, Marked, Synced};
 use crate::native::view::Opened;
@@ -113,6 +114,9 @@ pub struct TaskStartedView {
     /// A client in the view of the task's last session that has still not
     /// ended, in words.
     pub left_over: Option<String>,
+    /// The start request it waits as, when the start waits for room
+    /// (`report.state` is `waiting`).
+    pub request: Option<i64>,
 }
 
 /// A message that was saved for a task's session, and what became of
@@ -247,6 +251,7 @@ impl From<Report> for ReportView {
             State::Failed => "failed",
             State::Unknown => "unknown",
             State::Nothing => "nothing",
+            State::Waiting => "waiting",
         };
         Self { op: report.op, run: report.run, state: state.to_string(), code: report.code.to_string(), text: report.text }
     }
@@ -278,7 +283,7 @@ impl From<Marked> for MarkedView {
 
 impl From<Started> for TaskStartedView {
     fn from(started: Started) -> Self {
-        Self { report: started.report.into(), log: started.logged.map(log_line), left_over: started.left_over }
+        Self { report: started.report.into(), log: started.logged.map(log_line), left_over: started.left_over, request: started.request }
     }
 }
 
@@ -607,12 +612,48 @@ pub async fn native_task_set_status(native: tauri::State<'_, Arc<NativeHandle>>,
     Ok(area.mark(task, &status, Actor::User).await?.into())
 }
 
-/// Start the task's session, from its file as it is now.
+/// Start the task's session, from its file as it is now. When the project
+/// has no room for it now (its limit is reached, or its checkout is taken),
+/// the start waits for room as a start request instead of being refused,
+/// and is launched when there is room unless it is cancelled first
+/// ([`Native::start_asked`]).
 #[tauri::command]
 #[specta::specta]
 pub async fn native_task_start(native: tauri::State<'_, Arc<NativeHandle>>, task: i64, failure: Option<i64>) -> Result<TaskStartedView, AppError> {
     let area = admitted(&native)?;
-    Ok(area.start_selected(task, Actor::User, Default::default(),failure).await?.into())
+    Ok(area.start_asked(task, Actor::User, Default::default(), failure).await?.into())
+}
+
+/// What became of the word to cancel a start that waits for room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct StartCancelView {
+    /// Whether it was cancelled now: nothing was or will be launched for it.
+    pub cancelled: bool,
+    /// When it was not: the request's state now (`claimed`, `uncertain`,
+    /// `settled` or `cancelled`). A claimed start is not undone.
+    pub state: Option<String>,
+    pub text: String,
+}
+
+/// Cancel a start request of `project` that waits for room. A request of
+/// another project is not found.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_start_request_cancel(native: tauri::State<'_, Arc<NativeHandle>>, project: String, request: i64) -> Result<StartCancelView, AppError> {
+    let area = admitted(&native)?;
+    let view = match area.cancel_start(&project, request, Actor::User).await? {
+        Cancelled::Done => StartCancelView { cancelled: true, state: Some("cancelled".into()), text: format!("Start request {request} is cancelled: nothing was launched for it, and nothing will be.") },
+        Cancelled::NotWaiting(state) => {
+            let text = match state.as_str() {
+                "claimed" | "uncertain" => format!("Start request {request} was already claimed: its launch may be under way and is not undone. The task shows what came of it."),
+                _ => format!("Start request {request} no longer waits ({state}): nothing was changed."),
+            };
+            StartCancelView { cancelled: false, state: Some(state), text }
+        }
+        Cancelled::NotFound => return Err(AppError::NotFound(format!("start request {request} of `{project}`"))),
+        Cancelled::NotTheDrivers => return Err(AppError::Unauthorized("only the Driver's own start requests are the Driver's to cancel".into())),
+    };
+    Ok(view)
 }
 
 /// Send the task's session a message. It is saved first; the answer says
@@ -852,7 +893,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}}));
         assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None }).log, None);
 
-        let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()) });
+        let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()), request: None });
         assert_eq!((started.report.code.as_str(), started.log.map(|log| log.written), started.left_over.as_deref()), ("started", Some(true), Some("a client has not ended")));
     }
 
@@ -894,8 +935,8 @@ mod tests {
         let look = LookView::from(Synced { problems: vec![("tasks/notes.md".into(), "it has no front matter".into())], complete: false });
         assert_eq!(serde_json::to_value(&look).unwrap(), json!({"problems": [{"path": "tasks/notes.md", "why": "it has no front matter"}], "complete": false}));
 
-        let task = TaskView { trust_failure: None, id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None };
-        let detail = TaskDetail { project: "pilot".into(), task, runs: vec![], ops: vec![] };
+        let task = TaskView { trust_failure: None, id: 1, number: 1, title: "A".into(), file_path: "tasks/001-a.md".into(), status: "idea".into(), status_by: None, status_at: None, hold: false, problem: None, undecided: 0, unsettled: vec![], run: None, start_request: None };
+        let detail = TaskDetail { project: "pilot".into(), task, runs: vec![], ops: vec![], start_requests: vec![] };
         let file = FileRead { path: "tasks/001-a.md".into(), source: Some("https://example.invalid/1".into()), brief: "Do it.".into(), decisions: String::new(), log: "- a line".into() };
         let page = TaskPageView::from(TaskPage { detail: detail.clone(), file: Some(file), file_problem: None });
         assert_eq!(serde_json::to_value(&page).unwrap()["file"], json!({"path": "tasks/001-a.md", "source": "https://example.invalid/1", "brief": "Do it.", "decisions": "", "log": "- a line"}));

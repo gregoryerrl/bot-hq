@@ -59,6 +59,7 @@ function run(over: Partial<RunView> = {}): RunView {
 function task(over: Partial<TaskView> = {}): TaskView {
   return {
     id: 10,
+    start_request: null,
     number: 1,
     title: "Tidy the README",
     file_path: "tasks/0001-tidy-the-readme.md",
@@ -304,6 +305,90 @@ describe("ProjectPlanner", () => {
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop" }));
     await waitFor(() => expect(asked("native_task_stop")).toEqual([{ task: 3, run: 2 }]));
+  });
+
+  it("starts with the ordinary Start, and says that a start that waits for room did not start", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([task({ id: 2, number: 2, status: "agreed" })]),
+      native_task_start: {
+        report: { op: 4, run: null, state: "waiting", code: "waiting_for_room", text: "1 tasks of `pilot` are running; its limit is 1. Nothing was launched: the start waits for room as start request 5." },
+        log: null,
+        left_over: null,
+        request: 5,
+      },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+    expect(await screen.findByText("Start: waiting for room")).toBeTruthy();
+    expect(screen.getByText("waiting_for_room")).toBeTruthy();
+    expect(asked("native_task_start")).toEqual([{ task: 2 }]);
+    // No second question was asked of the user, and nothing more was asked of the backend.
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shows a start that waits, why, and offers only its cancel, of the request the row showed", async () => {
+    const waiting = {
+      id: 5,
+      task: 2,
+      by: "driver",
+      state: "pending",
+      model: null,
+      effort: null,
+      waits_because: "at_capacity",
+      wait_text: "1 tasks of `pilot` are running; its limit is 1",
+      checks: 2,
+      next_check_at: "2026-11-12T01:00:30Z",
+      request_op: 4,
+      claim_op: null,
+      outcome: null,
+      outcome_text: null,
+      cancelled_by: null,
+      created_at: "2026-11-12T01:00:00Z",
+      claimed_at: null,
+      ended_at: null,
+    };
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 2, number: 2, status: "agreed", start_request: waiting }),
+        task({ id: 3, number: 3, status: "agreed", start_request: { ...waiting, id: 6, task: 3, state: "claimed", claim_op: 9 } }),
+      ]),
+      native_start_request_cancel: { cancelled: true, state: "cancelled", text: "Start request 5 is cancelled: nothing was launched for it, and nothing will be." },
+    });
+    renderPlanner();
+    const row = await screen.findByTestId("task-2");
+    expect(within(row).getByText("waiting to start")).toBeTruthy();
+    expect(within(row).getByText(/Waiting to start \(request 5, asked for by the Driver\): the project is running as many tasks as its limit allows\. Nothing has been launched yet\./)).toBeTruthy();
+    expect(within(row).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Cancel waiting start"]);
+    // A claimed start is being launched: nothing to cancel, and no second start.
+    const claimed = screen.getByTestId("task-3");
+    expect(within(claimed).queryAllByRole("button")).toEqual([]);
+    expect(within(claimed).getByText(/is being launched now\. It can no longer be cancelled\./)).toBeTruthy();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Cancel waiting start" }));
+    expect(await screen.findByText("Cancel the waiting start: done")).toBeTruthy();
+    expect(asked("native_start_request_cancel")).toEqual([{ project: "pilot", request: 5 }]);
+    expect(asked("native_task_start")).toEqual([]);
+  });
+
+  it("says when a cancel came too late, and undoes nothing", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({
+          id: 2,
+          number: 2,
+          status: "agreed",
+          start_request: { id: 5, task: 2, by: "user", state: "pending", model: null, effort: null, waits_because: "checkout_in_use", wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, created_at: "2026-11-12T01:00:00Z", claimed_at: null, ended_at: null },
+        }),
+      ]),
+      native_start_request_cancel: { cancelled: false, state: "claimed", text: "Start request 5 was already claimed: its launch may be under way and is not undone. The task shows what came of it." },
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel waiting start" }));
+    expect(await screen.findByText("Cancel the waiting start: not done")).toBeTruthy();
+    expect(screen.getByText(/already claimed: its launch may be under way and is not undone/)).toBeTruthy();
   });
 
   it("starts, agrees, holds and looks without asking twice, and shows each answer", async () => {

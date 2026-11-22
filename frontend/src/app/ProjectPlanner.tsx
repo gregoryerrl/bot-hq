@@ -11,6 +11,7 @@ import type {
   LookView,
   MarkedView,
   ReportView,
+  StartCancelView,
   TaskStartedView,
   TaskView,
 } from "../lib/bindings";
@@ -26,11 +27,14 @@ import {
   describeLook,
   describeMarked,
   describeReport,
+  describeStartCancel,
   describeStarted,
   LIMIT_BOUNDS,
   limitOf,
   messageNotes,
   projectCounts,
+  START_WORDS,
+  startRequestNotes,
   tasksByStatus,
   unsettledNotes,
   type Outcome,
@@ -101,6 +105,12 @@ function ProjectPlannerOf() {
     switch (what) {
       case "start":
         return void action.run("Start", () => invoke<TaskStartedView>("native_task_start", task.trust_failure ? {task:task.id,failure:task.trust_failure} : { task: task.id }), describeStarted);
+      case "cancel_start": {
+        // The request the row showed, and no other the task may have by then.
+        const request = task.start_request?.id;
+        if (request === undefined) return;
+        return void action.run("Cancel the waiting start", () => invoke<StartCancelView>("native_start_request_cancel", { project, request }), describeStartCancel);
+      }
       case "open":
         // The click is carried to the task's page, which opens the terminal for it: of the
         // run this row showed, and of no other the task may have by then.
@@ -293,6 +303,7 @@ function ProjectPlannerOf() {
 
 const ACTION_LABEL: Record<RowAction, string> = {
   start: "Start",
+  cancel_start: "Cancel waiting start",
   open: "Terminal",
   message: "Message…",
   deliver_now: "Deliver now",
@@ -339,6 +350,11 @@ function TaskRow({
             on hold
           </Chip>
         )}
+        {task.start_request?.state === "pending" && (
+          <Chip tone="tertiary" title="Its start waits for room in the project: nothing has been launched yet" className="cursor-default">
+            waiting to start
+          </Chip>
+        )}
       </div>
 
       {task.trust_failure && actions.includes("start") && <CheckoutTrust key={task.trust_failure} project={project} task={task.id} failure={task.trust_failure} busy={busy} retry={()=>onAct("start")} />}
@@ -362,7 +378,7 @@ function TaskRow({
         </p>
       ))}
 
-      <NoteLines notes={[...messageNotes(task), ...unsettled.notes]} className="mt-1" />
+      <NoteLines notes={[...startRequestNotes(task.start_request), ...messageNotes(task), ...unsettled.notes]} className="mt-1" />
 
       {(actions.length > 0 || task.status === "idea") && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -376,8 +392,9 @@ function TaskRow({
               key={what}
               size="sm"
               variant={what === "start" ? "primary" : "secondary"}
-              tone={what === "stop" || what === "deliver_now" ? "warning" : undefined}
+              tone={what === "stop" || what === "deliver_now" || what === "cancel_start" ? "warning" : undefined}
               disabled={busy}
+              title={what === "start" ? START_WORDS : undefined}
               onClick={() => onAct(what)}
             >
               {ACTION_LABEL[what]}

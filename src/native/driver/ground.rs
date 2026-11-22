@@ -364,6 +364,10 @@ enum Outcome {
     /// (`already_started`): none was started again, and the task is not "not
     /// started". A claim that it was started stands.
     HasRun,
+    /// A start that was asked to wait and found no room: it waits as a
+    /// start request (state `waiting`). Nothing was launched yet, so it is
+    /// neither started nor refused.
+    Waiting,
 }
 
 impl Outcome {
@@ -373,6 +377,7 @@ impl Outcome {
             Outcome::Refused => "refused",
             Outcome::Unknown => "outcome not known",
             Outcome::HasRun => "not started again, as it already has a run",
+            Outcome::Waiting => "not started yet: it waits for room in the project as a start request, launched by bot-hq when there is room unless it is withdrawn first",
         }
     }
 }
@@ -416,6 +421,7 @@ fn outcome_of(tool: &str, item: &Value) -> Outcome {
     let word = |name: &str| said.as_ref().and_then(|said| said.get(name)).and_then(Value::as_str).map(str::to_string);
     match (word("state").as_deref(), word("code").as_deref()) {
         (Some("unknown"), _) => Outcome::Unknown,
+        (Some("waiting"), _) => Outcome::Waiting,
         (Some(_), Some("already_started")) => Outcome::HasRun,
         _ => Outcome::Refused,
     }
@@ -484,6 +490,7 @@ fn plainly(tool: &str, task: Option<i64>) -> Option<String> {
         ("task_mark", None) => "marking a task's status".to_string(),
         ("task_follow_up", Some(task)) => format!("saving a message for task id {task}'s session"),
         ("task_follow_up", None) => "saving a message for a task's session".to_string(),
+        ("task_start_withdraw", _) => "withdrawing a start request that waited for room".to_string(),
         _ => return None,
     })
 }
@@ -561,7 +568,7 @@ fn told(changes: &Changes) -> String {
     let mut first: Vec<usize> = (0..changes.len()).collect();
     first.sort_by_key(|at| {
         let came = &changes[*at].came;
-        match (came.contains(&Outcome::Unknown), came.iter().any(|outcome| matches!(outcome, Outcome::Refused | Outcome::HasRun))) {
+        match (came.contains(&Outcome::Unknown), came.iter().any(|outcome| matches!(outcome, Outcome::Refused | Outcome::HasRun | Outcome::Waiting))) {
             (true, _) => 0,
             (false, true) => 1,
             (false, false) => 2,
@@ -595,6 +602,9 @@ fn as_it_came(changes: &Changes) -> String {
     if came(Outcome::HasRun) {
         said.push("what already has a run was not started again: the planner shows that run");
     }
+    if came(Outcome::Waiting) {
+        said.push("what waits for room was not started yet: do not say that it was started; bot-hq launches it by itself when there is room, and the planner shows it waiting");
+    }
     format!("Tell each as it came out: {}.", said.join("; "))
 }
 
@@ -605,7 +615,7 @@ fn as_it_came(changes: &Changes) -> String {
 fn turn_note(ended: Ended, changes: &Changes) -> Option<String> {
     let came = |outcome: Outcome| changes.iter().any(|change| change.came.contains(&outcome));
     match ended {
-        Ended::Completed if !came(Outcome::Refused) && !came(Outcome::Unknown) && !came(Outcome::HasRun) => None,
+        Ended::Completed if !came(Outcome::Refused) && !came(Outcome::Unknown) && !came(Outcome::HasRun) && !came(Outcome::Waiting) => None,
         Ended::Completed => Some(format!("[bot-hq status] What bot-hq recorded of the Driver's last turn: {}. {}", told(changes), as_it_came(changes))),
         Ended::Failed | Ended::Interrupted => {
             let how = if ended == Ended::Failed { "failed" } else { "was interrupted" };
@@ -655,7 +665,7 @@ fn kind_of_tool(tool: &str) -> Option<Kind> {
         "library_search" | "library_read" | "tasks_list" | "task_read" | "task_report" | "github_issue" | "github_pr" | "github_list" | "github_text"
         | "web_search" | "web_fetch" => Some(Kind::Checked),
         "task_start" | "research_start" => Some(Kind::Started),
-        "library_write" | "task_write" | "task_mark" | "task_follow_up" => Some(Kind::Changed),
+        "library_write" | "task_write" | "task_mark" | "task_follow_up" | "task_start_withdraw" => Some(Kind::Changed),
         _ => None,
     }
 }
@@ -675,6 +685,8 @@ impl Ledger {
             Outcome::Done | Outcome::HasRun => tally.done += 1,
             Outcome::Refused => tally.failed += 1,
             Outcome::Unknown => tally.unknown += 1,
+            // Nothing was launched, and nothing was refused: it supports no claim of either.
+            Outcome::Waiting => {}
         }
     }
 
@@ -1106,6 +1118,23 @@ mod tests {
         ledger.observe("item/completed", &start("i2", "t2", 9, "failed", "at_capacity"));
         ledger.observe("item/completed", &start("i3", "t2", 7, "failed", "already_started"));
         assert!(ledger.observe("turn/completed", &turn("t2", "completed")).is_some_and(|note| note.contains("starting task id 9: refused")));
+    }
+
+    /// A start that waits for room is told as not started yet: neither done
+    /// nor refused, and a claim that the task was started is not supported
+    /// by it. Withdrawing such a request is a change of its own.
+    #[test]
+    fn a_start_that_waits_for_room_is_told_as_not_started_yet() {
+        let mut ledger = Ledger::default();
+        ledger.observe("item/completed", &start("i1", "t1", 7, "waiting", "waiting_for_room"));
+        let note = ledger.observe("turn/completed", &turn("t1", "completed")).expect("a status note");
+        assert!(note.contains("starting task id 7: not started yet: it waits for room") && note.contains("do not say that it was started"), "{note}");
+        assert!(!note.contains("refused") && !note.contains(": done"), "{note}");
+        assert_eq!(standing(&ledger, "I started the task."), Some(Standing::NotDone), "a start that waits supported a claim that it was started");
+        let mut ledger = Ledger::default();
+        ledger.observe("item/completed", &answered("i2", "t2", "task_start_withdraw", json!({"request": 1}), true, "{\"withdrawn\":true}"));
+        assert!(ledger.observe("turn/completed", &turn("t2", "completed")).is_none(), "a withdrawal that was done is news");
+        assert_eq!(kind_of_tool("task_start_withdraw"), Some(Kind::Changed));
     }
 
     /// Codex's own work done before a turn broke off is kept too: a change

@@ -200,6 +200,65 @@ ALTER TABLE runs ADD COLUMN told_unsure INTEGER;
 ALTER TABLE driver_turns ADD COLUMN carries TEXT;
 ";
 
+/// The one schema step that adds `start_requests` (2026-11-22): a start that
+/// waits for room in its project, durably (`runner.rs`, `deferred.rs`). It
+/// adds one table and its indexes, and nothing else: no column of another
+/// table, no foreign key, no trigger. Every statement is safe to run again.
+///
+/// **Its version number is given at integration, not here.** The step from
+/// schema 2 to 3 belongs to the native archive work, which is not on this
+/// build's base; this step does not take that number, nor one after a step
+/// that is not here. So on this base it is taken on every open, after the
+/// versioned step and in a change of its own, with the stamp left at 2; a
+/// file that is refused gets none of it. At integration it becomes the one
+/// versioned step after the archive's, `UPGRADE_3_TO_4`, with exactly these
+/// statements, chained after 1 → 2 and 2 → 3 in the one upgrade transaction
+/// with the one stamp (4): the contract is in ARCHITECTURE.md §Native tasks,
+/// "Integration contract for the schema".
+///
+/// - `state`: `pending` (waits; nothing was launched for it, and it can be
+///   cancelled), `claimed` (its start operation `claim_op` was written in
+///   the same change that took it; the launch is that operation's),
+///   `uncertain` (that operation's outcome is not known: it is never
+///   repeated, and follows the operation when the operation settles),
+///   `settled` (over: `outcome` says how) and `cancelled` (over, before any
+///   claim, by `cancelled_by`).
+/// - At most one request of a task is open (`pending`, `claimed` or
+///   `uncertain`): `start_requests_open`. A start operation is the claim of
+///   one request at most: `start_requests_claim`.
+/// - `request_op` is the operation that was refused for room when the
+///   request was made (none when nothing was written for it then).
+/// - `checkout_path` is the project's checkout when it was asked: a request
+///   is never launched into another one.
+pub const STEP_START_REQUESTS: &str = r#"
+CREATE TABLE IF NOT EXISTS start_requests (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    project        TEXT NOT NULL,
+    task_id        INTEGER NOT NULL,
+    requested_by   TEXT NOT NULL CHECK (requested_by IN ('user','driver')),
+    selection      TEXT NOT NULL,
+    checkout_path  TEXT NOT NULL,
+    request_op     INTEGER,
+    state          TEXT NOT NULL CHECK (state IN ('pending','claimed','uncertain','settled','cancelled')),
+    waits_because  TEXT,
+    wait_text      TEXT,
+    checks         INTEGER NOT NULL DEFAULT 0,
+    faults         INTEGER NOT NULL DEFAULT 0,
+    next_check_at  TEXT NOT NULL,
+    claim_op       INTEGER,
+    outcome        TEXT,
+    outcome_text   TEXT,
+    cancelled_by   TEXT CHECK (cancelled_by IN ('user','driver')),
+    created_at     TEXT NOT NULL,
+    claimed_at     TEXT,
+    ended_at       TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS start_requests_open ON start_requests (task_id) WHERE state IN ('pending','claimed','uncertain');
+CREATE UNIQUE INDEX IF NOT EXISTS start_requests_claim ON start_requests (claim_op) WHERE claim_op IS NOT NULL;
+CREATE INDEX IF NOT EXISTS start_requests_line ON start_requests (project, state, id);
+"#;
+
+
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -335,9 +394,31 @@ impl NativeDb {
         Self::prepare(pool).await
     }
 
+    /// Bring the file to this build's schema ([`Self::versioned`]), then add
+    /// `start_requests` ([`STEP_START_REQUESTS`], until it has its version
+    /// number). A file that is refused is refused before any of it is written.
+    async fn prepare(pool: SqlitePool) -> Result<Self> {
+        let db = Self::versioned(pool).await?;
+        if let Err(failed) = db.add_start_requests().await {
+            db.pool.close().await;
+            return Err(failed);
+        }
+        Ok(db)
+    }
+
+    /// Take [`STEP_START_REQUESTS`], in one change that takes the writer's
+    /// place. What is there already is left as it is. Removed at integration,
+    /// when the step is `UPGRADE_3_TO_4`.
+    async fn add_start_requests(&self) -> Result<()> {
+        let mut tx = self.begin_writing().await.context("starting the step that adds start_requests")?;
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(STEP_START_REQUESTS)).await.context("adding start_requests")?;
+        tx.commit().await.context("saving start_requests")?;
+        Ok(())
+    }
+
     /// Create the schema on a new file, leave a current one alone, and refuse
     /// anything else.
-    async fn prepare(pool: SqlitePool) -> Result<Self> {
+    async fn versioned(pool: SqlitePool) -> Result<Self> {
         let found: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&pool)
             .await
@@ -1245,7 +1326,96 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
         }
         assert!(columns(made.pool(), "runs").await.ends_with(&["own_worktree".to_string(), "turn_ends".to_string(), "turn_end_at".to_string(), "told_turn_ends".to_string(), "told_unsure".to_string()]));
+        assert_eq!(columns(made.pool(), "start_requests").await, columns(brought.pool(), "start_requests").await);
         made.close().await;
         brought.close().await;
+    }
+
+    /// A file of schema 2 as the build before `start_requests` left it: the
+    /// versioned tables and their rows, and no `start_requests`.
+    async fn schema_2_file(path: &Path) {
+        schema_1_file(path).await;
+        let db = NativeDb::open(path).await.unwrap();
+        sqlx::query("DROP TABLE start_requests").execute(db.pool()).await.unwrap();
+        db.close().await;
+    }
+
+    /// `start_requests` is added to a file of this schema that lacks it,
+    /// to a file brought from schema 1, and to a new file, without moving
+    /// the stamp and without changing a row of the versioned tables. Opened
+    /// again, a file keeps the requests it holds.
+    #[tokio::test]
+    async fn start_requests_is_added_at_schema_2_and_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_2_file(&path).await;
+        let before = raw(&path, "start_requests").await;
+        assert_eq!((before.0, before.1.is_empty()), (2, true), "the fixture is not a schema 2 file without start_requests");
+        let rows = |db: NativeDb| async move {
+            let kept: (i64, i64, i64, i64, i64, String) = sqlx::query_as("SELECT (SELECT id FROM tasks), (SELECT id FROM runs), (SELECT id FROM ops), (SELECT id FROM follow_ups), (SELECT id FROM driver_turns), (SELECT name_tag FROM runs)").fetch_one(db.pool()).await.unwrap();
+            kept
+        };
+
+        let db = NativeDb::open(&path).await.expect("a schema 2 file without start_requests was not opened");
+        assert_eq!(rows(db.clone()).await, (7, 11, 5, 9, 21, "bhq-pilot-t3-r1-ab12".to_string()));
+        sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES ('pilot', 7, 'driver', '{\"model\":\"opus\",\"effort\":null}', '/n/pilot', 'pending', 'then', 'then')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.close().await;
+        let after = raw(&path, "start_requests").await;
+        assert_eq!(after.0, 2, "start_requests took a version number");
+        assert!(after.1.iter().any(|column| column == "claim_op"), "{:?}", after.1);
+
+        // Opened again: nothing is made twice, and the request is there as it was.
+        let db = NativeDb::open(&path).await.unwrap();
+        let kept: (String, String, String) = sqlx::query_as("SELECT state, requested_by, selection FROM start_requests").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(kept, ("pending".to_string(), "driver".to_string(), "{\"model\":\"opus\",\"effort\":null}".to_string()));
+        // A task has one open request at most, and a start operation claims one request at most.
+        let second = sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES ('pilot', 7, 'user', '{}', '/n/pilot', 'pending', 'then', 'then')").execute(db.pool()).await;
+        assert!(second.is_err(), "a second open request of one task was taken");
+        let states = sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, next_check_at, created_at) VALUES ('pilot', 8, 'user', '{}', '/n/pilot', 'waiting', 'then', 'then')").execute(db.pool()).await;
+        assert!(states.is_err(), "a state that is none of the five was taken");
+        sqlx::query("UPDATE start_requests SET state = 'claimed', claim_op = 5").execute(db.pool()).await.unwrap();
+        let twice = sqlx::query("INSERT INTO start_requests (project, task_id, requested_by, selection, checkout_path, state, claim_op, next_check_at, created_at) VALUES ('pilot', 9, 'user', '{}', '/n/pilot', 'settled', 5, 'then', 'then')").execute(db.pool()).await;
+        assert!(twice.is_err(), "one start operation claimed two requests");
+        db.close().await;
+
+        // A file from schema 1 gets them with its step, and a new file with its tables.
+        let old = NativeDb::file_under(&dir.path().join("old"));
+        schema_1_file(&old).await;
+        let brought = NativeDb::open(&old).await.unwrap();
+        let made = NativeDb::open(&NativeDb::file_under(&dir.path().join("new"))).await.unwrap();
+        for db in [&brought, &made] {
+            assert_eq!(version(db).await, SCHEMA_VERSION);
+            assert!(!columns(db.pool(), "start_requests").await.is_empty());
+        }
+        brought.close().await;
+        made.close().await;
+    }
+
+    /// A file of a schema this build does not read is refused before
+    /// anything of `start_requests` is written to it.
+    #[tokio::test]
+    async fn prepare_refuses_a_newer_stamp_before_it_takes_the_start_requests_step() {
+        // Past `open`'s own look: straight into `prepare`, as a file that changed in between would.
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        foreign_file(&path, SqliteJournalMode::Delete, SCHEMA_VERSION + 1).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        assert!(NativeDb::prepare(pool).await.is_err(), "a file of a newer schema was prepared");
+        let (stamp, columns) = raw(&path, "start_requests").await;
+        assert_eq!((stamp, columns.is_empty()), (SCHEMA_VERSION + 1, true), "the step was taken on a file that is refused");
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_gets_no_start_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        foreign_file(&path, SqliteJournalMode::Delete, SCHEMA_VERSION + 1).await;
+        let before = std::fs::read(&path).unwrap();
+        assert!(NativeDb::open(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(raw(&path, "start_requests").await.1.is_empty());
     }
 }

@@ -102,6 +102,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_task_detail,
         native::native_task_set_status,
         native::native_task_start,
+        native::native_start_request_cancel,
         native::native_task_follow_up,
         native::native_task_hold,
         native::native_task_deliver_now,

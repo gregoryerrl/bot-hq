@@ -2763,7 +2763,14 @@ folder; its runs are in the Context Library's notes, not here.
   only to read (a project's board, a task's page) and by the schema's own
   making; `tests/native_border_test.rs` holds that. Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
-  slice 2 `driver_turns` and `driver_requests`. Beside it:
+  slice 2 `driver_turns` and `driver_requests`; and `start_requests` (below,
+  "A start can wait for room"), made by one schema step of its own
+  (`db.rs`, `STEP_START_REQUESTS`) whose version number is given when it is
+  integrated after the archive's step 2 → 3 (below). Until then that step is
+  taken on every open after the versioned step, in a change of its own, with
+  the stamp left at 2; it only adds the table and its indexes, every
+  statement is safe to run again, and a file that is refused gets none of
+  it. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
   settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
   `claude` is run for what belongs to no project).
@@ -2918,6 +2925,155 @@ folder; its runs are in the Context Library's notes, not here.
     compares it once it has the task to itself, and does nothing for another
     run (`run_changed`). A request that names no run is for the run the task
     has then.
+- **A start can wait for room** (`deferred.rs`, `Runner::start_when`,
+  `Runner::try_waiting`). The user's Start in the planner (and its Retry
+  after checkout trust) and the Driver's `task_start` are explicit starts
+  that wait for room (`Native::start_asked`, `WhenBusy::Wait`), with no
+  further word asked of anybody. A start that is turned away for room
+  (`at_capacity`, `checkout_in_use`, `checkout_setup_open`, or earlier
+  requests of the project that wait: `queued_behind`) becomes a pending
+  `start_requests` row, in one change with the refusal of its operation
+  (whose outcome names the request), with its asker and its model and
+  effort. Every other refusal is as before, and a held task's start does not
+  wait (the hold is the user's brake on what bot-hq does by itself). No
+  operation that failed earlier, and no task because it is agreed, ever
+  becomes a request. A task has one open request at most; asking again gives
+  that request's word (`already_waiting`).
+  - **States.** `pending` (nothing launched; cancellable) → `claimed` (its
+    start operation `claim_op` was written in the same change; the launch is
+    that operation's) → `settled` (`started` or `not_started`, as the
+    operation settled), or → `uncertain` (the operation's outcome is not
+    known) → `settled` when the runner settles the operation (by the run's
+    name in Claude Code's list, or the user's "give it up"). `pending` →
+    `cancelled`, or → `settled` with no claim: `superseded` (the task got a
+    run otherwise: written in the change that reserves that run, so a
+    request never launches a task a second time) or `stale` (the task's
+    status, hold or problem, its project or the project's checkout changed
+    while it waited, or its brief cannot be launched from; the code says
+    which). A pending request is never ended by its age, by app downtime, or
+    by any number of looks that could not be made. The rows are the
+    history; the task's page lists them.
+  - **The claim.** The area's server (`deferred::serve`, ticking at the
+    watcher's pace, started after `reconcile`, stopped before the watcher
+    at the area's end) tries each project's first pending request whose look
+    is due. Inside the task's turn and then the project's activation turn
+    the runner asks everything again (above), then the setup, the list and
+    the room, then reads the brief from the task's file as it is then; and
+    only then claims, in one `BEGIN IMMEDIATE` change that inserts its start
+    operation and moves the request from `pending` only if it is still
+    pending, still first in its project, of the same project and checkout,
+    its task agreed or running, not held, with no problem and no run. The
+    launch follows with the same steps as any start (`launch_from`), inside
+    the same turns. A claim is spent once: whatever its launch comes to, the
+    request is never launched again; an unknown outcome is never repeated,
+    and the planner and the Driver show it as not known. A launch that breaks
+    off in bot-hq (an error) settles its operation at once from what is on
+    record (`cut_short`, as `reconcile` would). A claim the app went away
+    under before its launch is settled by `reconcile` (the start "was written
+    down and never made") and so the request as `not_started`; one whose
+    launch may have left is `uncertain` until its session's name settles it.
+  - **Bounded polling: how often, never how long.** One look per project
+    per round, at its first request only, and only when due; after a look
+    that finds no room or that could not be made, the next comes after a
+    pause that doubles from 5 s to 30 s (`pause_after`). A round that has
+    nothing to follow and nothing due only reads. A new limit and a stop,
+    removal or giving up in the project bring its next look forward
+    (`nudge`). Oldest first in a project; an explicit start goes behind the
+    requests that wait already. Room is the project's, so the first request
+    waits for nothing a later one would not; what is wrong with one task
+    alone settles that request. Projects are tried side by side (a round
+    ends when each project's try has); a cancel names its project.
+  - **Cancel.** One conditional statement: whichever of a cancel and a claim
+    lands first is the one. The user cancels any request, the Driver only
+    its own (`task_start_withdraw`). A claimed request is not cancelled, and
+    nothing launched is undone; cancelling touches no run, worktree, view or
+    conversation.
+  - **What is not done.** No session is stopped, attached, woken or resumed
+    for a waiting start; a client left in the view of the task's last run is
+    left as it is (a start made at once ends it first). The waiting start
+    runs under its asker's own name and goes through every check a start
+    of that asker's does; there is no separate permission of the Driver's
+    to start that could be withdrawn in between.
+  - **What makes room, and what does not.** A place is held by every run
+    of the project that is not over whose session the list shows alive
+    (working, idle or waiting), or whose state cannot be told, or that was
+    set going a moment ago, is open in a view, or has a wake or an opening
+    not settled (`others_in`). A session that has ended its turn and that
+    the list shows idle, with a process, holds its place for as long as its
+    process lives: idle is not at rest (that is the turn-end hook's word
+    that nothing is in flight or scheduled, kept in memory and fenced by the
+    run's generation), and a session at rest, or a task marked done, is no
+    proof that nothing remains for it. Room is made by the process ending
+    by itself, by the user's Stop or Remove, or by a higher limit; a
+    delivery at rest stops and wakes a session again in one activation, and
+    "give it up" frees no live session. **Nothing that runs unattended
+    stops an idle session to make room for a waiting start, and the waiting
+    start never does:** until the user decides otherwise, such a project's
+    waiting starts stay pending, saying which sessions hold the places and
+    that bot-hq does not stop them (`no_room`'s words). Two designs were put
+    forward and neither is built: not counting a session that is at rest by
+    a standing word, idle under its own short id, unattached, with nothing
+    unsettled and no message waiting, whose task is marked done; or, opted
+    into per project, stopping such a session through a fenced sequence like
+    the delivery at rest's. Neither helps after a restart, when no word of
+    rest stands.
+  - **The line keeps its order.** A request whose look could not be made
+    keeps its place and the line's order: the cause (the list, the
+    database, the project's files) is not known to be its task's alone. Its
+    reason is on view, and it can be cancelled. A claim that its own
+    statement turns away is looked at again on its pace (`rechecking`); a
+    try that panics is a look that failed, and the server goes on; a launch
+    that panics after its claim settles its operation as one that broke off
+    (`cut_short`).
+  - **Views.** Only a start made at once, about to launch, sees out what is
+    left of the view of the task's last run (`end_last_view_held`, inside
+    its turns): a start that waits for room, or is refused, ends no view,
+    and neither does the later launch of a claimed request.
+  - **Integration contract for the schema.** This base is at schema 2; the
+    step to 3 is the native archive work's (its own contract: `tasks.archived_at`
+    and `archived_by` last in `tasks`, the table `task_archive_events`, and
+    three triggers, `archive_objects!`). `start_requests` takes no version
+    number here. At integration, on top of the archive's change, one explicit
+    versioned step and nothing more general:
+    1. `SCHEMA_VERSION` becomes 4, and `UPGRADE_3_TO_4` is a new constant
+       holding exactly `STEP_START_REQUESTS`: one
+       `CREATE TABLE IF NOT EXISTS start_requests` (20 columns, `id` …
+       `ended_at`) and three `CREATE … INDEX IF NOT EXISTS`
+       (`start_requests_open`, `start_requests_claim`, `start_requests_line`).
+       It adds no column to any table, changes no status or `CHECK`, and
+       rebuilds no table, so the archive's columns, its history rows, the
+       ids they point at and its three triggers are untouched.
+    2. In `prepare`, the steps chain for `found` in 1..=3, in the one
+       transaction, with the one stamp at its end, as the archive's contract
+       has it: `found == 1` runs `UPGRADE_1_TO_2`; `found <= 2` then runs
+       `UPGRADE_2_TO_3`; then `UPGRADE_3_TO_4` runs; then the stamp 4. Its
+       failure context is its own ("adding native schema 4's start
+       requests"), and the earlier ones are kept as they are. A failure
+       anywhere leaves the file at the schema it had.
+    3. A new file: `SCHEMA` holds the same table and index text after the
+       archive's objects, so new and upgraded files have the same layout
+       (the db tests compare them, `start_requests` included). The check that
+       refuses an unstamped file of an older layout counts the archive's 8
+       columns and `start_requests`' 20: 28.
+    4. `refuse_unless_supported` follows `SCHEMA_VERSION` (0 to 4). The db
+       tests' "newer build" fixtures are stamped 5, and a `schema_3_file`
+       fixture (with an archived task and its history) joins the schema 1
+       and 2 ones; the upgrades from 1, 2 and 3 are each tested to keep every
+       row and to reach the new file's layout.
+    5. `NativeDb::add_start_requests` and its call in `prepare`, the
+       unversioned taking of the step on every open on this base, are
+       removed. A file that a build of this base already gave the table
+       (stamped 2) runs 2 → 3 and 3 → 4 with its table and rows unchanged
+       (`IF NOT EXISTS`).
+    6. Behaviour: an archived task is `done`, which no start, waiting or not,
+       takes (a start of it is refused before anything waits, a waiting
+       request of a task that is marked done goes stale at its next look,
+       `not_agreed`, and the claim's own statement asks for `agreed` or
+       `running`). Nothing here writes a task's status but the start's own
+       `running`, as before. The tests here become the 3 → 4 step's tests:
+       `start_requests_is_added_at_schema_2_and_keeps_every_row`,
+       `prepare_refuses_a_newer_stamp_before_it_takes_the_start_requests_step`,
+       `a_refused_file_gets_no_start_requests`.
 - **Committed local main as a task base.** A project may set
   `bothq.taskBase=local-main` in the registered user repository's local
   Git config. At start the runner fetches only its committed refs/heads/main

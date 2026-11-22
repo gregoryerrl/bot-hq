@@ -817,11 +817,27 @@ async nativeTaskSetStatus(task: number, status: string) : Promise<Result<MarkedV
 }
 },
 /**
- * Start the task's session, from its file as it is now.
+ * Start the task's session, from its file as it is now. When the project
+ * has no room for it now (its limit is reached, or its checkout is taken),
+ * the start waits for room as a start request instead of being refused,
+ * and is launched when there is room unless it is cancelled first
+ * ([`Native::start_asked`]).
  */
 async nativeTaskStart(task: number, failure: number | null) : Promise<Result<TaskStartedView, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("native_task_start", { task, failure }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cancel a start request of `project` that waits for room. A request of
+ * another project is not found.
+ */
+async nativeStartRequestCancel(project: string, request: number) : Promise<Result<StartCancelView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_start_request_cancel", { project, request }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -4316,6 +4332,61 @@ export type StagedPick = { choice_id: string; picked: string }
  */
 export type StagedResponseView = { text: string; picks: StagedPick[] }
 /**
+ * What became of the word to cancel a start that waits for room.
+ */
+export type StartCancelView = { 
+/**
+ * Whether it was cancelled now: nothing was or will be launched for it.
+ */
+cancelled: boolean; 
+/**
+ * When it was not: the request's state now (`claimed`, `uncertain`,
+ * `settled` or `cancelled`). A claimed start is not undone.
+ */
+state: string | null; text: string }
+/**
+ * A start request, as the screens and the Driver are shown it.
+ */
+export type StartRequestView = { id: number; task: number; 
+/**
+ * `user` or `driver`: who asked for the start.
+ */
+by: string; 
+/**
+ * `pending`, `claimed`, `uncertain`, `settled` or `cancelled`.
+ */
+state: string; 
+/**
+ * What the start asked for: the model and effort, `null` for none.
+ */
+model: string | null; effort: string | null; 
+/**
+ * While it waits: why (`at_capacity`, `checkout_in_use`,
+ * `checkout_setup_open`, `queued_behind`, or a check that could not be
+ * made), in a code and in words.
+ */
+waits_because: string | null; wait_text: string | null; 
+/**
+ * How many times it was looked at again.
+ */
+checks: number; 
+/**
+ * When it is looked at next, while it waits.
+ */
+next_check_at: string | null; 
+/**
+ * The operation that was refused for room when it was asked for.
+ */
+request_op: number | null; 
+/**
+ * The start operation of its claim.
+ */
+claim_op: number | null; 
+/**
+ * Once it is over: `started`, `not_started`, `superseded` or `stale`.
+ */
+outcome: string | null; outcome_text: string | null; cancelled_by: string | null; created_at: string; claimed_at: string | null; ended_at: string | null }
+/**
  * The answer to a Start or a Resume.
  */
 export type StartedView = { run_id: number; meeting_no: number; 
@@ -4340,7 +4411,11 @@ runs: RunDetail[];
  * The newest operations of the task, the newest first: at most
  * [`OPS_SHOWN`].
  */
-ops: OpView[] }
+ops: OpView[]; 
+/**
+ * Its start requests, the newest first: at most [`deferred::SHOWN`].
+ */
+start_requests: StartRequestView[] }
 /**
  * A task's file as it is now.
  */
@@ -4367,7 +4442,12 @@ log: LogLineView | null;
  * A client in the view of the task's last session that has still not
  * ended, in words.
  */
-left_over: string | null }
+left_over: string | null; 
+/**
+ * The start request it waits as, when the start waits for room
+ * (`report.state` is `waiting`).
+ */
+request: number | null }
 /**
  * One task of a project.
  */
@@ -4393,7 +4473,12 @@ unsettled: UnsettledView[];
 /**
  * Its run that is not over, when it has one.
  */
-run: RunView | null; trust_failure?: number | null }
+run: RunView | null; trust_failure?: number | null; 
+/**
+ * Its start request that is not over (`pending`, `claimed` or
+ * `uncertain`), when it has one: a start that waits for room.
+ */
+start_request: StartRequestView | null }
 export type TelemetryStatus = { enabled: boolean; asked: boolean; install_id: string | null; endpoint: string; queued_bytes: number }
 export type TerminalOpenView = { 
 /**
