@@ -778,6 +778,18 @@ impl Runner {
         setups.contains_key(project)
     }
 
+    /// Called while holding the project's activation lock. An existing
+    /// session whose location is unknown may still occupy the checkout.
+    pub(crate) async fn check_setup_location(&self, project: &str) -> Result<()> {
+        if self.live_runs_in(project).await?.is_empty() { return Ok(()); }
+        let record = self.project(project).await?.context("project unavailable")?;
+        let listed = self.listed().await.context("cannot confirm whether the shared checkout is free")?;
+        if let Some(task) = self.others_in(project, &record, &listed, None).await?.in_checkout {
+            anyhow::bail!("Task {task} may be using the shared checkout. Close its session there before opening setup.");
+        }
+        Ok(())
+    }
+
     pub(crate) fn remember_setup(&self, project:&str, term:Arc<crate::core::terminal::SessionTerminal>) {
         self.setups.lock().unwrap_or_else(|p|p.into_inner()).insert(project.into(),(term,Instant::now()));
     }

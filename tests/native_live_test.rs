@@ -1429,7 +1429,8 @@ async fn live_local_main_base() -> Result<()> {
 #[ignore = "live: starts the real interactive CLI and one background task under an isolated home"]
 async fn live_fresh_checkout_trust() -> Result<()> {
     let Some((dir,step))=live_dir() else {return Ok(())};
-    if step!="first-trust" {return Ok(())}
+    let project_only=step=="project-setup";
+    if !project_only && step!="first-trust" {return Ok(())}
     anyhow::ensure!(!dir.join("local").exists() && !dir.join("home").exists(),"fresh fixture required");
     let home=dir.join("home");fs::create_dir_all(home.join(".claude"))?;
     // Skip unrelated first-launch theme/onboarding screens in the disposable
@@ -1448,13 +1449,30 @@ async fn live_fresh_checkout_trust() -> Result<()> {
     let result=async {
         let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
         area.enable(PROJECT,&live.user_repo).await?;
+        let target = if project_only {
+            let nonce=uuid::Uuid::new_v4().to_string();
+            let key=format!("native:checkout-trust:{nonce}");
+            bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,None,&nonce,env.clone()).await?;
+            let term=registry.get_live(&key).await.context("first setup terminal missing")?;
+            anyhow::ensure!(bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,None,&uuid::Uuid::new_v4().to_string(),env.clone()).await.is_err(),"duplicate setup opened");
+            live.until("fixture trust prompt before task creation",Duration::from_secs(15),async || {
+                let screen=String::from_utf8_lossy(&term.open_view().0).to_lowercase();
+                (screen.contains("trust") && screen.contains("yes") && screen.contains("exit")).then_some(())
+            }).await.context("empty project did not show trust prompt")?;
+            // Claude defaults to No in this untrusted disposable profile.
+            term.write_input(b"\r")?;
+            tokio::time::timeout(Duration::from_secs(8),term.wait_dead()).await?;
+            let cfg:serde_json::Value=serde_json::from_slice(&fs::read(home.join(".claude.json"))?)?;
+            anyhow::ensure!(!cfg["projects"].as_object().is_some_and(|ps|ps.values().any(|v|v["hasTrustDialogAccepted"]==true)),"declining trusted a project");
+            None
+        } else {
         let id=area.create(PROJECT,"Trust rehearsal",None,"Reply READY and do nothing else.",Actor::User).await?.task;
         seen.task=Some(id);area.mark(id,"agreed",Actor::User).await?;
         let first=area.start(id,Actor::Driver).await?;
         anyhow::ensure!(first.report.code=="needs_trust","expected trust refusal; {}",said(&first.report));
         let failure=area.board(PROJECT).await?.context("board")?.tasks[0].trust_failure.context("no trust action")?;
         let abandoned=uuid::Uuid::new_v4().to_string();
-        let old=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,id,failure,&abandoned,env.clone()).await?;
+        let old=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,Some((id,failure)),&abandoned,env.clone()).await?;
         let interrupted=area.start(id,Actor::Driver).await?;
         anyhow::ensure!(interrupted.report.code=="checkout_setup_open" && interrupted.report.op.is_none(),"concurrent start changed blocked task");
         anyhow::ensure!(area.board(PROJECT).await?.context("board")?.tasks[0].trust_failure==Some(failure),"setup disappeared during prompt");
@@ -1463,8 +1481,10 @@ async fn live_fresh_checkout_trust() -> Result<()> {
         anyhow::ensure!(orphan.id()==old.terminal,"wrong orphan incarnation");
         // Simulate renderer loss without a close call. No heartbeat survives.
         tokio::time::timeout(Duration::from_secs(42),orphan.wait_dead()).await.context("lost renderer left PTY alive")?;
+            Some((id,failure))
+        };
         let nonce=uuid::Uuid::new_v4().to_string();
-        let opened=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,id,failure,&nonce,env).await?;
+        let opened=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,target,&nonce,env).await?;
         let key=format!("native:checkout-trust:{nonce}");
         let term=registry.get_live(&key).await.context("setup PTY missing")?;
         anyhow::ensure!(term.id()==opened.terminal,"wrong terminal");
@@ -1494,6 +1514,17 @@ async fn live_fresh_checkout_trust() -> Result<()> {
         registry.end_same(&key,&term).await;
         tokio::time::timeout(Duration::from_secs(8),term.wait_dead()).await?;
         accepted.context("trust not recorded")?;
+        let id = match target {
+            Some((id,_)) => id,
+            None => {
+                for sql in ["SELECT COUNT(*) FROM tasks","SELECT COUNT(*) FROM runs","SELECT COUNT(*) FROM ops"] {
+                    anyhow::ensure!(sqlx::query_scalar::<_,i64>(sql).fetch_one(&db).await?==0,"project setup touched planner records");
+                }
+                live.say("decline and acceptance completed on an empty board; zero tasks, runs and operations");
+                let task=area.create(PROJECT,"First task after setup",None,"Reply READY and do nothing else.",Actor::User).await?.task;
+                seen.task=Some(task);area.mark(task,"agreed",Actor::User).await?;task
+            }
+        };
         let next=area.start(id,Actor::User).await?;
         seen.run=next.report.run;
         anyhow::ensure!(next.report.state==State::Succeeded,"retry: {}",said(&next.report));
@@ -1687,7 +1718,7 @@ async fn live_first_use_replay() -> Result<()> {
         let mut env=task_env(std::env::vars_os());
         env.retain(|(k,_)|k!="HOME" && k!="TMPDIR");
         env.extend([("HOME".into(),home.clone().into_os_string()),("TMPDIR".into(),dir.join("isolated-tmp").into_os_string())]);
-        let opening=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,task,failure,&uuid,env).await?;
+        let opening=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,Some((task,failure)),&uuid,env).await?;
         let key=format!("native:checkout-trust:{uuid}");
         let term=registry.get_live(&key).await.context("terminal missing")?;
         anyhow::ensure!(term.id()==opening.terminal,"setup replaced");

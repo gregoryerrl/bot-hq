@@ -708,11 +708,21 @@ fn setup_terminal_key(attempt: &str) -> Result<String, AppError> {
 pub async fn native_checkout_trust_open(app: tauri::AppHandle, core: tauri::State<'_, Arc<CoreAppState>>,
     native: tauri::State<'_, Arc<NativeHandle>>, project: String, task: i64, failure: i64, attempt: String)
     -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
-    checkout_trust_open(Arc::clone(&core.terminals),&native,Some(app),&project,task,failure,&attempt,std::env::vars_os().collect::<Vec<_>>()).await
+    checkout_trust_open(Arc::clone(&core.terminals),&native,Some(app),&project,Some((task,failure)),&attempt,std::env::vars_os().collect::<Vec<_>>()).await
+}
+
+/// Project preparation opens the native prompt without making a task.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_project_setup_open(app: tauri::AppHandle, core: tauri::State<'_, Arc<CoreAppState>>,
+    native: tauri::State<'_, Arc<NativeHandle>>, project: String, attempt: String)
+    -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
+    checkout_trust_open(Arc::clone(&core.terminals), &native, Some(app), &project, None, &attempt,
+        std::env::vars_os().collect::<Vec<_>>()).await
 }
 
 pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRegistry>, native: &NativeHandle,
-    app: Option<tauri::AppHandle>, project: &str, task: i64, failure: i64, attempt: &str,
+    app: Option<tauri::AppHandle>, project: &str, blocked: Option<(i64,i64)>, attempt: &str,
     env: impl IntoIterator<Item=(std::ffi::OsString,std::ffi::OsString)>)
     -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
     let key = setup_terminal_key(&attempt)?;
@@ -722,9 +732,10 @@ pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRe
         return Err(AppError::Conflict("Checkout setup is already open for this project.".into()));
     }
     let board = area.board(&project).await?.ok_or_else(|| AppError::NotFound("project unavailable".into()))?;
-    if !board.tasks.iter().any(|t| t.id == task && t.trust_failure == Some(failure) && t.run.is_none()) {
+    if blocked.is_some_and(|(task,failure)| !board.tasks.iter().any(|t| t.id == task && t.trust_failure == Some(failure) && t.run.is_none())) {
         return Err(AppError::Conflict("this task no longer has that checkout trust failure".into()));
     }
+    area.runner.check_setup_location(project).await?;
     let checkout = Path::new(&board.project.checkout_path);
     let metadata = std::fs::symlink_metadata(checkout).map_err(|_| AppError::Conflict("registered checkout is missing".into()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {

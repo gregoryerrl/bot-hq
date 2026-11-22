@@ -33,3 +33,16 @@ it("closes a late opening after navigation without starting anything",async()=>{
   await waitFor(()=>expect(invoke).toHaveBeenCalledWith("native_checkout_trust_close",expect.objectContaining({terminal:15})));
   expect(retry).not.toHaveBeenCalled();
 });
+
+it("opens and closes project setup with no task or retry", async () => {
+  vi.clearAllMocks();
+  vi.mocked(invoke).mockImplementation(async method=>method==="native_project_setup_open"?{terminal:16,end:0,snapshot_b64:""}:undefined);
+  const view = render(<CheckoutTrust project="pilot" busy={false}/>);
+  fireEvent.click(screen.getByRole("button",{name:"Set up checkout"}));
+  expect(invoke).toHaveBeenCalledWith("native_project_setup_open",{project:"pilot",attempt:expect.any(String)});
+  expect(screen.queryByRole("button",{name:"Retry task"})).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Close setup"}));
+  await waitFor(()=>expect(screen.getByRole("button",{name:"Set up checkout"})).toBeTruthy());
+  expect(vi.mocked(invoke).mock.calls.map(([name])=>name)).toEqual(["native_project_setup_open","native_checkout_trust_close"]);
+  view.unmount();
+});

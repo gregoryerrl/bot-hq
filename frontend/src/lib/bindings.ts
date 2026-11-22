@@ -932,6 +932,17 @@ async nativeFollowUpCancel(tag: string) : Promise<Result<boolean, AppError>> {
 }
 },
 /**
+ * Project preparation opens the native prompt without making a task.
+ */
+async nativeProjectSetupOpen(project: string, attempt: string) : Promise<Result<TerminalOpenView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_setup_open", { project, attempt }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Open Claude's own interactive workspace trust prompt. The checkout and
  * executable come from the host, and only the user types in this terminal.
  */

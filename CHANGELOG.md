@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**First project session.** If Claude Code needs workspace trust, the blocked task now shows **Trust checkout**. It opens Claude’s native prompt in the planner. **Retry task** closes setup and retries that same task with its saved launch options. The Driver can request a Claude model and effort when starting native tasks.
+**First project session.** **Set up checkout** opens Claude Code’s native trust prompt from the project page, even before its first task. If Claude Code needs workspace trust, the blocked task now shows **Trust checkout**. It opens Claude’s native prompt in the planner. **Retry task** closes setup and retries that same task with its saved launch options. The Driver can request a Claude model and effort when starting native tasks.
 
 The Driver reads the project’s `driver/handoff.md` at startup, falling back to `driver/classic-session-handoff.md` when the canonical file is absent. The body is supplied to both voice and its Codex thread with the path, read time and coverage. Quick research can search and read tracked local text files with line citations, including on projects without an external MCP configuration.
 

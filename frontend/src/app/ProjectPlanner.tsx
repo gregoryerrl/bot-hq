@@ -190,6 +190,7 @@ function ProjectPlannerOf() {
             </div>
           )}
         </div>
+        {board.data && <CheckoutTrust project={project} busy={action.busy !== null} />}
         {board.data && (
           <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{projectCounts(board.data.project)}</p>
         )}

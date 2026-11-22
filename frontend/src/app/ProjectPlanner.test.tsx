@@ -190,6 +190,14 @@ describe("ProjectPlanner", () => {
     expect(asked("native_tasks")).toEqual([{ project: "pilot" }]);
   });
 
+  it("offers checkout preparation on an empty enabled project without creating a task", async () => {
+    answers({ native_health:ready, native_tasks:board([]) });
+    renderPlanner();
+    expect(await screen.findByRole("button",{name:"Set up checkout"})).toBeTruthy();
+    expect(asked("native_task_start")).toEqual([]);
+    expect(asked("native_task_create")).toEqual([]);
+  });
+
   it("surfaces checkout setup for both blocked tasks without treating either as running", async () => {
     answers({native_health:ready,native_tasks:board([task({id:7,number:1,trust_failure:71}),task({id:8,number:2,trust_failure:72})])});
     renderPlanner();
