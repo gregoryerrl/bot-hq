@@ -17,6 +17,7 @@ use specta::Type;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 
+use crate::native::archive::{self, ArchiveEventView};
 use crate::native::db::NativeDb;
 
 /// The most operations of one task that are passed on with it: the newest.
@@ -33,9 +34,13 @@ pub struct NativeProjectView {
     /// What its tasks are told about git. `null`: nothing.
     pub git_rule: Option<String>,
     pub max_running: i64,
+    /// How many tasks it has, archived ones included.
     pub tasks: i64,
-    /// How many of its tasks have a run that is not over.
+    /// How many of its tasks have a run that is not over, archived ones
+    /// included: an archive changes nothing of a session or of the limit.
     pub running: i64,
+    /// How many of its tasks are archived.
+    pub archived: i64,
 }
 
 /// Something that was begun for a task and is not settled: under way
@@ -76,6 +81,11 @@ pub struct TaskView {
     // Latest start operation if it ended at the checkout trust prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_failure: Option<i64>,
+    /// When the task was archived, and by whom (`user` or `driver`): `null`
+    /// while it is not. Only a done task is archived; the planner lists an
+    /// archived task apart from the others (`src/native/archive.rs`).
+    pub archived_at: Option<String>,
+    pub archived_by: Option<String>,
 }
 
 /// A run of a task: its session, as bot-hq last saw it.
@@ -230,14 +240,18 @@ pub struct TaskDetail {
     /// The newest operations of the task, the newest first: at most
     /// [`OPS_SHOWN`].
     pub ops: Vec<OpView>,
+    /// The archive's history of the task, the oldest first: each archiving,
+    /// restoring and reopening, with who and when.
+    pub archive: Vec<ArchiveEventView>,
 }
 
 const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running,
         (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project) AS tasks,
-        (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running
+        (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running,
+        (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project AND t.archived_at IS NOT NULL) AS archived
    FROM projects_native p";
 
-const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.status, t.status_by, t.status_at, t.hold, t.problem,
+const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.status, t.status_by, t.status_at, t.hold, t.problem, t.archived_at, t.archived_by,
         (SELECT CASE WHEN o.state='failed' AND o.outcome GLOB 'needs_trust:*' THEN o.id END
          FROM ops o WHERE o.task_id=t.id AND o.kind='start' ORDER BY o.id DESC LIMIT 1) AS trust_failure,
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
@@ -288,6 +302,7 @@ fn project_of(row: &SqliteRow) -> Result<NativeProjectView> {
         max_running: row.try_get("max_running")?,
         tasks: row.try_get("tasks")?,
         running: row.try_get("running")?,
+        archived: row.try_get("archived")?,
     })
 }
 
@@ -306,6 +321,8 @@ fn task_of(row: &SqliteRow) -> Result<TaskView> {
         undecided: row.try_get("undecided")?,
         unsettled: Vec::new(),
         run: None,
+        archived_at: row.try_get("archived_at")?,
+        archived_by: row.try_get("archived_by")?,
     })
 }
 
@@ -371,7 +388,8 @@ pub async fn projects(db: &NativeDb) -> Result<Vec<NativeProjectView>> {
     sqlx::query(&format!("{PROJECTS} ORDER BY p.project")).fetch_all(db.pool()).await?.iter().map(project_of).collect()
 }
 
-/// A project with its tasks. `None`: the project is not enabled.
+/// A project with its tasks, archived ones included (each says so): which
+/// are shown where is the reader's. `None`: the project is not enabled.
 pub async fn board(db: &NativeDb, project: &str) -> Result<Option<Board>> {
     let mut read = db.pool().begin().await?;
     let Some(row) = sqlx::query(&format!("{PROJECTS} WHERE p.project = ?")).bind(project).fetch_optional(&mut *read).await? else {
@@ -460,7 +478,8 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(TaskDetail { project, task: view, runs, ops }))
+    let archive = archive::history(&mut read, task).await?;
+    Ok(Some(TaskDetail { project, task: view, runs, ops, archive }))
 }
 
 #[cfg(test)]
@@ -676,7 +695,7 @@ mod tests {
     async fn what_is_read_is_passed_on_under_its_own_names() {
         let db = world().await;
         let sent = serde_json::to_value(board(&db, "pilot").await.unwrap().unwrap()).unwrap();
-        assert_eq!(sent["project"], json!({"project": "pilot", "user_repo": "/u/pilot", "checkout_path": "/n/pilot", "remote_url": "git@example.invalid:pilot.git", "git_rule": "Never merge.", "max_running": 2, "tasks": 3, "running": 1}));
+        assert_eq!(sent["project"], json!({"project": "pilot", "user_repo": "/u/pilot", "checkout_path": "/n/pilot", "remote_url": "git@example.invalid:pilot.git", "git_rule": "Never merge.", "max_running": 2, "tasks": 3, "running": 1, "archived": 0}));
         assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2"}));
         assert_eq!((&sent["tasks"][0]["run"]["on_their_way"], &sent["tasks"][0]["run"]["waits_because"], &sent["tasks"][1]["run"]), (&json!(1), &json!("held: the task is on hold"), &json!(null)));
         let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
@@ -739,5 +758,34 @@ mod tests {
             sqlx::query("UPDATE ops SET payload = ? WHERE run_id = 3").bind(&payload).execute(db.pool()).await.unwrap();
             assert_eq!(detail(&db, 3).await.unwrap().unwrap().runs[0].requested, None, "{payload}");
         }
+    }
+
+    /// An archived task is on the board as it was, saying when it was
+    /// archived and by whom; the project counts it apart and its sessions as
+    /// before; its page keeps every run and operation and adds the archive's
+    /// history. Another project's tasks are not counted.
+    #[tokio::test]
+    async fn an_archived_task_is_read_whole_with_its_archive() {
+        use crate::native::runner::Actor;
+        let db = world().await;
+        let before = board(&db, "pilot").await.unwrap().unwrap();
+        let page_before = detail(&db, 3).await.unwrap().unwrap();
+        assert!(page_before.archive.is_empty() && before.tasks.iter().all(|task| task.archived_at.is_none()));
+        assert_eq!(before.project.archived, 0);
+
+        assert_eq!(archive::archive(&db, "pilot", 3, Actor::Driver).await.unwrap().code, "archived");
+        let after = board(&db, "pilot").await.unwrap().unwrap();
+        assert_eq!((after.project.tasks, after.project.running, after.project.archived), (3, 1, 1));
+        let archived = after.tasks.iter().find(|task| task.id == 3).unwrap();
+        assert_eq!((archived.status.as_str(), archived.archived_by.as_deref(), archived.archived_at.is_some()), ("done", Some("driver"), true));
+        // Everything else of every task reads as before.
+        let unarchived = |tasks: &[TaskView]| tasks.iter().cloned().map(|task| TaskView { archived_at: None, archived_by: None, ..task }).collect::<Vec<_>>();
+        assert_eq!(unarchived(&after.tasks), unarchived(&before.tasks));
+        assert_eq!(projects(&db).await.unwrap().iter().map(|p| (p.project.as_str(), p.archived)).collect::<Vec<_>>(), [("other", 0), ("pilot", 1)]);
+
+        let page = detail(&db, 3).await.unwrap().unwrap();
+        assert_eq!((page.runs.len(), page.ops.len()), (page_before.runs.len(), page_before.ops.len()));
+        assert_eq!(page.archive.iter().map(|event| (event.action.as_str(), event.by.as_deref(), event.status.as_deref())).collect::<Vec<_>>(), [("archived", Some("driver"), Some("done"))]);
+        assert_eq!(serde_json::to_value(&page).unwrap()["archive"][0]["action"], json!("archived"));
     }
 }

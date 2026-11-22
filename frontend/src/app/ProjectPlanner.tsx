@@ -1,6 +1,6 @@
 import { CheckoutTrust } from "../components/CheckoutTrust";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth } from "../hooks/usePlanner";
@@ -11,6 +11,7 @@ import type {
   LookView,
   MarkedView,
   ReportView,
+  ShelvedView,
   TaskStartedView,
   TaskView,
 } from "../lib/bindings";
@@ -19,21 +20,27 @@ import {
   GIVE_UP_WORDS,
   STOP_WORDS,
   actionsFor,
+  archivedBy,
   askingWords,
+  canArchive,
   describeCreated,
   describeFollowUp,
   describeHold,
   describeLook,
   describeMarked,
   describeReport,
+  describeShelved,
   describeStarted,
   LIMIT_BOUNDS,
   limitOf,
   messageNotes,
   projectCounts,
+  shelfOf,
   tasksByStatus,
+  tasksOn,
   unsettledNotes,
   type Outcome,
+  type Shelf,
   type TaskAction,
 } from "../lib/nativeTasks";
 import { failureOf, type Failure } from "../lib/nativeDriver";
@@ -56,6 +63,11 @@ import { Textarea } from "../components/ui/Textarea";
 // in a word, its code, its own words. Nothing is read again from here: the
 // planner's reads refetch when the backend says something changed
 // (`native:changed`, `Providers.tsx`).
+//
+// Archived tasks (done tasks put away) are left out of the list; the
+// Archived view (`?view=archived`) lists them, each with Restore and a link to
+// its page and history. Archiving is organization only: a session, terminal
+// or worktree of the task is as it was, and still counts.
 //
 // Beside the tasks stands the project's Driver (`DriverChat`): to their right
 // in a wide window, below them in a narrow one, always on screen with them.
@@ -86,6 +98,9 @@ export function ProjectPlanner() {
 function ProjectPlannerOf() {
   const { project = "" } = useParams<{ project: string }>();
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const shelf = shelfOf(params.get("view"));
+  const showShelf = (to: Shelf) => setParams(to === "archived" ? { view: "archived" } : {}, { replace: true });
   const { ready, notice } = usePlannerHealth();
   const board = useTauriQuery<Board>("native_tasks", { project }, { enabled: ready && project !== "" });
   const action = usePlannerAction();
@@ -137,6 +152,14 @@ function ProjectPlannerOf() {
   const mark = (task: TaskView, status: string) =>
     action.run("Mark", () => invoke<MarkedView>("native_task_set_status", { task: task.id, status }), describeMarked);
 
+  // The project is named with the task: the backend answers a task of another project as none.
+  const shelve = (task: TaskView, restore: boolean) =>
+    action.run(
+      restore ? "Restore" : "Archive",
+      () => invoke<ShelvedView>(restore ? "native_task_restore" : "native_task_archive", { project, task: task.id }),
+      describeShelved,
+    );
+
   const look = () =>
     action.run("Look at the task files", () => invoke<LookView>("native_project_look", { project }), describeLook);
 
@@ -158,7 +181,11 @@ function ProjectPlannerOf() {
     }
   }, [asking, tasksNow, show]);
 
-  const groups = tasksByStatus(board.data?.tasks ?? []);
+  const allTasks = board.data?.tasks ?? [];
+  const groups = tasksByStatus(tasksOn(allTasks, "current"));
+  const archived = tasksOn(allTasks, "archived");
+  // Archiving stops nothing: a session of an archived task that goes on is pointed to from the list.
+  const archivedLive = archived.filter((task) => task.run != null).length;
 
   const tasks = (
     <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
@@ -223,14 +250,60 @@ function ProjectPlannerOf() {
       )}
       {board.data && <GitRule project={project} rule={board.data.project.git_rule} action={action} />}
 
-      {board.data && groups.length === 0 && (
-        <p className="font-body-md text-body-md text-muted">
-          This project has no task yet. A task is a file under tasks/ in its library: make one here, or look again after
-          adding one there.
+      {board.data && (
+        <div role="tablist" aria-label="Which tasks" className="mb-4 flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            role="tab"
+            aria-selected={shelf === "current"}
+            variant={shelf === "current" ? "primary" : "secondary"}
+            onClick={() => showShelf("current")}
+          >
+            Tasks · {allTasks.length - archived.length}
+          </Button>
+          <Button
+            size="sm"
+            role="tab"
+            aria-selected={shelf === "archived"}
+            variant={shelf === "archived" ? "primary" : "secondary"}
+            onClick={() => showShelf("archived")}
+          >
+            Archived · {archived.length}
+          </Button>
+        </div>
+      )}
+
+      {board.data && shelf === "current" && archivedLive > 0 && (
+        <p className="mb-4 font-code-sm text-code-sm text-on-surface-variant">
+          {archivedLive === 1 ? "1 archived task has" : `${archivedLive} archived tasks have`} a session that is not over: Archived shows
+          what it was last seen doing.
         </p>
       )}
 
-      {groups.map((group) => (
+      {board.data && shelf === "current" && groups.length === 0 && (
+        <p className="font-body-md text-body-md text-muted">
+          {archived.length === 0
+            ? "This project has no task yet. A task is a file under tasks/ in its library: make one here, or look again after adding one there."
+            : "Every task of this project is archived. Archived shows them; make a new one here."}
+        </p>
+      )}
+
+      {board.data && shelf === "archived" && (
+        <section className="mb-6" aria-label="Archived">
+          <p className="mb-2 font-code-sm text-code-sm text-muted">
+            Done tasks put away. Archiving stops nothing: a session, terminal or worktree of a task is as it was, and still
+            counts against the limit. Restore puts a task back among the tasks, done as it was.
+          </p>
+          {archived.length === 0 && <p className="font-body-md text-body-md text-muted">No task of this project is archived.</p>}
+          <ul className="space-y-2">
+            {archived.map((task) => (
+              <ArchivedRow key={task.id} project={project} task={task} busy={action.busy !== null} onRestore={() => void shelve(task, true)} />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {shelf === "current" && groups.map((group) => (
         <section key={group.status} className="mb-6" aria-label={group.heading}>
           <h3 className="mb-2 font-headline-md text-headline-md">
             {group.heading} <span className="text-on-surface-variant">· {group.tasks.length}</span>
@@ -244,6 +317,7 @@ function ProjectPlannerOf() {
                 busy={action.busy !== null}
                 onAct={(what) => act(task, what)}
                 onAgree={() => void mark(task, "agreed")}
+                onArchive={() => void shelve(task, false)}
               />
             ))}
           </ul>
@@ -302,18 +376,57 @@ const ACTION_LABEL: Record<RowAction, string> = {
   give_up: "Give it up",
 };
 
+/** An archived task: where it is, when it was put away and by whom, what its
+ *  session was last seen doing if it has one, and Restore. Its page holds its
+ *  history whole. */
+function ArchivedRow({ project, task, busy, onRestore }: { project: string; task: TaskView; busy: boolean; onRestore: () => void }) {
+  return (
+    <li className="rounded border border-outline-variant bg-surface px-3 py-2" data-testid={`archived-${task.number}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <Link
+          to={taskPath(project, task.id)}
+          className="min-w-0 break-words font-body-md text-body-md font-semibold text-on-surface hover:underline"
+        >
+          <span className="text-on-surface-variant">#{task.number}</span> {task.title}
+        </Link>
+        {task.run && <SightChip run={task.run} />}
+        {task.run?.attached && (
+          <Chip tone="tertiary" title="Its terminal is open in a view: close it from the task's page" className="cursor-default">
+            terminal open
+          </Chip>
+        )}
+      </div>
+      <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">
+        archived{" "}
+        {task.archived_at && <RelativeTime iso={task.archived_at} fallback="at a time that cannot be read" />} by {archivedBy(task)}
+      </p>
+      {task.problem && <p className="mt-1 break-words font-code-sm text-code-sm text-error">{task.problem}</p>}
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={busy} onClick={onRestore}>
+          Restore
+        </Button>
+        <Link to={taskPath(project, task.id)} className="font-code-sm text-code-sm text-on-surface-variant hover:underline">
+          Its page and history
+        </Link>
+      </div>
+    </li>
+  );
+}
+
 function TaskRow({
   project,
   task,
   busy,
   onAct,
   onAgree,
+  onArchive,
 }: {
   project: string;
   task: TaskView;
   busy: boolean;
   onAct: (what: RowAction) => void;
   onAgree: () => void;
+  onArchive: () => void;
 }) {
   const run = task.run;
   const asked = askingWords(run?.asking ?? null);
@@ -364,7 +477,7 @@ function TaskRow({
 
       <NoteLines notes={[...messageNotes(task), ...unsettled.notes]} className="mt-1" />
 
-      {(actions.length > 0 || task.status === "idea") && (
+      {(actions.length > 0 || task.status === "idea" || canArchive(task)) && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {task.status === "idea" && (
             <Button size="sm" variant="primary" disabled={busy} onClick={onAgree}>
@@ -383,6 +496,11 @@ function TaskRow({
               {ACTION_LABEL[what]}
             </Button>
           ))}
+          {canArchive(task) && (
+            <Button size="sm" disabled={busy} onClick={onArchive} title="Put it away from the list. Its session, terminal and worktree stay as they are.">
+              Archive
+            </Button>
+          )}
         </div>
       )}
     </li>

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { errorMessage } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth, useStampedQuery } from "../hooks/usePlanner";
 import type {
+  ArchiveEventView,
   FollowUpView,
   MarkedView,
   MessageView,
@@ -13,6 +14,7 @@ import type {
   RequestedView,
   RunDetail,
   SentAgainView,
+  ShelvedView,
   TaskPageView,
   TaskStartedView,
   TaskView,
@@ -27,7 +29,10 @@ import {
   SEND_AGAIN_WORDS,
   STOP_WORDS,
   actionsFor,
+  archiveEventWords,
+  archivedBy,
   askingWords,
+  canArchive,
   describeCancel,
   describeFollowUp,
   describeHold,
@@ -35,6 +40,7 @@ import {
   describeMarked,
   describeReport,
   describeSentAgain,
+  describeShelved,
   describeStarted,
   describeViewClose,
   discardWord,
@@ -290,6 +296,15 @@ function TaskPageOf() {
   const hold = (on: boolean) =>
     run(on ? "Hold" : "Take the hold off", () => invoke<null>("native_task_hold", { task, on }), () => describeHold(on));
 
+  // Named with the task's own project, as read with it (the address only says where the page was reached
+  // from). The backend answers a task of another project as none.
+  const shelve = (restore: boolean) =>
+    run(
+      restore ? "Restore" : "Archive",
+      () => invoke<ShelvedView>(restore ? "native_task_restore" : "native_task_archive", { project: detail?.project ?? project, task }),
+      describeShelved,
+    );
+
   const closeTerminal = async () => {
     if (!opened) return;
     const closed = await run(
@@ -391,6 +406,11 @@ function TaskPageOf() {
                 on hold
               </Chip>
             )}
+            {row.archived_at && (
+              <Chip tone="neutral" className="cursor-default" title="Put away from the planner's list. Its session, terminal and worktree are as they were.">
+                archived
+              </Chip>
+            )}
           </div>
         )}
       </header>
@@ -461,6 +481,29 @@ function TaskPageOf() {
               A status is somebody's word about the task. It starts and stops nothing: a session that runs keeps running.
             </p>
             {idea && <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{idea}</p>}
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {canArchive(row) && (
+                <Button size="sm" disabled={busy} onClick={() => void shelve(false)}>
+                  Archive
+                </Button>
+              )}
+              {row.archived_at && (
+                <>
+                  <span className="font-code-sm text-code-sm text-on-surface-variant">
+                    Archived <RelativeTime iso={row.archived_at} fallback="at a time that cannot be read" /> by {archivedBy(row)}.
+                  </span>
+                  <Button size="sm" disabled={busy} onClick={() => void shelve(true)}>
+                    Restore
+                  </Button>
+                </>
+              )}
+            </div>
+            {(canArchive(row) || row.archived_at) && (
+              <p className="mt-1 font-code-sm text-code-sm text-muted">
+                Archiving only puts a done task away from the planner's list: its session, terminal and worktree stay as they
+                are. Marking it anything but done takes it out of the archive.
+              </p>
+            )}
           </section>
 
           <section className="mb-6" aria-label="The task's session">
@@ -693,6 +736,7 @@ function TaskPageOf() {
             )}
           </section>
 
+          <ArchiveHistory events={detail.archive} />
           <History ops={detail.ops} />
         </>
       )}
@@ -867,6 +911,28 @@ function FilePart({ heading, body, empty }: { heading: string; body: string; emp
         </div>
       )}
     </div>
+  );
+}
+
+/** The archive's history of the task, the newest first: who archived it,
+ *  restored it, or took it out by marking it, and when. */
+function ArchiveHistory({ events }: { events: ArchiveEventView[] }) {
+  if (events.length === 0) return null;
+  return (
+    <details className="mb-2 rounded border border-outline-variant px-3 py-2" aria-label="The task's archive history">
+      <summary className="cursor-pointer font-code-sm text-code-sm text-on-surface-variant">
+        Its archive history ({events.length}, the newest first)
+      </summary>
+      <ul className="mt-2 space-y-1">
+        {[...events].reverse().map((event) => (
+          <li key={event.id} className="break-words font-code-sm text-code-sm text-on-surface-variant">
+            <span className="text-on-surface">{archiveEventWords(event)}</span>
+            {" · "}
+            <RelativeTime iso={event.at} fallback="at a time that cannot be read" />
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 

@@ -2744,17 +2744,20 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 2). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1 is brought to 2 when
-  it is opened, in one transaction that only adds columns and then sets the
-  stamp (`runs.own_worktree`, `turn_ends`, `turn_end_at`, `told_turn_ends`,
-  `told_unsure`; `driver_turns.carries`); nothing is removed or rewritten.
+  (schema 3). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1 or 2 is brought to 3
+  when it is opened, in one transaction that only adds and then sets the
+  stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
+  `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
+  `tasks.archived_at`, `archived_by`, the table `task_archive_events` and the
+  archive's triggers, below); nothing is removed or rewritten, and no task
+  is archived by the step.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1 no longer opens a file that a build of schema 2 has
-  opened, and nothing puts an older file back over a newer one. The file is
+  So a build of schema 1 or 2 no longer opens a file that a build of schema 3
+  has opened, and nothing puts an older file back over a newer one. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
   `BEGIN IMMEDIATE`) and waits its turn there: a plain transaction that reads
@@ -2762,8 +2765,9 @@ folder; its runs are in the Context Library's notes, not here.
   wrote in between, and no wait is made for it. A plain transaction is opened
   only to read (a project's board, a task's page) and by the schema's own
   making; `tests/native_border_test.rs` holds that. Tables:
-  `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`, and for
-  slice 2 `driver_turns` and `driver_requests`. Beside it:
+  `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`,
+  `task_archive_events`, and for slice 2 `driver_turns` and
+  `driver_requests`. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
   settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
   `claude` is run for what belongs to no project).
@@ -2832,6 +2836,54 @@ folder; its runs are in the Context Library's notes, not here.
   `driver`) and land only over exactly the text the writer last read
   (`Seen`); reads refuse what the meeting's reads refuse; `driver-boundaries.md`
   is never written.
+- **A done task can be archived: organization only** (`archive.rs`,
+  `native_task_archive` / `native_task_restore`, the Driver's `task_archive`
+  / `task_restore`). Archiving writes `tasks.archived_at`/`archived_by` and
+  one line of `task_archive_events` (`archived`, `restored` or `reopened`,
+  with who and when), and nothing else: not the task's file, runs, ops or
+  messages. Its session, its terminal view and its worktree go on as they
+  were, the runner and the watcher never read the archive, and an archived
+  task's run counts against `max_running` as before. Each call names the
+  project as well as the task; a task of another project is answered as
+  `no_such_task`, like one that is not there. **Archived implies done**,
+  decided where it is written: the archive's `UPDATE` asks `status = 'done'
+  AND archived_at IS NULL` inside `BEGIN IMMEDIATE`, so a stale window or a
+  mark landing in the same instant cannot archive a task that is not done
+  (`not_done`, nothing changed). The database holds the same for every
+  writer: triggers refuse an archived row that is not done
+  (`archived_requires_done`), and a change of `status` away from `done` (a
+  mark, a start) clears the archive in the same statement and writes a
+  `reopened` line with the status's own `status_by` and time
+  (`Marked::unarchived` says so to whoever marked). Asked twice is done once
+  (`already_archived`, `not_archived`: nothing written). Restore gives back
+  the same row (id, number, file, runs). Nothing archives a task by itself.
+  The board carries every task with its archive fields and the project's
+  `archived` count; the planner's default list leaves archived tasks out
+  and `?view=archived` lists them with Restore and a link to the task's page,
+  which shows the archive history (`TaskDetail::archive`), and says when an
+  archived task's session is not over. The Driver's `tasks_list` leaves them
+  out unless `archived: true`, but names an archived task whose session is
+  not over beside its list (`archived_with_a_session_not_over`: six at
+  most, then how many there are in all and that `archived: true` lists
+  them); `task_read` reads one directly with its newest history lines (six
+  at most; past that `archive_history_in_all` and where the rest is); its
+  digest counts them and lists only those whose session is not over (marked
+  `archived`); blockers are told for every task, archived or not. A no-op
+  archive or restore answers the Driver with success and `changed: false`,
+  as an unchanged `task_mark` does.
+- **A task's read keeps room for the task's own file** (`task_read`,
+  `FILE_FLOOR`, 7 KiB of JSON for the brief and the decisions together).
+  The file gets what the rest of the 24 KiB answer leaves; when that would
+  be less than the floor, the session's preview is shortened step by step
+  (`PREVIEWS`: what it last said, the text of its questions and options;
+  never how many there are, nor its messages) and the run says so
+  (`shortened_for_room`), and then the archive history's oldest shown lines
+  are left out down to the newest one, with `archive_history_in_all`. The
+  worst case of every run field, the costliest messages and a long history
+  is built in a test (`a_tasks_read_keeps_the_files_room_in_the_worst_case_with_a_capped_archive_history`),
+  so the floor does not hang on when the watcher last wrote a run's words;
+  the order and the history's trim (`keep_room`) are held by a unit test with
+  a tighter floor. The shortened note is added only when a text was cut.
 - **One module runs `claude`** (`claude_cli.rs`): `claude --bg -n <name>
   --settings <file> -w <name> -- <prompt>` starts a session, in a git
   worktree that Claude Code makes for it under the checkout

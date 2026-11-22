@@ -70,6 +70,8 @@ function task(over: Partial<TaskView> = {}): TaskView {
     undecided: 0,
     unsettled: [],
     run: null,
+    archived_at: null,
+    archived_by: null,
     ...over,
   };
 }
@@ -84,6 +86,7 @@ const board = (tasks: TaskView[]): Board => ({
     max_running: 2,
     tasks: tasks.length,
     running: tasks.filter((t) => t.run).length,
+    archived: tasks.filter((t) => t.archived_at !== null).length,
   },
   tasks,
 });
@@ -714,6 +717,67 @@ describe("ProjectPlanner — the project's Driver", () => {
     await waitFor(() => expect(screen.getByText(/not enabled for native tasks/)).toBeTruthy());
     expect(screen.queryByTestId("driver-chat")).toBeNull();
     expect(asked("native_driver_status")).toHaveLength(0);
+  });
+
+  // The default list leaves archived tasks out; the Archived view lists them with Restore and the way to their page.
+  it("hides archived tasks by default, and lists them under Archived with Restore and their page", async () => {
+    let tasks = [
+      task({ id: 1, number: 1, title: "Still going", status: "agreed" }),
+      task({ id: 2, number: 2, title: "Finished, kept in view", status: "done" }),
+      task({ id: 3, number: 3, title: "Finished and put away", status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "driver", run: run({ attached: true }) }),
+    ];
+    answers({
+      native_health: ready,
+      native_tasks: () => board(tasks),
+      native_task_restore: (args: unknown) => {
+        tasks = tasks.map((t) => (t.id === 3 ? { ...t, archived_at: null, archived_by: null } : t));
+        return { task: (args as { task: number }).task, code: "restored", changed: true, number: 3, status: "done", archived_at: null, archived_by: null, text: "task 3 is restored: it is among the planner's tasks again, as it was." };
+      },
+    });
+    const { again } = renderPlanner();
+    expect(await screen.findByText("Still going")).toBeTruthy();
+    expect(screen.queryByText("Finished and put away")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Tasks · 2" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText(/3 tasks \(1 archived\)/)).toBeTruthy();
+    expect(screen.getByText(/1 archived task has a session that is not over/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Archived · 1" }));
+    const shelf = await screen.findByRole("region", { name: "Archived" });
+    expect(screen.queryByText("Still going")).toBeNull();
+    const row = within(shelf).getByTestId("archived-3");
+    expect(within(row).getByText(/by the Driver/)).toBeTruthy();
+    // Its session and its open terminal are shown as they are: archiving stopped nothing.
+    expect(within(row).getByText("terminal open")).toBeTruthy();
+    expect(within(row).getByRole("link", { name: "Its page and history" }).getAttribute("href")).toBe("/projects/pilot/tasks/3");
+
+    fireEvent.click(within(row).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(asked("native_task_restore")).toEqual([{ project: "pilot", task: 3 }]));
+    expect(await screen.findByText("The task is restored")).toBeTruthy();
+    await again();
+    expect(await screen.findByText("No task of this project is archived.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Tasks · 3" }));
+    expect(await screen.findByText("Finished and put away")).toBeTruthy();
+    expect(mockInvoke.mock.calls.map(([c]) => c).filter((c) => /stop|remove|hold|release|view/.test(c))).toEqual([]);
+  });
+
+  // Only a done task that is not archived is offered Archive; the project goes with the task.
+  it("offers Archive on a done task only, and says what bot-hq answered", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 1, number: 1, title: "Agreed one", status: "agreed" }),
+        task({ id: 2, number: 2, title: "Done one", status: "done", run: run() }),
+      ]),
+      native_task_archive: { task: 2, code: "already_archived", changed: false, number: 2, status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "user", text: "task 2 was archived already, at 2026-11-12T03:00:00Z by user: nothing was changed" },
+    });
+    renderPlanner();
+    const agreed = await screen.findByTestId("task-1");
+    expect(within(agreed).queryByRole("button", { name: "Archive" })).toBeNull();
+    const done = screen.getByTestId("task-2");
+    fireEvent.click(within(done).getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(asked("native_task_archive")).toEqual([{ project: "pilot", task: 2 }]));
+    expect(await screen.findByText("The task was archived already")).toBeTruthy();
+    expect(screen.getByText(/nothing was changed/)).toBeTruthy();
   });
 });
 

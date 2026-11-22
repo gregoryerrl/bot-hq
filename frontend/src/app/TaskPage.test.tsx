@@ -7,6 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { TaskPage } from "./TaskPage";
 import { Providers } from "../Providers";
 import type {
+  ArchiveEventView,
   MessageView,
   NativeHealthView,
   OpView,
@@ -104,6 +105,8 @@ function task(over: Partial<TaskView> = {}): TaskView {
     undecided: 0,
     unsettled: [],
     run: run(),
+    archived_at: null,
+    archived_by: null,
     ...over,
   };
 }
@@ -136,7 +139,7 @@ const unsettled = (kind: string, state: string, of: number | null = 1): Unsettle
 /** A task's page: the task, its runs (the task's own run first, when it has one), and its file. */
 function page(
   t: TaskView,
-  over: { runs?: RunDetail[]; ops?: OpView[]; file?: TaskPageView["file"]; file_problem?: string | null } = {},
+  over: { runs?: RunDetail[]; ops?: OpView[]; archive?: ArchiveEventView[]; file?: TaskPageView["file"]; file_problem?: string | null } = {},
 ): TaskPageView {
   return {
     detail: {
@@ -144,6 +147,7 @@ function page(
       task: t,
       runs: over.runs ?? (t.run ? [{ run: t.run, messages: [], copies: [], requested: null }] : []),
       ops: over.ops ?? [],
+      archive: over.archive ?? [],
     },
     file:
       over.file === undefined
@@ -306,7 +310,7 @@ describe("TaskPage — the task", () => {
     renderPage();
     const status = await screen.findByRole("region", { name: "The task's status" });
     // Not back to an idea: its session is not over.
-    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Drop"]);
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Drop", "Archive"]);
     fireEvent.click(within(status).getByRole("button", { name: "Agree" }));
     await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "agreed" }]));
     expect(await screen.findByText("The task is agreed now")).toBeTruthy();
@@ -330,10 +334,78 @@ describe("TaskPage — the task", () => {
     });
     renderPage();
     const status = await screen.findByRole("region", { name: "The task's status" });
-    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to an idea", "Agree", "Drop"]);
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to an idea", "Agree", "Drop", "Archive"]);
     expect(within(status).queryByText(/Back to an idea is offered once/)).toBeNull();
     fireEvent.click(within(status).getByRole("button", { name: "Back to an idea" }));
     await waitFor(() => expect(asked("native_task_set_status")).toEqual([{ task: 10, status: "idea" }]));
+  });
+
+  // Archiving is organization only: asked of the project the page is under, and nothing of the session is asked for.
+  it("archives a done task from its page, and says bot-hq's refusal for one a stale page showed as done", async () => {
+    let reply: unknown = {
+      task: 10, code: "archived", changed: true, number: 1, status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "user",
+      text: "task 1 is archived: the planner lists it under Archived. Its file, its runs, any session of it, its terminal and its worktree are left as they were.",
+    };
+    answers({ native_task_detail: page(task({ status: "done" })), native_task_archive: () => Promise.resolve(reply) });
+    renderPage();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    expect(within(status).getByText(/Archiving only puts a done task away/)).toBeTruthy();
+    fireEvent.click(within(status).getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(asked("native_task_archive")).toEqual([{ project: "pilot", task: 10 }]));
+    expect(await screen.findByText("The task is archived")).toBeTruthy();
+    expect(screen.getByText(/left as they were/)).toBeTruthy();
+    // The page was read while the task was done; it has been reopened since: bot-hq refuses, and says what it is.
+    reply = { task: 10, code: "not_done", changed: false, number: 1, status: "agreed", archived_at: null, archived_by: null, text: "task 1 is agreed, and only a done task is archived: nothing was changed" };
+    fireEvent.click(within(status).getByRole("button", { name: "Archive" }));
+    expect(await screen.findByText("The task was not archived")).toBeTruthy();
+    expect(screen.getByText(/only a done task is archived: nothing was changed/)).toBeTruthy();
+    expect(mockInvoke.mock.calls.map(([c]) => c).filter((c) => /stop|remove|hold|release|view/.test(c))).toEqual([]);
+  });
+
+  // The address only says where the page was reached from: the archive is asked of the task's own project.
+  it("archives under the task's own project, whatever project the address names", async () => {
+    answers({
+      native_task_detail: page(task({ status: "done" })),
+      native_task_archive: { task: 10, code: "archived", changed: true, number: 1, status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "user", text: "task 1 is archived" },
+    });
+    renderPage(undefined, "/projects/elsewhere/tasks/10");
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    fireEvent.click(within(status).getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(asked("native_task_archive")).toEqual([{ project: "pilot", task: 10 }]));
+  });
+
+  // An archived task is read whole by its address: its session, its history, and Restore.
+  it("shows an archived task whole, with who archived it, its archive history, and Restore", async () => {
+    const archived = task({ status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "driver" });
+    answers({
+      native_task_detail: page(archived, {
+        archive: [
+          { id: 1, action: "archived", by: "user", status: "done", at: "2026-11-12T01:00:00Z" },
+          { id: 2, action: "reopened", by: "driver", status: "agreed", at: "2026-11-12T02:00:00Z" },
+          { id: 3, action: "archived", by: "driver", status: "done", at: "2026-11-12T03:00:00Z" },
+        ],
+      }),
+      native_task_restore: {
+        task: 10, code: "restored", changed: true, number: 1, status: "done", archived_at: null, archived_by: null,
+        text: "task 1 is restored: it is among the planner's tasks again, as it was.",
+      },
+    });
+    renderPage();
+    expect(await screen.findByText("archived")).toBeTruthy();
+    const status = screen.getByRole("region", { name: "The task's status" });
+    expect(within(status).getByText(/by the Driver/)).toBeTruthy();
+    // Not offered a second archive; its session is still shown as it is.
+    expect(within(status).getAllByRole("button").map((b) => b.textContent)).toEqual(["Agree", "Drop", "Restore"]);
+    expect(screen.getByRole("region", { name: "The task's session" })).toBeTruthy();
+    const history = screen.getByRole("group", { name: "The task's archive history" });
+    expect(within(history).getAllByRole("listitem").map((li) => li.textContent?.split(" · ").slice(0, 3).join(" · "))).toEqual([
+      "Archived · by the Driver · done",
+      "Taken out of the archive by a status · by the Driver · agreed",
+      "Archived · by you · done",
+    ]);
+    fireEvent.click(within(status).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(asked("native_task_restore")).toEqual([{ project: "pilot", task: 10 }]));
+    expect(await screen.findByText("The task is restored")).toBeTruthy();
   });
 
   // A page read before the session started still shows the button: bot-hq refuses, and the refusal is said.

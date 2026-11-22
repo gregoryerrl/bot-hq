@@ -63,6 +63,7 @@ use crate::native::handle::{Ends, Handle, Wanted};
 use crate::native::library::{Library, PushSeen};
 use crate::native::report::{self, Report as RunReport};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits};
+use crate::native::archive::{self, ShelvedView};
 use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
 use crate::native::transcript;
@@ -598,6 +599,27 @@ impl Native {
         let marked = self.tasks.set_status(task, status, by).await;
         self.changed_task(task).await;
         marked
+    }
+
+    /// Archive a done task of `project`: see [`archive::archive`]. A task of
+    /// another project is answered as one that is not there. Organization
+    /// only: nothing of the task's sessions, terminal, worktree or runs is
+    /// touched, and the runner and the watcher go on as before.
+    pub async fn archive(&self, project: &str, task: i64, by: Actor) -> anyhow::Result<ShelvedView> {
+        let shelved = archive::archive(&self.db, project, task, by).await?;
+        if shelved.changed {
+            self.changed(Some(project));
+        }
+        Ok(shelved)
+    }
+
+    /// Restore an archived task of `project`: see [`archive::restore`].
+    pub async fn restore(&self, project: &str, task: i64, by: Actor) -> anyhow::Result<ShelvedView> {
+        let shelved = archive::restore(&self.db, project, task, by).await?;
+        if shelved.changed {
+            self.changed(Some(project));
+        }
+        Ok(shelved)
     }
 
     /// Start the task's session.
@@ -1713,7 +1735,7 @@ mod tests {
         assert_eq!(before.0 .0, "idea");
 
         // Said again: nothing is written.
-        assert_eq!(area.mark(task, "idea", Actor::User).await.unwrap(), Marked { status: "idea".into(), logged: None });
+        assert_eq!(area.mark(task, "idea", Actor::User).await.unwrap(), Marked { status: "idea".into(), logged: None, unarchived: false });
         assert_eq!(record_of(&area, &w, task).await, before);
         // Not started from here: not a second run, not a second session.
         let refused = area.start(task, Actor::User).await.unwrap();
@@ -2035,6 +2057,90 @@ mod tests {
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(pid > 1);
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    /// Archiving is organization only. A done task whose session goes on,
+    /// with its terminal open, is archived and restored: its session (as
+    /// Claude Code lists it), its run, its view, its operations, its file
+    /// and the project's limit are as they were, and its session still
+    /// counts against that limit. Each change is said once, and what changed
+    /// nothing is not said. A mark that reopens it takes it out of the
+    /// archive in the same write and says so; the history keeps who and when.
+    #[tokio::test]
+    async fn archiving_a_done_task_leaves_its_session_terminal_and_the_projects_limit_as_they_were() {
+        let mut w = World::new();
+        w.client = Some("echo ready; head -c 1 > /dev/null");
+        let (area, first) = w.with_a_task().await;
+        area.mark(first, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(first, Actor::User).await.unwrap().report.code, "started");
+        // With the watcher stopped, every notice here is the area's own.
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        let opened = area.view_open(first, None, None).await.unwrap().expect("the task's view opens");
+        area.mark(first, "done", Actor::User).await.unwrap();
+        assert_eq!(area.set_max_running("pilot", 1).await.unwrap(), Ok(()));
+        let second = area.create("pilot", "A second one", None, "Do it.", Actor::User).await.unwrap().task;
+        area.mark(second, "agreed", Actor::User).await.unwrap();
+        let pilot = Changed { project: Some("pilot".into()) };
+        let mut changes = area.changes();
+
+        // Everything of the task and the project but the archive's own columns and history.
+        let stands = || async {
+            let runs: Vec<(i64, String, Option<String>, String, i64, Option<String>, Option<String>)> =
+                sqlx::query_as("SELECT id, name_tag, claude_session_id, sight, attached, worktree_path, ended_at FROM runs ORDER BY id").fetch_all(area.db.pool()).await.unwrap();
+            let ops: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, kind, state FROM ops ORDER BY id").fetch_all(area.db.pool()).await.unwrap();
+            let task: (String, Option<String>, i64) = sqlx::query_as("SELECT status, status_by, hold FROM tasks WHERE id = ?").bind(first).fetch_one(area.db.pool()).await.unwrap();
+            let project: (i64, i64) = {
+                let board = area.board("pilot").await.unwrap().unwrap();
+                (board.project.max_running, board.project.running)
+            };
+            (runs, ops, task, project, w.list.rows.lock().unwrap().clone(), w.shelf.get("tasks/001-export.md"), w.list.launched().len())
+        };
+        let before = stands().await;
+        assert_eq!((before.0.len(), before.0[0].4, before.3), (1, 1, (1, 1)), "the fixture: one run, its view open, one of one running");
+
+        let archived = area.archive("pilot", first, Actor::User).await.unwrap();
+        assert_eq!((archived.code.as_str(), archived.changed), ("archived", true), "{archived:?}");
+        assert_eq!(said(&mut changes), [pilot.clone()]);
+        assert_eq!(stands().await, before, "archiving changed more than the archive");
+        // Asked again, or of the wrong project, or of a task that is not done: nothing is changed or said.
+        assert_eq!(area.archive("pilot", first, Actor::Driver).await.unwrap().code, "already_archived");
+        assert_eq!(area.archive("other", first, Actor::User).await.unwrap().code, "no_such_task");
+        assert_eq!(area.restore("other", first, Actor::User).await.unwrap().code, "no_such_task");
+        assert_eq!(area.archive("pilot", second, Actor::User).await.unwrap().code, "not_done");
+        assert_eq!(said(&mut changes), [] as [Changed; 0], "a call that changed nothing was said");
+        let board = area.board("pilot").await.unwrap().unwrap();
+        assert_eq!((board.project.running, board.project.archived), (1, 1));
+
+        // The archived task's session still counts against the limit: the second is not started.
+        let refused = area.start(second, Actor::User).await.unwrap();
+        assert_eq!((refused.report.state, refused.report.code), (State::Failed, "at_capacity"), "{refused:?}");
+        let _ = said(&mut changes);
+        let with_refusal = stands().await;
+
+        let restored = area.restore("pilot", first, Actor::Driver).await.unwrap();
+        assert_eq!((restored.code.as_str(), restored.status.as_deref()), ("restored", Some("done")));
+        assert_eq!(said(&mut changes), [pilot.clone()]);
+        assert_eq!(stands().await, with_refusal, "restoring changed more than the archive");
+
+        // Archived once more, then marked agreed by the Driver: out of the archive in the same write, and said so.
+        assert_eq!(area.archive("pilot", first, Actor::User).await.unwrap().code, "archived");
+        let marked = area.mark(first, "agreed", Actor::Driver).await.unwrap();
+        assert_eq!((marked.status.as_str(), marked.unarchived), ("agreed", true), "{marked:?}");
+        let row: (String, Option<String>) = sqlx::query_as("SELECT status, archived_at FROM tasks WHERE id = ?").bind(first).fetch_one(area.db.pool()).await.unwrap();
+        assert_eq!(row, ("agreed".to_string(), None));
+        // Marked again as it is: nothing changes, and nothing is taken out of an archive it is not in.
+        assert!(!area.mark(first, "agreed", Actor::User).await.unwrap().unarchived);
+        let page = area.page(first).await.unwrap().unwrap();
+        let history: Vec<(&str, Option<&str>, Option<&str>)> = page.detail.archive.iter().map(|event| (event.action.as_str(), event.by.as_deref(), event.status.as_deref())).collect();
+        assert_eq!(history, [
+            ("archived", Some("user"), Some("done")),
+            ("restored", Some("driver"), Some("done")),
+            ("archived", Some("user"), Some("done")),
+            ("reopened", Some("driver"), Some("agreed")),
+        ]);
+        // The view is the one that was opened, and closes as it always did.
+        assert_eq!(area.view_close(first, opened.view).await.ok(), Some(true));
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
     /// When the client in a task's view ends by itself, whoever shows the

@@ -11,6 +11,7 @@
 //! read rule. The test fails the suite on any other `crate::` path named
 //! under `src/native/`.
 
+pub mod archive;
 pub mod area;
 pub mod board;
 pub mod checkout;

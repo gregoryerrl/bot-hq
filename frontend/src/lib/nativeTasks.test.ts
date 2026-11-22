@@ -12,6 +12,12 @@ import type {
 } from "./bindings";
 import {
   actionsFor,
+  archiveEventWords,
+  archivedBy,
+  canArchive,
+  describeShelved,
+  shelfOf,
+  tasksOn,
   askingWords,
   describeCancel,
   describeCreated,
@@ -86,6 +92,8 @@ function task(over: Partial<TaskView> = {}): TaskView {
     undecided: 0,
     unsettled: [],
     run: null,
+    archived_at: null,
+    archived_by: null,
     ...over,
   };
 }
@@ -595,7 +603,7 @@ describe("what a command answered with", () => {
       why_not: null,
       warning: "It is saved. A search of the library may be stale; do not save it a second time.",
     };
-    expect(describeMarked({ status: "done", log: warned })).toEqual({
+    expect(describeMarked({ status: "done", log: warned, unarchived: false })).toEqual({
       tone: "warning",
       headline: "The task is done now",
       code: null,
@@ -604,8 +612,8 @@ describe("what a command answered with", () => {
         "It is saved. A search of the library may be stale; do not save it a second time.",
       ],
     });
-    expect(describeMarked({ status: "agreed", log: written })).toMatchObject({ tone: "success", headline: "The task is agreed now" });
-    expect(describeMarked({ status: "idea", log: null })).toEqual({
+    expect(describeMarked({ status: "agreed", log: written, unarchived: false })).toMatchObject({ tone: "success", headline: "The task is agreed now" });
+    expect(describeMarked({ status: "idea", log: null, unarchived: false })).toEqual({
       tone: "neutral",
       headline: "The task is an idea already",
       code: null,
@@ -832,7 +840,7 @@ describe("where the planner stands", () => {
   });
 
   it("counts a project's tasks, and says what `running` counts", () => {
-    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1 };
+    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1, archived: 0 };
     expect(projectCounts(project)).toBe("3 tasks · 1 with a session that is not over · at most 2 at a time");
     expect(projectCounts({ ...project, tasks: 1, running: 0, max_running: 1 })).toBe(
       "1 task · none with a session that is not over · at most 1 at a time",
@@ -887,5 +895,54 @@ describe("whether a task's terminal has ended", () => {
     const before = { issued: 9, run: 7, attached: false };
     const after = { issued: 12, run: 7, attached: true };
     expect([viewHasEnded(opening, after), viewHasEnded(opening, before), viewHasEnded(opening, after)]).toEqual([false, false, false]);
+  });
+});
+
+describe("the archive", () => {
+  const archivedTask = task({ id: 2, number: 2, status: "done", archived_at: "2026-11-12T03:00:00Z", archived_by: "driver" });
+  const doneTask = task({ id: 3, number: 3, status: "done" });
+
+  it("puts archived tasks on a shelf of their own, and the default shelf is the rest", () => {
+    const all = [task({ id: 1 }), archivedTask, doneTask];
+    expect(tasksOn(all, "current").map((t) => t.id)).toEqual([1, 3]);
+    expect(tasksOn(all, "archived").map((t) => t.id)).toEqual([2]);
+    expect([shelfOf(null), shelfOf(""), shelfOf("anything"), shelfOf("archived")]).toEqual(["current", "current", "current", "archived"]);
+  });
+
+  it("offers Archive for a done task that is not archived, and for nothing else", () => {
+    expect(canArchive(doneTask)).toBe(true);
+    expect(canArchive(archivedTask)).toBe(false);
+    for (const status of ["idea", "agreed", "running", "dropped"]) expect(canArchive(task({ status }))).toBe(false);
+    // A session that goes on is no reason not to: archiving stops nothing.
+    expect(canArchive(task({ status: "done", run: run() }))).toBe(true);
+  });
+
+  it("says who archived, and each line of the history", () => {
+    expect([archivedBy(archivedTask), archivedBy({ archived_by: "user" }), archivedBy({ archived_by: null })]).toEqual(["the Driver", "you", "nobody on record"]);
+    expect(archiveEventWords({ id: 1, action: "archived", by: "user", status: "done", at: "t" })).toBe("Archived · by you · done");
+    expect(archiveEventWords({ id: 2, action: "restored", by: "driver", status: "done", at: "t" })).toBe("Restored · by the Driver · done");
+    expect(archiveEventWords({ id: 3, action: "reopened", by: "driver", status: "running", at: "t" })).toBe("Taken out of the archive by a status · by the Driver · in progress");
+    expect(archiveEventWords({ id: 4, action: "odd", by: null, status: null, at: "t" })).toBe("odd · by nobody on record");
+  });
+
+  it("tells each outcome in its word, with bot-hq's own words beside it", () => {
+    const shelved = (code: string, changed: boolean) => ({ task: 3, code, changed, number: 3, status: "done", archived_at: null, archived_by: null, text: `said: ${code}` });
+    expect(describeShelved(shelved("archived", true))).toEqual({ tone: "success", headline: "The task is archived", code: "archived", lines: ["said: archived"] });
+    expect(describeShelved(shelved("already_archived", false))).toMatchObject({ tone: "neutral", headline: "The task was archived already" });
+    expect(describeShelved(shelved("restored", true))).toMatchObject({ tone: "success", headline: "The task is restored" });
+    expect(describeShelved(shelved("not_archived", false))).toMatchObject({ tone: "neutral", headline: "The task is not archived" });
+    expect(describeShelved(shelved("not_done", false))).toMatchObject({ tone: "error", headline: "The task was not archived", lines: ["said: not_done"] });
+    expect(describeShelved(shelved("no_such_task", false))).toMatchObject({ tone: "error", headline: "There is no such task in this project" });
+    expect(describeShelved(shelved("new_word", false))).toMatchObject({ tone: "neutral", headline: "new_word", code: "new_word" });
+  });
+
+  it("says when a mark took a task out of the archive, and counts the archive with the project", () => {
+    const written: LogLineView = { written: true, account: "wrote tasks/0003.md", why_not: null, warning: null };
+    expect(describeMarked({ status: "agreed", log: written, unarchived: true }).lines).toEqual([
+      "It is no longer archived: only a done task stays in the archive.",
+      "The task's log: wrote tasks/0003.md",
+    ]);
+    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 5, running: 1, archived: 2 };
+    expect(projectCounts(project)).toBe("5 tasks (2 archived) · 1 with a session that is not over · at most 2 at a time");
   });
 });
