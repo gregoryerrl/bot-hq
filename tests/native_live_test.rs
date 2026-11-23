@@ -1749,3 +1749,54 @@ async fn live_first_use_replay() -> Result<()> {
     db.close().await;live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
     outcome
 }
+
+/// Run with a silent WebRTC peer. A typed question still gets one backend
+/// answer while the voice link is open. Keep listening beyond the delay
+/// observed in the November 23 incident to detect an unsolicited second turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: requires a fresh fixture and a silent WebRTC peer"]
+async fn live_typed_question_with_silent_voice() -> Result<()> {
+    let Some((dir, step)) = live_dir() else { return Ok(()) };
+    if step != "silent-voice" { return Ok(()); }
+    let offer = fs::read_to_string(dir.join("offer.sdp"))?;
+    anyhow::ensure!(!dir.join("local").exists(), "use a fresh fixture");
+    let live = Live::up(&dir).await?;
+    let area = live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
+    area.enable(PROJECT, &live.user_repo).await?;
+    let db = live.db().await?;
+    let drivers = live.handle.drivers()?;
+    let conversation = drivers.open_voice(PROJECT, None).await?;
+    let result = async {
+        live.until("voice host ready", Duration::from_secs(45), async || {
+            matches!(drivers.status(PROJECT).standing, DriverStanding::Running(_)).then_some(())
+        }).await.context("voice host unavailable")?;
+        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "silent-peer".into(), offer, None).await?;
+        fs::write(dir.join("answer.tmp"), answer)?;
+        fs::rename(dir.join("answer.tmp"), dir.join("answer.sdp"))?;
+        live.until("silent peer connected", Duration::from_secs(30), async || {
+            dir.join("peer-connected").exists().then_some(())
+        }).await.context("silent audio channel did not open")?;
+        let before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM driver_turns").fetch_one(&db).await?;
+        let sent = drivers.say(PROJECT, "typed-drafts", Some(&conversation),
+            "Why would a team keep a pull request in draft? Answer in one sentence.").await?;
+        live.until("typed answer arrived", Duration::from_secs(90), async || {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM driver_turns WHERE conversation=? AND id>? AND channel='chat' AND role='driver' AND phase='final_answer' LIMIT 1")
+                .bind(&conversation).bind(sent.turn).fetch_optional(&db).await.ok().flatten()
+        }).await.context("no final answer to the typed question")?;
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let totals: (i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(CASE WHEN channel='voice' AND role='user' THEN 1 END),
+                    COUNT(CASE WHEN channel='chat' AND role='driver' AND phase='final_answer' THEN 1 END),
+                    COUNT(CASE WHEN channel='voice' AND role='driver' THEN 1 END)
+             FROM driver_turns WHERE conversation=? AND id>?")
+            .bind(&conversation).bind(before).fetch_one(&db).await?;
+        live.say(format!("silent microphone: user speech {}, backend final answers {}, Driver voice segments {}", totals.0, totals.1, totals.2));
+        anyhow::ensure!(totals.0 == 0 && totals.1 == 1, "unexpected speech or backend response: {totals:?}");
+        anyhow::Ok(())
+    }.await;
+    let _ = drivers.end_conversation(PROJECT, &conversation).await;
+    drop(area);
+    db.close().await;
+    let _ = live.handle.shut_down(Duration::from_secs(60)).await;
+    result
+}
