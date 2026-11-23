@@ -3570,16 +3570,27 @@ folder; its runs are in the Context Library's notes, not here.
     stopped drops what was steered into it and not yet taken, so those
     reports are given to no message. A hand-over Codex did not take at all
     (it reports an `error`, "failed to submit turn input", just before the
-    report) judges nothing and binds none of the user's words. One not
-    taken for another reason (a hook of the user's that blocks it, another
-    error of Codex's while routing it, or a turn that ended before its
-    report came) keeps its judgement for a
-    message of the same words in the next turn to start: if it had bound
-    the user's words, that message is taken as theirs, even if they said
-    something else since, and the user's own repeat of those words in that
-    turn is refused, once, as two hand-overs of the same words. A new voice
-    connection, and a turn the user stopped, end what the user said
-    before. Everything else is not the user's: the voice's own words, a record, the
+    report) judges nothing and binds none of the user's words. A judgement
+    whose message has not come holds only until the user says something
+    more: they may have taken it back, and a message that comes after that
+    cannot be told apart from the voice's replay of the same words. A
+    report of words that a turn still running took already, through an
+    earlier report, leaves that turn changing nothing more, as that message
+    may be this report's (Codex can report a hand-over after its message).
+    What is left is the one order Codex gives nothing to tell apart: a
+    replay of the voice's whose message comes before its own report, after
+    an earlier report of the same words whose message never came (a hook of
+    the user's blocked it, another error of Codex's while routing it, or
+    its turn ended before its report), with no finished words of the
+    user's reported, nothing stopped or reconnected and no second turn
+    started in between. Its message takes that report's judgement until its
+    own report comes, and then its turn changes nothing more. Codex reports
+    a hand-over right after routing it, so before the model can have
+    answered its turn, but nothing in Codex 0.170 ties a message to its
+    report. The same rule means that the user saying the same words again
+    while a turn that took them still runs leaves that turn changing
+    nothing more. A new voice connection, and a turn the
+    user stopped, end what the user said before. Everything else is not the user's: the voice's own words, a record, the
     Driver's answer, a request of the voice's after something harmless the
     user said, a second hand-over after the user's own, and a request the
     voice rephrased, shortened, joined or split. The host reads this in
@@ -3607,7 +3618,8 @@ folder; its runs are in the Context Library's notes, not here.
     speech the transport puts on the user's side (an echo of the voice's
     own audio, say) is taken as the user's; and a spoken request is refused
     when the voice does not hand it over as said, when the user says more
-    before the voice hands it over or while it does, when the transport
+    before the voice hands it over, while it does, or before Codex takes it
+    in (a hand-over steered into a turn of a busy Driver), when the transport
     reports none of the user's words before the hand-over and their end
     only after it, or when it does not report the user's finished turn at
     all (Codex 0.170 takes it from the server's `turn.done` of the user's

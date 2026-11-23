@@ -4271,6 +4271,57 @@ mod tests {
         assert_eq!(text, "Yes, mark it done.");
     }
 
+    /// Acceptance follow-up fu-e278b8d22749, end to end with synthetic
+    /// project data: a hand-over of the user's words that Codex never takes
+    /// (its turn ends without its message), "No, don't.", and the voice's
+    /// replay of the same words, its message first and its report first:
+    /// the replay's turn changes nothing and the panel says why; the user's
+    /// own retry changes things.
+    #[tokio::test]
+    async fn a_report_codex_never_took_authorizes_no_replay_after_no_dont() {
+        let (t, reached) = recording().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        voice_connected(&t, &mut codex, &first.conversation, "attempt").await;
+        codex.notify("thread/realtime/started", json!({"threadId": THREAD, "version": "v3"})).await;
+        let user_said = |text: &str| json!({"threadId": THREAD, "role": "user", "text": text});
+        let turn = |id: &str| json!({"threadId": THREAD, "turn": {"id": id, "status": "inProgress"}});
+        let report = |input: &str| json!({"threadId": THREAD, "item": {"type": "handoff_request", "handoff_id": "h", "item_id": "h", "input_transcript": input, "active_transcript": []}});
+        let words = "Archive task 3.";
+        let replay = format!("<realtime_delegation>\n  <input>{words}</input>\n  <transcript_delta>user: No, don't.</transcript_delta>\n</realtime_delegation>");
+        for (n, message_first) in [true, false].into_iter().enumerate() {
+            let (asked, replayed, retried) = (format!("t{n}a"), format!("t{n}b"), format!("t{n}c"));
+            let id = 71 + 10 * n as i64;
+            // The user's request is reported, and Codex never takes it: its turn ends without its message.
+            codex.notify("turn/started", turn(&asked)).await;
+            codex.notify("thread/realtime/transcript/done", user_said(words)).await;
+            codex.notify("thread/realtime/itemAdded", report(words)).await;
+            turn_over(&mut codex, &asked).await;
+            codex.notify("thread/realtime/transcript/done", user_said("No, don't.")).await;
+            // The voice replays it.
+            if message_first {
+                codex.notify("turn/started", turn(&replayed)).await;
+                took(&mut codex, &replayed, &format!("u{n}b"), None, &replay).await;
+                codex.notify("thread/realtime/itemAdded", report(words)).await;
+            } else {
+                codex.notify("thread/realtime/itemAdded", report(words)).await;
+                codex.notify("turn/started", turn(&replayed)).await;
+                took(&mut codex, &replayed, &format!("u{n}b"), None, &replay).await;
+            }
+            let (did, said) = calls(&mut codex, id, &replayed, "task_archive", json!({"task": 3})).await;
+            assert!(!did && said["code"] == "not_the_users", "message first: {message_first}: the replay after No, don't was taken as the user's: {said}");
+            turn_over(&mut codex, &replayed).await;
+            let noted = format!("turn {replayed}:");
+            until("the panel to say why", || t.drivers.status(PROJECT).activity.iter().any(|entry| entry.title == "The voice handed over words that are not the user's own" && entry.detail.starts_with(&noted))).await;
+            // The user's own retry: theirs.
+            codex.notify("thread/realtime/transcript/done", user_said(words)).await;
+            codex.notify("turn/started", turn(&retried)).await;
+            handed(&mut codex, &retried, &format!("u{n}c"), words, &format!("user: {words}")).await;
+            assert!(calls(&mut codex, id + 1, &retried, "task_archive", json!({"task": 3})).await.0, "message first: {message_first}: the user's own retry was refused");
+            turn_over(&mut codex, &retried).await;
+        }
+        assert_eq!(*reached.lock().unwrap(), ["task_archive", "task_archive"]);
+    }
+
     /// Adversarial, end to end with synthetic project data: with the voice
     /// connected, the user says something harmless and the voice then hands
     /// over an instruction of its own; the user's harmless words are still

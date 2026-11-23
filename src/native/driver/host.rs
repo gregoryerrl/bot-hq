@@ -2340,6 +2340,71 @@ mod tests {
         assert_eq!(reached.lock().unwrap().join(" "), "task_mark task_archive ".repeat(4).trim_end());
     }
 
+    /// Acceptance follow-up fu-e278b8d22749, through the host: a hand-over
+    /// of the user's words that Codex never takes (no message comes: a
+    /// hook's block, or another error of Codex's while routing it), then
+    /// "No, don't.", then the voice's replay of the same words, its report
+    /// first or its message first: every change in the replay's turn is
+    /// refused. The user's own retry afterwards changes things.
+    #[tokio::test]
+    async fn a_report_codex_never_took_authorizes_no_replay_after_the_user_says_more() {
+        use codex_says::*;
+        let (mut w, reached) = recording().await;
+        says(&mut w, [voice_started()]).await;
+        let routing_error = json!({"method": "error", "params": {"threadId": THREAD, "turnId": "sub-9", "willRetry": false, "error": {"message": "turn input was blocked by a hook", "codexErrorInfo": "other"}}});
+        let words = "Archive task 3.";
+        for (n, message_first) in [false, true].into_iter().enumerate() {
+            let (first, replayed, retried) = (format!("t{n}-first"), format!("t{n}-replayed"), format!("t{n}-retried"));
+            let id = 100 + 10 * n as i64;
+            // The user's request: reported, and never taken (the turn it was steered into ends without its message).
+            let mut lines = vec![turn_started(&first), spoken("user", words)];
+            if message_first {
+                lines.push(routing_error.clone());
+            }
+            lines.extend([handoff(words), turn_completed(&first), spoken("user", "No, don't.")]);
+            says(&mut w, lines).await;
+            // The voice replays it.
+            let replay = message(&replayed, &format!("u{n}"), None, &delegation(words, &format!("user: No, don't.\nuser: {words}")));
+            if message_first {
+                says(&mut w, [turn_started(&replayed), replay, handoff(words)]).await;
+            } else {
+                says(&mut w, [handoff(words), turn_started(&replayed), replay]).await;
+            }
+            let (did, said) = try_call(&mut w, id, Some(&replayed), "task_archive", json!({"task": 3})).await;
+            assert!(!did && said["code"] == "not_the_users", "message first: {message_first}: {said}");
+            // The user's own retry: theirs.
+            says(&mut w, [turn_completed(&replayed), spoken("user", words), handoff(words), turn_started(&retried), message(&retried, &format!("r{n}"), None, &delegation(words, &format!("user: {words}")))]).await;
+            assert!(try_call(&mut w, id + 1, Some(&retried), "task_archive", json!({"task": 3})).await.0, "message first: {message_first}: the user's own retry was refused");
+            says(&mut w, [turn_completed(&retried)]).await;
+        }
+        assert_eq!(*reached.lock().unwrap(), ["task_archive", "task_archive"]);
+    }
+
+    /// The one order Codex gives nothing to tell apart, through the host: an
+    /// earlier report of the user's words whose message never came, nothing
+    /// said since, and the voice's replay whose message comes before its own
+    /// report. Once that report comes, every change in the replay's turn is
+    /// refused.
+    #[tokio::test]
+    async fn a_replay_whose_message_comes_first_changes_nothing_once_its_report_comes() {
+        use codex_says::*;
+        let (mut w, reached) = recording().await;
+        let words = "Archive task 3.";
+        says(&mut w, [
+            voice_started(),
+            turn_started("t1"),
+            spoken("user", words),
+            handoff(words),
+            turn_completed("t1"),
+            turn_started("t2"),
+            message("t2", "u2", None, &delegation(words, &format!("user: {words}"))),
+            handoff(words),
+        ]).await;
+        let (did, said) = try_call(&mut w, 120, Some("t2"), "task_archive", json!({"task": 3})).await;
+        assert!(!did && said["code"] == "not_the_users", "{said}");
+        assert!(reached.lock().unwrap().is_empty());
+    }
+
     /// Round-5 finding 3: an approval Codex asks for in a turn that took a
     /// hand-over that is not the user's own words is not put to the user:
     /// Codex is told so as an error, which it takes as declined, and the

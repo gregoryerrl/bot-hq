@@ -34,14 +34,24 @@
 //! steered into it and not yet taken: those reports are given to no
 //! message. A hand-over Codex did not take at all (it reports an `error`,
 //! "failed to submit turn input", just before its report) judges nothing,
-//! binds none of the user's words, and is given to no message. One not
-//! taken for another reason (a hook of the user's that blocks it, another
-//! error of Codex's while routing it, or a turn that ended before its
-//! report came) keeps its judgement for a
-//! message of the same words in the next turn to start: if it had bound
-//! the user's words, that message is taken as theirs, even if they said
-//! something else since, and the user's own repeat of those words in that
-//! turn is refused, once, as two hand-overs of the same words.
+//! binds none of the user's words, and is given to no message. A judgement
+//! whose message has not come holds only until the user says something
+//! more: they may have taken it back, and a message that comes after that
+//! cannot be told apart from the voice's replay of the same words. A
+//! report of words that a turn still running took already, through an
+//! earlier report, leaves that turn changing nothing more: Codex can
+//! report a hand-over after its message, so the message may be this
+//! report's, and which is whose cannot be told. What is left is the one
+//! order Codex gives nothing to tell apart: a replay of the voice's whose
+//! message comes before its own report, after an earlier report of the
+//! same words whose message never came (a hook of the user's blocked it,
+//! another error of Codex's while routing it, or its turn ended before its
+//! report), with no finished words of the user's reported, nothing stopped
+//! or reconnected and no second turn started in between. Its message takes
+//! that report's judgement until its own report comes, and then its turn
+//! changes nothing more. Codex reports a hand-over right after routing it,
+//! so before the model can have answered its turn, but nothing in Codex
+//! 0.170 ties a message to its report.
 //!
 //! **A hand-over is the user's only when it is the user's own last words.**
 //! That the user spoke is no sign that they asked for what the voice hands
@@ -184,6 +194,9 @@ struct State {
     waiting: VecDeque<Waiting>,
     /// Hand-overs Codex reported it did not take whose report has not come.
     not_taken: usize,
+    /// The messages of hand-overs taken with a report, by turn and input as
+    /// Codex rendered it, while their turn runs.
+    paired: VecDeque<(String, String)>,
     turns: VecDeque<(String, Mark)>,
     /// The messages already taken, by Codex's id: each is reported as it
     /// starts and again as it is completed.
@@ -237,6 +250,9 @@ impl State {
                     // No words: what waited for them is not the user's, and what they said before stays their last words.
                     return self.judge_waiting(false);
                 }
+                // The user said something more: a judgement made before it whose message has not come holds no longer.
+                // They may have taken it back, and its message, if it comes now, is not told apart from a replay.
+                self.handoffs.retain(|handoff| handoff.turn.is_some() || handoff.heard.is_none());
                 self.last = Some(Said { words: said, bound: false });
                 let mut judged = vec![Judged::Spoken];
                 judged.extend(self.judge_waiting(true));
@@ -280,6 +296,7 @@ impl State {
                 let turn = params["turn"]["id"].as_str().unwrap_or_default();
                 self.turns.retain(|(known, _)| known != turn);
                 self.waiting.retain(|waiting| waiting.turn != turn);
+                self.paired.retain(|(known, _)| known != turn);
                 self.handoffs.retain(|handoff| handoff.turn.as_deref() != Some(turn));
                 // The user stopped the turn: Codex dropped what was steered into it and not yet taken, so those reports
                 // are given to no message, and nothing the user said before binds a hand-over after.
@@ -315,9 +332,17 @@ impl State {
         // Its message may have come before this report, and waits for it.
         let came: Vec<usize> = (0..self.waiting.len()).filter(|at| same_input(&input, &self.waiting[*at].input)).collect();
         let Some(waiting) = came.first().and_then(|at| self.waiting.remove(*at)) else {
+            // A turn still running took a message of these words already, through an earlier report: that message may
+            // be this report's, so which is whose cannot be told. That turn changes nothing more, and this report is
+            // given to no message (its message is that one, or one that comes into that turn too).
+            if let Some((turn, _)) = self.paired.iter().find(|(_, taken)| same_input(&input, taken)).cloned() {
+                self.mark(&turn).unheard = true;
+                return vec![Judged::Unheard { turn }];
+            }
             remember(&mut self.handoffs, HandOff { input, heard, turn: None, started_since: false });
             return Vec::new();
         };
+        remember(&mut self.paired, (waiting.turn.clone(), waiting.input.clone()));
         // Two messages of the same words before either's report: which is which cannot be told.
         let heard = if came.len() > 1 { Some(false) } else { heard };
         match heard {
@@ -352,6 +377,7 @@ impl State {
         }
         // Two hand-overs of the same words before either's message: neither is the user's. The other reports of those
         // words are given to no message: a message of theirs that comes waits, and its turn changes nothing.
+        remember(&mut self.paired, (turn.clone(), input.clone()));
         if reported.len() > 1 {
             self.handoffs.remove(at);
             self.handoffs.retain(|handoff| handoff.turn.is_some() || !same_input(&handoff.input, &input));
@@ -821,6 +847,59 @@ mod tests {
         assert_eq!(take(&seen, [started("t1"), said("user", "Archive task three."), other, handoff("Archive task three."), message("t1", "u1", None, "Archive task three.")]), vec![Judged::Spoken, heard("t1")]);
     }
 
+    /// Acceptance follow-up fu-e278b8d22749: a report whose message never
+    /// came (here its turn ended without it, as a hook's block or another
+    /// error of Codex's while routing it would leave it) holds its
+    /// judgement only until the user says something more. After "No,
+    /// don't.", the voice's replay of the same words is not the user's, its
+    /// message first or its report first; the user's own retry is. A
+    /// steered hand-over whose message comes only after the user said more
+    /// is not taken as theirs either.
+    #[test]
+    fn a_judgement_whose_message_has_not_come_holds_only_until_the_user_says_more() {
+        for message_first in [true, false] {
+            let seen = Provenance::default();
+            take(&seen, [started("t1"), said("user", "Archive task three."), handoff("Archive task three."), ended("t1"), said("user", "No, don't.")]);
+            let replay = if message_first {
+                take(&seen, [started("t2"), message("t2", "u2", None, "Archive task three."), handoff("Archive task three.")])
+            } else {
+                take(&seen, [handoff("Archive task three."), started("t2"), message("t2", "u2", None, "Archive task three.")])
+            };
+            assert_eq!(replay, vec![unheard("t2")], "message first: {message_first}");
+            take(&seen, [ended("t2")]);
+            let retry = take(&seen, [said("user", "Archive task three."), handoff("Archive task three."), started("t3"), message("t3", "u3", None, "Archive task three.")]);
+            assert_eq!(retry, vec![Judged::Spoken, heard("t3")], "message first: {message_first}");
+        }
+        let seen = Provenance::default();
+        take(&seen, [started("t1"), said("user", "Archive task three."), handoff("Archive task three."), said("user", "Thanks.")]);
+        assert!(take(&seen, [message("t1", "u1", None, "Archive task three.")]).is_empty());
+        assert!(seen.unheard("t1"), "a hand-over taken in after the user said more let its turn change things");
+    }
+
+    /// The one order Codex gives nothing to tell apart: an earlier report of
+    /// the same words whose message never came, nothing said or stopped
+    /// since, and the voice's replay whose message comes before its own
+    /// report. The message takes the earlier judgement until its own report
+    /// comes; then the turn changes nothing more, and that report is given
+    /// to no message, so the user's own retry later is theirs.
+    #[test]
+    fn a_report_of_words_a_running_turn_took_already_leaves_it_changing_nothing() {
+        let seen = Provenance::default();
+        take(&seen, [started("t1"), said("user", "Archive task three."), handoff("Archive task three."), ended("t1"), started("t2")]);
+        assert_eq!(take(&seen, [message("t2", "u2", None, "Archive task three.")]), vec![heard("t2")], "the documented order: taken until its report comes");
+        assert_eq!(take(&seen, [handoff("Archive task three.")]), vec![unheard("t2")]);
+        assert!(seen.unheard("t2"));
+        take(&seen, [ended("t2")]);
+        let retry = take(&seen, [said("user", "Archive task three."), handoff("Archive task three."), started("t3"), message("t3", "u3", None, "Archive task three.")]);
+        assert_eq!(retry, vec![Judged::Spoken, heard("t3")]);
+        // A message taken before its report, and a further report of its words while its turn runs.
+        let seen = Provenance::default();
+        take(&seen, [started("t4"), said("user", "Archive task three."), message("t4", "u4", None, "Archive task three.")]);
+        assert_eq!(take(&seen, [handoff("Archive task three.")]), vec![heard("t4")]);
+        assert_eq!(take(&seen, [handoff("Archive task three.")]), vec![unheard("t4")]);
+        assert!(seen.unheard("t4"));
+    }
+
     /// A new voice connection: a report of the old one whose message has
     /// not come is given to no message that comes now.
     #[test]
@@ -953,6 +1032,7 @@ mod tests {
         assert_eq!(take(&seen, [handoff("Start task four."), message("t1", "u1", None, "Start task four.")]), vec![unheard("t1")]);
         let other = note("thread/realtime/transcript/done", json!({"threadId": "sub-agent", "role": "user", "text": "Start task four."}));
         assert_eq!(seen.observe(THREAD, &other), Vec::new());
+        take(&seen, [ended("t1")]);
         assert_eq!(take(&seen, [handoff("Start task four."), message("t2", "u2", None, "Start task four.")]), vec![unheard("t2")], "another thread's words were taken for the user's");
 
         let seen = Provenance::default();
@@ -972,7 +1052,7 @@ mod tests {
             take(&seen, [started(&format!("s{n}")), handoff(&format!("hand-over {n}")), message(&format!("t{n}"), &format!("u{n}"), None, &format!("never reported {n}"))]);
         }
         let state = seen.state.lock().unwrap();
-        assert!(state.handoffs.len() <= KEPT && state.waiting.len() <= KEPT && state.turns.len() <= KEPT && state.taken.len() <= KEPT);
+        assert!(state.handoffs.len() <= KEPT && state.waiting.len() <= KEPT && state.turns.len() <= KEPT && state.taken.len() <= KEPT && state.paired.len() <= KEPT);
         drop(state);
         let mut hearing = String::new();
         keep_tail(&mut hearing, &"é".repeat(HEARING_BYTES), HEARING_BYTES);
