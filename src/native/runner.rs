@@ -1921,6 +1921,9 @@ impl Runner {
     async fn stop_for_room(&self, asked: &deferred::Waiting, waiting: &Task, task_id: i64, run: &Run, session: &str, project: &Project, limit: i64) -> Result<Room> {
         let (name, number) = (asked.project.as_str(), run.task_number);
         // A list read now is as old as its beginning: what it shows of the session is said for its rest first.
+        // Another runner can admit and finish a stop while this one checks the list.
+        // Its completed operation also invalidates this capacity observation.
+        let observed_through: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM ops").fetch_one(self.db.pool()).await?;
         let began = self.follow_ups.rests().generation(run.id);
         let Some(listed) = self.listed().await else {
             return Ok(Room::NotMade(". Claude Code's list could not be read again before a session was to be stopped to make room: nothing was stopped".into()));
@@ -1936,7 +1939,7 @@ impl Runner {
         };
         #[cfg(test)]
         self.admission_gate().await;
-        let Some(op) = self.admit_room_stop(asked, task_id, run, session, &short, limit).await? else {
+        let Some(op) = self.admit_room_stop(asked, task_id, run, session, &short, limit, observed_through).await? else {
             return Ok(Room::NotMade(format!(
                 ". Task {number}'s session was about to be stopped to make room, and something either one needs had changed as that was to be written down: nothing was stopped"
             )));
@@ -1969,7 +1972,8 @@ impl Runner {
     /// to make room in the project, of a run that is not over, is
     /// unsettled. All of it, or nothing is written. Its asker is the
     /// request's, and its payload names the request, its task and its asker.
-    async fn admit_room_stop(&self, asked: &deferred::Waiting, task_id: i64, run: &Run, session: &str, short: &str, limit: i64) -> Result<Option<i64>> {
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_room_stop(&self, asked: &deferred::Waiting, task_id: i64, run: &Run, session: &str, short: &str, limit: i64, observed_through: i64) -> Result<Option<i64>> {
         let sql = format!(
             "INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at)
              SELECT ?1, ?2, 'stop', r.requested_by,
@@ -1987,7 +1991,7 @@ impl Runner {
                 AND NOT EXISTS (SELECT 1 FROM ops x WHERE x.task_id = ?1 AND x.state IN ('queued', 'running', 'unknown') AND {not_over})
                 AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = ?2 AND f.state IN ('queued', 'claimed', 'uncertain'))
                 AND NOT EXISTS (SELECT 1 FROM ops x JOIN tasks t ON t.id = x.task_id
-                                 WHERE t.project = ?5 AND x.state IN ('queued', 'running', 'unknown') AND {room_stop} AND {not_over})",
+                                 WHERE t.project = ?5 AND {room_stop} AND (x.id > ?10 OR (x.state IN ('queued', 'running', 'unknown') AND {not_over})))",
             trigger = deferred::MAKE_ROOM,
             in_line = deferred::IN_LINE,
             room_stop = deferred::IS_ROOM_STOP,
@@ -2004,6 +2008,7 @@ impl Runner {
             .bind(limit)
             .bind(session)
             .bind(short)
+            .bind(observed_through)
             .execute(&mut *writing)
             .await?;
         if written.rows_affected() != 1 {
