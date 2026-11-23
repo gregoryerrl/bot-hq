@@ -82,6 +82,9 @@ const USER_INPUT: &str = "item/tool/requestUserInput";
 /// The requests that are the user's to answer.
 pub const USER_METHODS: [&str; 4] = [COMMAND_APPROVAL, FILE_CHANGE_APPROVAL, PERMISSIONS_APPROVAL, USER_INPUT];
 
+/// Of those, the approvals: what the user's answer would let Codex do.
+pub const APPROVALS: [&str; 3] = [COMMAND_APPROVAL, FILE_CHANGE_APPROVAL, PERMISSIONS_APPROVAL];
+
 /// How long a request for the user may wait to be shown to them.
 pub const SHOWN_WITHIN: Duration = Duration::from_secs(10);
 

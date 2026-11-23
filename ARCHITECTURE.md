@@ -3519,9 +3519,9 @@ folder; its runs are in the Context Library's notes, not here.
     Driver answered by itself), takes the developer's as instructions, and
     the assistant's as what it said. So the records stay with the Driver's
     thread as untrusted records, and the voice is told to hand over only
-    what the user says now and to ask the Driver for anything about the
-    project, saying that it is checking; it hears the Driver's answers as
-    Codex passes them on.
+    what the user says now, exactly as they said it, and to ask the Driver
+    for anything about the project, saying that it is checking; it hears
+    the Driver's answers as Codex passes them on.
     The browser owns microphone capture and remote audio playback. Mic,
     Mute Driver and Volume are independent; hiding the window or leaving
     the project releases the local audio link.
@@ -3547,39 +3547,106 @@ folder; its runs are in the Context Library's notes, not here.
     turn is taken only when that turn next samples. The judgement goes to
     the message that carries the same input as Codex renders it (escaped,
     cut at 4 KiB, or the report's transcript when the voice gave no input;
-    a report with neither routes nothing and is ignored): the message's
-    words are read only to find its report. Until the judgement comes, the
-    message's turn changes nothing. A hand-over is heard when the user's
-    own speech (`thread/realtime/transcript/delta|done`, role `user`: the
-    transport's label, taken as it is) was reported since the previous
-    hand-over, as Codex's own transcript of a hand-over runs, or when it
-    follows a heard one before the Driver has finished a message (a request
-    handed over in parts). The end of any turn of the thread ends both:
-    what the user said before it (a late final part of words already
-    handed over included) was that turn's to answer; speech still being
-    given goes on counting. The host reads this in Codex's own order,
-    before any request that came after it, and refuses every call of one of
-    bot-hq's tools that change something (`tools::CHANGES`) in a turn that
-    took a hand-over that is unheard or not judged yet, or a message of no
-    known sender, whatever else that turn took (a typed message added to it
-    included, since which message a change is for cannot be told), or that
-    names no turn, in fixed words (`not_the_users`). Reading and answering
-    go on, and the refused change is told to the live voice like any other.
-    What Codex runs by itself (its commands, file edits, the user's MCP
-    tools) follows the user's Codex settings and approvals, as before.
-    While a voice is connected, the thread is told in bot-hq's fixed words
-    (`realtimeStartInstructions`, in place of Codex's own) what a hand-over
-    is and is not. The keeper keeps a copy, fed the same notifications in
-    the same order, and notes an unheard hand-over, or a message of no
-    known sender, in the panel. Limits: speech the transport puts on the
-    user's side (an echo of the voice's own audio, say) is taken as the
-    user's; a hand-over the voice makes by itself after the user spoke,
-    before another hand-over took that speech and before a turn ended, is
-    taken as heard; and a spoken request is unheard when the transport
-    reports the user's words only after the hand-over they led to, or when
-    a turn of the thread ends between the user's finished words and their
-    hand-over (or between two parts of a request handed over in parts):
-    its changes are refused, and the user is asked again.
+    a report with neither routes nothing and is ignored). A hand-over's
+    words are read to find its report and to compare them with the user's
+    own, never as authority. Until the judgement comes, the
+    message's turn changes nothing. That the user spoke is no evidence
+    that they asked for what the voice hands over, so a hand-over is the
+    user's only when its input is, word for word, what the user said last:
+    the words of the user's last finished turn as the transport reported
+    them (`thread/realtime/transcript/done`, role `user`: the transport's
+    label, taken as it is), compared without case, punctuation, or how a
+    number up to twenty is written. Those words bind one hand-over at most.
+    A hand-over made while the user is still speaking (saying something
+    else, or taking it back) waits for the end of those words and is judged
+    by them alone, and only the first that waited can be bound to them. Two
+    hand-overs of the same words whose messages cannot be told apart are
+    neither the user's, and the other's report is given to no message. A report is given only to a message of a turn that
+    was running when it came (Codex takes a steered hand-over in that turn,
+    at its next sampling or as the turn ends, and reports it before the
+    turn's end) or of the first turn that started after it (Codex can start
+    the turn of a hand-over before the end of the turn before is reported);
+    to a message of any later turn it is given never. A turn the user
+    stopped drops what was steered into it and not yet taken, so those
+    reports are given to no message. A hand-over Codex did not take at all
+    (it reports an `error`, "failed to submit turn input", just before the
+    report) judges nothing and binds none of the user's words. One not
+    taken for another reason (a hook of the user's that blocks it, another
+    error of Codex's while routing it, or a turn that ended before its
+    report came) keeps its judgement for a
+    message of the same words in the next turn to start: if it had bound
+    the user's words, that message is taken as theirs, even if they said
+    something else since, and the user's own repeat of those words in that
+    turn is refused, once, as two hand-overs of the same words. A new voice
+    connection, and a turn the user stopped, end what the user said
+    before. Everything else is not the user's: the voice's own words, a record, the
+    Driver's answer, a request of the voice's after something harmless the
+    user said, a second hand-over after the user's own, and a request the
+    voice rephrased, shortened, joined or split. The host reads this in
+    Codex's own order, before any request that came after it, and refuses
+    every call of one of bot-hq's tools that change something
+    (`tools::CHANGES`) in a turn that took a hand-over that is not the
+    user's or not judged yet, or a message of no known sender, whatever
+    else that turn took (a typed message, or the user's own hand-over,
+    added to it included, since which message a change is for cannot be
+    told), or that names no turn, in fixed words (`not_the_users`). An
+    approval Codex asks for in such a turn is not put to the user either:
+    Codex is told so as an error, which it takes as declined, and the
+    request's record says that it was not put to the user (a question of
+    Codex's to the user is put to them as ever). Reading and answering go
+    on, and the refused change is told to the live voice like any other.
+    What the user can do then: type the change, or say it
+    again for the voice to hand over as they said it. The voice is told to
+    hand over the user's words exactly, a reply to its readback included
+    (Codex puts the readback in the hand-over's transcript, for the
+    Driver), and the Driver is told what bot-hq refuses
+    (`realtimeStartInstructions`, in place of Codex's own words, while a
+    voice is connected). The keeper keeps a copy, fed the same
+    notifications in the same order, and notes in the panel each hand-over
+    that is not the user's, and each message of no known sender. Limits:
+    speech the transport puts on the user's side (an echo of the voice's
+    own audio, say) is taken as the user's; and a spoken request is refused
+    when the voice does not hand it over as said, when the user says more
+    before the voice hands it over or while it does, when the transport
+    reports none of the user's words before the hand-over and their end
+    only after it, or when it does not report the user's finished turn at
+    all (Codex 0.170 takes it from the server's `turn.done` of the user's
+    turn; its own test fixture has one, and no live session was checked
+    for it here).
+  - **What a turn of the Driver's can change, and who decides.** bot-hq's
+    own tools: the host's refusal above, in every turn. A turn of the
+    user's typed words, of a hand-over that is the user's last words, or
+    of bot-hq's own message can change things. bot-hq's own messages (a
+    task's turn end, turn ends not told, a lookup's report) are fixed
+    words that say they are not the user's, with what a session said and
+    the report as untrusted context (`additionalContext`, which Codex marks
+    as no authorization of the user's); their turns may change things
+    because the instructions let the Driver follow up a session's turn end,
+    which is bot-hq's automation and no authorization of the user's.
+    bot-hq sends those fixed words as a turn's input, which Codex records
+    as the user's (`user.text`), its guardian reviewer included; that is
+    bot-hq's choice, not Codex's (`turn/start` also takes a tool output in
+    place of input, which Codex does not record as the user's), and they
+    ask for no action. Codex's approvals: put to the user in the panel as
+    they are, never answered in the user's name, except in a turn whose
+    words are not the user's (above), where bot-hq refuses them. An
+    approval of a sub-agent's thread names that thread's turn, which bot-hq
+    does not judge: it is put to the user as it is, whichever turn started
+    the sub-agent. Codex's
+    own tools (its commands, file edits, the user's MCP tools) run under
+    the user's own Codex settings, which bot-hq leaves as they are, a
+    choice of bot-hq's and not a limit of Codex's (a client can set the
+    approval policy, the reviewer and the sandbox: `thread/start`,
+    `thread/settings/update`). What those settings allow without asking (a
+    sandbox that may write the checkout, an approval policy that never
+    asks, the guardian reviewer) runs in any turn, one the voice started by
+    itself included; bot-hq is told of such a call only as it runs, and
+    cannot refuse it. Codex 0.170 records each hand-over of the voice's as
+    the user's input, so its guardian reviewer counts one the voice made by
+    itself as the user's authorization: that is Codex's reading, not
+    bot-hq's. A user who talks to the voice and wants nothing changed
+    without being asked keeps the Driver's Codex sandbox read-only, or its
+    approvals asking with the user as the reviewer.
   - **The startup record** (`memory.rs`, `STARTUP_KEY`). Before the first
     reply of every conversation, bot-hq gives the thread one record of what
     it read itself: the handoff, the board's unresolved blockers (a start
@@ -3596,7 +3663,12 @@ folder; its runs are in the Context Library's notes, not here.
     for it. The host gives it with `thread/inject_items` right after
     `thread/start`, in the wrapper `<external_bot_hq_startup>` that the
     instructions name as a record's, and a thread that does not take it is
-    not begun. A turn that the voice hands over is started by Codex itself
+    not begun. It goes as a message of the user's role, never the
+    developer's (no instruction is made of it), and its one part is marked
+    with the kind Codex gives its own untrusted context
+    (`additional_content.bot_hq_startup`), so that Codex 0.170 does not
+    count it as the user's authorization, its guardian reviewer included;
+    unmarked, as it went before, Codex did. A turn that the voice hands over is started by Codex itself
     and carries none of the digest, so this record is what such a turn
     knows of the project before it reads anything. After each compaction
     the keeper reads it again and gives it to the thread again, and keeps
