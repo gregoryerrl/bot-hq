@@ -80,7 +80,7 @@ export function NoteLines({ notes, className }: { notes: Note[]; className?: str
 
 /** What the run's session is seen doing now, as a chip; the detail (what is missing, when it is
  *  not known) rides the tooltip. */
-export function SightChip({ run }: { run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because"> }) {
+export function SightChip({ run }: { run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused"> }) {
   const sight = sightWords(run);
   return (
     <Chip tone={sight.tone} title={sight.detail ?? undefined} className="cursor-default">

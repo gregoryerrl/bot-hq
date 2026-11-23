@@ -677,17 +677,27 @@ fn remedy_words(remedy: &str) -> &str {
 /// seen alive. `sight` is Claude Code's list at bot-hq's last look and never
 /// an older look's word; `waiting_for` and `last_seen_at` (when the list
 /// last said something certain of it) go with it; `unknown_because` says
-/// what is missing while it is `unknown`; `last_seen_alive` is when the list
-/// last showed the session alive, and how, when that is not now: history;
-/// and `refused_now` is what bot-hq refuses on that same evidence, in the
-/// planner's words, so that it is never suggested. All of it is bot-hq's own
-/// record, also of a task whose file is hidden.
+/// what is missing while it is `unknown`; `identity_doubt` is what puts in
+/// doubt the session a command taking its short id alone would reach, beside
+/// whatever it is seen doing (a session seen alive is alive beside it);
+/// `last_seen_alive` is when the list last showed the session alive, and
+/// how, when that is not now: history; and `refused_now` is what bot-hq
+/// refuses on that same evidence, in the planner's words, so that it is
+/// never suggested. All of it is bot-hq's own record, also of a task whose
+/// file is hidden.
 fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
     shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
     put(shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
     // The time of `sight`, so not beside "unknown", where it would read as the time of now.
     put(shown, "last_seen_at", run.last_seen_at.clone().filter(|_| run.sight != "unknown").map(Value::String));
     put(shown, "unknown_because", run.unknown_because.as_deref().map(|why| json!(short(why, PATH_BYTES))));
+    // `claude attach`'s doubt names another session, whose name or id is not this project's to
+    // see: its word, and what it means, and no more.
+    let doubt = run.identity_doubt.as_deref().map(|doubt| match doubt.split_once(": ") {
+        Some(("attach_in_doubt", _)) => "attach_in_doubt: another session's name or id holds its short id".to_string(),
+        _ => short(doubt, PATH_BYTES),
+    });
+    put(shown, "identity_doubt", doubt.map(|doubt| json!(doubt)));
     let alive_now = matches!(run.sight.as_str(), "working" | "idle" | "waiting");
     if let (false, Some(sight), Some(at)) = (alive_now, &run.last_alive_sight, &run.last_alive_at) {
         shown.insert("last_seen_alive".into(), json!({"sight": short(sight, WORD_BYTES), "at": at}));
@@ -1881,7 +1891,7 @@ pub fn specs() -> Value {
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
         tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone, and neither is a stop bot-hq already made to make room for it.",
             json!({"request": whole}), &["request"]),
-        tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
+        tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message, unless which session its short id names is in doubt. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
         // The four GitHub tools and the two of the web are the meeting's readers: what each takes is the reader's to say.
         tool("github_issue", "One GitHub issue of this project's repository: its text, state, labels and its comments with their authors. Comments come in a window: by default the newest that fit; comments_from reads forward from a comment number. Says how many comments exist and which were shown.",
@@ -1917,6 +1927,7 @@ mod tests {
             waiting_for: None,
             last_seen_at: Some("2026-11-23T10:00:00.000Z".into()),
             unknown_because: Some(RETIRED_WHY.into()),
+            identity_doubt: None,
             last_alive_sight: Some("idle".into()),
             last_alive_at: Some("2026-11-23T10:00:00.000Z".into()),
             refused: ["deliver_now", "stop", "open"].map(String::from).to_vec(),
@@ -1995,6 +2006,32 @@ mod tests {
         unread.unknown_because = Some("registry_unreadable: Claude Code's list of sessions could not be read".into());
         unread.refused = ["deliver_now", "stop", "open", "remove"].map(String::from).to_vec();
         assert_eq!(run_shown(&unread, false, PREVIEWS[0])["refused_now"], json!(["Deliver now", "Stop", "opening its terminal", "removing its session"]));
+
+        // Seen alive, with its short id in doubt: alive, with the doubt beside it, and every remedy
+        // that goes by the short id refused, as the runner refuses it.
+        let mut doubted = alive.clone();
+        let shared = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+        doubted.identity_doubt = Some(shared.into());
+        doubted.refused = crate::native::runner::refused_on("idle", None, Some(shared)).into_iter().map(String::from).collect();
+        for session in [run_shown(&doubted, false, PREVIEWS[0]), row_shown(&task_with(doubted.clone()), true)["run"].clone()] {
+            assert_eq!(session["sight"], "idle", "{session}");
+            assert_eq!(session["identity_doubt"], shared, "{session}");
+            assert_eq!(session["refused_now"], json!(["Deliver now", "Stop", "opening its terminal", "removing its session"]), "{session}");
+            assert!(session.get("last_seen_alive").is_none(), "seen alive now is not history: {session}");
+        }
+        assert!(run_shown(&alive, false, PREVIEWS[0]).get("identity_doubt").is_none());
+        // `claude attach`'s doubt names another session: the Driver is told what is in doubt, and
+        // not that session's name or id ("no session id" holds for other sessions too).
+        let mut named = alive.clone();
+        named.identity_doubt = Some(
+            "attach_in_doubt: another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one".into(),
+        );
+        named.refused = vec!["open".into()];
+        for session in [run_shown(&named, false, PREVIEWS[0]), row_shown(&task_with(named.clone()), true)["run"].clone()] {
+            assert_eq!(session["identity_doubt"], "attach_in_doubt: another session's name or id holds its short id", "{session}");
+            assert!(!session.to_string().contains("notes-on"), "{session}");
+            assert_eq!(session["refused_now"], json!(["opening its terminal"]), "{session}");
+        }
     }
 
     /// What the Driver is shown of a start request with the stops bot-hq made

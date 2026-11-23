@@ -146,6 +146,7 @@
 //! with one exception that has to exist: a start whose reply was lost is
 //! found again by the name bot-hq gave it, which no other session can have.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -163,7 +164,7 @@ use crate::native::deferred;
 use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
-use crate::native::registry::{self, Registry, Sight, Unclear};
+use crate::native::registry::{self, IdentityDoubt, Registry, Sight, Unclear};
 use crate::native::rest::{self, Standing, Word};
 
 /// Who asked for an operation.
@@ -652,26 +653,29 @@ fn background_named<'a>(listed: &'a Registry, name: &str) -> Vec<&'a registry::A
 /// The short id to act on, or why there is none: the code and the words of
 /// the refusal. It is the run's own session's, as the list shows it now and
 /// as the run recorded it, and it can mean no other session: `claude stop`
-/// and `claude rm` take the short id alone.
-fn own_short(listed: Option<&Registry>, run: &Run) -> Result<String, (&'static str, &'static str)> {
-    let unreadable = ("registry_unreadable", "what Claude Code's list shows of the session cannot be told");
-    let not_own = ("not_the_runs_own", "the list does not show the session, and only that session, under the short id the run recorded");
-    let (Some(listed), Some(session)) = (listed, run.session.as_deref()) else {
-        return Err(unreadable);
+/// and `claude rm` take the short id alone. One judgment
+/// ([`registry::own_short_id`]) for this and for what a run is kept with
+/// (`runs.identity_doubt`), so that what the planner and the Driver leave
+/// out is what is refused here ([`refused_on`]).
+fn own_short(listed: Option<&Registry>, run: &Run) -> Result<String, (&'static str, String)> {
+    let Some(listed) = listed else {
+        return Err(("registry_unreadable", "Claude Code's list of sessions could not be read, so which session the run's short id names cannot be told".into()));
     };
-    // An entry that cannot be read could be a session with the same short id.
-    if listed.unreadable() > 0 {
-        return Err(unreadable);
-    }
-    let Some(short) = registry::row_of(listed, session).and_then(|row| row.id.as_deref()) else {
-        return Err(not_own);
+    let Some(session) = run.session.as_deref() else {
+        return Err(("registry_unreadable", "the run has no session yet, so it has no short id to act on".into()));
     };
-    let only_this_one = registry::by_short_id(listed, short).is_some_and(|row| row.session_id.as_deref() == Some(session));
-    if run.short.as_deref() == Some(short) && session.starts_with(short) && only_this_one {
-        Ok(short.to_string())
-    } else {
-        Err(not_own)
-    }
+    registry::own_short_id(listed, session, run.short.as_deref()).map_err(|doubt| {
+        let code = if doubt.unreadable { "registry_unreadable" } else { "not_the_runs_own" };
+        (code, format!("which session the run's short id names is in doubt: {}", doubt.words))
+    })
+}
+
+/// What puts in doubt the session a command taking the run's short id alone
+/// would reach, beside what `listed` shows of it ([`registry::identity_doubt`]):
+/// as a look writes it down on the run, and as this asks it of a list read
+/// anew. `None` for a list that could not be read (its reason says that).
+fn identity_doubt_of(listed: Option<&Registry>, run: &Run, session: &str, sight: &Sight, why: Option<&Unclear>) -> Option<IdentityDoubt> {
+    registry::identity_doubt(listed?, session, run.short.as_deref(), sight, why)
 }
 
 /// The short id of the run's session, when Claude Code's list shows it as
@@ -683,13 +687,13 @@ fn own_short(listed: Option<&Registry>, run: &Run) -> Result<String, (&'static s
 /// and done by Claude Code's own word for its state. A row that lacks any
 /// of it says nothing that a stop could be made on: a missing process id
 /// least of all. `Err` says what is missing, in words.
-fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, &'static str> {
+fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, Cow<'static, str>> {
     if registry::sight(Some(listed), session) != Sight::Idle {
-        return Err("the list does not show it idle with a process");
+        return Err("the list does not show it idle with a process".into());
     }
     let short = own_short(Some(listed), run).map_err(|(_, why)| why)?;
     let Some(row) = registry::row_of(listed, session) else {
-        return Err("the list does not show its row beyond doubt");
+        return Err("the list does not show its row beyond doubt".into());
     };
     let shown_as_it_should_be = row.kind.as_deref() == Some("background")
         && row.pid.is_some_and(|pid| pid > 0)
@@ -698,26 +702,31 @@ fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, &
         && row.waiting_for.is_none()
         && row.name.as_deref() == Some(run.name.as_str());
     if !shown_as_it_should_be {
-        return Err("the list does not show it as the run's own background session, done, idle and with a process");
+        return Err("the list does not show it as the run's own background session, done, idle and with a process".into());
     }
     if registry::named(listed, &run.name).len() != 1 {
-        return Err("more than one session is listed under its run's name");
+        return Err("more than one session is listed under its run's name".into());
     }
     Ok(short)
 }
 
 /// The remedies the runner refuses, whoever asks, on the evidence a run's
-/// sight records: `runs.sight`, and for `unknown` its reason
-/// (`runs.unknown_because`, `<code>: <words>`). The planner and the Driver
+/// look records: `runs.sight`; for `unknown` its reason
+/// (`runs.unknown_because`, `<code>: <words>`); and what puts in doubt the
+/// session a command taking the short id alone would reach
+/// (`runs.identity_doubt`, `<code>: <words>`). The planner and the Driver
 /// leave these out, so that nothing is offered that would be refused on the
 /// same evidence. They are named as the planner names them: `deliver_now`,
-/// `stop`, `open` (the session's terminal) and `remove`.
+/// `stop`, `open` (a new terminal) and `remove`.
+///
+/// By the sight:
 ///
 /// - Alive (`working`, `idle`, `waiting`) or `no_process`: none. What holds
 ///   a wake back besides (a hold, a view, the project's limit) is asked when
 ///   the remedy is, and said then.
 /// - `gone`: Deliver now, Stop and the terminal: there is no session to
-///   reach. A removal is made, and ends the run (`already_gone`).
+///   reach. A removal is made, and ends the run (`already_gone`): it goes by
+///   no short id, and no doubt of one takes it away.
 /// - `unknown`: Deliver now, Stop and the terminal, whatever the reason:
 ///   nothing is set going, stopped or attached on a guess. A removal too,
 ///   unless the reason is the session's own row (`row_unclear`): which row
@@ -725,26 +734,58 @@ fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, &
 /// - `unknown` with no reason written (no look of this build has been
 ///   made), and a word this build does not know: all four.
 ///
-/// One case is not foreseen here, on purpose: a certain sighting is recorded
-/// as it is beside what could put its short id in doubt. A session seen
-/// alive is reported beside any entry of the list that cannot be read; one
-/// seen with no process, beside another session's entry that cannot be read
-/// (an entry that names no session makes it `row_in_doubt`); and either,
-/// beside another session's row with the same short id
-/// ([`registry::sight`]). A remedy that goes by the short id (Stop and
-/// Deliver now of an alive session, a new terminal, a removal) is then
-/// refused when it is asked for ([`own_short`]), and said then; waking a
-/// session with no process goes by its full id and is not.
-pub fn refused_on(sight: &str, unknown_because: Option<&str>) -> Vec<&'static str> {
+/// And beside it, whatever the session is seen doing, what goes by a short
+/// id in doubt ([`own_short`]; a session seen alive is reported as alive
+/// beside such a doubt, and one seen with no process as that):
+///
+/// - `short_id_in_doubt`: of a session seen alive, all four (Deliver now and
+///   Stop stop it by its short id); of one with no process, the terminal
+///   and a removal (a wake goes by the full id, and a stop finds nothing to
+///   stop); beside its own row that does not say, a removal too. A wake's
+///   answer, which names a short id, is still read as ever: a session is
+///   seen with no process only by its own row under its own short id, the
+///   full id's first eight characters, and that is what the run recorded,
+///   with the full id, at its start (the one place it is written). So the
+///   doubts that can stand beside "no process" are an entry that cannot be
+///   read and another session's row with the same short id.
+/// - `attach_in_doubt`: the terminal (`claude attach` takes part of a
+///   session's name as well).
+/// - A word this build does not know: all four.
+///
+/// A terminal whose client still runs is shown again whatever any of this
+/// says ([`Runner::open_view`]): only a new one is refused.
+pub fn refused_on(sight: &str, unknown_because: Option<&str>, identity_doubt: Option<&str>) -> Vec<&'static str> {
     const ALL: [&str; 4] = ["deliver_now", "stop", "open", "remove"];
-    let code = unknown_because.and_then(|why| why.split(':').next());
-    match sight {
-        "working" | "idle" | "waiting" | "no_process" => Vec::new(),
-        "gone" => ALL[..3].to_vec(),
-        "unknown" if code == Some("row_unclear") => ALL[..3].to_vec(),
-        _ => ALL.to_vec(),
+    fn code(kept: Option<&str>) -> Option<&str> {
+        kept.and_then(|kept| kept.split(':').next())
     }
+    let by_the_sight: &[&str] = match sight {
+        "working" | "idle" | "waiting" | "no_process" => &[],
+        "gone" => return ALL[..3].to_vec(),
+        "unknown" if code(unknown_because) == Some("row_unclear") => &ALL[..3],
+        _ => return ALL.to_vec(),
+    };
+    let alive = matches!(sight, "working" | "idle" | "waiting");
+    let by_the_doubt: &[&str] = match code(identity_doubt) {
+        None => &[],
+        Some("short_id_in_doubt") if alive => &ALL,
+        Some("short_id_in_doubt") => &["open", "remove"],
+        Some("attach_in_doubt") => &["open"],
+        Some(_) => &ALL,
+    };
+    ALL.into_iter().filter(|remedy| by_the_sight.contains(remedy) || by_the_doubt.contains(remedy)).collect()
 }
+
+/// What a pump's answer says, in parentheses after its own words, when why
+/// the message waits could not be written down: what was stored before
+/// stands. The watcher reads it back, so as not to take that for words
+/// another wrote.
+pub(crate) const NOT_WRITTEN_DOWN: &str = "Why the message waits, or that it no longer does, could not be written down for the task's page";
+
+/// How why a message waits for a session seen idle ends when it offers
+/// Deliver now (`Runner::waits_alive`): the watcher reads it back, to ask
+/// again about words that offer it beside a doubt of the short id.
+pub(crate) const OR_WITH_DELIVER_NOW: &str = ", or with Deliver now";
 
 /// What [`refused_on`] names, in words: "Deliver now, Stop and a new
 /// terminal". A terminal whose client still runs is shown again whatever
@@ -2562,7 +2603,7 @@ impl Runner {
         // What was done is done, whatever becomes of this note: its failure is said beside the
         // answer, and does not take the answer's place.
         if let Err(failed) = sqlx::query("UPDATE runs SET waits_because = ? WHERE task_id = ? AND ended_at IS NULL").bind(why).bind(task_id).execute(self.db.pool()).await {
-            report.text.push_str(&format!(" (Why the message waits, or that it no longer does, could not be written down for the task's page: {failed})"));
+            report.text.push_str(&format!(" ({NOT_WRITTEN_DOWN}: {failed})"));
         }
         Ok(report)
     }
@@ -2606,6 +2647,7 @@ impl Runner {
             let began = self.follow_ups.rests().generation(run.id);
             let listed = self.listed().await;
             let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
+            let doubt = identity_doubt_of(listed.as_ref(), &run, &session, &sight, unclear.as_ref());
             self.saw(run.id, began, &sight);
             if sight.is_alive() {
                 self.caught_up(&run).await?;
@@ -2613,9 +2655,11 @@ impl Runner {
             // A session that is idle and was said to be at rest is stopped
             // and woken with the message ([`Self::stop_at_rest`]): once in a
             // pump. What stands for the run is read here; it is taken away,
-            // and asked about again, before anything is stopped.
+            // and asked about again, before anything is stopped. Not while
+            // the short id it would be stopped by is in doubt: the word is
+            // then left as it is, for when it is not.
             let stands = if sight == Sight::Idle && at_rest.is_none() { self.follow_ups.rests().standing(run.id) } else { Standing::default() };
-            let resting = stands.word == Some(Word::AtRest);
+            let resting = stands.word == Some(Word::AtRest) && !matches!(doubt, Some(IdentityDoubt::ShortId(_)));
             // What keeps a wake back keeps a delivery at rest back, and is
             // asked before the session is stopped: one that was stopped for a
             // message which then could not go would be left stopped for
@@ -2642,9 +2686,12 @@ impl Runner {
                     }
                     Sight::NoProcess => None,
                     Sight::Idle if resting => None,
-                    Sight::Working | Sight::Idle | Sight::Waiting(_) => Some(Report::nothing("waits_for_the_turn_end", Self::waits_alive(&sight, stands.word))),
+                    Sight::Working | Sight::Idle | Sight::Waiting(_) => {
+                        let (code, text) = Self::waits_alive(&sight, stands.word, doubt.as_ref());
+                        Some(Report::nothing(code, text))
+                    }
                     Sight::Gone => Some(Report::nothing("session_gone", "Claude Code no longer lists the session")),
-                    Sight::Unknown => Some(Self::kept_unclear(unclear.as_ref())),
+                    Sight::Unknown => Some(Self::kept_unclear(unclear.as_ref(), doubt.as_ref())),
                 }
             };
             if let Some(waits) = waits {
@@ -2709,33 +2756,58 @@ impl Runner {
     /// Why a message for a session the list says nothing certain of waits:
     /// what is missing, that it is kept, what lets it go, that bot-hq does
     /// not wake or stop the session by itself on this evidence, and what is
-    /// refused meanwhile ([`refused_on`]).
-    fn kept_unclear(unclear: Option<&Unclear>) -> Report {
+    /// refused meanwhile ([`refused_on`], with what puts the short id in
+    /// doubt beside it, which is then said too).
+    fn kept_unclear(unclear: Option<&Unclear>, doubt: Option<&IdentityDoubt>) -> Report {
         let why = unclear.cloned().unwrap_or(Unclear::Unread);
         let (code, missing) = Self::cannot_tell(Some(&why));
-        let refused = refused_words(&refused_on("unknown", Some(&why.stored())));
+        let refused = refused_words(&refused_on("unknown", Some(&why.stored()), doubt.map(IdentityDoubt::stored).as_deref()));
         // A turn end's claim does not look at the list: a session that is alive after all takes the
         // message at its next turn end, whatever its row says.
-        let text = format!(
+        let mut text = format!(
             "{missing}. The message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped. \
              bot-hq does not wake or stop the session by itself on this evidence, and refuses {refused}"
         );
+        if let Some(doubt) = doubt {
+            text.push_str(&format!(" (which session the run's short id names is in doubt too: {})", doubt.words()));
+        }
         Report::nothing(code, text)
     }
 
-    /// Why a message for a session that is alive waits, in words.
-    fn waits_alive(sight: &Sight, word: Option<Word>) -> &'static str {
-        match (sight, word) {
-            (Sight::Idle, Some(Word::OwnWork)) => {
-                "the session is idle, and its last turn end named work or a schedule of its own that is still to come; the message goes at its next turn end"
+    /// Why a message for a session that is alive waits: its word and its
+    /// words. `doubt`: what puts the session's short id in doubt
+    /// ([`registry::identity_doubt`]). Deliver now and a delivery at rest stop
+    /// the session by it, so neither is said to be there while it is in
+    /// doubt, and what is in doubt is said; such a wait has a word of its
+    /// own, `short_id_in_doubt`, which is asked about again in time (the
+    /// doubt may go by itself). Every other wait for a session that is alive
+    /// is `waits_for_the_turn_end`.
+    fn waits_alive(sight: &Sight, word: Option<Word>, doubt: Option<&IdentityDoubt>) -> (&'static str, String) {
+        const TURN_END: &str = "waits_for_the_turn_end";
+        let Sight::Idle = sight else {
+            return (TURN_END, "the session is alive; the message goes at its next turn end".into());
+        };
+        let rest = match word {
+            Some(Word::OwnWork) => {
+                return (TURN_END, "the session is idle, and its last turn end named work or a schedule of its own that is still to come; the message goes at its next turn end".into());
             }
-            (Sight::Idle, Some(Word::NotKnown)) => {
-                "the session is idle, and its last turn end did not say whether anything is still to come; the message goes at its next turn end, or with Deliver now"
-            }
-            (Sight::Idle, _) => {
-                "the session is idle, and nothing is known of its rest since something last happened to it; the message goes at its next turn end, or with Deliver now"
-            }
-            _ => "the session is alive; the message goes at its next turn end",
+            Some(Word::AtRest) => "its last turn end named nothing still to come",
+            Some(Word::NotKnown) => "its last turn end did not say whether anything is still to come",
+            None => "nothing is known of its rest since something last happened to it",
+        };
+        match (word, doubt) {
+            (Some(Word::AtRest), Some(IdentityDoubt::ShortId(words))) => (
+                "short_id_in_doubt",
+                format!(
+                    "the session is idle, and {rest}. It would be stopped and woken with the message, but it is stopped by its short id, and that is in doubt: {words}. \
+                     The message goes at its next turn end, or once the short id is beyond doubt"
+                ),
+            ),
+            (_, Some(IdentityDoubt::ShortId(words))) => (
+                "short_id_in_doubt",
+                format!("the session is idle, and {rest}; the message goes at its next turn end. Deliver now stops the session by its short id, and is refused while that is in doubt: {words}"),
+            ),
+            _ => (TURN_END, format!("the session is idle, and {rest}; the message goes at its next turn end{OR_WITH_DELIVER_NOW}")),
         }
     }
 
@@ -3178,7 +3250,11 @@ impl Runner {
                 self.caught_up(&run).await?;
                 let short = match own_short(listed.as_ref(), &run) {
                     Ok(short) => short,
-                    Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, why).await,
+                    Err((code, why)) => {
+                        // Alive, and so not woken: the message goes as for any session that is alive.
+                        let text = format!("{why}. Nothing was stopped. The message is kept: it goes at the session's next turn end, or with Deliver now once the short id is beyond doubt");
+                        return self.finish(op, Some(run.id), State::Failed, code, text).await;
+                    }
                 };
                 self.follow_ups.rests().moved(run.id);
                 if let Some(ended) = self.stop_and_see(op, &run, &session, &short).await? {
@@ -3288,15 +3364,17 @@ impl Runner {
             Sight::NoProcess => ToStop::NoProcess,
             Sight::Working | Sight::Idle | Sight::Waiting(_) => match own_short(listed, run) {
                 Ok(short) => ToStop::Runs(short),
-                Err((code, why)) => ToStop::Cannot(code, why.to_string()),
+                Err((code, why)) => {
+                    ToStop::Cannot(code, format!("{why}, and it is not stopped by a short id that could reach another session; Stop can be asked for again once the short id is beyond doubt"))
+                }
             },
             Sight::Gone => ToStop::Cannot("session_gone", "Claude Code no longer lists the session".to_string()),
             // Whose the short id is comes first; then what the list does not say.
             Sight::Unknown => match own_short(listed, run) {
-                Err((code, why)) => ToStop::Cannot(code, why.to_string()),
+                Err((code, why)) => ToStop::Cannot(code, format!("{why}. Stop can be asked for again once the list shows the session alive or stopped, under a short id beyond doubt")),
                 Ok(_) => {
                     let (code, why) = Self::cannot_tell(unclear.as_ref());
-                    ToStop::Cannot(code, format!("{why}, and it is not stopped on a guess"))
+                    ToStop::Cannot(code, format!("{why}, and it is not stopped on a guess. Stop can be asked for again once the list shows the session alive or stopped"))
                 }
             },
         }
@@ -3339,10 +3417,13 @@ impl Runner {
         // touched: a removal that is refused for that leaves the view as it
         // is. (A session that is no longer listed has nobody to confuse it
         // with.)
+        const AGAIN: &str = "A removal goes by the short id, and can be asked for again once the short id is beyond doubt";
+        // A list that could not be read at all: what has to change first is that it can be.
+        let again = |listed: &Option<Registry>| if listed.is_none() { "A removal can be asked for again once Claude Code's list can be read" } else { AGAIN };
         let listed = self.listed().await;
         if registry::sight(listed.as_ref(), &session) != Sight::Gone {
             if let Err((code, why)) = own_short(listed.as_ref(), &run) {
-                return self.finish(op, Some(run.id), State::Failed, code, why).await;
+                return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {}", again(&listed))).await;
             }
         }
         // The removal is on record: now the view.
@@ -3363,7 +3444,7 @@ impl Runner {
         }
         let short = match own_short(listed.as_ref(), &run) {
             Ok(short) => short,
-            Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}.{note}")).await,
+            Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {}.{note}", again(&listed))).await,
         };
         self.follow_ups.rests().moved(run.id);
         let reply = self.claude.remove(&short, discard).await;
@@ -3628,18 +3709,21 @@ impl Runner {
                 );
             }
         };
+        // Refused with when it can be asked for again, as on the planner, which leaves a new
+        // terminal out on the same doubt ([`refused_on`], `runs.identity_doubt`).
         let short = match own_short(listed.as_ref(), &run) {
             Ok(short) => short,
-            Err((code, why)) => return refused(code, why.into()),
+            Err((code, why)) => {
+                let text = format!("{why}. A new terminal is not opened by a short id that could reach another session. It can be asked for again once the short id is beyond doubt");
+                return refused(code, text);
+            }
         };
         // `claude attach` takes part of a session's name in place of an id.
         // How it reads ids is not recorded, so a session whose id holds the
         // short id anywhere is minded too.
-        let holds_it = |text: &Option<String>| text.as_deref().is_some_and(|text| text.contains(&short));
-        let also_meant = listed.iter().flat_map(|listed| listed.rows.iter()).find(|row| row.session_id.as_deref() != Some(session.as_str()) && (holds_it(&row.name) || holds_it(&row.session_id)));
-        if let Some(other) = also_meant {
-            let called = other.name.as_deref().or(other.session_id.as_deref()).unwrap_or_default();
-            let text = format!("another session's name or id holds the short id {short} ({called}); `claude attach {short}` could mean that one");
+        if let Some(also_meant) = listed.as_ref().and_then(|listed| registry::attach_could_mean(listed, &session, &short)) {
+            // The short id is the session's own beyond doubt here: what keeps the terminal back is another session's name or id.
+            let text = format!("{also_meant}. A new terminal is not opened while it could. It can be asked for again once no other session's name or id holds the short id");
             return refused("not_the_runs_own", text);
         }
         // From here on a client is to be started, and that client may wake
@@ -5542,12 +5626,16 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "registry_unreadable"));
         assert!(report.text.starts_with("Claude Code's list of sessions could not be read, so whether the session has a process cannot be told. The message is kept"), "{}", report.text);
         assert!(report.text.ends_with("and refuses Deliver now, Stop, a new terminal and a removal"), "{}", report.text);
+        // A removal is refused too, until the list can be read.
+        let removed = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removed), (State::Failed, "registry_unreadable"), "{removed:?}");
+        assert!(removed.text.ends_with("A removal can be asked for again once Claude Code's list can be read"), "{}", removed.text);
         w.fake.unreadable.store(false, Ordering::SeqCst);
 
-        // Stop is refused on the row too (its hold is put on all the same, as for any stop).
+        // Stop is refused on the row too (its hold is put on all the same, as for any stop), with when it comes back.
         let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
         assert_eq!(word(&stopped), (State::Failed, "row_unclear"), "{stopped:?}");
-        assert!(stopped.text.contains("it is not stopped on a guess"), "{}", stopped.text);
+        assert!(stopped.text.contains("it is not stopped on a guess. Stop can be asked for again once the list shows the session alive or stopped"), "{}", stopped.text);
         assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
     }
 
@@ -5571,22 +5659,55 @@ mod tests {
         /// The retired worker's row, beside another session's row with the same short id.
         UnclearWithASharedShortId,
         Unread,
+        /// Seen idle, beside an entry that names no session.
+        IdleBesideAnEntryThatNamesNoSession,
+        /// Seen working, beside another session's entry that cannot be read as a row.
+        WorkingBesideAnotherUnreadableEntry,
+        /// Seen waiting, beside another session's row with the same short id.
+        WaitingWithASharedShortId,
+        /// Seen idle, under a short id other than the one the run recorded.
+        IdleUnderAnotherShortId,
+        /// Seen idle, with another session's name holding its short id.
+        IdleWithItsShortIdInAName,
+        /// Seen with no process, beside another session's entry that cannot be read as a row.
+        NoProcessBesideAnotherUnreadableEntry,
+        /// Seen with no process, beside another session's row with the same short id.
+        NoProcessWithASharedShortId,
+        /// Seen with no process, with another session's name holding its short id.
+        NoProcessWithItsShortIdInAName,
+        /// The retired worker's row, under a short id other than the one the run recorded.
+        UnclearUnderAnotherShortId,
     }
 
     impl Evidence {
-        /// The sight, and the reason's word, the list's judgment gives this evidence: so that no
-        /// two kinds of it are the same one by accident.
-        fn judged(self) -> (&'static str, Option<&'static str>) {
+        /// The sight, the reason's word, and the word of what puts the short id in doubt, that
+        /// the list's judgment gives this evidence: so that no two kinds of it are the same one
+        /// by accident.
+        fn judged(self) -> (&'static str, Option<&'static str>, Option<&'static str>) {
+            const SHORT_ID: Option<&str> = Some("short_id_in_doubt");
+            const ATTACH: Option<&str> = Some("attach_in_doubt");
             match self {
-                Evidence::Alive(Shown::Working) => ("working", None),
-                Evidence::Alive(Shown::Idle) => ("idle", None),
-                Evidence::Alive(_) => ("waiting", None),
-                Evidence::NoProcess => ("no_process", None),
-                Evidence::Gone => ("gone", None),
-                Evidence::Unclear | Evidence::UnclearWithAProcess => ("unknown", Some("row_unclear")),
-                Evidence::InDoubt | Evidence::WithoutItsShortId | Evidence::UnclearBesideAnUnreadableEntry | Evidence::UnclearWithASharedShortId => ("unknown", Some("row_in_doubt")),
-                Evidence::Unread => ("unknown", Some("registry_unreadable")),
+                Evidence::Alive(Shown::Working) => ("working", None, None),
+                Evidence::Alive(Shown::Idle) => ("idle", None, None),
+                Evidence::Alive(_) => ("waiting", None, None),
+                Evidence::NoProcess => ("no_process", None, None),
+                Evidence::Gone => ("gone", None, None),
+                Evidence::Unclear | Evidence::UnclearWithAProcess => ("unknown", Some("row_unclear"), None),
+                Evidence::InDoubt | Evidence::WithoutItsShortId | Evidence::UnclearBesideAnUnreadableEntry | Evidence::UnclearWithASharedShortId => ("unknown", Some("row_in_doubt"), None),
+                Evidence::Unread => ("unknown", Some("registry_unreadable"), None),
+                Evidence::IdleBesideAnEntryThatNamesNoSession | Evidence::IdleUnderAnotherShortId => ("idle", None, SHORT_ID),
+                Evidence::WorkingBesideAnotherUnreadableEntry => ("working", None, SHORT_ID),
+                Evidence::WaitingWithASharedShortId => ("waiting", None, SHORT_ID),
+                Evidence::IdleWithItsShortIdInAName => ("idle", None, ATTACH),
+                Evidence::NoProcessBesideAnotherUnreadableEntry | Evidence::NoProcessWithASharedShortId => ("no_process", None, SHORT_ID),
+                Evidence::NoProcessWithItsShortIdInAName => ("no_process", None, ATTACH),
+                Evidence::UnclearUnderAnotherShortId => ("unknown", Some("row_unclear"), SHORT_ID),
             }
+        }
+
+        /// Whether the run is to have recorded a short id other than its session's.
+        fn under_another_short_id(self) -> bool {
+            matches!(self, Evidence::IdleUnderAnotherShortId | Evidence::UnclearUnderAnotherShortId)
         }
     }
 
@@ -5623,6 +5744,27 @@ mod tests {
                     self.fake.show(twin, None, Shown::Working, &self.checkout());
                 }
                 Evidence::Unread => self.fake.unreadable.store(true, Ordering::SeqCst),
+                Evidence::IdleBesideAnEntryThatNamesNoSession => {
+                    self.show(SESSIONS[0], Shown::Idle);
+                    self.fake.rows.lock().unwrap().push(json!({}));
+                }
+                Evidence::WorkingBesideAnotherUnreadableEntry | Evidence::NoProcessBesideAnotherUnreadableEntry => {
+                    let how = if matches!(evidence, Evidence::WorkingBesideAnotherUnreadableEntry) { Shown::Working } else { Shown::NoProcess };
+                    self.show(SESSIONS[0], how);
+                    self.fake.rows.lock().unwrap().push(json!({"sessionId": "aaaaaaaa-0000-4000-8000-000000000000", "pid": "not a number"}));
+                }
+                Evidence::WaitingWithASharedShortId | Evidence::NoProcessWithASharedShortId => {
+                    let how = if matches!(evidence, Evidence::WaitingWithASharedShortId) { Shown::Waiting } else { Shown::NoProcess };
+                    self.show(SESSIONS[0], how);
+                    self.fake.show("2db186c2-0000-4000-8000-000000000000", None, Shown::Working, &self.path("user"));
+                }
+                Evidence::IdleUnderAnotherShortId => self.show(SESSIONS[0], Shown::Idle),
+                Evidence::IdleWithItsShortIdInAName | Evidence::NoProcessWithItsShortIdInAName => {
+                    let how = if matches!(evidence, Evidence::IdleWithItsShortIdInAName) { Shown::Idle } else { Shown::NoProcess };
+                    self.show(SESSIONS[0], how);
+                    self.fake.show(SESSIONS[2], Some(&format!("notes-on-{}", short(SESSIONS[0]))), Shown::Idle, &self.path("user"));
+                }
+                Evidence::UnclearUnderAnotherShortId => self.show_retired(SESSIONS[0]),
             }
         }
     }
@@ -5647,6 +5789,15 @@ mod tests {
             Evidence::UnclearBesideAnUnreadableEntry,
             Evidence::UnclearWithASharedShortId,
             Evidence::Unread,
+            Evidence::IdleBesideAnEntryThatNamesNoSession,
+            Evidence::WorkingBesideAnotherUnreadableEntry,
+            Evidence::WaitingWithASharedShortId,
+            Evidence::IdleUnderAnotherShortId,
+            Evidence::IdleWithItsShortIdInAName,
+            Evidence::NoProcessBesideAnotherUnreadableEntry,
+            Evidence::NoProcessWithASharedShortId,
+            Evidence::NoProcessWithItsShortIdInAName,
+            Evidence::UnclearUnderAnotherShortId,
         ];
         for evidence in every {
             for remedy in ["deliver_now", "stop", "open", "remove"] {
@@ -5654,10 +5805,19 @@ mod tests {
                 w.long_ago().await;
                 w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
                 w.shows(evidence);
+                if evidence.under_another_short_id() {
+                    sqlx::query("UPDATE runs SET short_id = 'aaaaaaaa' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+                }
+                let recorded: Option<String> = w.one("SELECT short_id FROM runs WHERE id = 1").await;
                 let listed = registry::read(&w.fake.agents().await);
                 let (sight, why) = registry::sight_and_why(listed.as_ref(), SESSIONS[0]);
-                assert_eq!((sight.as_str(), why.as_ref().map(Unclear::code)), evidence.judged(), "{evidence:?} is not the evidence it is meant to be: {why:?}");
-                let left_out = refused_on(sight.as_str(), why.map(|why| why.stored()).as_deref());
+                let doubt = listed.as_ref().and_then(|listed| registry::identity_doubt(listed, SESSIONS[0], recorded.as_deref(), &sight, why.as_ref()));
+                assert_eq!(
+                    (sight.as_str(), why.as_ref().map(Unclear::code), doubt.as_ref().map(IdentityDoubt::code)),
+                    evidence.judged(),
+                    "{evidence:?} is not the evidence it is meant to be: {why:?} / {doubt:?}"
+                );
+                let left_out = refused_on(sight.as_str(), why.map(|why| why.stored()).as_deref(), doubt.map(|doubt| doubt.stored()).as_deref());
                 let (refused, said) = match remedy {
                     "deliver_now" => {
                         let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
@@ -5685,17 +5845,39 @@ mod tests {
     /// read them back: what is left out of each.
     #[test]
     fn what_is_left_out_is_read_from_the_stored_words() {
+        const ALL: [&str; 4] = ["deliver_now", "stop", "open", "remove"];
         for alive in ["working", "idle", "waiting", "no_process"] {
-            assert_eq!(refused_on(alive, None), [] as [&str; 0], "{alive}");
+            assert_eq!(refused_on(alive, None, None), [] as [&str; 0], "{alive}");
         }
-        assert_eq!(refused_on("gone", None), ["deliver_now", "stop", "open"]);
-        assert_eq!(refused_on("unknown", Some("row_unclear: its state is `blocked`")), ["deliver_now", "stop", "open"]);
+        assert_eq!(refused_on("gone", None, None), ["deliver_now", "stop", "open"]);
+        assert_eq!(refused_on("unknown", Some("row_unclear: its state is `blocked`"), None), ["deliver_now", "stop", "open"]);
         for doubt in ["row_in_doubt: two rows", "registry_unreadable: Claude Code's list of sessions could not be read"] {
-            assert_eq!(refused_on("unknown", Some(doubt)), ["deliver_now", "stop", "open", "remove"], "{doubt}");
+            assert_eq!(refused_on("unknown", Some(doubt), None), ALL, "{doubt}");
         }
         // A run no look of this build has written a reason for, and a word this build does not know: nothing is offered on a guess.
-        assert_eq!(refused_on("unknown", None), ["deliver_now", "stop", "open", "remove"]);
-        assert_eq!(refused_on("asleep", None), ["deliver_now", "stop", "open", "remove"]);
+        assert_eq!(refused_on("unknown", None, None), ALL);
+        assert_eq!(refused_on("asleep", None, None), ALL);
+        // What puts the short id in doubt takes away what goes by it, whatever the session is seen
+        // doing: of a session seen alive, all four; of one with no process, a new terminal and a
+        // removal (a wake goes by the full id, and a stop finds nothing to stop); beside its own row
+        // that does not say, a removal too.
+        let short_id = Some("short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`");
+        for alive in ["working", "idle", "waiting"] {
+            assert_eq!(refused_on(alive, None, short_id), ALL, "{alive}");
+        }
+        assert_eq!(refused_on("no_process", None, short_id), ["open", "remove"]);
+        assert_eq!(refused_on("unknown", Some("row_unclear: its state is `blocked`"), short_id), ALL);
+        // `claude attach`'s alone: a new terminal.
+        let attach = Some("attach_in_doubt: another session's name or id holds the short id `2db186c2`");
+        for sight in ["working", "idle", "waiting", "no_process"] {
+            assert_eq!(refused_on(sight, None, attach), ["open"], "{sight}");
+        }
+        // A session that is gone is removed by no short id; one not known for any other reason has
+        // everything refused already.
+        assert_eq!(refused_on("gone", None, short_id), ["deliver_now", "stop", "open"]);
+        assert_eq!(refused_on("unknown", Some("row_in_doubt: two rows"), attach), ALL);
+        // A word of doubt this build does not know: nothing is offered on a guess.
+        assert_eq!(refused_on("idle", None, Some("asleep: x")), ALL);
     }
 
     #[tokio::test]
@@ -6090,6 +6272,112 @@ mod tests {
             assert!(report.text.contains(why), "{told:?}: {}", report.text);
             assert_eq!((w.fake.commands(), w.ops().await.len()), (vec![], 1), "{told:?}");
         }
+    }
+
+    /// What puts the session's short id in doubt keeps back everything that
+    /// would stop the session by it, and is said where the message's wait
+    /// is: a session at rest is not stopped to be woken (its word is kept,
+    /// and serves once the short id is beyond doubt), Deliver now is refused
+    /// in words that say what is in doubt, and a message for an idle session
+    /// waits for its turn end without Deliver now said to be there. Nothing
+    /// is stopped, tried or claimed meanwhile. A doubt of `claude attach`
+    /// alone takes nothing from a delivery.
+    #[tokio::test]
+    async fn a_short_id_in_doubt_keeps_back_what_stops_a_session_by_it_and_says_so() {
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        // At rest, beside another session's row with the same short id.
+        let (w, run) = at_rest().await;
+        w.fake.show(twin, None, Shown::Working, &w.path("user"));
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        // Its own word: the wait may end by itself (the other session's row goes), and is asked about again in time.
+        assert_eq!(word(&report), (State::Nothing, "short_id_in_doubt"), "{report:?}");
+        assert_eq!(
+            report.text,
+            "the session is idle, and its last turn end named nothing still to come. It would be stopped and woken with the message, but it is stopped by its short id, \
+             and that is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. The message goes at its next turn end, or once the short id is beyond doubt"
+        );
+        assert_eq!((w.fake.commands(), w.ops().await.len()), (vec![], 1), "something was stopped, or tried, by a short id in doubt");
+        assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "a try that was not made used the word up");
+        // Deliver now is refused, saying what is in doubt; nothing is stopped or claimed.
+        let delivered = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Failed, "not_the_runs_own"), "{delivered:?}");
+        assert_eq!(
+            delivered.text,
+            "which session the run's short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. \
+             Nothing was stopped. The message is kept: it goes at the session's next turn end, or with Deliver now once the short id is beyond doubt"
+        );
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+        assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest));
+        // The other session goes from the list: the same word serves, and the message goes.
+        w.fake.show(twin, None, Shown::Absent, &w.path("user"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(w.fake.commands()[0], format!("stop {}", short(SESSIONS[0])));
+
+        // Idle, nothing known of its rest, beside an entry that names no session.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::Idle);
+        w.fake.rows.lock().unwrap().push(json!({}));
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "short_id_in_doubt"), "{report:?}");
+        assert_eq!(
+            report.text,
+            "the session is idle, and nothing is known of its rest since something last happened to it; the message goes at its next turn end. \
+             Deliver now stops the session by its short id, and is refused while that is in doubt: Claude Code's list has an entry that names no session, which could carry this session's short id"
+        );
+        assert_eq!(w.one::<String>("SELECT waits_because FROM runs WHERE id = 1").await, format!("short_id_in_doubt: {}", report.text));
+        let delivered = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Failed, "registry_unreadable"), "{delivered:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+        // A removal and a stop are refused too, each saying what is in doubt and when it can be asked for again.
+        let removed = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removed), (State::Failed, "registry_unreadable"), "{removed:?}");
+        assert!(removed.text.contains("which could carry this session's short id"), "{}", removed.text);
+        assert!(removed.text.ends_with("A removal goes by the short id, and can be asked for again once the short id is beyond doubt"), "{}", removed.text);
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Failed, "registry_unreadable"), "{stopped:?}");
+        assert!(
+            stopped.text.contains("and it is not stopped by a short id that could reach another session; Stop can be asked for again once the short id is beyond doubt"),
+            "{}",
+            stopped.text
+        );
+        assert_eq!(w.fake.commands(), [] as [String; 0], "something was stopped or removed by a short id in doubt");
+
+        // Idle, its last turn end naming work of its own: the message waits for that turn end whatever
+        // is in doubt, said without the doubt and under the word of any such wait.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::Idle);
+        w.told(Word::OwnWork).await;
+        w.fake.show(twin, None, Shown::Working, &w.path("user"));
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        assert!(!report.text.contains("doubt"), "{}", report.text);
+
+        // `claude attach`'s doubt alone: the session at rest is stopped and woken as ever.
+        let (w, _) = at_rest().await;
+        w.fake.show(SESSIONS[2], Some(&format!("notes-on-{}", short(SESSIONS[0]))), Shown::Idle, &w.path("user"));
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+    }
+
+    /// A message for a session whose own row does not say, under a short id
+    /// the run did not record: a removal is refused too, and the doubt is
+    /// said beside what is missing.
+    #[tokio::test]
+    async fn a_message_for_a_row_that_does_not_say_under_a_short_id_in_doubt_says_both() {
+        let w = started().await;
+        w.show_retired(SESSIONS[0]);
+        sqlx::query("UPDATE runs SET short_id = 'aaaaaaaa' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "row_unclear"), "{report:?}");
+        assert!(
+            report.text.ends_with(
+                "and refuses Deliver now, Stop, a new terminal and a removal (which session the run's short id names is in doubt too: its row's short id `2db186c2` is not the one the run recorded)"
+            ),
+            "{}",
+            report.text
+        );
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "not_the_runs_own"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
     }
 
     /// EYES-2 23273209, 99d4b9ad. A session that was said to be at rest and
@@ -10457,9 +10745,13 @@ mod tests {
             (
                 "its short id on another session",
                 |rows| rows.push(json!({"id": short(SESSIONS[0]), "sessionId": "2db186c2-0000-0000-0000-000000000000", "kind": "background", "state": "done"})),
-                Some("the list does not show the session, and only that session, under the short id the run recorded"),
+                Some("which session the run's short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`"),
             ),
-            ("an entry that names no session", |rows| rows.push(json!({})), Some("what Claude Code's list shows of the session cannot be told")),
+            (
+                "an entry that names no session",
+                |rows| rows.push(json!({})),
+                Some("which session the run's short id names is in doubt: Claude Code's list has an entry that names no session, which could carry this session's short id"),
+            ),
         ];
         for (case, bend, why) in cases {
             let (w, run, _) = World::room_wanted(Actor::User).await;

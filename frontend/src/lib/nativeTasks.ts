@@ -210,17 +210,34 @@ export const MARK_LABEL: Record<string, string> = {
 // What a session was last seen doing.
 // ---------------------------------------------------------------------------
 
+/** The words of what a run keeps as `<code>: <words>`. */
+function keptWords(kept: string | null): string | null {
+  if (!kept) return null;
+  const at = kept.indexOf(": ");
+  return at < 0 ? kept : kept.slice(at + 2);
+}
+
 /** What is missing, from a run's `unknown_because` (`<code>: <words>`): the words. */
 function unknownWords(run: Pick<RunView, "unknown_because">): string | null {
-  const why = run.unknown_because;
-  if (!why) return null;
-  const at = why.indexOf(": ");
-  return at < 0 ? why : why.slice(at + 2);
+  return keptWords(run.unknown_because);
+}
+
+/**
+ * What puts in doubt the session a command taking its short id alone would
+ * reach (`RunView.identity_doubt`): of the short id itself, which every such
+ * command goes by (`short_id`), or of `claude attach` alone (`attach`).
+ * Kept apart from what the session is seen doing.
+ */
+function doubtOf(run: Pick<RunView, "identity_doubt">): { of: "short_id" | "attach"; words: string } | null {
+  const doubt = run.identity_doubt;
+  const words = keptWords(doubt);
+  if (!doubt || !words) return null;
+  return { of: doubt.startsWith("attach_in_doubt:") ? "attach" : "short_id", words };
 }
 
 /** The run's session as Claude Code's list showed it at bot-hq's last look:
  *  never an earlier look's word. When that is not known, what is missing. */
-export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because">): Worded & { detail: string | null } {
+export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused">): Worded & { detail: string | null } {
   if (run.session === null) {
     return { label: "No session yet", tone: "neutral", detail: "its start has not been seen to arrive" };
   }
@@ -232,7 +249,12 @@ export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for
     case "waiting":
       return { label: "Waiting for you", tone: "warning", detail: run.waiting_for || "it waits for its user" };
     case "no_process":
-      return { label: "Asleep", tone: "neutral", detail: "it has no process; a message, or opening its terminal, wakes it" };
+      // A new terminal is named among what wakes it only where one is offered.
+      return {
+        label: "Asleep",
+        tone: "neutral",
+        detail: run.refused.includes("open") ? "it has no process; a message wakes it" : "it has no process; a message, or opening its terminal, wakes it",
+      };
     case "gone":
       return { label: "Gone", tone: "error", detail: "Claude Code no longer lists it" };
     case "unknown":
@@ -270,16 +292,47 @@ const REFUSED_WORD: Record<string, string> = {
 
 const refusedWords = (run: Pick<RunView, "refused">) => run.refused.map((one) => REFUSED_WORD[one] ?? one).join(", ");
 
+/** Whether the run's short id is in doubt (`RunView.identity_doubt`): a session at rest is then
+ *  not stopped to be woken with a message, and Deliver now is refused. */
+export function shortIdInDoubt(run: Pick<RunView, "identity_doubt"> | null | undefined): boolean {
+  return run?.identity_doubt?.startsWith("short_id_in_doubt:") ?? false;
+}
+
+/** How a session seen alive or asleep is shown in a sentence. */
+const SEEN_WORD: Record<string, string> = { ...ALIVE_WORD, no_process: "asleep, with no process" };
+
 /**
  * What the evidence about a session means while it reaches nothing: for a
  * session whose state now is not known, what is missing, what becomes of a
  * message meanwhile, and what is not offered because bot-hq refuses it on
- * that evidence; for a session that is gone, the same. Nothing for a run
- * that has no session yet, or one seen alive or asleep.
+ * that evidence; for a session that is gone, the same. For a session seen
+ * alive or asleep, nothing, unless its short id is in doubt: it is then
+ * still shown as seen, and the note says what is in doubt, what is not
+ * offered for it, and what still goes. Nothing for a run that has no
+ * session yet.
  */
-export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "refused">): Note[] {
+export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused">): Note[] {
   if (run.session === null) return [];
   const refused = run.refused.length > 0 ? refusedWords(run) : null;
+  const doubt = doubtOf(run);
+  const seen = SEEN_WORD[run.sight];
+  if (doubt !== null && seen !== undefined) {
+    if (doubt.of === "attach") {
+      return [
+        {
+          tone: "neutral",
+          text: `A new terminal is not offered: ${doubt.words}. It comes back once that is no longer so; a terminal that is already open stays usable.`,
+        },
+      ];
+    }
+    // What becomes of a message is its own line's to say (why it waits, as the runner said it on
+    // this evidence): a hold, or a session that is not at rest, makes any promise here untrue.
+    const text =
+      `Claude Code's list shows the session ${seen}, but which session its short id names is in doubt: ${doubt.words}. ` +
+      (refused ? `Not offered meanwhile, because they go by the short id and bot-hq refuses them on this evidence: ${refused}. ` : "") +
+      "Each comes back once the short id is beyond doubt, where nothing else keeps it back (a hold, an open view); a terminal that is already open stays usable.";
+    return [{ tone: "warning", text }];
+  }
   if (run.sight === "unknown" && run.unknown_because === null) {
     // No look of this build has written anything of it yet: nothing is claimed of evidence there is none of.
     return [
@@ -300,7 +353,8 @@ export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_bec
         ? ` Not offered meanwhile, because bot-hq refuses them on this evidence: ${refused}.` +
           " Each comes back, where it applies, once the list shows the session alive or stopped; a terminal that is already open stays usable."
         : "") +
-      (run.refused.includes("remove") ? "" : " Its session can still be removed, from the task's page: that ends this run.");
+      (run.refused.includes("remove") ? "" : " Its session can still be removed, from the task's page: that ends this run.") +
+      (doubt !== null ? ` Which session its short id names is in doubt too: ${doubt.words}; what goes by the short id comes back only once that is beyond doubt as well.` : "");
     return [{ tone: "warning", text }];
   }
   if (run.sight === "gone") {
@@ -316,9 +370,17 @@ export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_bec
  * shown again whatever this says (the backend shows it again before it looks
  * at the list), so the words say that too.
  */
-export function terminalNote(run: Pick<RunView, "sight" | "unknown_because" | "refused">): string | null {
+export function terminalNote(run: Pick<RunView, "sight" | "unknown_because" | "identity_doubt" | "refused">): string | null {
   if (!run.refused.includes("open")) return null;
   if (run.sight === "gone") return "Claude Code no longer lists the session: there is no terminal to open.";
+  // Seen alive or asleep: what keeps a new terminal back is the short id it would go by.
+  const doubt = doubtOf(run);
+  if (doubt !== null && SEEN_WORD[run.sight] !== undefined) {
+    return doubt.of === "attach"
+      ? `A new terminal cannot be opened now: ${doubt.words}. It is offered again as soon as that is no longer so; a terminal that is already open stays usable.`
+      : `A new terminal cannot be opened now: \`claude attach\` goes by the session's short id, and which session that names is in doubt: ${doubt.words}. ` +
+          "It is offered again as soon as the short id is beyond doubt; a terminal that is already open stays usable.";
+  }
   if (run.sight === "unknown" && run.unknown_because === null) {
     // No look has been made yet: said as that, as the chip and the session's note say it.
     return "Its terminal cannot be opened yet: bot-hq has not looked at the session in Claude Code's list yet, which it does within seconds; a terminal that is already open stays usable.";
@@ -327,8 +389,10 @@ export function terminalNote(run: Pick<RunView, "sight" | "unknown_because" | "r
   return (
     `Its terminal cannot be opened now: ${why}. ` +
     "Whether the session has a process cannot be told, and bot-hq does not start a terminal client on a guess. " +
-    "It is offered again as soon as Claude Code's list shows the session alive or stopped (opening a stopped session wakes it, within the limits any wake keeps to); " +
-    "a terminal that is already open stays usable."
+    "It is offered again as soon as Claude Code's list shows the session alive or stopped (opening a stopped session wakes it, within the limits any wake keeps to)" +
+    // A doubt of the short id beside that has to go too.
+    (doubt !== null ? `, and its short id is beyond doubt (${doubt.words})` : "") +
+    "; a terminal that is already open stays usable."
   );
 }
 

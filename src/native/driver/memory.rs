@@ -437,6 +437,10 @@ fn tasks_entry(from: &Gathered) -> String {
                 if let Some(code) = run.unknown_because.as_deref().filter(|_| run.sight == "unknown").and_then(|why| why.split(':').next()) {
                     seen.insert("unknown_because".into(), json!(kept(code, 40)));
                 }
+                // What puts its short id in doubt, by its word, beside whatever it is seen doing.
+                if let Some(code) = run.identity_doubt.as_deref().and_then(|doubt| doubt.split(':').next()) {
+                    seen.insert("identity_doubt".into(), json!(kept(code, 40)));
+                }
                 if run.asking.is_some() {
                     seen.insert("asks".into(), json!(true));
                 }
@@ -719,15 +723,35 @@ fn blocked_by(task: &TaskView, visible: bool) -> Vec<String> {
         // refused meanwhile (`runner::refused_on`), so that none of it is suggested.
         if run.waiting > 0 && run.sight == "unknown" {
             let why = run.unknown_because.as_deref().map_or("no look has said why yet", |why| why.split_once(": ").map_or(why, |(_, words)| words));
+            // A doubt of its short id beside that has to go too.
+            let and_doubt = run
+                .identity_doubt
+                .as_deref()
+                .and_then(|doubt| doubt.strip_prefix("short_id_in_doubt: "))
+                .map(|doubt| format!(", and its short id beyond doubt ({})", kept(doubt, WHY_BYTES)))
+                .unwrap_or_default();
             said.push(format!(
-                "{} message(s) wait for its session (run {}), and what Claude Code's list shows of it is not known ({}): bot-hq does not wake or stop it by itself on this evidence, and refuses {} until the list shows the session alive or stopped",
+                "{} message(s) wait for its session (run {}), and what Claude Code's list shows of it is not known ({}): bot-hq does not wake or stop it by itself on this evidence, and refuses {} until the list shows the session alive or stopped{}",
                 run.waiting,
                 run.id,
                 kept(why, WHY_BYTES),
-                crate::native::runner::refused_words(&run.refused)
+                crate::native::runner::refused_words(&run.refused),
+                and_doubt
             ));
         } else if run.waiting > 0 && run.sight == "gone" {
             said.push(format!("{} message(s) wait for its session (run {}), which Claude Code no longer lists: nothing reaches it", run.waiting, run.id));
+        } else if let Some(doubt) = run.identity_doubt.as_deref().and_then(|doubt| doubt.strip_prefix("short_id_in_doubt: ")).filter(|_| run.waiting > 0 && matches!(run.sight.as_str(), "working" | "idle" | "waiting")) {
+            // Alive, and what stops it by its short id (Deliver now, a delivery at rest) is held back. When the
+            // message goes is not said here: a hold, a view or a session at rest decides that, and the run's
+            // own reason says it (`task_read`).
+            said.push(format!(
+                "{} message(s) wait for its session (run {}), seen {}, and which session its short id names is in doubt ({}): bot-hq refuses {} until the short id is beyond doubt",
+                run.waiting,
+                run.id,
+                kept(&run.sight, 40),
+                kept(doubt, WHY_BYTES),
+                crate::native::runner::refused_words(&run.refused)
+            ));
         }
     }
     said
@@ -1149,9 +1173,10 @@ mod tests {
             waiting_for: None,
             last_seen_at: Some("2026-11-12T10:00:00.000Z".into()),
             unknown_because: None,
+            identity_doubt: None,
             last_alive_sight: None,
             last_alive_at: None,
-            refused: crate::native::runner::refused_on(sight, None).into_iter().map(String::from).collect(),
+            refused: crate::native::runner::refused_on(sight, None, None).into_iter().map(String::from).collect(),
             attached: false,
             last_line: Some("what the session said".into()),
             asking: asking.then(|| "{}".to_string()),
@@ -1970,6 +1995,70 @@ mod tests {
         let digest = Digest::of(&Gathered { board: Ok(Some(board(vec![unclear]))), ..gathered() });
         let session = &read(by_key(&digest, "bot_hq_tasks"))["tasks"][0]["session"];
         assert_eq!((session["sight"].as_str(), session["unknown_because"].as_str()), (Some("unknown"), Some("row_unclear")), "{session}");
+    }
+
+    /// A message for a session seen alive whose short id is in doubt: nothing
+    /// that stops the session by its short id is there meanwhile. That stands
+    /// in the task's way, with what is in doubt and what is refused, and
+    /// nothing of when the message goes (a hold, a view or a session at rest
+    /// decides that); the digest names the doubt by its word.
+    /// A doubt of `claude attach` alone keeps no message back.
+    #[test]
+    fn a_message_for_a_session_alive_with_its_short_id_in_doubt_is_a_blocker_and_the_digest_says_so() {
+        let doubt = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+        let mut doubted = task(1, "running", "A twin is listed");
+        let mut run_of_it = run(9, "idle", false);
+        (run_of_it.identity_doubt, run_of_it.waiting) = (Some(doubt.into()), 1);
+        run_of_it.refused = crate::native::runner::refused_on("idle", None, Some(doubt)).into_iter().map(String::from).collect();
+        doubted.run = Some(run_of_it);
+        let mut attach_only = task(2, "running", "A namesake is listed");
+        let mut run_of_it = run(10, "idle", false);
+        let attach = "attach_in_doubt: another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one";
+        (run_of_it.identity_doubt, run_of_it.waiting) = (Some(attach.into()), 1);
+        run_of_it.refused = vec!["open".into()];
+        attach_only.run = Some(run_of_it);
+        let from = Opening { board: Ok(Some(board(vec![doubted.clone(), attach_only]))), ..opening(Handoff::Missing) };
+        let (_, value) = startup_of(&from);
+        let blockers = &value["blockers"];
+        let listed: Vec<i64> = blockers["tasks"].as_array().unwrap().iter().map(|row| row["task"].as_i64().unwrap()).collect();
+        assert_eq!(listed, [1], "{blockers}");
+        let words = blockers["tasks"][0]["blocked"].to_string();
+        assert!(
+            words.contains(
+                "1 message(s) wait for its session (run 9), seen idle, and which session its short id names is in doubt (another session's row in Claude Code's list has the same short id `2db186c2`)"
+            ),
+            "{words}"
+        );
+        assert!(words.contains(": bot-hq refuses Deliver now, Stop, a new terminal and a removal until the short id is beyond doubt"), "{words}");
+        // What becomes of the message is not promised here: a hold, a view or a session at rest decides
+        // that, and the run's own reason says it (`task_read`).
+        assert!(!words.contains("turn end"), "{words}");
+        let mut held = doubted.clone();
+        held.hold = true;
+        let (_, value) = startup_of(&Opening { board: Ok(Some(board(vec![held]))), ..opening(Handoff::Missing) });
+        let words = value["blockers"]["tasks"][0]["blocked"].to_string();
+        assert!(words.contains("on hold: only the user takes the hold off") && !words.contains("turn end"), "{words}");
+
+        let digest = Digest::of(&Gathered { board: Ok(Some(board(vec![doubted]))), ..gathered() });
+        let session = &read(by_key(&digest, "bot_hq_tasks"))["tasks"][0]["session"];
+        assert_eq!((session["sight"].as_str(), session["identity_doubt"].as_str()), (Some("idle"), Some("short_id_in_doubt")), "{session}");
+
+        // Not known, with its short id in doubt beside that: both have to go before what is refused comes back.
+        let mut unclear = task(3, "running", "Its worker was retired, under a short id in doubt");
+        let mut run_of_it = run(11, "unknown", false);
+        run_of_it.unknown_because = Some("row_unclear: its state is `blocked`, not `done` or `stopped`".into());
+        run_of_it.identity_doubt = Some("short_id_in_doubt: its row's short id `2db186c2` is not the one the run recorded".into());
+        run_of_it.waiting = 1;
+        run_of_it.refused = ["deliver_now", "stop", "open", "remove"].map(String::from).to_vec();
+        unclear.run = Some(run_of_it);
+        let (_, value) = startup_of(&Opening { board: Ok(Some(board(vec![unclear]))), ..opening(Handoff::Missing) });
+        let words = value["blockers"]["tasks"][0]["blocked"].to_string();
+        assert!(
+            words.contains(
+                "refuses Deliver now, Stop, a new terminal and a removal until the list shows the session alive or stopped, and its short id beyond doubt (its row's short id `2db186c2` is not the one the run recorded)"
+            ),
+            "{words}"
+        );
     }
 
     /// When the board cannot be read, or the project is not enabled, or

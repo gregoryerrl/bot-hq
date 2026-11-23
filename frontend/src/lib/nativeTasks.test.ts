@@ -70,6 +70,7 @@ function run(over: Partial<RunView> = {}): RunView {
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
     unknown_because: null,
+    identity_doubt: null,
     last_alive_sight: null,
     last_alive_at: null,
     refused: [],
@@ -287,6 +288,110 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     expect(of({ sight: "gone", refused: ["deliver_now", "stop", "open"] })).toEqual(["message", "hold", "remove"]);
     // A terminal whose client still runs is shown again, whatever a new one would be refused.
     expect(of({ sight: "unknown", attached: true, refused: ["deliver_now", "stop", "open"] })).toContain("open");
+  });
+});
+
+describe("what may be done to a session by its short id, apart from what it is seen doing", () => {
+  const SHARED = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+  const NAMESAKE =
+    "attach_in_doubt: another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one";
+  const ALL = ["deliver_now", "stop", "open", "remove"];
+
+  it("shows a session seen alive as alive, whatever is in doubt of its short id", () => {
+    expect(sightWords(run({ sight: "idle", identity_doubt: SHARED, refused: ALL })).label).toBe("Idle");
+    expect(sightWords(run({ sight: "working", identity_doubt: SHARED, refused: ALL })).label).toBe("Working");
+    expect(sightWords(run({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] })).label).toBe("Asleep");
+    // What wakes it is said as it is offered: no terminal where a new one is refused.
+    expect(sightWords(run({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] })).detail).toBe("it has no process; a message wakes it");
+    expect(sightWords(run({ sight: "no_process" })).detail).toBe("it has no process; a message, or opening its terminal, wakes it");
+  });
+
+  it("says what is in doubt, what is not offered for it, and when that comes back, and promises no delivery", () => {
+    // What becomes of a message is its own line's to say (why it waits, as the runner said it):
+    // the session's note promises nothing, a hold or a session that is not at rest being what they are.
+    expect(sightNotes(run({ sight: "idle", identity_doubt: SHARED, refused: ALL }))).toEqual([
+      {
+        tone: "warning",
+        text:
+          "Claude Code's list shows the session idle, but which session its short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. " +
+          "Not offered meanwhile, because they go by the short id and bot-hq refuses them on this evidence: Deliver now, Stop, opening its terminal, removing its session. " +
+          "Each comes back once the short id is beyond doubt, where nothing else keeps it back (a hold, an open view); a terminal that is already open stays usable.",
+      },
+    ]);
+    expect(sightNotes(run({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] }))).toEqual([
+      {
+        tone: "warning",
+        text:
+          "Claude Code's list shows the session asleep, with no process, but which session its short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. " +
+          "Not offered meanwhile, because they go by the short id and bot-hq refuses them on this evidence: opening its terminal, removing its session. " +
+          "Each comes back once the short id is beyond doubt, where nothing else keeps it back (a hold, an open view); a terminal that is already open stays usable.",
+      },
+    ]);
+    for (const sight of ["working", "waiting", "idle", "no_process"]) {
+      expect(sightNotes(run({ sight, identity_doubt: SHARED, refused: ALL }))[0].text, sight).not.toMatch(/message/);
+    }
+    // `claude attach`'s alone: a new terminal, and nothing else.
+    expect(sightNotes(run({ sight: "idle", identity_doubt: NAMESAKE, refused: ["open"] }))).toEqual([
+      {
+        tone: "neutral",
+        text:
+          "A new terminal is not offered: another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one. " +
+          "It comes back once that is no longer so; a terminal that is already open stays usable.",
+      },
+    ]);
+    // Beside its own row that does not say: said after what is missing.
+    const unclear = sightNotes(
+      run({
+        sight: "unknown",
+        unknown_because: "row_unclear: its state is `blocked`, not `done` or `stopped`",
+        identity_doubt: "short_id_in_doubt: its row's short id `2db186c2` is not the one the run recorded",
+        refused: ALL,
+      }),
+    )[0].text;
+    expect(unclear).toMatch(
+      /refuses them on this evidence: Deliver now, Stop, opening its terminal, removing its session\. .* Which session its short id names is in doubt too: its row's short id `2db186c2` is not the one the run recorded; what goes by the short id comes back only once that is beyond doubt as well\.$/,
+    );
+    expect(unclear).not.toContain("can still be removed");
+  });
+
+  it("says what keeps a new terminal from opening while the short id is in doubt, and when it can be opened", () => {
+    expect(terminalNote(run({ sight: "idle", identity_doubt: SHARED, refused: ALL }))).toBe(
+      "A new terminal cannot be opened now: `claude attach` goes by the session's short id, and which session that names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. " +
+        "It is offered again as soon as the short id is beyond doubt; a terminal that is already open stays usable.",
+    );
+    expect(terminalNote(run({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] }))).toMatch(/^A new terminal cannot be opened now: `claude attach` goes by the session's short id/);
+    expect(terminalNote(run({ sight: "working", identity_doubt: NAMESAKE, refused: ["open"] }))).toBe(
+      "A new terminal cannot be opened now: another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one. " +
+        "It is offered again as soon as that is no longer so; a terminal that is already open stays usable.",
+    );
+    // Not known, and the short id in doubt beside that: both have to go before a new terminal is offered.
+    expect(
+      terminalNote(
+        run({
+          sight: "unknown",
+          unknown_because: "row_unclear: its state is `blocked`, not `done` or `stopped`",
+          identity_doubt: "short_id_in_doubt: its row's short id `2db186c2` is not the one the run recorded",
+          refused: ALL,
+        }),
+      ),
+    ).toMatch(
+      /It is offered again as soon as Claude Code's list shows the session alive or stopped \(.*\), and its short id is beyond doubt \(its row's short id `2db186c2` is not the one the run recorded\); a terminal that is already open stays usable\.$/,
+    );
+  });
+
+  it("offers nothing that goes by a short id in doubt, and keeps a terminal that is open", () => {
+    const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, ...over }) }));
+    expect(of({ sight: "idle", identity_doubt: SHARED, refused: ALL })).toEqual(["message", "hold"]);
+    expect(of({ sight: "idle", identity_doubt: SHARED, refused: ALL, attached: true })).toEqual(["open", "message", "hold"]);
+    // Asleep: a wake goes by the full id, so Deliver now stays; a new terminal and a removal do not.
+    const asleep = of({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] });
+    expect(asleep).toContain("deliver_now");
+    expect(asleep).not.toContain("open");
+    expect(asleep).not.toContain("remove");
+    // `claude attach`'s doubt alone takes the terminal and nothing else.
+    const named = of({ sight: "idle", identity_doubt: NAMESAKE, refused: ["open"] });
+    expect(named).not.toContain("open");
+    expect(named).toEqual(expect.arrayContaining(["deliver_now", "stop", "remove"]));
   });
 });
 

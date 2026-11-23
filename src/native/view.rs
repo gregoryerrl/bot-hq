@@ -924,6 +924,81 @@ mod tests {
         assert!(w.views.close(1, woke.view).await.unwrap());
     }
 
+    /// The follow-up of 2026-11-24, on a real terminal with a stand-in
+    /// client. A session seen alive whose short id is in doubt (beside an
+    /// entry of the list that names no session, beside another session's
+    /// row with the same short id, or beside a session whose name holds the
+    /// short id) is alive, and still no new terminal is made by that short
+    /// id: nothing is written down or started, and the refusal says what is
+    /// in doubt and when it can be asked for again. A terminal that was
+    /// opened while the short id was beyond doubt stays usable beside a
+    /// doubt that comes later, and its client is not started twice. Once the
+    /// doubt goes, a new terminal opens for real on the run's own short id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_id_in_doubt_makes_no_new_terminal_keeps_an_open_one_and_opens_once_it_goes() {
+        let w = World::pacing(RECORDS_AND_LEAVES, PATIENT).await;
+        let refused_on = |w: &World| {
+            let views = w.views.clone();
+            async move { views.open(1, None, None).await.unwrap().expect_err("a terminal was opened by a short id in doubt") }
+        };
+        let elsewhere = w.dir.path().join("user").display().to_string();
+        let twin = json!({"id": &SESSION[..8], "sessionId": "2db186c2-0000-4000-8000-000000000000", "kind": "background", "cwd": elsewhere, "pid": 1, "status": "busy", "state": "working", "startedAt": 1});
+        let namesake = json!({"id": "aaaaaaaa", "sessionId": "aaaaaaaa-0000-4000-8000-000000000000", "name": format!("notes-on-{}", &SESSION[..8]), "kind": "background", "cwd": elsewhere, "pid": 1, "status": "idle", "state": "done", "startedAt": 1});
+        const BEYOND_DOUBT: &str = "It can be asked for again once the short id is beyond doubt";
+        for (beside, code, words, again) in [
+            (json!({}), "registry_unreadable", "Claude Code's list has an entry that names no session, which could carry this session's short id", BEYOND_DOUBT),
+            (twin.clone(), "not_the_runs_own", "another session's row in Claude Code's list has the same short id `2db186c2`", BEYOND_DOUBT),
+            (
+                namesake,
+                "not_the_runs_own",
+                "another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`)",
+                // The short id is beyond doubt here: what keeps the terminal back is another session's name.
+                "It can be asked for again once no other session's name or id holds the short id",
+            ),
+        ] {
+            w.shows(true);
+            w.list.rows.lock().unwrap().push(beside.clone());
+            let listed = crate::native::registry::read(&w.list.agents().await).expect("the list is read");
+            assert!(crate::native::registry::sight(Some(&listed), SESSION).is_alive(), "{beside}: the session is not seen alive");
+            let refused = refused_on(&w).await;
+            assert_eq!((refused.state, refused.code), (State::Nothing, code), "{beside}: {refused:?}");
+            assert!(refused.text.contains(words), "{}", refused.text);
+            assert!(refused.text.ends_with(again), "{}", refused.text);
+        }
+        assert!(w.terminals.get_any(&key(1)).await.is_none(), "a terminal was made");
+        assert_eq!((w.record().await, w.starts()), (on_record(0, &[]), 0), "something was written down or started for a refused opening");
+
+        // Beyond doubt: the terminal opens for real, its client given the run's own short id.
+        w.shows(true);
+        let opened = w.open().await;
+        eventually!(w.starts() == 1, "the client was not started");
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "the client never became ready: {:?}", printed(&term));
+        assert_eq!(w.started_for(), ["2db186c2"]);
+        // A doubt comes meanwhile: the terminal that is open is shown again and stays usable;
+        // nothing is started or written down.
+        w.list.rows.lock().unwrap().push(twin);
+        let again = w.open().await;
+        assert_eq!((again.terminal, again.wakes), (opened.terminal, false));
+        assert_eq!((w.starts(), w.record().await), (1, on_record(1, &["attach running"])));
+        assert!(!term.is_dead());
+        // Its client takes the key for leaving when its view is closed, which settles the opening. A new
+        // terminal is refused while the doubt stands...
+        assert!(w.views.close(1, again.view).await.unwrap());
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded"]));
+        assert_eq!(refused_on(&w).await.code, "not_the_runs_own");
+        assert_eq!(w.starts(), 1);
+        // ...and opens for real once it goes.
+        w.shows(true);
+        let reopened = w.open().await;
+        eventually!(w.starts() == 2, "the client was not started again");
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "the client never became ready: {:?}", printed(&term));
+        assert_eq!(w.started_for(), ["2db186c2", "2db186c2"]);
+        assert!(w.views.close(1, reopened.view).await.unwrap());
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded", "attach succeeded"]));
+    }
+
     /// A second view of a task shows the terminal that is there: its client
     /// is not started a second time. And only the newest view's close ends
     /// the terminal; an older view's, or a late one, changes nothing.

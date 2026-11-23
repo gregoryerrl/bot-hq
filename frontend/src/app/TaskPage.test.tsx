@@ -73,6 +73,7 @@ function run(over: Partial<RunView> = {}): RunView {
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
     unknown_because: null,
+    identity_doubt: null,
     last_alive_sight: null,
     last_alive_at: null,
     refused: [],
@@ -997,6 +998,96 @@ describe("TaskPage — the session's terminal while what the list shows of it is
     await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
     expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
     expect(screen.getByText(/its terminal is not opened on a guess\. It can be asked for again once the list shows the session alive or stopped/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
+  });
+});
+
+// The follow-up of 2026-11-24: a session seen alive whose short id is in doubt is alive, and nothing that goes by
+// that short id is offered; a terminal that is open stays usable; once the doubt goes, a new one is offered and opens.
+describe("TaskPage — a session seen alive whose short id is in doubt", () => {
+  const SHARED = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+  const doubted = (over: Partial<RunView> = {}) =>
+    run({
+      sight: "idle",
+      identity_doubt: SHARED,
+      refused: ["deliver_now", "stop", "open", "remove"],
+      waiting: 1,
+      waits_because:
+        "waits_for_the_turn_end: the session is idle, and nothing is known of its rest since something last happened to it; the message goes at its next turn end. " +
+        "Deliver now stops the session by its short id, and is refused while that is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`",
+      ...over,
+    });
+
+  it("shows it alive with what is in doubt, offers nothing that goes by the short id, and says why no new terminal opens", async () => {
+    answers({ native_task_detail: page(task({ run: doubted() }), { runs: [{ run: doubted(), messages: [message()], copies: [], requested: null }] }), native_task_view_open: opened() });
+    renderPage();
+    const card = await screen.findByRole("region", { name: "The task's session" });
+    expect(within(card).getByText("Idle")).toBeTruthy();
+    expect(within(card).getByText(/shows the session idle, but which session its short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`\./)).toBeTruthy();
+    for (const refused of ["Deliver now", "Stop", "Open its terminal", "Remove its session…"]) expect(screen.queryByRole("button", { name: refused }), refused).toBeNull();
+    const terminal = screen.getByRole("region", { name: "The session's terminal" });
+    expect(within(terminal).queryByRole("button", { name: /terminal/ })).toBeNull();
+    expect(within(terminal).getByText(/^A new terminal cannot be opened now: `claude attach` goes by the session's short id, and which session that names is in doubt: /)).toBeTruthy();
+    expect(within(terminal).getByText(/It is offered again as soon as the short id is beyond doubt; a terminal that is already open stays usable\.$/)).toBeTruthy();
+    // A message is still taken, and nothing promises the Deliver now that is refused, nor a delivery at rest.
+    expect(screen.getByRole("textbox", { name: "A message for the session" })).toBeTruthy();
+    const messages = within(screen.getByRole("region", { name: "Messages" }));
+    expect(messages.queryByText(/Deliver now sends it/)).toBeNull();
+    expect(messages.getByText(/when its last turn end named nothing still to come, but not while its short id is in doubt; otherwise the message waits\.$/)).toBeTruthy();
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  it("does not say that opening wakes an asleep session whose new terminal is refused, under a client that has ended", async () => {
+    let now = task({ run: run({ sight: "no_process" }) });
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened({ wakes: true }) });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByText(/This terminal's client has ended; what you see is its last screen/)).toBeTruthy();
+    expect(screen.getByText("The session is asleep: opening its terminal wakes it.")).toBeTruthy();
+    // Its short id comes into doubt: no new terminal, so no word of what opening one would do.
+    now = task({ run: run({ sight: "no_process", identity_doubt: SHARED, refused: ["open", "remove"] }) });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Open it again" })).toBeNull());
+    expect(screen.getByText(/^A new terminal cannot be opened now: `claude attach` goes by the session's short id/)).toBeTruthy();
+    expect(screen.queryByText("The session is asleep: opening its terminal wakes it.")).toBeNull();
+  });
+
+  it("keeps a terminal that is open usable while the short id is in doubt", async () => {
+    answers({ native_task_detail: page(task({ run: doubted({ attached: true }) })), native_task_view_open: opened() });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Show its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+  });
+
+  it("offers a new terminal again once the doubt goes, and opens it", async () => {
+    let now = task({ run: doubted() });
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened() });
+    renderPage();
+    expect(await screen.findByText(/^A new terminal cannot be opened now: /)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open its terminal" })).toBeNull();
+
+    now = task({ run: run({ sight: "idle", waiting: 1 }) });
+    await readAgain();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(screen.queryByText(/^A new terminal cannot be opened now: /)).toBeNull();
+    expect(screen.getByRole("button", { name: "Deliver now" })).toBeTruthy();
+  });
+
+  it("answers a click carried from the project's list, for a short id in doubt by then, with bot-hq's own reason", async () => {
+    const refused = report(
+      "nothing",
+      "not_the_runs_own",
+      "which session the run's short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`. " +
+        "A new terminal is not opened by a short id that could reach another session. It can be asked for again once the short id is beyond doubt",
+    );
+    answers({ native_task_detail: page(task({ run: doubted() })), native_task_view_open: { outcome: "refused", report: refused } });
+    renderPage({ terminal: true, run: 1 });
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText(/A new terminal is not opened by a short id that could reach another session\. It can be asked for again once the short id is beyond doubt/)).toBeTruthy();
     await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
   });
 });

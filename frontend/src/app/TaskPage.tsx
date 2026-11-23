@@ -54,6 +54,7 @@ import {
   requestedWords,
   lastSeenAlive,
   messageNotes,
+  shortIdInDoubt,
   sightNotes,
   terminalNote,
   startRequestNotes,
@@ -703,7 +704,8 @@ function TaskPageOf() {
                           // A new terminal is refused on what the list showed: why stands where its button was.
                           <span className="font-code-sm text-code-sm text-on-surface-variant">{terminalNote(live) ?? "Its terminal cannot be opened now."}</span>
                         )}
-                        {live.sight === "no_process" && (
+                        {/* What opening would do is said only where a new terminal is offered. */}
+                        {live.sight === "no_process" && actions.includes("open") && (
                           <span className="font-code-sm text-code-sm text-muted">The session is asleep: opening its terminal wakes it.</span>
                         )}
                         <Button size="sm" variant="ghost" onClick={hideTerminal}>
@@ -742,7 +744,8 @@ function TaskPageOf() {
                   </Button>
                   <span className="font-code-sm text-code-sm text-muted">
                     It is saved first. A session that is asleep is woken with it; one that is working is given it when its turn ends.
-                    One that is idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the
+                    One that is idle is stopped and woken with it when its last turn end named nothing still to come
+                    {shortIdInDoubt(live) ? ", but not while its short id is in doubt" : ""}; otherwise the
                     {/* Deliver now is promised only where it could go: not refused on what the list showed, no hold, no open view. */}
                     {live?.refused.includes("deliver_now") || row?.hold || live?.attached ? " message waits." : " message waits, and Deliver now sends it."}
                   </span>

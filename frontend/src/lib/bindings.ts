@@ -4119,6 +4119,16 @@ last_seen_at: string | null;
  */
 unknown_because: string | null; 
 /**
+ * What puts in doubt the session a command taking the short id alone
+ * would reach (`claude stop`, `claude rm`, `claude attach`), as
+ * `<code>: <words>`: `short_id_in_doubt`, or `attach_in_doubt` for
+ * `claude attach` alone. Written by the same look as `sight`, and kept
+ * apart from it: a session seen alive is alive beside it. Passed on only
+ * beside a sight it can be beside (alive, `no_process`, or `unknown`
+ * for `row_unclear`). `null`: no doubt, as far as the last look saw.
+ */
+identity_doubt: string | null; 
+/**
  * The last time the list showed the session alive, and how
  * (`working`, `idle` or `waiting`): history, kept apart from `sight`,
  * and never a sign that the session runs now. `null`: never seen alive
@@ -4126,8 +4136,9 @@ unknown_because: string | null;
  */
 last_alive_sight: string | null; last_alive_at: string | null; 
 /**
- * What the runner refuses, whoever asks, on the evidence `sight`
- * records: `deliver_now`, `stop`, `open` (its terminal), `remove`
+ * What the runner refuses, whoever asks, on the evidence the last look
+ * recorded (`sight`, `unknown_because`, `identity_doubt`):
+ * `deliver_now`, `stop`, `open` (a new terminal), `remove`
  * ([`crate::native::runner::refused_on`]). The planner and the Driver
  * leave these out.
  */

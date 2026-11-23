@@ -2744,8 +2744,8 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 5). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1 to 4 is brought to 5
+  (schema 6). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1 to 5 is brought to 6
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
@@ -2754,13 +2754,14 @@ folder; its runs are in the Context Library's notes, not here.
   Schema 5: `runs.unknown_because`, `last_alive_sight`, `last_alive_at`, below
   under the watcher; a run whose stored `sight` was alive gets that word and
   its `last_seen_at` as its last sighting alive, which is exactly what they
-  were); nothing is removed or rewritten, and no task
+  were. Schema 6: `runs.identity_doubt`, below under the watcher, given to no
+  run by the step: the next look writes it); nothing is removed or rewritten, and no task
   is archived by the step.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1 to 4 no longer opens a file that a build of schema 5
+  So a build of schema 1 to 5 no longer opens a file that a build of schema 6
   has opened, and nothing puts an older file back over a newer one. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
@@ -3312,25 +3313,69 @@ folder; its runs are in the Context Library's notes, not here.
   and a new terminal are refused on that evidence in the same words, and
   wake or claim nothing (a refused Stop still puts its hold on first, as
   every stop the user asks for does). **What is refused is not offered**: `runner::refused_on`
-  names, from a run's recorded `sight` and `unknown_because`, what the
-  runner refuses whoever asks (`gone` and `unknown`: Deliver now, Stop, a
-  new terminal; `unknown` other than `row_unclear`: a removal too); the
-  board passes it as `RunView.refused`, the planner leaves those buttons
-  out and says why, and the Driver is shown them as refused now and told
-  never to suggest them. One case is not foreseen, on purpose: a certain
-  sighting is recorded as it is beside what could put its short id in
-  doubt (a session seen alive beside any entry that cannot be read; one
-  seen with no process beside another session's entry that cannot be
-  read; either beside another session's row with the same short id), and
-  a remedy that goes by the short id is then refused only when asked
-  (`own_short`), in its own words; waking a session with no process goes
-  by its full id. **A task's terminal** follows the same evidence: a new terminal of
+  names, from a run's recorded `sight`, `unknown_because` and
+  `identity_doubt`, what the runner refuses whoever asks (`gone` and
+  `unknown`: Deliver now, Stop, a new terminal; `unknown` other than
+  `row_unclear`: a removal too); the board passes it as `RunView.refused`,
+  the planner leaves those buttons out and says why, and the Driver is
+  shown them as refused now and told never to suggest them. **Whether a
+  session is alive and what may be done to it by its short id are kept
+  apart** (follow-up of 2026-11-24): `claude stop`, `claude rm` and
+  `claude attach` take the short id alone, and a certain sighting is
+  recorded as it is beside what puts that short id in doubt (a session
+  seen alive beside any entry that cannot be read, or whose row's short id
+  is missing, is not its own, or is not the one the run recorded; one seen
+  with no process beside another session's entry that cannot be read;
+  either beside another session's row with the same short id). One judgment, `registry::own_short_id`, is the
+  runner's gate (`own_short`) and the look's record of it
+  (`registry::identity_doubt`, `runs.identity_doubt`, `<code>: <words>`):
+  `short_id_in_doubt` refuses, of a session seen alive, all four (Deliver
+  now and Stop stop it by its short id); of one with no process, a new
+  terminal and a removal (a wake goes by its full id, and a stop finds
+  nothing to stop; its answer, which names a short id, is read as ever,
+  because "no process" is said only of the session's own row under its
+  own short id, which is what the run recorded with the full id at its
+  start, so only an entry that cannot be read or another session's row
+  with the same short id can stand beside it); beside its own row that
+  does not say, a removal too.
+  `attach_in_doubt` (`registry::attach_could_mean`: another session's
+  name or id holds the short id, which `claude attach` could take for
+  part of a name) refuses a new terminal alone. The session is still shown
+  alive, or asleep, with the doubt beside it; its refusals and the page
+  say what is in doubt, and that each comes back once the short id is
+  beyond doubt. A message for it goes at its next turn end; one for a
+  session at rest is not stopped to be woken while the doubt stands, and
+  the word of its rest is kept for when it goes. The pump reads the list
+  itself and may see other than the look that asked it, and so may the
+  pump of a message's own sending: a wait the doubt shapes (an idle
+  session's) is answered `short_id_in_doubt`. Why a message waits, as
+  stored, is asked about again in time when it was written by another than
+  the watcher's own last asking (a message's own sending: once, after which
+  the watcher's answer stands; an answer of the watcher's own that could
+  not be written down leaves the words before it, which are no other's),
+  or, for as long as it does, when it says otherwise than a look sees
+  (Deliver now refused for a doubt the look does not see, or for another
+  than it sees; Deliver now offered beside a doubt it sees, a sight it
+  cannot tell, or a session it sees gone; the session gone while the look
+  lists it). Beside the answers that are asked again in time anyway,
+  nothing else is: words that agree with the look stand, and a doubt's
+  coming or going asks again by itself. Not covered: a message's own
+  sending whose words the watcher's answer then overwrites with the words
+  the page had before, within one asking, leaves the page with the
+  sending's words until the next change is said (both reads would have to
+  differ in that moment). A runner test asks each
+  remedy of each kind of evidence, these included, and checks the answer
+  against `refused_on` (`what_is_left_out_on_a_sight_is_what_the_runner_refuses_on_it`).
+  **A task's terminal** follows the same evidence: a new terminal of
   a session the list says nothing certain of is refused before anything of
   an opening is written down (no `attach`, no view, no client), in words
   that say what is missing and that it can be asked for again once the
   list shows the session alive or stopped (an opening that wakes keeps to
   the limits any wake keeps to); the task's page says the same where the
-  button would be, also in place of "Open it again" under an ended client. A terminal whose client still runs is shown again
+  button would be, also in place of "Open it again" under an ended client.
+  A new terminal of a session whose short id is in doubt is refused the
+  same way, with what is in doubt, and offered again once the short id is
+  beyond doubt. A terminal whose client still runs is shown again
   whatever the list shows, so one that is open stays usable, and its
   client is not started twice. Once the list shows the session again, the
   terminal opens on the run's own session as before (a wake when it is
@@ -3363,7 +3408,8 @@ folder; its runs are in the Context Library's notes, not here.
   came in under, after an answer that was written with nothing claimed
   (`publish`). The stop's order: the word is taken (`consume`), the try is
   written down, the list is read anew and has to show idle and the run's own
-  short id, the run is asked about and moved on in one step (`advance_if`),
+  short id (a pump whose own read already shows the short id in doubt makes
+  no try at all, and keeps the word), the run is asked about and moved on in one step (`advance_if`),
   and the stop follows with nothing waited for in between. After the stop the
   pump decides anew by a list read anew: only "no process" reaches the wake.
   The try is on record as a `deliver_now` of the message's own sender with
@@ -3394,7 +3440,18 @@ folder; its runs are in the Context Library's notes, not here.
   is kept apart as history and never stands in for now: `runs.last_seen_at`
   is when the list last said something certain of the session, and
   `runs.last_alive_sight`/`last_alive_at` when it last showed it alive, and
-  how. For the pace of the looks a session that is not known counts as
+  how. Each look writes, beside the sight and from the same list, what puts
+  the session's short id in doubt (`runs.identity_doubt`, see the
+  messages above), and clears it when nothing does; its word and its
+  words are part of what a waiting message's pump is asked again on, so a
+  message held back by the doubt is asked about again when the doubt goes,
+  or becomes another, whatever else stays as it was. That a message's
+  reason changed is said whenever what is stored for it changes, its words
+  included (the same word can carry other words: what is in doubt, what
+  is known of the session's rest), so the window never keeps an earlier
+  answer's words. Of several sessions whose name or id holds the short id,
+  the doubt names the first in order of what each is called, whatever the
+  list's order, so the same evidence keeps the same words. For the pace of the looks a session that is not known counts as
   awake (a look every 3 s, as for any session that may run), except while
   the list could not be read two looks running (then every 15 s, as
   when all is quiet); and one look that cannot read the list shows every session as

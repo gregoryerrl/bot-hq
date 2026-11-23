@@ -361,6 +361,132 @@ fn only<'a>(mut rows: impl Iterator<Item = &'a AgentRow>) -> Option<&'a AgentRow
     rows.next().is_none().then_some(first)
 }
 
+/// Why a short id is not acted on ([`own_short_id`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortIdDoubt {
+    /// An entry of the list cannot be read, and could carry the short id.
+    pub unreadable: bool,
+    /// What puts the short id in doubt, in words.
+    pub words: String,
+}
+
+/// The short id of the session `session_id` that a command taking the short
+/// id alone may be given (`claude stop`, `claude rm`, `claude attach`), or
+/// why there is none: the short id of the session's one row; the session's
+/// own (its full id begins with it); the one the run recorded (`recorded`);
+/// carried by no other session's row; and with no entry of the list that
+/// cannot be read, which could carry it too. The runner acts on no other
+/// short id, and what is refused on a run beside its sight is told by the
+/// same judgment ([`identity_doubt`]).
+pub fn own_short_id(registry: &Registry, session_id: &str, recorded: Option<&str>) -> Result<String, ShortIdDoubt> {
+    let doubt = |unreadable: bool, words: String| Err(ShortIdDoubt { unreadable, words });
+    if registry.unreadable() > 0 {
+        return doubt(true, format!("Claude Code's list has {}, which could carry this session's short id", unreadable_entries(registry)));
+    }
+    let own: Vec<&AgentRow> = rows_of(registry, session_id).collect();
+    let row = match own.as_slice() {
+        [row] => *row,
+        [] => return doubt(false, "Claude Code's list shows no row for this session".into()),
+        several => return doubt(false, format!("Claude Code's list shows {} rows for this session", several.len())),
+    };
+    let Some(short) = row.id.as_deref() else {
+        return doubt(false, "this session's row in Claude Code's list has no short id".into());
+    };
+    if short.is_empty() || !session_id.starts_with(short) {
+        return doubt(false, format!("its row's short id `{}` is not this session's", quoted(short)));
+    }
+    if !by_short_id(registry, short).is_some_and(|row| row.session_id.as_deref() == Some(session_id)) {
+        return doubt(false, format!("another session's row in Claude Code's list has the same short id `{}`", quoted(short)));
+    }
+    if recorded != Some(short) {
+        return doubt(false, format!("its row's short id `{}` is not the one the run recorded", quoted(short)));
+    }
+    Ok(short.to_string())
+}
+
+/// What else `claude attach short` could mean, in words: it takes part of a
+/// session's name in place of an id, and how it reads ids is not recorded,
+/// so another session whose name or id holds the short id anywhere is
+/// minded too. Of several, the one named first in order of what it is
+/// called, whatever order the list gives them in: the words are kept on a
+/// run, and a look that writes other words for the same evidence would say
+/// a change that is none. `None` when there is none.
+pub fn attach_could_mean(registry: &Registry, session_id: &str, short: &str) -> Option<String> {
+    let holds_it = |text: &Option<String>| text.as_deref().is_some_and(|text| text.contains(short));
+    let called = registry
+        .rows
+        .iter()
+        .filter(|row| row.session_id.as_deref() != Some(session_id))
+        .filter_map(|row| if holds_it(&row.name) { row.name.as_deref() } else if holds_it(&row.session_id) { row.session_id.as_deref() } else { None })
+        .min()?;
+    Some(format!("another session's name or id holds the short id `{short}` (`{}`), and `claude attach {short}` could mean that one", quoted(called)))
+}
+
+/// What puts in doubt which session a command that takes the short id alone
+/// would reach, as it is kept on a run beside its sight
+/// (`runs.identity_doubt`, `<code>: <words>`). Whether a session is alive is
+/// one thing; what may be done to it by its short id is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityDoubt {
+    /// The short id itself ([`own_short_id`]): `claude stop`, `claude rm` and
+    /// `claude attach` could each reach another session. `short_id_in_doubt`.
+    ShortId(String),
+    /// `claude attach` alone, which takes part of a session's name or id as
+    /// well ([`attach_could_mean`]). `attach_in_doubt`.
+    Attach(String),
+}
+
+impl IdentityDoubt {
+    /// Its word: `short_id_in_doubt` or `attach_in_doubt`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            IdentityDoubt::ShortId(_) => "short_id_in_doubt",
+            IdentityDoubt::Attach(_) => "attach_in_doubt",
+        }
+    }
+
+    /// What is in doubt, in words.
+    pub fn words(&self) -> &str {
+        match self {
+            IdentityDoubt::ShortId(words) | IdentityDoubt::Attach(words) => words,
+        }
+    }
+
+    /// As it is kept on a run: the word, then the words.
+    pub fn stored(&self) -> String {
+        format!("{}: {}", self.code(), self.words())
+    }
+}
+
+/// What puts in doubt the session a command taking the short id alone would
+/// reach, beside what the list shows of the session (`sight`, `why`: one
+/// [`sight_and_why`] of the same `registry`), where it takes away a remedy
+/// that sight leaves:
+///
+/// - beside a sight that is certain (alive, or no process): the short id's
+///   own doubt ([`own_short_id`]), or else `claude attach`'s alone
+///   ([`attach_could_mean`]);
+/// - beside the session's own row that does not say (`row_unclear`): the
+///   short id's own doubt (its removal goes by it), and not `claude
+///   attach`'s (no new terminal is made on that row anyway).
+///
+/// Never of a session that is gone (its removal needs no short id), nor
+/// beside any other reason for not knowing (every remedy that goes by the
+/// short id is refused on it already, and the reason says why).
+pub fn identity_doubt(registry: &Registry, session_id: &str, recorded: Option<&str>, sight: &Sight, why: Option<&Unclear>) -> Option<IdentityDoubt> {
+    let certain = match (sight, why) {
+        (Sight::Gone, _) => return None,
+        (Sight::Unknown, Some(Unclear::Row(_))) => false,
+        (Sight::Unknown, _) => return None,
+        _ => true,
+    };
+    match own_short_id(registry, session_id, recorded) {
+        Err(doubt) => Some(IdentityDoubt::ShortId(doubt.words)),
+        Ok(short) if certain => attach_could_mean(registry, session_id, &short).map(IdentityDoubt::Attach),
+        Ok(_) => None,
+    }
+}
+
 /// The session's own row, when the registry has exactly one entry for it and
 /// could read it.
 pub fn row_of<'a>(registry: &'a Registry, session_id: &'a str) -> Option<&'a AgentRow> {
@@ -852,6 +978,157 @@ mod tests {
             assert_eq!(why.is_some(), seen == Sight::Unknown, "{row}: {why:?}");
         }
         assert_eq!(sight_and_why(Some(&Registry::default()), ""), (Sight::Unknown, Some(Unclear::Doubt("the run has no session id to look for".into()))));
+    }
+
+    /// `claude stop`, `claude rm` and `claude attach` take the short id alone.
+    /// So it is acted on only when it names this session, as the run
+    /// recorded it, and no other session the list shows, with no entry of
+    /// the list that cannot be read and could carry it. Otherwise what puts
+    /// it in doubt is said.
+    #[test]
+    fn a_short_id_is_acted_on_only_when_it_is_the_sessions_own_beyond_doubt() {
+        let own = |rows: &str, recorded: Option<&str>| {
+            let registry = parse(&format!("[{rows}]")).unwrap();
+            own_short_id(&registry, OURS, recorded)
+        };
+        let alive = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": 7, "status": "busy"}}"#);
+        assert_eq!(own(&alive, Some("2db186c2")), Ok("2db186c2".to_string()));
+        let twin = r#"{"id": "2db186c2", "kind": "background", "sessionId": "2db186c2-0000-4000-8000-000000000000", "pid": 1, "status": "busy"}"#;
+        for (rows, recorded, unreadable, words) in [
+            (format!("{alive}, {{}}"), Some("2db186c2"), true, "Claude Code's list has an entry that names no session, which could carry this session's short id"),
+            (
+                format!(r#"{alive}, {{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}}"#),
+                Some("2db186c2"),
+                true,
+                "Claude Code's list has an entry that cannot be read as a row, which could carry this session's short id",
+            ),
+            (format!("{alive}, {twin}"), Some("2db186c2"), false, "another session's row in Claude Code's list has the same short id `2db186c2`"),
+            (format!(r#"{{"kind": "background", "sessionId": "{OURS}", "pid": 7, "status": "busy"}}"#), Some("2db186c2"), false, "this session's row in Claude Code's list has no short id"),
+            (alive.replace("\"2db186c2\"", "\"ffffffff\""), Some("2db186c2"), false, "its row's short id `ffffffff` is not this session's"),
+            (alive.clone(), Some("aaaaaaaa"), false, "its row's short id `2db186c2` is not the one the run recorded"),
+            (alive.clone(), None, false, "its row's short id `2db186c2` is not the one the run recorded"),
+            (twin.to_string(), Some("2db186c2"), false, "Claude Code's list shows no row for this session"),
+            (format!("{alive}, {alive}"), Some("2db186c2"), false, "Claude Code's list shows 2 rows for this session"),
+        ] {
+            assert_eq!(own(&rows, recorded), Err(ShortIdDoubt { unreadable, words: words.to_string() }), "{rows} / {recorded:?}");
+        }
+    }
+
+    /// The runner's short-id gate as it was before its judgment moved here
+    /// (`runner::own_short` at 8f45499), over a run's recorded short id.
+    fn own_short_before(listed: &Registry, session: &str, recorded: Option<&str>) -> Result<(), &'static str> {
+        if listed.unreadable() > 0 {
+            return Err("registry_unreadable");
+        }
+        let Some(short) = row_of(listed, session).and_then(|row| row.id.as_deref()) else {
+            return Err("not_the_runs_own");
+        };
+        let only_this_one = by_short_id(listed, short).is_some_and(|row| row.session_id.as_deref() == Some(session));
+        if recorded == Some(short) && session.starts_with(short) && only_this_one {
+            Ok(())
+        } else {
+            Err("not_the_runs_own")
+        }
+    }
+
+    /// Moving the gate's judgment here, with words for each doubt, changed
+    /// no short id that is acted on, and no code a refusal is given with.
+    #[test]
+    fn the_short_id_gate_acts_on_what_it_did_and_refuses_with_the_same_word() {
+        let twin = r#"{"id": "2db186c2", "kind": "background", "sessionId": "2db186c2-0000-4000-8000-000000000000", "pid": 1, "status": "busy"}"#.to_string();
+        let ours = |id: Option<&str>| match id {
+            Some(id) => format!(r#"{{"id": "{id}", "kind": "background", "sessionId": "{OURS}", "pid": 7, "status": "idle"}}"#),
+            None => format!(r#"{{"kind": "background", "sessionId": "{OURS}", "pid": 7, "status": "idle"}}"#),
+        };
+        let own_rows = [None, Some(ours(Some("2db186c2"))), Some(ours(Some("ffffffff"))), Some(ours(Some("2db1"))), Some(ours(Some(""))), Some(ours(None))];
+        let others = [
+            None,
+            Some(twin),
+            Some("{}".to_string()),
+            Some(format!(r#"{{"sessionId": "{OURS}", "pid": "x"}}"#)),
+            Some(r#"{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}"#.to_string()),
+            Some(r#"{"id": "ffffffff", "sessionId": "ffffffff-0000-4000-8000-000000000000", "pid": 3, "status": "busy"}"#.to_string()),
+        ];
+        let mut shapes = 0;
+        for own in &own_rows {
+            for again in [false, true] {
+                for other in &others {
+                    let rows: Vec<&str> = own.iter().chain(own.iter().filter(|_| again)).chain(other.iter()).map(String::as_str).collect();
+                    let registry = parse(&format!("[{}]", rows.join(", "))).unwrap();
+                    for session in [OURS, "", "2db186c2"] {
+                        for recorded in [None, Some("2db186c2"), Some("ffffffff"), Some("2db1"), Some("")] {
+                            let now = own_short_id(&registry, session, recorded).map(|_| ()).map_err(|doubt| if doubt.unreadable { "registry_unreadable" } else { "not_the_runs_own" });
+                            assert_eq!(now, own_short_before(&registry, session, recorded), "{rows:?} / {session} / {recorded:?}");
+                            shapes += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(shapes, 6 * 2 * 6 * 3 * 5);
+    }
+
+    /// What may be done to a session by its short id is a matter apart from
+    /// what the session is seen doing. What puts the short id in doubt is
+    /// said where it takes away a remedy the sight leaves, and only there.
+    #[test]
+    fn an_identity_doubt_is_said_where_it_takes_away_what_the_sight_leaves() {
+        let doubt = |rows: &str, recorded: Option<&str>| {
+            let registry = parse(&format!("[{rows}]")).unwrap();
+            let (sight, why) = sight_and_why(Some(&registry), OURS);
+            let doubt = identity_doubt(&registry, OURS, recorded, &sight, why.as_ref());
+            (sight, doubt)
+        };
+        let mine = Some("2db186c2");
+        let short_id = |words: &str| Some(IdentityDoubt::ShortId(words.to_string()));
+        let twin = r#"{"id": "2db186c2", "kind": "background", "sessionId": "2db186c2-0000-4000-8000-000000000000", "pid": 1, "status": "busy"}"#;
+        let shared = short_id("another session's row in Claude Code's list has the same short id `2db186c2`");
+        let alive = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": 7, "status": "idle", "state": "done"}}"#);
+        let stopped = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#);
+        let garbled = r#"{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}"#;
+        // Seen alive beside an entry that names no session, or another session's that cannot be
+        // read, or a twin: alive, and its short id in doubt.
+        assert_eq!(doubt(&format!("{alive}, {{}}"), mine), (Sight::Idle, short_id("Claude Code's list has an entry that names no session, which could carry this session's short id")));
+        assert_eq!(doubt(&format!("{alive}, {garbled}"), mine), (Sight::Idle, short_id("Claude Code's list has an entry that cannot be read as a row, which could carry this session's short id")));
+        assert_eq!(doubt(&format!("{alive}, {twin}"), mine), (Sight::Idle, shared.clone()));
+        assert_eq!(doubt(&alive, Some("aaaaaaaa")), (Sight::Idle, short_id("its row's short id `2db186c2` is not the one the run recorded")));
+        // Seen with no process beside another session's entry that cannot be read, or a twin.
+        assert_eq!(doubt(&format!("{stopped}, {garbled}"), mine), (Sight::NoProcess, short_id("Claude Code's list has an entry that cannot be read as a row, which could carry this session's short id")));
+        assert_eq!(doubt(&format!("{stopped}, {twin}"), mine), (Sight::NoProcess, shared));
+        // `claude attach` alone: another session's name holds the short id.
+        let namesake = r#"{"id": "aaaaaaaa", "kind": "background", "sessionId": "aaaaaaaa-0000-4000-8000-000000000000", "name": "notes-on-2db186c2", "pid": 1, "status": "busy"}"#;
+        let attach = Some(IdentityDoubt::Attach(
+            "another session's name or id holds the short id `2db186c2` (`notes-on-2db186c2`), and `claude attach 2db186c2` could mean that one".to_string(),
+        ));
+        assert_eq!(doubt(&format!("{alive}, {namesake}"), mine), (Sight::Idle, attach.clone()));
+        assert_eq!(doubt(&format!("{stopped}, {namesake}"), mine), (Sight::NoProcess, attach.clone()));
+        // Of several, the same one whatever order the list gives them in: the words do not change from look to look.
+        let another = r#"{"id": "bbbbbbbb", "kind": "background", "sessionId": "bbbbbbbb-0000-4000-8000-000000000000", "name": "re-2db186c2", "pid": 2, "status": "busy"}"#;
+        assert_eq!(doubt(&format!("{alive}, {another}, {namesake}"), mine).1, attach.clone());
+        assert_eq!(doubt(&format!("{alive}, {namesake}, {another}"), mine).1, attach);
+        // A session whose id holds the short id, under a name that does not: its id is what is named.
+        let by_id = r#"{"id": "0badc0de", "kind": "background", "sessionId": "0badc0de-0000-4000-8000-00002db186c2", "name": "unrelated", "pid": 3, "status": "busy"}"#;
+        assert_eq!(
+            doubt(&format!("{alive}, {by_id}"), mine).1,
+            Some(IdentityDoubt::Attach(
+                "another session's name or id holds the short id `2db186c2` (`0badc0de-0000-4000-8000-00002db186c2`), and `claude attach 2db186c2` could mean that one".to_string()
+            ))
+        );
+        // Beyond doubt: nothing.
+        assert_eq!(doubt(&alive, mine), (Sight::Idle, None));
+        assert_eq!(doubt(&stopped, mine), (Sight::NoProcess, None));
+        // Not known for its own row's shape: a removal goes by the short id, and its doubt is
+        // said; `claude attach`'s is not (no new terminal is made on that row anyway).
+        assert_eq!(doubt(&retired(OURS), Some("aaaaaaaa")).1, short_id("its row's short id `2db186c2` is not the one the run recorded"));
+        assert_eq!(doubt(&format!("{}, {namesake}", retired(OURS)), mine).1, None);
+        assert_eq!(doubt(&retired(OURS), mine).1, None);
+        // Not known for any other reason, or gone: nothing.
+        assert_eq!(doubt(&format!("{}, {{}}", retired(OURS)), mine).1, None);
+        assert_eq!(doubt(&format!("{alive}, {alive}"), mine).1, None);
+        assert_eq!(doubt(twin, mine), (Sight::Gone, None));
+        // As kept on a run.
+        assert_eq!(IdentityDoubt::ShortId("x".into()).stored(), "short_id_in_doubt: x");
+        assert_eq!(IdentityDoubt::Attach("y".into()).stored(), "attach_in_doubt: y");
     }
 
     #[tokio::test]

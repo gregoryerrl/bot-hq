@@ -88,7 +88,7 @@ use tokio::sync::broadcast;
 use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
-use crate::native::registry::{self, AgentRow, Registry, Sight, Unclear};
+use crate::native::registry::{self, AgentRow, IdentityDoubt, Registry, Sight, Unclear};
 use crate::native::rest;
 use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
@@ -139,8 +139,10 @@ pub struct Pace {
     /// How long until the runner is asked again for something it could not
     /// do, when nothing about the run has changed: wake a session whose
     /// wake was held back by what other runs do, or look for a start's
-    /// session. And how long until a sleeping session's record that could
-    /// not be found or read is looked for again.
+    /// session; and why a message waits, where its stored words were written
+    /// by another than the watcher, or say otherwise than a look sees.
+    /// And how long until a sleeping session's record that could not be
+    /// found or read is looked for again.
     pub retry: Duration,
     /// How long after the last run ended the list is still read: a start
     /// that was given up may show its session after all.
@@ -263,7 +265,8 @@ struct Ask {
     run: i64,
     /// How things stood for the run when this was found to do.
     was: String,
-    /// The word stored for why the run's message waits, before this.
+    /// What was stored for why the run's message waits, before this
+    /// (`<code>: <words>`).
     said: Option<String>,
     /// Held from the look that found this to do until it has its answer,
     /// or is let go of unasked.
@@ -292,14 +295,39 @@ struct Tried {
     was: String,
     at: Instant,
     code: &'static str,
+    /// What is stored for why the message waits once this asking's pump
+    /// has answered (`<code>: <words>`, as `Runner::pump` writes it; what
+    /// was stored before, when its answer could not be written down):
+    /// stored words that are not these were written by another since.
+    said: Option<String>,
 }
 
 /// Whether what the runner said last can change only with something a look
-/// sees of the run itself: its session's state, a hold, a view, or an
-/// operation of its own. Anything else may change by what other runs do, or
-/// with time, and is asked again after [`Pace::retry`].
+/// sees of the run itself: its session's state, a doubt of its short id, a
+/// hold, a view, or an operation of its own. Anything else may change by what
+/// other runs do, or with time, and is asked again after [`Pace::retry`].
 fn only_the_run_changes(code: &str) -> bool {
-    matches!(code, "waits_for_the_turn_end" | "held" | "open_in_a_view" | "operation_unsettled" | "wake_unsettled" | "session_gone")
+    matches!(code, "waits_for_the_turn_end" | "short_id_in_doubt" | "held" | "open_in_a_view" | "operation_unsettled" | "wake_unsettled" | "session_gone")
+}
+
+/// Whether why a message waits, as it is stored (`said`, `<code>: <words>`),
+/// says otherwise than a look sees of the run (`doubt`: its short id's doubt
+/// as the look wrote it, `<code>: <words>` or empty; `shown`: its sight):
+/// Deliver now refused for a doubt the look does not see, or for another
+/// doubt than it sees (`short_id_in_doubt`); Deliver now offered where the
+/// look refuses it (beside a doubt it sees, or a sight it cannot tell, or a
+/// session it sees gone); or the session no longer listed while the look
+/// lists it (`session_gone`). Whoever pumped last read the list itself, and
+/// may have seen otherwise; such words are asked about again in time, for
+/// as long as they are at odds.
+fn at_odds_with_the_look(said: Option<&str>, doubt: &str, shown: &str) -> bool {
+    let doubted = doubt.strip_prefix("short_id_in_doubt: ");
+    match said {
+        None => false,
+        Some(said) if said.starts_with("short_id_in_doubt:") => doubted.is_none_or(|words| !said.contains(words)),
+        Some(said) if said.starts_with("session_gone:") => matches!(shown, "working" | "idle" | "waiting" | "no_process"),
+        Some(said) => (doubted.is_some() || matches!(shown, "unknown" | "gone")) && said.ends_with(crate::native::runner::OR_WITH_DELIVER_NOW),
+    }
 }
 
 /// A run as a look reads it, before it reads the list.
@@ -311,6 +339,11 @@ struct Watched {
     sight: String,
     /// Why what the list shows of the session is not known, when it is not.
     unknown_because: Option<String>,
+    /// What puts in doubt the session a command taking the short id alone
+    /// would reach, as the last look wrote it (`<code>: <words>`).
+    identity_doubt: Option<String>,
+    /// The short id the run recorded for its session.
+    short: Option<String>,
     waiting_for: Option<String>,
     worktree_path: Option<String>,
     transcript_path: Option<String>,
@@ -678,6 +711,16 @@ impl Watcher {
             Ok(None) => "nothing_to_do",
             Err(_) => "failed",
         };
+        // What is stored for why the message waits once the pump has answered, as `Runner::pump` writes
+        // it: kept, so that words another writes later are told from these. An answer that could not be
+        // written down leaves what was stored before, which is then no other's.
+        let stored = match (&ask.kind, &answer) {
+            (Kind::Pump, Ok(Some(report))) if report.text.contains(crate::native::runner::NOT_WRITTEN_DOWN) => ask.said.clone(),
+            (Kind::Pump, Ok(Some(report))) if report.state == State::Nothing && !matches!(report.code, "nothing_waiting" | "no_session") => {
+                Some(format!("{}: {}", report.code, report.text))
+            }
+            _ => None,
+        };
         let what = match (ask.kind, answer) {
             (_, Err(failed)) => {
                 tracing::warn!(task = ask.task, kind = ?ask.kind, "the runner could not be asked: {failed:#}");
@@ -686,16 +729,16 @@ impl Watcher {
             // A wake was tried: however it ended, that is news.
             (Kind::Pump, Ok(Some(report))) if report.state != State::Nothing => Some(What::Wake(report.code)),
             // Nothing was sent. What is stored for why is the runner's
-            // word of this try; it is news when it is another word.
-            (Kind::Pump, Ok(Some(report))) => {
-                let says = Some(report.code).filter(|code| !matches!(*code, "nothing_waiting" | "no_session"));
-                (says != ask.said.as_deref()).then_some(What::Waits)
-            }
+            // answer of this try, as `Runner::pump` writes it (`<code>:
+            // <words>`); it is news when it says otherwise: another word, or
+            // the same word in other words (what is in doubt, what is known
+            // of the session's rest), which the window shows as they are.
+            (Kind::Pump, Ok(Some(_))) => (stored.as_deref() != ask.said.as_deref()).then_some(What::Waits),
             (Kind::Start, Ok(Some(report))) if report.state == State::Succeeded => Some(What::Start(report.code)),
             _ => None,
         };
         let Ask { kind, project, task, run, was, _under_way: under_way, .. } = ask;
-        self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, run), Tried { was, at: Instant::now(), code });
+        self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, run), Tried { was, at: Instant::now(), code, said: stored });
         // Its answer is on record: the run may be found to need asking again.
         drop(under_way);
         let change = Change::Run { project, task, run, what: what? };
@@ -707,9 +750,13 @@ impl Watcher {
     /// Whether the runner is to be asked `kind` for `run`, as things stand
     /// (`was`): it is not being asked that right now, and it was never
     /// asked, or things stood otherwise when it was, or what it said then
-    /// may have changed by itself and [`Pace::retry`] has passed. `Some` is
-    /// the mark of the asking, held until its answer.
-    fn due(&self, kind: Kind, run: i64, was: &str) -> Option<UnderWay> {
+    /// may have changed by itself and [`Pace::retry`] has passed. What it
+    /// said may have changed by itself when its word says so, or when
+    /// `again`: why the run's message waits, as stored, was written by
+    /// another than this asking's pump since (a message's own sending), or
+    /// says otherwise than this look sees ([`at_odds_with_the_look`]).
+    /// `Some` is the mark of the asking, held until its answer.
+    fn due(&self, kind: Kind, run: i64, was: &str, again: bool) -> Option<UnderWay> {
         let key = (kind, run);
         // Looked at and marked under one lock: of two looks, one finds it.
         let mut flight = self.flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -719,7 +766,10 @@ impl Watcher {
         let due = match self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
             None => true,
             Some(last) if last.was != was => true,
-            Some(last) => !(kind == Kind::Pump && only_the_run_changes(last.code)) && last.at.elapsed() >= self.pace.retry,
+            Some(last) => {
+                let by_itself = !(kind == Kind::Pump && only_the_run_changes(last.code)) || again;
+                by_itself && last.at.elapsed() >= self.pace.retry
+            }
         };
         if !due {
             return None;
@@ -775,7 +825,7 @@ impl Watcher {
                 let mut sessions: Vec<&str> = under.iter().filter_map(|row| row.session_id.as_deref()).collect();
                 sessions.sort_unstable();
                 let was = sessions.join(",");
-                if let Some(under_way) = self.due(Kind::Start, run, &was) {
+                if let Some(under_way) = self.due(Kind::Start, run, &was, false) {
                     to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None, _under_way: under_way });
                 }
                 continue;
@@ -807,10 +857,12 @@ impl Watcher {
 
     /// The runs with a message waiting: whether the runner is to be asked
     /// to send it on. It is asked when things stand otherwise than at the
-    /// last try (the session's state, a hold, a view, the run's unsettled
-    /// operations, how many other sessions of the project are alive), and
-    /// again in time when what held the message back may have changed by
-    /// itself; the runner decides, and keeps its word for why a message
+    /// last try (the session's state, its short id's doubt, a hold, a view,
+    /// the run's unsettled operations, how many other sessions of the
+    /// project are alive, what is known of its rest), and again in time when
+    /// what held the message back may have changed by itself, or when why it
+    /// waits, as stored, was written by another or says otherwise than the
+    /// look sees; the runner decides, and keeps its word for why a message
     /// waits on the run. A session that is alive is asked about
     /// too: the runner's word is then that the message goes at the turn's
     /// end.
@@ -834,7 +886,7 @@ impl Watcher {
             self.say(changes, run.change(What::Waits));
         }
         let waiting = sqlx::query(
-            "SELECT r.id, t.hold, r.attached, r.waits_because,
+            "SELECT r.id, t.hold, r.attached, r.waits_because, r.identity_doubt,
                     (SELECT COUNT(*) FROM ops o WHERE o.run_id = r.id AND o.state IN ('running', 'unknown')) AS unsettled
                FROM runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.ended_at IS NULL AND r.claude_session_id IS NOT NULL
@@ -852,6 +904,11 @@ impl Watcher {
             let (hold, attached, unsettled): (i64, i64, i64) = (row.try_get("hold")?, row.try_get("attached")?, row.try_get("unsettled")?);
             let said: Option<String> = row.try_get("waits_because")?;
             let shown = run.shown(seen);
+            // What puts the short id in doubt decides too, word and words, as this look wrote them:
+            // what stops the session by its short id (a delivery at rest, Deliver now) waits while it
+            // stands, why the message waits names it, and nothing else that may change says when it
+            // goes or that it is another doubt now.
+            let doubt: String = row.try_get::<Option<String>, _>("identity_doubt")?.unwrap_or_default();
             // What other runs of the project do decides too: how many of them are alive.
             let beside = runs.iter().filter(|other| other.project == run.project && other.id != id && seen.get(&other.id).is_some_and(Sight::is_alive)).count();
             // What is known of the session's rest decides too: a word that
@@ -860,9 +917,15 @@ impl Watcher {
             // ([`crate::native::rest`]).
             let rest = self.follow_ups.rests().standing(id).mark();
             // Which messages wait is not among it: what holds one back holds any.
-            let was = format!("{shown}|{hold}|{attached}|{unsettled}|{beside}|{rest}");
-            if let Some(under_way) = self.due(Kind::Pump, id, &was) {
-                let said = said.and_then(|said| said.split(':').next().map(str::to_string));
+            let was = format!("{shown}|{doubt}|{hold}|{attached}|{unsettled}|{beside}|{rest}");
+            // Whoever pumped last read the list itself, and may have seen other than this look; and another
+            // than this watcher may have pumped since it last asked (a message's own sending). Stored words
+            // that this watcher's last asking did not store are asked about again in time, once, after which
+            // its own answer stands; words at odds with this look ([`at_odds_with_the_look`]) are asked about
+            // again in time for as long as they are. Neither quickens a look.
+            let at_odds = at_odds_with_the_look(said.as_deref(), &doubt, shown);
+            let another_wrote = self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(Kind::Pump, id)).is_some_and(|last| last.said != said);
+            if let Some(under_way) = self.due(Kind::Pump, id, &was, at_odds || another_wrote) {
                 to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
             } else {
                 // Being asked right now, or held back by what may change by itself.
@@ -886,8 +949,8 @@ impl Watcher {
     /// Every run that has not ended, as it is now.
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
-            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path,
-                    r.name_tag, r.own_worktree
+            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.identity_doubt, r.short_id, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking,
+                    r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -902,6 +965,8 @@ impl Watcher {
                 session: row.try_get("claude_session_id")?,
                 sight: row.try_get("sight")?,
                 unknown_because: row.try_get("unknown_because")?,
+                identity_doubt: row.try_get("identity_doubt")?,
+                short: row.try_get("short_id")?,
                 waiting_for: row.try_get("waiting_for")?,
                 worktree_path: row.try_get("worktree_path")?,
                 transcript_path: row.try_get("transcript_path")?,
@@ -964,24 +1029,28 @@ impl Watcher {
     async fn none_seen(&self, runs: &[Watched], changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
         let mut seen = HashMap::new();
         for run in runs.iter().filter(|run| run.session.is_some()) {
-            self.not_known(run, &Unclear::Unread, changes).await?;
+            self.not_known(run, &Unclear::Unread, None, changes).await?;
             seen.insert(run.id, Sight::Unknown);
         }
         Ok(seen)
     }
 
-    /// What the list shows of a run's session now is not known, for `why`:
-    /// written down where the run has another word or another reason.
-    /// Where it works, and when it was last seen, are left as they were.
-    async fn not_known(&self, run: &Watched, why: &Unclear, changes: &mut Vec<Change>) -> Result<()> {
+    /// What the list shows of a run's session now is not known, for `why`,
+    /// with what puts its short id in doubt beside it, if anything does
+    /// ([`registry::identity_doubt`]): written down where the run has
+    /// another word, another reason or another doubt. Where it works, and
+    /// when it was last seen, are left as they were.
+    async fn not_known(&self, run: &Watched, why: &Unclear, doubt: Option<&IdentityDoubt>, changes: &mut Vec<Change>) -> Result<()> {
         let because = why.stored();
-        if run.sight == Sight::Unknown.as_str() && run.unknown_because.as_deref() == Some(because.as_str()) && run.waiting_for.is_none() {
+        let doubt = doubt.map(IdentityDoubt::stored);
+        if run.sight == Sight::Unknown.as_str() && run.unknown_because.as_deref() == Some(because.as_str()) && run.waiting_for.is_none() && run.identity_doubt == doubt {
             return Ok(());
         }
         // A run that ended since it was read keeps what was last seen of it.
-        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = ?, waiting_for = NULL WHERE id = ? AND ended_at IS NULL")
+        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = ?, identity_doubt = ?, waiting_for = NULL WHERE id = ? AND ended_at IS NULL")
             .bind(Sight::Unknown.as_str())
             .bind(&because)
+            .bind(&doubt)
             .bind(run.id)
             .execute(self.db.pool())
             .await?;
@@ -999,12 +1068,16 @@ impl Watcher {
             return Ok(None);
         };
         let (sight, why) = registry::sight_and_why(Some(listed), session);
+        // What may be done to the session by its short id, from the same list: apart from what it
+        // is seen doing, and written beside it.
+        let doubt = registry::identity_doubt(listed, session, run.short.as_deref(), &sight, why.as_ref());
         if let Some(why) = why {
             // The list does not say. That is what is seen now, with why; what was seen before is
             // history, and kept as that (`last_seen_at`, `last_alive_*`).
-            self.not_known(run, &why, changes).await?;
+            self.not_known(run, &why, doubt.as_ref(), changes).await?;
             return Ok(Some(sight));
         }
+        let doubt = doubt.map(|doubt| doubt.stored());
         if sight.is_alive() {
             if let Some(read) = &run.set_going_at {
                 list_caught_up(&self.db, run.id, read).await?;
@@ -1019,7 +1092,7 @@ impl Watcher {
         }
         let waiting_for = sight.waiting_for().map(str::to_string);
         let place = place(registry::row_of(listed, session), run, &sight);
-        if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path && run.unknown_because.is_none() {
+        if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path && run.unknown_because.is_none() && doubt == run.identity_doubt {
             // Nothing the list shows has changed. But what there is to read of the run has, once
             // its own worktree is on record (its report can be reached from then on): that is said.
             if placed {
@@ -1028,8 +1101,9 @@ impl Watcher {
             return Ok(Some(sight));
         }
         // A run that ended since it was read keeps what was last seen of it.
-        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = NULL, waiting_for = ?, worktree_path = ? WHERE id = ? AND ended_at IS NULL")
+        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = NULL, identity_doubt = ?, waiting_for = ?, worktree_path = ? WHERE id = ? AND ended_at IS NULL")
             .bind(sight.as_str())
+            .bind(&doubt)
             .bind(&waiting_for)
             .bind(&place)
             .bind(run.id)
@@ -1328,11 +1402,23 @@ mod tests {
         wake_gate_for: Mutex<Option<&'static str>>,
         /// When set, a read of the list waits here.
         list_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// From the read of each number on, the list shows the rows given with it (`None`: it cannot be read).
+        from_read: Mutex<std::collections::VecDeque<(usize, Option<Vec<Value>>)>>,
     }
 
     impl Listing {
         fn shows(&self, rows: Vec<Value>) {
             *self.rows.lock().unwrap() = Some(rows);
+        }
+
+        /// The list shows each set of rows from the read of its number on (counted as `reads` counts).
+        fn shows_from(&self, shown: Vec<(usize, Vec<Value>)>) {
+            self.reads_from(shown.into_iter().map(|(from, rows)| (from, Some(rows))).collect());
+        }
+
+        /// As [`Self::shows_from`], where `None` is a list that cannot be read from that read on.
+        fn reads_from(&self, shown: Vec<(usize, Option<Vec<Value>>)>) {
+            *self.from_read.lock().unwrap() = shown.into();
         }
 
         fn cannot_be_read(&self) {
@@ -1376,7 +1462,18 @@ mod tests {
         }
         fn agents(&self) -> BoxFuture<'_, CliReply> {
             Box::pin(async move {
-                *self.reads.lock().unwrap() += 1;
+                let read = {
+                    let mut reads = self.reads.lock().unwrap();
+                    *reads += 1;
+                    *reads
+                };
+                {
+                    let mut from_read = self.from_read.lock().unwrap();
+                    while from_read.front().is_some_and(|(from, _)| *from <= read) {
+                        let (_, rows) = from_read.pop_front().unwrap();
+                        *self.rows.lock().unwrap() = rows;
+                    }
+                }
                 let gate = self.list_gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
@@ -1832,6 +1929,294 @@ mod tests {
         assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("waits_for_the_turn_end: "));
         assert_eq!(w.state_of(&tag).await, "queued");
         assert!(w.list.woken().is_empty(), "a session that is alive was woken");
+    }
+
+    /// What puts in doubt the session a command taking the run's short id
+    /// alone would reach is written down beside what is seen, at each look,
+    /// from the list as it is then, and said as a change of the run; a
+    /// session seen alive stays seen alive beside it. A message whose wait
+    /// it shapes is asked about again when it comes or goes, whatever else
+    /// stays as it was. Beside a list that cannot be read, none is kept.
+    #[tokio::test]
+    async fn a_short_id_in_doubt_is_written_beside_what_is_seen_and_asked_about_again_when_it_goes() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        assert_eq!(w.of_run(1, "identity_doubt").await, None);
+        let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("the message goes at its next turn end, or with Deliver now"));
+
+        // Another session's row with the same short id. Why the message waits is said anew, in other
+        // words under the same word, and that is said too: the window reads it again.
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT), alive(twin, "busy", "/x/elsewhere")]);
+        assert_eq!(w.tick().await, [sight(1, "idle"), of(1, What::Waits)]);
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("idle"), "a session seen alive is seen alive beside a doubt of its short id");
+        assert_eq!(w.of_run(1, "identity_doubt").await.as_deref(), Some("short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`"));
+        let waits = w.of_run(1, "waits_because").await.unwrap();
+        assert!(waits.ends_with("Deliver now stops the session by its short id, and is refused while that is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`"), "{waits}");
+        assert_eq!(w.tick().await, [], "the same doubt is said twice");
+        // Another doubt under the same word, as the list is now: an entry that names no session. The
+        // message is asked about again, and its words name the doubt there is now.
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT), json!({})]);
+        assert_eq!(w.tick().await, [sight(1, "idle"), of(1, What::Waits)]);
+        assert_eq!(
+            w.of_run(1, "identity_doubt").await.as_deref(),
+            Some("short_id_in_doubt: Claude Code's list has an entry that names no session, which could carry this session's short id")
+        );
+        let waits = w.of_run(1, "waits_because").await.unwrap();
+        assert!(waits.ends_with("is refused while that is in doubt: Claude Code's list has an entry that names no session, which could carry this session's short id"), "{waits}");
+        // The doubt goes: written down as gone, and the message is asked about again, with Deliver now there again.
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle"), of(1, What::Waits)]);
+        assert_eq!(w.of_run(1, "identity_doubt").await, None);
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("the message goes at its next turn end, or with Deliver now"), "the message was not asked about again");
+        assert_eq!(w.state_of(&tag).await, "queued");
+
+        // With no process, under a short id the run did not record; then a list that cannot be read.
+        w.run("UPDATE runs SET short_id = 'aaaaaaaa' WHERE id = 1").await;
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("no_process"));
+        assert_eq!(w.of_run(1, "identity_doubt").await.as_deref(), Some("short_id_in_doubt: its row's short id `2db186c2` is not the one the run recorded"));
+        w.list.cannot_be_read();
+        w.tick().await;
+        assert_eq!((w.of_run(1, "sight").await.as_deref(), w.of_run(1, "identity_doubt").await), (Some("unknown"), None));
+        // Its own row that does not say, under that short id: the doubt is kept beside the reason.
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "unknown_because").await.as_deref(), Some(RETIRED_WHY));
+        assert_eq!(w.of_run(1, "identity_doubt").await.as_deref(), Some("short_id_in_doubt: its row's short id `2db186c2` is not the one the run recorded"));
+    }
+
+    /// The pump decides on a list it reads itself, which can show other than
+    /// the look that asked it: a doubt of the short id that only the pump's
+    /// read saw, or one that only the look saw. Neither is left standing in
+    /// why the message waits: words that refuse Deliver now for a doubt the
+    /// look does not see, and words that offer it beside one the look sees,
+    /// are asked about again in time.
+    #[tokio::test]
+    async fn a_doubt_seen_by_the_pump_alone_or_by_the_look_alone_is_asked_about_again_in_time() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        let plain = vec![alive(SESSIONS[0], "idle", CHECKOUT)];
+        let doubted = vec![alive(SESSIONS[0], "idle", CHECKOUT), alive(twin, "busy", "/x/elsewhere")];
+        w.list.shows(plain.clone());
+        w.tick().await;
+        let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        const DELIVER_NOW: &str = "the message goes at its next turn end, or with Deliver now";
+        const REFUSED: &str = "is refused while that is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+        let waits = |w: &World| {
+            let db = w.db.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT waits_because FROM runs WHERE id = 1").fetch_one(db.pool()).await.unwrap() }
+        };
+
+        // Only the pump's read sees the twin: the look that asks it, and the next, see none.
+        let read = w.list.reads();
+        w.list.shows_from(vec![(read + 2, doubted.clone()), (read + 3, plain.clone())]);
+        w.tick().await;
+        assert_eq!(w.list.reads(), read + 2, "a look and its pump read the list once each");
+        assert!(waits(&w).await.ends_with(REFUSED), "{}", waits(&w).await);
+        assert_eq!(w.of_run(1, "identity_doubt").await, None, "the look saw no doubt");
+        // The next look sees what the one before saw; the wait the doubt shaped is asked about again all the same.
+        w.tick().await;
+        assert!(waits(&w).await.ends_with(DELIVER_NOW), "a wait shaped by a doubt nobody sees any more was left standing: {}", waits(&w).await);
+
+        // Only the look sees the twin: the pump it asks reads none; the looks after see it again.
+        let read = w.list.reads();
+        w.list.shows_from(vec![(read + 1, doubted.clone()), (read + 2, plain.clone()), (read + 3, doubted.clone())]);
+        w.tick().await;
+        assert!(w.of_run(1, "identity_doubt").await.is_some(), "the look saw the doubt");
+        assert!(waits(&w).await.ends_with(DELIVER_NOW), "{}", waits(&w).await);
+        // While the look sees a doubt, the pump is asked again in time, and its words come to say so.
+        w.tick().await;
+        assert!(waits(&w).await.ends_with(REFUSED), "Deliver now was left offered in words while the look saw a doubt: {}", waits(&w).await);
+        assert_eq!(w.state_of(&tag).await, "queued");
+    }
+
+    /// An answer the pump gives before it reads the list (a hold, an open
+    /// view, something not settled) says nothing a doubt of the short id
+    /// changes: a look that sees the doubt does not ask it again in time, and
+    /// a sleeping session's doubt does not quicken the looks.
+    #[tokio::test]
+    async fn an_answer_given_before_the_list_is_read_is_not_asked_again_for_a_doubt() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        // Asleep beside another session's entry that cannot be read: no process, its short id in doubt.
+        w.list.shows(vec![stopped(SESSIONS[0]), json!({"sessionId": "aaaaaaaa-0000-4000-8000-000000000000", "pid": "not a number"})]);
+        w.run("UPDATE tasks SET hold = 1 WHERE id = 1").await;
+        w.tick().await;
+        assert!(w.of_run(1, "identity_doubt").await.is_some_and(|doubt| doubt.starts_with("short_id_in_doubt: ")));
+        // On hold, a message waits: the pump says so before it reads the list.
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("held: "));
+        let looked = w.watcher.look().await.unwrap();
+        assert!(looked.to_do.is_empty(), "an answer given before the list was read was asked again for a doubt");
+        assert!(!looked.busy, "a sleeping session's doubt quickened the looks");
+    }
+
+    /// Why a message waits is written by whoever pumped last: this watcher,
+    /// or a message's own sending, whose pump read the list itself. Words
+    /// that refuse Deliver now for a doubt no look sees are asked about again
+    /// in time, whoever wrote them.
+    #[tokio::test]
+    async fn words_a_sending_pump_wrote_for_a_doubt_no_look_sees_are_asked_about_again() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        let plain = vec![alive(SESSIONS[0], "idle", CHECKOUT)];
+        let doubted = vec![alive(SESSIONS[0], "idle", CHECKOUT), alive(twin, "busy", "/x/elsewhere")];
+        w.list.shows(plain.clone());
+        w.tick().await;
+        w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"));
+        // A second message: its own pump alone reads the twin.
+        let read = w.list.reads();
+        w.list.shows_from(vec![(read + 1, doubted), (read + 2, plain)]);
+        w.runner.follow_up(1, "And the second thing.", crate::native::runner::Actor::User).await.unwrap();
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("short_id_in_doubt: "));
+        // The looks see no doubt; the words are asked about again, and come to offer Deliver now.
+        w.tick().await;
+        assert_eq!(w.of_run(1, "identity_doubt").await, None);
+        assert!(
+            w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"),
+            "words refusing Deliver now for a doubt no look sees were left standing: {:?}",
+            w.of_run(1, "waits_because").await
+        );
+    }
+
+    /// Why a message waits that another pump wrote, from a read the looks do
+    /// not share (a message's own sending, whose read failed), is asked about
+    /// again in time, once: the watcher's own answer then stands, and is not
+    /// asked again while nothing changes.
+    #[tokio::test]
+    async fn words_another_pump_wrote_are_asked_about_again_once() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        let plain = vec![alive(SESSIONS[0], "idle", CHECKOUT)];
+        w.list.shows(plain.clone());
+        w.tick().await;
+        w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"));
+        // A second message: its own pump's read of the list fails.
+        let read = w.list.reads();
+        w.list.reads_from(vec![(read + 1, None), (read + 2, Some(plain))]);
+        w.runner.follow_up(1, "And the second thing.", crate::native::runner::Actor::User).await.unwrap();
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("registry_unreadable: "));
+        // The looks read the list: the words are asked about again, and come to say what they see.
+        w.tick().await;
+        assert!(
+            w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"),
+            "words another pump wrote from a read no look shares were left standing: {:?}",
+            w.of_run(1, "waits_because").await
+        );
+        // Once: the watcher's own answer stands while nothing changes.
+        assert!(w.watcher.look().await.unwrap().to_do.is_empty(), "the watcher's own answer was asked again");
+    }
+
+    /// The pump's own read can see another doubt than the looks around it,
+    /// or miss the session's row: why the message waits then names what the
+    /// looks do not see, and is asked about again in time until it does not.
+    #[tokio::test]
+    async fn words_naming_another_doubt_or_the_session_gone_are_asked_about_again() {
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        let nameless = vec![alive(SESSIONS[0], "idle", CHECKOUT), json!({})];
+        let twinned = vec![alive(SESSIONS[0], "idle", CHECKOUT), alive(twin, "busy", "/x/elsewhere")];
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        w.list.shows(nameless.clone());
+        w.tick().await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        // The look sees the nameless entry; the pump it asks reads the twin; the looks after see the nameless entry again.
+        let read = w.list.reads();
+        w.list.shows_from(vec![(read + 2, twinned), (read + 3, nameless)]);
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().contains("the same short id"), "{:?}", w.of_run(1, "waits_because").await);
+        w.tick().await;
+        let waits = w.of_run(1, "waits_because").await.unwrap();
+        assert!(waits.contains("an entry that names no session"), "words naming a doubt no look sees were left standing: {waits}");
+
+        // The pump's read misses the session's row; the looks around it see the session idle.
+        let plain = vec![alive(SESSIONS[0], "idle", CHECKOUT)];
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        w.list.shows(plain.clone());
+        w.tick().await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        let read = w.list.reads();
+        w.list.shows_from(vec![(read + 2, vec![]), (read + 3, plain)]);
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("session_gone: "));
+        w.tick().await;
+        assert!(
+            w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"),
+            "words saying the session is gone were left beside looks that list it: {:?}",
+            w.of_run(1, "waits_because").await
+        );
+    }
+
+    /// Words that offer Deliver now beside a look that cannot tell whether the
+    /// session runs are at odds with it: Deliver now is refused there. A
+    /// pump whose own read of the list worked, between looks whose reads
+    /// fail, does not leave them standing.
+    #[tokio::test]
+    async fn words_offering_deliver_now_beside_a_look_that_cannot_tell_are_asked_about_again() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        let plain = vec![alive(SESSIONS[0], "idle", CHECKOUT)];
+        w.list.shows(plain.clone());
+        w.tick().await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        w.tick().await;
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"));
+        // From now on the looks cannot read the list; the pump the first of them asks reads it once more.
+        let read = w.list.reads();
+        w.list.reads_from(vec![(read + 1, None), (read + 2, Some(plain)), (read + 3, None)]);
+        w.tick().await;
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("unknown"));
+        assert!(w.of_run(1, "waits_because").await.unwrap().ends_with("or with Deliver now"), "{:?}", w.of_run(1, "waits_because").await);
+        w.tick().await;
+        assert!(
+            w.of_run(1, "waits_because").await.unwrap().starts_with("registry_unreadable: "),
+            "words offering Deliver now were left beside a look that refuses it: {:?}",
+            w.of_run(1, "waits_because").await
+        );
+    }
+
+    /// A pump whose answer could not be written down leaves what was stored
+    /// before: that is not taken for another's words, and nothing is asked
+    /// again for it while nothing changes.
+    #[tokio::test]
+    async fn an_answer_that_could_not_be_written_down_is_not_asked_again_and_again() {
+        let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.tick().await;
+        w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+        w.run("CREATE TRIGGER no_word_now BEFORE UPDATE OF waits_because ON runs BEGIN SELECT RAISE(ABORT, 'not now'); END").await;
+        w.tick().await;
+        assert_eq!(w.of_run(1, "waits_because").await, None, "the stand-in's refusal to write let the write through");
+        assert!(w.watcher.look().await.unwrap().to_do.is_empty(), "an answer that could not be written down was asked again with nothing changed");
+    }
+
+    /// While the stored words and the looks agree about the short id, a
+    /// doubt that stands asks nothing again in time: not for a session at
+    /// work, whose words say nothing of Deliver now, and not for an idle one
+    /// whose words already name the doubt. The doubt's going changes how
+    /// things stand, and that asks again.
+    #[tokio::test]
+    async fn a_doubt_that_stands_asks_nothing_again_where_the_words_agree() {
+        let twin = "2db186c2-0000-4000-8000-000000000000";
+        for status in ["busy", "idle"] {
+            let w = World::pacing(Pace { retry: Duration::ZERO, ..AT_ONCE }).await;
+            w.list.shows(vec![alive(SESSIONS[0], status, CHECKOUT), alive(twin, "busy", "/x/elsewhere")]);
+            w.tick().await;
+            w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+            w.tick().await;
+            let said = w.of_run(1, "waits_because").await.unwrap();
+            let looked = w.watcher.look().await.unwrap();
+            assert!(looked.to_do.is_empty(), "{status}: asked again while the words already agree with the look: {said}");
+            drop(looked);
+            // The doubt goes: asked again at once.
+            w.list.shows(vec![alive(SESSIONS[0], status, CHECKOUT)]);
+            assert!(!w.watcher.look().await.unwrap().to_do.is_empty(), "{status}: the doubt's going asked nothing");
+        }
     }
 
     /// Open the terminal of task 1's session through the runner, as a view
@@ -2848,10 +3233,12 @@ mod tests {
         w.run("UPDATE tasks SET hold = 1").await;
         w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
         assert_eq!(w.tick().await, [sight(1, "no_process"), of(1, What::Waits)]);
-        // (A try that finds the task on hold does not read the list; one that did would show here.)
-        w.run("UPDATE runs SET waits_because = 'held: as it was said'").await;
+        // A try that finds the task on hold does not read the list, so the look's own to-do says
+        // whether it would be asked again. (Words another writes are asked about once: see
+        // `words_another_pump_wrote_are_asked_about_again_once`.)
+        assert!(w.watcher.look().await.unwrap().to_do.is_empty(), "asked again with nothing changed");
         assert_eq!(w.tick().await, []);
-        assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("held: as it was said"), "asked again with nothing changed");
+        assert_eq!(w.of_run(1, "waits_because").await.as_deref(), Some("held: the task is on hold"));
     }
 
     /// EYES-2, on C12: `waits_for_the_turn_end` is of the kind that only
@@ -3158,18 +3545,19 @@ mod tests {
     #[tokio::test]
     async fn what_the_runner_is_being_asked_is_not_found_to_do_again_until_it_has_its_answer() {
         let w = World::new().await;
-        let asking = w.watcher.due(Kind::Pump, 1, "as things stand").expect("never asked: due");
+        let asking = w.watcher.due(Kind::Pump, 1, "as things stand", false).expect("never asked: due");
         assert!(w.watcher.under_way(Kind::Pump, 1));
-        // The same thing, and things standing otherwise: still being asked.
-        assert!(w.watcher.due(Kind::Pump, 1, "as things stand").is_none());
-        assert!(w.watcher.due(Kind::Pump, 1, "otherwise").is_none());
+        // The same thing, and things standing otherwise, and something that may change by itself: still being asked.
+        assert!(w.watcher.due(Kind::Pump, 1, "as things stand", false).is_none());
+        assert!(w.watcher.due(Kind::Pump, 1, "otherwise", false).is_none());
+        assert!(w.watcher.due(Kind::Pump, 1, "as things stand", true).is_none());
         // Another run, and another thing to ask for the same run, are their own.
-        assert!(w.watcher.due(Kind::Pump, 2, "as things stand").is_some());
-        assert!(w.watcher.due(Kind::Start, 1, "as things stand").is_some());
+        assert!(w.watcher.due(Kind::Pump, 2, "as things stand", false).is_some());
+        assert!(w.watcher.due(Kind::Start, 1, "as things stand", false).is_some());
         // Let go of, with or without an answer: it can be found to do again.
         drop(asking);
         assert!(!w.watcher.under_way(Kind::Pump, 1));
-        assert!(w.watcher.due(Kind::Pump, 1, "as things stand").is_some());
+        assert!(w.watcher.due(Kind::Pump, 1, "as things stand", false).is_some());
     }
 
     #[tokio::test]
