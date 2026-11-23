@@ -79,6 +79,98 @@ pub(crate) const IN_LINE: &str = "o.state = 'pending'";
 /// reasons a request waits for.
 pub const ROOM: [&str; 4] = ["at_capacity", "checkout_in_use", "checkout_setup_open", "queued_behind"];
 
+/// What sets a stop going that bot-hq makes by itself to make room for a
+/// project's first waiting start (`Runner::make_room`): the `trigger` in its
+/// operation's payload. Such a stop is a `stop` of the request's asker, and
+/// its payload names the request (`request`), its task (`for_task`,
+/// `for_number`) and its asker (`asked_by`); `sending_at` is written just
+/// before the stop is sent.
+pub const MAKE_ROOM: &str = "make_room";
+
+/// The condition, on an operation named `x`, that it is a stop to make room.
+/// A payload is whatever its writer wrote: only JSON that names the trigger
+/// counts.
+pub(crate) const IS_ROOM_STOP: &str = "x.kind = 'stop' AND CASE WHEN json_valid(x.payload) THEN json_extract(x.payload, '$.trigger') END = 'make_room'";
+
+/// The condition, on an operation named `x`, that the run it is of is not
+/// over (or that it names none). What was begun for a run that is over can
+/// reach nothing that a stop to make room could disturb, nor make room: it
+/// holds nothing back from that run's task, nor from its project.
+pub(crate) const RUN_NOT_OVER: &str = "NOT EXISTS (SELECT 1 FROM runs er WHERE er.id = x.run_id AND er.ended_at IS NOT NULL)";
+
+/// Whether an operation's payload is a stop to make room's.
+pub(crate) fn is_room_stop(payload: Option<&str>) -> bool {
+    payload.and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok()).is_some_and(|payload| payload["trigger"] == MAKE_ROOM)
+}
+
+/// A stop that bot-hq made to make room for a start request, as the request
+/// is shown with it: the stop's own operation, on the history of the task
+/// whose session it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RoomStopView {
+    /// The stop's operation.
+    pub op: i64,
+    /// The task whose session was to be stopped, and its number.
+    pub task: i64,
+    pub number: i64,
+    pub run: Option<i64>,
+    /// The operation's state: `running`, `succeeded` (stopped, and seen
+    /// with no process; or, as `no_process_later`, seen with no process by
+    /// a later look that cannot tell what ended it), `unknown` (whether the
+    /// session was stopped is not known), or `failed`: nothing was sent
+    /// (`not_attempted`, `not_run`),
+    /// or the user gave it up (`released`: their word, and no proof of
+    /// whether the session was stopped; the outcome keeps what the stop had
+    /// come to before).
+    pub state: String,
+    pub outcome: Option<String>,
+    /// Whether the stop was about to be sent: written just before it was.
+    /// An operation that is under way without it has sent nothing.
+    pub sending: bool,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// The stops made to make room for the requests in `views`, put on each,
+/// the oldest first. Read in the caller's reading, so the requests and their
+/// stops are of one moment.
+pub(crate) async fn with_room_stops(read: &mut sqlx::SqliteConnection, views: &mut [StartRequestView]) -> Result<()> {
+    if views.is_empty() {
+        return Ok(());
+    }
+    let wanted = vec!["?"; views.len()].join(", ");
+    let request = "CAST(CASE WHEN json_valid(x.payload) THEN json_extract(x.payload, '$.request') END AS INTEGER)";
+    let sql = format!(
+        "SELECT x.id, x.task_id, t.number, x.run_id, x.state, x.outcome, x.started_at, x.finished_at, {request} AS request,
+                (CASE WHEN json_valid(x.payload) THEN json_extract(x.payload, '$.sending_at') END) IS NOT NULL AS sending
+           FROM ops x JOIN tasks t ON t.id = x.task_id
+          WHERE {IS_ROOM_STOP} AND {request} IN ({wanted})
+          ORDER BY x.id"
+    );
+    let mut query = sqlx::query(&sql);
+    for view in views.iter() {
+        query = query.bind(view.id);
+    }
+    for row in query.fetch_all(&mut *read).await? {
+        let request: i64 = row.try_get("request")?;
+        let stop = RoomStopView {
+            op: row.try_get("id")?,
+            task: row.try_get("task_id")?,
+            number: row.try_get("number")?,
+            run: row.try_get("run_id")?,
+            state: row.try_get("state")?,
+            outcome: row.try_get("outcome")?,
+            sending: row.try_get("sending")?,
+            started_at: row.try_get("started_at")?,
+            finished_at: row.try_get("finished_at")?,
+        };
+        if let Some(view) = views.iter_mut().find(|view| view.id == request) {
+            view.room_stops.push(stop);
+        }
+    }
+    Ok(())
+}
+
 /// A start request, as the screens and the Driver are shown it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct StartRequestView {
@@ -111,6 +203,11 @@ pub struct StartRequestView {
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub ended_at: Option<String>,
+    /// The stops bot-hq made by itself to make room for it, the oldest
+    /// first, with what each came to. A stop stands whatever became of the
+    /// request: a cancel that came after it was written down does not undo
+    /// it.
+    pub room_stops: Vec<RoomStopView>,
 }
 
 /// The columns [`view_of`] reads, of `start_requests` named `r`.
@@ -141,6 +238,8 @@ pub(crate) fn view_of(row: &sqlx::sqlite::SqliteRow) -> Result<StartRequestView>
         claimed_at: row.try_get("claimed_at")?,
         ended_at: row.try_get("ended_at")?,
         state,
+        // Read beside it, by whoever reads the request: see [`with_room_stops`].
+        room_stops: Vec::new(),
     })
 }
 
@@ -490,14 +589,17 @@ pub fn may_make_room(what: &crate::native::watch::What) -> bool {
     matches!(what, crate::native::watch::What::Sight("no_process" | "gone"))
 }
 
-/// Every request of a task, the newest first: at most [`SHOWN`].
-pub async fn of_task<'e>(within: impl sqlx::SqliteExecutor<'e>, task: i64) -> Result<Vec<StartRequestView>> {
-    sqlx::query(&format!("SELECT {COLUMNS} FROM start_requests r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT ?"))
+/// Every request of a task, the newest first: at most [`SHOWN`], each with
+/// the stops made to make room for it.
+pub async fn of_task(read: &mut sqlx::SqliteConnection, task: i64) -> Result<Vec<StartRequestView>> {
+    let mut views = sqlx::query(&format!("SELECT {COLUMNS} FROM start_requests r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT ?"))
         .bind(task)
         .bind(SHOWN)
-        .fetch_all(within)
+        .fetch_all(&mut *read)
         .await?
         .iter()
         .map(view_of)
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    with_room_stops(read, &mut views).await?;
+    Ok(views)
 }

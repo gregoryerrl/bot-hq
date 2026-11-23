@@ -350,6 +350,7 @@ describe("ProjectPlanner", () => {
       created_at: "2026-11-12T01:00:00Z",
       claimed_at: null,
       ended_at: null,
+      room_stops: [],
     };
     answers({
       native_health: ready,
@@ -375,6 +376,28 @@ describe("ProjectPlanner", () => {
     expect(asked("native_task_start")).toEqual([]);
   });
 
+  it("says beside a start that waits what came of the stop made to make room for it, a process seen apart from a stop not confirmed", async () => {
+    const stop = { op: 31, task: 1, number: 1, run: 1, sending: true, started_at: null, finished_at: null };
+    const waiting = (id: number, task: number, state: string, outcome: string) => ({
+      id, task, by: "user", state: "pending", model: null, effort: null, waits_because: "at_capacity", wait_text: null, checks: 1, next_check_at: null, request_op: 4,
+      claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, created_at: "2026-11-12T01:00:00Z", claimed_at: null, ended_at: null,
+      room_stops: [{ ...stop, op: id * 10, state, outcome }],
+    });
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 2, number: 2, status: "agreed", start_request: waiting(5, 2, "unknown", "still_running: session 2db186c2 was told to stop to make room, and the list still shows it with a process (idle)") }),
+        task({ id: 3, number: 3, status: "agreed", start_request: waiting(6, 3, "unknown", "stop_unconfirmed: session 2db186c2 was told to stop to make room, and its stopped state could not be confirmed") }),
+      ]),
+    });
+    renderPlanner();
+    const seen = await screen.findByTestId("task-2");
+    expect(within(seen).getByText("Stop of task 1's idle session to make room (operation 50): told to stop, still shown with a process: not known whether it stops.")).toBeTruthy();
+    const unconfirmed = screen.getByTestId("task-3");
+    expect(within(unconfirmed).getByText("Stop of task 1's idle session to make room (operation 60): told to stop, stopped state not confirmed: not known whether it stopped.")).toBeTruthy();
+    expect(within(unconfirmed).queryByText(/still shown with a process/)).toBeNull();
+  });
+
   it("says when a cancel came too late, and undoes nothing", async () => {
     answers({
       native_health: ready,
@@ -383,7 +406,7 @@ describe("ProjectPlanner", () => {
           id: 2,
           number: 2,
           status: "agreed",
-          start_request: { id: 5, task: 2, by: "user", state: "pending", model: null, effort: null, waits_because: "checkout_in_use", wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, created_at: "2026-11-12T01:00:00Z", claimed_at: null, ended_at: null },
+          start_request: { id: 5, task: 2, by: "user", state: "pending", model: null, effort: null, waits_because: "checkout_in_use", wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, created_at: "2026-11-12T01:00:00Z", claimed_at: null, ended_at: null, room_stops: [] },
         }),
       ]),
       native_start_request_cancel: { cancelled: false, state: "claimed", text: "Start request 5 was already claimed: its launch may be under way and is not undone. The task shows what came of it." },

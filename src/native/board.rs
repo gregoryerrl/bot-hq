@@ -380,8 +380,15 @@ async fn tasks_of(read: &mut SqliteConnection, which: Which<'_>) -> Result<Vec<(
             of.unsettled.push(UnsettledView { op: row.try_get("id")?, kind: row.try_get("kind")?, state: row.try_get("state")?, run: row.try_get("run_id")?, started_at: row.try_get("started_at")? });
         }
     }
-    for row in which.given(&format!("SELECT {} FROM start_requests r JOIN tasks t ON t.id = r.task_id AND t.project = r.project WHERE r.state IN ('pending','claimed','uncertain') AND {condition} ORDER BY r.id", deferred::COLUMNS)).fetch_all(&mut *read).await? {
-        let request = deferred::view_of(&row)?;
+    let mut open = which
+        .given(&format!("SELECT {} FROM start_requests r JOIN tasks t ON t.id = r.task_id AND t.project = r.project WHERE r.state IN ('pending','claimed','uncertain') AND {condition} ORDER BY r.id", deferred::COLUMNS))
+        .fetch_all(&mut *read)
+        .await?
+        .iter()
+        .map(deferred::view_of)
+        .collect::<Result<Vec<_>>>()?;
+    deferred::with_room_stops(&mut *read, &mut open).await?;
+    for request in open {
         if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == request.task) {
             of.start_request = Some(request);
         }

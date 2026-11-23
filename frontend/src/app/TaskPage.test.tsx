@@ -11,6 +11,7 @@ import type {
   MessageView,
   NativeHealthView,
   OpView,
+  RoomStopView,
   RunDetail,
   RunView,
   TaskPageView,
@@ -456,7 +457,7 @@ describe("TaskPage — the task", () => {
   });
 
   it("asks a start to wait for room, shows it waiting with its cancel, and lists every request with what came of it", async () => {
-    const asked_for = { by: "user", model: null, effort: null, wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, claimed_at: null, ended_at: null };
+    const asked_for = { by: "user", model: null, effort: null, wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, cancelled_by: null, claimed_at: null, ended_at: null, room_stops: [] as RoomStopView[] };
     const waiting = { ...asked_for, id: 7, task: 10, state: "pending", by: "driver", waits_because: "checkout_in_use", created_at: "2026-11-12T02:00:00Z" };
     const earlier = { ...asked_for, id: 3, task: 10, state: "settled", waits_because: null, outcome: "stale", outcome_text: "on_hold: task 1 was put on hold while its start waited", created_at: "2026-11-12T01:00:00Z" };
     const shown = page(task({ status: "agreed", run: null, start_request: waiting }));
@@ -475,6 +476,28 @@ describe("TaskPage — the task", () => {
     expect(await screen.findByText("Cancel the waiting start: done")).toBeTruthy();
     expect(asked("native_start_request_cancel")).toEqual([{ project: "pilot", request: 7 }]);
     expect(asked("native_task_start")).toEqual([]);
+  });
+
+  it("shows, under a request, each stop made to make room for it: cancelled after its stop, and one not confirmed, said as they are", async () => {
+    const asked_for = { by: "user", model: null, effort: null, wait_text: null, checks: 0, next_check_at: null, request_op: null, claim_op: null, outcome: null, outcome_text: null, claimed_at: null, ended_at: null };
+    const stopped: RoomStopView = { op: 21, task: 1, number: 1, run: 1, state: "succeeded", outcome: "stopped: session 2db186c2 was stopped to make room for task 10 (start request 7, asked for by you)", sending: true, started_at: null, finished_at: null };
+    const unconfirmed: RoomStopView = { ...stopped, op: 25, number: 4, state: "unknown", outcome: "stop_unconfirmed: session 5d1c0a2e was told to stop to make room, and its stopped state could not be confirmed: Claude Code's list of sessions could not be read" };
+    const cancelled = { ...asked_for, id: 7, task: 10, state: "cancelled", cancelled_by: "user", waits_because: null, created_at: "2026-11-12T01:00:00Z", room_stops: [stopped] };
+    const waiting = { ...asked_for, id: 9, task: 10, state: "pending", cancelled_by: null, waits_because: "at_capacity", created_at: "2026-11-12T02:00:00Z", room_stops: [unconfirmed] };
+    const shown = page(task({ status: "agreed", run: null, start_request: waiting }));
+    shown.detail.start_requests = [waiting, cancelled];
+    answers({ native_task_detail: shown });
+    renderPage();
+    expect(await screen.findByTestId("room-stops-7")).toBeTruthy();
+    const made = screen.getByTestId("room-stops-7").textContent ?? "";
+    expect(made).toContain("Stop of task 1's idle session to make room (operation 21) · stopped");
+    expect(screen.getByTestId("start-request-7").textContent).toContain("cancelled by you");
+    const unsure = screen.getByTestId("room-stops-9").textContent ?? "";
+    expect(unsure).toContain("Stop of task 4's idle session to make room (operation 25) · told to stop, stopped state not confirmed: not known whether it stopped");
+    expect(unsure).toContain("Claude Code's list of sessions could not be read");
+    expect(unsure).not.toContain("still shown with a process");
+    // The waiting start's own note says the same, beside the request.
+    expect(screen.getAllByText("Stop of task 4's idle session to make room (operation 25): told to stop, stopped state not confirmed: not known whether it stopped.").length).toBeGreaterThan(0);
   });
 
   it("starts with the ordinary Start, which waits for room when the project has none", async () => {

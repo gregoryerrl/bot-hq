@@ -27,6 +27,7 @@ import type {
   NativeProjectView,
   ReportView,
   RequestedView,
+  RoomStopView,
   RunView,
   SentAgainView,
   ShelvedView,
@@ -433,11 +434,11 @@ export function actionsFor(task: TaskView): TaskAction[] {
 
 /** What a start does when the project is busy, for whoever is about to ask for it. */
 export const START_WORDS =
-  "If the project has room, the task starts now. If it is at its limit, or its checkout is taken, the start waits instead of being refused: bot-hq starts it by itself once there is room, oldest start first, after checking the task again. You can cancel it while it waits.";
+  "If the project has room, the task starts now. If it is at its limit, or its checkout is taken, the start waits instead of being refused: bot-hq starts it by itself once there is room, oldest start first, after checking the task again. To make that room it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled; that session keeps its run, worktree and conversation, and can be woken again. You can cancel the start while it waits.";
 
 /** What cancelling a waiting start does. */
 export const CANCEL_START_WORDS =
-  "The start that waits is cancelled: nothing has been launched for it, and nothing will be. If bot-hq has claimed it in the meantime, its launch goes on and is not undone.";
+  "The start that waits is cancelled: nothing has been launched for it, and nothing will be. If bot-hq has claimed it in the meantime, its launch goes on and is not undone; a session bot-hq already stopped to make room for it stays stopped.";
 
 const WAITS_BECAUSE: Record<string, string> = {
   at_capacity: "the project is running as many tasks as its limit allows",
@@ -449,6 +450,7 @@ const WAITS_BECAUSE: Record<string, string> = {
   brief_unread: "the task's brief could not be read at the last look",
   check_failed: "the last look could not be made",
   rechecking: "something it needs changed as it was about to start; it is looked at again",
+  stop_not_known: "a stop was sent to a session to make room for it, and whether that made room is not known yet",
 };
 
 const whoAsked = (by: string) => (by === "user" ? "you" : by === "driver" ? "the Driver" : by);
@@ -468,6 +470,12 @@ export function startRequestNotes(request: StartRequestView | null): Note[] {
       const notes: Note[] = [{ tone: "tertiary", text: `Waiting to start (request ${request.id}, ${asked}): ${why}. Nothing has been launched yet.` }];
       // bot-hq's own words at its last look: what holds the project's places, when it is full.
       if (request.wait_text) notes.push({ tone: "neutral", text: request.wait_text });
+      // The newest stop bot-hq made to make room for it, and what came of that.
+      const stop = request.room_stops[request.room_stops.length - 1];
+      if (stop) {
+        const words = roomStopWords(stop);
+        notes.push({ tone: words.state.tone === "success" ? "neutral" : words.state.tone, text: `${words.what}: ${words.state.label}.` });
+      }
       return notes;
     }
     case "claimed":
@@ -583,11 +591,59 @@ export function fromWord(from: string): string {
  * try was made, and what it came to, is its state and outcome, shown beside this as they are.
  */
 export function opWords(op: Pick<OpView, "kind" | "by" | "trigger">): { what: string; by: string } {
+  const whose = op.by === "user" ? "your" : op.by === "driver" ? "the Driver's" : `${op.by}'s`;
   if (op.trigger === "at_rest") {
-    const whose = op.by === "user" ? "your" : op.by === "driver" ? "the Driver's" : `${op.by}'s`;
     return { what: "delivery at rest, tried by bot-hq itself", by: `for ${whose} message` };
   }
+  // A stop bot-hq made by itself to make room for a start that waited: on record under that
+  // start's asker, who did not ask for this stop.
+  if (op.trigger === "make_room") {
+    return { what: "stop to make room for a waiting start, tried by bot-hq itself", by: `for ${whose} start` };
+  }
   return { what: op.trigger ? `${op.kind} (set going by: ${op.trigger})` : op.kind, by: fromWord(op.by) };
+}
+
+/** The fixed word an operation's outcome opens with (`code: text`), or null. */
+function outcomeCode(outcome: string | null): string | null {
+  if (outcome === null) return null;
+  const at = outcome.indexOf(":");
+  return at > 0 ? outcome.slice(0, at) : null;
+}
+
+/**
+ * A stop bot-hq made to make room for a start request, in words: whose session, and what came
+ * of it. Only "stopped" says it stopped. A stop after which the list still showed a process is
+ * told apart from one whose stopped state could not be confirmed (the list could not be read, or
+ * no longer showed the session, or could not be told): the second is not said to be running.
+ */
+export function roomStopWords(stop: RoomStopView): { what: string; state: Worded; detail: string | null } {
+  // Says what was tried, never that it happened: that is the state's word alone.
+  const what = `Stop of task ${stop.number}'s idle session to make room (operation ${stop.op})`;
+  const code = outcomeCode(stop.outcome);
+  let state: Worded;
+  switch (stop.state) {
+    case "running":
+      state = { label: stop.sending ? "being stopped" : "about to be stopped", tone: "neutral" };
+      break;
+    case "succeeded":
+      // A later look that showed no process cannot tell this stop from anything else that ended the session.
+      state =
+        code === "no_process_later"
+          ? { label: "no process seen later, whether by this stop or otherwise", tone: "neutral" }
+          : { label: "stopped", tone: "success" };
+      break;
+    case "unknown":
+      state =
+        code === "still_running"
+          ? { label: "told to stop, still shown with a process: not known whether it stops", tone: "warning" }
+          : code === "stop_unconfirmed"
+            ? { label: "told to stop, stopped state not confirmed: not known whether it stopped", tone: "warning" }
+            : { label: "stop sent: not known whether it reached the session", tone: "warning" };
+      break;
+    default:
+      state = { label: code === "released" ? "given up by you" : "not stopped", tone: "neutral" };
+  }
+  return { what, state, detail: stop.outcome };
 }
 
 /** Said beside a run's requested model and effort: they are what was asked, not what runs. */

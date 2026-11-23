@@ -942,7 +942,8 @@ async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
 
 /// What tries the starts that wait for room, for [`deferred::serve`]: the
 /// runner decides and launches ([`Runner::try_waiting`]), with the task's
-/// brief read from its file once there is room, as a start reads it. A
+/// brief read from its file once there is room, or before a session is
+/// stopped to make room, as a start reads it. A
 /// start that was made is noted in the task's log, as a start is. Unlike
 /// a start that is asked for now, nothing of a view is ended here: a client
 /// left in the view of the task's last run stays as it is, and the new run

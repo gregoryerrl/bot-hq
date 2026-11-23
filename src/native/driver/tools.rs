@@ -858,7 +858,7 @@ fn keep_room(answer: &mut Map<String, Value>, block: Option<&(dyn Fn(Preview) ->
 
 /// A start request that is not over, as the Driver is shown it: what it
 /// waits for, or that it was claimed, and what that means.
-fn start_request_shown(request: &crate::native::deferred::StartRequestView) -> Value {
+pub(in crate::native) fn start_request_shown(request: &crate::native::deferred::StartRequestView) -> Value {
     let mut shown = Map::new();
     shown.insert("request".into(), json!(request.id));
     shown.insert("state".into(), json!(short(&request.state, WORD_BYTES)));
@@ -870,13 +870,51 @@ fn start_request_shown(request: &crate::native::deferred::StartRequestView) -> V
     put(&mut shown, "wait_text", request.wait_text.as_deref().map(|text| json!(short(text, ACCOUNT_BYTES))));
     put(&mut shown, "next_look_at", request.next_check_at.clone().map(Value::String));
     put(&mut shown, "claim_op", request.claim_op.map(|op| json!(op)));
+    // The stops bot-hq made by itself to make room for it: the newest few, each with what it came to.
+    let stops: Vec<Value> = request.room_stops.iter().rev().take(ROOM_STOPS_SHOWN).map(room_stop_shown).collect();
+    if !stops.is_empty() {
+        shown.insert("room_stops".into(), Value::Array(stops));
+        if request.room_stops.len() > ROOM_STOPS_SHOWN {
+            shown.insert("room_stops_in_all".into(), json!(request.room_stops.len()));
+        }
+    }
     let means = match request.state.as_str() {
-        "pending" => "Nothing has been launched for it. bot-hq launches it by itself when the project has room, oldest request first, after checking the task again. It can be withdrawn until then (task_start_withdraw, for a request the Driver made; the user can cancel any).",
+        "pending" => "Nothing has been launched for it. bot-hq launches it by itself when the project has room, oldest request first, after checking the task again. To make that room it may stop one idle session of a task marked done whose last turn end said nothing is in flight or scheduled (room_stops: what came of each); withdrawing does not undo such a stop. It can be withdrawn until then (task_start_withdraw, for a request the Driver made; the user can cancel any).",
         "claimed" => "bot-hq has claimed it and its launch is under way or just made: it can no longer be withdrawn, and withdrawing would not undo a launch. The task shows what came of it.",
         _ => "Its launch's outcome is not known. It is never launched again by itself. bot-hq looks for its session by name; the user can give it up.",
     };
     shown.insert("means".into(), json!(means));
     Value::Object(shown)
+}
+
+/// How many of a request's stops to make room the Driver is shown: the newest.
+const ROOM_STOPS_SHOWN: usize = 3;
+
+/// A stop bot-hq made by itself to make room for a start request, as the
+/// Driver is shown it: the task whose session it was, the stop's state and
+/// outcome code, and what that means. A session the list plainly showed
+/// alive after the stop (`still_running`) is told apart from a list that
+/// said nothing either way (`stop_unconfirmed`): neither is said to have
+/// stopped, and the second is not said to be running.
+fn room_stop_shown(stop: &crate::native::deferred::RoomStopView) -> Value {
+    let code = stop.outcome.as_deref().and_then(|outcome| outcome.split(':').next()).unwrap_or_default();
+    // A stop the user gave up keeps what it had come to before: that code, too.
+    let before = stop.outcome.as_deref().filter(|_| code == "released").and_then(|outcome| outcome.split_once("; before that: ")).and_then(|(_, rest)| rest.split(':').next());
+    let means = match (stop.state.as_str(), code) {
+        ("running", _) => "Under way: that session is being stopped for this request, or was about to be.",
+        ("succeeded", "no_process_later") => "That session was told to stop, and a later look showed it with no process: whether this stop or something else ended it is not told apart. It holds nothing back any more.",
+        ("succeeded", _) => "That session was stopped for this request, and the list showed it with no process. It keeps its run, worktree and conversation, and can be woken again.",
+        ("unknown", "still_running") => "That session was told to stop, and the list still showed it with a process: whether it stops is not known. No other session is stopped to make room until this is settled, or the user gives it up.",
+        ("unknown", "stop_unconfirmed") => "That session was told to stop, and its stopped state could not be confirmed (the list could not be read, no longer showed it, or could not be told): whether it stopped is not known. It is not known to be running either. No other session is stopped to make room until this is settled, or the user gives it up.",
+        ("unknown", _) => "A stop was sent to that session, and whether it reached it is not known. No other session is stopped to make room until this is settled, or the user gives it up.",
+        ("failed", "released") => "The user gave this stop up: their word that it is settled, and no proof of whether the session was stopped (`before` is what it had come to then).",
+        _ => "Nothing was stopped: the session or the project changed before the stop was sent, or the stop could not be run.",
+    };
+    let mut shown = json!({"task": stop.number, "state": short(&stop.state, WORD_BYTES), "outcome": short(code, WORD_BYTES), "means": means});
+    if let Some(before) = before {
+        shown["before"] = json!(short(before, WORD_BYTES));
+    }
+    shown
 }
 
 /// One task as a list shows it. Of a task whose file is not for an agent's
@@ -1608,7 +1646,7 @@ impl DriverTools {
         answer.insert("task".into(), json!(task));
         if started.report.state == State::Waiting {
             put(&mut answer, "request", started.request.map(|request| json!(request)));
-            answer.insert("means".into(), json!("Not started. The start waits for room in the project as this request; nothing has been launched. Do not say that the task was started. bot-hq launches it by itself when there is room, unless it is withdrawn first."));
+            answer.insert("means".into(), json!("Not started. The start waits for room in the project as this request; nothing has been launched. Do not say that the task was started. bot-hq launches it by itself when there is room, unless it is withdrawn first; to make that room it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled."));
         }
         if selection != Default::default() {
             answer.insert("requested_settings".into(),json!(selection));
@@ -1624,7 +1662,7 @@ impl DriverTools {
         only(&args, &["request"])?;
         let request = id_of(&args, "request")?;
         let answer = match self.area.withdraw_start(&self.project, request).await? {
-            Cancelled::Done => json!({"request": request, "withdrawn": true, "means": "Nothing was launched for it, and nothing will be."}),
+            Cancelled::Done => json!({"request": request, "withdrawn": true, "means": "Nothing was launched for it, and nothing will be. A stop bot-hq had already made to make room for it, if any, is not undone."}),
             Cancelled::NotWaiting(state) => {
                 let means = if matches!(state.as_str(), "claimed" | "uncertain") {
                     "It was claimed already: its launch may be under way, and is not undone. Read the task to see what came of it."
@@ -1806,9 +1844,9 @@ pub fn specs() -> Value {
             json!({"task": whole}), &["task"]),
         tool("task_restore", "Restore an archived task of this project: the same task, still done, back among the planner's tasks. One that is not archived is left as it is (`not_archived`).",
             json!({"task": whole}), &["task"]),
-        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started. When the project has no room for it now (at its limit, or its checkout taken), the start waits as a start request (state waiting, with its request id): nothing is launched until bot-hq launches it by itself when there is room, oldest request first; do not start it again.",
+        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started. When the project has no room for it now (at its limit, or its checkout taken), the start waits as a start request (state waiting, with its request id): nothing is launched until bot-hq launches it by itself when there is room, oldest request first; do not start it again. To make that room bot-hq may stop one idle session of a task marked done whose last turn end said nothing is in flight or scheduled: that session keeps its run, worktree and conversation, and the request's room_stops say what came of it.",
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
-        tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone.",
+        tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone, and neither is a stop bot-hq already made to make room for it.",
             json!({"request": whole}), &["request"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
@@ -1831,6 +1869,81 @@ pub fn specs() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the Driver is shown of a start request with the stops bot-hq made
+    /// to make room for it: the newest three, each with what it came to. A
+    /// session the list plainly showed alive after its stop is told apart
+    /// from one whose stopped state could not be confirmed, and neither is
+    /// said to have stopped; nor is the second said to be running.
+    #[test]
+    fn a_start_request_shows_the_driver_the_stops_made_for_it_as_they_ended() {
+        use crate::native::deferred::{RoomStopView, StartRequestView};
+        let stop = |op: i64, state: &str, outcome: Option<&str>| RoomStopView {
+            op,
+            task: 1,
+            number: op,
+            run: Some(op),
+            state: state.into(),
+            outcome: outcome.map(str::to_string),
+            sending: true,
+            started_at: None,
+            finished_at: None,
+        };
+        let mut request = StartRequestView {
+            id: 7,
+            task: 9,
+            by: "driver".into(),
+            state: "pending".into(),
+            model: None,
+            effort: None,
+            waits_because: Some("at_capacity".into()),
+            wait_text: Some("1 tasks of `pilot` are running".into()),
+            checks: 2,
+            next_check_at: None,
+            request_op: Some(3),
+            claim_op: None,
+            outcome: None,
+            outcome_text: None,
+            cancelled_by: None,
+            created_at: "2026-11-23T00:00:00.000Z".into(),
+            claimed_at: None,
+            ended_at: None,
+            room_stops: vec![],
+        };
+        assert!(start_request_shown(&request).get("room_stops").is_none(), "a request with no stop showed some");
+        assert!(start_request_shown(&request)["means"].as_str().unwrap().contains("withdrawing does not undo such a stop"));
+        request.room_stops = vec![
+            stop(1, "failed", Some("not_attempted: its task changed")),
+            stop(2, "unknown", Some("still_running: session 2db186c2 was told to stop to make room, and the list still shows it with a process (idle)")),
+            stop(3, "unknown", Some("stop_unconfirmed: session 2db186c2 was told to stop to make room, and its stopped state could not be confirmed")),
+            stop(4, "succeeded", Some("stopped: session 2db186c2 was stopped")),
+        ];
+        let shown = start_request_shown(&request);
+        let stops = shown["room_stops"].as_array().unwrap();
+        let said: Vec<(i64, &str, &str)> = stops.iter().map(|stop| (stop["task"].as_i64().unwrap(), stop["state"].as_str().unwrap(), stop["outcome"].as_str().unwrap())).collect();
+        assert_eq!(said, [(4, "succeeded", "stopped"), (3, "unknown", "stop_unconfirmed"), (2, "unknown", "still_running")], "the newest three, newest first");
+        assert_eq!(shown["room_stops_in_all"], json!(4));
+        let means = |n: usize| stops[n]["means"].as_str().unwrap();
+        assert!(means(0).contains("was stopped for this request") && means(0).contains("can be woken again"), "{}", means(0));
+        assert!(means(1).contains("could not be confirmed") && means(1).contains("not known to be running either"), "{}", means(1));
+        assert!(!means(1).contains("still showed it with a process"), "an unconfirmed stop was told as a process seen: {}", means(1));
+        assert!(means(2).contains("the list still showed it with a process") && means(2).contains("whether it stops is not known"), "{}", means(2));
+        for n in 1..=2 {
+            assert!(!means(n).contains("was stopped for this request"), "a stop not known was told as made: {}", means(n));
+        }
+        assert!(room_stop_shown(&stop(5, "failed", Some("not_attempted: x")))["means"].as_str().unwrap().starts_with("Nothing was stopped"));
+        let released = room_stop_shown(&stop(6, "failed", Some("released: given up by the user; before that: stop_unconfirmed: x")));
+        assert!(released["means"].as_str().unwrap().contains("no proof of whether the session was stopped"), "{released}");
+        assert_eq!((released["outcome"].clone(), released["before"].clone()), (json!("released"), json!("stop_unconfirmed")), "{released}");
+        // Seen with no process by a later look: not told as this stop's doing, and holding nothing back.
+        let later = room_stop_shown(&stop(7, "succeeded", Some("no_process_later: the stop had answered; a later look showed the session with no process")));
+        let means = later["means"].as_str().unwrap();
+        assert!(means.contains("not told apart") && !means.contains("was stopped for this request"), "{means}");
+        // A stop whose answer is not known is said as sent, not as told or as done.
+        let sent = room_stop_shown(&stop(8, "unknown", Some("outcome_unknown: whether session 2db186c2 was told to stop is not known")));
+        assert!(sent["means"].as_str().unwrap().starts_with("A stop was sent to that session, and whether it reached it is not known"), "{sent}");
+        assert!(sent.get("before").is_none());
+    }
 
     /// A token of a shape the scanner knows, made here so that this file holds none.
     fn token() -> String {

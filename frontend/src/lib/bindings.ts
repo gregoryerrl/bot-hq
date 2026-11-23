@@ -4053,6 +4053,36 @@ default_model_id: string | null;
  */
 builtin: boolean; archived: boolean }
 /**
+ * A stop that bot-hq made to make room for a start request, as the request
+ * is shown with it: the stop's own operation, on the history of the task
+ * whose session it was.
+ */
+export type RoomStopView = { 
+/**
+ * The stop's operation.
+ */
+op: number; 
+/**
+ * The task whose session was to be stopped, and its number.
+ */
+task: number; number: number; run: number | null; 
+/**
+ * The operation's state: `running`, `succeeded` (stopped, and seen
+ * with no process; or, as `no_process_later`, seen with no process by
+ * a later look that cannot tell what ended it), `unknown` (whether the
+ * session was stopped is not known), or `failed`: nothing was sent
+ * (`not_attempted`, `not_run`),
+ * or the user gave it up (`released`: their word, and no proof of
+ * whether the session was stopped; the outcome keeps what the stop had
+ * come to before).
+ */
+state: string; outcome: string | null; 
+/**
+ * Whether the stop was about to be sent: written just before it was.
+ * An operation that is under way without it has sent nothing.
+ */
+sending: boolean; started_at: string | null; finished_at: string | null }
+/**
  * A run with its messages, as they stand in line, and its copies.
  */
 export type RunDetail = { run: RunView; messages: MessageView[]; copies: CopyView[]; 
@@ -4481,7 +4511,14 @@ claim_op: number | null;
 /**
  * Once it is over: `started`, `not_started`, `superseded` or `stale`.
  */
-outcome: string | null; outcome_text: string | null; cancelled_by: string | null; created_at: string; claimed_at: string | null; ended_at: string | null }
+outcome: string | null; outcome_text: string | null; cancelled_by: string | null; created_at: string; claimed_at: string | null; ended_at: string | null; 
+/**
+ * The stops bot-hq made by itself to make room for it, the oldest
+ * first, with what each came to. A stop stands whatever became of the
+ * request: a cancel that came after it was written down does not undo
+ * it.
+ */
+room_stops: RoomStopView[] }
 /**
  * The answer to a Start or a Resume.
  */

@@ -6,6 +6,7 @@ import type {
   NativeHealthView,
   OpView,
   ReportView,
+  RoomStopView,
   RunView,
   StartRequestView,
   TaskView,
@@ -22,6 +23,9 @@ import {
   describeStartCancel,
   startRequestNotes,
   startRequestWords,
+  roomStopWords,
+  CANCEL_START_WORDS,
+  START_WORDS,
   askingWords,
   describeCancel,
   describeCreated,
@@ -502,6 +506,9 @@ describe("a message, in its place in line", () => {
     expect(opWords(op({ by: "driver", kind: "start" }))).toEqual({ what: "start", by: "The Driver" });
     expect(opWords(op({ trigger: "at_rest" }))).toEqual({ what: "delivery at rest, tried by bot-hq itself", by: "for your message" });
     expect(opWords(op({ trigger: "at_rest", by: "driver" }))).toEqual({ what: "delivery at rest, tried by bot-hq itself", by: "for the Driver's message" });
+    // A stop bot-hq made by itself to make room for a start that waited, asked for by nobody.
+    expect(opWords(op({ kind: "stop", trigger: "make_room" }))).toEqual({ what: "stop to make room for a waiting start, tried by bot-hq itself", by: "for your start" });
+    expect(opWords(op({ kind: "stop", trigger: "make_room", by: "driver" }))).toEqual({ what: "stop to make room for a waiting start, tried by bot-hq itself", by: "for the Driver's start" });
     // What set it going is said as it is recorded when it is nothing this window knows.
     expect(opWords(op({ trigger: "something_new" }))).toEqual({ what: "deliver_now (set going by: something_new)", by: "You" });
   });
@@ -973,6 +980,7 @@ function request(over: Partial<StartRequestView> = {}): StartRequestView {
     created_at: "2026-11-12T01:00:00Z",
     claimed_at: null,
     ended_at: null,
+    room_stops: [],
     ...over,
   };
 }
@@ -1022,5 +1030,58 @@ describe("a start that waits for room", () => {
   it("says what came of a cancel, and that a claim is not undone", () => {
     expect(describeStartCancel({ cancelled: true, state: "cancelled", text: "cancelled." })).toEqual({ tone: "success", headline: "Cancel the waiting start: done", code: null, lines: ["cancelled."] });
     expect(describeStartCancel({ cancelled: false, state: "claimed", text: "already claimed." })).toEqual({ tone: "warning", headline: "Cancel the waiting start: not done", code: "claimed", lines: ["already claimed."] });
+  });
+
+  it("says before a start or a cancel that a done idle session may be stopped for room, and that a cancel does not undo that", () => {
+    expect(START_WORDS).toContain("it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled");
+    expect(START_WORDS).toContain("keeps its run, worktree and conversation");
+    expect(CANCEL_START_WORDS).toContain("a session bot-hq already stopped to make room for it stays stopped");
+  });
+
+  it("tells each stop made to make room as it ended, and a process seen apart from a stop not confirmed", () => {
+    const stop = (over: Partial<RoomStopView> = {}): RoomStopView => ({
+      op: 12,
+      task: 1,
+      number: 1,
+      run: 1,
+      state: "succeeded",
+      outcome: "stopped: session 2db186c2 was stopped to make room for task 2",
+      sending: true,
+      started_at: null,
+      finished_at: null,
+      ...over,
+    });
+    expect(roomStopWords(stop())).toEqual({
+      what: "Stop of task 1's idle session to make room (operation 12)",
+      state: { label: "stopped", tone: "success" },
+      detail: "stopped: session 2db186c2 was stopped to make room for task 2",
+    });
+    expect(roomStopWords(stop({ state: "running", outcome: null, sending: false })).state).toEqual({ label: "about to be stopped", tone: "neutral" });
+    expect(roomStopWords(stop({ state: "running", outcome: null })).state).toEqual({ label: "being stopped", tone: "neutral" });
+    const seen = roomStopWords(stop({ state: "unknown", outcome: "still_running: session 2db186c2 was told to stop to make room, and the list still shows it with a process (idle)" }));
+    expect(seen.state).toEqual({ label: "told to stop, still shown with a process: not known whether it stops", tone: "warning" });
+    const unconfirmed = roomStopWords(stop({ state: "unknown", outcome: "stop_unconfirmed: session 2db186c2 was told to stop to make room, and its stopped state could not be confirmed: the list no longer shows the session at all" }));
+    expect(unconfirmed.state).toEqual({ label: "told to stop, stopped state not confirmed: not known whether it stopped", tone: "warning" });
+    expect(unconfirmed.state.label).not.toContain("process");
+    expect(roomStopWords(stop({ state: "unknown", outcome: "outcome_unknown: whether session 2db186c2 was told to stop is not known" })).state).toEqual({ label: "stop sent: not known whether it reached the session", tone: "warning" });
+    // A later look that saw no process does not say this stop was what ended the session.
+    expect(roomStopWords(stop({ state: "succeeded", outcome: "no_process_later: the stop had answered; a later look showed the session with no process" })).state).toEqual({ label: "no process seen later, whether by this stop or otherwise", tone: "neutral" });
+    expect(roomStopWords(stop({ state: "failed", outcome: "not_attempted: its task changed. Nothing was stopped" })).state).toEqual({ label: "not stopped", tone: "neutral" });
+    expect(roomStopWords(stop({ state: "failed", outcome: "released: given up by the user" })).state).toEqual({ label: "given up by you", tone: "neutral" });
+    // Nothing but a stop that succeeded is said to have stopped.
+    for (const state of ["running", "unknown", "failed"]) {
+      expect(roomStopWords(stop({ state })).state.label).not.toBe("stopped");
+    }
+  });
+
+  it("tells, beside a start that waits, the newest stop made to make room for it", () => {
+    const unconfirmed: RoomStopView = { op: 12, task: 1, number: 1, run: 1, state: "unknown", outcome: "stop_unconfirmed: its stopped state could not be confirmed", sending: true, started_at: null, finished_at: null };
+    const notes = startRequestNotes(request({ room_stops: [{ ...unconfirmed, op: 11, state: "failed", outcome: "not_attempted: x" }, unconfirmed] }));
+    expect(notes[notes.length - 1]).toEqual({ tone: "warning", text: "Stop of task 1's idle session to make room (operation 12): told to stop, stopped state not confirmed: not known whether it stopped." });
+    expect(startRequestNotes(request()).some((note) => note.text.includes("to make room"))).toBe(false);
+    // A start that waits on a stop not known says so, and claims nothing of the project's sessions.
+    const waits = startRequestNotes(request({ waits_because: "stop_not_known", wait_text: "Task 1's session was told to stop to make room for this start (operation 12), and its stopped state could not be confirmed" }));
+    expect(waits[0].text).toContain(": a stop was sent to a session to make room for it, and whether that made room is not known yet. Nothing has been launched yet.");
+    expect(waits.map((note) => note.text).join(" ")).not.toMatch(/are running|Holding places/);
   });
 });

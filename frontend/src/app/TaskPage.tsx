@@ -55,6 +55,7 @@ import {
   messageNotes,
   startRequestNotes,
   startRequestWords,
+  roomStopWords,
   messageWords,
   statusWord,
   tick,
@@ -976,6 +977,19 @@ function StartRequests({ requests }: { requests: StartRequestView[] }) {
               {" · "}
               <RelativeTime iso={request.created_at} fallback="at a time that cannot be read" />
               {words.detail && <span className="block whitespace-pre-wrap text-muted">{words.detail}</span>}
+              {request.room_stops.length > 0 && (
+                <ul className="mt-1 space-y-1 border-l border-outline-variant pl-2" data-testid={`room-stops-${request.id}`}>
+                  {request.room_stops.map((stop) => {
+                    const said = roomStopWords(stop);
+                    return (
+                      <li key={stop.op}>
+                        <span className="text-on-surface">{said.what}</span> · {said.state.label}
+                        {said.detail && <span className="block whitespace-pre-wrap text-muted">{said.detail}</span>}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </li>
           );
         })}
