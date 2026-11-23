@@ -2744,19 +2744,23 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 4). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1, 2 or 3 is brought to 4
+  (schema 5). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1 to 4 is brought to 5
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
   `tasks.archived_at`, `archived_by`, the table `task_archive_events` and the
-  archive's triggers, below. Schema 4: durable start requests and their indexes); nothing is removed or rewritten, and no task
+  archive's triggers, below. Schema 4: durable start requests and their indexes.
+  Schema 5: `runs.unknown_because`, `last_alive_sight`, `last_alive_at`, below
+  under the watcher; a run whose stored `sight` was alive gets that word and
+  its `last_seen_at` as its last sighting alive, which is exactly what they
+  were); nothing is removed or rewritten, and no task
   is archived by the step.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1, 2 or 3 no longer opens a file that a build of schema 4
+  So a build of schema 1 to 4 no longer opens a file that a build of schema 5
   has opened, and nothing puts an older file back over a newer one. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
@@ -2907,7 +2911,16 @@ folder; its runs are in the Context Library's notes, not here.
   copy, so it is said only of the stopped row as recorded (full id, its short
   id, a background session, state `done` or `stopped`, no process id, status or wait), and
   only when no other entry of the list could contradict it. A row is a task's
-  by its session id alone: the list is everyone's.
+  by its session id alone: the list is everyone's. `unknown` comes with what
+  is missing, from the same judgment (`registry::sight_and_why`, `Unclear`):
+  `registry_unreadable` (the list could not be read), `row_unclear` (the
+  session's own row, read, with its own short id and nothing unreadable
+  beside it, shows neither a live process nor the stopped row: Claude Code
+  2.1.330 leaves a session whose idle worker it retired as `blocked` with no
+  process id and no status, which is one) or `row_in_doubt` (which entry,
+  or which short id, is the session's cannot be told: an entry of the
+  session's that cannot be read, any entry that cannot be read or names no
+  session, several rows, or a row whose short id is missing or not its own).
 - **The runner** (`runner.rs`) makes every start, wake, stop and removal: one
   operation on a task at a time, each written to `ops` before it runs (kinds
   `start`, `resume`, `deliver_now`, `stop`, `remove`, `release`, `attach`;
@@ -3290,7 +3303,43 @@ folder; its runs are in the Context Library's notes, not here.
   a task's terminal, or while a wake, a stop, a removal or a "deliver now" of
   the session is under way or unsettled. "Deliver now" (the user's) stops the
   session, waits a bounded time for "no process", and wakes it with the
-  message. A message that was never seen to arrive can be sent again (a new
+  message. A message for a session the list says nothing certain of is kept,
+  and why it waits names what is missing (the `Unclear` code and words); it
+  goes at the session's next turn end if the session is alive after all and
+  has one (a turn end's claim does not look at the list), or with a wake,
+  claimed once, once the list shows it stopped as recorded, each by the
+  rules above, hold, view and activation lock included. Deliver now, a stop
+  and a new terminal are refused on that evidence in the same words, and
+  wake or claim nothing (a refused Stop still puts its hold on first, as
+  every stop the user asks for does). **What is refused is not offered**: `runner::refused_on`
+  names, from a run's recorded `sight` and `unknown_because`, what the
+  runner refuses whoever asks (`gone` and `unknown`: Deliver now, Stop, a
+  new terminal; `unknown` other than `row_unclear`: a removal too); the
+  board passes it as `RunView.refused`, the planner leaves those buttons
+  out and says why, and the Driver is shown them as refused now and told
+  never to suggest them. One case is not foreseen, on purpose: a certain
+  sighting is recorded as it is beside what could put its short id in
+  doubt (a session seen alive beside any entry that cannot be read; one
+  seen with no process beside another session's entry that cannot be
+  read; either beside another session's row with the same short id), and
+  a remedy that goes by the short id is then refused only when asked
+  (`own_short`), in its own words; waking a session with no process goes
+  by its full id. **A task's terminal** follows the same evidence: a new terminal of
+  a session the list says nothing certain of is refused before anything of
+  an opening is written down (no `attach`, no view, no client), in words
+  that say what is missing and that it can be asked for again once the
+  list shows the session alive or stopped (an opening that wakes keeps to
+  the limits any wake keeps to); the task's page says the same where the
+  button would be, also in place of "Open it again" under an ended client. A terminal whose client still runs is shown again
+  whatever the list shows, so one that is open stays usable, and its
+  client is not started twice. Once the list shows the session again, the
+  terminal opens on the run's own session as before (a wake when it is
+  stopped, under every rule of an opening, and no wake of a message
+  beside it). **Not recovered by itself:** a session whose row stays `row_unclear`
+  (such as 2.1.330's retired worker, `blocked` with no process id and no
+  status) is not woken: nothing in the list or anywhere bot-hq reads proves
+  that its process is gone for good, and a short id in a log or a missing
+  process id is no such proof; its message waits, said as that. A message that was never seen to arrive can be sent again (a new
   message, in the old one's place in line) or dropped. Text is at most
   20,000 bytes; its mark in the session is `[follow-up fu-<12 hex> from …`.
 - **A message for a session at rest is delivered by waking it** (`rest.rs`,
@@ -3338,7 +3387,18 @@ folder; its runs are in the Context Library's notes, not here.
   while something is going on and every 15 s when all is quiet (`Pace`), at
   the list and at each session's record. It writes down what changed
   (`runs.sight`, what the session waits for, where it works, what it last
-  said, what it asks), accepts a message whose receipt it finds, and calls
+  said, what it asks). What a run shows as its session's state is the list
+  at the last look and never an older look's: a list that cannot be read,
+  or a row that does not say, makes `runs.sight` `unknown`, with what is
+  missing (`runs.unknown_because`, `<code>: <words>`). What was seen before
+  is kept apart as history and never stands in for now: `runs.last_seen_at`
+  is when the list last said something certain of the session, and
+  `runs.last_alive_sight`/`last_alive_at` when it last showed it alive, and
+  how. For the pace of the looks a session that is not known counts as
+  awake (a look every 3 s, as for any session that may run), except while
+  the list could not be read two looks running (then every 15 s, as
+  when all is quiet); and one look that cannot read the list shows every session as
+  not known until the next look that can. The watcher accepts a message whose receipt it finds, and calls
   one `uncertain` only late. Three things have to hold: the turn that could
   have carried it is over, as seen at a later look than the one that first
   found it gone; a minute has passed since (`Pace::doubt`); and the record,
@@ -3372,7 +3432,8 @@ folder; its runs are in the Context Library's notes, not here.
   let in by the area's owner and bound to `Actor::User` there, whatever the
   request says. What the screens read comes from the area's database alone,
   each view in one read (`board.rs`); what a session is doing is what the
-  watcher last wrote, with its time. `native:changed {project}` tells the
+  watcher last wrote, with its time (none for `unknown`: no look saw it;
+  the last sighting alive is shown apart, as history). `native:changed {project}` tells the
   screens to read again. Every answer is shown as it came: what was asked,
   its outcome in one word, and the answer's own words. View logic is pure in
   `frontend/src/lib/nativeTasks.ts`; a status ("In progress") and what the

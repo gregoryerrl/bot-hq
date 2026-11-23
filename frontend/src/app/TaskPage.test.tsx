@@ -72,6 +72,10 @@ function run(over: Partial<RunView> = {}): RunView {
     sight: "working",
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
+    unknown_because: null,
+    last_alive_sight: null,
+    last_alive_at: null,
+    refused: [],
     attached: false,
     last_line: "Reading the README.",
     asking: null,
@@ -257,6 +261,52 @@ describe("TaskPage — the task", () => {
     expect(screen.getByText("started")).toBeTruthy();
     expect(screen.getByText("None is noted.")).toBeTruthy();
     expect(asked("native_task_detail")).toEqual([{ task: 10 }]);
+    // Where Deliver now is not refused, the message box says what it does.
+    expect(screen.getByText(/otherwise the message waits, and Deliver now sends it\./)).toBeTruthy();
+  });
+
+  it("does not promise Deliver now in the message box of a task on hold or of a session open in a view", async () => {
+    for (const over of [{ hold: true }, { run: run({ attached: true }) }]) {
+      answers({ native_task_detail: page(task(over)) });
+      const { unmount } = renderPage();
+      const messages = within(await screen.findByRole("region", { name: "Messages" }));
+      expect(messages.queryByText(/Deliver now sends it/)).toBeNull();
+      expect(messages.getByText(/otherwise the message waits\.$/)).toBeTruthy();
+      unmount();
+    }
+  });
+
+  // The reproducer of 2026-11-23: a session last seen idle whose worker Claude Code retired, with a message waiting.
+  it("shows a session not known now with what is missing, keeps its last sighting alive as history, and offers nothing bot-hq refuses", async () => {
+    const why =
+      "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+    const live = run({
+      sight: "unknown",
+      unknown_because: why,
+      last_alive_sight: "idle",
+      last_alive_at: "2026-11-12T00:30:00Z",
+      refused: ["deliver_now", "stop", "open"],
+      waiting: 1,
+      waits_because: `${why}, so whether the session has a process cannot be told. The message is kept`,
+    });
+    answers({ native_task_detail: page(task({ run: live }), { runs: [{ run: live, messages: [message()], copies: [], requested: null }] }) });
+    renderPage();
+    const card = await screen.findByRole("region", { name: "The task's session" });
+    expect(within(card).getByText("Not known")).toBeTruthy();
+    expect(within(card).getByText(/What Claude Code's list shows of the session now is not known: .*its state is `blocked`/)).toBeTruthy();
+    expect(within(card).getByText(/Last seen alive \(idle\)/)).toBeTruthy();
+    expect(within(card).queryByText(/· seen /)).toBeNull();
+    // Nothing bot-hq refuses on this evidence is offered: no Deliver now, no Stop, no new terminal.
+    for (const refused of ["Deliver now", "Stop", "Open its terminal"]) expect(screen.queryByRole("button", { name: refused }), refused).toBeNull();
+    expect(within(card).getByRole("button", { name: "Remove its session…" })).toBeTruthy();
+    expect(screen.getByText(/^Its terminal cannot be opened now: .*its state is `blocked`/)).toBeTruthy();
+    // A message can still be written: it is kept, and the box says what becomes of it, without
+    // promising the Deliver now that is refused.
+    expect(screen.getByRole("textbox", { name: "A message for the session" })).toBeTruthy();
+    const messages = within(screen.getByRole("region", { name: "Messages" }));
+    expect(messages.getByText(/A message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped/)).toBeTruthy();
+    expect(messages.queryByText(/Deliver now sends it/)).toBeNull();
+    expect(messages.getByText(/otherwise the message waits\.$/)).toBeTruthy();
   });
 
   it("says what is wrong with the task's file in the file's place, and still shows the rest", async () => {
@@ -866,6 +916,88 @@ describe("TaskPage — messages", () => {
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Drop it" }));
     await waitFor(() => expect(asked("native_follow_up_cancel")).toEqual([{ tag: "m3" }]));
     expect(await screen.findByText("The message was dropped")).toBeTruthy();
+  });
+});
+
+describe("TaskPage — the session's terminal while what the list shows of it is not known", () => {
+  const RETIRED =
+    "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+  const UNREAD = "registry_unreadable: Claude Code's list of sessions could not be read";
+  const notKnown = (why: string, over: Partial<RunView> = {}) =>
+    run({ sight: "unknown", unknown_because: why, refused: why === UNREAD ? ["deliver_now", "stop", "open", "remove"] : ["deliver_now", "stop", "open"], ...over });
+
+  it("says what keeps a new terminal from opening, and when it can be, for a retired worker's row and for a list that cannot be read", async () => {
+    let now = task({ run: notKnown(RETIRED) });
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened() });
+    renderPage();
+    const terminal = await screen.findByRole("region", { name: "The session's terminal" });
+    expect(within(terminal).queryByRole("button", { name: /terminal/ })).toBeNull();
+    expect(within(terminal).getByText(/^Its terminal cannot be opened now: .*its state is `blocked`, not `done` or `stopped`\. /)).toBeTruthy();
+    expect(within(terminal).getByText(/It is offered again as soon as Claude Code's list shows the session alive or stopped .*; a terminal that is already open stays usable\.$/)).toBeTruthy();
+
+    now = task({ run: notKnown(UNREAD) });
+    await readAgain();
+    expect(await within(terminal).findByText(/^Its terminal cannot be opened now: Claude Code's list of sessions could not be read\. /)).toBeTruthy();
+    expect(within(terminal).queryByRole("button", { name: /terminal/ })).toBeNull();
+    expect(asked("native_task_view_open")).toEqual([]);
+  });
+
+  it("says why a terminal whose client has ended is not offered again while the session is not known", async () => {
+    let now = task({ run: run({ attached: false }) });
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened() });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByText(/This terminal's client has ended; what you see is its last screen/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open it again" })).toBeTruthy();
+    // The list stops vouching for the session: no new terminal is offered, and the reason stands where its button was.
+    now = task({ run: notKnown(RETIRED, { attached: false }) });
+    await readAgain();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Open it again" })).toBeNull());
+    const terminal = screen.getByRole("region", { name: "The session's terminal" });
+    expect(within(terminal).getByText(/^Its terminal cannot be opened now: .*its state is `blocked`/)).toBeTruthy();
+    expect(within(terminal).getByRole("button", { name: "Hide" })).toBeTruthy();
+  });
+
+  it("keeps a terminal that is open usable while the session is not known", async () => {
+    answers({ native_task_detail: page(task({ run: notKnown(RETIRED, { attached: true }) })), native_task_view_open: opened() });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Show its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(screen.queryByText(/^Open the terminal: /)).toBeNull();
+  });
+
+  // Hiding a button is no evidence that the terminal can be reached again: the button comes back
+  // on fresh, certain evidence, and the terminal opens.
+  it("offers the terminal again once the list shows the session stopped, and opens it", async () => {
+    let now = task({ run: notKnown(RETIRED, { last_alive_sight: "idle", last_alive_at: "2026-11-12T00:30:00Z" }) });
+    answers({ native_task_detail: () => page(now), native_task_view_open: opened({ wakes: true }) });
+    renderPage();
+    expect(await screen.findByText(/^Its terminal cannot be opened now: /)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open its terminal" })).toBeNull();
+
+    now = task({ run: run({ sight: "no_process", last_alive_sight: "idle", last_alive_at: "2026-11-12T00:30:00Z" }) });
+    await readAgain();
+    fireEvent.click(await screen.findByRole("button", { name: "Open its terminal" }));
+    expect(await screen.findByTestId("terminal-pane")).toBeTruthy();
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(await screen.findByText("Opening it woke the session.")).toBeTruthy();
+    expect(screen.queryByText(/^Its terminal cannot be opened now: /)).toBeNull();
+  });
+
+  it("answers a click carried from the project's list, for a session not known by then, with bot-hq's own reason", async () => {
+    const refused = report(
+      "nothing",
+      "row_unclear",
+      `${RETIRED.slice("row_unclear: ".length)}, so whether the session has a process cannot be told; its terminal is not opened on a guess. ` +
+        "It can be asked for again once the list shows the session alive or stopped (opening a stopped session wakes it, within the limits any wake keeps to)",
+    );
+    answers({ native_task_detail: page(task({ run: notKnown(RETIRED) })), native_task_view_open: { outcome: "refused", report: refused } });
+    renderPage({ terminal: true, run: 1 });
+    await waitFor(() => expect(asked("native_task_view_open")).toEqual([{ task: 10, run: 1 }]));
+    expect(await screen.findByText("Open the terminal: nothing was done")).toBeTruthy();
+    expect(screen.getByText(/its terminal is not opened on a guess\. It can be asked for again once the list shows the session alive or stopped/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("terminal-pane")).toBeNull());
   });
 });
 

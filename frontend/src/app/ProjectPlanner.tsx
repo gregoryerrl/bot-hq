@@ -34,9 +34,11 @@ import {
   describeStartCancel,
   describeStarted,
   LIMIT_BOUNDS,
+  lastSeenAlive,
   limitOf,
   messageNotes,
   projectCounts,
+  sightNotes,
   shelfOf,
   START_WORDS,
   startRequestNotes,
@@ -443,6 +445,10 @@ function TaskRow({
   const asked = askingWords(run?.asking ?? null);
   const unsettled = unsettledNotes(task);
   const actions = actionsFor(task).filter((a): a is RowAction => a !== "remove");
+  // When the list last said something certain of the session is the time of what it shows now,
+  // unless that is not known; when it was last seen alive is history, said as that.
+  const seenAt = run && run.sight !== "unknown" ? run.last_seen_at : null;
+  const alive = run ? lastSeenAlive(run) : null;
   return (
     <li className="rounded border border-outline-variant bg-surface px-3 py-2" data-testid={`task-${task.number}`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -473,12 +479,17 @@ function TaskRow({
       {task.trust_failure && actions.includes("start") && <CheckoutTrust key={task.trust_failure} project={project} task={task.id} failure={task.trust_failure} busy={busy} retry={()=>onAct("start")} />}
       {task.problem && <p className="mt-1 break-words font-code-sm text-code-sm text-error">{task.problem}</p>}
 
-      {run && (run.last_line || run.last_seen_at) && (
+      {run && (run.last_line || seenAt || alive) && (
         <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">
           {run.last_line && <span className="line-clamp-2 break-words text-on-surface">{run.last_line}</span>}
-          {run.last_seen_at && (
+          {seenAt && (
             <span className="text-muted">
-              seen <RelativeTime iso={run.last_seen_at} fallback="at a time that cannot be read" />
+              seen <RelativeTime iso={seenAt} fallback="at a time that cannot be read" />
+            </span>
+          )}
+          {alive && (
+            <span className="text-muted">
+              {seenAt ? " · " : ""}last seen alive ({alive.word}) <RelativeTime iso={alive.at} fallback="at a time that cannot be read" />
             </span>
           )}
         </p>
@@ -491,7 +502,7 @@ function TaskRow({
         </p>
       ))}
 
-      <NoteLines notes={[...startRequestNotes(task.start_request), ...messageNotes(task), ...unsettled.notes]} className="mt-1" />
+      <NoteLines notes={[...(run ? sightNotes(run) : []), ...startRequestNotes(task.start_request), ...messageNotes(task), ...unsettled.notes]} className="mt-1" />
 
       {(actions.length > 0 || task.status === "idea" || canArchive(task)) && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -756,9 +767,12 @@ function MessageDialog({ task, action, onClose }: { task: TaskView; action: Acti
         />
         <p className="font-code-sm text-code-sm text-muted">
           It is saved first. A session that is asleep is woken with it; one that is working gets it when its turn ends. One that is
-          idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the message waits, and
-          Deliver now sends it.
+          idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the
+          {/* Deliver now is promised only where it could go: not refused on what the list showed, no hold, no open view. */}
+          {task.run?.refused.includes("deliver_now") || task.hold || task.run?.attached ? " message waits." : " message waits, and Deliver now sends it."}
         </p>
+        {/* What the session is seen doing now decides more than the words above: said here too. */}
+        {task.run && <NoteLines notes={sightNotes(task.run)} />}
       </div>
     </Dialog>
   );

@@ -20,6 +20,7 @@ use sqlx::{Row, SqliteConnection};
 use crate::native::archive::{self, ArchiveEventView};
 use crate::native::db::NativeDb;
 use crate::native::deferred::{self, StartRequestView};
+use crate::native::runner::refused_on;
 
 /// The most operations of one task that are passed on with it: the newest.
 /// Every one that is not settled is on the task itself, whatever its age.
@@ -100,10 +101,30 @@ pub struct RunView {
     pub session: Option<String>,
     pub short: Option<String>,
     /// `working`, `idle`, `waiting`, `no_process`, `gone` or `unknown`: what
-    /// Claude Code's list showed of the session when it was last read.
+    /// Claude Code's list showed of the session when it was last read. It
+    /// is never an earlier look's: a look that could not tell writes
+    /// `unknown`, with why (`unknown_because`).
     pub sight: String,
     pub waiting_for: Option<String>,
+    /// When the list last said something certain of the session (alive,
+    /// no process, or gone): the time of `sight`, unless that is `unknown`.
     pub last_seen_at: Option<String>,
+    /// Why what the list shows of the session is not known, as
+    /// `<code>: <words>` (`registry_unreadable`, `row_unclear` or
+    /// `row_in_doubt`): only while `sight` is `unknown`. `null` then for a
+    /// run no look of this build has written one for.
+    pub unknown_because: Option<String>,
+    /// The last time the list showed the session alive, and how
+    /// (`working`, `idle` or `waiting`): history, kept apart from `sight`,
+    /// and never a sign that the session runs now. `null`: never seen alive
+    /// by a look of this build.
+    pub last_alive_sight: Option<String>,
+    pub last_alive_at: Option<String>,
+    /// What the runner refuses, whoever asks, on the evidence `sight`
+    /// records: `deliver_now`, `stop`, `open` (its terminal), `remove`
+    /// ([`crate::native::runner::refused_on`]). The planner and the Driver
+    /// leave these out.
+    pub refused: Vec<String>,
     /// Whether the session is open in a task view.
     pub attached: bool,
     /// The end of what the session last said.
@@ -263,7 +284,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
    FROM tasks t";
 
-const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
+const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
@@ -337,14 +358,22 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
     let waiting: i64 = row.try_get("waiting")?;
     let ended_at: Option<String> = row.try_get("ended_at")?;
     let waits_because: Option<String> = row.try_get("waits_because")?;
+    let sight: String = row.try_get("sight")?;
+    let unknown_because: Option<String> = row.try_get("unknown_because")?;
+    let refused = refused_on(&sight, unknown_because.as_deref().filter(|_| sight == "unknown")).into_iter().map(String::from).collect();
     Ok(RunView {
         id: row.try_get("id")?,
         name: row.try_get("name_tag")?,
         session: row.try_get("claude_session_id")?,
         short: row.try_get("short_id")?,
-        sight: row.try_get("sight")?,
         waiting_for: row.try_get("waiting_for")?,
         last_seen_at: row.try_get("last_seen_at")?,
+        // A reason is passed on only with the word it is the reason for.
+        unknown_because: unknown_because.filter(|_| sight == "unknown"),
+        last_alive_sight: row.try_get("last_alive_sight")?,
+        last_alive_at: row.try_get("last_alive_at")?,
+        refused,
+        sight,
         attached: row.try_get("attached")?,
         last_line: row.try_get("last_line")?,
         asking: row.try_get("asking")?,
@@ -523,8 +552,8 @@ mod tests {
             "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (4, 'other', 1, 'tasks/001-x.md', 'X', 'agreed', 'then', 'then')",
             // Task 1: an earlier run that is over, and the one that goes on.
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, started_at, ended_at) VALUES (1, 1, 'bhq-pilot-t1-r1-aaaa', 'session-1', 'sess1', 'gone', 't0', 't1')",
-            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit, turn_ends, told_turn_ends, told_unsure)
-             VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123', 5, 2, 3)",
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit, turn_ends, told_turn_ends, told_unsure, last_alive_sight, last_alive_at)
+             VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123', 5, 2, 3, 'waiting', 't3')",
             // Task 3: its run is over, with a message that never left, and a reason that is stale.
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1')",
             // Run 1: one arrived, one never seen to arrive.
@@ -621,6 +650,10 @@ mod tests {
                 sight: "waiting".into(),
                 waiting_for: Some("permission".into()),
                 last_seen_at: Some("t3".into()),
+                unknown_because: None,
+                last_alive_sight: Some("waiting".into()),
+                last_alive_at: Some("t3".into()),
+                refused: vec![],
                 attached: true,
                 last_line: Some("May I?".into()),
                 asking: Some("{\"at\":\"t3\"}".into()),
@@ -657,6 +690,34 @@ mod tests {
         sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE run_id = 2 AND state = 'queued'").execute(db.pool()).await.unwrap();
         let run = board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap();
         assert_eq!((run.waiting, run.waits_because), (0, None));
+    }
+
+    /// What the list shows of a run's session now, and when it was last seen
+    /// alive, are read apart: a run whose session is not known now says why,
+    /// keeps its last sighting alive as history, and carries what the runner
+    /// refuses on that evidence. Why it is not known is passed on only
+    /// while it is not known.
+    #[tokio::test]
+    async fn what_is_seen_now_is_read_apart_from_when_the_session_was_last_seen_alive() {
+        let db = world().await;
+        let run_of = |db: NativeDb| async move { board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap() };
+        let why = "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+        sqlx::query("UPDATE runs SET sight = 'unknown', unknown_because = ?, waiting_for = NULL, last_alive_sight = 'idle', last_alive_at = 't2a' WHERE id = 2").bind(why).execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.sight.as_str(), run.unknown_because.as_deref()), ("unknown", Some(why)));
+        assert_eq!((run.last_alive_sight.as_deref(), run.last_alive_at.as_deref(), run.last_seen_at.as_deref()), (Some("idle"), Some("t2a"), Some("t3")));
+        assert_eq!(run.refused, ["deliver_now", "stop", "open"]);
+
+        // The list could not be read: nothing is offered that reaches the session.
+        sqlx::query("UPDATE runs SET unknown_because = 'registry_unreadable: Claude Code''s list of sessions could not be read' WHERE id = 2").execute(db.pool()).await.unwrap();
+        assert_eq!(run_of(db.clone()).await.refused, ["deliver_now", "stop", "open", "remove"]);
+        // Gone: a removal ends the run, and nothing else reaches it.
+        sqlx::query("UPDATE runs SET sight = 'gone', unknown_because = NULL WHERE id = 2").execute(db.pool()).await.unwrap();
+        assert_eq!(run_of(db.clone()).await.refused, ["deliver_now", "stop", "open"]);
+        // Seen alive now: nothing is left out, and a reason of an earlier look is not passed on.
+        sqlx::query("UPDATE runs SET sight = 'idle', unknown_because = 'row_unclear: of an earlier look' WHERE id = 2").execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.refused.len(), run.unknown_because), (0, None));
     }
 
     /// One task, whole: every run, the newest first, each with its messages

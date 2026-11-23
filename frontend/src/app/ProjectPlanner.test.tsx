@@ -36,6 +36,10 @@ function run(over: Partial<RunView> = {}): RunView {
     sight: "working",
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
+    unknown_because: null,
+    last_alive_sight: null,
+    last_alive_at: null,
+    refused: [],
     attached: false,
     last_line: "Reading the README.",
     asking: null,
@@ -231,6 +235,110 @@ describe("ProjectPlanner", () => {
     // On hold and asleep: no "deliver now" (nothing is sent to it), no stop (nothing runs).
     expect(await buttons(4)).toEqual(["Terminal", "Message…", "Take the hold off"]);
     expect(within(screen.getByTestId("task-4")).getByText("on hold")).toBeTruthy();
+  });
+
+  // The reproducer of 2026-11-23: a session last seen idle whose worker Claude Code retired.
+  it("shows a session not known now with what is missing, its last sighting alive as history, and no remedy bot-hq refuses", async () => {
+    const why =
+      "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({
+          id: 3,
+          number: 3,
+          status: "running",
+          run: run({
+            sight: "unknown",
+            unknown_because: why,
+            last_alive_sight: "idle",
+            last_alive_at: "2026-11-12T00:30:00Z",
+            refused: ["deliver_now", "stop", "open"],
+            waiting: 1,
+            waits_because: `${why}, so whether the session has a process cannot be told. The message is kept`,
+          }),
+        }),
+      ]),
+    });
+    renderPlanner();
+    const row = await screen.findByTestId("task-3");
+    expect(within(row).getByText("Not known")).toBeTruthy();
+    // No terminal, no Deliver now, no stop: bot-hq refuses each on this evidence. A message is still taken.
+    expect(within(row).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Message…", "Hold"]);
+    expect(within(row).getByText(/its state is `blocked`, not `done` or `stopped`\. A message is kept: it goes at the session's next turn end, if the session is alive and has one/)).toBeTruthy();
+    // When it was last seen idle is history, and the time of an earlier look is not shown as "seen".
+    expect(within(row).getByText(/last seen alive \(idle\)/)).toBeTruthy();
+    expect(within(row).queryByText(/^seen /)).toBeNull();
+  });
+
+  it("offers no terminal while the list cannot be read and says why, then offers it again on fresh evidence and carries the click to the task's page", async () => {
+    const unread = "registry_unreadable: Claude Code's list of sessions could not be read";
+    let tasks = [task({ id: 3, number: 3, status: "running", run: run({ sight: "unknown", unknown_because: unread, refused: ["deliver_now", "stop", "open", "remove"] }) })];
+    answers({ native_health: ready, native_tasks: () => board(tasks) });
+    const { again } = renderPlanner();
+    const row = await screen.findByTestId("task-3");
+    expect(within(row).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Message…", "Hold"]);
+    expect(within(row).getByText(/not known: Claude Code's list of sessions could not be read\. A message is kept/)).toBeTruthy();
+    expect(within(row).getByText(/Each comes back, where it applies, once the list shows the session alive or stopped/)).toBeTruthy();
+
+    // Fresh and certain: the session has no process. The terminal is offered again, and the click goes to the task's page.
+    tasks = [task({ id: 3, number: 3, status: "running", run: run({ sight: "no_process" }) })];
+    await again();
+    fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+    expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true,"run":1}');
+  });
+
+  it("promises Deliver now in the message dialog only where it could go", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({ id: 3, number: 3, status: "running", run: run() }),
+        task({ id: 4, number: 4, status: "running", hold: true, run: run({ id: 4 }) }),
+      ]),
+    });
+    renderPlanner();
+    const dialogOf = async (n: number) => {
+      fireEvent.click(within(await screen.findByTestId(`task-${n}`)).getByRole("button", { name: "Message…" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const free = await dialogOf(3);
+    expect(free.getByText(/otherwise the message waits, and Deliver now sends it\./)).toBeTruthy();
+    fireEvent.click(free.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // On hold: nothing is sent to it, so nothing is promised.
+    const held = await dialogOf(4);
+    expect(held.queryByText(/Deliver now sends it/)).toBeNull();
+    expect(held.getByText(/otherwise the message waits\.$/)).toBeTruthy();
+  });
+
+  it("does not promise Deliver now in the message dialog of a session open in a view", async () => {
+    answers({ native_health: ready, native_tasks: board([task({ id: 5, number: 5, status: "running", run: run({ id: 5, attached: true }) })]) });
+    renderPlanner();
+    fireEvent.click(within(await screen.findByTestId("task-5")).getByRole("button", { name: "Message…" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.queryByText(/Deliver now sends it/)).toBeNull();
+    expect(dialog.getByText(/otherwise the message waits\.$/)).toBeTruthy();
+  });
+
+  it("explains, in the message's own dialog, why a message for a session not known now is kept", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({
+          id: 3,
+          number: 3,
+          status: "running",
+          run: run({ sight: "unknown", unknown_because: "registry_unreadable: Claude Code's list of sessions could not be read", refused: ["deliver_now", "stop", "open", "remove"] }),
+        }),
+      ]),
+    });
+    renderPlanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Message…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/What Claude Code's list shows of the session now is not known: Claude Code's list of sessions could not be read\. A message is kept/)).toBeTruthy();
+    // Deliver now is refused on this evidence: the dialog does not promise it.
+    expect(within(dialog).queryByText(/Deliver now sends it/)).toBeNull();
+    expect(within(dialog).getByText(/otherwise the message waits\.$/)).toBeTruthy();
   });
 
   it("asks before it delivers now, and does nothing when the answer is no", async () => {

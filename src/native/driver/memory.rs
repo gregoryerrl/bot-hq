@@ -433,6 +433,10 @@ fn tasks_entry(from: &Gathered) -> String {
                 let mut seen = Map::new();
                 seen.insert("run".into(), json!(run.id));
                 seen.insert("sight".into(), json!(kept(&run.sight, 40)));
+                // Why it is not known, by its word: task_read says it whole.
+                if let Some(code) = run.unknown_because.as_deref().filter(|_| run.sight == "unknown").and_then(|why| why.split(':').next()) {
+                    seen.insert("unknown_because".into(), json!(kept(code, 40)));
+                }
                 if run.asking.is_some() {
                     seen.insert("asks".into(), json!(true));
                 }
@@ -706,6 +710,20 @@ fn blocked_by(task: &TaskView, visible: bool) -> Vec<String> {
             said.push(format!("its session (run {}) asks something of the user", run.id));
         } else if run.sight == "waiting" {
             said.push(format!("its session (run {}) waits", run.id));
+        }
+        // A message that waits for a session no look can reach: what is missing, and what is
+        // refused meanwhile (`runner::refused_on`), so that none of it is suggested.
+        if run.waiting > 0 && run.sight == "unknown" {
+            let why = run.unknown_because.as_deref().map_or("no look has said why yet", |why| why.split_once(": ").map_or(why, |(_, words)| words));
+            said.push(format!(
+                "{} message(s) wait for its session (run {}), and what Claude Code's list shows of it is not known ({}): bot-hq does not wake or stop it by itself on this evidence, and refuses {} until the list shows the session alive or stopped",
+                run.waiting,
+                run.id,
+                kept(why, WHY_BYTES),
+                crate::native::runner::refused_words(&run.refused)
+            ));
+        } else if run.waiting > 0 && run.sight == "gone" {
+            said.push(format!("{} message(s) wait for its session (run {}), which Claude Code no longer lists: nothing reaches it", run.waiting, run.id));
         }
     }
     said
@@ -1113,6 +1131,10 @@ mod tests {
             sight: sight.to_string(),
             waiting_for: None,
             last_seen_at: Some("2026-11-12T10:00:00.000Z".into()),
+            unknown_because: None,
+            last_alive_sight: None,
+            last_alive_at: None,
+            refused: crate::native::runner::refused_on(sight, None).into_iter().map(String::from).collect(),
             attached: false,
             last_line: Some("what the session said".into()),
             asking: asking.then(|| "{}".to_string()),
@@ -1854,6 +1876,41 @@ mod tests {
         let blockers = &value["blockers"];
         assert!(blockers["tasks"][0].get("title").is_none() && blockers["tasks"][0]["hidden"] == true, "{blockers}");
         assert!(blockers["titles"].as_str().is_some_and(|titles| titles.starts_with("withheld: ") && titles.contains("the index could not be read")), "{blockers}");
+    }
+
+    /// A message that waits for a session the list does not say anything
+    /// certain of, or no longer lists, is in the task's way: the startup
+    /// record says so, with what is missing and with what bot-hq refuses
+    /// meanwhile. The tasks' digest shows the session as seen now, with why
+    /// it is not known, never an earlier look's word.
+    #[test]
+    fn a_message_for_a_session_not_known_or_gone_is_a_blocker_and_the_digest_says_why() {
+        let why = "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+        let mut unclear = task(1, "running", "Its worker was retired");
+        let mut run_of_it = run(9, "unknown", false);
+        (run_of_it.unknown_because, run_of_it.waiting) = (Some(why.into()), 1);
+        run_of_it.refused = ["deliver_now", "stop", "open"].map(String::from).to_vec();
+        unclear.run = Some(run_of_it);
+        let mut gone = task(2, "running", "No longer listed");
+        let mut run_of_it = run(10, "gone", false);
+        run_of_it.waiting = 2;
+        gone.run = Some(run_of_it);
+        // Not known, with nothing waiting: nothing is in its way yet.
+        let mut quiet = task(3, "running", "Nothing waits");
+        quiet.run = Some(run(11, "unknown", false));
+        let from = Opening { board: Ok(Some(board(vec![unclear.clone(), gone, quiet]))), ..opening(Handoff::Missing) };
+        let (_, value) = startup_of(&from);
+        let blockers = &value["blockers"];
+        let listed: Vec<i64> = blockers["tasks"].as_array().unwrap().iter().map(|row| row["task"].as_i64().unwrap()).collect();
+        assert_eq!(listed, [1, 2], "{blockers}");
+        let words = |task: usize| blockers["tasks"][task]["blocked"].to_string();
+        assert!(words(0).contains("1 message(s) wait for its session (run 9), and what Claude Code's list shows of it is not known") && words(0).contains("its state is `blocked`"), "{}", words(0));
+        assert!(words(0).contains("bot-hq does not wake or stop it by itself on this evidence, and refuses Deliver now, Stop and a new terminal until the list shows the session alive or stopped"), "{}", words(0));
+        assert!(words(1).contains("2 message(s) wait for its session (run 10), which Claude Code no longer lists"), "{}", words(1));
+
+        let digest = Digest::of(&Gathered { board: Ok(Some(board(vec![unclear]))), ..gathered() });
+        let session = &read(by_key(&digest, "bot_hq_tasks"))["tasks"][0]["session"];
+        assert_eq!((session["sight"].as_str(), session["unknown_because"].as_str()), (Some("unknown"), Some("row_unclear")), "{session}");
     }
 
     /// When the board cannot be read, or the project is not enabled, or

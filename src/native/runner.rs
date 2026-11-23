@@ -163,7 +163,7 @@ use crate::native::deferred;
 use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
-use crate::native::registry::{self, Registry, Sight};
+use crate::native::registry::{self, Registry, Sight, Unclear};
 use crate::native::rest::{self, Standing, Word};
 
 /// Who asked for an operation.
@@ -704,6 +704,67 @@ fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, &
         return Err("more than one session is listed under its run's name");
     }
     Ok(short)
+}
+
+/// The remedies the runner refuses, whoever asks, on the evidence a run's
+/// sight records: `runs.sight`, and for `unknown` its reason
+/// (`runs.unknown_because`, `<code>: <words>`). The planner and the Driver
+/// leave these out, so that nothing is offered that would be refused on the
+/// same evidence. They are named as the planner names them: `deliver_now`,
+/// `stop`, `open` (the session's terminal) and `remove`.
+///
+/// - Alive (`working`, `idle`, `waiting`) or `no_process`: none. What holds
+///   a wake back besides (a hold, a view, the project's limit) is asked when
+///   the remedy is, and said then.
+/// - `gone`: Deliver now, Stop and the terminal: there is no session to
+///   reach. A removal is made, and ends the run (`already_gone`).
+/// - `unknown`: Deliver now, Stop and the terminal, whatever the reason:
+///   nothing is set going, stopped or attached on a guess. A removal too,
+///   unless the reason is the session's own row (`row_unclear`): which row
+///   is the session's is then beyond doubt, and the removal goes by it.
+/// - `unknown` with no reason written (no look of this build has been
+///   made), and a word this build does not know: all four.
+///
+/// One case is not foreseen here, on purpose: a certain sighting is recorded
+/// as it is beside what could put its short id in doubt. A session seen
+/// alive is reported beside any entry of the list that cannot be read; one
+/// seen with no process, beside another session's entry that cannot be read
+/// (an entry that names no session makes it `row_in_doubt`); and either,
+/// beside another session's row with the same short id
+/// ([`registry::sight`]). A remedy that goes by the short id (Stop and
+/// Deliver now of an alive session, a new terminal, a removal) is then
+/// refused when it is asked for ([`own_short`]), and said then; waking a
+/// session with no process goes by its full id and is not.
+pub fn refused_on(sight: &str, unknown_because: Option<&str>) -> Vec<&'static str> {
+    const ALL: [&str; 4] = ["deliver_now", "stop", "open", "remove"];
+    let code = unknown_because.and_then(|why| why.split(':').next());
+    match sight {
+        "working" | "idle" | "waiting" | "no_process" => Vec::new(),
+        "gone" => ALL[..3].to_vec(),
+        "unknown" if code == Some("row_unclear") => ALL[..3].to_vec(),
+        _ => ALL.to_vec(),
+    }
+}
+
+/// What [`refused_on`] names, in words: "Deliver now, Stop and a new
+/// terminal". A terminal whose client still runs is shown again whatever
+/// the list shows, so only a new one is refused.
+pub(crate) fn refused_words<S: AsRef<str>>(refused: &[S]) -> String {
+    let words: Vec<&str> = refused
+        .iter()
+        .map(|remedy| match remedy.as_ref() {
+            "deliver_now" => "Deliver now",
+            "stop" => "Stop",
+            "open" => "a new terminal",
+            "remove" => "a removal",
+            other => other,
+        })
+        .collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 pub struct Runner {
@@ -2539,7 +2600,7 @@ impl Runner {
             // shows is said for the run's generation as it stood then.
             let began = self.follow_ups.rests().generation(run.id);
             let listed = self.listed().await;
-            let sight = registry::sight(listed.as_ref(), &session);
+            let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
             self.saw(run.id, began, &sight);
             if sight.is_alive() {
                 self.caught_up(&run).await?;
@@ -2578,7 +2639,7 @@ impl Runner {
                     Sight::Idle if resting => None,
                     Sight::Working | Sight::Idle | Sight::Waiting(_) => Some(Report::nothing("waits_for_the_turn_end", Self::waits_alive(&sight, stands.word))),
                     Sight::Gone => Some(Report::nothing("session_gone", "Claude Code no longer lists the session")),
-                    Sight::Unknown => Some(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told")),
+                    Sight::Unknown => Some(Self::kept_unclear(unclear.as_ref())),
                 }
             };
             if let Some(waits) = waits {
@@ -2630,6 +2691,31 @@ impl Runner {
         let state = if report.state == State::Nothing { State::Failed } else { report.state };
         let text = format!("the session was seen idle, its last turn end had named nothing still to come, and it was stopped to be woken with its message; then: {}", report.text);
         self.finish(op, Some(run.id), state, report.code, text).await
+    }
+
+    /// What is missing, and what it means: whether the session has a process
+    /// cannot be told. `None` is read as a list that could not be read: the
+    /// list's judgment gives a reason with every `Unknown`.
+    fn cannot_tell(unclear: Option<&Unclear>) -> (&'static str, String) {
+        let why = unclear.cloned().unwrap_or(Unclear::Unread);
+        (why.code(), format!("{}, so whether the session has a process cannot be told", why.words()))
+    }
+
+    /// Why a message for a session the list says nothing certain of waits:
+    /// what is missing, that it is kept, what lets it go, that bot-hq does
+    /// not wake or stop the session by itself on this evidence, and what is
+    /// refused meanwhile ([`refused_on`]).
+    fn kept_unclear(unclear: Option<&Unclear>) -> Report {
+        let why = unclear.cloned().unwrap_or(Unclear::Unread);
+        let (code, missing) = Self::cannot_tell(Some(&why));
+        let refused = refused_words(&refused_on("unknown", Some(&why.stored())));
+        // A turn end's claim does not look at the list: a session that is alive after all takes the
+        // message at its next turn end, whatever its row says.
+        let text = format!(
+            "{missing}. The message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped. \
+             bot-hq does not wake or stop the session by itself on this evidence, and refuses {refused}"
+        );
+        Report::nothing(code, text)
     }
 
     /// Why a message for a session that is alive waits, in words.
@@ -3080,7 +3166,8 @@ impl Runner {
             return self.finish(op, Some(run.id), State::Failed, "wake_unsettled", text).await;
         }
         let listed = self.listed().await;
-        match registry::sight(listed.as_ref(), &session) {
+        let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
+        match sight {
             Sight::NoProcess => {}
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 self.caught_up(&run).await?;
@@ -3094,7 +3181,14 @@ impl Runner {
                 }
             }
             Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
-            Sight::Unknown => return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", "what Claude Code's list shows of the session cannot be told").await,
+            Sight::Unknown => {
+                let (code, why) = Self::cannot_tell(unclear.as_ref());
+                // As for the message the pump keeps (`kept_unclear`): a turn end's claim does not look at the list.
+                let text = format!(
+                    "{why}. Nothing was stopped. The message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped"
+                );
+                return self.finish(op, Some(run.id), State::Failed, code, text).await;
+            }
         }
         let woke = self.pump_one(task_id, Some(op)).await?;
         self.finish(op, Some(run.id), if woke.state == State::Nothing { State::Failed } else { woke.state }, woke.code, woke.text).await
@@ -3184,17 +3278,22 @@ impl Runner {
 
     /// What a stop finds of the run's session in the list as it is read.
     fn to_stop(listed: Option<&Registry>, run: &Run, session: &str) -> ToStop {
-        match registry::sight(listed, session) {
+        let (sight, unclear) = registry::sight_and_why(listed, session);
+        match sight {
             Sight::NoProcess => ToStop::NoProcess,
             Sight::Working | Sight::Idle | Sight::Waiting(_) => match own_short(listed, run) {
                 Ok(short) => ToStop::Runs(short),
                 Err((code, why)) => ToStop::Cannot(code, why.to_string()),
             },
             Sight::Gone => ToStop::Cannot("session_gone", "Claude Code no longer lists the session".to_string()),
-            Sight::Unknown => {
-                let (code, why) = own_short(listed, run).err().unwrap_or(("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
-                ToStop::Cannot(code, why.to_string())
-            }
+            // Whose the short id is comes first; then what the list does not say.
+            Sight::Unknown => match own_short(listed, run) {
+                Err((code, why)) => ToStop::Cannot(code, why.to_string()),
+                Ok(_) => {
+                    let (code, why) = Self::cannot_tell(unclear.as_ref());
+                    ToStop::Cannot(code, format!("{why}, and it is not stopped on a guess"))
+                }
+            },
         }
     }
 
@@ -3504,14 +3603,25 @@ impl Runner {
         // on.
         let _activating = self.one_activation_in(&task.project).await;
         let listed = self.listed().await;
-        let wakes = match registry::sight(listed.as_ref(), &session) {
+        let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
+        let wakes = match sight {
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 self.caught_up(&run).await?;
                 false
             }
             Sight::NoProcess => true,
             Sight::Gone => return refused("session_gone", "Claude Code no longer lists the session".into()),
-            Sight::Unknown => return refused("registry_unreadable", "what Claude Code's list shows of the session cannot be told".into()),
+            Sight::Unknown => {
+                // Refused before anything of an opening is written down, and with when it can be.
+                let (code, why) = Self::cannot_tell(unclear.as_ref());
+                return refused(
+                    code,
+                    format!(
+                        "{why}; its terminal is not opened on a guess. It can be asked for again once the list shows the session alive or stopped \
+                         (opening a stopped session wakes it, within the limits any wake keeps to)"
+                    ),
+                );
+            }
         };
         let short = match own_short(listed.as_ref(), &run) {
             Ok(short) => short,
@@ -5334,13 +5444,13 @@ mod tests {
         w.fake.unreadable.store(true, Ordering::SeqCst);
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
         w.fake.unreadable.store(false, Ordering::SeqCst);
-        // The stopped row beside an entry that could be about any session.
+        // The stopped row beside an entry that could be about any session: which is its own is in doubt.
         w.fake.rows.lock().unwrap().push(json!({}));
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "row_in_doubt"));
         w.fake.rows.lock().unwrap().retain(|row| row.get("sessionId").is_some());
-        // A row without a process that is not the stopped row as recorded (an interactive session's).
+        // A row without a process that is not the stopped row as recorded (an interactive session's): unclear.
         w.fake.rows.lock().unwrap()[0]["kind"] = json!("interactive");
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "registry_unreadable"));
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "row_unclear"));
         assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]), "something was woken or claimed");
 
         // On hold, or open in a task view: not even looked up.
@@ -5358,6 +5468,229 @@ mod tests {
         assert!(w.queue.cancel(&tag).await.unwrap());
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "nothing_waiting"));
         assert_eq!(w.fake.calls(), [] as [String; 0]);
+    }
+
+    impl World {
+        /// The task's session is listed as Claude Code 2.1.330 lists one whose worker sat idle at its
+        /// prompt and was retired: its own row, `blocked`, with no process id and no status.
+        fn show_retired(&self, session: &str) {
+            let mut rows = self.fake.rows.lock().unwrap();
+            let name = rows.iter().find(|row| row["sessionId"] == session).and_then(|row| row["name"].as_str().map(str::to_string));
+            rows.retain(|row| row["sessionId"] != session);
+            let cwd = self.checkout().join(".claude/worktrees/a-task");
+            let mut row = json!({"id": short(session), "sessionId": session, "kind": "background", "cwd": cwd.display().to_string(), "state": "blocked", "startedAt": 1});
+            if let Some(name) = name {
+                row["name"] = json!(name);
+            }
+            rows.push(row);
+        }
+    }
+
+    /// The unknown-only branch, in the runner. A message for a session whose
+    /// row says neither "alive" nor "stopped" is kept, and why it waits
+    /// names what is missing; Deliver now, Stop and opening its terminal are
+    /// refused on that same evidence, in the same words, and nothing is
+    /// stopped, claimed or opened. A list that cannot be read is said as
+    /// that, and nothing more.
+    #[tokio::test]
+    async fn a_message_for_a_session_whose_row_does_not_say_is_kept_with_what_is_missing() {
+        let w = started().await;
+        w.show_retired(SESSIONS[0]);
+        let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "row_unclear"), "{report:?}");
+        assert_eq!(
+            report.text,
+            "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`, \
+             so whether the session has a process cannot be told. The message is kept: it goes at the session's next turn end, if the session is alive and has one, \
+             or with a wake once the list shows it stopped. bot-hq does not wake or stop the session by itself on this evidence, and refuses Deliver now, Stop and a new terminal"
+        );
+        assert_eq!(w.one::<String>("SELECT waits_because FROM runs WHERE id = 1").await, format!("row_unclear: {}", report.text));
+
+        let delivered = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Failed, "row_unclear"), "{delivered:?}");
+        assert!(delivered.text.starts_with("Claude Code's list shows this session's row with no process id"), "{}", delivered.text);
+        assert!(
+            delivered.text.ends_with(
+                "Nothing was stopped. The message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped"
+            ),
+            "{}",
+            delivered.text
+        );
+        let ops_before = w.ops().await;
+        let opened = refusal(w.open(w.task).await);
+        assert_eq!(word(&opened), (State::Nothing, "row_unclear"), "{opened:?}");
+        assert!(
+            opened.text.ends_with(
+                "so whether the session has a process cannot be told; its terminal is not opened on a guess. It can be asked for again once the list shows the session alive or stopped \
+                 (opening a stopped session wakes it, within the limits any wake keeps to)"
+            ),
+            "{}",
+            opened.text
+        );
+        // Refused before anything of an opening was written down: no attach, no view.
+        assert_eq!((w.ops().await, w.attached().await), (ops_before, 0));
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]), "something was stopped, woken, opened or claimed");
+
+        // The list cannot be read at all: said as that, with a removal refused too.
+        w.fake.unreadable.store(true, Ordering::SeqCst);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "registry_unreadable"));
+        assert!(report.text.starts_with("Claude Code's list of sessions could not be read, so whether the session has a process cannot be told. The message is kept"), "{}", report.text);
+        assert!(report.text.ends_with("and refuses Deliver now, Stop, a new terminal and a removal"), "{}", report.text);
+        w.fake.unreadable.store(false, Ordering::SeqCst);
+
+        // Stop is refused on the row too (its hold is put on all the same, as for any stop).
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Failed, "row_unclear"), "{stopped:?}");
+        assert!(stopped.text.contains("it is not stopped on a guess"), "{}", stopped.text);
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+    }
+
+    /// How the list shows the task's session, for each kind of evidence a
+    /// run's sight can record.
+    #[derive(Debug, Clone, Copy)]
+    enum Evidence {
+        Alive(Shown),
+        NoProcess,
+        Gone,
+        /// Its own row, read, that is neither alive nor stopped: a retired worker's.
+        Unclear,
+        /// Its own row with a process id and a status nobody recorded.
+        UnclearWithAProcess,
+        /// The stopped row beside an entry that names no session.
+        InDoubt,
+        /// The retired worker's row without its short id.
+        WithoutItsShortId,
+        /// The row with a process id and a status nobody recorded, beside an entry that names no session.
+        UnclearBesideAnUnreadableEntry,
+        /// The retired worker's row, beside another session's row with the same short id.
+        UnclearWithASharedShortId,
+        Unread,
+    }
+
+    impl Evidence {
+        /// The sight, and the reason's word, the list's judgment gives this evidence: so that no
+        /// two kinds of it are the same one by accident.
+        fn judged(self) -> (&'static str, Option<&'static str>) {
+            match self {
+                Evidence::Alive(Shown::Working) => ("working", None),
+                Evidence::Alive(Shown::Idle) => ("idle", None),
+                Evidence::Alive(_) => ("waiting", None),
+                Evidence::NoProcess => ("no_process", None),
+                Evidence::Gone => ("gone", None),
+                Evidence::Unclear | Evidence::UnclearWithAProcess => ("unknown", Some("row_unclear")),
+                Evidence::InDoubt | Evidence::WithoutItsShortId | Evidence::UnclearBesideAnUnreadableEntry | Evidence::UnclearWithASharedShortId => ("unknown", Some("row_in_doubt")),
+                Evidence::Unread => ("unknown", Some("registry_unreadable")),
+            }
+        }
+    }
+
+    impl World {
+        fn shows(&self, evidence: Evidence) {
+            match evidence {
+                Evidence::Alive(how) => self.show(SESSIONS[0], how),
+                Evidence::NoProcess => self.show(SESSIONS[0], Shown::NoProcess),
+                Evidence::Gone => self.show(SESSIONS[0], Shown::Absent),
+                Evidence::Unclear => self.show_retired(SESSIONS[0]),
+                Evidence::UnclearWithAProcess | Evidence::UnclearBesideAnUnreadableEntry => {
+                    self.show(SESSIONS[0], Shown::Working);
+                    let mut rows = self.fake.rows.lock().unwrap();
+                    for row in rows.iter_mut().filter(|row| row["sessionId"] == SESSIONS[0]) {
+                        row["status"] = json!("compacting");
+                    }
+                    if matches!(evidence, Evidence::UnclearBesideAnUnreadableEntry) {
+                        rows.push(json!({}));
+                    }
+                }
+                Evidence::InDoubt => {
+                    self.show(SESSIONS[0], Shown::NoProcess);
+                    self.fake.rows.lock().unwrap().push(json!({}));
+                }
+                Evidence::WithoutItsShortId => {
+                    self.show_retired(SESSIONS[0]);
+                    for row in self.fake.rows.lock().unwrap().iter_mut().filter(|row| row["sessionId"] == SESSIONS[0]) {
+                        row.as_object_mut().unwrap().remove("id");
+                    }
+                }
+                Evidence::UnclearWithASharedShortId => {
+                    self.show_retired(SESSIONS[0]);
+                    let twin = "2db186c2-0000-4000-8000-000000000000";
+                    self.fake.show(twin, None, Shown::Working, &self.checkout());
+                }
+                Evidence::Unread => self.fake.unreadable.store(true, Ordering::SeqCst),
+            }
+        }
+    }
+
+    /// What the planner and the Driver leave out on the evidence a run's
+    /// sight records is exactly what the runner refuses on it: for each
+    /// kind of evidence, each remedy is asked of a task whose list shows
+    /// that, and is refused exactly when [`refused_on`] names it, for the
+    /// sight and the reason the watcher writes down from the same list.
+    #[tokio::test]
+    async fn what_is_left_out_on_a_sight_is_what_the_runner_refuses_on_it() {
+        let every = [
+            Evidence::Alive(Shown::Working),
+            Evidence::Alive(Shown::Idle),
+            Evidence::Alive(Shown::Waiting),
+            Evidence::NoProcess,
+            Evidence::Gone,
+            Evidence::Unclear,
+            Evidence::UnclearWithAProcess,
+            Evidence::InDoubt,
+            Evidence::WithoutItsShortId,
+            Evidence::UnclearBesideAnUnreadableEntry,
+            Evidence::UnclearWithASharedShortId,
+            Evidence::Unread,
+        ];
+        for evidence in every {
+            for remedy in ["deliver_now", "stop", "open", "remove"] {
+                let w = started().await;
+                w.long_ago().await;
+                w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
+                w.shows(evidence);
+                let listed = registry::read(&w.fake.agents().await);
+                let (sight, why) = registry::sight_and_why(listed.as_ref(), SESSIONS[0]);
+                assert_eq!((sight.as_str(), why.as_ref().map(Unclear::code)), evidence.judged(), "{evidence:?} is not the evidence it is meant to be: {why:?}");
+                let left_out = refused_on(sight.as_str(), why.map(|why| why.stored()).as_deref());
+                let (refused, said) = match remedy {
+                    "deliver_now" => {
+                        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+                        (report.state != State::Succeeded, format!("{report:?}"))
+                    }
+                    "stop" => {
+                        let report = w.runner.stop(w.task, Actor::User).await.unwrap();
+                        (report.state != State::Succeeded, format!("{report:?}"))
+                    }
+                    "open" => {
+                        let (opened, _) = w.open(w.task).await;
+                        (opened.is_err(), format!("{:?}", opened.err()))
+                    }
+                    _ => {
+                        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+                        (report.state != State::Succeeded, format!("{report:?}"))
+                    }
+                };
+                assert_eq!(refused, left_out.contains(&remedy), "{evidence:?}, {remedy}: left out {left_out:?}; the runner said {said}");
+            }
+        }
+    }
+
+    /// The words a run's sight is kept in, as the planner and the Driver
+    /// read them back: what is left out of each.
+    #[test]
+    fn what_is_left_out_is_read_from_the_stored_words() {
+        for alive in ["working", "idle", "waiting", "no_process"] {
+            assert_eq!(refused_on(alive, None), [] as [&str; 0], "{alive}");
+        }
+        assert_eq!(refused_on("gone", None), ["deliver_now", "stop", "open"]);
+        assert_eq!(refused_on("unknown", Some("row_unclear: its state is `blocked`")), ["deliver_now", "stop", "open"]);
+        for doubt in ["row_in_doubt: two rows", "registry_unreadable: Claude Code's list of sessions could not be read"] {
+            assert_eq!(refused_on("unknown", Some(doubt)), ["deliver_now", "stop", "open", "remove"], "{doubt}");
+        }
+        // A run no look of this build has written a reason for, and a word this build does not know: nothing is offered on a guess.
+        assert_eq!(refused_on("unknown", None), ["deliver_now", "stop", "open", "remove"]);
+        assert_eq!(refused_on("asleep", None), ["deliver_now", "stop", "open", "remove"]);
     }
 
     #[tokio::test]
@@ -7706,7 +8039,9 @@ mod tests {
         // what cannot be told is not taken for a look.
         let odd = json!({"id": short(SESSIONS[0]), "sessionId": SESSIONS[0], "kind": "background", "pid": 4242, "cwd": w.checkout().display().to_string(), "status": "suspended", "state": "working", "startedAt": 1});
         w.fake.rows.lock().unwrap().push(odd);
-        assert_eq!(word(&refusal(w.open(w.task).await)), (State::Nothing, "registry_unreadable"));
+        let odd = refusal(w.open(w.task).await);
+        assert_eq!(word(&odd), (State::Nothing, "row_unclear"), "the list was read: its row is what does not say");
+        assert!(odd.text.contains("a status bot-hq does not know (`suspended`)"), "{}", odd.text);
         w.fake.rows.lock().unwrap().pop();
         w.show(SESSIONS[0], Shown::Working);
         assert_eq!((w.attached().await, w.ops().await.len()), (0, 1), "something was written for an opening that was refused");

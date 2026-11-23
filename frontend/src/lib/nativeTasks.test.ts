@@ -50,6 +50,9 @@ import {
   pushWords,
   requestedWords,
   sightWords,
+  sightNotes,
+  lastSeenAlive,
+  terminalNote,
   statusWord,
   tasksByStatus,
   unsettledNotes,
@@ -66,6 +69,10 @@ function run(over: Partial<RunView> = {}): RunView {
     sight: "working",
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
+    unknown_because: null,
+    last_alive_sight: null,
+    last_alive_at: null,
+    refused: [],
     attached: false,
     last_line: null,
     asking: null,
@@ -168,6 +175,121 @@ describe("a task's status", () => {
   });
 });
 
+describe("what a session is seen doing now, apart from what was seen before", () => {
+  const RETIRED =
+    "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+  const notKnown = (over: Partial<RunView> = {}) =>
+    run({
+      sight: "unknown",
+      unknown_because: RETIRED,
+      last_alive_sight: "idle",
+      last_alive_at: "2026-11-12T00:30:00Z",
+      refused: ["deliver_now", "stop", "open"],
+      ...over,
+    });
+
+  it("says what is missing when what the list shows now is not known", () => {
+    expect(sightWords(notKnown())).toEqual({
+      label: "Not known",
+      tone: "warning",
+      detail:
+        "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`",
+    });
+    // A run no look has written a reason for has not been looked at yet, and is said to be that.
+    expect(sightWords(notKnown({ unknown_because: null })).detail).toBe("bot-hq has not looked at it in Claude Code's list yet");
+  });
+
+  it("keeps when the session was last seen alive apart, as history, and only when it is not alive now", () => {
+    expect(lastSeenAlive(notKnown())).toEqual({ word: "idle", at: "2026-11-12T00:30:00Z" });
+    expect(lastSeenAlive(run({ sight: "no_process", last_alive_sight: "working", last_alive_at: "t" }))).toEqual({ word: "working", at: "t" });
+    expect(lastSeenAlive(run({ sight: "gone", last_alive_sight: "waiting", last_alive_at: "t" }))).toEqual({ word: "waiting for you", at: "t" });
+    // Seen alive now: that is now, not history.
+    expect(lastSeenAlive(run({ sight: "idle", last_alive_sight: "idle", last_alive_at: "t" }))).toBeNull();
+    // Never seen alive by a look: nothing to tell.
+    expect(lastSeenAlive(run({ sight: "unknown" }))).toBeNull();
+  });
+
+  it("says what is missing, what becomes of a message meanwhile, and what is not offered and why", () => {
+    expect(sightNotes(notKnown())).toEqual([
+      {
+        tone: "warning",
+        text:
+          "What Claude Code's list shows of the session now is not known: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`. " +
+          "A message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped; " +
+          "bot-hq does not wake or stop the session by itself on this evidence. " +
+          "Not offered meanwhile, because bot-hq refuses them on this evidence: Deliver now, Stop, opening its terminal. " +
+          "Each comes back, where it applies, once the list shows the session alive or stopped; a terminal that is already open stays usable. " +
+          "Its session can still be removed, from the task's page: that ends this run.",
+      },
+    ]);
+    // Where a removal is refused too, it is not said to be possible.
+    expect(sightNotes(notKnown({ unknown_because: "row_in_doubt: Claude Code's list has 2 rows for this session", refused: ["deliver_now", "stop", "open", "remove"] }))[0].text).toMatch(
+      /refuses them on this evidence: Deliver now, Stop, opening its terminal, removing its session\. Each comes back, where it applies, once the list shows the session alive or stopped; a terminal that is already open stays usable\.$/,
+    );
+    expect(sightNotes(run({ sight: "gone", refused: ["deliver_now", "stop", "open"] }))).toEqual([
+      {
+        tone: "error",
+        text: "Claude Code no longer lists the session: nothing reaches it. Not offered, because bot-hq refuses them on this evidence: Deliver now, Stop, opening its terminal.",
+      },
+    ]);
+    expect(sightNotes(run({ sight: "idle" }))).toEqual([]);
+    // Not looked at yet (no reason written): nothing is claimed of evidence there is none of yet.
+    expect(sightNotes(notKnown({ unknown_because: null, refused: ["deliver_now", "stop", "open", "remove"] }))).toEqual([
+      {
+        tone: "neutral",
+        text: "bot-hq has not looked at this session in Claude Code's list yet, which it does within seconds; until then Deliver now, Stop, a new terminal and its removal wait for that look.",
+      },
+    ]);
+    // A run with no session yet is said as that, and nothing more.
+    expect(sightNotes(run({ session: null, short: null, sight: "unknown", refused: ["deliver_now", "stop", "open", "remove"] }))).toEqual([]);
+  });
+
+  it("says what keeps a new terminal from opening, and when it can be opened", () => {
+    expect(terminalNote(notKnown())).toBe(
+      "Its terminal cannot be opened now: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`. " +
+        "Whether the session has a process cannot be told, and bot-hq does not start a terminal client on a guess. " +
+        "It is offered again as soon as Claude Code's list shows the session alive or stopped (opening a stopped session wakes it, within the limits any wake keeps to); " +
+        "a terminal that is already open stays usable.",
+    );
+    expect(terminalNote(notKnown({ unknown_because: "registry_unreadable: Claude Code's list of sessions could not be read", refused: ["deliver_now", "stop", "open", "remove"] }))).toMatch(
+      /^Its terminal cannot be opened now: Claude Code's list of sessions could not be read\. /,
+    );
+    expect(terminalNote(run({ sight: "gone", refused: ["deliver_now", "stop", "open"] }))).toBe("Claude Code no longer lists the session: there is no terminal to open.");
+    // Not looked at yet: said as that, as the chip and the note beside it say it.
+    expect(terminalNote(notKnown({ unknown_because: null, refused: ["deliver_now", "stop", "open", "remove"] }))).toBe(
+      "Its terminal cannot be opened yet: bot-hq has not looked at the session in Claude Code's list yet, which it does within seconds; a terminal that is already open stays usable.",
+    );
+    // Nothing keeps it from opening: nothing is said.
+    expect(terminalNote(run({ sight: "no_process" }))).toBeNull();
+    expect(terminalNote(run({ sight: "idle" }))).toBeNull();
+  });
+
+  it("does not repeat the session's missing evidence in the line of a message that waits for the same reason", () => {
+    const waitsFor = (because: string) => messageNotes(task({ run: notKnown({ waiting: 1, waits_because: because }) }))[0].text;
+    expect(waitsFor(`${RETIRED}, so whether the session has a process cannot be told. The message is kept`)).toBe("1 message waits (row_unclear: as said of the session above)");
+    // A message that waits for another reason says that reason, as it came.
+    expect(waitsFor("held: the task is on hold")).toBe("1 message waits (held: the task is on hold)");
+  });
+
+  it("offers nothing that bot-hq refuses on the evidence the run records", () => {
+    const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, ...over }) }));
+    // The retired worker's row: a message, a hold, a removal; no terminal, no Deliver now, no stop.
+    expect(of({ sight: "unknown", unknown_because: RETIRED, refused: ["deliver_now", "stop", "open"] })).toEqual(["message", "hold", "remove"]);
+    // The list could not be read: not even a removal.
+    expect(
+      of({
+        sight: "unknown",
+        unknown_because: "registry_unreadable: Claude Code's list of sessions could not be read",
+        refused: ["deliver_now", "stop", "open", "remove"],
+      }),
+    ).toEqual(["message", "hold"]);
+    // Gone: a removal ends the run.
+    expect(of({ sight: "gone", refused: ["deliver_now", "stop", "open"] })).toEqual(["message", "hold", "remove"]);
+    // A terminal whose client still runs is shown again, whatever a new one would be refused.
+    expect(of({ sight: "unknown", attached: true, refused: ["deliver_now", "stop", "open"] })).toContain("open");
+  });
+});
+
 describe("what a session was last seen doing", () => {
   it("is said in a word, with what Claude Code's list said beside it", () => {
     expect(sightWords(run({ sight: "working" }))).toEqual({ label: "Working", tone: "primary", detail: null });
@@ -188,10 +310,11 @@ describe("what a session was last seen doing", () => {
       tone: "error",
       detail: "Claude Code no longer lists it",
     });
+    // Every look writes why it could not tell (see below); with no reason yet, no look has been made.
     expect(sightWords(run({ sight: "unknown" }))).toEqual({
       label: "Not known",
       tone: "warning",
-      detail: "what Claude Code's list shows of it could not be told",
+      detail: "bot-hq has not looked at it in Claude Code's list yet",
     });
     expect(sightWords(run({ sight: "napping" }))).toEqual({ label: "napping", tone: "neutral", detail: null });
   });
@@ -387,10 +510,12 @@ describe("which buttons show", () => {
     expect(actionsFor(task({ status: "idea" }))).not.toContain("hold");
   });
 
-  it("offers a stop only to a session that may be running", () => {
-    const of = (sight: string) => actionsFor(task({ status: "running", run: run({ sight }) }));
-    for (const sight of ["working", "idle", "waiting", "unknown"]) expect(of(sight), sight).toContain("stop");
+  it("offers a stop only to a session that may be running, and that bot-hq does not refuse to stop", () => {
+    const of = (sight: string, refused: string[] = []) => actionsFor(task({ status: "running", run: run({ sight, refused }) }));
+    for (const sight of ["working", "idle", "waiting"]) expect(of(sight), sight).toContain("stop");
     for (const sight of ["no_process", "gone"]) expect(of(sight), sight).not.toContain("stop");
+    // Not known now: it may be running, and bot-hq refuses to stop it on that evidence.
+    expect(of("unknown", ["deliver_now", "stop", "open"])).not.toContain("stop");
   });
 
   // A message is for a session: the runner refuses one for a run that has none yet.

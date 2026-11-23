@@ -661,8 +661,45 @@ fn report(report: &Report) -> Map<String, Value> {
     said
 }
 
+/// The planner's words for a remedy bot-hq refuses on what it last saw of a
+/// session ([`crate::native::runner::refused_on`]).
+fn remedy_words(remedy: &str) -> &str {
+    match remedy {
+        "deliver_now" => "Deliver now",
+        "stop" => "Stop",
+        "open" => "opening its terminal",
+        "remove" => "removing its session",
+        other => other,
+    }
+}
+
+/// What a run shows of its session now, kept apart from when it was last
+/// seen alive. `sight` is Claude Code's list at bot-hq's last look and never
+/// an older look's word; `waiting_for` and `last_seen_at` (when the list
+/// last said something certain of it) go with it; `unknown_because` says
+/// what is missing while it is `unknown`; `last_seen_alive` is when the list
+/// last showed the session alive, and how, when that is not now: history;
+/// and `refused_now` is what bot-hq refuses on that same evidence, in the
+/// planner's words, so that it is never suggested. All of it is bot-hq's own
+/// record, also of a task whose file is hidden.
+fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
+    shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
+    put(shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
+    // The time of `sight`, so not beside "unknown", where it would read as the time of now.
+    put(shown, "last_seen_at", run.last_seen_at.clone().filter(|_| run.sight != "unknown").map(Value::String));
+    put(shown, "unknown_because", run.unknown_because.as_deref().map(|why| json!(short(why, PATH_BYTES))));
+    let alive_now = matches!(run.sight.as_str(), "working" | "idle" | "waiting");
+    if let (false, Some(sight), Some(at)) = (alive_now, &run.last_alive_sight, &run.last_alive_at) {
+        shown.insert("last_seen_alive".into(), json!({"sight": short(sight, WORD_BYTES), "at": at}));
+    }
+    if !run.refused.is_empty() {
+        shown.insert("refused_now".into(), json!(run.refused.iter().map(|remedy| remedy_words(remedy)).collect::<Vec<_>>()));
+    }
+}
+
 /// A run as the Driver is shown it: its identity, whether it is the task's
-/// current one, when it was last looked at, and the previews of what its
+/// current one, what is seen of its session now and apart from that when it
+/// was last seen alive ([`session_now`]), and the previews of what its
 /// session last said and asks. No path, no session id, no remote.
 ///
 /// Of a task whose file is not for an agent's eyes (`hidden`), only what
@@ -674,9 +711,7 @@ fn run_shown(run: &RunView, hidden: bool, preview: Preview) -> Value {
     shown.insert("current".into(), json!(run.ended_at.is_none()));
     put(&mut shown, "started_at", run.started_at.clone().map(Value::String));
     put(&mut shown, "ended_at", run.ended_at.clone().map(Value::String));
-    shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
-    put(&mut shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
-    put(&mut shown, "last_seen_at", run.last_seen_at.clone().map(Value::String));
+    session_now(run, &mut shown);
     if hidden {
         shown.insert("withheld".into(), json!("What this session said and asks is not shown: the task's file is not for an agent's eyes."));
     } else {
@@ -956,9 +991,7 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
     if let Some(run) = &task.run {
         let mut shown = Map::new();
         shown.insert("run".into(), json!(run.id));
-        shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
-        put(&mut shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
-        put(&mut shown, "last_seen_at", run.last_seen_at.clone().map(Value::String));
+        session_now(run, &mut shown);
         if run.asking.is_some() {
             shown.insert("asks".into(), json!(true));
         }
@@ -1869,6 +1902,100 @@ pub fn specs() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RETIRED_WHY: &str = "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+
+    /// A run as the board reads it: its session not known now, with why, last
+    /// seen idle, and a message that waits for it.
+    fn not_known_run() -> RunView {
+        RunView {
+            id: 7,
+            name: "bhq-pilot-t1-r1-a1b2".into(),
+            session: Some("2db186c2-7d3d-43d9-9ecd-d75125f27323".into()),
+            short: Some("2db186c2".into()),
+            sight: "unknown".into(),
+            waiting_for: None,
+            last_seen_at: Some("2026-11-23T10:00:00.000Z".into()),
+            unknown_because: Some(RETIRED_WHY.into()),
+            last_alive_sight: Some("idle".into()),
+            last_alive_at: Some("2026-11-23T10:00:00.000Z".into()),
+            refused: ["deliver_now", "stop", "open"].map(String::from).to_vec(),
+            attached: false,
+            last_line: None,
+            asking: None,
+            started_at: Some("2026-11-23T09:00:00.000Z".into()),
+            ended_at: None,
+            worktree_path: None,
+            branch: None,
+            base_commit: None,
+            waiting: 1,
+            waits_because: Some(format!("{RETIRED_WHY}, so whether the session has a process cannot be told. The message is kept")),
+            on_their_way: 0,
+            uncertain: 0,
+            copies: 0,
+            turn_ends: 0,
+            told_turn_ends: 0,
+            told_unsure: None,
+        }
+    }
+
+    fn task_with(run: RunView) -> TaskView {
+        TaskView {
+            id: 3,
+            number: 1,
+            title: "Fix the login".into(),
+            file_path: "tasks/001-fix.md".into(),
+            status: "running".into(),
+            status_by: Some("user".into()),
+            status_at: None,
+            hold: false,
+            problem: None,
+            undecided: 0,
+            unsettled: Vec::new(),
+            run: Some(run),
+            trust_failure: None,
+            archived_at: None,
+            archived_by: None,
+            start_request: None,
+        }
+    }
+
+    /// The Driver is shown what the list shows of a run's session now, and
+    /// why that is not known when it is not; when it was last seen alive, as
+    /// history; and what bot-hq refuses on that evidence, in the planner's
+    /// words, so that it is never suggested. The same in a task's read and on
+    /// the tasks' list, for a task whose file is hidden too: all of it is
+    /// bot-hq's own record.
+    #[test]
+    fn a_runs_session_is_shown_as_seen_now_apart_from_when_it_was_last_seen_alive() {
+        let run = not_known_run();
+        let shown = [run_shown(&run, false, PREVIEWS[0]), run_shown(&run, true, PREVIEWS[0])];
+        let listed = [row_shown(&task_with(run.clone()), false), row_shown(&task_with(run.clone()), true)];
+        for session in shown.iter().chain(listed.iter().map(|row| &row["run"])) {
+            assert_eq!(session["sight"], "unknown", "{session}");
+            // When the list last said something certain is not shown beside "unknown", where it would read as the time of now.
+            assert!(session.get("last_seen_at").is_none(), "{session}");
+            assert_eq!(session["unknown_because"], RETIRED_WHY, "{session}");
+            assert_eq!(session["last_seen_alive"], json!({"sight": "idle", "at": "2026-11-23T10:00:00.000Z"}), "{session}");
+            assert_eq!(session["refused_now"], json!(["Deliver now", "Stop", "opening its terminal"]), "{session}");
+        }
+
+        // Seen alive now: its last sighting alive is now, nothing is refused, and no reason is given.
+        let mut alive = run.clone();
+        (alive.sight, alive.unknown_because, alive.refused, alive.last_alive_at) = ("idle".into(), None, Vec::new(), alive.last_seen_at.clone());
+        for session in [run_shown(&alive, false, PREVIEWS[0]), row_shown(&task_with(alive.clone()), false)["run"].clone()] {
+            assert_eq!(session["sight"], "idle");
+            assert_eq!(session["last_seen_at"], "2026-11-23T10:00:00.000Z");
+            for absent in ["unknown_because", "last_seen_alive", "refused_now"] {
+                assert!(session.get(absent).is_none(), "{absent}: {session}");
+            }
+        }
+        // The list could not be read: removing its session is refused too.
+        let mut unread = run.clone();
+        unread.unknown_because = Some("registry_unreadable: Claude Code's list of sessions could not be read".into());
+        unread.refused = ["deliver_now", "stop", "open", "remove"].map(String::from).to_vec();
+        assert_eq!(run_shown(&unread, false, PREVIEWS[0])["refused_now"], json!(["Deliver now", "Stop", "opening its terminal", "removing its session"]));
+    }
 
     /// What the Driver is shown of a start request with the stops bot-hq made
     /// to make room for it: the newest three, each with what it came to. A

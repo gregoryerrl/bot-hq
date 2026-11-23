@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// What schema 3 makes beside the two columns of `tasks`: a new file and an
 /// upgraded one get the same text.
@@ -75,6 +75,13 @@ END;
 
 /// The core tables of a new file, followed by schema 4’s start requests. Every statement is safe to
 /// run again on a database that has it.
+///
+/// Schema 5 (2026-11-23) adds three columns last in `runs` ([`UPGRADE_4_TO_5`]):
+/// why what Claude Code's list shows of the session now is not known
+/// (`unknown_because`, beside `sight` = `unknown`), and the last time the
+/// session was seen alive and how (`last_alive_sight`, `last_alive_at`),
+/// kept apart from `sight` as history. A file at schema 4 or older takes
+/// that step with the others it lacks, in one transaction.
 ///
 /// Schema 3 (2026-11-22) adds the archive of done tasks: on a task, when it
 /// was archived and by whom (`archived_at`, `archived_by`, last in `tasks`),
@@ -173,7 +180,10 @@ CREATE TABLE IF NOT EXISTS runs (
     turn_ends            INTEGER NOT NULL DEFAULT 0,
     turn_end_at          TEXT,
     told_turn_ends       INTEGER NOT NULL DEFAULT 0,
-    told_unsure          INTEGER
+    told_unsure          INTEGER,
+    unknown_because      TEXT,
+    last_alive_sight     TEXT CHECK (last_alive_sight IN ('working','idle','waiting')),
+    last_alive_at        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ops (
@@ -305,6 +315,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS start_requests_claim ON start_requests (claim_
 CREATE INDEX IF NOT EXISTS start_requests_line ON start_requests (project, state, id);
 "#;
 
+/// The step from schema 4 to schema 5: three columns added last in `runs`,
+/// in one transaction with the new stamp. What a look shows of a session
+/// now stays `runs.sight`; beside it, why that is not known when it is not
+/// (`unknown_because`), and the last time the session was seen alive and
+/// how (`last_alive_sight`, `last_alive_at`): history, kept apart. A new
+/// file has them in the same place, in [`SCHEMA`].
+///
+/// Up to schema 4 a run's `sight` and `last_seen_at` were the last look
+/// that said something certain of its session, and when (a look that could
+/// not tell wrote neither). So a run whose word is one of a session with a
+/// process was last seen alive exactly then, as that: the step writes it so,
+/// and the sighting a stuck run had is not lost with the upgrade. Of any
+/// other run no sighting alive is on record, and none is made up.
+const UPGRADE_4_TO_5: &str = "
+ALTER TABLE runs ADD COLUMN unknown_because TEXT;
+ALTER TABLE runs ADD COLUMN last_alive_sight TEXT CHECK (last_alive_sight IN ('working','idle','waiting'));
+ALTER TABLE runs ADD COLUMN last_alive_at TEXT;
+UPDATE runs SET last_alive_sight = sight, last_alive_at = last_seen_at
+ WHERE sight IN ('working','idle','waiting') AND last_seen_at IS NOT NULL;
+";
+
 
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
@@ -374,8 +405,9 @@ fn journal_beside(path: &Path) -> bool {
     })
 }
 
-/// A new file (0), this build's schema, and schemas 1 and 2 (which this build
-/// brings to its own) pass; anything else was written by another build.
+/// A new file (0), this build's schema, and every older schema (1 to 4,
+/// which this build brings to its own) pass; anything else was written by
+/// another build.
 fn refuse_unless_supported(found: i64) -> Result<()> {
     if (0..=SCHEMA_VERSION).contains(&found) {
         return Ok(());
@@ -456,19 +488,22 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 or 2 takes every step up to this schema and the new stamp in one
+        // A file at schema 1 to 4 takes every step up to this schema and the new stamp in one
         // transaction: it stays at the schema it had, as it was, or is at this schema whole.
-        if (1..=3).contains(&found) {
-            let mut tx = pool.begin().await.context("starting the step to native schema 4")?;
+        if (1..=4).contains(&found) {
+            let mut tx = pool.begin().await.context("starting the step to native schema 5")?;
             if found == 1 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
             }
             if found <= 2 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_2_TO_3)).await.context("adding native schema 3's archive")?;
             }
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_3_TO_4)).await.context("adding native schema 4's start requests")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 4")?;
-            tx.commit().await.context("saving the step to native schema 4")?;
+            if found <= 3 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_3_TO_4)).await.context("adding native schema 4's start requests")?;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_4_TO_5)).await.context("adding native schema 5's columns of a run")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 5")?;
+            tx.commit().await.context("saving the step to native schema 5")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -484,7 +519,7 @@ impl NativeDb {
         // whose tables have an older layout would be stamped as this schema without its
         // columns: it is refused instead, and nothing of this transaction is kept.
         let there: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure'))
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure', 'unknown_because', 'last_alive_sight', 'last_alive_at'))
                   + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')
                   + (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('archived_at', 'archived_by'))
                   + (SELECT COUNT(*) FROM pragma_table_info('start_requests') WHERE name IN ('id', 'project', 'task_id', 'requested_by', 'selection', 'checkout_path', 'request_op', 'state', 'waits_because', 'wait_text', 'checks', 'faults', 'next_check_at', 'claim_op', 'outcome', 'outcome_text', 'cancelled_by', 'created_at', 'claimed_at', 'ended_at'))",
@@ -492,7 +527,7 @@ impl NativeDb {
         .fetch_one(&mut *tx)
         .await
         .context("looking at the native schema's columns")?;
-        if there != 28 {
+        if there != 31 {
             drop(tx);
             pool.close().await;
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
@@ -825,20 +860,21 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let dir = tempfile::tempdir().unwrap();
         let path = NativeDb::file_under(dir.path());
         let db = NativeDb::open(&path).await.unwrap();
-        sqlx::query("PRAGMA user_version = 5").execute(db.pool()).await.unwrap();
+        let newer = SCHEMA_VERSION + 1;
+        sqlx::query(&format!("PRAGMA user_version = {newer}")).execute(db.pool()).await.unwrap();
         db.close().await;
 
         let refused = NativeDb::open(&path).await.err().expect("a newer schema must be refused");
         let text = format!("{refused:#}");
-        assert!(text.contains("schema 5") && text.contains("schema 4"), "unclear refusal: {text}");
+        assert!(text.contains(&format!("schema {newer}")) && text.contains(&format!("schema {SCHEMA_VERSION}")), "unclear refusal: {text}");
 
-        // Left as found: still stamped 5, nothing rewritten.
+        // Left as found: still stamped as the newer build left it, nothing rewritten.
         let raw = SqlitePoolOptions::new()
             .connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&raw).await.unwrap();
-        assert_eq!(stamp, 5);
+        assert_eq!(stamp, newer);
         raw.close().await;
     }
 
@@ -871,14 +907,14 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         for (mode, format) in [(SqliteJournalMode::Delete, 1u8), (SqliteJournalMode::Wal, 2u8)] {
             let dir = tempfile::tempdir().unwrap();
             let path = NativeDb::file_under(dir.path());
-            foreign_file(&path, mode, 5).await;
+            foreign_file(&path, mode, SCHEMA_VERSION + 1).await;
             let before = std::fs::read(&path).unwrap();
             assert_eq!(&before[18..20], &[format, format], "{mode:?}: the fixture is not in that journal mode");
             let beside = names_in(path.parent().unwrap());
             assert_eq!(beside, ["native.db"], "{mode:?}: the fixture was not closed cleanly");
 
-            let refused = NativeDb::open(&path).await.err().expect("a file stamped 5 must be refused");
-            assert!(format!("{refused:#}").contains("schema 5"), "{mode:?}: {refused:#}");
+            let refused = NativeDb::open(&path).await.err().expect("a file of a newer schema must be refused");
+            assert!(format!("{refused:#}").contains(&format!("schema {}", SCHEMA_VERSION + 1)), "{mode:?}: {refused:#}");
 
             assert!(std::fs::read(&path).unwrap() == before, "{mode:?}: the refused file's bytes changed");
             assert_eq!(names_in(path.parent().unwrap()), beside, "{mode:?}: files appeared beside the refused file");
@@ -901,7 +937,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             .unwrap();
         sqlx::query("CREATE TABLE theirs (x INTEGER)").execute(&theirs).await.unwrap();
         sqlx::query("INSERT INTO theirs VALUES (1)").execute(&theirs).await.unwrap();
-        sqlx::query("PRAGMA user_version = 5").execute(&theirs).await.unwrap();
+        sqlx::query(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1)).execute(&theirs).await.unwrap();
 
         let log = path.with_file_name("native.db-wal");
         let file_before = std::fs::read(&path).unwrap();
@@ -911,15 +947,15 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         // a reader that honours the log sees 2.
         assert_eq!(&file_before[60..64], &[0, 0, 0, 0]);
 
-        let refused = NativeDb::open(&path).await.err().expect("a file stamped 5 in its log must be refused");
-        assert!(format!("{refused:#}").contains("schema 5"), "{refused:#}");
+        let refused = NativeDb::open(&path).await.err().expect("a file of a newer schema in its log must be refused");
+        assert!(format!("{refused:#}").contains(&format!("schema {}", SCHEMA_VERSION + 1)), "{refused:#}");
         assert!(std::fs::read(&path).unwrap() == file_before, "the refused file was written");
         assert!(std::fs::read(&log).unwrap() == log_before, "the refused file's log was written");
 
         // Its owner still finds what it wrote.
         let row: i64 = sqlx::query_scalar("SELECT x FROM theirs").fetch_one(&theirs).await.unwrap();
         let stamp: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&theirs).await.unwrap();
-        assert_eq!((row, stamp), (1, 5));
+        assert_eq!((row, stamp), (1, SCHEMA_VERSION + 1));
         theirs.close().await;
     }
 
@@ -1358,7 +1394,8 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests", "task_archive_events"] {
             assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
         }
-        assert!(columns(made.pool(), "runs").await.ends_with(&["own_worktree".to_string(), "turn_ends".to_string(), "turn_end_at".to_string(), "told_turn_ends".to_string(), "told_unsure".to_string()]));
+        let last = ["own_worktree", "turn_ends", "turn_end_at", "told_turn_ends", "told_unsure", "unknown_because", "last_alive_sight", "last_alive_at"].map(String::from);
+        assert!(columns(made.pool(), "runs").await.ends_with(&last));
         assert_eq!(columns(made.pool(), "start_requests").await, columns(brought.pool(), "start_requests").await);
         made.close().await;
         brought.close().await;
@@ -1574,7 +1611,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             .unwrap();
         db.close().await;
         let after = raw(&path, "start_requests").await;
-        assert_eq!(after.0, 4);
+        assert_eq!(after.0, SCHEMA_VERSION);
         assert!(after.1.iter().any(|column| column == "claim_op"), "{:?}", after.1);
 
         // Opened again: nothing is made twice, and the request is there as it was.
@@ -1602,6 +1639,112 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         }
         brought.close().await;
         made.close().await;
+    }
+
+    /// A file as a build of schema 4 left it: schema 3's file with its start
+    /// requests, and a run that was last seen idle, an hour before.
+    async fn schema_4_file(path: &Path) {
+        schema_3_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
+        sqlx::raw_sql(UPGRADE_3_TO_4).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE runs SET sight = 'idle', last_seen_at = '2026-11-23T10:00:00.000Z' WHERE id = 11").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 4").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// Schema 5 adds, on a run, what is kept apart from what the list shows
+    /// now: why that is not known (`unknown_because`), and when the session
+    /// was last seen alive, and how (`last_alive_sight`, `last_alive_at`).
+    /// Brought from schema 4, a run keeps all it had. Up to schema 4 a run's
+    /// `sight` and `last_seen_at` were the last look that said something
+    /// certain, and when: of a run whose word is one of a session that has a
+    /// process, that is its last sighting alive, and the step writes it so,
+    /// exactly. Of any other run nothing is known of it yet.
+    #[tokio::test]
+    async fn a_schema_4_file_is_brought_to_schema_5_with_its_runs_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_4_file(&path).await;
+        // Beside the run last seen idle: one last seen with no process, and one never seen.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        for sql in [
+            "INSERT INTO runs (id, task_id, name_tag, sight, last_seen_at, started_at) VALUES (12, 7, 'bhq-pilot-t3-r2-cd34', 'no_process', '2026-11-23T09:00:00.000Z', 'then')",
+            "INSERT INTO runs (id, task_id, name_tag, sight, started_at) VALUES (13, 7, 'bhq-pilot-t3-r3-ef56', 'unknown', 'then')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        assert_eq!(raw(&path, "runs").await.0, 4);
+
+        let db = NativeDb::open(&path).await.expect("a schema 4 file was not opened");
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (5, 5));
+        let kept: (String, String, String, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT name_tag, sight, last_seen_at, unknown_because, last_alive_sight, last_alive_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".into(), "idle".into(), "2026-11-23T10:00:00.000Z".into(), None, Some("idle".into()), Some("2026-11-23T10:00:00.000Z".into())));
+        let others: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, last_alive_sight, last_alive_at FROM runs WHERE id IN (12, 13) ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(others, [(12, None, None), (13, None, None)], "a sighting alive was made up for a run never seen alive on record");
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT actor FROM task_archive_events WHERE task_id = 7").fetch_one(db.pool()).await.unwrap(), "driver");
+        db.close().await;
+
+        // Opened again: no step is taken twice.
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 5 was not opened again");
+        assert_eq!(version(&db).await, SCHEMA_VERSION);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_file_and_files_brought_from_schemas_1_3_and_4_have_the_same_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = NativeDb::open(&NativeDb::file_under(&dir.path().join("new"))).await.unwrap();
+        let made = columns(new.pool(), "runs").await;
+        assert!(made.ends_with(&["unknown_because".to_string(), "last_alive_sight".to_string(), "last_alive_at".to_string()]), "{made:?}");
+        for which in ["one", "three", "four"] {
+            let path = NativeDb::file_under(&dir.path().join(which));
+            match which {
+                "one" => schema_1_file(&path).await,
+                "three" => schema_3_file(&path).await,
+                _ => schema_4_file(&path).await,
+            }
+            let brought = NativeDb::open(&path).await.unwrap();
+            assert_eq!(columns(brought.pool(), "runs").await, made, "brought from schema {which}");
+            assert_eq!(version(&brought).await, SCHEMA_VERSION);
+            brought.close().await;
+        }
+        new.close().await;
+    }
+
+    /// What a run was last seen alive as is one of the three words a session
+    /// that has a process is seen with, and no other.
+    #[tokio::test]
+    async fn a_run_was_last_seen_alive_only_as_working_idle_or_waiting() {
+        let db = NativeDb::memory().await.unwrap();
+        let task = task(&db, "pilot", 1, "running").await.unwrap();
+        let run = run(&db, task, "bhq-pilot-t1-r1-a1b2").await.unwrap();
+        for alive in ["working", "idle", "waiting"] {
+            sqlx::query("UPDATE runs SET last_alive_sight = ?, last_alive_at = 'then' WHERE id = ?").bind(alive).bind(run).execute(db.pool()).await.unwrap_or_else(|e| panic!("{alive}: {e}"));
+        }
+        for not_alive in ["no_process", "gone", "unknown", "asleep"] {
+            assert!(sqlx::query("UPDATE runs SET last_alive_sight = ? WHERE id = ?").bind(not_alive).bind(run).execute(db.pool()).await.is_err(), "{not_alive} was taken");
+        }
+    }
+
+    /// A step to schema 5 that cannot be taken whole is not taken at all.
+    #[tokio::test]
+    async fn a_step_to_schema_5_that_fails_leaves_the_file_at_schema_4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_4_file(&path).await;
+        // One of the step's columns is there already: its last statement fails after the others ran.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE runs ADD COLUMN last_alive_at TEXT").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = raw(&path, "runs").await;
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 5"), "{failed:#}");
+        let after = raw(&path, "runs").await;
+        assert_eq!(after, before);
+        assert!(!after.1.iter().any(|column| column == "unknown_because"), "{:?}", after.1);
     }
 
     /// A file of a schema this build does not read is refused before

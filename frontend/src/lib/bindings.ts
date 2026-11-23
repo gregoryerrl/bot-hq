@@ -4101,9 +4101,37 @@ export type RunPhase = "starting" | "ready" | "connecting" | "live" | "ending"
 export type RunView = { id: number; name: string; session: string | null; short: string | null; 
 /**
  * `working`, `idle`, `waiting`, `no_process`, `gone` or `unknown`: what
- * Claude Code's list showed of the session when it was last read.
+ * Claude Code's list showed of the session when it was last read. It
+ * is never an earlier look's: a look that could not tell writes
+ * `unknown`, with why (`unknown_because`).
  */
-sight: string; waiting_for: string | null; last_seen_at: string | null; 
+sight: string; waiting_for: string | null; 
+/**
+ * When the list last said something certain of the session (alive,
+ * no process, or gone): the time of `sight`, unless that is `unknown`.
+ */
+last_seen_at: string | null; 
+/**
+ * Why what the list shows of the session is not known, as
+ * `<code>: <words>` (`registry_unreadable`, `row_unclear` or
+ * `row_in_doubt`): only while `sight` is `unknown`. `null` then for a
+ * run no look of this build has written one for.
+ */
+unknown_because: string | null; 
+/**
+ * The last time the list showed the session alive, and how
+ * (`working`, `idle` or `waiting`): history, kept apart from `sight`,
+ * and never a sign that the session runs now. `null`: never seen alive
+ * by a look of this build.
+ */
+last_alive_sight: string | null; last_alive_at: string | null; 
+/**
+ * What the runner refuses, whoever asks, on the evidence `sight`
+ * records: `deliver_now`, `stop`, `open` (its terminal), `remove`
+ * ([`crate::native::runner::refused_on`]). The planner and the Driver
+ * leave these out.
+ */
+refused: string[]; 
 /**
  * Whether the session is open in a task view.
  */

@@ -19,6 +19,12 @@
 //! - **The list is everyone's.** It holds the user's interactive sessions and
 //!   background sessions bot-hq never started. A row is a task's only by its
 //!   session id.
+//! - **What is not known is said with why.** Beside `Unknown`,
+//!   [`sight_and_why`] names what is missing ([`Unclear`]): the list could
+//!   not be read, the session's own row shows neither a live process nor the
+//!   stopped row (a row of 2.1.330's, `blocked` with no process id and no
+//!   status, is one), or which entry is the session's cannot be told. The
+//!   reason is given by the same judgment as the sight, never beside it.
 
 use serde::Deserialize;
 
@@ -155,44 +161,194 @@ impl Sight {
     }
 }
 
+/// Why the list does not say what a session is doing: what is missing for a
+/// sight that is certain. It comes with [`Sight::Unknown`], and only with it
+/// ([`sight_and_why`]).
+///
+/// Three kinds, told apart because what can be done differs: the list as a
+/// whole could not be read (`Unread`); the session's own row was read, and
+/// shows neither a live process nor the stopped row as recorded (`Row`); or
+/// which entry is the session's cannot be told (`Doubt`: an entry of it that
+/// could not be read, entries that name no session, or several rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unclear {
+    Unread,
+    Row(String),
+    Doubt(String),
+}
+
+impl Unclear {
+    /// Its word: `registry_unreadable`, `row_unclear` or `row_in_doubt`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Unclear::Unread => "registry_unreadable",
+            Unclear::Row(_) => "row_unclear",
+            Unclear::Doubt(_) => "row_in_doubt",
+        }
+    }
+
+    /// What is missing, in words.
+    pub fn words(&self) -> String {
+        match self {
+            Unclear::Unread => "Claude Code's list of sessions could not be read".to_string(),
+            Unclear::Row(words) | Unclear::Doubt(words) => words.clone(),
+        }
+    }
+
+    /// As it is kept on a run (`runs.unknown_because`): the word, then the
+    /// words, as a waiting message's reason is kept (`runs.waits_because`).
+    pub fn stored(&self) -> String {
+        format!("{}: {}", self.code(), self.words())
+    }
+}
+
+/// A value the list shows, as it is named in words: on one line, and cut
+/// where a value that long is no word of the list's own.
+fn quoted(value: &str) -> String {
+    const MOST: usize = 40;
+    let one_line: String = value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    match one_line.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", &one_line[..end]),
+        None => one_line,
+    }
+}
+
+/// Entries that name no session, counted in words.
+fn nameless_entries(count: usize) -> String {
+    if count == 1 {
+        "an entry that names no session".to_string()
+    } else {
+        format!("{count} entries that name no session")
+    }
+}
+
+/// Entries of the list that cannot be read as a session's row, counted in words.
+fn unreadable_entries(registry: &Registry) -> String {
+    match (registry.garbled.len(), registry.nameless) {
+        (0, 1) => "an entry that names no session".to_string(),
+        (1, 0) => "an entry that cannot be read as a row".to_string(),
+        (garbled, 0) => format!("{garbled} entries that cannot be read as rows"),
+        (0, nameless) => format!("{nameless} entries that name no session"),
+        (garbled, nameless) => format!("{} entries that cannot be read as rows or name no session", garbled + nameless),
+    }
+}
+
+/// What `words` says is missing of the session's own `row`, judged: the
+/// row's own shape (`Row`) only while that row and its short id are the
+/// session's beyond doubt. A short id that is not the session's, or none,
+/// could name another session, and so could an entry of the list that cannot
+/// be read: then which session the row and its short id stand for is in
+/// doubt (`Doubt`), and the words say why. `short_said`: the words name a
+/// short id that falls short already.
+fn of_the_row(registry: &Registry, row: &AgentRow, session_id: &str, mut words: String, short_said: bool) -> Unclear {
+    let own_short = row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short));
+    if !own_short && !short_said {
+        match row.id.as_deref() {
+            Some(short) => words.push_str(&format!("; its short id `{}` is not this session's", quoted(short))),
+            None => words.push_str("; it has no short id"),
+        }
+    }
+    // Another session's row with the same short id: a command that takes the short id alone
+    // could mean either.
+    let shared = own_short && row.id.as_deref().is_some_and(|short| by_short_id(registry, short).is_none());
+    if shared {
+        words.push_str("; another session's row in the list has the same short id");
+    }
+    if registry.unreadable() > 0 {
+        words.push_str(&format!("; and the list has {}, which could be this session's or share its short id", unreadable_entries(registry)));
+    }
+    if own_short && !shared && registry.unreadable() == 0 {
+        Unclear::Row(words)
+    } else {
+        Unclear::Doubt(words)
+    }
+}
+
 /// What `registry` shows of the session `session_id` (its full id). `None`
 /// for a registry that could not be read.
 pub fn sight(registry: Option<&Registry>, session_id: &str) -> Sight {
-    let Some(registry) = registry else {
-        return Sight::Unknown;
-    };
-    if session_id.is_empty() || registry.garbled.iter().any(|id| id == session_id) {
-        return Sight::Unknown;
+    sight_and_why(registry, session_id).0
+}
+
+/// [`sight`], and when that is `Unknown`, why ([`Unclear`]): one judgment,
+/// so that the reason given is always the one the sight was decided by.
+pub fn sight_and_why(registry: Option<&Registry>, session_id: &str) -> (Sight, Option<Unclear>) {
+    match judge(registry, session_id) {
+        Ok(sight) => (sight, None),
+        Err(why) => (Sight::Unknown, Some(why)),
     }
-    let mut own = rows_of(registry, session_id);
-    let row = match (own.next(), own.next()) {
-        (Some(row), None) => row,
+}
+
+/// What the list shows of the session for certain, or why it does not say.
+fn judge(registry: Option<&Registry>, session_id: &str) -> Result<Sight, Unclear> {
+    let Some(registry) = registry else {
+        return Err(Unclear::Unread);
+    };
+    if session_id.is_empty() {
+        return Err(Unclear::Doubt("the run has no session id to look for".into()));
+    }
+    if registry.garbled.iter().any(|id| id == session_id) {
+        return Err(Unclear::Doubt("an entry of Claude Code's list for this session could not be read as a row".into()));
+    }
+    let own: Vec<&AgentRow> = rows_of(registry, session_id).collect();
+    let row = match own.as_slice() {
+        [row] => *row,
         // No row. It is gone only if no entry could be this session's.
-        (None, _) if registry.nameless == 0 => return Sight::Gone,
-        _ => return Sight::Unknown,
+        [] if registry.nameless == 0 => return Ok(Sight::Gone),
+        [] => {
+            let words = format!("Claude Code's list has no row for this session, but it has {}, which could be this session's", nameless_entries(registry.nameless));
+            return Err(Unclear::Doubt(words));
+        }
+        several => return Err(Unclear::Doubt(format!("Claude Code's list has {} rows for this session", several.len()))),
     };
     if let Some(pid) = row.pid {
         // What is plainly seen is reported even beside entries that cannot be
         // read. It grants nothing: only "no process" lets a session be woken.
         return match (pid > 0, row.status.as_deref()) {
-            (true, Some("busy")) => Sight::Working,
-            (true, Some("idle")) => Sight::Idle,
-            (true, Some("waiting")) => Sight::Waiting(row.waiting_for.clone().unwrap_or_default()),
-            _ => Sight::Unknown,
+            (true, Some("busy")) => Ok(Sight::Working),
+            (true, Some("idle")) => Ok(Sight::Idle),
+            (true, Some("waiting")) => Ok(Sight::Waiting(row.waiting_for.clone().unwrap_or_default())),
+            (false, _) => Err(of_the_row(registry, row, session_id, format!("Claude Code's list shows this session's row with a process id that names no process ({pid})"), false)),
+            (true, Some(status)) => {
+                let words = format!("Claude Code's list shows this session's row with a process id and a status bot-hq does not know (`{}`)", quoted(status));
+                Err(of_the_row(registry, row, session_id, words, false))
+            }
+            (true, None) => Err(of_the_row(registry, row, session_id, "Claude Code's list shows this session's row with a process id and no status".into(), false)),
         };
     }
     // No process id. That alone says nothing: the row must be the stopped row
     // as it was recorded, and no other entry may be about this session.
-    let stopped = row.kind.as_deref() == Some("background")
-        && matches!(row.state.as_deref(), Some("done" | "stopped"))
-        && row.status.is_none()
-        && row.waiting_for.is_none()
-        && row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short));
-    if stopped && registry.nameless == 0 {
-        Sight::NoProcess
-    } else {
-        Sight::Unknown
+    let mut short_of = Vec::new();
+    match row.kind.as_deref() {
+        Some("background") => {}
+        Some(kind) => short_of.push(format!("it is listed as `{}`, not as a background session", quoted(kind))),
+        None => short_of.push("it is not listed as a background session".to_string()),
     }
+    match row.state.as_deref() {
+        Some("done" | "stopped") => {}
+        Some(state) => short_of.push(format!("its state is `{}`, not `done` or `stopped`", quoted(state))),
+        None => short_of.push("it has no state".to_string()),
+    }
+    if let Some(status) = row.status.as_deref() {
+        short_of.push(format!("it has a status (`{}`)", quoted(status)));
+    }
+    if let Some(waits) = row.waiting_for.as_deref() {
+        short_of.push(format!("it says it waits (`{}`)", quoted(waits)));
+    }
+    match row.id.as_deref() {
+        Some(short) if short.len() == 8 && session_id.starts_with(short) => {}
+        Some(short) => short_of.push(format!("its short id `{}` is not this session's", quoted(short))),
+        None => short_of.push("it has no short id".to_string()),
+    }
+    if !short_of.is_empty() {
+        let words = format!("Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: {}", short_of.join("; "));
+        return Err(of_the_row(registry, row, session_id, words, true));
+    }
+    if registry.nameless > 0 {
+        let words = format!("Claude Code's list shows this session's row as stopped, but it also has {}, which could say otherwise", nameless_entries(registry.nameless));
+        return Err(Unclear::Doubt(words));
+    }
+    Ok(Sight::NoProcess)
 }
 
 fn rows_of<'a>(registry: &'a Registry, session_id: &'a str) -> impl Iterator<Item = &'a AgentRow> {
@@ -483,6 +639,219 @@ mod tests {
         assert_eq!(by_short_id(&registry, "ffffffff"), None);
         assert_eq!(row_of(&registry, OURS).and_then(|row| row.id.as_deref()), Some("2db186c2"));
         assert!(named(&registry, "").is_empty() && copies_of(&registry, "", OURS).is_empty(), "an empty name names nothing");
+    }
+
+    /// The row Claude Code 2.1.330 left for a background session whose worker
+    /// sat idle at its prompt, was retired, and whose service then shut down
+    /// with no worker left: still listed, `blocked`, with no process id and
+    /// no status. That is not the stopped row bot-hq wakes a session from,
+    /// and nothing in it says that no process will come back: not known.
+    fn retired(session: &str) -> String {
+        format!(r#"{{"cwd": "/private/tmp/repo/.claude/worktrees/bhq-pilot-t1-r1-a1b2", "id": "{}", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "sessionId": "{session}", "state": "blocked", "startedAt": 1794294383847}}"#, &session[..8])
+    }
+
+    /// What the list cannot say of a session comes with why, in words that
+    /// name what is missing; and a sight that is certain comes with none.
+    #[test]
+    fn what_cannot_be_told_comes_with_what_is_missing() {
+        let told = |rows: &str| {
+            let registry = parse(&recorded(rows)).unwrap();
+            sight_and_why(Some(&registry), OURS)
+        };
+        let unclear = |rows: &str| match told(rows) {
+            (Sight::Unknown, Some(why)) => why,
+            other => panic!("{rows}: {other:?}"),
+        };
+
+        // The retired worker's row: the session's own, read whole, and neither alive nor stopped.
+        let why = unclear(&retired(OURS));
+        assert_eq!(why.code(), "row_unclear");
+        assert_eq!(
+            why.words(),
+            "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`"
+        );
+        assert_eq!(why.stored(), format!("row_unclear: {}", why.words()));
+
+        // A list that cannot be read at all.
+        assert_eq!(sight_and_why(None, OURS), (Sight::Unknown, Some(Unclear::Unread)));
+        assert_eq!((Unclear::Unread.code(), Unclear::Unread.words().as_str()), ("registry_unreadable", "Claude Code's list of sessions could not be read"));
+
+        // Each way a row of its own falls short, named. While the row and its short id are the
+        // session's beyond doubt, what is missing is the row's own shape: unclear. A short id that
+        // is not the session's, or none, could name another session: in doubt.
+        for (row, missing, code) in [
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": 0, "state": "done"}}"#), "a process id that names no process (0)", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296, "status": "compacting", "state": "working"}}"#), "a process id and a status bot-hq does not know (`compacting`)", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296}}"#), "a process id and no status", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "kind": "interactive", "sessionId": "{OURS}", "state": "done"}}"#), "it is listed as `interactive`, not as a background session", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}"}}"#), "it has no state", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done", "status": "idle"}}"#), "it has a status (`idle`)", "row_unclear"),
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done", "waitingFor": "input needed"}}"#), "it says it waits (`input needed`)", "row_unclear"),
+            (format!(r#"{{"id": "ffffffff", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#), "its short id `ffffffff` is not this session's", "row_in_doubt"),
+            (format!(r#"{{"kind": "background", "sessionId": "{OURS}", "state": "done"}}"#), "it has no short id", "row_in_doubt"),
+            (format!(r#"{{"sessionId": "{OURS}", "pid": 38296, "status": "compacting"}}"#), "a status bot-hq does not know (`compacting`); it has no short id", "row_in_doubt"),
+            (format!(r#"{{"id": "ffffffff", "sessionId": "{OURS}", "pid": -1, "status": "busy"}}"#), "a process id that names no process (-1); its short id `ffffffff` is not this session's", "row_in_doubt"),
+        ] {
+            let why = unclear(&row);
+            assert_eq!(why.code(), code, "{row}");
+            assert!(why.words().contains(missing), "{row}: {}", why.words());
+        }
+        // Several shortfalls at once are all named, in one line.
+        let why = unclear(&format!(r#"{{"kind": "interactive", "sessionId": "{OURS}", "state": "blocked", "status": "idle"}}"#));
+        assert_eq!(why.code(), "row_in_doubt");
+        assert!(why.words().ends_with("it is listed as `interactive`, not as a background session; its state is `blocked`, not `done` or `stopped`; it has a status (`idle`); it has no short id"), "{}", why.words());
+        // Another session's row with the same short id: that short id could mean either.
+        let twin = r#"{"id": "2db186c2", "kind": "background", "sessionId": "2db186c2-0000-4000-8000-000000000000", "pid": 1, "status": "busy"}"#;
+        let why = unclear(&format!("{}, {twin}", retired(OURS)));
+        assert_eq!(why.code(), "row_in_doubt");
+        assert!(why.words().ends_with("; another session's row in the list has the same short id"), "{}", why.words());
+        // An entry of the list that cannot be read could be this session's, or share its short id:
+        // beside one, a row that does not say is in doubt too, and says so.
+        for (beside, also) in [("{}", "an entry that names no session"), (r#"{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}"#, "an entry that cannot be read as a row")] {
+            for row in [retired(OURS), format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296, "status": "compacting"}}"#)] {
+                let why = unclear(&format!("{row}, {beside}"));
+                assert_eq!(why.code(), "row_in_doubt", "{row} beside {beside}");
+                assert!(why.words().ends_with(&format!("; and the list has {also}, which could be this session's or share its short id")), "{}", why.words());
+            }
+        }
+
+        // What could be the session's cannot be told apart: in doubt, not unclear.
+        for (rows, missing) in [
+            (format!(r#"{{"sessionId": "{OURS}", "pid": "38296"}}"#), "an entry of Claude Code's list for this session could not be read as a row".to_string()),
+            ("{}".to_string(), "Claude Code's list has no row for this session, but it has an entry that names no session, which could be this session's".to_string()),
+            ("{}, []".to_string(), "Claude Code's list has no row for this session, but it has 2 entries that name no session, which could be this session's".to_string()),
+            (format!(r#"{{"sessionId": "{OURS}", "pid": 1, "status": "busy"}}, {{"sessionId": "{OURS}", "state": "done"}}"#), "Claude Code's list has 2 rows for this session".to_string()),
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}, {{}}"#), "Claude Code's list shows this session's row as stopped, but it also has an entry that names no session, which could say otherwise".to_string()),
+        ] {
+            let why = unclear(&rows);
+            assert_eq!((why.code(), why.words()), ("row_in_doubt", missing), "{rows}");
+        }
+
+        // What the list says for certain comes with no reason.
+        for (row, seen) in [
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": 7, "state": "working", "status": "busy"}}"#), Sight::Working),
+            (format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#), Sight::NoProcess),
+            (r#"{"id": "aaaaaaaa", "sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": 1, "status": "busy"}"#.to_string(), Sight::Gone),
+        ] {
+            assert_eq!(told(&row), (seen, None), "{row}");
+        }
+
+        // What the list shows of a value it should not hold is cut and kept to one line.
+        let long = "x".repeat(200);
+        let why = unclear(&format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "{long}\nnext"}}"#));
+        assert!(why.words().len() < 300 && !why.words().contains('\n'), "{}", why.words());
+    }
+
+    /// `sight` as it was before it gave reasons (base 8f45499), kept here word
+    /// for word as the oracle the judgment that gives them is held to.
+    fn sight_before_reasons(registry: Option<&Registry>, session_id: &str) -> Sight {
+        let Some(registry) = registry else {
+            return Sight::Unknown;
+        };
+        if session_id.is_empty() || registry.garbled.iter().any(|id| id == session_id) {
+            return Sight::Unknown;
+        }
+        let mut own = rows_of(registry, session_id);
+        let row = match (own.next(), own.next()) {
+            (Some(row), None) => row,
+            (None, _) if registry.nameless == 0 => return Sight::Gone,
+            _ => return Sight::Unknown,
+        };
+        if let Some(pid) = row.pid {
+            return match (pid > 0, row.status.as_deref()) {
+                (true, Some("busy")) => Sight::Working,
+                (true, Some("idle")) => Sight::Idle,
+                (true, Some("waiting")) => Sight::Waiting(row.waiting_for.clone().unwrap_or_default()),
+                _ => Sight::Unknown,
+            };
+        }
+        let stopped = row.kind.as_deref() == Some("background")
+            && matches!(row.state.as_deref(), Some("done" | "stopped"))
+            && row.status.is_none()
+            && row.waiting_for.is_none()
+            && row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short));
+        if stopped && registry.nameless == 0 {
+            Sight::NoProcess
+        } else {
+            Sight::Unknown
+        }
+    }
+
+    /// Giving reasons changed no sight: over every combination of the fields
+    /// a row of the session can have or lack, beside every kind of entry
+    /// that bears on it, `sight` says what it said before, and a reason comes
+    /// exactly with `Unknown`.
+    #[test]
+    fn giving_reasons_changed_no_sight() {
+        let field = |name: &str, value: Option<&str>| value.map(|value| format!(r#""{name}": {value}, "#)).unwrap_or_default();
+        let mut judged = 0;
+        for pid in [None, Some("null"), Some("0"), Some("-1"), Some("4242")] {
+            for status in [None, Some(r#""busy""#), Some(r#""idle""#), Some(r#""waiting""#), Some(r#""compacting""#)] {
+                for state in [None, Some(r#""done""#), Some(r#""stopped""#), Some(r#""blocked""#), Some(r#""working""#)] {
+                    for kind in [None, Some(r#""background""#), Some(r#""interactive""#)] {
+                        for id in [None, Some(r#""2db186c2""#), Some(r#""ffffffff""#)] {
+                            for waits in [None, Some(r#""input needed""#)] {
+                                let ours = format!(
+                                    r#"{{{}{}{}{}{}{}"sessionId": "{OURS}"}}"#,
+                                    field("pid", pid),
+                                    field("status", status),
+                                    field("state", state),
+                                    field("kind", kind),
+                                    field("id", id),
+                                    field("waitingFor", waits)
+                                );
+                                for beside in [
+                                    None,
+                                    Some("{}".to_string()),
+                                    Some(format!(r#"{{"sessionId": "{OURS}", "pid": "x"}}"#)),
+                                    Some(r#"{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}"#.to_string()),
+                                    Some(format!(r#"{{"sessionId": "{OURS}", "state": "done"}}"#)),
+                                ] {
+                                    for listed in [Some(ours.clone()), None] {
+                                        let rows: Vec<String> = listed.iter().cloned().chain(beside.clone()).collect();
+                                        let registry = parse(&format!("[{}]", rows.join(", "))).unwrap();
+                                        let (seen, why) = sight_and_why(Some(&registry), OURS);
+                                        assert_eq!(seen, sight_before_reasons(Some(&registry), OURS), "{rows:?}");
+                                        assert_eq!(why.is_some(), seen == Sight::Unknown, "{rows:?}: {why:?}");
+                                        judged += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(judged, 5 * 5 * 5 * 3 * 3 * 2 * 5 * 2);
+        assert_eq!(sight_and_why(None, OURS), (sight_before_reasons(None, OURS), Some(Unclear::Unread)));
+    }
+
+    /// A reason comes exactly when the sight is `Unknown`, for the rows the
+    /// other tests here read. (That the sight itself is unchanged is
+    /// `giving_reasons_changed_no_sight`'s, against the earlier `sight`.)
+    #[test]
+    fn the_reason_comes_with_unknown_and_only_with_it() {
+        let rows = [
+            retired(OURS),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "stopped"}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "pid": null, "state": "done"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296, "status": "waiting"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": 38296, "status": "idle", "state": "blocked"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "pid": -1, "status": "busy"}}"#),
+            format!(r#"{{"id": "2db186c2", "sessionId": "{OURS}", "state": "archived"}}"#),
+            format!(r#"{{"sessionId": "{OURS}"}}"#),
+            format!(r#"{{"sessionId": "{OURS}", "state": ["working"]}}"#),
+            format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "done"}}, "text""#),
+            r#"{"sessionId": "x", "pid": "38296"}"#.to_string(),
+            "null".to_string(),
+        ];
+        for row in rows {
+            let registry = parse(&recorded(&row)).unwrap();
+            let (seen, why) = sight_and_why(Some(&registry), OURS);
+            assert_eq!(why.is_some(), seen == Sight::Unknown, "{row}: {why:?}");
+        }
+        assert_eq!(sight_and_why(Some(&Registry::default()), ""), (Sight::Unknown, Some(Unclear::Doubt("the run has no session id to look for".into()))));
     }
 
     #[tokio::test]

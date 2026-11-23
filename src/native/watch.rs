@@ -10,11 +10,17 @@
 //! decide. And it finds what there is to ask the runner: to send a waiting
 //! message on, or to look again for the session of a start.
 //!
-//! - **What cannot be read changes nothing.** A list that cannot be read, or
-//!   one that does not say what a session is doing, leaves what was last
-//!   seen of it, and when (`runs.last_seen_at`). A record that is missing,
-//!   or not yet read to its end, leaves what the session was last known to
-//!   have said.
+//! - **What cannot be told is written down as not known, with why.** A list
+//!   that cannot be read, or one that does not say what a session is doing,
+//!   makes the run's sight `unknown`, with what is missing
+//!   (`runs.unknown_because`, from [`registry::sight_and_why`]): what a run
+//!   shows as its session's state now is never an earlier look's. What was
+//!   seen before is kept apart, as history, and never stands in for now:
+//!   when the list last said something certain of the session
+//!   (`runs.last_seen_at`), and when it last showed it alive, and how
+//!   (`runs.last_alive_at`, `runs.last_alive_sight`). A record that is
+//!   missing, or not yet read to its end, leaves what the session was last
+//!   known to have said.
 //! - **A run is read before the list is.** What the list then shows is
 //!   newer than what the look knows of the run, so the one thing a look
 //!   takes off a run, the mark of a session set going a moment ago
@@ -82,7 +88,7 @@ use tokio::sync::broadcast;
 use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
-use crate::native::registry::{self, AgentRow, Registry, Sight};
+use crate::native::registry::{self, AgentRow, Registry, Sight, Unclear};
 use crate::native::rest;
 use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
@@ -100,7 +106,7 @@ pub enum Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     /// What the list shows of its session: the state (as `runs.sight` now
-    /// has it), what it waits for, or where it works.
+    /// has it), what it waits for, where it works, or why it is not known.
     Sight(&'static str),
     /// What its session last said, or what it asks.
     Said,
@@ -303,6 +309,8 @@ struct Watched {
     project: String,
     session: Option<String>,
     sight: String,
+    /// Why what the list shows of the session is not known, when it is not.
+    unknown_because: Option<String>,
     waiting_for: Option<String>,
     worktree_path: Option<String>,
     transcript_path: Option<String>,
@@ -623,7 +631,7 @@ impl Watcher {
         let listed = self.read_list(kept, &mut changes).await;
         let seen = match &listed {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
-            None => HashMap::new(),
+            None => self.none_seen(&runs, &mut changes).await?,
         };
         for (run, sight) in &seen {
             let shown = match sight {
@@ -878,7 +886,7 @@ impl Watcher {
     /// Every run that has not ended, as it is now.
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
-            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path,
+            "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking, r.set_going_at, p.checkout_path,
                     r.name_tag, r.own_worktree
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
@@ -893,6 +901,7 @@ impl Watcher {
                 project: row.try_get("project")?,
                 session: row.try_get("claude_session_id")?,
                 sight: row.try_get("sight")?,
+                unknown_because: row.try_get("unknown_because")?,
                 waiting_for: row.try_get("waiting_for")?,
                 worktree_path: row.try_get("worktree_path")?,
                 transcript_path: row.try_get("transcript_path")?,
@@ -920,7 +929,8 @@ impl Watcher {
     }
 
     /// What the list shows of each run, written down where that changed.
-    /// Returns what it showed of every run it said something certain of.
+    /// Returns what it showed of every run that has a session, `Unknown`
+    /// included.
     async fn see_all(&self, runs: &[Watched], listed: &Registry, changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
         let mut seen = HashMap::new();
         for run in runs {
@@ -928,25 +938,72 @@ impl Watcher {
                 seen.insert(run.id, sight);
             }
         }
-        // One statement for all of them: when the list last said something of each.
-        sqlx::query("UPDATE runs SET last_seen_at = ? WHERE ended_at IS NULL AND id IN (SELECT value FROM json_each(?))")
-            .bind(now())
-            .bind(serde_json::to_string(&seen.keys().collect::<Vec<_>>())?)
-            .execute(self.db.pool())
-            .await?;
+        // One statement for all of them: when the list last said something certain of each, and,
+        // of each it showed alive, that this was the last time it was seen alive, and how.
+        // Not known is no sighting: it moves neither.
+        let certain: Vec<i64> = seen.iter().filter(|(_, sight)| **sight != Sight::Unknown).map(|(run, _)| *run).collect();
+        let alive: HashMap<String, &str> = seen.iter().filter(|(_, sight)| sight.is_alive()).map(|(run, sight)| (run.to_string(), sight.as_str())).collect();
+        sqlx::query(
+            "UPDATE runs
+                SET last_seen_at = ?1,
+                    last_alive_sight = COALESCE((SELECT value FROM json_each(?3) WHERE key = CAST(runs.id AS TEXT)), last_alive_sight),
+                    last_alive_at = CASE WHEN EXISTS (SELECT 1 FROM json_each(?3) WHERE key = CAST(runs.id AS TEXT)) THEN ?1 ELSE last_alive_at END
+              WHERE ended_at IS NULL AND id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(now())
+        .bind(serde_json::to_string(&certain)?)
+        .bind(serde_json::to_string(&alive)?)
+        .execute(self.db.pool())
+        .await?;
         Ok(seen)
     }
 
+    /// The list could not be read: what it shows of every run's session now
+    /// is not known, and that is written down, with why. When each was last
+    /// seen, and last seen alive, stands as it was.
+    async fn none_seen(&self, runs: &[Watched], changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
+        let mut seen = HashMap::new();
+        for run in runs.iter().filter(|run| run.session.is_some()) {
+            self.not_known(run, &Unclear::Unread, changes).await?;
+            seen.insert(run.id, Sight::Unknown);
+        }
+        Ok(seen)
+    }
+
+    /// What the list shows of a run's session now is not known, for `why`:
+    /// written down where the run has another word or another reason.
+    /// Where it works, and when it was last seen, are left as they were.
+    async fn not_known(&self, run: &Watched, why: &Unclear, changes: &mut Vec<Change>) -> Result<()> {
+        let because = why.stored();
+        if run.sight == Sight::Unknown.as_str() && run.unknown_because.as_deref() == Some(because.as_str()) && run.waiting_for.is_none() {
+            return Ok(());
+        }
+        // A run that ended since it was read keeps what was last seen of it.
+        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = ?, waiting_for = NULL WHERE id = ? AND ended_at IS NULL")
+            .bind(Sight::Unknown.as_str())
+            .bind(&because)
+            .bind(run.id)
+            .execute(self.db.pool())
+            .await?;
+        if written.rows_affected() == 1 {
+            self.say(changes, run.change(What::Sight(Sight::Unknown.as_str())));
+        }
+        Ok(())
+    }
+
     /// Write down what `listed` shows of one run's session, where that is
-    /// not what the run has. Returns what it shows, if it says.
+    /// not what the run has. Returns what it shows; `None` for a run that
+    /// has no session yet.
     async fn see(&self, run: &Watched, listed: &Registry, changes: &mut Vec<Change>) -> Result<Option<Sight>> {
         let Some(session) = run.session.as_deref() else {
             return Ok(None);
         };
-        let sight = registry::sight(Some(listed), session);
-        if sight == Sight::Unknown {
-            // The list does not say. What was last seen stands.
-            return Ok(None);
+        let (sight, why) = registry::sight_and_why(Some(listed), session);
+        if let Some(why) = why {
+            // The list does not say. That is what is seen now, with why; what was seen before is
+            // history, and kept as that (`last_seen_at`, `last_alive_*`).
+            self.not_known(run, &why, changes).await?;
+            return Ok(Some(sight));
         }
         if sight.is_alive() {
             if let Some(read) = &run.set_going_at {
@@ -962,7 +1019,7 @@ impl Watcher {
         }
         let waiting_for = sight.waiting_for().map(str::to_string);
         let place = place(registry::row_of(listed, session), run, &sight);
-        if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path {
+        if sight.as_str() == run.sight && waiting_for == run.waiting_for && place == run.worktree_path && run.unknown_because.is_none() {
             // Nothing the list shows has changed. But what there is to read of the run has, once
             // its own worktree is on record (its report can be reached from then on): that is said.
             if placed {
@@ -971,7 +1028,7 @@ impl Watcher {
             return Ok(Some(sight));
         }
         // A run that ended since it was read keeps what was last seen of it.
-        let written = sqlx::query("UPDATE runs SET sight = ?, waiting_for = ?, worktree_path = ? WHERE id = ? AND ended_at IS NULL")
+        let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = NULL, waiting_for = ?, worktree_path = ? WHERE id = ? AND ended_at IS NULL")
             .bind(sight.as_str())
             .bind(&waiting_for)
             .bind(&place)
@@ -1595,50 +1652,269 @@ mod tests {
         assert_eq!(w.list.reads(), 0);
     }
 
+    /// What a run keeps of its session apart from what the list shows now:
+    /// when it was last seen alive, and how.
+    async fn last_alive(w: &World, run: i64) -> (Option<String>, Option<String>) {
+        (w.of_run(run, "last_alive_sight").await, w.of_run(run, "last_alive_at").await)
+    }
+
     #[tokio::test]
-    async fn a_list_that_cannot_be_read_changes_nothing_and_is_said_once() {
+    async fn a_list_that_cannot_be_read_makes_what_is_seen_now_not_known_and_is_said_once() {
         let w = World::new().await;
         w.list.shows(vec![working(SESSIONS[0])]);
         assert_eq!(w.tick().await, [sight(1, "working")]);
-        w.run("UPDATE runs SET last_seen_at = 'when it was read' WHERE id = 1").await;
+        w.run("UPDATE runs SET last_seen_at = 'when it was read', last_alive_at = 'when it was read' WHERE id = 1").await;
 
         w.list.cannot_be_read();
-        assert_eq!(w.tick().await, [Change::List { readable: false }]);
+        assert_eq!(w.tick().await, [Change::List { readable: false }, sight(1, "unknown")]);
         assert_eq!(w.tick().await, [], "said once, not at every look");
-        // What was last seen stands, and so does when.
-        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("working"));
+        // What is seen now is not known, and why; when it was last seen, and seen alive, stands apart.
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("unknown"));
+        assert_eq!(w.of_run(1, "unknown_because").await.as_deref(), Some("registry_unreadable: Claude Code's list of sessions could not be read"));
         assert_eq!(w.of_run(1, "last_seen_at").await.as_deref(), Some("when it was read"));
+        assert_eq!(last_alive(&w, 1).await, (Some("working".into()), Some("when it was read".into())));
 
         w.list.shows(vec![stopped(SESSIONS[0])]);
         assert_eq!(w.tick().await, [Change::List { readable: true }, sight(1, "no_process")]);
+        assert_eq!(w.of_run(1, "unknown_because").await, None, "a reason outlived what it was the reason for");
         assert_ne!(w.of_run(1, "last_seen_at").await.as_deref(), Some("when it was read"));
+        assert_eq!(last_alive(&w, 1).await, (Some("working".into()), Some("when it was read".into())), "no process is not a sighting of one");
 
         // A watcher whose first look cannot read the list says so; one whose first look can says nothing of it.
         let fresh = w.begun_again(AT_ONCE);
         assert_eq!(fresh.tick().await.unwrap(), []);
         w.list.cannot_be_read();
         let fresh = w.begun_again(AT_ONCE);
-        assert_eq!(fresh.tick().await.unwrap(), [Change::List { readable: false }]);
+        assert_eq!(fresh.tick().await.unwrap(), [Change::List { readable: false }, sight(1, "unknown")]);
     }
 
     #[tokio::test]
-    async fn what_the_list_does_not_say_of_a_session_leaves_what_was_last_seen_of_it() {
+    async fn what_the_list_does_not_say_of_a_session_is_written_down_as_not_known_with_why() {
         let w = World::new().await;
         w.a_run(2, Some(SESSIONS[1])).await;
         w.list.shows(vec![working(SESSIONS[0]), stopped(SESSIONS[1])]);
         assert_eq!(w.tick().await, [sight(1, "working"), sight(2, "no_process")]);
         w.run("UPDATE runs SET last_seen_at = 'when it was read'").await;
+        let first_alive = last_alive(&w, 1).await;
+        assert_eq!(first_alive.0.as_deref(), Some("working"));
+        assert_eq!(last_alive(&w, 2).await, (None, None), "a session never seen alive has no last sighting alive");
         // The first session's entry cannot be read as a row; the second's can.
         w.list.shows(vec![json!({"sessionId": SESSIONS[0], "pid": "not a number"}), alive(SESSIONS[1], "busy", CHECKOUT)]);
-        assert_eq!(w.tick().await, [sight(2, "working")]);
-        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("working"));
-        assert_eq!(w.of_run(1, "last_seen_at").await.as_deref(), Some("when it was read"));
+        assert_eq!(w.tick().await, [sight(1, "unknown"), sight(2, "working")]);
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("unknown"));
+        assert_eq!(w.of_run(1, "unknown_because").await.as_deref(), Some("row_in_doubt: an entry of Claude Code's list for this session could not be read as a row"));
+        assert_eq!(w.of_run(1, "last_seen_at").await.as_deref(), Some("when it was read"), "not known is no sighting");
+        assert_eq!(last_alive(&w, 1).await, first_alive);
         assert_ne!(w.of_run(2, "last_seen_at").await.as_deref(), Some("when it was read"));
-        // An entry that names no session could be about any: "no process" and "gone" are not said beside it.
+        assert_eq!(last_alive(&w, 2).await.0.as_deref(), Some("working"));
+        // An entry that names no session could be about any: "no process" and "gone" are not said beside it,
+        // and why is said anew.
         w.list.shows(vec![json!({"kind": "background", "state": "done"}), stopped(SESSIONS[1])]);
+        assert_eq!(w.tick().await, [sight(1, "unknown"), sight(2, "unknown")]);
+        assert_eq!(
+            w.of_run(1, "unknown_because").await.as_deref(),
+            Some("row_in_doubt: Claude Code's list has no row for this session, but it has an entry that names no session, which could be this session's")
+        );
+        assert_eq!(
+            w.of_run(2, "unknown_because").await.as_deref(),
+            Some("row_in_doubt: Claude Code's list shows this session's row as stopped, but it also has an entry that names no session, which could say otherwise")
+        );
+        assert_eq!(last_alive(&w, 2).await.0.as_deref(), Some("working"));
+        assert_eq!(w.tick().await, [], "the same reason is not said twice");
+    }
+
+    /// The row Claude Code 2.1.330 leaves for a session whose worker sat idle
+    /// at its prompt and was retired: still listed, `blocked`, with no process
+    /// id and no status.
+    fn retired(session: &str) -> Value {
+        json!({"id": &session[..8], "sessionId": session, "kind": "background", "cwd": CHECKOUT, "state": "blocked", "startedAt": 1})
+    }
+
+    const RETIRED_WHY: &str = "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+
+    /// The reproducer of 2026-11-23: a session last seen idle whose worker
+    /// Claude Code retired. What the list shows of it now is written down as
+    /// not known, with what is missing; that it was last seen idle, and
+    /// when, is kept apart and is not what it is doing now.
+    #[tokio::test]
+    async fn a_retired_workers_row_is_not_known_and_its_last_idle_sighting_is_history() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        assert_eq!(w.tick().await, [sight(1, "idle")]);
+        let seen_idle = w.of_run(1, "last_seen_at").await;
+        assert!(seen_idle.is_some());
+        assert_eq!(last_alive(&w, 1).await, (Some("idle".into()), seen_idle.clone()), "seen alive now is the last sighting alive");
+
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "unknown")]);
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("unknown"), "the idle of an earlier look stood in for now");
+        assert_eq!(w.of_run(1, "unknown_because").await.as_deref(), Some(RETIRED_WHY));
+        assert_eq!(w.of_run(1, "waiting_for").await, None);
+        assert_eq!(w.of_run(1, "last_seen_at").await, seen_idle, "when the list last said something certain of it");
+        assert_eq!(last_alive(&w, 1).await, (Some("idle".into()), seen_idle.clone()));
+        // Looked at again and again: nothing new, nothing said, nothing kept moves.
         assert_eq!(w.tick().await, []);
-        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("working"));
-        assert_eq!(w.of_run(2, "sight").await.as_deref(), Some("working"));
+        assert_eq!(w.tick().await, []);
+        assert_eq!(last_alive(&w, 1).await, (Some("idle".into()), seen_idle));
+        assert!(w.list.woken().is_empty());
+    }
+
+    /// The unknown-only branch, and the recovery from it. A message for a
+    /// session the list does not say anything certain of is kept, never
+    /// sent on a guess, and the reason it waits names what is missing;
+    /// Deliver now is refused on that evidence and stops nothing. When the
+    /// list shows the session stopped as recorded, the look that sees it
+    /// has the runner wake it with that same message, claimed once.
+    #[tokio::test]
+    async fn a_message_for_a_session_not_known_waits_and_goes_once_the_list_shows_it_stopped() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.tick().await;
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "unknown")]);
+
+        // The message is kept, and why it waits names what is missing.
+        let (tag, report) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        assert_eq!((report.state, report.code), (State::Nothing, "row_unclear"), "{report:?}");
+        assert!(report.text.contains("its state is `blocked`") && report.text.contains("cannot be told"), "{}", report.text);
+        let because = w.of_run(1, "waits_because").await.unwrap();
+        assert!(because.starts_with("row_unclear: Claude Code's list shows this session's row with no process id"), "{because}");
+        // However often it is looked at, nothing is sent, claimed or written down as begun.
+        for _ in 0..3 {
+            w.tick().await;
+        }
+        assert_eq!(w.state_of(&tag).await, "queued");
+        assert!(w.list.woken().is_empty(), "a session that cannot be told was woken");
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(ops, 0);
+        // Deliver now is refused on this evidence, and stops nothing.
+        let refused = w.runner.deliver_now(1, crate::native::runner::Actor::User).await.unwrap();
+        assert_eq!((refused.state, refused.code), (State::Failed, "row_unclear"), "{refused:?}");
+        assert!(refused.text.contains("Nothing was stopped"), "{}", refused.text);
+        assert_eq!(w.state_of(&tag).await, "queued");
+        assert!(w.list.woken().is_empty());
+
+        // Fresh evidence: the list shows the session stopped as recorded. The look that sees it has the
+        // runner wake it, with the message that waited, which is claimed once for that wake.
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&sight(1, "no_process")) && changes.contains(&of(1, What::Wake("woke"))), "{changes:?}");
+        assert_eq!(w.of_run(1, "unknown_because").await, None);
+        assert_eq!(w.list.woken(), [(SESSIONS[0].to_string(), reason(&tag))]);
+        let (state, route, offers): (String, Option<String>, i64) =
+            sqlx::query_as("SELECT state, claim_route, offers FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), route.as_deref(), offers), ("claimed", Some("resume"), 1));
+        // The woken session works; nothing is woken twice, and it is seen alive anew.
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        w.tick().await;
+        assert_eq!(w.list.woken().len(), 1, "the message was sent twice");
+        assert_eq!(last_alive(&w, 1).await.0.as_deref(), Some("working"));
+        assert_eq!(w.of_run(1, "waits_because").await, None);
+    }
+
+    /// Recovery the other way: the list shows the session alive again. Fresh
+    /// evidence takes the place of what was not known, and the message waits
+    /// for that session's turn end, as it does for any session that is alive
+    /// (what a turn end then does with it is the hook's, tested there).
+    #[tokio::test]
+    async fn a_session_not_known_that_is_seen_alive_again_has_its_message_wait_for_its_turn_end() {
+        let w = World::new().await;
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        assert_eq!(w.tick().await, [sight(1, "unknown")]);
+        assert_eq!(last_alive(&w, 1).await, (None, None));
+        let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&sight(1, "idle")) && changes.contains(&of(1, What::Waits)), "{changes:?}");
+        assert_eq!(w.of_run(1, "unknown_because").await, None);
+        assert_eq!(last_alive(&w, 1).await.0.as_deref(), Some("idle"));
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("waits_for_the_turn_end: "));
+        assert_eq!(w.state_of(&tag).await, "queued");
+        assert!(w.list.woken().is_empty(), "a session that is alive was woken");
+    }
+
+    /// Open the terminal of task 1's session through the runner, as a view
+    /// does: `Ok` with whether it wakes the session and the short id its
+    /// client was to attach to, or the runner's refusal.
+    async fn open_terminal(w: &World) -> Result<(bool, String), crate::native::runner::Report> {
+        let short = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let noted = short.clone();
+        let opened = w
+            .runner
+            .open_view(
+                1,
+                None,
+                |_| async { None::<&'static str> },
+                move |_, short, _| async move {
+                    *noted.lock().unwrap() = short;
+                    Ok("a terminal")
+                },
+                |_, terminal| terminal,
+            )
+            .await
+            .unwrap();
+        let short = short.lock().unwrap().clone();
+        opened.map(|viewed| (viewed.wakes, short))
+    }
+
+    /// The terminal-access acceptance, with the recovery: while the session
+    /// is not known its terminal is refused and nothing is written down; once
+    /// the list shows it stopped, the look wakes the run's own session with
+    /// the message that waited, once; and its terminal then opens on that
+    /// same session, attaching to it as it runs, with no second wake.
+    #[tokio::test]
+    async fn after_the_recovery_the_terminal_opens_on_the_runs_own_session_and_nothing_is_woken_twice() {
+        let w = World::new().await;
+        // A terminal's client is started in the project's checkout, which has to be there.
+        let checkout = w.projects.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        sqlx::query("UPDATE projects_native SET checkout_path = ? WHERE project = 'pilot'").bind(checkout.to_string_lossy().as_ref()).execute(w.db.pool()).await.unwrap();
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.tick().await;
+        let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        let refused = open_terminal(&w).await.expect_err("a terminal was opened on a row that does not say");
+        assert_eq!((refused.state, refused.code), (State::Nothing, "row_unclear"));
+        let ops = || async { sqlx::query_scalar::<_, String>("SELECT kind || ' ' || state FROM ops ORDER BY id").fetch_all(w.db.pool()).await.unwrap() };
+        let attached: i64 = sqlx::query_scalar("SELECT attached FROM runs WHERE id = 1").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((ops().await, attached), (Vec::<String>::new(), 0), "something of an opening was written down for a refused one");
+
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.tick().await;
+        assert_eq!(w.list.woken(), [(SESSIONS[0].to_string(), reason(&tag))], "the run's own session was not woken with the message that waited");
+        assert_eq!(w.tick().await, [sight(1, "working")]);
+        // Its terminal now attaches to the session as it runs: nothing wakes it a second time.
+        assert_eq!(open_terminal(&w).await.expect("refused"), (false, SESSIONS[0][..8].to_string()));
+        w.tick().await;
+        assert_eq!(w.list.woken().len(), 1, "the session was woken twice");
+        assert_eq!(ops().await, ["resume succeeded", "attach running"]);
+    }
+
+    /// The recovery keeps to what keeps any wake back: a hold, and an open
+    /// view. Neither is passed by fresh evidence; once it is gone, the
+    /// message goes, once.
+    #[tokio::test]
+    async fn recovery_from_not_known_keeps_to_a_hold_and_to_an_open_view() {
+        let w = World::new().await;
+        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.tick().await;
+        let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
+        w.runner.hold(1, true, crate::native::runner::Actor::User).await.unwrap();
+        w.follow_ups.set_attached(1, true).await.unwrap();
+
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        w.tick().await;
+        w.tick().await;
+        assert!(w.list.woken().is_empty() && w.state_of(&tag).await == "queued", "a held task's session was woken");
+        w.runner.hold(1, false, crate::native::runner::Actor::User).await.unwrap();
+        w.tick().await;
+        assert!(w.list.woken().is_empty() && w.state_of(&tag).await == "queued", "a session open in a view was woken");
+        assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("open_in_a_view: "));
+        w.follow_ups.set_attached(1, false).await.unwrap();
+        w.tick().await;
+        assert_eq!(w.list.woken(), [(SESSIONS[0].to_string(), reason(&tag))]);
+        w.tick().await;
+        assert_eq!(w.list.woken().len(), 1);
     }
 
     #[tokio::test]
@@ -1907,7 +2183,7 @@ mod tests {
         w.list.cannot_be_read();
         let tag = w.gone_out(Route::TurnEnd).await;
         w.writes(SESSIONS[0], &[feedback_row(SESSIONS[0], LATER, &reason(&tag))]);
-        assert_eq!(w.tick().await, [Change::List { readable: false }, message(1, &tag, "accepted")]);
+        assert_eq!(w.tick().await, [Change::List { readable: false }, sight(1, "unknown"), message(1, &tag, "accepted")]);
     }
 
     #[tokio::test]

@@ -598,6 +598,8 @@ mod tests {
         told: Mutex<Vec<(String, bool)>>,
         /// The terminals, to look at when it is told something.
         terminals: Mutex<Option<Arc<TerminalRegistry>>>,
+        /// When set, the list cannot be read.
+        unreadable: Mutex<bool>,
     }
 
     impl Listing {
@@ -628,6 +630,9 @@ mod tests {
                 let gate = self.gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
+                }
+                if *self.unreadable.lock().unwrap() {
+                    return CliReply { ran: Ran::Finished { code: Some(1) }, stdout: String::new(), stderr: "error: the service could not be reached\n".into() };
                 }
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() }
             })
@@ -754,6 +759,18 @@ mod tests {
             *self.list.rows.lock().unwrap() = vec![row];
         }
 
+        /// The list shows the session as Claude Code 2.1.330 lists one whose idle worker it
+        /// retired: its own row, `blocked`, with no process id and no status.
+        fn shows_retired(&self) {
+            let row = json!({"id": &SESSION[..8], "sessionId": SESSION, "kind": "background", "cwd": self.checkout().display().to_string(), "state": "blocked", "startedAt": 1});
+            *self.list.rows.lock().unwrap() = vec![row];
+        }
+
+        /// The short id each start of the stand-in client was given, when its script writes it to `../starts`.
+        fn started_for(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("starts")).map_or(Vec::new(), |said| said.lines().map(str::to_string).collect())
+        }
+
         async fn attached(&self) -> i64 {
             sqlx::query_scalar("SELECT attached FROM runs WHERE id = 1").fetch_one(self.db.pool()).await.unwrap()
         }
@@ -834,6 +851,77 @@ mod tests {
         assert_eq!((again.terminal, again.end), (term.id(), again.snapshot.len() as u64));
         assert!(again.end > 0, "the terminal had printed nothing: where its snapshot ends was not tested");
         assert!(w.views.close(1, 2).await.unwrap());
+    }
+
+    /// A stand-in client that writes the short id it was given to `../starts`, then behaves as
+    /// [`LEAVES`]: it leaves with 0 on the key for leaving.
+    const RECORDS_AND_LEAVES: &str = "echo \"$1\" >> ../starts; stty -isig -icanon -echo min 1 time 0; echo ready; key=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); [ \"$key\" = 1a ] && exit 0; exit 9";
+
+    /// The terminal-access acceptance of 2026-11-23, on a real terminal with
+    /// a stand-in client. While what the list shows of the session cannot be
+    /// told (the row Claude Code 2.1.330 leaves for a retired worker,
+    /// `blocked` with no process id and no status; or a list that cannot be
+    /// read), no terminal is made and nothing is written down, and the
+    /// refusal says what is missing and when it can be asked for again. Once the list
+    /// shows the session again, its terminal opens for real, on the run's
+    /// own session. A terminal that is open stays usable whatever the list
+    /// shows meanwhile, and its client is not started twice; and a session
+    /// that opening wakes is not woken a second time with a message beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_the_list_cannot_vouch_for_is_not_made_and_opens_for_real_once_it_can() {
+        let w = World::pacing(RECORDS_AND_LEAVES, PATIENT).await;
+        let refused_on = |w: &World| {
+            let views = w.views.clone();
+            async move { views.open(1, None, None).await.unwrap().expect_err("a terminal was opened that the list could not vouch for") }
+        };
+        // Not known: the retired worker's row, then a list that cannot be read.
+        w.shows_retired();
+        let refused = refused_on(&w).await;
+        assert_eq!((refused.state, refused.code), (State::Nothing, "row_unclear"), "{refused:?}");
+        assert!(refused.text.contains("its state is `blocked`, not `done` or `stopped`"), "{}", refused.text);
+        assert!(refused.text.contains("It can be asked for again once the list shows the session alive or stopped"), "{}", refused.text);
+        *w.list.unreadable.lock().unwrap() = true;
+        let refused = refused_on(&w).await;
+        assert_eq!((refused.state, refused.code), (State::Nothing, "registry_unreadable"), "{refused:?}");
+        assert!(refused.text.starts_with("Claude Code's list of sessions could not be read"), "{}", refused.text);
+        *w.list.unreadable.lock().unwrap() = false;
+        assert!(w.terminals.get_any(&key(1)).await.is_none(), "a terminal was made");
+        assert_eq!((w.record().await, w.starts()), (on_record(0, &[]), 0), "something was written down or started for a refused opening");
+
+        // Fresh and certain: alive. The terminal opens for real, its client given the run's own short id.
+        w.shows(true);
+        let opened = w.open().await;
+        assert!(!opened.wakes);
+        eventually!(w.starts() == 1, "the client was not started");
+        // Its client reads its keys itself from `ready` on: a key for leaving written before that is lost.
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "the client never became ready: {:?}", printed(&term));
+        assert_eq!(w.started_for(), ["2db186c2"]);
+        assert_eq!(w.record().await, on_record(1, &["attach running"]));
+        // The list cannot say again: the terminal that is open is shown again, and nothing is started or written.
+        w.shows_retired();
+        let again = w.open().await;
+        assert_eq!((again.terminal, again.wakes), (opened.terminal, false));
+        assert_eq!((w.starts(), w.record().await), (1, on_record(1, &["attach running"])));
+        // Its client leaves when its view is closed, which settles the opening. A new one is refused again.
+        assert!(w.views.close(1, again.view).await.unwrap());
+        assert_eq!(w.record().await, on_record(0, &["attach succeeded"]));
+        assert_eq!(refused_on(&w).await.code, "row_unclear");
+
+        // Fresh and certain: stopped as recorded. Opening it wakes it, on the run's own session, and the
+        // message that waits is not sent with a second wake beside it.
+        w.follow_ups.enqueue(1, "Also update the README.", crate::native::hook::Sender::User).await.unwrap();
+        w.shows(false);
+        let woke = w.open().await;
+        assert!(woke.wakes);
+        eventually!(w.starts() == 2, "the client was not started again");
+        let term = w.terminal().await;
+        eventually!(printed(&term).contains("ready"), "the client never became ready: {:?}", printed(&term));
+        assert_eq!(w.started_for(), ["2db186c2", "2db186c2"]);
+        let pumped = w.runner.pump(1).await.unwrap();
+        assert_eq!((pumped.state, pumped.code), (State::Nothing, "open_in_a_view"), "{pumped:?}");
+        assert_eq!(w.ops().await, ["attach succeeded", "attach running"], "a wake was made beside the opening");
+        assert!(w.views.close(1, woke.view).await.unwrap());
     }
 
     /// A second view of a task shows the terminal that is there: its client

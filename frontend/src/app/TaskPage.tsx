@@ -52,7 +52,10 @@ import {
   opWords,
   marksFor,
   requestedWords,
+  lastSeenAlive,
   messageNotes,
+  sightNotes,
+  terminalNote,
   startRequestNotes,
   startRequestWords,
   roomStopWords,
@@ -165,6 +168,8 @@ function TaskPageOf() {
   const detail = page?.detail ?? null;
   const row: TaskView | null = detail?.task ?? null;
   const live = row?.run ?? null;
+  // When its session was last seen alive, while that is history and not now.
+  const alive = live ? lastSeenAlive(live) : null;
   // Why the task is not offered its way back to an idea now, if it is not.
   const idea = row ? ideaNote(row) : null;
 
@@ -543,7 +548,8 @@ function TaskPageOf() {
                   <span className="font-code-sm text-code-sm text-on-surface-variant">
                     {live.name}
                     {live.short && ` · ${live.short}`}
-                    {live.last_seen_at && (
+                    {/* The time of what the list shows now: not shown for "not known", which no look saw. */}
+                    {live.last_seen_at && live.sight !== "unknown" && (
                       <>
                         {" · seen "}
                         <RelativeTime iso={live.last_seen_at} fallback="at a time that cannot be read" />
@@ -551,6 +557,12 @@ function TaskPageOf() {
                     )}
                   </span>
                 </div>
+                {alive && (
+                  <p className="mt-1 font-code-sm text-code-sm text-muted">
+                    Last seen alive ({alive.word}) <RelativeTime iso={alive.at} fallback="at a time that cannot be read" />: what it
+                    was doing then, not now.
+                  </p>
+                )}
                 {live.waiting_for && live.sight !== "waiting" && (
                   <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{live.waiting_for}</p>
                 )}
@@ -571,7 +583,7 @@ function TaskPageOf() {
                   </p>
                 )}
                 {liveDetail && <RequestedLine run={liveDetail.run.id} requested={liveDetail.requested} className="mt-1" />}
-                <NoteLines notes={[...messageNotes(row), ...unsettled.notes]} className="mt-1" />
+                <NoteLines notes={[...sightNotes(live), ...messageNotes(row), ...unsettled.notes]} className="mt-1" />
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {actions.includes("deliver_now") && (
                     <Button size="sm" tone="warning" disabled={busy} onClick={() => setAsking({ kind: "deliver_now", run: live.id })}>
@@ -647,7 +659,13 @@ function TaskPageOf() {
           {live && live.session !== null && (
             <section className="mb-6" aria-label="The session's terminal">
               <h3 className="mb-2 font-headline-md text-headline-md">Terminal</h3>
-              {pane === null ? (
+              {pane === null && !actions.includes("open") ? (
+                // bot-hq refuses a new terminal on what the list showed at the last look: not offered,
+                // and what keeps it back, and when it can be opened, is said instead.
+                <p className="font-code-sm text-code-sm text-on-surface-variant">
+                  {terminalNote(live) ?? "Its terminal cannot be opened now."}
+                </p>
+              ) : pane === null ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button size="sm" disabled={busy} onClick={() => openTerminal(live.id)}>
                     {live.attached ? "Show its terminal" : "Open its terminal"}
@@ -677,9 +695,14 @@ function TaskPageOf() {
                             ? "This terminal's client has ended; what you see is its last screen. The session itself is not stopped by that."
                             : "The task has another session now; what you see is the last screen of the earlier one's terminal."}
                         </span>
-                        <Button size="sm" disabled={busy} onClick={() => openTerminal(live.id)}>
-                          {opened?.run === live.id ? "Open it again" : "Open the new session's terminal"}
-                        </Button>
+                        {actions.includes("open") ? (
+                          <Button size="sm" disabled={busy} onClick={() => openTerminal(live.id)}>
+                            {opened?.run === live.id ? "Open it again" : "Open the new session's terminal"}
+                          </Button>
+                        ) : (
+                          // A new terminal is refused on what the list showed: why stands where its button was.
+                          <span className="font-code-sm text-code-sm text-on-surface-variant">{terminalNote(live) ?? "Its terminal cannot be opened now."}</span>
+                        )}
                         {live.sight === "no_process" && (
                           <span className="font-code-sm text-code-sm text-muted">The session is asleep: opening its terminal wakes it.</span>
                         )}
@@ -720,9 +743,12 @@ function TaskPageOf() {
                   <span className="font-code-sm text-code-sm text-muted">
                     It is saved first. A session that is asleep is woken with it; one that is working is given it when its turn ends.
                     One that is idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the
-                    message waits, and Deliver now sends it.
+                    {/* Deliver now is promised only where it could go: not refused on what the list showed, no hold, no open view. */}
+                    {live?.refused.includes("deliver_now") || row?.hold || live?.attached ? " message waits." : " message waits, and Deliver now sends it."}
                   </span>
                 </div>
+                {/* What the session is seen doing now decides more than the words above: said here too. */}
+                {live && <NoteLines notes={sightNotes(live)} className="mt-1" />}
               </div>
             ) : (
               <p className="font-body-md text-body-md text-muted">A message is for a session: this task has none to send it to.</p>

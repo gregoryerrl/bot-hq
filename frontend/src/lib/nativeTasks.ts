@@ -210,8 +210,17 @@ export const MARK_LABEL: Record<string, string> = {
 // What a session was last seen doing.
 // ---------------------------------------------------------------------------
 
-/** The run's session as Claude Code's list last showed it. */
-export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for">): Worded & { detail: string | null } {
+/** What is missing, from a run's `unknown_because` (`<code>: <words>`): the words. */
+function unknownWords(run: Pick<RunView, "unknown_because">): string | null {
+  const why = run.unknown_because;
+  if (!why) return null;
+  const at = why.indexOf(": ");
+  return at < 0 ? why : why.slice(at + 2);
+}
+
+/** The run's session as Claude Code's list showed it at bot-hq's last look:
+ *  never an earlier look's word. When that is not known, what is missing. */
+export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because">): Worded & { detail: string | null } {
   if (run.session === null) {
     return { label: "No session yet", tone: "neutral", detail: "its start has not been seen to arrive" };
   }
@@ -227,10 +236,100 @@ export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for
     case "gone":
       return { label: "Gone", tone: "error", detail: "Claude Code no longer lists it" };
     case "unknown":
-      return { label: "Not known", tone: "warning", detail: "what Claude Code's list shows of it could not be told" };
+      // Every look writes why it could not tell; no reason yet means no look has been made.
+      return { label: "Not known", tone: "warning", detail: unknownWords(run) ?? "bot-hq has not looked at it in Claude Code's list yet" };
     default:
       return { label: run.sight, tone: "neutral", detail: null };
   }
+}
+
+/** The sights of a session that has a process. */
+const ALIVE = ["working", "idle", "waiting"];
+
+/** How a session was seen alive, in words. */
+const ALIVE_WORD: Record<string, string> = { working: "working", idle: "idle", waiting: "waiting for you" };
+
+/**
+ * When the session was last seen alive, and how: history, kept apart from
+ * what is seen now, and never a sign that it runs now. `null` while it is
+ * seen alive now (that is now, not history), and for a session no look has
+ * seen alive.
+ */
+export function lastSeenAlive(run: Pick<RunView, "sight" | "last_alive_sight" | "last_alive_at">): { word: string; at: string } | null {
+  if (ALIVE.includes(run.sight) || !run.last_alive_sight || !run.last_alive_at) return null;
+  return { word: ALIVE_WORD[run.last_alive_sight] ?? run.last_alive_sight, at: run.last_alive_at };
+}
+
+/** The planner's words for what bot-hq refuses on the evidence a run records (`RunView.refused`). */
+const REFUSED_WORD: Record<string, string> = {
+  deliver_now: "Deliver now",
+  stop: "Stop",
+  open: "opening its terminal",
+  remove: "removing its session",
+};
+
+const refusedWords = (run: Pick<RunView, "refused">) => run.refused.map((one) => REFUSED_WORD[one] ?? one).join(", ");
+
+/**
+ * What the evidence about a session means while it reaches nothing: for a
+ * session whose state now is not known, what is missing, what becomes of a
+ * message meanwhile, and what is not offered because bot-hq refuses it on
+ * that evidence; for a session that is gone, the same. Nothing for a run
+ * that has no session yet, or one seen alive or asleep.
+ */
+export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "refused">): Note[] {
+  if (run.session === null) return [];
+  const refused = run.refused.length > 0 ? refusedWords(run) : null;
+  if (run.sight === "unknown" && run.unknown_because === null) {
+    // No look of this build has written anything of it yet: nothing is claimed of evidence there is none of.
+    return [
+      {
+        tone: "neutral",
+        text: "bot-hq has not looked at this session in Claude Code's list yet, which it does within seconds; until then Deliver now, Stop, a new terminal and its removal wait for that look.",
+      },
+    ];
+  }
+  if (run.sight === "unknown") {
+    const why = unknownWords(run) ?? "what Claude Code's list shows of it could not be told";
+    // A turn end's claim does not look at the list: a session that is alive after all takes the message then.
+    const text =
+      `What Claude Code's list shows of the session now is not known: ${why}. ` +
+      "A message is kept: it goes at the session's next turn end, if the session is alive and has one, or with a wake once the list shows it stopped; " +
+      "bot-hq does not wake or stop the session by itself on this evidence." +
+      (refused
+        ? ` Not offered meanwhile, because bot-hq refuses them on this evidence: ${refused}.` +
+          " Each comes back, where it applies, once the list shows the session alive or stopped; a terminal that is already open stays usable."
+        : "") +
+      (run.refused.includes("remove") ? "" : " Its session can still be removed, from the task's page: that ends this run.");
+    return [{ tone: "warning", text }];
+  }
+  if (run.sight === "gone") {
+    const text = "Claude Code no longer lists the session: nothing reaches it." + (refused ? ` Not offered, because bot-hq refuses them on this evidence: ${refused}.` : "");
+    return [{ tone: "error", text }];
+  }
+  return [];
+}
+
+/**
+ * What keeps a NEW terminal of the session from being opened, and when it
+ * can be: `null` when nothing does. A terminal whose client still runs is
+ * shown again whatever this says (the backend shows it again before it looks
+ * at the list), so the words say that too.
+ */
+export function terminalNote(run: Pick<RunView, "sight" | "unknown_because" | "refused">): string | null {
+  if (!run.refused.includes("open")) return null;
+  if (run.sight === "gone") return "Claude Code no longer lists the session: there is no terminal to open.";
+  if (run.sight === "unknown" && run.unknown_because === null) {
+    // No look has been made yet: said as that, as the chip and the session's note say it.
+    return "Its terminal cannot be opened yet: bot-hq has not looked at the session in Claude Code's list yet, which it does within seconds; a terminal that is already open stays usable.";
+  }
+  const why = unknownWords(run) ?? "what Claude Code's list shows of it could not be told";
+  return (
+    `Its terminal cannot be opened now: ${why}. ` +
+    "Whether the session has a process cannot be told, and bot-hq does not start a terminal client on a guess. " +
+    "It is offered again as soon as Claude Code's list shows the session alive or stopped (opening a stopped session wakes it, within the limits any wake keeps to); " +
+    "a terminal that is already open stays usable."
+  );
 }
 
 export interface Asked {
@@ -268,7 +367,11 @@ export function messageNotes(task: TaskView): Note[] {
   const notes: Note[] = [];
   const run = task.run;
   if (run && run.waiting > 0) {
-    const why = run.waits_because ? ` (${run.waits_because})` : "";
+    // A message that waits for the very reason the session is not known is not given that long
+    // reason a second time: the session's own line says it.
+    const code = (why: string | null) => (why ? why.split(":", 1)[0] : null);
+    const same = run.sight === "unknown" && code(run.waits_because) !== null && code(run.waits_because) === code(run.unknown_because);
+    const why = same ? ` (${code(run.waits_because)}: as said of the session above)` : run.waits_because ? ` (${run.waits_because})` : "";
     notes.push({ tone: "neutral", text: `${run.waiting === 1 ? "1 message waits" : `${run.waiting} messages wait`}${why}` });
   }
   if (run && run.on_their_way > 0) {
@@ -407,23 +510,30 @@ const MAY_RUN = ["working", "idle", "waiting", "unknown"];
  * - Giving up: only when something of the run that is not over has an
  *   outcome that is not known (`unsettledNotes`). What is merely under way
  *   is given up from the task's page, on purpose.
+ * - Nothing that bot-hq refuses on the evidence the run records
+ *   (`RunView.refused`: Deliver now, Stop, a new terminal, a removal, by
+ *   what the list showed at the last look). The backend decides that list,
+ *   by the same rule it refuses by; a terminal whose client still runs is
+ *   shown again whatever a new one would be refused. A message is always
+ *   taken: it is kept until the session can be reached.
  */
 export function actionsFor(task: TaskView): TaskAction[] {
   const run = task.run;
   const session = run !== null && run.session !== null;
+  const refused = (what: string) => run !== null && run.refused.includes(what);
   const actions: TaskAction[] = [];
   const startable = run === null && (task.status === "agreed" || task.status === "running") && !task.problem;
   // A task whose start waits for room, or was just claimed, is not offered a second start.
   if (startable && task.start_request === null) actions.push("start");
   // Only a request that still waits can be cancelled: a claim is not undone.
   if (task.start_request?.state === "pending") actions.push("cancel_start");
-  if (session) actions.push("open");
+  if (run !== null && session && (run.attached || !refused("open"))) actions.push("open");
   if (session) actions.push("message");
-  if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold) actions.push("deliver_now");
+  if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold && !refused("deliver_now")) actions.push("deliver_now");
   if (task.hold) actions.push("unhold");
   else if (run !== null) actions.push("hold");
-  if (run !== null && session && MAY_RUN.includes(run.sight)) actions.push("stop");
-  if (session) actions.push("remove");
+  if (run !== null && session && MAY_RUN.includes(run.sight) && !refused("stop")) actions.push("stop");
+  if (session && !refused("remove")) actions.push("remove");
   if (unsettledNotes(task).canGiveUp) actions.push("give_up");
   return actions;
 }

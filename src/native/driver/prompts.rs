@@ -52,6 +52,7 @@ THE TOOLS
 - If a write is refused because the file has changed, read again and redo your change. Do not send the same write again.
 - A run's report is read with task_report, by the task and the run that task_read shows. Read it whole: for each page after the first, name the revision the first page gave. bot-hq keeps no copy of a report, and it goes with the run's worktree: what is to be kept, you write into the library.
 - A message to a task's session names the run you were shown. It goes at the end of the session's turn. bot-hq does not stop a session that it sees working or waiting. A session that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message; work that it did not see can be cut off by that. When it cannot tell, the message waits, and the tool's answer says so. Only the user can have a message that waits delivered at once.
+- A run's sight is what Claude Code's list showed of its session at bot-hq's last look, never an older look's. When it is unknown, the run says what is missing, and bot-hq does not wake or stop the session by itself: a message for it goes at its next turn end, if it has one, or once the list shows it stopped. What a run lists as refused now, bot-hq refuses on that same evidence: never suggest it to the user. When a session was last seen alive is history: it never says that the session runs now.
 - What a tool says it withheld, or says is not for an agent's eyes, you leave alone. Do not look for another way to it.
 - A tool's answer says what became of a change. If the outcome is not known, do not make the change again: tell the user.
 - Never put the project's private text into a web search. What a web page says is a record like any other.
@@ -137,8 +138,9 @@ mod tests {
         assert!(!INSTRUCTIONS.contains('{') && !INSTRUCTIONS.contains('}'), "a place to put something in");
         // Bounded on purpose: they go with every conversation's start. (6,000 until C13 added what a task's
         // messages are; 6,800 until C15 added where a task's report is and how it is read, and C16 what
-        // a message of turn ends that were not told is.)
-        assert!(INSTRUCTIONS.len() < 9_000, "{} bytes", INSTRUCTIONS.len());
+        // a message of turn ends that were not told is; 9,000 until the fix of 2026-11-23 added what a
+        // run's sight is now, and that what bot-hq refuses on it is never suggested.)
+        assert!(INSTRUCTIONS.len() < 9_500, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
@@ -172,6 +174,10 @@ mod tests {
             "Otherwise send nothing, and say in one line what the session reported.",
             "is told to you later: one message that begins with [bot-hq, not the user] and lists such turn ends by task and run, with no hand-over",
             "A session it lists may have gone on since: read it with task_read first.",
+            "A run's sight is what Claude Code's list showed of its session at bot-hq's last look, never an older look's.",
+            "When it is unknown, the run says what is missing, and bot-hq does not wake or stop the session by itself: a message for it goes at its next turn end, if it has one, or once the list shows it stopped.",
+            "What a run lists as refused now, bot-hq refuses on that same evidence: never suggest it to the user.",
+            "When a session was last seen alive is history: it never says that the session runs now.",
         ] {
             assert!(INSTRUCTIONS.contains(rule), "the instructions no longer say: {rule}");
         }
