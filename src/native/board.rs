@@ -114,14 +114,23 @@ pub struct RunView {
     /// `row_in_doubt`): only while `sight` is `unknown`. `null` then for a
     /// run no look of this build has written one for.
     pub unknown_because: Option<String>,
+    /// What puts in doubt the session a command taking the short id alone
+    /// would reach (`claude stop`, `claude rm`, `claude attach`), as
+    /// `<code>: <words>`: `short_id_in_doubt`, or `attach_in_doubt` for
+    /// `claude attach` alone. Written by the same look as `sight`, and kept
+    /// apart from it: a session seen alive is alive beside it. Passed on only
+    /// beside a sight it can be beside (alive, `no_process`, or `unknown`
+    /// for `row_unclear`). `null`: no doubt, as far as the last look saw.
+    pub identity_doubt: Option<String>,
     /// The last time the list showed the session alive, and how
     /// (`working`, `idle` or `waiting`): history, kept apart from `sight`,
     /// and never a sign that the session runs now. `null`: never seen alive
     /// by a look of this build.
     pub last_alive_sight: Option<String>,
     pub last_alive_at: Option<String>,
-    /// What the runner refuses, whoever asks, on the evidence `sight`
-    /// records: `deliver_now`, `stop`, `open` (its terminal), `remove`
+    /// What the runner refuses, whoever asks, on the evidence the last look
+    /// recorded (`sight`, `unknown_because`, `identity_doubt`):
+    /// `deliver_now`, `stop`, `open` (a new terminal), `remove`
     /// ([`crate::native::runner::refused_on`]). The planner and the Driver
     /// leave these out.
     pub refused: Vec<String>,
@@ -284,7 +293,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
    FROM tasks t";
 
-const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
+const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
@@ -359,8 +368,15 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
     let ended_at: Option<String> = row.try_get("ended_at")?;
     let waits_because: Option<String> = row.try_get("waits_because")?;
     let sight: String = row.try_get("sight")?;
-    let unknown_because: Option<String> = row.try_get("unknown_because")?;
-    let refused = refused_on(&sight, unknown_because.as_deref().filter(|_| sight == "unknown")).into_iter().map(String::from).collect();
+    // A reason is passed on only with the word it is the reason for; a doubt of the short id,
+    // only beside a sight it can be beside ([`crate::native::registry::identity_doubt`]).
+    let unknown_because: Option<String> = row.try_get::<Option<String>, _>("unknown_because")?.filter(|_| sight == "unknown");
+    let identity_doubt: Option<String> = row.try_get::<Option<String>, _>("identity_doubt")?.filter(|_| match sight.as_str() {
+        "working" | "idle" | "waiting" | "no_process" => true,
+        "unknown" => unknown_because.as_deref().is_some_and(|why| why.starts_with("row_unclear:")),
+        _ => false,
+    });
+    let refused = refused_on(&sight, unknown_because.as_deref(), identity_doubt.as_deref()).into_iter().map(String::from).collect();
     Ok(RunView {
         id: row.try_get("id")?,
         name: row.try_get("name_tag")?,
@@ -368,8 +384,8 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         short: row.try_get("short_id")?,
         waiting_for: row.try_get("waiting_for")?,
         last_seen_at: row.try_get("last_seen_at")?,
-        // A reason is passed on only with the word it is the reason for.
-        unknown_because: unknown_because.filter(|_| sight == "unknown"),
+        unknown_because,
+        identity_doubt,
         last_alive_sight: row.try_get("last_alive_sight")?,
         last_alive_at: row.try_get("last_alive_at")?,
         refused,
@@ -651,6 +667,7 @@ mod tests {
                 waiting_for: Some("permission".into()),
                 last_seen_at: Some("t3".into()),
                 unknown_because: None,
+                identity_doubt: None,
                 last_alive_sight: Some("waiting".into()),
                 last_alive_at: Some("t3".into()),
                 refused: vec![],
@@ -717,7 +734,41 @@ mod tests {
         // Seen alive now: nothing is left out, and a reason of an earlier look is not passed on.
         sqlx::query("UPDATE runs SET sight = 'idle', unknown_because = 'row_unclear: of an earlier look' WHERE id = 2").execute(db.pool()).await.unwrap();
         let run = run_of(db.clone()).await;
-        assert_eq!((run.refused.len(), run.unknown_because), (0, None));
+        assert_eq!((run.refused.len(), run.unknown_because, run.identity_doubt), (0, None, None));
+    }
+
+    /// Whether a session is alive and what may be done to it by its short id
+    /// are read apart: a session seen alive beside a doubt of its short id is
+    /// shown alive, with the doubt, and with every remedy that goes by the
+    /// short id left out; one with no process, with a new terminal and a
+    /// removal left out; and a doubt of `claude attach` alone takes a new
+    /// terminal. A doubt is passed on only beside a sight it can be beside.
+    #[tokio::test]
+    async fn a_session_seen_alive_with_its_short_id_in_doubt_is_alive_with_what_goes_by_it_left_out() {
+        let db = world().await;
+        let run_of = |db: NativeDb| async move { board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap() };
+        let shared = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `sess2`";
+        sqlx::query("UPDATE runs SET sight = 'idle', waiting_for = NULL, identity_doubt = ? WHERE id = 2").bind(shared).execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.sight.as_str(), run.identity_doubt.as_deref()), ("idle", Some(shared)));
+        assert_eq!(run.refused, ["deliver_now", "stop", "open", "remove"]);
+        sqlx::query("UPDATE runs SET sight = 'no_process' WHERE id = 2").execute(db.pool()).await.unwrap();
+        assert_eq!(run_of(db.clone()).await.refused, ["open", "remove"]);
+        let attach = "attach_in_doubt: another session's name or id holds the short id `sess2` (`notes`), and `claude attach sess2` could mean that one";
+        sqlx::query("UPDATE runs SET sight = 'working', identity_doubt = ? WHERE id = 2").bind(attach).execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.refused, run.identity_doubt.as_deref()), (vec!["open".to_string()], Some(attach)));
+        // Its own row that does not say, under a short id in doubt: a removal too.
+        let why = "row_unclear: its state is `blocked`, not `done` or `stopped`";
+        sqlx::query("UPDATE runs SET sight = 'unknown', unknown_because = ?, identity_doubt = ? WHERE id = 2").bind(why).bind(shared).execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.refused.len(), run.identity_doubt.as_deref()), (4, Some(shared)));
+        // Not beside a session that is gone, nor beside another reason for not knowing.
+        sqlx::query("UPDATE runs SET sight = 'gone', unknown_because = NULL WHERE id = 2").execute(db.pool()).await.unwrap();
+        let run = run_of(db.clone()).await;
+        assert_eq!((run.refused, run.identity_doubt), (vec!["deliver_now".to_string(), "stop".into(), "open".into()], None));
+        sqlx::query("UPDATE runs SET sight = 'unknown', unknown_because = 'row_in_doubt: two rows' WHERE id = 2").execute(db.pool()).await.unwrap();
+        assert_eq!(run_of(db.clone()).await.identity_doubt, None);
     }
 
     /// One task, whole: every run, the newest first, each with its messages

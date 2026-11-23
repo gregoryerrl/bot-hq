@@ -37,6 +37,7 @@ function run(over: Partial<RunView> = {}): RunView {
     waiting_for: null,
     last_seen_at: "2026-11-12T01:00:00Z",
     unknown_because: null,
+    identity_doubt: null,
     last_alive_sight: null,
     last_alive_at: null,
     refused: [],
@@ -285,6 +286,41 @@ describe("ProjectPlanner", () => {
     tasks = [task({ id: 3, number: 3, status: "running", run: run({ sight: "no_process" }) })];
     await again();
     fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+    expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true,"run":1}');
+  });
+
+  // The follow-up of 2026-11-24: seen alive, and which session its short id names is in doubt.
+  it("shows a session seen alive with its short id in doubt as alive, offers nothing that goes by that short id, and offers it again once the doubt goes", async () => {
+    const shared = "short_id_in_doubt: another session's row in Claude Code's list has the same short id `2db186c2`";
+    const doubted = run({ sight: "idle", identity_doubt: shared, refused: ["deliver_now", "stop", "open", "remove"], waiting: 1 });
+    let tasks = [task({ id: 3, number: 3, status: "running", run: doubted })];
+    answers({ native_health: ready, native_tasks: () => board(tasks) });
+    const { again } = renderPlanner();
+    const row = await screen.findByTestId("task-3");
+    expect(within(row).getByText("Idle")).toBeTruthy();
+    // No terminal, no Deliver now, no stop: each goes by the short id, which is in doubt. A message is still taken.
+    expect(within(row).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Message…", "Hold"]);
+    expect(within(row).getByText(/shows the session idle, but which session its short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`\./)).toBeTruthy();
+    // The message dialog says so too, and does not promise the Deliver now that is refused.
+    fireEvent.click(within(row).getByRole("button", { name: "Message…" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/which session its short id names is in doubt/)).toBeTruthy();
+    expect(dialog.queryByText(/Deliver now sends it/)).toBeNull();
+    expect(dialog.getByText(/when its last turn end named nothing still to come, but not while its short id is in doubt; otherwise the message waits\.$/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // A terminal that is open is kept, whatever a new one would be.
+    tasks = [task({ id: 3, number: 3, status: "running", run: { ...doubted, attached: true } })];
+    await again();
+    await waitFor(() => expect(within(screen.getByTestId("task-3")).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Terminal", "Message…", "Hold"]));
+
+    // The doubt goes: everything that goes by the short id is offered again, and the terminal's click is carried to the task's page.
+    tasks = [task({ id: 3, number: 3, status: "running", run: run({ sight: "idle", waiting: 1 }) })];
+    await again();
+    await waitFor(() => expect(within(screen.getByTestId("task-3")).queryByText(/is in doubt/)).toBeNull());
+    expect(within(screen.getByTestId("task-3")).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Terminal", "Message…", "Deliver now", "Hold", "Stop"]);
+    fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
     expect((await screen.findByTestId("where")).textContent).toBe('/projects/pilot/tasks/3 {"terminal":true,"run":1}');
   });
 

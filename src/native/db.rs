@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// What schema 3 makes beside the two columns of `tasks`: a new file and an
 /// upgraded one get the same text.
@@ -75,6 +75,13 @@ END;
 
 /// The core tables of a new file, followed by schema 4’s start requests. Every statement is safe to
 /// run again on a database that has it.
+///
+/// Schema 6 (2026-11-24) adds one column last in `runs` ([`UPGRADE_5_TO_6`]):
+/// what puts in doubt the session a command taking the short id alone would
+/// reach (`identity_doubt`, `<code>: <words>`), written by each look beside
+/// what it shows of the session. Whether a session is alive and what may be
+/// done to it by its short id are kept apart. A file at schema 5 or older
+/// takes that step with the others it lacks, in one transaction.
 ///
 /// Schema 5 (2026-11-23) adds three columns last in `runs` ([`UPGRADE_4_TO_5`]):
 /// why what Claude Code's list shows of the session now is not known
@@ -183,7 +190,8 @@ CREATE TABLE IF NOT EXISTS runs (
     told_unsure          INTEGER,
     unknown_because      TEXT,
     last_alive_sight     TEXT CHECK (last_alive_sight IN ('working','idle','waiting')),
-    last_alive_at        TEXT
+    last_alive_at        TEXT,
+    identity_doubt       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ops (
@@ -336,6 +344,21 @@ UPDATE runs SET last_alive_sight = sight, last_alive_at = last_seen_at
  WHERE sight IN ('working','idle','waiting') AND last_seen_at IS NOT NULL;
 ";
 
+/// The step from schema 5 to schema 6: one column added last in `runs`, in
+/// one transaction with the new stamp. Beside what a look shows of a
+/// session (`sight`, `unknown_because`), what puts in doubt the session a
+/// command taking the short id alone would reach (`identity_doubt`). A new
+/// file has it in the same place, in [`SCHEMA`].
+///
+/// No run is given one by the step: none was written before, and none is
+/// made up. The next look writes it for each run whose session it sees, as
+/// it writes what it shows of the session; until then a run's sight is the
+/// last look's too, and the runner reads the list anew whenever a remedy is
+/// asked for.
+const UPGRADE_5_TO_6: &str = "
+ALTER TABLE runs ADD COLUMN identity_doubt TEXT;
+";
+
 
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
@@ -405,7 +428,7 @@ fn journal_beside(path: &Path) -> bool {
     })
 }
 
-/// A new file (0), this build's schema, and every older schema (1 to 4,
+/// A new file (0), this build's schema, and every older schema (1 to 5,
 /// which this build brings to its own) pass; anything else was written by
 /// another build.
 fn refuse_unless_supported(found: i64) -> Result<()> {
@@ -488,10 +511,10 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 to 4 takes every step up to this schema and the new stamp in one
+        // A file at schema 1 to 5 takes every step up to this schema and the new stamp in one
         // transaction: it stays at the schema it had, as it was, or is at this schema whole.
-        if (1..=4).contains(&found) {
-            let mut tx = pool.begin().await.context("starting the step to native schema 5")?;
+        if (1..=5).contains(&found) {
+            let mut tx = pool.begin().await.context("starting the step to native schema 6")?;
             if found == 1 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
             }
@@ -501,9 +524,12 @@ impl NativeDb {
             if found <= 3 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_3_TO_4)).await.context("adding native schema 4's start requests")?;
             }
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_4_TO_5)).await.context("adding native schema 5's columns of a run")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 5")?;
-            tx.commit().await.context("saving the step to native schema 5")?;
+            if found <= 4 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_4_TO_5)).await.context("adding native schema 5's columns of a run")?;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_5_TO_6)).await.context("adding native schema 6's column of a run")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 6")?;
+            tx.commit().await.context("saving the step to native schema 6")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -519,7 +545,7 @@ impl NativeDb {
         // whose tables have an older layout would be stamped as this schema without its
         // columns: it is refused instead, and nothing of this transaction is kept.
         let there: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure', 'unknown_because', 'last_alive_sight', 'last_alive_at'))
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure', 'unknown_because', 'last_alive_sight', 'last_alive_at', 'identity_doubt'))
                   + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')
                   + (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('archived_at', 'archived_by'))
                   + (SELECT COUNT(*) FROM pragma_table_info('start_requests') WHERE name IN ('id', 'project', 'task_id', 'requested_by', 'selection', 'checkout_path', 'request_op', 'state', 'waits_because', 'wait_text', 'checks', 'faults', 'next_check_at', 'claim_op', 'outcome', 'outcome_text', 'cancelled_by', 'created_at', 'claimed_at', 'ended_at'))",
@@ -527,7 +553,7 @@ impl NativeDb {
         .fetch_one(&mut *tx)
         .await
         .context("looking at the native schema's columns")?;
-        if there != 31 {
+        if there != 32 {
             drop(tx);
             pool.close().await;
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
@@ -1394,7 +1420,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests", "task_archive_events"] {
             assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
         }
-        let last = ["own_worktree", "turn_ends", "turn_end_at", "told_turn_ends", "told_unsure", "unknown_because", "last_alive_sight", "last_alive_at"].map(String::from);
+        let last = ["own_worktree", "turn_ends", "turn_end_at", "told_turn_ends", "told_unsure", "unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt"].map(String::from);
         assert!(columns(made.pool(), "runs").await.ends_with(&last));
         assert_eq!(columns(made.pool(), "start_requests").await, columns(brought.pool(), "start_requests").await);
         made.close().await;
@@ -1661,7 +1687,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
     /// process, that is its last sighting alive, and the step writes it so,
     /// exactly. Of any other run nothing is known of it yet.
     #[tokio::test]
-    async fn a_schema_4_file_is_brought_to_schema_5_with_its_runs_as_they_were() {
+    async fn a_schema_4_file_is_brought_through_schema_5_with_its_runs_as_they_were() {
         let dir = tempfile::tempdir().unwrap();
         let path = NativeDb::file_under(dir.path());
         schema_4_file(&path).await;
@@ -1677,7 +1703,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 4);
 
         let db = NativeDb::open(&path).await.expect("a schema 4 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (5, 5));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (6, 6));
         let kept: (String, String, String, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, last_seen_at, unknown_because, last_alive_sight, last_alive_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".into(), "idle".into(), "2026-11-23T10:00:00.000Z".into(), None, Some("idle".into()), Some("2026-11-23T10:00:00.000Z".into())));
@@ -1687,23 +1713,72 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         db.close().await;
 
         // Opened again: no step is taken twice.
-        let db = NativeDb::open(&path).await.expect("a file brought to schema 5 was not opened again");
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 6 was not opened again");
+        assert_eq!(version(&db).await, SCHEMA_VERSION);
+        db.close().await;
+    }
+
+    /// A file as a build of schema 5 left it: schema 4's file brought to
+    /// schema 5, with a run seen alive beside its reason and its last
+    /// sighting alive.
+    async fn schema_5_file(path: &Path) {
+        schema_4_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
+        sqlx::raw_sql(UPGRADE_4_TO_5).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE runs SET sight = 'unknown', unknown_because = 'row_unclear: its state is `blocked`' WHERE id = 11").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 5").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// Schema 6 adds, on a run, what puts in doubt the session a command
+    /// taking its short id alone would reach (`identity_doubt`). Brought from
+    /// schema 5, a run keeps all it had, and is given no doubt: none was
+    /// written before, and the next look writes it.
+    #[tokio::test]
+    async fn a_schema_5_file_is_brought_to_schema_6_with_its_runs_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_5_file(&path).await;
+        assert_eq!(raw(&path, "runs").await.0, 5);
+
+        let db = NativeDb::open(&path).await.expect("a schema 5 file was not opened");
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (6, 6));
+        let kept: (String, String, Option<String>, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT name_tag, sight, unknown_because, last_alive_sight, last_alive_at, identity_doubt FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            kept,
+            (
+                "bhq-pilot-t3-r1-ab12".into(),
+                "unknown".into(),
+                Some("row_unclear: its state is `blocked`".into()),
+                Some("idle".into()),
+                Some("2026-11-23T10:00:00.000Z".into()),
+                None
+            )
+        );
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT actor FROM task_archive_events WHERE task_id = 7").fetch_one(db.pool()).await.unwrap(), "driver");
+        db.close().await;
+
+        // Opened again: no step is taken twice.
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 6 was not opened again");
         assert_eq!(version(&db).await, SCHEMA_VERSION);
         db.close().await;
     }
 
     #[tokio::test]
-    async fn a_new_file_and_files_brought_from_schemas_1_3_and_4_have_the_same_runs() {
+    async fn a_new_file_and_files_brought_from_schemas_1_3_4_and_5_have_the_same_runs() {
         let dir = tempfile::tempdir().unwrap();
         let new = NativeDb::open(&NativeDb::file_under(&dir.path().join("new"))).await.unwrap();
         let made = columns(new.pool(), "runs").await;
-        assert!(made.ends_with(&["unknown_because".to_string(), "last_alive_sight".to_string(), "last_alive_at".to_string()]), "{made:?}");
-        for which in ["one", "three", "four"] {
+        let last = ["unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt"].map(String::from);
+        assert!(made.ends_with(&last), "{made:?}");
+        for which in ["one", "three", "four", "five"] {
             let path = NativeDb::file_under(&dir.path().join(which));
             match which {
                 "one" => schema_1_file(&path).await,
                 "three" => schema_3_file(&path).await,
-                _ => schema_4_file(&path).await,
+                "four" => schema_4_file(&path).await,
+                _ => schema_5_file(&path).await,
             }
             let brought = NativeDb::open(&path).await.unwrap();
             assert_eq!(columns(brought.pool(), "runs").await, made, "brought from schema {which}");
@@ -1745,6 +1820,24 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let after = raw(&path, "runs").await;
         assert_eq!(after, before);
         assert!(!after.1.iter().any(|column| column == "unknown_because"), "{:?}", after.1);
+    }
+
+    /// A step to schema 6 that cannot be taken whole is not taken at all.
+    #[tokio::test]
+    async fn a_step_to_schema_6_that_fails_leaves_the_file_at_schema_5() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_5_file(&path).await;
+        // The step's column is there already, as a table no build of this area made.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE runs ADD COLUMN identity_doubt TEXT").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = raw(&path, "runs").await;
+        assert_eq!(before.0, 5);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 6"), "{failed:#}");
+        assert_eq!(raw(&path, "runs").await, before);
     }
 
     /// A file of a schema this build does not read is refused before

@@ -38,6 +38,7 @@ import {
   limitOf,
   messageNotes,
   projectCounts,
+  shortIdInDoubt,
   sightNotes,
   shelfOf,
   START_WORDS,
@@ -767,7 +768,8 @@ function MessageDialog({ task, action, onClose }: { task: TaskView; action: Acti
         />
         <p className="font-code-sm text-code-sm text-muted">
           It is saved first. A session that is asleep is woken with it; one that is working gets it when its turn ends. One that is
-          idle is stopped and woken with it when its last turn end named nothing still to come; otherwise the
+          idle is stopped and woken with it when its last turn end named nothing still to come
+          {shortIdInDoubt(task.run) ? ", but not while its short id is in doubt" : ""}; otherwise the
           {/* Deliver now is promised only where it could go: not refused on what the list showed, no hold, no open view. */}
           {task.run?.refused.includes("deliver_now") || task.hold || task.run?.attached ? " message waits." : " message waits, and Deliver now sends it."}
         </p>
