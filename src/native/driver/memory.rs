@@ -635,8 +635,10 @@ impl Digest {
 /// record is the conversation's first item: `host.rs` gives it to the
 /// Driver's thread with `thread/inject_items` right after `thread/start`,
 /// in the wrapper `<external_bot_hq_startup>` that the instructions name as
-/// a record's, and the voice gets the same record among its opening
-/// reference items (`voice.rs`). A turn the voice hands to the Driver is
+/// a record's. The voice is given no record (`voice.rs`): realtime has no
+/// opening item that is neither the user's words nor an instruction, so the
+/// records stay with the thread, and the voice asks the Driver. A turn the
+/// voice hands to the Driver is
 /// started by Codex itself and carries none of the digest, so this record
 /// is what such a turn knows of the project before it reads anything. When
 /// Codex compacts the conversation, the keeper reads the record again and

@@ -3449,13 +3449,76 @@ folder; its runs are in the Context Library's notes, not here.
     connection attempt and revision.
   - **Opening voice** starts the project host without an invented user
     message. The keeper negotiates a WebRTC connection on the existing
-    thread. Project digest entries reach voice as bounded reference items.
+    thread. The voice opens with bot-hq's fixed words alone (`voice.rs`,
+    `initial_items`): no record, file or earlier conversation is in it.
+    Realtime takes an opening item only as the user's, the assistant's or
+    the developer's, and none is a place for untrusted data: the voice hands
+    over what it takes for the user's words (a project record once given to
+    it as a user item, the task turn-end record, came back as a hand-over the
+    Driver answered by itself), takes the developer's as instructions, and
+    the assistant's as what it said. So the records stay with the Driver's
+    thread as untrusted records, and the voice is told to hand over only
+    what the user says now and to ask the Driver for anything about the
+    project, saying that it is checking; it hears the Driver's answers as
+    Codex passes them on.
     The browser owns microphone capture and remote audio playback. Mic,
     Mute Driver and Volume are independent; hiding the window or leaving
     the project releases the local audio link.
     The voice and its tool-bearing Driver are instructed to read back an
     ambiguous or consequential execution request and await a new confirmation.
     This conversational check complements the user's native harness permissions.
+  - **Whose words a turn took** (`provenance.rs`). Codex 0.170 starts, or
+    steers, a turn of the Driver's thread by itself for every hand-over of
+    the voice's; no client can veto that. bot-hq tells the turns apart from
+    what Codex itself reports, and never takes authority from what a
+    message says. Every message a turn takes is reported as a
+    `userMessage` with the id its sender gave it, and bot-hq gives each
+    message it hands over (the user's typed words, its own messages) an id
+    that begins `bhq-turn-`; a message without one is a hand-over of the
+    voice's (`<realtime_delegation>`), and a message of neither kind is of
+    no known sender. (Codex also writes the voice's transcript into the
+    thread's history now and then, as a delegation with an empty input,
+    into the running turn when there is one, without reporting it: only the
+    Driver's instructions speak of those.) A hand-over is judged when the
+    voice makes it: Codex reports each one as it routes it
+    (`thread/realtime/itemAdded`, a `handoff_request`), in order with the
+    call's transcript, while the message that carries it into a running
+    turn is taken only when that turn next samples. The judgement goes to
+    the message that carries the same input as Codex renders it (escaped,
+    cut at 4 KiB, or the report's transcript when the voice gave no input;
+    a report with neither routes nothing and is ignored): the message's
+    words are read only to find its report. Until the judgement comes, the
+    message's turn changes nothing. A hand-over is heard when the user's
+    own speech (`thread/realtime/transcript/delta|done`, role `user`: the
+    transport's label, taken as it is) was reported since the previous
+    hand-over, as Codex's own transcript of a hand-over runs, or when it
+    follows a heard one before the Driver has finished a message (a request
+    handed over in parts). The end of any turn of the thread ends both:
+    what the user said before it (a late final part of words already
+    handed over included) was that turn's to answer; speech still being
+    given goes on counting. The host reads this in Codex's own order,
+    before any request that came after it, and refuses every call of one of
+    bot-hq's tools that change something (`tools::CHANGES`) in a turn that
+    took a hand-over that is unheard or not judged yet, or a message of no
+    known sender, whatever else that turn took (a typed message added to it
+    included, since which message a change is for cannot be told), or that
+    names no turn, in fixed words (`not_the_users`). Reading and answering
+    go on, and the refused change is told to the live voice like any other.
+    What Codex runs by itself (its commands, file edits, the user's MCP
+    tools) follows the user's Codex settings and approvals, as before.
+    While a voice is connected, the thread is told in bot-hq's fixed words
+    (`realtimeStartInstructions`, in place of Codex's own) what a hand-over
+    is and is not. The keeper keeps a copy, fed the same notifications in
+    the same order, and notes an unheard hand-over, or a message of no
+    known sender, in the panel. Limits: speech the transport puts on the
+    user's side (an echo of the voice's own audio, say) is taken as the
+    user's; a hand-over the voice makes by itself after the user spoke,
+    before another hand-over took that speech and before a turn ended, is
+    taken as heard; and a spoken request is unheard when the transport
+    reports the user's words only after the hand-over they led to, or when
+    a turn of the thread ends between the user's finished words and their
+    hand-over (or between two parts of a request handed over in parts):
+    its changes are refused, and the user is asked again.
   - **The startup record** (`memory.rs`, `STARTUP_KEY`). Before the first
     reply of every conversation, bot-hq gives the thread one record of what
     it read itself: the handoff, the board's unresolved blockers (a start
@@ -3476,8 +3539,8 @@ folder; its runs are in the Context Library's notes, not here.
     and carries none of the digest, so this record is what such a turn
     knows of the project before it reads anything. After each compaction
     the keeper reads it again and gives it to the thread again, and keeps
-    the newer one; the voice opens with the conversation's current record,
-    whole. An index description or an earlier turn is not evidence that its
+    the newer one. The voice is given none of it: it asks the Driver.
+    An index description or an earlier turn is not evidence that its
     source was freshly read.
   - **What the voice may say was done** (`ground.rs`). The voice's audio
     goes from OpenAI to the window; bot-hq hears its words only as a
