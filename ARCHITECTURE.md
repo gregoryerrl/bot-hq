@@ -62,7 +62,18 @@ hooks). One MCP server runs in-process, for agent ↔ UI signaling.
 background sessions, one per task, and runs no participant: no ring, no roster,
 no policy layer and no hook of the sessions applies to it, and it changes
 nothing of them. "Native" here means Claude Code's own sessions; it is not the
-deleted native agent loop above.
+deleted native agent loop above. Each enabled project there also has a
+**Driver**: one Codex conversation, in text and in voice, under the user's own
+Codex login and settings, which plans the work with the user, writes and
+starts the project's tasks, and follows them and reads their reports through
+tools bot-hq answers. Both areas are in the current build, side by side; the
+sessions keep their roles, their ring and their policy layer.
+
+**Not built: bot-hq as a harness wrapper only.** That is the author's stated
+direction for bot-hq, recorded with its sources in §Future: bot-hq as a
+harness wrapper only. Nothing else in this file describes it: the native area
+is the part built toward it, and the classic machinery stays until the author
+decides what its removal covers.
 
 **Stack:** Tauri v2 shell + React 18 frontend, Rust core on a tokio
 multi-thread runtime. Tauri owns the OS main thread.
@@ -2722,14 +2733,15 @@ agent of its own here. A task is a Claude Code background session, and
 everything done to one is a `claude` command a person could type. The area
 stands beside the sessions described above and changes nothing of them: it
 has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
-hook of its own. Slice 2, the project Driver on Codex, is being built in
+hook of its own. Slice 2, the project Driver on Codex, is built in
 `src/native/driver/` (what becomes of Codex's requests, one start of its
 process, its tools, its fixed instructions, the digest of bot-hq's records
 it is told with a message, and the keepers of the projects' Drivers). A
-keeper starts a project's Driver on the first message for it. The window's
-commands for a Driver (`src/tauri_cmd/native_driver.rs`) and its panel
-beside a project's planner (`DriverChat`) are described below. What the
-real Claude Code and the real Codex do is looked at by hand with
+keeper starts a project's Driver on the first message for it, or when its
+voice is opened. The window's commands for a Driver
+(`src/tauri_cmd/native_driver.rs`) and its panel beside a project's
+planner (`DriverChat`) are described below. What the real Claude Code and
+the real Codex do is looked at by hand with
 `tests/native_live_test.rs`, on a throwaway project in an isolated data
 folder; its runs are in the Context Library's notes, not here.
 
@@ -3495,8 +3507,9 @@ folder; its runs are in the Context Library's notes, not here.
   its outcome in one word, and the answer's own words. View logic is pure in
   `frontend/src/lib/nativeTasks.ts`; a status ("In progress") and what the
   session was last seen doing are two things on every screen.
-- **The Driver's commands.** Eight `native_driver_*` commands
-  (`src/tauri_cmd/native_driver.rs`), and the event `native:driver
+- **The Driver's commands.** Eleven `native_driver_*` commands
+  (`src/tauri_cmd/native_driver.rs`; three of them for voice: open,
+  connect, stop), and the event `native:driver
   {project}` for "read again" (it carries nothing of what changed). What
   comes in through them is the user's: a message is saved as the user's,
   and an answer goes to Codex as the user's answer.
@@ -3715,7 +3728,13 @@ folder; its runs are in the Context Library's notes, not here.
     itself as the user's authorization: that is Codex's reading, not
     bot-hq's. A user who talks to the voice and wants nothing changed
     without being asked keeps the Driver's Codex sandbox read-only, or its
-    approvals asking with the user as the reviewer.
+    approvals asking with the user as the reviewer. bot-hq sets none of
+    those settings. The author kept their existing ones, with this limit
+    recorded (2026-11-24): bot-hq's checks cover changes through its own
+    tools and the approvals Codex asks for in the Driver's own turns (a
+    sub-agent thread's approval is put to the user unjudged, above), and
+    whatever those settings let Codex run without asking stays outside
+    them.
   - **The startup record** (`memory.rs`, `STARTUP_KEY`). Before the first
     reply of every conversation, bot-hq gives the thread one record of what
     it read itself: the handoff, the board's unresolved blockers (a start
@@ -3869,7 +3888,24 @@ folder; its runs are in the Context Library's notes, not here.
   follow-up at a turn's end, the Driver, a turn's end told to it; and, as a
   step of its own, a session started in its own worktree). How long Claude
   Code's list lags behind a start or a wake with "no process" is not
-  measured; the wait for it (`Waits::settle`, 15 s) is a guess.
+  measured; the wait for it (`Waits::settle`, 15 s) is a guess. Checks of an
+  installed build are made by hand, by the user and, so far, by HANDS, the
+  executing role of the classic session that has integrated and installed
+  bot-hq, and are recorded with their dates and limits in the project's
+  Context Library: they are what those checks reported, and the suite does
+  not repeat them. The voice provenance changes (`7483dfa`, `05a5cf0`,
+  `4915c36`) were checked by HANDS before they were installed, by hand, on
+  isolated fixtures with a synthetic WebRTC peer: a typed question while a
+  silent voice is connected, and a spoken decision and its correction
+  (recorded as fixtures on `4915c36`; `provenance.rs`, `voice.rs`,
+  `host.rs`, `keep.rs` and `ground.rs` are unchanged from there to
+  `7dbb888`). The live steps of `tests/native_live_test.rs` for those
+  checks are `BOT_HQ_LIVE=silent-voice` (added in `8d02b0e`, on the
+  integration line) and `BOT_HQ_LIVE=voice-decisions`. As of 2026-11-24 no
+  physical-audio check (real speakers and microphone, in the installed
+  window) is recorded since those changes, so whether the voice's own
+  audio stays out of what the transport reports as the user's speech (the
+  limit under "Whose words a turn took") is not checked.
 
 ## The menu bar (an opt-in preference, macOS)
 
@@ -3929,6 +3965,76 @@ refused with nothing saved.
 - **Not shown by a real run yet:** the icon, hiding on close, "Show", the Dock
   click, Quit from the icon and a live meeting's microphone going off before
   the window goes are behind stand-ins in the tests.
+
+## Future: bot-hq as a harness wrapper only (the author's direction; not built)
+
+This section describes what is not built: the direction the author has set
+for bot-hq. It is here so that the build is not taken for the direction, nor
+the direction for the build. It decides nothing. What the author has decided
+is listed with its date; the record of each is in the project's Context
+Library (`focus.md`, `driver/decisions.md`), in the author's own words where
+they were recorded, and otherwise as the Driver or HANDS recorded them.
+
+**The direction, in the author's words** (planning meetings of 2026-11-05
+and 2026-11-10, speech as transcribed): "It doesn't work with agents
+anymore. It's just the wrapper for the harness"; "We don't carry over any
+bot HQ rules, policy or any of those things, any security"; "keep it stupid
+simple"; "I want keep the context library as the main feature"; the
+dashboard is "just a simple task planner … That's where I'm going to be in
+the loop"; one Driver per project, "exclusive to that project"; "the …
+Claude Code or Codex session is going to be pinned to the tasks". Typed on
+2026-11-10: "multi-account doesn’t survive anymore (its a harness config)",
+and "there are no model selection on this idea (Driver has to be Codex
+models - the models that support voice)". On 2026-11-19: "the subsessions
+are the agents (in the implementation, its the native claude code agents;
+they can spawn their own reviewers; and the IPAV is still applied somehow -
+IP is me and the driver brainstorming and organizing tasks and decisions; AV
+is the execution via native claude code)", said with "You don't have to take
+my own words for it". On 2026-11-24 the author asked that the documentation
+keep this vision, bot-hq as a harness wrapper only, explicit and apart from
+what is built.
+
+**What is built toward it** (§Native tasks, §The menu bar). The project
+planner over Claude Code's own background sessions: bot-hq runs no coding
+agent there, and a task works under the user's own Claude Code settings,
+with no role, ring, policy layer, Tool Gate or git hook of bot-hq's (the
+one hook bot-hq adds is a Claude Code `Stop` hook at the turn's end, which
+hands the session its messages); a task's start can request a Claude model
+and effort. The project's Driver on Codex, in text and voice, under the
+user's own Codex login and settings: its text conversation gets no model,
+sandbox, approval policy or feature from bot-hq, and its voice runs on the
+realtime model bot-hq names (`gpt-live-1-codex`). Task files, and the
+Driver's notes and decisions, in the project's Context Library. What
+bot-hq checks there concerns its own tools and actions (for example, it
+starts only an agreed task and refuses the Driver the controls that are
+the user's) and, with the voice, whose words a Driver turn took, before a
+change through bot-hq's tools or an approval Codex asks for in the
+Driver's own turns. What the user's own harness settings allow without
+asking is outside those checks.
+
+**What is not built.** Nothing of the classic machinery is removed:
+sessions, roles and participants, the turn ring and the IPAV phases, the
+internal MCP server, the two-layer policy enforcement, the Tool Gate, the
+session meeting, and the multi-account and model settings all still ship,
+and this file describes them as current. The commit checks that native
+tasks run on this repository (`CLAUDE.md`: an independent review plus
+`bot-hq policy-check`) are the repository's current rule for its own native
+tasks, the author's choice of 2026-11-22; they call the classic policy
+layer's checker: a rule of today, not part of the direction. Of the
+author's answers of 2026-11-10 about the Driver, a Telegram channel, its
+periodic checks and its answers within boundaries the user sets while the
+user is away are not built either.
+
+**Decided, and open.** Decided by the author: add the new project view
+inside today's app, pilot it on real work, and strip the old machinery
+afterwards (2026-11-10); the project Driver is meant to replace the session
+meeting, which is left as it is, and the old machinery is stripped after
+the pilot (2026-11-13). Open, and the author's to decide: whether the native
+workflow can replace the sessions, the model settings and the policy
+machinery; what the removal covers, and how (delete the old machinery, or
+lift the new parts into a slim app); and when. No removal of the classic
+machinery is authorized: the Driver's record of 2026-11-23 says that what
+it covers remains to be planned and that deletion is not authorized now.
 
 ## Glossary
 

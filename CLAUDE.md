@@ -21,6 +21,33 @@ added a UI redesign and a two-layer
 policy enforcement layer (MCP tools + git hooks). Current work is
 maintenance + feature-extension on the existing system.
 
+Beside the sessions, the current build has a second area: the **project
+planner**, with one **Driver** per project (`src/native/`; ARCHITECTURE.md
+§Native tasks). The Driver, a Codex conversation in text and voice under
+the user's own Codex settings, plans the work with the user, writes each
+task's brief into the project's Context Library and starts the task once it
+is agreed. A task is one of Claude Code's own background sessions, in a
+worktree of its own (for bot-hq, which opts in with
+`bothq.taskBase=local-main`, based on committed local main, with origin
+pushes disabled in the native clone), under the user's own Claude Code
+settings: none of the roles, the ring, the policy layer or the git hooks
+applies to it automatically (on this repository a native task runs the
+commit checks under Critical rules itself). The Driver is told when the
+task's turn ends, reads its `REPORT.md` (briefs ask for one, uncommitted,
+in the worktree root), and is instructed to check it against the brief
+before it marks the task done. The planner and the Driver do not integrate
+into local main, install, or check the installed build, and the git rule
+bot-hq's tasks are launched with (the default rule; a project can set
+another) says never merge.
+
+**Direction, not built: bot-hq as a harness wrapper only** — the user's
+stated vision, recorded with its sources in ARCHITECTURE.md §Future.
+Documentation keeps it apart from what ships (the user's request,
+2026-11-24): never describe it as implemented, and never present the
+classic policy/orchestration machinery as part of it. Nothing of that
+machinery is authorized for removal; what its removal covers is the user's
+open decision.
+
 ## Read these files FIRST, in order:
 
 1. **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — what bot-hq IS right now
@@ -73,7 +100,8 @@ done; work is now incremental.
   role has **Sub-agent development**. Give each managed helper a goal,
   files and expected evidence; collect and verify its findings before ending
   the turn. The parent owns edits, tests and integration. Native
-  `Agent`/`Workflow`/`Task` delegation is disabled for every participant.
+  `Agent`/`Workflow`/`Task` delegation is disabled for every classic
+  participant.
 - **Don't litigate decisions already shipped** in `ARCHITECTURE.md`
   (e.g., HTTP MCP not stdio+UDS, hand-rolled JSON-RPC, role prose as
   user-editable roles rows seeded from `agents/prompts.rs` (rc3 D8/D10),
@@ -81,6 +109,12 @@ done; work is now incremental.
 - **When unsure about scope or direction,** ask the user via the
   bot-hq `ask_user_choice` MCP tool (don't write prose questions —
   they don't surface cleanly in the UI).
+- **A native task is not a classic participant.** It has no role and none
+  of bot-hq's MCP tools (`delegate_tasks`, `ask_user_choice`,
+  `check_commit_message`, …): it works with its own Claude Code tools under
+  the user's settings, its independent review included, and its questions
+  and blockers reach the Driver and the user through what it says at its
+  turn's end and its `REPORT.md`.
 
 ---
 
