@@ -1331,7 +1331,7 @@ mod tests {
         }
         // A session whose last turn an API error ended: by the error's word.
         let run = with_ends.board.as_mut().unwrap().as_mut().unwrap().tasks.iter_mut().find_map(|task| task.run.as_mut()).expect("the task with a session");
-        run.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() });
+        run.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: false, continues: 0 });
         assert_eq!(read(by_key(&Digest::of(&with_ends), "bot_hq_tasks"))["tasks"][0]["session"]["last_turn_failed"], "server_error");
         // The library: the task files are told with the tasks.
         let files = read(by_key(&digest, "bot_hq_library"));

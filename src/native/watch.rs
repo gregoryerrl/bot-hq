@@ -111,7 +111,8 @@ pub enum What {
     /// What its session last said, or what it asks.
     Said,
     /// A message that had left for its session: `accepted`, its record is
-    /// there; or `uncertain`, it was not there in time.
+    /// there; or `uncertain`, it was not there in time. Or one of bot-hq's
+    /// own that the watcher had queued: `queued`.
     Message { tag: String, state: &'static str },
     /// Why its waiting message has not gone (`runs.waits_because`).
     Waits,
@@ -694,6 +695,11 @@ impl Watcher {
             self.follow_ups.rests().observed(*run, began.get(run).copied().unwrap_or_default(), shown);
         }
         let (out, records_read) = self.read_records(kept, &runs, &seen, &mut changes).await?;
+        // A run whose failed turn stands is asked at every look whether bot-hq's own continue is
+        // to be queued for it: what kept it back (a hold, a pause, a message of somebody's) may be gone.
+        for run in runs.iter().filter(|run| run.failed_turn_at.is_some()) {
+            self.continue_after_failure(run, &mut changes).await?;
+        }
         if let Some(listed) = &listed {
             self.by_name(listed, &mut changes, &mut to_do).await?;
         }
@@ -1327,7 +1333,21 @@ impl Watcher {
                         counted(run.id).await;
                     }
                 }
+                // At once, not a look later.
+                self.continue_after_failure(run, changes).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Have bot-hq's own continue queued for a run whose failed turn stands,
+    /// where that is to be done ([`FollowUps::continue_after_failure`]), and
+    /// say so. Nothing is stopped for it: the pump that follows says why it
+    /// waits, and sends it when the session has no process.
+    async fn continue_after_failure(&self, run: &Watched, changes: &mut Vec<Change>) -> Result<()> {
+        if let Some(tag) = self.follow_ups.continue_after_failure(run.id).await? {
+            tracing::info!(run = run.id, tag, "bot-hq queued its own continue for a session whose turn an API error ended");
+            self.say(changes, run.change(What::Message { tag, state: "queued" }));
         }
         Ok(())
     }
@@ -4058,5 +4078,64 @@ mod tests {
         at_rest(&w);
         w.tick().await;
         assert_eq!(w.follow_ups.rests().standing(1).word, Some(Word::AtRest));
+    }
+
+    /// bot-hq's own continue: queued by the look that reads a failed turn of
+    /// a kind that passes, once, and said. Nothing is stopped for it (the
+    /// session may have a command running): it waits, and says why. It is
+    /// the message a wake carries once the session has no process, told to
+    /// the session as bot-hq's own. A task on hold gets it when the hold is
+    /// taken off, though the failure was read long before.
+    #[tokio::test]
+    async fn bot_hqs_continue_is_queued_by_the_look_that_reads_a_failed_turn_and_stops_nothing() {
+        use crate::native::transcript::recorded::api_error_row;
+        let own = |w: &World| {
+            let db = w.db.clone();
+            async move { sqlx::query_as::<_, (String, String)>("SELECT tag, state FROM follow_ups WHERE by_bot_hq = 'continue_after_api_error' ORDER BY id").fetch_all(db.pool()).await.unwrap() }
+        };
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("server_error"))]);
+        let changes = w.tick().await;
+        let queued = own(&w).await;
+        assert_eq!(queued.iter().map(|(_, state)| state.as_str()).collect::<Vec<_>>(), ["queued"]);
+        let tag = queued[0].0.clone();
+        assert!(changes.contains(&message(1, &tag, "queued")), "{changes:?}");
+        // It waits, with the reason; nothing was told to the session, at this look or the next ones.
+        for _ in 0..3 {
+            w.tick().await;
+        }
+        assert_eq!(own(&w).await, [(tag.clone(), "queued".to_string())]);
+        assert!(w.list.woken().is_empty());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ops").fetch_one(w.db.pool()).await.unwrap(), 0);
+        let because = w.of_run(1, "waits_because").await.unwrap();
+        assert!(because.starts_with("waits_for_the_turn_end: the session is idle: an API error (server_error) ended its last turn"), "{because}");
+        // The session has no process (it was stopped, or retired and settled): woken with it, as bot-hq's own.
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&of(1, What::Wake("woke"))), "{changes:?}");
+        let woken = w.list.woken();
+        assert_eq!(woken.len(), 1);
+        assert!(woken[0].1.starts_with(&format!("[follow-up {tag} from bot-hq itself, not the user] Your last turn was ended by an API error (server_error), not by you.")), "{}", woken[0].1);
+
+        // A task on hold when its turn failed: nothing is queued, at any look, until the hold is taken off.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.run("UPDATE tasks SET hold = 1").await;
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("server_error"))]);
+        for _ in 0..3 {
+            w.tick().await;
+        }
+        assert_eq!(own(&w).await, []);
+        w.run("UPDATE tasks SET hold = 0").await;
+        w.tick().await;
+        assert_eq!(own(&w).await.len(), 1);
+        // An error that waiting does not cure queues nothing.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("authentication_failed"))]);
+        w.tick().await;
+        w.tick().await;
+        assert_eq!((own(&w).await, w.of_run(1, "failed_turn_error").await.as_deref()), (vec![], Some("authentication_failed")));
     }
 }

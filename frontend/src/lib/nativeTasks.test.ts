@@ -239,7 +239,7 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     expect(sightNotes(run({ sight: "idle" }))).toEqual([]);
     // A turn an API error ended: said as what it is, with what makes the session go on, and
     // never as a session whose work is done. bot-hq does not stop it for a message by itself.
-    const failed = run({ sight: "idle", failed_turn: { at: "2026-11-24T12:02:27.164Z", error: "server_error" } });
+    const failed = run({ sight: "idle", failed_turn: { at: "2026-11-24T12:02:27.164Z", error: "server_error", passing: true, continue_queued: false, continues: 0 } });
     expect(sightWords(failed)).toEqual({
       label: "Stopped by an API error",
       tone: "error",
@@ -254,19 +254,25 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     // Stop is not a way to deliver: it holds the task.
     expect(note.text).toMatch(/Stop puts the task on hold: a message then goes only after the hold is released\.$/);
     expect(note.text).not.toMatch(/needs you/);
+    expect(note.text).toMatch(/bot-hq queues a message of its own that tells it to continue, unless the task is on hold/);
+    // What bot-hq has done about it by itself is said as it is.
+    const withContinue = (over: object) => sightNotes(run({ sight: "idle", failed_turn: { at: "t", error: "server_error", passing: true, continue_queued: false, continues: 0, ...over } }))[0].text;
+    expect(withContinue({ continue_queued: true, continues: 1 })).toMatch(/bot-hq has queued a message of its own that tells it to continue; it stops nothing/);
+    expect(withContinue({ continues: 8 })).toMatch(/bot-hq has queued 8 continues in a row and queues no more: it needs you\./);
+    expect(withContinue({ error: "unknown", passing: false })).toMatch(/bot-hq queues nothing by itself for this kind of error\./);
     // A kind that waiting does not cure says so; a word not known here is shown as it is.
-    expect(sightNotes(run({ sight: "idle", failed_turn: { at: "t", error: "authentication_failed" } }))[0].text).toMatch(/the sign-in was refused.*does not pass by waiting: it needs you/);
-    expect(sightWords(run({ sight: "idle", failed_turn: { at: "t", error: "odd_new_word" } })).detail).toMatch(/^an API error \(odd_new_word\) ended/);
+    expect(sightNotes(run({ sight: "idle", failed_turn: { at: "t", error: "authentication_failed", passing: false, continue_queued: false, continues: 0 } }))[0].text).toMatch(/the sign-in was refused.*does not pass by waiting: it needs you/);
+    expect(sightWords(run({ sight: "idle", failed_turn: { at: "t", error: "odd_new_word", passing: true, continue_queued: false, continues: 0 } })).detail).toMatch(/^an API error \(odd_new_word\) ended/);
     // A word that an object has by inheritance is a word like any other, and nothing throws (EYES-2 e0d14570).
     for (const inherited of ["constructor", "toString", "hasOwnProperty", "__proto__", "valueOf"]) {
-      const odd = run({ sight: "idle", failed_turn: { at: "t", error: inherited } });
+      const odd = run({ sight: "idle", failed_turn: { at: "t", error: inherited, passing: true, continue_queued: false, continues: 0 } });
       expect(apiErrorWords(inherited)).toBe(`an API error (${inherited})`);
       expect(sightWords(odd).detail).toBe(`an API error (${inherited}) ended its last turn; it is idle and goes on with a message`);
       expect(sightNotes(odd)[0].text.startsWith(`An API error (${inherited}) ended this session's last turn at t.`)).toBe(true);
     }
     // Seen working again (a wake is under way), the old row says nothing of now.
-    expect(sightWords(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } })).label).toBe("Working");
-    expect(sightNotes(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } }))).toEqual([]);
+    expect(sightWords(run({ sight: "working", failed_turn: { at: "t", error: "server_error", passing: true, continue_queued: false, continues: 0 } })).label).toBe("Working");
+    expect(sightNotes(run({ sight: "working", failed_turn: { at: "t", error: "server_error", passing: true, continue_queued: false, continues: 0 } }))).toEqual([]);
     // Not looked at yet (no reason written): nothing is claimed of evidence there is none of yet.
     expect(sightNotes(notKnown({ unknown_because: null, refused: ["deliver_now", "stop", "open", "remove"] }))).toEqual([
       {

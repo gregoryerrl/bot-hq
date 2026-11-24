@@ -707,7 +707,14 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
     }
     // From the session's own record, as bot-hq last read it to its end.
     if let Some(failed) = &run.failed_turn {
-        shown.insert("last_turn_failed".into(), json!({"error": short(&failed.error, WORD_BYTES), "at": failed.at, "means": LAST_TURN_FAILED}));
+        // What bot-hq does about it by itself, said as it is: a continue of its own for an error that passes, and nothing else.
+        let own = match (failed.passing, failed.continue_queued) {
+            (true, true) => "bot-hq has queued a continue of its own for this failure (it is among the task's messages, from bot-hq); do not send a second instruction to continue",
+            (true, false) if failed.continues >= crate::native::followups::CONTINUES_IN_A_ROW => "bot-hq has queued its continues for failures in a row and queues no more: this needs the user",
+            (true, false) => "bot-hq queues a continue of its own for this kind of error unless the task is held, its project paused, or a message for the session is already on its way",
+            (false, _) => "bot-hq queues nothing by itself for this kind of error",
+        };
+        shown.insert("last_turn_failed".into(), json!({"error": short(&failed.error, WORD_BYTES), "at": failed.at, "means": LAST_TURN_FAILED, "bot_hq": own}));
     }
 }
 
@@ -2023,12 +2030,13 @@ mod tests {
         // Its last turn was ended by an API error: the error's word, when, and what that means for
         // a message, in the terms of the Driver's own tools (it has no Deliver now and no Stop).
         let mut failed = alive.clone();
-        failed.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() });
+        failed.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: false, continues: 0 });
         for session in [run_shown(&failed, false, PREVIEWS[0]), row_shown(&task_with(failed.clone()), false)["run"].clone()] {
             assert_eq!((session["sight"].as_str(), session["last_turn_failed"]["error"].as_str(), session["last_turn_failed"]["at"].as_str()), (Some("idle"), Some("server_error"), Some("2026-11-24T12:02:27.164Z")), "{session}");
             let means = session["last_turn_failed"]["means"].as_str().unwrap();
             assert!(means.contains("task_follow_up waits, and bot-hq does not stop the session for it") && means.contains("at once with the user's Deliver now") && !means.contains("  "), "{means}");
             assert!(means.contains("The user's Stop is no delivery: it puts the task on hold"), "{means}");
+            assert!(session["last_turn_failed"]["bot_hq"].as_str().is_some_and(|own| own.starts_with("bot-hq queues a continue of its own for this kind of error unless")), "{session}");
         }
         // The list could not be read: removing its session is refused too.
         let mut unread = run.clone();

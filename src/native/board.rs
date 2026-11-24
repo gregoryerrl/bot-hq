@@ -185,6 +185,17 @@ pub struct FailedTurnView {
     /// `rate_limit`, `authentication_failed`, `billing_error`, …), or
     /// `unknown` where it gave none.
     pub error: String,
+    /// Whether the error is of a kind that waiting can cure, for which
+    /// bot-hq queues a continue of its own
+    /// ([`crate::native::followups::PASSING_ERRORS`]).
+    pub passing: bool,
+    /// Whether bot-hq has queued its own continue for this failure. It
+    /// stops nothing: the message goes as any message for such a session.
+    pub continue_queued: bool,
+    /// How many continues bot-hq has queued in a row since the run's last
+    /// turn end of the ordinary kind; at
+    /// [`crate::native::followups::CONTINUES_IN_A_ROW`] it queues no more.
+    pub continues: i64,
 }
 
 /// A project with its tasks, by number.
@@ -317,7 +328,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
    FROM tasks t";
 
 const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
-        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error,
+        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -434,7 +445,16 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         told_unsure: row.try_get("told_unsure")?,
         // Of a run that goes on: a run that is over has no session to say it of.
         failed_turn: match (row.try_get::<Option<String>, _>("failed_turn_at")?, row.try_get::<Option<String>, _>("failed_turn_error")?) {
-            (Some(at), error) if no_end => Some(FailedTurnView { at, error: error.unwrap_or_else(|| "unknown".into()) }),
+            (Some(at), error) if no_end => {
+                let error = error.unwrap_or_else(|| "unknown".into());
+                Some(FailedTurnView {
+                    passing: crate::native::followups::PASSING_ERRORS.contains(&error.as_str()),
+                    continue_queued: row.try_get::<Option<String>, _>("retry_at")?.as_deref() == Some(at.as_str()),
+                    continues: row.try_get("retries")?,
+                    at,
+                    error,
+                })
+            }
             _ => None,
         },
     })
@@ -599,7 +619,7 @@ mod tests {
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, started_at, ended_at) VALUES (1, 1, 'bhq-pilot-t1-r1-aaaa', 'session-1', 'sess1', 'gone', 't0', 't1')",
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit, turn_ends, told_turn_ends, told_unsure, last_alive_sight, last_alive_at)
              VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123', 5, 2, 3, 'waiting', 't3')",
-            "UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = 2",
+            "UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error', retries = 2, retry_at = '2026-11-24T12:02:27.164Z' WHERE id = 2",
             // Task 3: its run is over, with a message that never left, and a reason that is stale (as is its failed turn).
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at, failed_turn_at, failed_turn_error) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1', 't1', 'server_error')",
             // Run 1: one arrived, one never seen to arrive.
@@ -717,7 +737,7 @@ mod tests {
                 turn_ends: 5,
                 told_turn_ends: 2,
                 told_unsure: Some(3),
-                failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() }),
+                failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: true, continues: 2 }),
             }
         );
         assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));

@@ -409,6 +409,51 @@ impl FollowUps {
         Ok(tag)
     }
 
+    /// Queue bot-hq's own "continue" for a run whose last turn an API error
+    /// ended, when all of this holds, asked in the one change that queues
+    /// it: the failed turn stands on the run; the error is of a kind that
+    /// passes ([`PASSING_ERRORS`]); the task is running and not on hold; its
+    /// project is not paused; no message of the run is queued, claimed or
+    /// uncertain (a message somebody sent sets the session going by itself,
+    /// and no second instruction is put beside it); no continue was queued
+    /// for THIS failure yet (`runs.retry_at` is the failure's own time); and
+    /// fewer than [`CONTINUES_IN_A_ROW`] were queued since the run's last
+    /// turn end of the ordinary kind (`runs.retries`).
+    ///
+    /// Asked at every look for a run with a failed turn, not once: a failure
+    /// first seen while the task was held, its project paused, or under an
+    /// earlier build gets its message when that no longer holds.
+    ///
+    /// It queues, and stops nothing: the message goes as any message for
+    /// such a session goes ([`crate::native::runner`]). Returns its tag.
+    pub async fn continue_after_failure(&self, run: i64) -> Result<Option<String>> {
+        const ELIGIBLE: &str = "SELECT r.failed_turn_at, r.failed_turn_error,
+                (SELECT o.requested_by FROM ops o WHERE o.run_id = r.id AND o.kind = 'start' ORDER BY o.id LIMIT 1) AS asked_by
+           FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
+          WHERE r.id = ?1 AND r.ended_at IS NULL AND r.failed_turn_at IS NOT NULL
+            AND t.status = 'running' AND t.hold = 0 AND p.paused_at IS NULL
+            AND r.retries < ?2 AND (r.retry_at IS NULL OR r.retry_at <> r.failed_turn_at)
+            AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state IN ('queued', 'claimed', 'uncertain'))";
+        let passing = |error: &Option<String>| error.as_deref().is_some_and(|error| PASSING_ERRORS.contains(&error));
+        // Looked at first without taking the writer's place: most looks find nothing to do.
+        let seen: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(ELIGIBLE).bind(run).bind(CONTINUES_IN_A_ROW).fetch_optional(self.db.pool()).await?;
+        if !seen.is_some_and(|(_, error, _)| passing(&error)) {
+            return Ok(None);
+        }
+        let mut change = self.db.begin_writing().await?;
+        let found: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(ELIGIBLE).bind(run).bind(CONTINUES_IN_A_ROW).fetch_optional(&mut *change).await?;
+        let Some((failed_at, error, asked_by)) = found.filter(|(_, error, _)| passing(error)) else {
+            return Ok(None);
+        };
+        let asked_by = asked_by.filter(|by| matches!(by.as_str(), "user" | "driver")).unwrap_or_else(|| "user".to_string());
+        let own = Own::ContinueAfterApiError { error: error.unwrap_or_default() };
+        let tag = Self::enqueue_own_within(&mut change, run, &own, &asked_by).await?;
+        sqlx::query("UPDATE runs SET retries = retries + 1, retry_at = ?1 WHERE id = ?2").bind(&failed_at).bind(run).execute(&mut *change).await?;
+        change.commit().await?;
+        self.tell_queued(run);
+        Ok(Some(tag))
+    }
+
     /// Queue a message for a run. Returns its tag.
     pub async fn enqueue(&self, run_id: i64, text: &str, from: Sender) -> Result<String> {
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
@@ -766,7 +811,8 @@ impl FollowUps {
                 // record are two, and each is matched to a row by its time (EYES-2, 2026-11-24).
                 let mut counting = self.db.begin_writing().await?;
                 let at = now();
-                let count = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ? RETURNING turn_ends").bind(&at).bind(asked.run).fetch_one(&mut *counting).await?;
+                // A turn that ended as turns do: what bot-hq queued by itself after failed ones starts from none again.
+                let count = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ?, retries = 0 WHERE id = ? RETURNING turn_ends").bind(&at).bind(asked.run).fetch_one(&mut *counting).await?;
                 let prompt = asked.prompt.as_deref().filter(|prompt| is_prompt_id(prompt));
                 sqlx::query("INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) VALUES (?, ?, ?)").bind(asked.run).bind(prompt).bind(&at).execute(&mut *counting).await?;
                 counting.commit().await?;
@@ -901,11 +947,23 @@ impl FollowUps {
         // The cursor is the row's own time, as exact as the record has it (EYES-2 56ff3a75): cut
         // to the millisecond, a row written finer than that would be later than its own cursor
         // at every reading, and be counted again and again.
-        sqlx::query("UPDATE runs SET recovered_to = ?1 WHERE id = ?2").bind(read_to.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)).bind(run).execute(&mut *change).await?;
+        // Each row judged is a turn that ended as turns do: the continues bot-hq queued by itself start from none again.
+        sqlx::query("UPDATE runs SET recovered_to = ?1, retries = 0 WHERE id = ?2").bind(read_to.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)).bind(run).execute(&mut *change).await?;
         change.commit().await?;
         Ok(judged)
     }
 }
+
+/// Claude Code's words for an API error that waiting can cure: bot-hq
+/// queues its own continue for these and for no other. `server_error` was
+/// seen (the API host could not be reached, 2026-11-24, 2.1.331); the other
+/// two were read in that program, not seen.
+pub const PASSING_ERRORS: [&str; 3] = ["server_error", "overloaded", "rate_limit"];
+
+/// How many continues bot-hq queues for a run in a row, between two turn
+/// ends of the ordinary kind. They go about an hour apart at the soonest
+/// (Claude Code's retirement of the idle session), so this is hours.
+pub const CONTINUES_IN_A_ROW: i64 = 8;
 
 /// How long after a hook's turn end was counted the turn's own row in the
 /// session's record may be written and still be taken for that hook's: the
@@ -1421,6 +1479,94 @@ mod tests {
         drop(change);
         // By the ordinary way a message is somebody's.
         assert!(f.enqueue(run, "Go on.", Sender::BotHq).await.is_err());
+    }
+
+    /// bot-hq's own continue after a turn that an API error ended: queued
+    /// once for each failure, for an error that passes, when nothing keeps
+    /// it back and nobody's own message is on its way; asked again and
+    /// again, so that what kept it back lets it through when it is gone
+    /// (EYES-2, 2026-11-24); eight in a row at most, counted from the run's
+    /// last turn end of the ordinary kind.
+    #[tokio::test]
+    async fn bot_hqs_continue_is_queued_once_for_a_failure_that_passes_when_nothing_keeps_it_back() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:pilot.git', 'then')").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, ?, 'start', 'driver', 'succeeded', 'then')").bind(run).execute(db.pool()).await.unwrap();
+        let set = |sql: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query(sql).execute(db.pool()).await.unwrap();
+            }
+        };
+        let own = || async { sqlx::query_as::<_, (String, String, String)>("SELECT tag, from_actor, state FROM follow_ups WHERE by_bot_hq = 'continue_after_api_error' ORDER BY id").fetch_all(db.pool()).await.unwrap() };
+        let tries = || async { sqlx::query_as::<_, (i64, Option<String>)>("SELECT retries, retry_at FROM runs WHERE id = 1").fetch_one(db.pool()).await.unwrap() };
+
+        // No failed turn: nothing.
+        assert_eq!(f.continue_after_failure(run).await.unwrap(), None);
+        set("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = 1").await;
+        // What keeps it back, one at a time: each is asked again once it is gone.
+        for (keeps, lets) in [
+            ("UPDATE tasks SET hold = 1", "UPDATE tasks SET hold = 0"),
+            ("UPDATE tasks SET status = 'done'", "UPDATE tasks SET status = 'running'"),
+            ("UPDATE tasks SET status = 'dropped'", "UPDATE tasks SET status = 'running'"),
+            ("UPDATE projects_native SET paused_at = 'then', paused_by = 'user'", "UPDATE projects_native SET paused_at = NULL, paused_by = NULL"),
+            ("UPDATE runs SET failed_turn_error = 'authentication_failed'", "UPDATE runs SET failed_turn_error = 'server_error'"),
+            ("UPDATE runs SET failed_turn_error = 'unknown'", "UPDATE runs SET failed_turn_error = 'server_error'"),
+            ("UPDATE runs SET failed_turn_error = NULL", "UPDATE runs SET failed_turn_error = 'server_error'"),
+            ("UPDATE runs SET ended_at = 'then'", "UPDATE runs SET ended_at = NULL"),
+            ("UPDATE runs SET retries = 8", "UPDATE runs SET retries = 0"),
+            ("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (1, 'fu-00000000000a', 'Go on.', 'user', 'queued', 'then')", "UPDATE follow_ups SET state = 'accepted' WHERE tag = 'fu-00000000000a'"),
+            ("UPDATE follow_ups SET state = 'claimed' WHERE tag = 'fu-00000000000a'", "UPDATE follow_ups SET state = 'cancelled' WHERE tag = 'fu-00000000000a'"),
+            ("UPDATE follow_ups SET state = 'uncertain' WHERE tag = 'fu-00000000000a'", "UPDATE follow_ups SET state = 'accepted' WHERE tag = 'fu-00000000000a'"),
+        ] {
+            set(keeps).await;
+            assert_eq!(f.continue_after_failure(run).await.unwrap(), None, "{keeps}");
+            assert_eq!((own().await.len(), tries().await.1), (0, None), "{keeps}");
+            set(lets).await;
+        }
+
+        // Nothing keeps it back: queued, once, under who asked for the run's start.
+        let mut heard = f.queued();
+        let tag = f.continue_after_failure(run).await.unwrap().expect("the continue");
+        assert_eq!(heard.try_recv().ok(), Some(run), "nobody was told that a message was queued");
+        assert_eq!((own().await, tries().await), (vec![(tag.clone(), "driver".to_string(), "queued".to_string())], (1, Some("2026-11-24T12:02:27.164Z".to_string()))));
+        // Asked again while it waits, after it left, after it arrived, after the user dropped it: not for this failure again.
+        for state in ["queued", "claimed", "uncertain", "accepted", "cancelled"] {
+            sqlx::query("UPDATE follow_ups SET state = ? WHERE tag = ?").bind(state).bind(&tag).execute(db.pool()).await.unwrap();
+            assert_eq!(f.continue_after_failure(run).await.unwrap(), None, "{state}");
+        }
+        // The session is woken, and fails again: another failure, another continue.
+        set("UPDATE runs SET failed_turn_at = '2026-11-24T13:10:00.000Z'").await;
+        let second = f.continue_after_failure(run).await.unwrap().expect("the second");
+        assert_eq!((own().await.len(), tries().await), (2, (2, Some("2026-11-24T13:10:00.000Z".to_string()))));
+        // Eight in a row and no more.
+        set("UPDATE follow_ups SET state = 'accepted'").await;
+        for nth in 3..=8 {
+            sqlx::query("UPDATE runs SET failed_turn_at = ?").bind(format!("2026-11-24T14:0{nth}:00.000Z")).execute(db.pool()).await.unwrap();
+            assert!(f.continue_after_failure(run).await.unwrap().is_some(), "{nth}");
+            set("UPDATE follow_ups SET state = 'accepted'").await;
+        }
+        set("UPDATE runs SET failed_turn_at = '2026-11-24T15:00:00.000Z'").await;
+        assert_eq!(f.continue_after_failure(run).await.unwrap(), None);
+        assert_eq!((own().await.len(), tries().await.0), (8, 8));
+        // A turn that ends as turns do starts the count from none: by its hook, or by its row in the record.
+        assert!(matches!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { .. }));
+        assert_eq!(tries().await.0, 0);
+        assert!(f.continue_after_failure(run).await.unwrap().is_some());
+        set("UPDATE follow_ups SET state = 'accepted'").await;
+        set("UPDATE runs SET retries = 5, recovered_to = '2026-11-24T09:00:00.000Z'").await;
+        f.judge_turn_ends(run, &record::read(&[record::prompt("2026-11-24T16:00:00.000Z", None), record::end("2026-11-24T16:01:00.000Z")])).await.unwrap();
+        assert_eq!(tries().await.0, 0);
+        assert_ne!(tag, second);
+
+        // With no start on record, it is journaled under the user.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        sqlx::query("UPDATE runs SET failed_turn_at = 't', failed_turn_error = 'rate_limit' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+        let tag = f.continue_after_failure(run).await.unwrap().expect("with no project row and no start on record");
+        let by: String = sqlx::query_scalar("SELECT from_actor FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(by, "user");
     }
 
     /// What the judging tests read: rows as Claude Code writes them.

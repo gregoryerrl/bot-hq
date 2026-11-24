@@ -367,7 +367,16 @@ export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_bec
 function failedTurnNote(run: Pick<RunView, "sight"> & Partial<Pick<RunView, "failed_turn">>): Note | null {
   const failed = run.failed_turn;
   if (!failed || run.sight !== "idle") return null;
-  const cure = NEEDS_THE_USER.includes(failed.error) ? " This kind of error does not pass by waiting: it needs you (its terminal shows the error)." : "";
+  // What bot-hq does about it by itself: a continue of its own for an error that passes, and nothing else.
+  const cure = NEEDS_THE_USER.includes(failed.error)
+    ? " This kind of error does not pass by waiting: it needs you (its terminal shows the error)."
+    : !failed.passing
+      ? " bot-hq queues nothing by itself for this kind of error."
+      : failed.continue_queued
+        ? " bot-hq has queued a message of its own that tells it to continue; it stops nothing, and goes as said below."
+        : failed.continues >= 8
+          ? ` bot-hq has queued ${failed.continues} continues in a row and queues no more: it needs you.`
+          : " bot-hq queues a message of its own that tells it to continue, unless the task is on hold, its project paused, or a message for it is already on its way.";
   return {
     tone: "error",
     text:

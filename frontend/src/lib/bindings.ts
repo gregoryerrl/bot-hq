@@ -3033,7 +3033,24 @@ at: string;
  * `rate_limit`, `authentication_failed`, `billing_error`, …), or
  * `unknown` where it gave none.
  */
-error: string }
+error: string; 
+/**
+ * Whether the error is of a kind that waiting can cure, for which
+ * bot-hq queues a continue of its own
+ * ([`crate::native::followups::PASSING_ERRORS`]).
+ */
+passing: boolean; 
+/**
+ * Whether bot-hq has queued its own continue for this failure. It
+ * stops nothing: the message goes as any message for such a session.
+ */
+continue_queued: boolean; 
+/**
+ * How many continues bot-hq has queued in a row since the run's last
+ * turn end of the ordinary kind; at
+ * [`crate::native::followups::CONTINUES_IN_A_ROW`] it queues no more.
+ */
+continues: number }
 /**
  * A file under `tasks/` that is no usable task file, or could not be read.
  */
