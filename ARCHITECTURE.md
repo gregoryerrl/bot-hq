@@ -2756,8 +2756,8 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 6). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1 to 5 is brought to 6
+  (schema 7). It is NOT a migration of the main database, so a build without
+  the area boots on the same data. A file at schema 1 to 6 is brought to 7
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
@@ -2767,13 +2767,20 @@ folder; its runs are in the Context Library's notes, not here.
   under the watcher; a run whose stored `sight` was alive gets that word and
   its `last_seen_at` as its last sighting alive, which is exactly what they
   were. Schema 6: `runs.identity_doubt`, below under the watcher, given to no
-  run by the step: the next look writes it); nothing is removed or rewritten, and no task
+  run by the step: the next look writes it. Schema 7: on a run
+  `failed_turn_at`, `failed_turn_error` and `recovered_to` (below, under the
+  Driver's turn ends), and `retries`, `retry_at`, `resume_owed`, which nothing
+  reads yet; `follow_ups.by_bot_hq` and `projects_native.paused_at`,
+  `paused_by`, which nothing reads yet either; and the table
+  `turn_end_receipts`. The step to 7 gives each run that has not ended and has
+  a turn end counted its cursor at that turn end and one receipt for it, so
+  that its record is judged from there); nothing is removed or rewritten, and no task
   is archived by the step.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1 to 5 no longer opens a file that a build of schema 6
+  So a build of schema 1 to 6 no longer opens a file that a build of schema 7
   has opened, and nothing puts an older file back over a newer one. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
@@ -3192,8 +3199,56 @@ folder; its runs are in the Context Library's notes, not here.
     Driver in one message of its own (`prompts::turn_ends_untold`), twelve
     runs at most, the oldest first, saved and handed over like any other,
     with no hand-over record beside it. With no conversation the counts
-    wait on their runs: a turn's end begins none. A turn end while the app
-    is not running is not counted: its hook reaches nobody.
+    wait on their runs: a turn's end begins none.
+  - **A turn end no hook reported is counted from the session's own
+    record.** A hook reaches nobody while the app is not running (a restart)
+    or its socket is not there. Claude Code writes a turn's own row
+    (`turn_duration`) into the session's record all the same, and writes it
+    after the turn's `Stop` hooks are through (seen on 2.1.331: 0.006 to 20
+    seconds after bot-hq counted the hook). So a row that can be read has
+    its hooks behind it. Each counted hook leaves a receipt
+    (`turn_end_receipts`: the run, the prompt id the hook named, the time),
+    written in the change that counts it. The watcher, at every look that
+    reads a record, holds each such row later than the run's cursor
+    (`runs.recovered_to`, the exact time of the newest row judged) against
+    the receipts (`FollowUps::judge_turn_ends`): a row is **heard** when a
+    receipt written at most 120 seconds before it and not after it stands,
+    of the row's prompt (or with no prompt on either side), with nothing
+    between the two that shows the turn went on after that hook (a row of a
+    `Stop` hook's reason in the record, or a message claimed at a turn's
+    end); any other row is **counted**, as a hook's is, said as a change
+    (`What::TurnEnds`) and said to the Drivers by the same word
+    (`drivers_counted`). Every receipt written up to a judged row is
+    removed and the cursor moves in the one change, so nothing is counted
+    again by a later reading or after a restart. A run is written down with
+    its cursor at its first moment. Limits: a counted hook whose message,
+    claimed while its question was open, is not known to have arrived, and
+    a turn's row written more than 120 seconds after its hook, can each be
+    counted a second time (twice in doubt, never lost); a run that has
+    ended is not judged; a run of an earlier build with no turn end counted
+    gets its cursor at its first judging, and nothing before it is counted.
+  - **A turn that an API error ended is a turn end too, and is known from
+    the record.** Claude Code runs no `Stop` hook for it and writes no
+    `turn_duration` row (2.1.331): it writes one row in the session's own
+    name (`isApiErrorMessage`, with its word for the error: `server_error`
+    seen; `overloaded`, `rate_limit`, `authentication_failed`,
+    `billing_error`, `invalid_request`, `model_not_found` read in the
+    program), and the session sits idle with its process. While that row is
+    the last of the conversation in a record read to its end, the watcher
+    keeps it on the run (`failed_turn_at`, `failed_turn_error`;
+    `What::FailedTurn`), counts it as a turn's end once (when it is later
+    than `turn_end_at`) and tells the Drivers as above; it is taken away
+    when anything follows it. The planner shows the session as "Stopped by
+    an API error", the Driver's digest and `task_read` show
+    `last_turn_failed`. **bot-hq does not stop such a session for a waiting
+    message**, also when an older turn end had said it was at rest: Claude
+    Code names no background work for a failed turn, so nothing says a stop
+    would end none. The message waits and says so; it goes with a wake once
+    the session is stopped (Stop, or Claude Code's retirement of the idle
+    worker about an hour later, settled as any retired session), at the
+    session's next turn end if work of its own brings one, or at once with
+    the user's Deliver now. A failure is seen at the look after its row is
+    written, not at the instant.
   - **What the Driver is told.** bot-hq's own message, saved and shown as
     bot-hq's: fixed words that name the task, the run and the hand-over's
     own id (`prompts::turn_end`). What the session last said (the `Stop`
