@@ -444,6 +444,10 @@ fn tasks_entry(from: &Gathered) -> String {
                 if run.asking.is_some() {
                     seen.insert("asks".into(), json!(true));
                 }
+                // Its last turn was ended by an API error and nothing followed: by the error's word. task_read says the rest.
+                if let Some(failed) = &run.failed_turn {
+                    seen.insert("last_turn_failed".into(), json!(kept(&failed.error, 40)));
+                }
                 // How many of its turns have ended, and up to which of them bot-hq told the
                 // Driver: so the first message of a conversation shows what it was not told of.
                 if run.turn_ends > 0 {
@@ -1193,6 +1197,7 @@ mod tests {
             turn_ends: 0,
             told_turn_ends: 0,
             told_unsure: None,
+            failed_turn: None,
         }
     }
 
@@ -1324,6 +1329,10 @@ mod tests {
             (run.turn_ends, run.told_turn_ends, run.told_unsure) = (turn_ends, told, unsure);
             assert_eq!(read(by_key(&Digest::of(&with_ends), "bot_hq_tasks"))["tasks"][0]["session"], shown);
         }
+        // A session whose last turn an API error ended: by the error's word.
+        let run = with_ends.board.as_mut().unwrap().as_mut().unwrap().tasks.iter_mut().find_map(|task| task.run.as_mut()).expect("the task with a session");
+        run.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() });
+        assert_eq!(read(by_key(&Digest::of(&with_ends), "bot_hq_tasks"))["tasks"][0]["session"]["last_turn_failed"], "server_error");
         // The library: the task files are told with the tasks.
         let files = read(by_key(&digest, "bot_hq_library"));
         assert_eq!(files["files"], json!([{"path": "decisions.md", "about": "What was decided, and why"}]), "{files}");

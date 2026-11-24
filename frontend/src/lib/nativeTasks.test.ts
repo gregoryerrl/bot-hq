@@ -91,6 +91,7 @@ function run(over: Partial<RunView> = {}): RunView {
     turn_ends: 0,
     told_turn_ends: 0,
     told_unsure: null,
+    failed_turn: null,
     ...over,
   };
 }
@@ -235,6 +236,27 @@ describe("what a session is seen doing now, apart from what was seen before", ()
       },
     ]);
     expect(sightNotes(run({ sight: "idle" }))).toEqual([]);
+    // A turn an API error ended: said as what it is, with what makes the session go on, and
+    // never as a session whose work is done. bot-hq does not stop it for a message by itself.
+    const failed = run({ sight: "idle", failed_turn: { at: "2026-11-24T12:02:27.164Z", error: "server_error" } });
+    expect(sightWords(failed)).toEqual({
+      label: "Stopped by an API error",
+      tone: "error",
+      detail: "an API error (the server could not be reached, or failed) ended its last turn; it is idle and goes on with a message",
+    });
+    const [note, ...rest] = sightNotes(failed);
+    expect(rest).toEqual([]);
+    expect(note.tone).toBe("error");
+    expect(note.text).toMatch(/^An API error \(the server could not be reached, or failed\) ended this session's last turn at 2026-11-24T12:02:27\.164Z\./);
+    expect(note.text).toMatch(/press Deliver now \(that stops and wakes it, and ends any command it still has running\)/);
+    expect(note.text).toMatch(/until Claude Code retires the idle session by itself, about an hour after the error/);
+    expect(note.text).not.toMatch(/needs you/);
+    // A kind that waiting does not cure says so; a word not known here is shown as it is.
+    expect(sightNotes(run({ sight: "idle", failed_turn: { at: "t", error: "authentication_failed" } }))[0].text).toMatch(/the sign-in was refused.*does not pass by waiting: it needs you/);
+    expect(sightWords(run({ sight: "idle", failed_turn: { at: "t", error: "odd_new_word" } })).detail).toMatch(/^an API error \(odd_new_word\) ended/);
+    // Seen working again (a wake is under way), the old row says nothing of now.
+    expect(sightWords(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } })).label).toBe("Working");
+    expect(sightNotes(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } }))).toEqual([]);
     // Not looked at yet (no reason written): nothing is claimed of evidence there is none of yet.
     expect(sightNotes(notKnown({ unknown_because: null, refused: ["deliver_now", "stop", "open", "remove"] }))).toEqual([
       {

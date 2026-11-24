@@ -500,6 +500,10 @@ struct Run {
     /// or dropped is finished with, and its session holds a place only
     /// while it is at work ([`Runner::others_in`]).
     task_status: String,
+    /// Claude Code's word for the API error that ended the session's last
+    /// turn, while its record ends so (`runs.failed_turn_error`, written by
+    /// the watcher's last look that read the record to its end).
+    failed_turn: Option<String>,
 }
 
 impl Run {
@@ -1116,10 +1120,11 @@ impl Runner {
             set_going_at: row.try_get("set_going_at")?,
             own_worktree: row.try_get("own_worktree")?,
             task_status: row.try_get("task_status")?,
+            failed_turn: row.try_get::<Option<String>, _>("failed_turn_at")?.map(|_| row.try_get::<Option<String>, _>("failed_turn_error").ok().flatten().unwrap_or_else(|| "unknown".into())),
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, t.number, t.status AS task_status \
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, r.failed_turn_at, r.failed_turn_error, t.number, t.status AS task_status \
         FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
@@ -2163,7 +2168,9 @@ impl Runner {
             // the short id it would be stopped by is in doubt: the word is
             // then left as it is, for when it is not.
             let stands = if sight == Sight::Idle && at_rest.is_none() { self.follow_ups.rests().standing(run.id) } else { Standing::default() };
-            let resting = stands.word == Some(Word::AtRest) && !matches!(doubt, Some(IdentityDoubt::ShortId(_)));
+            // And not a session whose record ends in a turn an API error ended: that turn came
+            // after whatever its last turn-end question said, and named nothing of its own work.
+            let resting = stands.word == Some(Word::AtRest) && run.failed_turn.is_none() && !matches!(doubt, Some(IdentityDoubt::ShortId(_)));
             // What keeps a wake back keeps a delivery at rest back, and is
             // asked before the session is stopped: one that was stopped for a
             // message which then could not go would be left stopped for
@@ -2191,7 +2198,7 @@ impl Runner {
                     Sight::NoProcess => None,
                     Sight::Idle if resting => None,
                     Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                        let (code, text) = Self::waits_alive(&sight, stands.word, doubt.as_ref());
+                        let (code, text) = Self::waits_alive(&sight, stands.word, doubt.as_ref(), run.failed_turn.as_deref());
                         Some(Report::nothing(code, text))
                     }
                     Sight::Gone => Some(Report::nothing("session_gone", "Claude Code no longer lists the session")),
@@ -2422,11 +2429,30 @@ impl Runner {
     /// own, `short_id_in_doubt`, which is asked about again in time (the
     /// doubt may go by itself). Every other wait for a session that is alive
     /// is `waits_for_the_turn_end`.
-    fn waits_alive(sight: &Sight, word: Option<Word>, doubt: Option<&IdentityDoubt>) -> (&'static str, String) {
+    fn waits_alive(sight: &Sight, word: Option<Word>, doubt: Option<&IdentityDoubt>, failed: Option<&str>) -> (&'static str, String) {
         const TURN_END: &str = "waits_for_the_turn_end";
         let Sight::Idle = sight else {
             return (TURN_END, "the session is alive; the message goes at its next turn end".into());
         };
+        // A turn that an API error ended has no turn-end question, so nothing is known of the
+        // session's rest (a word from before that turn says nothing of it), and no turn end is
+        // coming unless work of its own brings another turn. It is
+        // not stopped for the message by bot-hq itself: Claude Code names no background work
+        // for such a turn, so there is nothing to say that a stop would end none (EYES-2,
+        // 2026-11-24). What lets the message go is said.
+        if let Some(error) = failed {
+            let goes = "The message goes when the session is stopped and woken with it: by Stop, or once Claude Code retires the idle session by itself, about an hour after the error";
+            return match doubt {
+                Some(IdentityDoubt::ShortId(words)) => (
+                    "short_id_in_doubt",
+                    format!("the session is idle: an API error ({error}) ended its last turn, and no turn end comes by itself unless work of its own is still running. {goes}. Deliver now stops the session by its short id, and is refused while that is in doubt: {words}"),
+                ),
+                _ => (
+                    TURN_END,
+                    format!("the session is idle: an API error ({error}) ended its last turn, and no turn end comes by itself unless work of its own is still running. {goes}; or at once with Deliver now, which ends any work the session still has running"),
+                ),
+            };
+        }
         let rest = match word {
             Some(Word::OwnWork) => {
                 return (TURN_END, "the session is idle, and its last turn end named work or a schedule of its own that is still to come; the message goes at its next turn end".into());
@@ -6348,6 +6374,55 @@ mod tests {
         assert_eq!(word(&refused), (State::Failed, "not_run"), "{refused:?}");
         assert!(refused.text.ends_with("Its terminal was not opened"), "{}", refused.text);
         assert_eq!(w.attached().await, 0);
+    }
+
+    /// A session whose last turn an API error ended is alive and idle, with
+    /// whatever work of its own that turn left running: Claude Code names
+    /// none for such a turn. A message for it is kept and the session is NOT
+    /// stopped for it by bot-hq itself, also when an older turn end had said
+    /// that it was at rest (EYES-2, 2026-11-24: a command it left running
+    /// must survive). The wait says the error and what lets the message go.
+    /// It goes with a wake once Claude Code has retired the session, by the
+    /// same settling as any retired session's; and at once with the user's
+    /// Deliver now.
+    #[tokio::test]
+    async fn a_message_for_a_session_whose_last_turn_failed_waits_and_does_not_stop_it() {
+        let (w, run) = at_rest().await;
+        sqlx::query("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        let (tag, report) = w.runner.follow_up(w.task, "The connection is back: go on.", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        for said in ["an API error (server_error) ended its last turn", "by Stop, or once Claude Code retires the idle session by itself", "Deliver now, which ends any work the session still has running"] {
+            assert!(report.text.contains(said), "{}", report.text);
+        }
+        // Nothing was told to the session, at this pump or the next; the word of its rest is left as it was.
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "waits_for_the_turn_end"));
+        assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
+        assert_eq!((w.states().await, w.ops().await.len()), (vec!["queued 0".to_string()], 1));
+        let why: Option<String> = w.one("SELECT waits_because FROM runs WHERE ended_at IS NULL").await;
+        assert!(why.is_some_and(|why| why.starts_with("waits_for_the_turn_end: the session is idle: an API error (server_error)")));
+
+        // Claude Code retires it, about an hour on: settled, and woken with the message.
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        assert_eq!(
+            w.fake.commands(),
+            [format!("stop {}", short(SESSIONS[0])), format!("resume {} in {}: [follow-up {tag} from the Driver] The connection is back: go on.", SESSIONS[0], w.checkout().display())]
+        );
+
+        // The user's Deliver now reaches it while it is alive, as it reaches any idle session.
+        let (w, run) = at_rest().await;
+        sqlx::query("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        // Once its record no longer ends so, a session at rest is one again.
+        let (w, run) = at_rest().await;
+        sqlx::query("UPDATE runs SET failed_turn_at = 't', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap().1), (State::Nothing, "waits_for_the_turn_end"));
+        sqlx::query("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
     }
 
     /// Claude Code's service runs on demand and exits once no background

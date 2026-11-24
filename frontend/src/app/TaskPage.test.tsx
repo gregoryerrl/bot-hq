@@ -93,6 +93,7 @@ function run(over: Partial<RunView> = {}): RunView {
     turn_ends: 0,
     told_turn_ends: 0,
     told_unsure: null,
+    failed_turn: null,
     ...over,
   };
 }

@@ -164,6 +164,26 @@ pub struct RunView {
     /// Up to which of them a message to the Driver named them, when what
     /// became of that message is not known. `null`: no such message.
     pub told_unsure: Option<i64>,
+    /// The session's last turn was ended by an API error, and its record
+    /// shows nothing said to it or by it since: read from the session's own
+    /// record at bot-hq's last look that read it to its end. Claude Code
+    /// runs no turn-end hook for such a turn, so a message for the session
+    /// waits until it is stopped (by Stop, or by Claude Code's own
+    /// retirement of an idle worker, after about an hour), unless work of
+    /// the session's own brings another turn. `null`: its record does not
+    /// end so, as far as that look read.
+    pub failed_turn: Option<FailedTurnView>,
+}
+
+/// A turn that an API error ended ([`RunView::failed_turn`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct FailedTurnView {
+    /// When Claude Code wrote the error into the session's record.
+    pub at: String,
+    /// Claude Code's word for the error (`server_error`, `overloaded`,
+    /// `rate_limit`, `authentication_failed`, `billing_error`, …), or
+    /// `unknown` where it gave none.
+    pub error: String,
 }
 
 /// A project with its tasks, by number.
@@ -294,7 +314,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
    FROM tasks t";
 
 const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
-        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure,
+        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -366,6 +386,7 @@ fn task_of(row: &SqliteRow) -> Result<TaskView> {
 fn run_of(row: &SqliteRow) -> Result<RunView> {
     let waiting: i64 = row.try_get("waiting")?;
     let ended_at: Option<String> = row.try_get("ended_at")?;
+    let no_end = ended_at.is_none();
     let waits_because: Option<String> = row.try_get("waits_because")?;
     let sight: String = row.try_get("sight")?;
     // A reason is passed on only with the word it is the reason for; a doubt of the short id,
@@ -408,6 +429,11 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         turn_ends: row.try_get("turn_ends")?,
         told_turn_ends: row.try_get("told_turn_ends")?,
         told_unsure: row.try_get("told_unsure")?,
+        // Of a run that goes on: a run that is over has no session to say it of.
+        failed_turn: match (row.try_get::<Option<String>, _>("failed_turn_at")?, row.try_get::<Option<String>, _>("failed_turn_error")?) {
+            (Some(at), error) if no_end => Some(FailedTurnView { at, error: error.unwrap_or_else(|| "unknown".into()) }),
+            _ => None,
+        },
     })
 }
 
@@ -570,8 +596,9 @@ mod tests {
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, started_at, ended_at) VALUES (1, 1, 'bhq-pilot-t1-r1-aaaa', 'session-1', 'sess1', 'gone', 't0', 't1')",
             "INSERT INTO runs (id, task_id, name_tag, claude_session_id, short_id, sight, waiting_for, attached, last_line, asking, waits_because, last_seen_at, started_at, worktree_path, branch, base_commit, turn_ends, told_turn_ends, told_unsure, last_alive_sight, last_alive_at)
              VALUES (2, 1, 'bhq-pilot-t1-r2-bbbb', 'session-2', 'sess2', 'waiting', 'permission', 1, 'May I?', '{\"at\":\"t3\"}', 'held: the task is on hold', 't3', 't2', '/n/pilot/.claude/worktrees/t1', 'task-1', 'abc123', 5, 2, 3, 'waiting', 't3')",
-            // Task 3: its run is over, with a message that never left, and a reason that is stale.
-            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1')",
+            "UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = 2",
+            // Task 3: its run is over, with a message that never left, and a reason that is stale (as is its failed turn).
+            "INSERT INTO runs (id, task_id, name_tag, claude_session_id, sight, waits_because, started_at, ended_at, failed_turn_at, failed_turn_error) VALUES (3, 3, 'bhq-pilot-t3-r1-cccc', 'session-3', 'gone', 'held: the task is on hold', 't0', 't1', 't1', 'server_error')",
             // Run 1: one arrived, one never seen to arrive.
             "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, accepted_at, offers, created_at) VALUES (1, 1, 'fu-000000000001', 'old, arrived', 'user', 'accepted', 'turn_end', 'c1', 'a1', 1, 'm1')",
             "INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (2, 1, 'fu-000000000002', 'old, not known', 'driver', 'uncertain', 'resume', 'c2', 1, 'm2')",
@@ -687,6 +714,7 @@ mod tests {
                 turn_ends: 5,
                 told_turn_ends: 2,
                 told_unsure: Some(3),
+                failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() }),
             }
         );
         assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));

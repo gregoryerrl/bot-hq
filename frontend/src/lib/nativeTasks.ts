@@ -245,9 +245,31 @@ function doubtOf(run: Pick<RunView, "identity_doubt">): { of: "short_id" | "atta
   return { of: doubt.startsWith("attach_in_doubt:") ? "attach" : "short_id", words };
 }
 
+/** Claude Code's word for an API error, in plain words; its own word where none is known here. */
+const API_ERRORS: Record<string, string> = {
+  server_error: "an API error (the server could not be reached, or failed)",
+  overloaded: "an API error (the service was overloaded)",
+  rate_limit: "an API error (a rate limit)",
+  authentication_failed: "an API error (the sign-in was refused)",
+  billing_error: "an API error (billing)",
+  invalid_request: "an API error (the request was refused as invalid)",
+  model_not_found: "an API error (the model was not found)",
+  max_output_tokens: "an API error (the output limit was reached)",
+  unknown: "an API error",
+};
+
+/** Kinds of API error that waiting does not cure: these need the user. */
+const NEEDS_THE_USER = ["authentication_failed", "billing_error", "invalid_request", "model_not_found"];
+
+export function apiErrorWords(error: string): string {
+  return API_ERRORS[error] ?? `an API error (${error})`;
+}
+
 /** The run's session as Claude Code's list showed it at bot-hq's last look:
  *  never an earlier look's word. When that is not known, what is missing. */
-export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused">): Worded & { detail: string | null } {
+export function sightWords(
+  run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused"> & Partial<Pick<RunView, "failed_turn">>,
+): Worded & { detail: string | null } {
   if (run.session === null) {
     return { label: "No session yet", tone: "neutral", detail: "its start has not been seen to arrive" };
   }
@@ -255,6 +277,10 @@ export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for
     case "working":
       return { label: "Working", tone: "primary", detail: null };
     case "idle":
+      // Its record ends in a turn an API error ended: idle, and not because its work is done.
+      if (run.failed_turn) {
+        return { label: "Stopped by an API error", tone: "error", detail: `${apiErrorWords(run.failed_turn.error)} ended its last turn; it is idle and goes on with a message` };
+      }
       return { label: "Idle", tone: "neutral", detail: "its turn has ended" };
     case "waiting":
       return { label: "Waiting for you", tone: "warning", detail: run.waiting_for || "it waits for its user" };
@@ -324,8 +350,32 @@ const SEEN_WORD: Record<string, string> = { ...ALIVE_WORD, no_process: "asleep, 
  * offered for it, and what still goes. Nothing for a run that has no
  * session yet.
  */
-export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused">): Note[] {
+export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused"> & Partial<Pick<RunView, "failed_turn">>): Note[] {
   if (run.session === null) return [];
+  const failed = failedTurnNote(run);
+  return failed ? [failed, ...sightNotesOf(run)] : sightNotesOf(run);
+}
+
+/**
+ * A session whose record ends in a turn an API error ended, while it is
+ * seen idle: what happened, that nothing more comes by itself, and what
+ * makes it go on. bot-hq does not stop it for a message by itself, because
+ * nothing says whether work of its own is still running.
+ */
+function failedTurnNote(run: Pick<RunView, "sight"> & Partial<Pick<RunView, "failed_turn">>): Note | null {
+  const failed = run.failed_turn;
+  if (!failed || run.sight !== "idle") return null;
+  const cure = NEEDS_THE_USER.includes(failed.error) ? " This kind of error does not pass by waiting: it needs you (its terminal shows the error)." : "";
+  return {
+    tone: "error",
+    text:
+      `${apiErrorWords(failed.error).replace(/^an /, "An ")} ended this session's last turn at ${failed.at}. It is idle with its process, and nothing more comes by itself.${cure} ` +
+      "To make it go on, send it a message and press Deliver now (that stops and wakes it, and ends any command it still has running), or type in its terminal. " +
+      "A message that is only sent waits until the session is stopped, or until Claude Code retires the idle session by itself, about an hour after the error; bot-hq then wakes it with the message.",
+  };
+}
+
+function sightNotesOf(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused">): Note[] {
   const refused = run.refused.length > 0 ? refusedWords(run) : null;
   const doubt = doubtOf(run);
   const seen = SEEN_WORD[run.sight];

@@ -705,7 +705,18 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
     if !run.refused.is_empty() {
         shown.insert("refused_now".into(), json!(run.refused.iter().map(|remedy| remedy_words(remedy)).collect::<Vec<_>>()));
     }
+    // From the session's own record, as bot-hq last read it to its end.
+    if let Some(failed) = &run.failed_turn {
+        shown.insert("last_turn_failed".into(), json!({"error": short(&failed.error, WORD_BYTES), "at": failed.at, "means": LAST_TURN_FAILED}));
+    }
 }
+
+/// What a failed last turn means for whoever follows the task, in the
+/// Driver's own tools' terms.
+const LAST_TURN_FAILED: &str = "an API error ended the session's last turn and nothing has followed in its record. The session is idle with its process, and no turn end comes by itself \
+    unless work of its own brings one. A message sent with task_follow_up waits: it goes when the session is stopped (the user's Stop, or Claude Code's own retirement of an idle \
+    session after about an hour) and is then woken with it, or at once with the user's Deliver now, which ends work the session may still have running. \
+    An error that waiting does not cure (authentication_failed, billing_error, invalid_request, model_not_found) needs the user";
 
 /// A run as the Driver is shown it: its identity, whether it is the task's
 /// current one, what is seen of its session now and apart from that when it
@@ -1951,6 +1962,7 @@ mod tests {
             turn_ends: 0,
             told_turn_ends: 0,
             told_unsure: None,
+            failed_turn: None,
         }
     }
 
@@ -2001,9 +2013,18 @@ mod tests {
         for session in [run_shown(&alive, false, PREVIEWS[0]), row_shown(&task_with(alive.clone()), false)["run"].clone()] {
             assert_eq!(session["sight"], "idle");
             assert_eq!(session["last_seen_at"], "2026-11-23T10:00:00.000Z");
-            for absent in ["unknown_because", "last_seen_alive", "refused_now"] {
+            for absent in ["unknown_because", "last_seen_alive", "refused_now", "last_turn_failed"] {
                 assert!(session.get(absent).is_none(), "{absent}: {session}");
             }
+        }
+        // Its last turn was ended by an API error: the error's word, when, and what that means for
+        // a message, in the terms of the Driver's own tools (it has no Deliver now and no Stop).
+        let mut failed = alive.clone();
+        failed.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into() });
+        for session in [run_shown(&failed, false, PREVIEWS[0]), row_shown(&task_with(failed.clone()), false)["run"].clone()] {
+            assert_eq!((session["sight"].as_str(), session["last_turn_failed"]["error"].as_str(), session["last_turn_failed"]["at"].as_str()), (Some("idle"), Some("server_error"), Some("2026-11-24T12:02:27.164Z")), "{session}");
+            let means = session["last_turn_failed"]["means"].as_str().unwrap();
+            assert!(means.contains("task_follow_up waits") && means.contains("the user's Deliver now") && !means.contains("  "), "{means}");
         }
         // The list could not be read: removing its session is refused too.
         let mut unread = run.clone();
