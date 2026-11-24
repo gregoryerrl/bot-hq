@@ -716,7 +716,8 @@ impl FollowUps {
     /// that did reach bot-hq has been counted already, and left its receipt
     /// (`turn_end_receipts`): no question can still come for a row that is
     /// there. Each row later than the run's cursor (`runs.recovered_to`, the
-    /// time of the newest row judged) is judged once, in the record's order:
+    /// time of the newest row judged, kept as exact as the record wrote it)
+    /// is judged once, in the record's order:
     ///
     /// - **Heard**, when a receipt of the run vouches for it: one written at
     ///   most [`RECEIPT_STANDS_SECS`] before the row and not after it, whose
@@ -765,12 +766,15 @@ impl FollowUps {
         let Some(mut read_to) = cursor.as_deref().and_then(read) else {
             return Ok(Judged::default());
         };
-        let receipts: Vec<(Option<String>, DateTime<Utc>)> = sqlx::query_as::<_, (Option<String>, String)>("SELECT prompt_id, heard_at FROM turn_end_receipts WHERE run_id = ? ORDER BY heard_at, id")
+        // Every time is compared as a time, never as text: a row of the record may be written
+        // finer than to the millisecond, and what bot-hq writes is not. A receipt whose time
+        // cannot be read vouches for nothing and goes with the first row judged.
+        let receipts: Vec<(i64, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as::<_, (i64, Option<String>, String)>("SELECT id, prompt_id, heard_at FROM turn_end_receipts WHERE run_id = ? ORDER BY id")
             .bind(run)
             .fetch_all(&mut *change)
             .await?
             .into_iter()
-            .filter_map(|(prompt, heard)| Some((prompt, read(&heard)?)))
+            .map(|(id, prompt, heard)| (id, prompt, read(&heard)))
             .collect();
         let mut went_on: Vec<DateTime<Utc>> = sqlx::query_scalar::<_, String>("SELECT claimed_at FROM follow_ups WHERE run_id = ? AND claim_route = 'turn_end' AND claimed_at IS NOT NULL")
             .bind(run)
@@ -789,12 +793,12 @@ impl FollowUps {
             if at <= read_to {
                 continue;
             }
-            let vouched = receipts.iter().any(|(named, heard)| {
-                spent_to.is_none_or(|spent| *heard > spent)
-                    && *heard <= at
-                    && at - *heard <= stands
+            let vouched = receipts.iter().filter_map(|(_, named, heard)| Some((named, (*heard)?))).any(|(named, heard)| {
+                spent_to.is_none_or(|spent| heard > spent)
+                    && heard <= at
+                    && at - heard <= stands
                     && (named.is_none() || prompt.is_none() || named.as_deref() == prompt)
-                    && !went_on.iter().any(|then| then > heard && *then <= at)
+                    && !went_on.iter().any(|then| *then > heard && *then <= at)
             });
             if vouched {
                 judged.heard += 1;
@@ -804,17 +808,29 @@ impl FollowUps {
             }
             (read_to, spent_to) = (at, Some(at));
         }
-        let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         if let Some(at) = newest_counted {
-            sqlx::query("UPDATE runs SET turn_ends = turn_ends + ?1, turn_end_at = CASE WHEN turn_end_at IS NULL OR turn_end_at < ?2 THEN ?2 ELSE turn_end_at END WHERE id = ?3")
+            // When the last turn ended, as every time of this database is written: to the
+            // millisecond. Moved only forward: a hook may have counted a later one already.
+            let last: Option<String> = sqlx::query_scalar("SELECT turn_end_at FROM runs WHERE id = ?").bind(run).fetch_one(&mut *change).await?;
+            let later = last.as_deref().and_then(read).is_none_or(|last| last < at);
+            let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            sqlx::query("UPDATE runs SET turn_ends = turn_ends + ?1, turn_end_at = CASE WHEN ?2 THEN ?3 ELSE turn_end_at END WHERE id = ?4")
                 .bind(i64::from(judged.counted))
-                .bind(stamp(at))
+                .bind(later)
+                .bind(at)
                 .bind(run)
                 .execute(&mut *change)
                 .await?;
         }
-        sqlx::query("DELETE FROM turn_end_receipts WHERE run_id = ?1 AND heard_at <= ?2").bind(run).bind(stamp(read_to)).execute(&mut *change).await?;
-        sqlx::query("UPDATE runs SET recovered_to = ?1 WHERE id = ?2").bind(stamp(read_to)).bind(run).execute(&mut *change).await?;
+        for (id, _, heard) in &receipts {
+            if heard.is_none_or(|heard| heard <= read_to) {
+                sqlx::query("DELETE FROM turn_end_receipts WHERE id = ?").bind(id).execute(&mut *change).await?;
+            }
+        }
+        // The cursor is the row's own time, as exact as the record has it (EYES-2 56ff3a75): cut
+        // to the millisecond, a row written finer than that would be later than its own cursor
+        // at every reading, and be counted again and again.
+        sqlx::query("UPDATE runs SET recovered_to = ?1 WHERE id = ?2").bind(read_to.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)).bind(run).execute(&mut *change).await?;
         change.commit().await?;
         Ok(judged)
     }
@@ -1343,8 +1359,14 @@ mod tests {
     }
 
     /// What a run has of turn ends: how many, when the last, the cursor, and the receipts left.
+    /// The cursor is told to the millisecond where it has nothing finer, and whole otherwise.
     async fn turn_ends_of(db: &NativeDb, run: i64) -> (i64, Option<String>, Option<String>, i64) {
+        use chrono::Timelike;
         let (count, at, cursor): (i64, Option<String>, Option<String>) = sqlx::query_as("SELECT turn_ends, turn_end_at, recovered_to FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+        let cursor = cursor.map(|text| match DateTime::parse_from_rfc3339(&text) {
+            Ok(at) if at.nanosecond() % 1_000_000 == 0 => at.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            _ => text,
+        });
         let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM turn_end_receipts WHERE run_id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
         (count, at, cursor, receipts)
     }
@@ -1542,6 +1564,50 @@ mod tests {
             counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
             assert_eq!(f.judge_turn_ends(run, &read(&[prompt("2026-11-24T09:59:00.000Z", named), end("2026-11-24T10:00:05.000Z")])).await.unwrap(), judged, "{named:?}");
         }
+    }
+
+    /// A row of the record may be written finer than to the millisecond.
+    /// The cursor is that row's own time, exactly: such a row is counted
+    /// once, however often it is read after that and by whichever reading (a
+    /// restart), and a row in the same millisecond after it is still judged
+    /// (EYES-2 56ff3a75: cut to the millisecond, the row stayed later than
+    /// its own cursor and was counted at every look). What the database
+    /// shows as the time of the last turn end stays to the millisecond.
+    #[tokio::test]
+    async fn a_row_written_finer_than_to_the_millisecond_is_counted_once() {
+        use record::*;
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        let mut lines = vec![prompt("2026-11-24T09:59:00.000Z", Some(P1)), end("2026-11-24T10:00:00.123456Z")];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        let counted = (1, Some("2026-11-24T10:00:00.123Z".into()), Some("2026-11-24T10:00:00.123456000Z".into()), 0);
+        assert_eq!(turn_ends_of(&db, run).await, counted);
+        for _ in 0..3 {
+            assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+            assert_eq!(FollowUps::new(db.clone()).judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        }
+        assert_eq!(turn_ends_of(&db, run).await, counted);
+
+        // A hook's turn end counted in that same millisecond, after the row, and its own row
+        // later in it: heard by its receipt, which is not gone with the row before it.
+        counted_at(&db, run, Some(P2), "2026-11-24T10:00:00.123Z").await;
+        sqlx::query("UPDATE turn_end_receipts SET heard_at = '2026-11-24T10:00:00.123500Z' WHERE run_id = ?").bind(run).execute(db.pool()).await.unwrap();
+        lines.extend([prompt("2026-11-24T10:00:00.123470Z", Some(P2)), end("2026-11-24T10:00:00.123999Z")]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 1, counted: 0 });
+        assert_eq!(turn_ends_of(&db, run).await, (2, Some("2026-11-24T10:00:00.123Z".into()), Some("2026-11-24T10:00:00.123999000Z".into()), 0));
+        // And a row with no hook later in that millisecond still: counted, once; the time of the
+        // last turn end does not go back to a hook's of the same millisecond.
+        lines.extend([prompt("2026-11-24T10:00:00.123999100Z", Some(P3)), end("2026-11-24T10:00:00.123999900Z")]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        assert_eq!(turn_ends_of(&db, run).await, (3, Some("2026-11-24T10:00:00.123Z".into()), Some("2026-11-24T10:00:00.123999900Z".into()), 0));
+
+        // A receipt whose time cannot be read vouches for nothing, and goes with the row judged.
+        sqlx::query("INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) VALUES (?, NULL, 'then')").bind(run).execute(db.pool()).await.unwrap();
+        lines.extend([prompt("2026-11-24T10:01:00.000Z", None), end("2026-11-24T10:01:30.000Z")]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await, (4, Some("2026-11-24T10:01:30.000Z".into()), Some("2026-11-24T10:01:30.000Z".into()), 0));
     }
 
     /// A run begun by this build has its cursor from its first moment, so
