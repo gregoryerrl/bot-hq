@@ -126,6 +126,9 @@ pub enum What {
     /// So many turn ends in its session's record that no hook had reported
     /// were counted on the run ([`FollowUps::judge_turn_ends`]).
     TurnEnds(u32),
+    /// Its session's record now ends in a turn that an API error ended
+    /// (`true`), or no longer does (`false`): `runs.failed_turn_at`.
+    FailedTurn(bool),
 }
 
 /// How long the watcher waits, and how much it reads at once.
@@ -358,6 +361,9 @@ struct Watched {
     name: String,
     /// The run's own worktree, once the list has shown its session there.
     own_worktree: Option<String>,
+    /// When the turn that an API error ended was ended, while that is how
+    /// the session's record ends.
+    failed_turn_at: Option<String>,
 }
 
 impl Watched {
@@ -963,7 +969,7 @@ impl Watcher {
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
             "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.identity_doubt, r.short_id, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking,
-                    r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree
+                    r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree, r.failed_turn_at
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -989,6 +995,7 @@ impl Watcher {
                 checkout: row.try_get("checkout_path")?,
                 name: row.try_get("name_tag")?,
                 own_worktree: row.try_get("own_worktree")?,
+                failed_turn_at: row.try_get("failed_turn_at")?,
             });
         }
         Ok(runs)
@@ -1232,6 +1239,7 @@ impl Watcher {
         if matches!(at.look, Look::Read { caught_up: true }) {
             // Only a record read to its end says what was said LAST.
             self.said(at.run, at.record.follow.facts(), changes).await?;
+            self.failed_turn(at.run, at.record.follow.facts(), changes).await?;
         }
         if matches!(at.look, Look::Read { .. }) {
             // The turn ends in what has been read so far, held against what the hooks reported:
@@ -1264,6 +1272,55 @@ impl Watcher {
         let written = sqlx::query("UPDATE runs SET last_line = ?, asking = ? WHERE id = ? AND ended_at IS NULL").bind(last).bind(&asks).bind(run.id).execute(self.db.pool()).await?;
         if written.rows_affected() == 1 {
             self.say(changes, run.change(What::Said));
+        }
+        Ok(())
+    }
+
+    /// Write down that the session's record ends in a turn an API error
+    /// ended, or that it no longer does, where that is not what its run has.
+    ///
+    /// Claude Code runs no `Stop` hook for such a turn and writes no
+    /// `turn_duration` row for it (2.1.331), so nothing else here hears of
+    /// it: the session sits with its process, idle, as after any turn. It is
+    /// a turn's end all the same, and is counted as one, once: when it is
+    /// later than the last turn end counted on the run. Whoever is told of
+    /// counted turn ends is told. Only a record read to its end says how the
+    /// session stands.
+    async fn failed_turn(&self, run: &Watched, facts: &Facts, changes: &mut Vec<Change>) -> Result<()> {
+        let stands = facts.failed_turn().map(|(at, error)| (at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), error));
+        match (stands, run.failed_turn_at.as_deref()) {
+            (None, None) => {}
+            (Some((at, _)), Some(was)) if was == at => {}
+            (None, Some(_)) => {
+                let written = sqlx::query("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL WHERE id = ? AND ended_at IS NULL").bind(run.id).execute(self.db.pool()).await?;
+                if written.rows_affected() == 1 {
+                    self.say(changes, run.change(What::FailedTurn(false)));
+                }
+            }
+            (Some((at, error)), _) => {
+                let mut change = self.db.begin_writing().await?;
+                let last: Option<Option<String>> = sqlx::query_scalar("SELECT turn_end_at FROM runs WHERE id = ? AND ended_at IS NULL").bind(run.id).fetch_optional(&mut *change).await?;
+                let Some(last) = last else {
+                    return Ok(());
+                };
+                // Both as this database writes a time: to the millisecond, so their order is the text's.
+                let counts = last.as_deref().is_none_or(|last| last < at.as_str());
+                sqlx::query("UPDATE runs SET failed_turn_at = ?1, failed_turn_error = ?2, turn_ends = turn_ends + ?3, turn_end_at = CASE WHEN ?3 = 1 THEN ?1 ELSE turn_end_at END WHERE id = ?4")
+                    .bind(&at)
+                    .bind(error)
+                    .bind(i64::from(counts))
+                    .bind(run.id)
+                    .execute(&mut *change)
+                    .await?;
+                change.commit().await?;
+                tracing::info!(run = run.id, error, counted = counts, "a session's turn was ended by an API error");
+                self.say(changes, run.change(What::FailedTurn(true)));
+                if counts {
+                    if let Some(counted) = &self.counted {
+                        counted(run.id).await;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3905,5 +3962,47 @@ mod tests {
         w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(1), "Go on."), turn_end_row(SESSIONS[0], &from_now(2))]);
         w.tick().await;
         assert_eq!(turn_ends(&w).await, (17, 0));
+    }
+
+    /// A turn that an API error ended (2026-11-24: a task's session sat
+    /// idle for hours after one, and nothing said so). Claude Code runs no
+    /// `Stop` hook for it. The look that reads the record to its end writes
+    /// it on the run, counts it as a turn's end, once, and tells whoever is
+    /// told of counted turn ends. It is taken away when the session goes on;
+    /// a later failure is another one.
+    #[tokio::test]
+    async fn a_turn_an_api_error_ended_is_written_on_its_run_and_counted_once() {
+        use crate::native::transcript::recorded::api_error_row;
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let failed = || async { sqlx::query_as::<_, (Option<String>, Option<String>, i64, Option<String>)>("SELECT failed_turn_at, failed_turn_error, turn_ends, turn_end_at FROM runs WHERE id = 1").fetch_one(w.db.pool()).await.unwrap() };
+        let (watcher, told) = telling(&w, AT_ONCE);
+        let said_so = |changes: &[Change], stands: bool| changes.contains(&of(1, What::FailedTurn(stands)));
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("server_error"))]);
+        let changes = watcher.tick().await.unwrap();
+        assert!(said_so(&changes, true), "{changes:?}");
+        let stands = (Some("2026-11-24T12:02:27.164Z".to_string()), Some("server_error".to_string()), 1, Some("2026-11-24T12:02:27.164Z".to_string()));
+        assert_eq!((failed().await, told.lock().unwrap().clone()), (stands.clone(), vec![1]));
+        // Nothing more at the next look, nor after a restart.
+        for watcher in [&watcher, &telling(&w, AT_ONCE).0] {
+            let changes = watcher.tick().await.unwrap();
+            assert!(!changes.iter().any(|change| matches!(change, Change::Run { what: What::FailedTurn(_) | What::TurnEnds(_), .. })), "{changes:?}");
+        }
+        assert_eq!((failed().await, told.lock().unwrap().clone()), (stands, vec![1]));
+
+        // The session is woken and goes on: no failed turn stands.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T15:10:21.453Z", "The connection is back.")]);
+        let changes = watcher.tick().await.unwrap();
+        assert!(said_so(&changes, false), "{changes:?}");
+        assert_eq!(failed().await, (None, None, 1, Some("2026-11-24T12:02:27.164Z".to_string())));
+        // It fails again: another one, counted.
+        w.writes(SESSIONS[0], &[api_error_row(SESSIONS[0], "2026-11-24T15:13:30.000Z", json!("overloaded_error"))]);
+        assert!(said_so(&watcher.tick().await.unwrap(), true));
+        assert_eq!((failed().await, told.lock().unwrap().clone()), ((Some("2026-11-24T15:13:30.000Z".to_string()), Some("overloaded_error".to_string()), 2, Some("2026-11-24T15:13:30.000Z".to_string())), vec![1, 1]));
+        // A failure that is not later than the last turn end counted is written, and not counted.
+        w.run("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL, turn_end_at = '2026-11-24T16:00:00.000Z' WHERE id = 1").await;
+        assert!(said_so(&telling(&w, AT_ONCE).0.tick().await.unwrap(), true));
+        assert_eq!(failed().await, (Some("2026-11-24T15:13:30.000Z".to_string()), Some("overloaded_error".to_string()), 2, Some("2026-11-24T16:00:00.000Z".to_string())));
+        assert_eq!(told.lock().unwrap().clone(), vec![1, 1]);
     }
 }

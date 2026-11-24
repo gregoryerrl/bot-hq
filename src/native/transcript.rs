@@ -133,6 +133,10 @@ pub struct Facts {
     /// When a hook's reason entered the session: a turn that was at its end
     /// and went on. Every such row, whoever's hook it was.
     went_on: Vec<DateTime<Utc>>,
+    /// The session's last turn was ended by an API error and nothing has
+    /// been said to it or by it since: when, and Claude Code's word for the
+    /// error.
+    failed: Option<(DateTime<Utc>, String)>,
     last_said: Option<String>,
     asked: Vec<Question>,
     /// Rows in the shape of a hook's reason, and of a prompt, whatever they
@@ -164,6 +168,33 @@ struct Head<'a> {
     /// rows, 2.1.331), and the same id the turn's `Stop` hook is given.
     #[serde(rename = "promptId", borrow)]
     prompt_id: Option<Cow<'a, str>>,
+    /// Set on the row Claude Code writes in the session's own name when a
+    /// turn is ended by an API error, after its own retries (seen on
+    /// 2.1.331: `type: assistant`, the model `<synthetic>`, the error's
+    /// words as the text). No `turn_duration` row follows such a turn, and
+    /// its `Stop` hooks are not run.
+    #[serde(rename = "isApiErrorMessage")]
+    api_error: Option<bool>,
+    /// Claude Code's word for that error (`server_error` seen). Whatever
+    /// else a row has under this name is passed over.
+    error: Option<ErrorWord>,
+}
+
+/// A row's `error`: a word, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrorWord {
+    Word(String),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The word kept for an API error: Claude Code's own when it is one short
+/// plain word, and `unknown` for anything else.
+fn error_word(given: Option<&ErrorWord>) -> String {
+    match given {
+        Some(ErrorWord::Word(word)) if (1..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) => word.clone(),
+        _ => "unknown".to_string(),
+    }
 }
 
 /// What a row of the conversation is asked after that.
@@ -289,6 +320,13 @@ impl Facts {
                 self.prompt = named.map(str::to_string);
             }
         }
+        // A turn an API error ended is the session's state only while that row is the last of
+        // the conversation: anything said to the session or by it after that takes it away.
+        match (kind, head.subtype.as_deref()) {
+            ("assistant", _) if head.api_error == Some(true) => self.failed = at.map(|at| (at, error_word(head.error.as_ref()))),
+            ("user" | "assistant", _) | ("system", Some("turn_duration")) => self.failed = None,
+            _ => {}
+        }
         match (kind, head.subtype.as_deref()) {
             ("user", _) => self.took_user(line, at, head.meta == Some(true)),
             ("assistant", _) => self.took_assistant(line, at),
@@ -410,6 +448,15 @@ impl Facts {
     /// row, at its real end; a turn an API error ended has none.
     pub fn turn_ends(&self) -> impl Iterator<Item = (DateTime<Utc>, Option<&str>)> + '_ {
         self.turn_ends.iter().copied().zip(self.turn_end_prompts.iter().map(Option::as_deref))
+    }
+
+    /// The session's last turn was ended by an API error, and nothing was
+    /// said to the session or by it since: when, and Claude Code's word for
+    /// the error (`unknown` where it gave none that is one). Read from a
+    /// record that was read to its end, this is how the session stands: it
+    /// waits, with its process, and no `Stop` hook has run for that turn.
+    pub fn failed_turn(&self) -> Option<(DateTime<Utc>, &str)> {
+        self.failed.as_ref().map(|(at, error)| (*at, error.as_str()))
     }
 
     /// When a turn that was at its end went on, because a `Stop` hook (ours
@@ -873,6 +920,16 @@ pub(crate) mod recorded {
         )
     }
 
+    /// The row Claude Code writes when an API error ends a turn (2.1.331).
+    pub(crate) fn api_error_row(session: &str, at: &str, error: serde_json::Value) -> String {
+        with(
+            base(session, at),
+            json!({"type": "assistant", "isApiErrorMessage": true, "error": error,
+                   "message": {"model": "<synthetic>", "id": "msg_e", "type": "message", "role": "assistant", "stop_reason": "stop_sequence",
+                               "content": [{"type": "text", "text": "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}]}}),
+        )
+    }
+
     pub(crate) fn said_row(session: &str, at: &str, text: &str) -> String {
         assistant_row(session, at, json!([{"type": "text", "text": text}]))
     }
@@ -1155,6 +1212,56 @@ mod tests {
         // The turn that went on, and when: the row of the hook's reason.
         assert_eq!(facts.went_on(), [at("2026-11-24T14:34:42.000Z")]);
         assert_eq!(Facts::default().turn_ends().count(), 0);
+    }
+
+    /// A turn that an API error ended: known while its row is the last of
+    /// the conversation, with Claude Code's word for the error, and gone
+    /// with whatever is said after it. It is no turn end of the other kind:
+    /// no `turn_duration` row is written for it.
+    #[test]
+    fn a_turn_an_api_error_ended_is_known_while_nothing_follows_it() {
+        let at = |text: &str| time(text).unwrap();
+        let mut lines = vec![
+            prompt_row(SESSION, "2026-11-24T11:11:00.000Z", "Fix the export."),
+            assistant_row(SESSION, "2026-11-24T11:11:27.122Z", json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "git status"}}])),
+            result_row(SESSION, "2026-11-24T11:11:27.190Z", "toolu_1", "## main"),
+        ];
+        assert_eq!(read(&lines).failed_turn(), None);
+        lines.push(api_error_row(SESSION, "2026-11-24T12:02:27.164Z", json!("server_error")));
+        let facts = read(&lines);
+        assert_eq!(facts.failed_turn(), Some((at("2026-11-24T12:02:27.164Z"), "server_error")));
+        assert_eq!(facts.turn_ends().count(), 0);
+        assert_eq!(facts.last_said(), Some("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"));
+        // What Claude Code writes around the conversation takes nothing away; nor does another
+        // session's row, or a helper's.
+        lines.extend(housekeeping(SESSION));
+        lines.push(summary_row(SESSION, "2026-11-24T12:02:28.000Z", ""));
+        lines.push(said_row(OTHER, "2026-11-24T12:03:00.000Z", "elsewhere"));
+        lines.push(with(base(SESSION, "2026-11-24T12:03:01.000Z"), json!({"type": "assistant", "isSidechain": true, "message": {"role": "assistant", "content": [{"type": "text", "text": "a helper"}]}})));
+        assert_eq!(read(&lines).failed_turn().map(|(_, error)| error), Some("server_error"));
+
+        // Whatever follows in the conversation takes it away: a prompt (a wake), words, a turn's end.
+        for next in [prompt_row(SESSION, "2026-11-24T15:10:21.453Z", "The connection is back."), said_row(SESSION, "2026-11-24T15:10:24.541Z", "hi"), turn_end_row(SESSION, "2026-11-24T15:10:26.440Z")] {
+            let mut gone_on = lines.clone();
+            gone_on.push(next);
+            assert_eq!(read(&gone_on).failed_turn(), None);
+        }
+        // A second failure after a wake is that one.
+        lines.push(prompt_row(SESSION, "2026-11-24T15:10:21.453Z", "The connection is back."));
+        lines.push(api_error_row(SESSION, "2026-11-24T15:13:30.000Z", json!("overloaded_error")));
+        assert_eq!(read(&lines).failed_turn(), Some((at("2026-11-24T15:13:30.000Z"), "overloaded_error")));
+
+        // The word is Claude Code's when it is one plain word; anything else is `unknown`.
+        // And a row under this name that is no word leaves every other row readable.
+        for (given, word) in [(json!("rate_limit_error"), "rate_limit_error"), (json!(""), "unknown"), (json!("two words"), "unknown"), (json!({"type": "x"}), "unknown"), (json!(null), "unknown"), (json!(529), "unknown"), (json!("x".repeat(65)), "unknown")] {
+            let facts = read(&[api_error_row(SESSION, "2026-11-24T12:02:27.164Z", given.clone())]);
+            assert_eq!((facts.failed_turn().map(|(_, error)| error.to_string()), facts.unread()), (Some(word.to_string()), 0), "{given}");
+        }
+        let facts = read(&[with(base(SESSION, "2026-11-24T12:00:00.000Z"), json!({"type": "system", "subtype": "api_error", "error": {"status": 529}})), said_row(SESSION, "2026-11-24T12:00:01.000Z", "On it.")]);
+        assert_eq!((facts.unread(), facts.last_said(), facts.failed_turn()), (0, Some("On it."), None));
+        // With no time it cannot be placed, and is not taken for how the session stands.
+        let untimed = with(json!({"sessionId": SESSION}), json!({"type": "assistant", "isApiErrorMessage": true, "error": "server_error", "message": {"role": "assistant", "content": []}}));
+        assert_eq!(read(&[untimed]).failed_turn(), None);
     }
 
     #[test]
