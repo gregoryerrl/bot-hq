@@ -22,9 +22,11 @@ import type {
   LookView,
   MarkedView,
   MessageView,
-  OpView,
   NativeHealthView,
   NativeProjectView,
+  OpView,
+  ProjectPauseView,
+  ProjectResumeView,
   ReportView,
   RequestedView,
   RoomStopView,
@@ -1150,6 +1152,85 @@ export function projectCounts(project: NativeProjectView): string {
   const withSession = project.running === 0 ? "none" : String(project.running);
   const archived = project.archived > 0 ? ` (${project.archived} archived)` : "";
   return `${plural(project.tasks, "task", "tasks")}${archived} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
+}
+
+// ---------------------------------------------------------------------------
+// A project's pause
+// ---------------------------------------------------------------------------
+
+/** What a pause does, said before it is made. */
+export const PAUSE_WORDS =
+  "Every session of this project's tasks that is alive is told to stop, an idle one too. That interrupts turns and ends commands the sessions have running; each session's conversation and worktree are kept. " +
+  "Until you resume the project nothing in it is started, woken or sent anything. Resume continues the conversations that were interrupted; it cannot bring back a command that was ended, and it sets nothing going in a session that was idle. " +
+  "This is about this project's native tasks only: not the Driver's own conversation or voice link, and not classic sessions.";
+
+/** The same, for every enabled project. */
+export const PAUSE_ALL_WORDS =
+  "Every enabled project that is not paused already is paused: " +
+  PAUSE_WORDS.replace("this project's tasks", "their tasks").replace("resume the project nothing in it", "resume them nothing in them").replace("about this project's native tasks only", "about those projects' native tasks only");
+
+/** Who paused a project, in words. */
+function pausedBy(by: string | null): string {
+  if (by === "user") return "you";
+  if (by === "driver") return "the Driver";
+  if (by === "user:all") return "you, with every project";
+  return by ?? "somebody";
+}
+
+/**
+ * What stands of a paused project: since when and by whom, what bot-hq's
+ * last look saw of its tasks' sessions (never "quiet" on a look that could
+ * not tell of one), and how many interrupted sessions a resume continues.
+ * `null` for a project that is not paused.
+ */
+export function pauseNote(project: Pick<NativeProjectView, "paused_at" | "paused_by" | "alive" | "untold" | "to_continue">): Note | null {
+  if (project.paused_at === null) return null;
+  const seen =
+    project.alive > 0
+      ? `${plural(project.alive, "session of its tasks is", "sessions of its tasks are")} still seen alive: it is not quiet. Pause it again to stop what is left.`
+      : project.untold > 0
+        ? `No session of its tasks is seen alive, but of ${plural(project.untold, "session", "sessions")} Claude Code's list does not tell: it is not confirmed quiet.`
+        : "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not the Driver's voice link, not classic sessions).";
+  const owed = project.to_continue > 0 ? ` ${plural(project.to_continue, "interrupted session is", "interrupted sessions are")} continued when it is resumed.` : "";
+  return {
+    tone: project.alive > 0 || project.untold > 0 ? "warning" : "neutral",
+    text: `Paused since ${project.paused_at} by ${pausedBy(project.paused_by)}: nothing in it is started, woken or sent anything. ${seen}${owed}`,
+  };
+}
+
+/** What a pause came to, task by task. */
+export function describePause(view: ProjectPauseView): Outcome {
+  const lines = view.sessions.map((one) => `Task ${one.number}: ${one.text}`);
+  if (view.sessions.length === 0) lines.push("None of its tasks has a session that is not over.");
+  if (view.quiet) {
+    return {
+      tone: "success",
+      headline: `${view.project} is paused: every session of its tasks was seen stopped`,
+      code: null,
+      lines: [...lines, "That is of this project's native tasks only. The Driver's own conversation and voice link, and classic sessions, are not part of it."],
+    };
+  }
+  return {
+    tone: "warning",
+    headline: `${view.project} is paused, but not every session of its tasks is confirmed stopped`,
+    code: null,
+    lines: [...lines, "Nothing in it is started, woken or sent anything meanwhile. Pause it again once what is named above is settled."],
+  };
+}
+
+/** What a resume came to. */
+export function describeResume(view: ProjectResumeView): Outcome {
+  if (!view.resumed) {
+    const why = view.why === "paused_by_itself" ? "It was paused by itself, not with every project: resume it on its own page." : "It is not paused.";
+    return { tone: "neutral", headline: `${view.project} was not resumed`, code: view.why, lines: [why] };
+  }
+  const lines: string[] = [];
+  if (view.continued.length > 0) {
+    lines.push(`Continued with a message of bot-hq's own: ${view.continued.map((number) => `task ${number}`).join(", ")}.`);
+  }
+  for (const kept of view.kept) lines.push(`Task ${kept.number} was interrupted and is not continued yet; bot-hq asks again by itself. ${kept.why}`);
+  if (lines.length === 0) lines.push("No session had been interrupted that is still to be continued. A session that was idle stays asleep until something is sent to it.");
+  return { tone: view.kept.length > 0 ? "warning" : "success", headline: `${view.project} is resumed`, code: null, lines };
 }
 
 /** How many of a project's tasks may run at a time: what the limit can be set

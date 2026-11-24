@@ -33,7 +33,7 @@ use tokio::sync::broadcast;
 use crate::core::AppState as CoreAppState;
 use crate::native::archive::ShelvedView;
 use crate::native::area::{Changed, Config, LimitRefused, Native, NativeHandle, Started, TaskPage};
-use crate::native::board::{Board, NativeProjectView, TaskDetail};
+use crate::native::board::{Board, NativeProjectView, ProjectPauseView, ProjectResumeView, TaskDetail};
 use crate::native::handle::{Admitted, Ended, Ends, ExitWord, Handle, Standing};
 use crate::native::library::{self, Library, PushKind, PushSeen};
 use crate::native::deferred::Cancelled;
@@ -570,6 +570,41 @@ pub async fn native_project_set_git_rule(native: tauri::State<'_, Arc<NativeHand
 pub async fn native_project_set_max_running(native: tauri::State<'_, Arc<NativeHandle>>, project: String, most: i64) -> Result<(), AppError> {
     let area = admitted(&native)?;
     area.set_max_running(&project, most).await?.map_err(limit_refused)
+}
+
+/// Pause a project: nothing in it is started, woken or handed a message
+/// until it is resumed, and every session of its tasks that is alive is
+/// told to stop. It interrupts turns and ends commands those sessions have
+/// running. The answer names each task's session and what became of it.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_project_pause(native: tauri::State<'_, Arc<NativeHandle>>, project: String) -> Result<ProjectPauseView, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.pause_project(&project, Actor::User).await?)
+}
+
+/// Take a project's pause off and continue the sessions it interrupted.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_project_resume(native: tauri::State<'_, Arc<NativeHandle>>, project: String) -> Result<ProjectResumeView, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.resume_project(&project, Actor::User).await?)
+}
+
+/// Pause every enabled project that is not paused already.
+#[tauri::command]
+#[specta::specta]
+pub async fn native_pause_all(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<Vec<ProjectPauseView>, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.pause_all().await?)
+}
+
+/// Resume every project that was paused with "pause all".
+#[tauri::command]
+#[specta::specta]
+pub async fn native_resume_all(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<Vec<ProjectResumeView>, AppError> {
+    let area = admitted(&native)?;
+    Ok(area.resume_all().await?)
 }
 
 /// A limit that was refused, as the window is told it: nothing was changed.

@@ -1214,6 +1214,11 @@ mod tests {
                 tasks: tasks.len() as i64,
                 running,
                 archived: tasks.iter().filter(|task| task.archived_at.is_some()).count() as i64,
+                paused_at: None,
+                paused_by: None,
+                alive: 0,
+                untold: 0,
+                to_continue: 0,
             },
             tasks,
         }

@@ -761,6 +761,53 @@ async nativeProjectSetMaxRunning(project: string, most: number) : Promise<Result
 }
 },
 /**
+ * Pause a project: nothing in it is started, woken or handed a message
+ * until it is resumed, and every session of its tasks that is alive is
+ * told to stop. It interrupts turns and ends commands those sessions have
+ * running. The answer names each task's session and what became of it.
+ */
+async nativeProjectPause(project: string) : Promise<Result<ProjectPauseView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_pause", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Take a project's pause off and continue the sessions it interrupted.
+ */
+async nativeProjectResume(project: string) : Promise<Result<ProjectResumeView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_project_resume", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Pause every enabled project that is not paused already.
+ */
+async nativePauseAll() : Promise<Result<ProjectPauseView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_pause_all") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Resume every project that was paused with "pause all".
+ */
+async nativeResumeAll() : Promise<Result<ProjectResumeView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("native_resume_all") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Look at the project's task files again: a file under `tasks/` is a task
  * by being there.
  */
@@ -3169,6 +3216,7 @@ source_path: string | null;
  * re-approves. Missing/unreadable source manifest also reports true.
  */
 manifest_drifted: boolean; installed_at: string }
+export type KeptView = { number: number; why: string }
 /**
  * What the last attempt to push the WHOLE library to its remote came to,
  * in this run of the app. It is the library's: of any project's write, and
@@ -3506,7 +3554,25 @@ running: number;
 /**
  * How many of its tasks are archived.
  */
-archived: number }
+archived: number; 
+/**
+ * Since when the project is paused, and by whom (`user`, `driver`, or
+ * `user:all` when it was paused with every project). While it is,
+ * nothing in it is started, woken or handed a message, and its
+ * sessions were told to stop. `null`: it is not paused.
+ */
+paused_at: string | null; paused_by: string | null; 
+/**
+ * How many of its tasks' sessions the last look saw alive, and how
+ * many it could not tell of (not known, or no longer listed): what a
+ * pause still has to confirm. Of the native tasks of this project
+ * only, as bot-hq's last look at Claude Code's list wrote them.
+ */
+alive: number; untold: number; 
+/**
+ * How many runs a pause interrupted that are still to be continued.
+ */
+to_continue: number }
 /**
  * One draft of a meeting's notes, waiting for the user's Save.
  */
@@ -3778,6 +3844,18 @@ export type PauseView = {
  */
 paused: boolean; epoch: number | null }
 /**
+ * One task's session at a pause.
+ */
+export type PausedSessionView = { task: number; number: number; 
+/**
+ * `stopped`, `no_process`, `not_confirmed`, `not_known` or `not_stopped`.
+ */
+outcome: string; 
+/**
+ * Whether it is continued with a message of bot-hq's own at resume.
+ */
+resumes: boolean; text: string }
+/**
  * Permission posture summary (counts only; bot-hq overrides per agent anyway).
  */
 export type PermissionsView = { default_mode: string | null; allow: number; ask: number; deny: number; additional_directories: number; inheritance: Inheritance }
@@ -3959,6 +4037,22 @@ statement_timeout_ms?: number | null;
  */
 psql?: string | null }
 /**
+ * What a pause of a project came to, for whoever asked for it
+ * ([`crate::native::runner::Runner::pause`]).
+ */
+export type ProjectPauseView = { project: string; paused_at: string | null; paused_by: string | null; 
+/**
+ * Whether this call paused it (it was not paused before).
+ */
+newly: boolean; 
+/**
+ * Whether every session of the project's tasks was seen with no
+ * process when this pause was made: of the native tasks of this
+ * project only. Not the Driver's own conversation or voice link, and
+ * not classic sessions.
+ */
+quiet: boolean; sessions: PausedSessionView[] }
+/**
  * How a session's project name was derived from its repo path — surfaced in
  * the gear tab (policy-origin badge) so the user can see WHY a session
  * inherited a given policy. The 2026-06-11 "why the full forbidden list?"
@@ -3977,6 +4071,26 @@ export type ProjectProvenance =
  * Repo-less session — no project; general policy applies by inheritance.
  */
 "none"
+/**
+ * What a resume of a project came to
+ * ([`crate::native::runner::Runner::resume`]).
+ */
+export type ProjectResumeView = { project: string; resumed: boolean; 
+/**
+ * Why not, when it was not: `not_paused`, or `paused_by_itself` (asked
+ * with every project, and this one was paused by itself).
+ */
+why: string | null; 
+/**
+ * The task numbers whose sessions were interrupted and are continued
+ * with a message of bot-hq's own.
+ */
+continued: number[]; 
+/**
+ * The task numbers that were interrupted and could not be continued
+ * yet, each with why: bot-hq asks again by itself.
+ */
+kept: KeptView[] }
 /**
  * Project as exposed to the frontend. Drives the project-filter dropdown
  * in ContextLibrary and (eventually) the New-Session repo picker.

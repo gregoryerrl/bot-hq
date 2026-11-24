@@ -53,6 +53,11 @@ import {
   sightWords,
   sightNotes,
   apiErrorWords,
+  pauseNote,
+  describePause,
+  describeResume,
+  PAUSE_WORDS,
+  PAUSE_ALL_WORDS,
   lastSeenAlive,
   terminalNote,
   statusWord,
@@ -1124,8 +1129,60 @@ describe("where the planner stands", () => {
     expect(pushWords({ at: "x", kind: "pushed", summary: "" }).summary).toBeNull();
   });
 
+  it("says of a paused project only what the last look saw, and what a pause and a resume came to", () => {
+    const paused = { paused_at: "2026-11-24T13:40:00.000Z", paused_by: "user", alive: 0, untold: 0, to_continue: 0 };
+    expect(pauseNote({ ...paused, paused_at: null })).toBeNull();
+    expect(pauseNote(paused)).toEqual({
+      tone: "neutral",
+      text:
+        "Paused since 2026-11-24T13:40:00.000Z by you: nothing in it is started, woken or sent anything. " +
+        "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not the Driver's voice link, not classic sessions).",
+    });
+    // Never called quiet while a session is seen alive, or cannot be told of.
+    const alive = pauseNote({ ...paused, paused_by: "driver", alive: 1, untold: 2, to_continue: 2 })!;
+    expect(alive.tone).toBe("warning");
+    expect(alive.text).toMatch(/by the Driver: .* 1 session of its tasks is still seen alive: it is not quiet\. Pause it again to stop what is left\. 2 interrupted sessions are continued when it is resumed\.$/);
+    const untold = pauseNote({ ...paused, paused_by: "user:all", untold: 1, to_continue: 1 })!;
+    expect(untold.tone).toBe("warning");
+    expect(untold.text).toMatch(/by you, with every project: .* of 1 session Claude Code's list does not tell: it is not confirmed quiet\. 1 interrupted session is continued when it is resumed\.$/);
+    expect(PAUSE_WORDS).toMatch(/ends commands the sessions have running/);
+    expect(PAUSE_WORDS).toMatch(/not the Driver's own conversation or voice link, and not classic sessions\.$/);
+    expect(PAUSE_ALL_WORDS).toMatch(/^Every enabled project that is not paused already is paused: Every session of their tasks/);
+
+    const session = (number: number, outcome: string, resumes: boolean, text: string) => ({ task: number, number, outcome, resumes, text });
+    const view = { project: "pilot", paused_at: "t", paused_by: "user", newly: true, quiet: true, sessions: [session(1, "stopped", true, "stopped (it was working); it is continued when the project is resumed."), session(2, "no_process", false, "it has no process")] };
+    expect(describePause(view)).toEqual({
+      tone: "success",
+      headline: "pilot is paused: every session of its tasks was seen stopped",
+      code: null,
+      lines: [
+        "Task 1: stopped (it was working); it is continued when the project is resumed.",
+        "Task 2: it has no process",
+        "That is of this project's native tasks only. The Driver's own conversation and voice link, and classic sessions, are not part of it.",
+      ],
+    });
+    const unsure = describePause({ ...view, quiet: false, sessions: [session(3, "not_confirmed", true, "session 2db186c2 was told to stop for the project's pause; its stopped state could not be confirmed.")] });
+    expect(unsure.tone).toBe("warning");
+    expect(unsure.headline).toBe("pilot is paused, but not every session of its tasks is confirmed stopped");
+    expect(unsure.lines[0]).toMatch(/^Task 3: session 2db186c2 was told to stop/);
+    expect(describePause({ ...view, sessions: [] }).lines[0]).toBe("None of its tasks has a session that is not over.");
+
+    expect(describeResume({ project: "pilot", resumed: true, why: null, continued: [1, 3], kept: [] })).toEqual({
+      tone: "success",
+      headline: "pilot is resumed",
+      code: null,
+      lines: ["Continued with a message of bot-hq's own: task 1, task 3."],
+    });
+    const kept = describeResume({ project: "pilot", resumed: true, why: null, continued: [], kept: [{ number: 2, why: "resume_owed: a pause interrupted this session, and it is not continued yet: Claude Code's list of sessions could not be read" }] });
+    expect(kept.tone).toBe("warning");
+    expect(kept.lines).toEqual(["Task 2 was interrupted and is not continued yet; bot-hq asks again by itself. resume_owed: a pause interrupted this session, and it is not continued yet: Claude Code's list of sessions could not be read"]);
+    expect(describeResume({ project: "pilot", resumed: true, why: null, continued: [], kept: [] }).lines[0]).toMatch(/^No session had been interrupted/);
+    expect(describeResume({ project: "pilot", resumed: false, why: "paused_by_itself", continued: [], kept: [] })).toMatchObject({ tone: "neutral", code: "paused_by_itself" });
+    expect(describeResume({ project: "pilot", resumed: false, why: "not_paused", continued: [], kept: [] }).lines).toEqual(["It is not paused."]);
+  });
+
   it("counts a project's tasks, and says what `running` counts", () => {
-    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1, archived: 0 };
+    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1, archived: 0, paused_at: null, paused_by: null, alive: 0, untold: 0, to_continue: 0 };
     expect(projectCounts(project)).toBe("3 tasks · 1 with a session that is not over · at most 2 at a time");
     expect(projectCounts({ ...project, tasks: 1, running: 0, max_running: 1 })).toBe(
       "1 task · none with a session that is not over · at most 1 at a time",
@@ -1237,7 +1294,7 @@ describe("the archive", () => {
       "It is no longer archived: only a done task stays in the archive.",
       "The task's log: wrote tasks/0003.md",
     ]);
-    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 5, running: 1, archived: 2 };
+    const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 5, running: 1, archived: 2, paused_at: null, paused_by: null, alive: 0, untold: 0, to_continue: 0 };
     expect(projectCounts(project)).toBe("5 tasks (2 archived) · 1 with a session that is not over · at most 2 at a time");
   });
 });

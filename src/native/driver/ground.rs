@@ -492,6 +492,8 @@ fn plainly(tool: &str, task: Option<i64>) -> Option<String> {
         ("task_archive", None) => "archiving a task".to_string(),
         ("task_restore", Some(task)) => format!("restoring task id {task} from the archive"),
         ("task_restore", None) => "restoring a task from the archive".to_string(),
+        ("tasks_pause", _) => "pausing the project's tasks".to_string(),
+        ("tasks_resume", _) => "resuming the project's tasks".to_string(),
         ("task_follow_up", Some(task)) => format!("saving a message for task id {task}'s session"),
         ("task_follow_up", None) => "saving a message for a task's session".to_string(),
         ("task_start_withdraw", _) => "withdrawing a start request that waited for room".to_string(),
@@ -669,7 +671,7 @@ fn kind_of_tool(tool: &str) -> Option<Kind> {
         "library_search" | "library_read" | "tasks_list" | "task_read" | "task_report" | "github_issue" | "github_pr" | "github_list" | "github_text"
         | "web_search" | "web_fetch" => Some(Kind::Checked),
         "task_start" | "research_start" => Some(Kind::Started),
-        "library_write" | "task_write" | "task_mark" | "task_archive" | "task_restore" | "task_start_withdraw" | "task_follow_up" => Some(Kind::Changed),
+        "library_write" | "task_write" | "task_mark" | "task_archive" | "task_restore" | "task_start_withdraw" | "task_follow_up" | "tasks_pause" | "tasks_resume" => Some(Kind::Changed),
         _ => None,
     }
 }

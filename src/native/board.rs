@@ -43,6 +43,72 @@ pub struct NativeProjectView {
     pub running: i64,
     /// How many of its tasks are archived.
     pub archived: i64,
+    /// Since when the project is paused, and by whom (`user`, `driver`, or
+    /// `user:all` when it was paused with every project). While it is,
+    /// nothing in it is started, woken or handed a message, and its
+    /// sessions were told to stop. `null`: it is not paused.
+    pub paused_at: Option<String>,
+    pub paused_by: Option<String>,
+    /// How many of its tasks' sessions the last look saw alive, and how
+    /// many it could not tell of (not known, or no longer listed): what a
+    /// pause still has to confirm. Of the native tasks of this project
+    /// only, as bot-hq's last look at Claude Code's list wrote them.
+    pub alive: i64,
+    pub untold: i64,
+    /// How many runs a pause interrupted that are still to be continued.
+    pub to_continue: i64,
+}
+
+/// What a pause of a project came to, for whoever asked for it
+/// ([`crate::native::runner::Runner::pause`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ProjectPauseView {
+    pub project: String,
+    pub paused_at: Option<String>,
+    pub paused_by: Option<String>,
+    /// Whether this call paused it (it was not paused before).
+    pub newly: bool,
+    /// Whether every session of the project's tasks was seen with no
+    /// process when this pause was made: of the native tasks of this
+    /// project only. Not the Driver's own conversation or voice link, and
+    /// not classic sessions.
+    pub quiet: bool,
+    pub sessions: Vec<PausedSessionView>,
+}
+
+/// One task's session at a pause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct PausedSessionView {
+    pub task: i64,
+    pub number: i64,
+    /// `stopped`, `no_process`, `not_confirmed`, `not_known` or `not_stopped`.
+    pub outcome: String,
+    /// Whether it is continued with a message of bot-hq's own at resume.
+    pub resumes: bool,
+    pub text: String,
+}
+
+/// What a resume of a project came to
+/// ([`crate::native::runner::Runner::resume`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ProjectResumeView {
+    pub project: String,
+    pub resumed: bool,
+    /// Why not, when it was not: `not_paused`, or `paused_by_itself` (asked
+    /// with every project, and this one was paused by itself).
+    pub why: Option<String>,
+    /// The task numbers whose sessions were interrupted and are continued
+    /// with a message of bot-hq's own.
+    pub continued: Vec<i64>,
+    /// The task numbers that were interrupted and could not be continued
+    /// yet, each with why: bot-hq asks again by itself.
+    pub kept: Vec<KeptView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct KeptView {
+    pub number: i64,
+    pub why: String,
 }
 
 /// Something that was begun for a task and is not settled: under way
@@ -315,7 +381,10 @@ pub struct TaskDetail {
     pub start_requests: Vec<StartRequestView>,
 }
 
-const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running,
+const PROJECTS: &str = "SELECT p.project, p.user_repo, p.checkout_path, p.remote_url, p.git_rule, p.max_running, p.paused_at, p.paused_by,
+        (SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL AND r.sight IN ('working', 'idle', 'waiting')) AS alive,
+        (SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL AND r.sight IN ('unknown', 'gone')) AS untold,
+        (SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL AND r.resume_owed <> 0) AS to_continue,
         (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project) AS tasks,
         (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = p.project AND r.ended_at IS NULL) AS running,
         (SELECT COUNT(*) FROM tasks t WHERE t.project = p.project AND t.archived_at IS NOT NULL) AS archived
@@ -373,6 +442,11 @@ fn project_of(row: &SqliteRow) -> Result<NativeProjectView> {
         tasks: row.try_get("tasks")?,
         running: row.try_get("running")?,
         archived: row.try_get("archived")?,
+        paused_at: row.try_get("paused_at")?,
+        paused_by: row.try_get("paused_by")?,
+        alive: row.try_get("alive")?,
+        untold: row.try_get("untold")?,
+        to_continue: row.try_get("to_continue")?,
     })
 }
 
@@ -905,7 +979,18 @@ mod tests {
     async fn what_is_read_is_passed_on_under_its_own_names() {
         let db = world().await;
         let sent = serde_json::to_value(board(&db, "pilot").await.unwrap().unwrap()).unwrap();
-        assert_eq!(sent["project"], json!({"project": "pilot", "user_repo": "/u/pilot", "checkout_path": "/n/pilot", "remote_url": "git@example.invalid:pilot.git", "git_rule": "Never merge.", "max_running": 2, "tasks": 3, "running": 1, "archived": 0}));
+        assert_eq!(sent["project"], json!({"project": "pilot", "user_repo": "/u/pilot", "checkout_path": "/n/pilot", "remote_url": "git@example.invalid:pilot.git", "git_rule": "Never merge.", "max_running": 2, "tasks": 3, "running": 1, "archived": 0,
+            "paused_at": null, "paused_by": null, "alive": 1, "untold": 0, "to_continue": 0}));
+        // A paused project: since when, by whom, and what is still to be confirmed and continued.
+        sqlx::query("UPDATE projects_native SET paused_at = '2026-11-24T13:40:00.000Z', paused_by = 'user:all' WHERE project = 'pilot'").execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET sight = 'unknown', resume_owed = 2 WHERE id = 2").execute(db.pool()).await.unwrap();
+        let paused = serde_json::to_value(board(&db, "pilot").await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            (&paused["project"]["paused_at"], &paused["project"]["paused_by"], &paused["project"]["alive"], &paused["project"]["untold"], &paused["project"]["to_continue"]),
+            (&json!("2026-11-24T13:40:00.000Z"), &json!("user:all"), &json!(0), &json!(1), &json!(1))
+        );
+        sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL").execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET sight = 'waiting', resume_owed = 0 WHERE id = 2").execute(db.pool()).await.unwrap();
         assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2"}));
         assert_eq!((&sent["tasks"][0]["run"]["on_their_way"], &sent["tasks"][0]["run"]["waits_because"], &sent["tasks"][1]["run"]), (&json!(1), &json!("held: the task is on hold"), &json!(null)));
         let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();

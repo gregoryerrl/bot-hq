@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -35,6 +35,11 @@ const pilot: NativeProjectView = {
   tasks: 3,
   running: 1,
   archived: 0,
+  paused_at: null,
+  paused_by: null,
+  alive: 0,
+  untold: 0,
+  to_continue: 0,
 };
 const registered = (name: string, repo: string | null): ProjectView => ({
   name,
@@ -269,5 +274,39 @@ describe("Projects — `native:changed`", () => {
     const before = asked("native_projects").length;
     handlers.get("native:changed")!({ project: "pilot" });
     await waitFor(() => expect(asked("native_projects").length).toBe(before + 1));
+  });
+
+  // Pause all is confirmed first, with what it costs; what each project answered is shown, and
+  // "every session seen stopped" is said only when every project said so. Resume all is offered
+  // only for projects that were paused together.
+  it("pauses every project after a confirmation, and resumes those that were paused together", async () => {
+    const paused = { ...pilot, paused_at: "2026-11-24T13:40:00.000Z", paused_by: "user:all", to_continue: 1 };
+    let now: NativeProjectView[] = [pilot];
+    answers({
+      native_health: ready,
+      native_projects: () => now,
+      list_projects: [registered("pilot", "/Users/u/Projects/pilot")],
+      native_pause_all: () => {
+        now = [paused];
+        return [{ project: "pilot", paused_at: paused.paused_at, paused_by: "user:all", newly: true, quiet: false, sessions: [{ task: 1, number: 1, outcome: "not_confirmed", resumes: true, text: "session 2db186c2 was told to stop for the project's pause; its stopped state could not be confirmed." }] }];
+      },
+      native_resume_all: () => {
+        now = [pilot];
+        return [{ project: "pilot", resumed: true, why: null, continued: [1], kept: [] }];
+      },
+    });
+    renderProjects();
+    expect((await screen.findByRole("button", { name: "Resume all" })).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Pause all" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/ends commands the sessions have running/)).toBeTruthy();
+    expect(mockInvoke.mock.calls.filter(([c]) => c === "native_pause_all")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause all" }));
+    expect(await screen.findByText("The projects are paused, but not every session is confirmed stopped")).toBeTruthy();
+    expect(screen.getByText(/Task 1: session 2db186c2 was told to stop/)).toBeTruthy();
+    expect(await screen.findByText(/Paused since 2026-11-24T13:40:00.000Z by you, with every project/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Resume all" }));
+    expect(await screen.findByText("The projects that were paused together are resumed")).toBeTruthy();
+    expect(screen.getByText("Continued with a message of bot-hq's own: task 1.")).toBeTruthy();
   });
 });

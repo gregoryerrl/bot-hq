@@ -211,6 +211,11 @@ pub trait Area: Send + Sync + 'static {
     fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>>;
     /// Restore an archived task of `project`.
     fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>>;
+    /// Pause the Driver's own project: nothing in it is started, woken or
+    /// handed a message, and its tasks' sessions are told to stop.
+    fn pause<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectPauseView>>;
+    /// Take the pause off the Driver's own project.
+    fn resume<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectResumeView>>;
     /// A start of the Driver's: it waits for room when the project has none.
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>>;
     /// Withdraw a start request of the project's that waits for room, and
@@ -266,6 +271,14 @@ impl Area for Handle<Native> {
 
     fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
         Box::pin(async move { self.admit()?.restore(project, task, Actor::Driver).await })
+    }
+
+    fn pause<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectPauseView>> {
+        Box::pin(async move { self.admit()?.pause_project(project, Actor::Driver).await })
+    }
+
+    fn resume<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectResumeView>> {
+        Box::pin(async move { self.admit()?.resume_project(project, Actor::Driver).await })
     }
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
@@ -328,6 +341,14 @@ impl Area for std::sync::Weak<Handle<Native>> {
 
     fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
         Box::pin(async move { owner_of(self)?.restore(project, task).await })
+    }
+
+    fn pause<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectPauseView>> {
+        Box::pin(async move { owner_of(self)?.pause(project).await })
+    }
+
+    fn resume<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectResumeView>> {
+        Box::pin(async move { owner_of(self)?.resume(project).await })
     }
 
     fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
@@ -1080,7 +1101,8 @@ type Told = Result<(bool, Value)>;
 /// The tools that change something. What one of them came to is told to
 /// the voice of the Driver (`ground.rs`), and a change's answer that does
 /// not fit still says what it came to ([`answer_of`]).
-pub(super) const CHANGES: [&str; 9] = ["library_write", "task_write", "task_mark", "task_archive", "task_restore", "task_start", "task_start_withdraw", "task_follow_up", "research_start"];
+pub(super) const CHANGES: [&str; 11] =
+    ["library_write", "task_write", "task_mark", "task_archive", "task_restore", "task_start", "task_start_withdraw", "task_follow_up", "research_start", "tasks_pause", "tasks_resume"];
 
 /// A write's failure, in words that say what is known of it: one marked
 /// [`library::NotKnown`] (the write's task broke off: `library::made`) may
@@ -1702,6 +1724,41 @@ impl DriverTools {
         Ok((!shelved.refused(), Value::Object(answer)))
     }
 
+    /// `tasks_pause`: the Driver's own project, and no other. What became of
+    /// each task's session is told as the runner said it; `quiet` only when
+    /// every one of them was seen with no process.
+    async fn tasks_pause(&self, args: &Value) -> Told {
+        only(&object(args)?, &[])?;
+        let paused = self.area.pause(&self.project).await?;
+        let sessions: Vec<Value> = paused
+            .sessions
+            .iter()
+            .map(|one| json!({"task": one.task, "number": one.number, "outcome": short(&one.outcome, WORD_BYTES), "continued_at_resume": one.resumes, "text": short(&one.text, ACCOUNT_BYTES)}))
+            .collect();
+        let means = if paused.quiet {
+            "The project is paused, and every session of its tasks was seen with no process. That is of this project's native tasks only: not of your own connection or voice link, and not of anything else on the machine. Nothing in the project is started, woken or handed a message until tasks_resume."
+        } else {
+            "The project is paused, but NOT every session of its tasks was seen stopped: do not tell the user that it is quiet, or safe to change networks. Say which tasks are not confirmed, with their text. tasks_pause can be called again; what a session's `text` asks the user to settle is the user's to do in the planner."
+        };
+        Ok((true, json!({"paused": true, "since": paused.paused_at, "by": paused.paused_by, "newly": paused.newly, "every_session_seen_stopped": paused.quiet, "sessions": sessions, "means": means})))
+    }
+
+    /// `tasks_resume`: the pause off the Driver's own project. What it
+    /// continues, and what it could not continue yet.
+    async fn tasks_resume(&self, args: &Value) -> Told {
+        only(&object(args)?, &[])?;
+        let resumed = self.area.resume(&self.project).await?;
+        if !resumed.resumed {
+            let why = resumed.why.as_deref().unwrap_or("not_paused");
+            return Ok((false, json!({"resumed": false, "outcome": short(why, WORD_BYTES), "means": "Nothing was changed: the project is not paused."})));
+        }
+        let kept: Vec<Value> = resumed.kept.iter().map(|one| json!({"number": one.number, "why": short(&one.why, ACCOUNT_BYTES)})).collect();
+        let means = "The pause is off. Each task under `continued` was interrupted by the pause and is woken with a message of bot-hq's own that tells it to go on (it is among the task's messages, from bot-hq): do not send it a second instruction to continue. \
+            A task under `kept` was interrupted too, and could not be continued yet, for the reason given; bot-hq asks again by itself. A session that was idle when the project was paused is not woken: it goes on when a message is sent to it. \
+            A command that a session had running when it was paused was ended, and is not started again by this.";
+        Ok((true, json!({"resumed": true, "continued": resumed.continued, "kept": kept, "means": means})))
+    }
+
     async fn task_start(&self, args: &Value) -> Told {
         let args = object(args)?;
         only(&args, &["task","model","effort"])?;
@@ -1830,6 +1887,8 @@ impl DriverTools {
             "task_start" => self.task_start(args).await,
             "task_start_withdraw" => self.task_start_withdraw(args).await,
             "task_follow_up" => self.task_follow_up(args).await,
+            "tasks_pause" => self.tasks_pause(args).await,
+            "tasks_resume" => self.tasks_resume(args).await,
             "github_issue" | "github_pr" | "github_list" | "github_text" => return (READER_BYTES, self.github(tool, args).await),
             "web_search" | "web_fetch" => return (READER_BYTES, self.web(tool, args).await),
             other => Err(anyhow::anyhow!("the Driver has no tool `{}`", short(other, WORD_BYTES))),
@@ -1857,7 +1916,7 @@ impl Tools for DriverTools {
 }
 
 /// The tools there are, and no other.
-pub const NAMES: [&str; 20] = [
+pub const NAMES: [&str; 22] = [
     "research_start",
     "library_search",
     "library_read",
@@ -1872,6 +1931,8 @@ pub const NAMES: [&str; 20] = [
     "task_start",
     "task_start_withdraw",
     "task_follow_up",
+    "tasks_pause",
+    "tasks_resume",
     "github_issue",
     "github_pr",
     "github_list",
@@ -1918,6 +1979,10 @@ pub fn specs() -> Value {
             json!({"request": whole}), &["request"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message, unless which session its short id names is in doubt. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
+        tool("tasks_pause", "Pause this project's tasks, when the user asks for it (before a change of network, for one). From then on nothing in the project is started, woken or sent anything, and every session of its tasks that is alive is told to stop: turns are interrupted, and commands the sessions have running are ended, an idle session's too. Each session's conversation and worktree are kept. The answer names every task's session and what became of it; `every_session_seen_stopped` is true only when each was seen with no process, and says nothing of your own connection or of anything else on the machine. Asked again, it stops what is still alive.",
+            json!({}), &[]),
+        tool("tasks_resume", "Take the pause off this project. Each session the pause interrupted while it was working, or waiting for an answer, is woken with a message of bot-hq's own that tells it to go on, unless a message somebody sent it does that; one that could not be continued yet is named with why, and bot-hq asks again by itself. A session that was idle is not woken. Waiting messages and waiting starts go on as usual. A command that was ended by the pause is not started again.",
+            json!({}), &[]),
         // The four GitHub tools and the two of the web are the meeting's readers: what each takes is the reader's to say.
         tool("github_issue", "One GitHub issue of this project's repository: its text, state, labels and its comments with their authors. Comments come in a window: by default the newest that fit; comments_from reads forward from a comment number. Says how many comments exist and which were shown.",
             json!({"number": whole, "comments_from": whole}), &["number"]),

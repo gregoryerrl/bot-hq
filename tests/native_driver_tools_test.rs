@@ -877,6 +877,12 @@ impl Area for Pushed {
     fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, anyhow::Result<bot_hq::native::tasks::Marked>> {
         self.area.mark(task, status)
     }
+    fn pause<'a>(&'a self, project: &'a str) -> BoxFuture<'a, anyhow::Result<bot_hq::native::board::ProjectPauseView>> {
+        self.area.pause(project)
+    }
+    fn resume<'a>(&'a self, project: &'a str) -> BoxFuture<'a, anyhow::Result<bot_hq::native::board::ProjectResumeView>> {
+        self.area.resume(project)
+    }
     fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, anyhow::Result<bot_hq::native::archive::ShelvedView>> {
         self.area.archive(project, task)
     }
@@ -1048,6 +1054,57 @@ async fn the_default_list_says_how_many_archived_tasks_with_a_session_there_are_
         assert!(shelf.get("archived_with_a_session_not_over").is_none());
     }
     w.end().await;
+}
+
+/// The Driver pauses and resumes its own project, and no other, with no
+/// hold put on any task; while it is paused a message the Driver sends is
+/// kept. The answers say what was seen, and never more: a session that
+/// could not be told to stop is named, and the project is not called quiet.
+/// Neither tool takes an argument, and so neither can name another project.
+/// (What a pause stops and a resume continues is the runner's, and tested
+/// there.)
+#[tokio::test]
+async fn the_driver_pauses_and_resumes_its_own_project() {
+    let w = world().await;
+    let pool = w.db().await;
+    let task = a_task(&w, "Fix the export button", "Make it download a CSV.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let started = did(&w.tools, "task_start", json!({"task": task})).await;
+    assert_eq!(started["state"], "succeeded", "{started}");
+    for tool in ["tasks_pause", "tasks_resume"] {
+        for extra in [json!({"project": OTHER}), json!({"task": task}), json!([1])] {
+            refused(&w.tools, tool, extra).await;
+        }
+    }
+    let pause = || async { sqlx::query_as::<_, (String, Option<String>, Option<String>)>("SELECT project, paused_at, paused_by FROM projects_native ORDER BY project").fetch_all(&pool).await.unwrap() };
+    assert!(pause().await.iter().all(|(_, at, _)| at.is_none()), "an argument that was refused paused something");
+
+    let paused = did(&w.tools, "tasks_pause", json!({})).await;
+    assert_eq!((paused["paused"].as_bool(), paused["newly"].as_bool(), paused["by"].as_str()), (Some(true), Some(true), Some("driver")), "{paused}");
+    let sessions = paused["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{paused}");
+    // This world's `claude` has no stop: the session could not be told, and the answer says so
+    // and nothing more. The Driver is told not to call the project quiet.
+    assert_eq!((sessions[0]["task"].as_i64(), sessions[0]["outcome"].as_str(), sessions[0]["continued_at_resume"].as_bool()), (Some(task), Some("not_stopped"), Some(false)), "{paused}");
+    assert_eq!(paused["every_session_seen_stopped"], false, "{paused}");
+    assert!(paused["means"].as_str().unwrap().contains("NOT every session of its tasks was seen stopped: do not tell the user that it is quiet"), "{paused}");
+    // Its own project, and no other; no hold on the task.
+    let now = pause().await;
+    assert_eq!(now.iter().filter(|(_, at, _)| at.is_some()).map(|(project, _, by)| (project.as_str(), by.as_deref())).collect::<Vec<_>>(), [(PROJECT, Some("driver"))]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks WHERE id = ?").bind(task).fetch_one(&pool).await.unwrap(), 0);
+    // While it is paused a message is kept, and says why.
+    let sent = did(&w.tools, "task_follow_up", json!({"task": task, "run": 1, "text": "Also update the README."})).await;
+    assert_eq!(sent["code"], "project_paused", "{sent}");
+
+    let resumed = did(&w.tools, "tasks_resume", json!({})).await;
+    // The Driver's own message was already there for the session: it is what continues it, and bot-hq adds none.
+    assert_eq!((resumed["resumed"].as_bool(), resumed["continued"].as_array().map(Vec::len), resumed["kept"].as_array().map(Vec::len)), (Some(true), Some(0), Some(0)), "{resumed}");
+    assert!(pause().await.iter().all(|(_, at, _)| at.is_none()));
+    let messages: Vec<(String, Option<String>)> = sqlx::query_as("SELECT state, by_bot_hq FROM follow_ups ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    // Asked again: nothing is paused, and that is an answer that did nothing.
+    let again = call(&w.tools, "tasks_resume", json!({})).await;
+    assert!(!again.success && again.text.contains("not_paused"), "{}", again.text);
 }
 
 /// The Driver archives and restores as the window does, in its own name:

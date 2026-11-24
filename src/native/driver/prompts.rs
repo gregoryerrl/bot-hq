@@ -40,6 +40,7 @@ TASKS
 - A task is done only after you have read what its session reports and checked it against the task's brief and against the messages that bot-hq records as the user's for that run. Say what you checked. If the messages were cut, withheld or could not be read, say that you did not see them all: do not conclude that the user asked for nothing more.
 - Keep the task files and the project's notes current: a decision the user makes goes into the task or the library when it is made.
 - Archive a done task (task_archive) only when the user asks; task_restore undoes it. It stops and removes nothing. tasks_list shows archived tasks only with archived true.
+- Pause this project's tasks (tasks_pause) only when the user asks. It stops every session of its tasks and ends commands they have running; nothing is started or sent until tasks_resume, which continues the interrupted sessions by bot-hq's own message: send them no other. Call the project quiet only when the answer says every session was seen stopped.
 - You may add a short note of the day to driver/summary.md: library_write in mode append, the note alone, without a heading. bot-hq puts its own date above the day's notes, and the file is only added to. It is your own record for a later conversation.
 For an ambiguous or consequential spoken execution instruction, read back the action, target, environment and limits. Wait for a new user confirmation before starting work or causing an external change. For unresolved targets ask which one. A list of options or a generic go establishes no choice. A correction requires a revised readback. Ordinary briefing and note-taking can continue conversationally.
 When the user explicitly settles or corrects a project decision, append it to driver/decisions.md with library_write. Give the complete user turn as source and the earlier decision ID in corrects when applicable. Leave proposals and hypothetical discussion open. If the intended decision is unclear, ask.
@@ -140,8 +141,9 @@ mod tests {
         // messages are; 6,800 until C15 added where a task's report is and how it is read, and C16 what
         // a message of turn ends that were not told is; 9,000 until the fix of 2026-11-23 added what a
         // run's sight is now, and that what bot-hq refuses on it is never suggested; 9,500 until its
-        // follow-up of 2026-11-24 named the doubt of a short id among that evidence.)
-        assert!(INSTRUCTIONS.len() < 9_700, "{} bytes", INSTRUCTIONS.len());
+        // follow-up of 2026-11-24 named the doubt of a short id among that evidence; 9,700 until the
+        // pause of a project's tasks got its rule.)
+        assert!(INSTRUCTIONS.len() < 10_000, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
@@ -234,6 +236,11 @@ mod tests {
                 tasks: 1,
                 running: 0,
                 archived: 0,
+                paused_at: None,
+                paused_by: None,
+                alive: 0,
+                untold: 0,
+                to_continue: 0,
             },
             tasks: vec![crate::native::board::TaskView { trust_failure: None, start_request: None, archived_at: None, archived_by: None,
                 id: 1,

@@ -2,10 +2,12 @@ import { Link } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { usePlannerAction, usePlannerHealth } from "../hooks/usePlanner";
-import type { NativeProjectView, ProjectView } from "../lib/bindings";
-import { projectCounts, pushWords } from "../lib/nativeTasks";
+import { useState } from "react";
+import type { NativeProjectView, ProjectPauseView, ProjectResumeView, ProjectView } from "../lib/bindings";
+import { PAUSE_ALL_WORDS, describePause, describeResume, pauseNote, projectCounts, pushWords, type Outcome } from "../lib/nativeTasks";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { MenuBarPreference } from "../components/MenuBarPreference";
-import { OutcomeStrip } from "../components/PlannerParts";
+import { NoteLines, OutcomeStrip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
 import { Card, CardTitle } from "../components/ui/Card";
@@ -28,6 +30,57 @@ export function Projects() {
   const names = new Set((enabled.data ?? []).map((p) => p.project));
   const others = ready && enabled.data ? (registry.data ?? []).filter((p) => !names.has(p.name)) : [];
   const push = pushWords(health?.library_push ?? null);
+
+  // Every enabled project at once: before a change of network, for one. Each project's own
+  // answer is kept; the headline says "every session seen stopped" only when each of them did.
+  const [askingAll, setAskingAll] = useState(false);
+  const pausedWithAll = (enabled.data ?? []).filter((p) => p.paused_by?.endsWith(":all")).length;
+  const notPaused = (enabled.data ?? []).filter((p) => p.paused_at === null).length;
+  const pauseAll = () => {
+    setAskingAll(false);
+    return action.run(
+      "Pausing every project",
+      async () => {
+        try {
+          return await invoke<ProjectPauseView[]>("native_pause_all", {});
+        } finally {
+          void enabled.refetch();
+        }
+      },
+      (all): Outcome => {
+        const each = all.map(describePause);
+        const quiet = all.every((one) => one.quiet);
+        return {
+          tone: quiet ? "success" : "warning",
+          headline: all.length === 0 ? "No project was left to pause" : quiet ? "Every project is paused, and every session of their tasks was seen stopped" : "The projects are paused, but not every session is confirmed stopped",
+          code: null,
+          lines: each.flatMap((one) => [one.headline, ...one.lines.slice(0, -1)]).concat(
+            all.length === 0 ? [] : ["That is of these projects' native tasks only: not the Drivers' own conversations or voice links, and not classic sessions."],
+          ),
+        };
+      },
+    );
+  };
+  const resumeAll = () =>
+    action.run(
+      "Resuming every project",
+      async () => {
+        try {
+          return await invoke<ProjectResumeView[]>("native_resume_all", {});
+        } finally {
+          void enabled.refetch();
+        }
+      },
+      (all): Outcome => {
+        const each = all.map(describeResume);
+        return {
+          tone: each.some((one) => one.tone === "warning") ? "warning" : "success",
+          headline: all.length === 0 ? "No project was paused with every project" : "The projects that were paused together are resumed",
+          code: null,
+          lines: each.flatMap((one) => [one.headline, ...one.lines]),
+        };
+      },
+    );
 
   const enable = (project: string) =>
     action.run(
@@ -86,6 +139,31 @@ export function Projects() {
         </div>
       )}
 
+      {ready && enabled.data && enabled.data.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded border border-outline-variant px-3 py-2">
+          <span className="font-code-sm text-code-sm text-on-surface-variant">
+            Pause every project's tasks (before a change of network, for one)
+          </span>
+          <div className="flex gap-2">
+            <Button size="sm" disabled={action.busy !== null || notPaused === 0} onClick={() => setAskingAll(true)}>
+              {action.busy === "Pausing every project" ? "Pausing…" : "Pause all"}
+            </Button>
+            <Button size="sm" variant="primary" disabled={action.busy !== null || pausedWithAll === 0} onClick={() => void resumeAll()}>
+              {action.busy === "Resuming every project" ? "Resuming…" : "Resume all"}
+            </Button>
+          </div>
+        </div>
+      )}
+      <ConfirmDialog
+        open={askingAll}
+        title="Pause every project's tasks?"
+        message={PAUSE_ALL_WORDS}
+        confirmLabel="Pause all"
+        confirmVariant="danger"
+        onConfirm={() => void pauseAll()}
+        onCancel={() => setAskingAll(false)}
+      />
+
       {ready && enabled.data && (
         <section className="mb-8 space-y-3" aria-label="Enabled projects">
           {enabled.data.length === 0 && (
@@ -99,6 +177,7 @@ export function Projects() {
                 </Link>
               </CardTitle>
               <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{projectCounts(project)}</p>
+              {pauseNote(project) && <NoteLines notes={[pauseNote(project)!]} className="mt-1" />}
               <p className="mt-1 break-words font-code-sm text-code-sm text-muted" title="Its native checkout">
                 {project.checkout_path}
               </p>

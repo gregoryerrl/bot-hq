@@ -3254,6 +3254,67 @@ folder; its runs are in the Context Library's notes, not here.
     user's Stop is no delivery: it holds the task, and a message goes after
     the hold is released. A failure is seen at the look after its row is
     written, not at the instant.
+  - **A message of bot-hq's own.** A follow-up that nobody typed, stored
+    with its reason (`follow_ups.by_bot_hq`: `resume_after_pause`,
+    `continue_after_api_error`) under whoever asked for what led to it (the
+    actor its wake is journaled under), queued as a part of the change that
+    is the reason for it (`FollowUps::enqueue_own_within`), in fixed words
+    (`followups::Own`). Its session reads `[follow-up … from bot-hq itself,
+    not the user]` (a third `hook::Sender`); the planner and the Driver's
+    `task_read` show it as bot-hq's. Such a message only tells a session to
+    go on, so it is for a session that nothing else sets going: it is taken
+    only for a wake, never at a turn's end; it is taken back, where it still
+    waits, when the session ends a turn and when somebody queues a message
+    of their own (which is what the session is told instead, with no
+    "continue" behind it). One that has left keeps its record.
+  - **Continuing after an API error, with nobody there.** For a run whose
+    failed turn stands, every look asks whether bot-hq's own continue is to
+    be queued (`FollowUps::continue_after_failure`, one change): the error
+    is one that passes (`server_error`, `overloaded`, `rate_limit`; the last
+    two read in Claude Code's program, not seen), the task is running and
+    not on hold, its project not paused, no message of the run is queued,
+    claimed or uncertain, none was queued for this failure yet
+    (`runs.retry_at` is the failure's time), and fewer than eight in a row
+    (`runs.retries`, set back by any turn end of the ordinary kind). It
+    stops nothing: it goes like any message for such a session, so in
+    practice when Claude Code retires the idle session about an hour later,
+    or with the user's Deliver now. It is taken back when the session's
+    record goes on.
+  - **A project's pause** (`Runner::pause`, `Runner::resume`; the planner's
+    Pause and Resume, "Pause all" on the Projects screen, the Driver's
+    `tasks_pause` and `tasks_resume` for its own project). The pause is
+    written first (`projects_native.paused_at`, `paused_by`). While it is
+    set, in that project: no start (one that may wait waits as a request),
+    no wake, no delivery at rest, no settling of a retired session, no
+    Deliver now, no terminal opened, no waiting start launched, and no
+    message handed over by any claim (the claim's own statement reads the
+    pause). Each of these asks inside the project's one-activation turn; the
+    pause, serialized with any resume by a lock of its own, takes every live
+    task and then that turn, so a launch that was in flight is through and
+    is stopped with the rest. Each session that is alive is stopped as Stop
+    does it (its terminal closed first, `claude stop`, seen with no process)
+    but with no hold on its task, journaled as a `stop` with `trigger:
+    pause`. What it was doing at the last look before the stop is written
+    on its run in the same change as that journal row (`runs.resume_owed`:
+    1 working, 2 waiting for an answer). A session is called stopped only
+    on evidence: the stopped row (not one that was set going a moment ago),
+    or what a retirement leaves once it is settled with Claude Code's own
+    stop; no row, a row that says neither, a terminal whose client stays,
+    anything unsettled: not confirmed. The answer names each task; "quiet"
+    is of the native tasks of that project only. **Resume** takes the pause
+    off and tries each task; what a marked run comes to is decided by every
+    pump of its task, the watcher's included (`Runner::continue_owed`): its
+    mark is kept, and why is shown as why the task waits, while the list
+    does not tell of its session, its pause's stop is not settled, or its
+    task is on hold; once the session is seen stopped, bot-hq's own message
+    is queued and the mark cleared in one change (once); a session seen
+    alive was not interrupted, and a message somebody sent it meanwhile is
+    what continues it: the mark is cleared with nothing queued. "Resume all"
+    resumes what "Pause all" paused and leaves a project paused by itself.
+    A pause ends commands the sessions have running, an idle session's too;
+    a resume does not bring them back and wakes no session that was idle.
+    Not part of it: the Driver's own conversation and voice link, classic
+    sessions, and a session somebody attaches to outside bot-hq.
   - **What the Driver is told.** bot-hq's own message, saved and shown as
     bot-hq's: fixed words that name the task, the run and the hand-over's
     own id (`prompts::turn_end`). What the session last said (the `Stop`

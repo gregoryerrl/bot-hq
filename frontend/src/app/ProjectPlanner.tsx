@@ -10,6 +10,8 @@ import type {
   FollowUpView,
   LookView,
   MarkedView,
+  ProjectPauseView,
+  ProjectResumeView,
   ReportView,
   ShelvedView,
   StartCancelView,
@@ -37,6 +39,10 @@ import {
   lastSeenAlive,
   limitOf,
   messageNotes,
+  pauseNote,
+  describePause,
+  describeResume,
+  PAUSE_WORDS,
   projectCounts,
   shortIdInDoubt,
   sightNotes,
@@ -258,6 +264,7 @@ function ProjectPlannerOf() {
         </div>
       )}
 
+      {board.data && <PauseControl view={board.data.project} action={action} readAgain={() => void board.refetch()} />}
       {board.data && (
         <RunLimit project={project} limit={board.data.project.max_running} action={action} readAgain={() => void board.refetch()} />
       )}
@@ -537,6 +544,79 @@ function TaskRow({
 }
 
 type Action = ReturnType<typeof usePlannerAction>;
+
+/**
+ * The project's pause: what stands of it, and the button that makes it or
+ * takes it off. A pause is confirmed first: it interrupts turns and ends
+ * commands. What it came to is said task by task; the banner afterwards
+ * says only what bot-hq's last look saw.
+ */
+function PauseControl({ view, action, readAgain }: { view: Board["project"]; action: Action; readAgain: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const note = pauseNote(view);
+  const paused = view.paused_at !== null;
+  const pause = () => {
+    setAsking(false);
+    return action.run(
+      "Pausing the project",
+      async () => {
+        try {
+          return await invoke<ProjectPauseView>("native_project_pause", { project: view.project });
+        } finally {
+          readAgain();
+        }
+      },
+      describePause,
+    );
+  };
+  const resume = () =>
+    action.run(
+      "Resuming the project",
+      async () => {
+        try {
+          return await invoke<ProjectResumeView>("native_project_resume", { project: view.project });
+        } finally {
+          readAgain();
+        }
+      },
+      describeResume,
+    );
+  return (
+    <div className="mb-2 rounded border border-outline-variant px-3 py-2" data-testid="project-pause">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-code-sm text-code-sm text-on-surface-variant">
+          {paused ? "This project's tasks are paused" : "Pause this project's tasks (before a change of network, for one)"}
+        </span>
+        <div className="flex gap-2">
+          {paused && (
+            <Button size="sm" disabled={action.busy !== null} onClick={() => setAsking(true)}>
+              Pause again
+            </Button>
+          )}
+          {paused ? (
+            <Button size="sm" variant="primary" disabled={action.busy !== null} onClick={() => void resume()}>
+              {action.busy === "Resuming the project" ? "Resuming…" : "Resume"}
+            </Button>
+          ) : (
+            <Button size="sm" disabled={action.busy !== null} onClick={() => setAsking(true)}>
+              {action.busy === "Pausing the project" ? "Pausing…" : "Pause"}
+            </Button>
+          )}
+        </div>
+      </div>
+      {note && <NoteLines notes={[note]} className="mt-1" />}
+      <ConfirmDialog
+        open={asking}
+        title={paused ? "Pause what is still alive?" : "Pause this project's tasks?"}
+        message={PAUSE_WORDS}
+        confirmLabel="Pause"
+        confirmVariant="danger"
+        onConfirm={() => void pause()}
+        onCancel={() => setAsking(false)}
+      />
+    </div>
+  );
+}
 
 /**
  * How many of the project's tasks may run at a time.

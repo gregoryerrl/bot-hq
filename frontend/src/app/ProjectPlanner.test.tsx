@@ -94,6 +94,11 @@ const board = (tasks: TaskView[]): Board => ({
     tasks: tasks.length,
     running: tasks.filter((t) => t.run).length,
     archived: tasks.filter((t) => t.archived_at !== null).length,
+    paused_at: null,
+    paused_by: null,
+    alive: 0,
+    untold: 0,
+    to_continue: 0,
   },
   tasks,
 });
@@ -1032,5 +1037,43 @@ describe("ProjectPlanner — the project's Driver", () => {
     expect(await screen.findByText("The task was archived already")).toBeTruthy();
     expect(screen.getByText(/nothing was changed/)).toBeTruthy();
   });
-});
 
+  // A pause is confirmed first, with what it costs; its answer is shown task by task, and the
+  // banner afterwards says what the last look saw. Resume needs no confirmation.
+  it("pauses the project after a confirmation and resumes it, saying what each came to", async () => {
+    let paused = false;
+    const shown = () => {
+      const now = board([task({ id: 1, number: 1, status: "running", run: run() })]);
+      if (paused) now.project = { ...now.project, paused_at: "2026-11-24T13:40:00.000Z", paused_by: "user", to_continue: 1 };
+      return now;
+    };
+    answers({
+      native_health: ready,
+      native_tasks: shown,
+      native_project_pause: () => {
+        paused = true;
+        return { project: "pilot", paused_at: "2026-11-24T13:40:00.000Z", paused_by: "user", newly: true, quiet: true, sessions: [{ task: 1, number: 1, outcome: "stopped", resumes: true, text: "stopped (it was working); it is continued when the project is resumed." }] };
+      },
+      native_project_resume: () => {
+        paused = false;
+        return { project: "pilot", resumed: true, why: null, continued: [1], kept: [] };
+      },
+    });
+    renderPlanner();
+    const control = await screen.findByTestId("project-pause");
+    fireEvent.click(within(control).getByRole("button", { name: "Pause" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/That interrupts turns and ends commands the sessions have running/)).toBeTruthy();
+    expect(asked("native_project_pause")).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(asked("native_project_pause")).toEqual([{ project: "pilot" }]));
+    expect(await screen.findByText("pilot is paused: every session of its tasks was seen stopped")).toBeTruthy();
+    expect(screen.getByText("Task 1: stopped (it was working); it is continued when the project is resumed.")).toBeTruthy();
+    expect(await within(control).findByText(/Paused since 2026-11-24T13:40:00.000Z by you: .* 1 interrupted session is continued when it is resumed\.$/)).toBeTruthy();
+    fireEvent.click(within(control).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(asked("native_project_resume")).toEqual([{ project: "pilot" }]));
+    expect(await screen.findByText("pilot is resumed")).toBeTruthy();
+    expect(screen.getByText("Continued with a message of bot-hq's own: task 1.")).toBeTruthy();
+    await waitFor(() => expect(within(control).queryByText(/Paused since/)).toBeNull());
+  });
+});

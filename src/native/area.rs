@@ -65,7 +65,7 @@ use crate::native::report::{self, Report as RunReport};
 use crate::native::archive::{self, ShelvedView};
 use crate::native::deferred::{self, Cancelled};
 use crate::native::runner::{Actor, Places, Report, Runner, SentAgain, State, Waits, WhenBusy};
-use crate::native::board::{self, Board, NativeProjectView, TaskDetail};
+use crate::native::board::{self, Board, KeptView, NativeProjectView, ProjectPauseView, PausedSessionView, ProjectResumeView, TaskDetail};
 use crate::native::tasks::{AtLaunch, Created, FileRead, Files, Logged, Marked, Revised, Revision, Synced, Tasks};
 use crate::native::transcript;
 use crate::native::view::{self, Opened, Views};
@@ -591,6 +591,79 @@ impl Native {
         self.nudge_project(project).await;
         self.changed(Some(project));
         Ok(Ok(()))
+    }
+
+    /// Pause a project: nothing in it is started, woken or handed a message
+    /// from now on, and every session of its tasks that is alive is told to
+    /// stop ([`Runner::pause`]). The user's, and the Driver's for its own
+    /// project. It interrupts turns and ends commands the sessions have
+    /// running. The answer says, for each task with a run that goes on,
+    /// what became of its session; `quiet` only when every one of them was
+    /// seen with no process.
+    pub async fn pause_project(&self, project: &str, by: Actor) -> anyhow::Result<ProjectPauseView> {
+        self.pause_one(project, by, false).await
+    }
+
+    async fn pause_one(&self, project: &str, by: Actor, all: bool) -> anyhow::Result<ProjectPauseView> {
+        let paused = self.runner.pause(project, by, all).await;
+        // Said whatever it came to: the pause is written before anything is stopped.
+        self.changed(Some(project));
+        let paused = paused?;
+        Ok(ProjectPauseView {
+            project: paused.project.clone(),
+            quiet: paused.quiet(),
+            paused_at: paused.since,
+            paused_by: paused.by,
+            newly: paused.newly,
+            sessions: paused.sessions.into_iter().map(|one| PausedSessionView { task: one.task, number: one.number, outcome: one.outcome.to_string(), resumes: one.resumes, text: one.text }).collect(),
+        })
+    }
+
+    /// Take a project's pause off and continue what it interrupted
+    /// ([`Runner::resume`]): each session that was at work is woken with a
+    /// message of bot-hq's own once it is seen stopped, unless somebody's
+    /// own message for it does that; a session that was idle stays asleep.
+    pub async fn resume_project(&self, project: &str, by: Actor) -> anyhow::Result<ProjectResumeView> {
+        self.resume_one(project, by, false).await
+    }
+
+    async fn resume_one(&self, project: &str, by: Actor, all: bool) -> anyhow::Result<ProjectResumeView> {
+        let resumed = self.runner.resume(project, by, all).await;
+        self.changed(Some(project));
+        let resumed = resumed?;
+        Ok(ProjectResumeView {
+            project: resumed.project,
+            resumed: resumed.resumed,
+            why: resumed.why.map(str::to_string),
+            continued: resumed.continued.into_iter().map(|one| one.number).collect(),
+            kept: resumed.kept.into_iter().map(|one| KeptView { number: one.number, why: one.why }).collect(),
+        })
+    }
+
+    /// Pause every enabled project that is not paused already, one after
+    /// another, remembered as paused together. A project that was paused
+    /// by itself before is left as it is, and is not in the answer. The
+    /// user's alone.
+    pub async fn pause_all(&self) -> anyhow::Result<Vec<ProjectPauseView>> {
+        let mut all = Vec::new();
+        for project in self.projects().await? {
+            if project.paused_at.is_none() {
+                all.push(self.pause_one(&project.project, Actor::User, true).await?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Resume every project that "pause all" paused; a project that was
+    /// paused by itself stays paused. The user's alone.
+    pub async fn resume_all(&self) -> anyhow::Result<Vec<ProjectResumeView>> {
+        let mut all = Vec::new();
+        for project in self.projects().await? {
+            if project.paused_by.as_deref().is_some_and(|who| who.ends_with(":all")) {
+                all.push(self.resume_one(&project.project, Actor::User, true).await?);
+            }
+        }
+        Ok(all)
     }
 
     /// Look at the project's task files: see [`Tasks::sync`].
