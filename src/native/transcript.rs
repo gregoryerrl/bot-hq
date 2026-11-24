@@ -124,6 +124,15 @@ pub struct Question {
 pub struct Facts {
     receipts: Vec<Receipt>,
     turn_ends: Vec<DateTime<Utc>>,
+    /// Beside each of `turn_ends`: the prompt its turn answered, as the rows
+    /// before it named it.
+    turn_end_prompts: Vec<Option<String>>,
+    /// The prompt the rows read last belong to: the `promptId` of the last
+    /// row of the user's side, and none when that row named none.
+    prompt: Option<String>,
+    /// When a hook's reason entered the session: a turn that was at its end
+    /// and went on. Every such row, whoever's hook it was.
+    went_on: Vec<DateTime<Utc>>,
     last_said: Option<String>,
     asked: Vec<Question>,
     /// Rows in the shape of a hook's reason, and of a prompt, whatever they
@@ -151,6 +160,10 @@ struct Head<'a> {
     meta: Option<bool>,
     #[serde(borrow)]
     timestamp: Option<Cow<'a, str>>,
+    /// The prompt a row belongs to: on a turn's own rows (seen on its user
+    /// rows, 2.1.331), and the same id the turn's `Stop` hook is given.
+    #[serde(rename = "promptId", borrow)]
+    prompt_id: Option<Cow<'a, str>>,
 }
 
 /// What a row of the conversation is asked after that.
@@ -267,10 +280,22 @@ impl Facts {
             return true;
         }
         let at = head.timestamp.as_deref().and_then(time);
+        if kind == "user" {
+            // Every row of the user's side names its turn's prompt (2.1.331: prompts, tool
+            // results, a hook's reason). One that names none leaves the turn's prompt not known,
+            // which is not the prompt of the turn before it.
+            let named = head.prompt_id.as_deref().filter(|prompt| crate::native::hook::is_prompt_id(prompt));
+            if self.prompt.as_deref() != named {
+                self.prompt = named.map(str::to_string);
+            }
+        }
         match (kind, head.subtype.as_deref()) {
             ("user", _) => self.took_user(line, at, head.meta == Some(true)),
             ("assistant", _) => self.took_assistant(line, at),
             ("system", Some("turn_duration")) => {
+                if at.is_some() {
+                    self.turn_end_prompts.push(self.prompt.clone());
+                }
                 self.turn_ends.extend(at);
                 // Whatever was asked in that turn is not being waited on now.
                 self.asked.clear();
@@ -312,6 +337,7 @@ impl Facts {
             // A hook's reason, in the row Claude Code writes for one.
             (Some(reasons), true) => {
                 self.hook_feedbacks += 1;
+                self.went_on.push(at);
                 self.receipts.extend(marks(reasons).map(|tag| Receipt { tag: tag.to_string(), how: How::HookFeedback, at }));
             }
             // A prompt.
@@ -376,6 +402,21 @@ impl Facts {
     pub fn turn_end_after(&self, at: &str) -> Option<DateTime<Utc>> {
         let at = time(at)?;
         self.turn_ends.iter().copied().filter(|ended| *ended >= at).min()
+    }
+
+    /// Every turn that ended (a `turn_duration` row), oldest first: when,
+    /// and the prompt it answered where the rows before it named one. A
+    /// turn that was handed a message at its end and went on has one such
+    /// row, at its real end; a turn an API error ended has none.
+    pub fn turn_ends(&self) -> impl Iterator<Item = (DateTime<Utc>, Option<&str>)> + '_ {
+        self.turn_ends.iter().copied().zip(self.turn_end_prompts.iter().map(Option::as_deref))
+    }
+
+    /// When a turn that was at its end went on, because a `Stop` hook (ours
+    /// with a message, or one of the user's own) gave a reason: the times
+    /// of the rows Claude Code wrote for those reasons, oldest first.
+    pub fn went_on(&self) -> &[DateTime<Utc>] {
+        &self.went_on
     }
 
     /// What the session last said, cut to a readable length.
@@ -1054,6 +1095,66 @@ mod tests {
         assert_eq!(facts.turn_end_after("2026-11-10T07:04:08.106Z"), time("2026-11-10T07:05:18.705Z"));
         assert_eq!(facts.turn_end_after("2026-11-10T07:05:18.706Z"), None, "another session's turn end was counted");
         assert_eq!(facts.turn_end_after("not a time"), None);
+    }
+
+    /// A row of the user's side as 2.1.331 writes it under prompt `prompt`.
+    fn under(row: String, prompt: Option<&str>) -> String {
+        let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        match prompt {
+            Some(prompt) => row["promptId"] = json!(prompt),
+            None => {
+                row.as_object_mut().unwrap().remove("promptId");
+            }
+        }
+        row.to_string()
+    }
+
+    #[test]
+    fn each_turn_end_has_the_prompt_its_turn_answered_and_a_turn_that_went_on_is_one_end() {
+        const FIRST: &str = "f424e5bf-0000-4000-8000-000000000001";
+        const SECOND: &str = "fe5787e4-0000-4000-8000-000000000002";
+        let reason = block_reason(&follow_up(TAG));
+        let lines = vec![
+            under(prompt_row(SESSION, "2026-11-24T13:40:00.000Z", "Fix the report."), Some(FIRST)),
+            under(result_row(SESSION, "2026-11-24T13:45:00.000Z", "toolu_1", "ok"), Some(FIRST)),
+            said_row(SESSION, "2026-11-24T13:46:30.000Z", "Done."),
+            summary_row(SESSION, "2026-11-24T13:46:31.000Z", ""),
+            turn_end_row(SESSION, "2026-11-24T13:46:31.005Z"),
+            // The next prompt: at its end a hook hands a message over, the turn goes on, and it
+            // ends once (a task's record of 2026-11-24: two hook summaries, one turn's end).
+            under(prompt_row(SESSION, "2026-11-24T14:30:00.000Z", "Revise it."), Some(SECOND)),
+            said_row(SESSION, "2026-11-24T14:34:40.000Z", "Revised."),
+            under(feedback_row(SESSION, "2026-11-24T14:34:42.000Z", &reason), Some(SECOND)),
+            summary_row(SESSION, "2026-11-24T14:34:42.000Z", &reason),
+            said_row(SESSION, "2026-11-24T14:35:10.000Z", "Taken in."),
+            summary_row(SESSION, "2026-11-24T14:35:11.000Z", ""),
+            turn_end_row(SESSION, "2026-11-24T14:35:17.000Z"),
+            // A row of the user's side that names no prompt: the turn's prompt is not known, and
+            // is not taken to be the one before.
+            under(prompt_row(SESSION, "2026-11-24T15:00:00.000Z", "Once more."), None),
+            turn_end_row(SESSION, "2026-11-24T15:02:47.000Z"),
+            // What is no id is none; another session's rows and a helper's say nothing.
+            under(prompt_row(SESSION, "2026-11-24T15:10:00.000Z", "And again."), Some("not an id")),
+            under(prompt_row(OTHER, "2026-11-24T15:10:01.000Z", "Elsewhere."), Some(FIRST)),
+            with(base(SESSION, "2026-11-24T15:10:02.000Z"), json!({"type": "user", "isSidechain": true, "promptId": FIRST, "message": {"role": "user", "content": "to a helper"}})),
+            turn_end_row(SESSION, "2026-11-24T15:11:00.000Z"),
+            // A turn's end with no time cannot be placed, and is no turn end here.
+            with(json!({"sessionId": SESSION}), json!({"type": "system", "subtype": "turn_duration"})),
+        ];
+        let facts = read(&lines);
+        let at = |text: &str| time(text).unwrap();
+        assert_eq!(
+            facts.turn_ends().collect::<Vec<_>>(),
+            [
+                (at("2026-11-24T13:46:31.005Z"), Some(FIRST)),
+                (at("2026-11-24T14:35:17.000Z"), Some(SECOND)),
+                (at("2026-11-24T15:02:47.000Z"), None),
+                (at("2026-11-24T15:11:00.000Z"), None),
+            ]
+        );
+        // The turn that went on, and when: the row of the hook's reason.
+        assert_eq!(facts.went_on(), [at("2026-11-24T14:34:42.000Z")]);
+        assert_eq!(Facts::default().turn_ends().count(), 0);
     }
 
     #[test]
