@@ -203,7 +203,9 @@ pub struct MessageView {
     pub id: i64,
     pub tag: String,
     pub text: String,
-    /// `user` or `driver`.
+    /// `user`, `driver`, or `bot-hq` for a message of bot-hq's own (queued
+    /// by nobody's hand: a project resumed after a pause, a turn an API
+    /// error ended).
     pub from: String,
     /// `queued`, `claimed`, `accepted`, `uncertain` or `cancelled`.
     pub state: String,
@@ -501,7 +503,7 @@ pub async fn detail(db: &NativeDb, task: i64) -> Result<Option<TaskDetail>> {
     for row in sqlx::query(&format!("{RUNS} WHERE r.task_id = ? ORDER BY r.id DESC")).bind(task).fetch_all(&mut *read).await? {
         let run = run_of(&row)?;
         let messages = sqlx::query(
-            "SELECT id, tag, text, from_actor, state, claim_route, offers, created_at, claimed_at, accepted_at, in_place_of
+            "SELECT id, tag, text, CASE WHEN by_bot_hq IS NOT NULL THEN 'bot-hq' ELSE from_actor END AS from_actor, state, claim_route, offers, created_at, claimed_at, accepted_at, in_place_of
                FROM follow_ups WHERE run_id = ? ORDER BY COALESCE(in_place_of, id), id",
         )
         .bind(run.id)

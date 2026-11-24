@@ -64,6 +64,11 @@ const QUESTION_BYTES: usize = 48 * 1024;
 pub enum Sender {
     Driver,
     User,
+    /// bot-hq itself: a message nobody typed, queued for a reason of
+    /// bot-hq's own (a project resumed after a pause, a turn an API error
+    /// ended). Never worded, to the task or to anybody, as the user's.
+    #[serde(rename = "bot-hq")]
+    BotHq,
 }
 
 /// What the session last said, as its `Stop` hook was given it.
@@ -190,6 +195,7 @@ pub fn block_reason(follow_up: &FollowUp) -> String {
     let from = match follow_up.from {
         Sender::Driver => "the Driver",
         Sender::User => "the user, through bot-hq",
+        Sender::BotHq => "bot-hq itself, not the user",
     };
     format!("{MARK_OPENS}{} from {from}] {}", follow_up.tag, follow_up.text)
 }
@@ -459,6 +465,11 @@ mod tests {
         // On the wire the sender is one lower-case word, as the database stores it.
         assert_eq!(serde_json::to_string(&Sender::Driver).unwrap(), r#""driver""#);
         assert_eq!(serde_json::to_string(&Sender::User).unwrap(), r#""user""#);
+        // A message of bot-hq's own says so, and never that the user sent it.
+        let own = FollowUp { tag: "fu-2".into(), from: Sender::BotHq, text: "Continue where you stopped.".into() };
+        assert_eq!(block_reason(&own), "[follow-up fu-2 from bot-hq itself, not the user] Continue where you stopped.");
+        assert_eq!(serde_json::to_string(&Sender::BotHq).unwrap(), r#""bot-hq""#);
+        assert_eq!(serde_json::from_str::<Sender>(r#""bot-hq""#).unwrap(), Sender::BotHq);
     }
 
     #[test]

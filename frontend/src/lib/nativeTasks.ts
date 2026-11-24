@@ -833,7 +833,7 @@ export function messageWords(message: Pick<MessageView, "state" | "route">, runO
 
 /** Who a message is from. */
 export function fromWord(from: string): string {
-  return from === "user" ? "You" : from === "driver" ? "The Driver" : from;
+  return from === "user" ? "You" : from === "driver" ? "The Driver" : from === "bot-hq" ? "bot-hq itself" : from;
 }
 
 /**

@@ -799,6 +799,8 @@ fn messages_shown(messages: &[MessageView], hidden: bool) -> Map<String, Value> 
             let from = match message.from.as_str() {
                 "user" => "user",
                 "driver" => "driver",
+                // A message of bot-hq's own: nobody typed it.
+                "bot-hq" => "bot-hq",
                 _ => "not known",
             };
             one.insert("from".into(), json!(from));
@@ -2337,6 +2339,14 @@ mod tests {
         assert!(f.accept(&claimed.follow_up.tag).await.unwrap());
         let one = shown(claimed.follow_up.tag.clone()).await;
         assert_eq!((one["state"].as_str(), one["seen_to_arrive_at"].is_string(), one.get("may_have_arrived")), (Some("arrived"), true, None), "{one}");
+
+        // A message of bot-hq's own is shown as bot-hq's, whoever it is journaled under.
+        let mut change = db.begin_writing().await.unwrap();
+        let own = FollowUps::enqueue_own_within(&mut change, 1, &crate::native::followups::Own::ContinueAfterApiError { error: "server_error".into() }, "driver").await.unwrap();
+        change.commit().await.unwrap();
+        let one = shown(own).await;
+        assert_eq!((one["state"].as_str(), one["from"].as_str()), (Some("waits"), Some("bot-hq")), "{one}");
+        assert!(one["text"].as_str().is_some_and(|text| text.starts_with("Your last turn was ended by an API error (server_error)")), "{one}");
     }
 
     /// A task whose file is not for an agent's eyes: what its messages say

@@ -2603,11 +2603,8 @@ impl Runner {
             return Ok(Report::nothing("nothing_waiting", "no message could be taken"));
         };
         let tag = claimed.follow_up.tag.clone();
-        let by = match claimed.follow_up.from {
-            Sender::User => "user",
-            Sender::Driver => "driver",
-        };
-        let op = self.begin(task_id, Some(run.id), "resume", by, json!({"tag": tag, "offer": claimed.offer})).await?;
+        // Under whom the message is on record: for one of bot-hq's own, who asked for what led to it.
+        let op = self.begin(task_id, Some(run.id), "resume", &claimed.by, json!({"tag": tag, "offer": claimed.offer})).await?;
         // Every session the list named before the wake, whether or not its
         // entry could be read: a copy is one that was not there. (An entry
         // that names no session cannot be beside this: no session is woken

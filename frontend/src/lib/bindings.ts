@@ -3364,7 +3364,9 @@ export type MessageView = {
  */
 id: number; tag: string; text: string; 
 /**
- * `user` or `driver`.
+ * `user`, `driver`, or `bot-hq` for a message of bot-hq's own (queued
+ * by nobody's hand: a project resumed after a pause, a turn an API
+ * error ended).
  */
 from: string; 
 /**

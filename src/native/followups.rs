@@ -122,6 +122,45 @@ impl Route {
 pub struct Claimed {
     pub follow_up: FollowUp,
     pub offer: i64,
+    /// Under whom what is done for this message is journaled: `user` or
+    /// `driver`, the two an operation knows. For a message of bot-hq's own
+    /// it is who asked for what led to it.
+    pub by: String,
+}
+
+/// A message of bot-hq's own: why it is queued, and its fixed words. Nothing
+/// a session or a user wrote is in one, but Claude Code's own word for an
+/// error, which is one plain word ([`crate::native::transcript`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    /// The project was paused while the session was at work (`waited`: it
+    /// was waiting for an answer), and has been resumed.
+    ResumeAfterPause { waited: bool },
+    /// The session's last turn was ended by an API error of a passing kind.
+    ContinueAfterApiError { error: String },
+}
+
+impl Own {
+    /// The word stored with the message (`follow_ups.by_bot_hq`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ResumeAfterPause { .. } => "resume_after_pause",
+            Self::ContinueAfterApiError { .. } => "continue_after_api_error",
+        }
+    }
+
+    /// What the session reads.
+    pub fn text(&self) -> String {
+        const GO_ON: &str = "continue where you stopped; check what is already done before repeating anything.";
+        match self {
+            Self::ResumeAfterPause { waited: false } => format!("The user paused this project while you were working, and has resumed it. Your turn was interrupted: {GO_ON}"),
+            Self::ResumeAfterPause { waited: true } => format!(
+                "The user paused this project while you were waiting for an answer, and has resumed it. Your question was not answered, and this message is not an answer to it: \
+                 ask it again if you still need the answer. Otherwise {GO_ON}"
+            ),
+            Self::ContinueAfterApiError { error } => format!("Your last turn was ended by an API error ({error}), not by you. If you were not finished, {GO_ON}"),
+        }
+    }
 }
 
 /// A follow-up as stored, for the planner.
@@ -138,18 +177,25 @@ pub struct Stored {
     pub claimed_at: Option<String>,
 }
 
-fn sender_word(from: Sender) -> &'static str {
+/// The stored word for who queued a message: one of the schema's two. A
+/// message of bot-hq's own is not queued this way ([`FollowUps::enqueue_own_within`]).
+fn sender_word(from: Sender) -> Result<&'static str> {
     match from {
-        Sender::Driver => "driver",
-        Sender::User => "user",
+        Sender::Driver => Ok("driver"),
+        Sender::User => Ok("user"),
+        Sender::BotHq => bail!("a message of bot-hq's own is queued with its reason, not as somebody's"),
     }
 }
 
-fn sender_of(word: &str) -> Result<Sender> {
-    match word {
-        "driver" => Ok(Sender::Driver),
-        "user" => Ok(Sender::User),
-        other => bail!("a follow-up from {other:?}"),
+/// Who a stored message is from, as its session and its readers are told:
+/// bot-hq itself when it is marked as bot-hq's own, whoever it is stored
+/// under otherwise.
+fn sender_of(word: &str, by_bot_hq: Option<&str>) -> Result<Sender> {
+    match (word, by_bot_hq) {
+        ("driver" | "user", Some(_)) => Ok(Sender::BotHq),
+        ("driver", None) => Ok(Sender::Driver),
+        ("user", None) => Ok(Sender::User),
+        (other, _) => bail!("a follow-up from {other:?}"),
     }
 }
 
@@ -341,6 +387,28 @@ impl FollowUps {
         self.turn_ends.subscribe()
     }
 
+    /// Queue a message of bot-hq's own for a run, as a part of the caller's
+    /// change: whatever is the reason for it (a pause taken off, a failed
+    /// turn written down) is saved with it or not at all. `asked_by` is who
+    /// what is done for it is journaled under (`user` or `driver`). Returns
+    /// its tag; the caller says [`Self::tell_queued`] once its change is
+    /// saved.
+    pub async fn enqueue_own_within(within: &mut sqlx::SqliteConnection, run_id: i64, own: &Own, asked_by: &str) -> Result<String> {
+        ensure!(matches!(asked_by, "user" | "driver"), "a message of bot-hq's own is journaled under the user or the Driver, not under {asked_by:?}");
+        let tag = new_tag();
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, by_bot_hq, state, created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?)")
+            .bind(run_id)
+            .bind(&tag)
+            .bind(own.text())
+            .bind(asked_by)
+            .bind(own.kind())
+            .bind(now())
+            .execute(&mut *within)
+            .await
+            .with_context(|| format!("queueing a message of bot-hq's own for run {run_id}"))?;
+        Ok(tag)
+    }
+
     /// Queue a message for a run. Returns its tag.
     pub async fn enqueue(&self, run_id: i64, text: &str, from: Sender) -> Result<String> {
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
@@ -354,7 +422,7 @@ impl FollowUps {
             .bind(run_id)
             .bind(&tag)
             .bind(text)
-            .bind(sender_word(from))
+            .bind(sender_word(from)?)
             .bind(now())
             .execute(self.db.pool())
             .await
@@ -417,7 +485,7 @@ impl FollowUps {
                              AND (?1 != 'turn_end' OR {NOTHING_UNSETTLED})
                            ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
-          RETURNING tag, text, from_actor, offers"
+          RETURNING tag, text, from_actor, by_bot_hq, offers"
         );
         let row = sqlx::query(&taking)
         .bind(route.as_str())
@@ -429,9 +497,10 @@ impl FollowUps {
         let Some(row) = row else {
             return Ok(None);
         };
-        let from = sender_of(row.try_get::<String, _>("from_actor")?.as_str())?;
+        let by: String = row.try_get("from_actor")?;
+        let from = sender_of(&by, row.try_get::<Option<String>, _>("by_bot_hq")?.as_deref())?;
         let follow_up = FollowUp { tag: row.try_get("tag")?, from, text: row.try_get("text")? };
-        Ok(Some(Claimed { follow_up, offer: row.try_get("offers")? }))
+        Ok(Some(Claimed { follow_up, offer: row.try_get("offers")?, by }))
     }
 
     /// The route that claimed offer `offer` of `tag` proved it did not leave:
@@ -549,7 +618,7 @@ impl FollowUps {
             "UPDATE follow_ups SET state = 'cancelled'
               WHERE tag = ? AND state = 'uncertain'
                 AND EXISTS (SELECT 1 FROM runs WHERE runs.id = follow_ups.run_id AND runs.ended_at IS NULL)
-          RETURNING id, run_id, text, from_actor, in_place_of",
+          RETURNING id, run_id, text, from_actor, by_bot_hq, in_place_of",
         )
         .bind(tag)
         .fetch_optional(&mut *within)
@@ -568,11 +637,13 @@ impl FollowUps {
             Some(first) => first,
             None => row.try_get("id")?,
         };
-        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, in_place_of, created_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+        // Sent again as whose it was: a message of bot-hq's own stays bot-hq's own.
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, by_bot_hq, state, in_place_of, created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)")
             .bind(run_id)
             .bind(new_tag)
             .bind(row.try_get::<String, _>("text")?)
             .bind(row.try_get::<String, _>("from_actor")?)
+            .bind(row.try_get::<Option<String>, _>("by_bot_hq")?)
             .bind(place)
             .bind(now())
             .execute(&mut *within)
@@ -583,7 +654,7 @@ impl FollowUps {
 
     async fn stored(&self, filter: &str, id: Option<i64>) -> Result<Vec<Stored>> {
         let sql = format!(
-            "SELECT tag, run_id, text, from_actor, state, claim_route, offers, claimed_at FROM follow_ups {filter} ORDER BY COALESCE(in_place_of, id), id"
+            "SELECT tag, run_id, text, from_actor, by_bot_hq, state, claim_route, offers, claimed_at FROM follow_ups {filter} ORDER BY COALESCE(in_place_of, id), id"
         );
         let mut query = sqlx::query(&sql);
         if let Some(id) = id {
@@ -595,7 +666,7 @@ impl FollowUps {
                 tag: row.try_get("tag")?,
                 run_id: row.try_get("run_id")?,
                 text: row.try_get("text")?,
-                from: sender_of(row.try_get::<String, _>("from_actor")?.as_str())?,
+                from: sender_of(row.try_get::<String, _>("from_actor")?.as_str(), row.try_get::<Option<String>, _>("by_bot_hq")?.as_deref())?,
                 state: row.try_get("state")?,
                 route: row.try_get("claim_route")?,
                 offers: row.try_get("offers")?,
@@ -1312,6 +1383,44 @@ mod tests {
         // Not the run's own session: nothing counted, nothing kept.
         assert_eq!(f.at_turn_end(&TurnEnd { prompt: Some(A.into()), ..question(run, "another-session") }).await.unwrap(), AtTurnEnd::NotTheRuns);
         assert_eq!(receipts().await.len(), 8);
+    }
+
+    /// A message of bot-hq's own is queued with its reason, as a part of the
+    /// change that is the reason for it. Its session is told that bot-hq
+    /// sent it, not the user; what is done for it is journaled under who
+    /// asked for what led to it; sent again, it is still bot-hq's own. And
+    /// nobody queues one as anybody's by the ordinary way.
+    #[tokio::test]
+    async fn a_message_of_bot_hqs_own_is_told_as_bot_hqs_and_journaled_under_who_asked() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let mut change = db.begin_writing().await.unwrap();
+        let tag = FollowUps::enqueue_own_within(&mut change, run, &Own::ContinueAfterApiError { error: "server_error".into() }, "driver").await.unwrap();
+        change.commit().await.unwrap();
+        let stored: (String, String, Option<String>, String) = sqlx::query_as("SELECT from_actor, state, by_bot_hq, text FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
+        assert_eq!((stored.0.as_str(), stored.1.as_str(), stored.2.as_deref()), ("driver", "queued", Some("continue_after_api_error")));
+        assert_eq!(stored.3, "Your last turn was ended by an API error (server_error), not by you. If you were not finished, continue where you stopped; check what is already done before repeating anything.");
+
+        let claimed = f.claim(run, Route::Resume).await.unwrap().expect("the message");
+        assert_eq!((claimed.follow_up.from, claimed.by.as_str(), claimed.follow_up.tag.as_str()), (Sender::BotHq, "driver", tag.as_str()));
+        assert!(crate::native::hook::block_reason(&claimed.follow_up).starts_with(&format!("[follow-up {tag} from bot-hq itself, not the user] Your last turn")));
+        assert_eq!(f.awaiting_receipt().await.unwrap()[0].from, Sender::BotHq);
+        // Not known to have arrived, and sent again: the new one is bot-hq's own too.
+        f.mark_uncertain(&tag, claimed.offer).await.unwrap();
+        let Again::Queued { tag: again, .. } = send_again_as(&f, &tag, None).await.unwrap() else { panic!("not queued again") };
+        let claimed = f.claim(run, Route::Resume).await.unwrap().expect("the message, again");
+        assert_eq!((claimed.follow_up.from, claimed.by.as_str(), claimed.follow_up.tag == again), (Sender::BotHq, "driver", true));
+
+        // The other reason, in its two wordings; and who it may be journaled under.
+        assert!(Own::ResumeAfterPause { waited: false }.text().starts_with("The user paused this project while you were working, and has resumed it."));
+        let waited = Own::ResumeAfterPause { waited: true }.text();
+        assert!(waited.contains("Your question was not answered, and this message is not an answer to it: ask it again") && !waited.contains("  "), "{waited}");
+        assert_eq!((Own::ResumeAfterPause { waited: true }.kind(), Own::ContinueAfterApiError { error: "x".into() }.kind()), ("resume_after_pause", "continue_after_api_error"));
+        let mut change = db.begin_writing().await.unwrap();
+        assert!(FollowUps::enqueue_own_within(&mut change, run, &Own::ResumeAfterPause { waited: false }, "bot-hq").await.is_err());
+        drop(change);
+        // By the ordinary way a message is somebody's.
+        assert!(f.enqueue(run, "Go on.", Sender::BotHq).await.is_err());
     }
 
     /// What the judging tests read: rows as Claude Code writes them.
