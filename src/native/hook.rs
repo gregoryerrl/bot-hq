@@ -124,6 +124,21 @@ pub struct TurnEnd {
     /// later (`session_crons`), read like [`Self::in_flight`].
     #[serde(default)]
     pub scheduled: Option<u32>,
+    /// The id of the prompt this turn answers (`prompt_id` of the hook's
+    /// input; the turn's own rows in the session's record carry it as
+    /// `promptId`: seen equal on 2.1.331). It names a prompt, not a turn
+    /// end: a turn that was handed a message at its end goes on under the
+    /// same id. Kept with a counted turn end as its receipt, by which the
+    /// record's own row of that turn is known to have been heard. `None`:
+    /// the hook was not told one, or what it was told is no id.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// Whether `text` could be a prompt id as Claude Code writes one: letters,
+/// digits and hyphens, of a length an id has. Anything else is not kept.
+pub fn is_prompt_id(text: &str) -> bool {
+    (8..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// A follow-up handed over at a turn's end.
@@ -223,6 +238,10 @@ struct StopInput {
     background_tasks: Option<serde_json::Value>,
     #[serde(default)]
     session_crons: Option<serde_json::Value>,
+    /// The id of the prompt the turn answers (seen on 2.1.328 and 2.1.331).
+    /// Taken as whatever JSON it is: only a text that could be an id is kept.
+    #[serde(default)]
+    prompt_id: Option<serde_json::Value>,
 }
 
 /// How many entries a list of the hook's input has. Not there, or no list:
@@ -280,6 +299,7 @@ fn turn_end(args: &[String], stdin: impl Read, mut stdout: impl Write, wait: Dur
         last_message: LastMessage::of(input.last_assistant_message),
         in_flight: how_many(input.background_tasks.as_ref()),
         scheduled: how_many(input.session_crons.as_ref()),
+        prompt: input.prompt_id.as_ref().and_then(|id| id.as_str()).filter(|id| is_prompt_id(id)).map(str::to_string),
     };
     // Counted as it is written: a text of many control characters takes six
     // bytes for each. Too long with the message, the question goes without it.
@@ -424,7 +444,7 @@ mod tests {
                 transcript_path: Some("/Users/someone/.claude/projects/-x/2db186c2-7d3d-43d9-9ecd-d75125f27323.jsonl".into()),
                 last_message: LastMessage::NotGiven,
                 in_flight: None,
-                scheduled: None,
+                scheduled: None, prompt: None
             }
         );
         assert_eq!(heard[1..], [r#"{"outcome":"printed"}"#]);
@@ -680,6 +700,26 @@ mod tests {
         // An older Claude Code names neither.
         let asked = asked_of(&input(false)).0;
         assert_eq!((asked.in_flight, asked.scheduled), (None, None));
+    }
+
+    /// The question names the prompt the turn answers, when Claude Code named
+    /// one that could be an id; anything else is left out, and the question
+    /// is asked all the same. A hook of an earlier build names none.
+    #[test]
+    fn the_question_names_the_turns_prompt_when_it_was_given_an_id() {
+        let with = |prompt: serde_json::Value| {
+            let mut given: serde_json::Value = serde_json::from_str(&input(false)).unwrap();
+            given["prompt_id"] = prompt;
+            asked_of(&given.to_string()).0.prompt
+        };
+        assert_eq!(with(serde_json::json!("ad91f5c1-9b4f-42c4-893a-f26fcef90ab2")).as_deref(), Some("ad91f5c1-9b4f-42c4-893a-f26fcef90ab2"));
+        for no_id in [serde_json::json!(""), serde_json::json!("short"), serde_json::json!("with a space in it"), serde_json::json!("x".repeat(65)), serde_json::json!(17), serde_json::json!(["ad91f5c1-9b4f-42c4-893a-f26fcef90ab2"]), serde_json::Value::Null] {
+            assert_eq!(with(no_id.clone()), None, "{no_id}");
+        }
+        assert_eq!(asked_of(&input(false)).0.prompt, None, "an input that names no prompt");
+        let earlier = format!(r#"{{"v":{PROTOCOL},"run":7,"session_id":"{SESSION}","stop_hook_active":false,"transcript_path":null}}"#);
+        assert_eq!(serde_json::from_str::<TurnEnd>(&earlier).unwrap().prompt, None);
+        assert!(is_prompt_id("1f2a11f3-577c-4c11-ae02-ff6921968287") && !is_prompt_id("1f2a11f3_577c") && !is_prompt_id("1234567"));
     }
 
     #[test]

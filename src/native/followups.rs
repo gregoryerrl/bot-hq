@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     fn question(run: i64, session: &str) -> TurnEnd {
-        TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()), last_message: Default::default(), in_flight: None, scheduled: None }
+        TurnEnd { v: PROTOCOL, run, session_id: session.into(), stop_hook_active: false, transcript_path: Some("/x/t.jsonl".into()), last_message: Default::default(), in_flight: None, scheduled: None, prompt: None }
     }
 
     /// A turn's end that hands no message over is counted on its run, at the

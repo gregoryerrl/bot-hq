@@ -1657,7 +1657,7 @@ mod tests {
 
     /// The hook's question at the end of a turn of run 1's own session.
     fn turn_end() -> TurnEnd {
-        TurnEnd { v: PROTOCOL, run: 1, session_id: SESSIONS[0].into(), stop_hook_active: false, transcript_path: None, last_message: Default::default(), in_flight: None, scheduled: None }
+        TurnEnd { v: PROTOCOL, run: 1, session_id: SESSIONS[0].into(), stop_hook_active: false, transcript_path: None, last_message: Default::default(), in_flight: None, scheduled: None, prompt: None }
     }
 
     const FIRST_PROMPT: &str = "Create the file one.txt.";

@@ -6635,7 +6635,7 @@ mod tests {
                 transcript_path: None,
                 last_message: Default::default(),
                 in_flight: None,
-                scheduled: None,
+                scheduled: None, prompt: None
             };
             let answered = w.queue.at_turn_end(&asked).await.unwrap();
             assert!(matches!(answered, crate::native::followups::AtTurnEnd::Nothing { open: false, .. }), "{stop:?}: a dropped task's session was handed its message: {answered:?}");
