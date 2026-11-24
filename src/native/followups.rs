@@ -141,11 +141,14 @@ pub enum Own {
 }
 
 impl Own {
+    /// The stored word of a continue after an API error.
+    pub const CONTINUE: &'static str = "continue_after_api_error";
+
     /// The word stored with the message (`follow_ups.by_bot_hq`).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::ResumeAfterPause { .. } => "resume_after_pause",
-            Self::ContinueAfterApiError { .. } => "continue_after_api_error",
+            Self::ContinueAfterApiError { .. } => Self::CONTINUE,
         }
     }
 
@@ -463,17 +466,46 @@ impl FollowUps {
         // own record. A text holding a mark could vouch for another message.
         ensure!(!text.contains(&format!("{MARK_OPENS}{TAG_OPENS}")), "a follow-up cannot hold the mark of a follow-up (\"{MARK_OPENS}{TAG_OPENS}…\")");
         let tag = new_tag();
+        let from = sender_word(from)?;
+        let mut change = self.db.begin_writing().await?;
+        // Somebody's own word for the session comes instead of bot-hq's "continue", not behind
+        // it: a continue that still waits is taken back in the change that queues this.
+        Self::withdraw_continues_within(&mut change, run_id).await?;
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
             .bind(run_id)
             .bind(&tag)
             .bind(text)
-            .bind(sender_word(from)?)
+            .bind(from)
             .bind(now())
-            .execute(self.db.pool())
+            .execute(&mut *change)
             .await
             .with_context(|| format!("queueing a follow-up for run {run_id}"))?;
+        change.commit().await?;
         self.tell_queued(run_id);
         Ok(tag)
+    }
+
+    /// Take back bot-hq's own continue for `run_id` where it still waits:
+    /// closed, never sent. One that has left (claimed, or not known to have
+    /// arrived) keeps its record as it is. Called when the continue is no
+    /// longer what the session is to be told: the session went on by itself
+    /// (its turn-end hook asks; its record no longer ends in the error), or
+    /// somebody sent it a message of their own. As a part of the caller's
+    /// change. Returns how many were taken back.
+    pub async fn withdraw_continues_within(within: &mut sqlx::SqliteConnection, run_id: i64) -> Result<u64> {
+        let taken = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE run_id = ?1 AND state = 'queued' AND by_bot_hq = ?2")
+            .bind(run_id)
+            .bind(Own::CONTINUE)
+            .execute(&mut *within)
+            .await
+            .context("taking back bot-hq's own continue")?;
+        Ok(taken.rows_affected())
+    }
+
+    /// [`Self::withdraw_continues_within`], as a change of its own.
+    pub async fn withdraw_continues(&self, run_id: i64) -> Result<u64> {
+        let mut alone = self.db.pool().acquire().await?;
+        Self::withdraw_continues_within(&mut alone, run_id).await
     }
 
     /// Say that the run's session is open in a task view, or no longer is.
@@ -528,6 +560,7 @@ impl FollowUps {
                             JOIN tasks t ON t.id = r.task_id
                            WHERE f.run_id = ?3 AND f.state = 'queued' AND {NOT_KEPT_BACK}
                              AND (?1 != 'turn_end' OR {NOTHING_UNSETTLED})
+                             AND {CONTINUE_STILL_MEANT}
                            ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
           RETURNING tag, text, from_actor, by_bot_hq, offers"
@@ -793,6 +826,12 @@ impl FollowUps {
             sqlx::query("UPDATE runs SET transcript_path = ? WHERE id = ?").bind(path).bind(asked.run).execute(self.db.pool()).await?;
         }
         let _ = self.turn_ends.send(TurnEnded { run_id: asked.run });
+        // A turn-end question comes only from a turn that ended as turns do: the session has
+        // gone on since any turn an API error ended, whether or not its record has been read
+        // since. A continue of bot-hq's own that still waits is for a failure that is behind it:
+        // taken back before anything is looked for, so that it is never this question's answer
+        // and nothing somebody sent stands behind it (EYES-2 becabf8d).
+        self.withdraw_continues(asked.run).await?;
         let found = match self.claim(asked.run, Route::TurnEnd).await? {
             Some(claimed) => AtTurnEnd::Claimed(claimed),
             None => {
@@ -953,6 +992,13 @@ impl FollowUps {
         Ok(judged)
     }
 }
+
+/// Part of a claim's own statement (aliases `f`, `r`, `?1` the route):
+/// bot-hq's continue after an API error is taken only for a wake, and only
+/// while the failure it was queued for is the one that stands on its run.
+/// Whatever takes a stale one back does so first; this is what holds when
+/// that has not happened yet.
+const CONTINUE_STILL_MEANT: &str = "(f.by_bot_hq IS NOT 'continue_after_api_error' OR (?1 = 'resume' AND r.failed_turn_at IS NOT NULL AND r.retry_at = r.failed_turn_at))";
 
 /// Claude Code's words for an API error that waiting can cure: bot-hq
 /// queues its own continue for these and for no other. `server_error` was
@@ -1453,15 +1499,15 @@ mod tests {
         let db = NativeDb::memory().await.unwrap();
         let (f, run) = world(&db).await;
         let mut change = db.begin_writing().await.unwrap();
-        let tag = FollowUps::enqueue_own_within(&mut change, run, &Own::ContinueAfterApiError { error: "server_error".into() }, "driver").await.unwrap();
+        let tag = FollowUps::enqueue_own_within(&mut change, run, &Own::ResumeAfterPause { waited: false }, "driver").await.unwrap();
         change.commit().await.unwrap();
         let stored: (String, String, Option<String>, String) = sqlx::query_as("SELECT from_actor, state, by_bot_hq, text FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
-        assert_eq!((stored.0.as_str(), stored.1.as_str(), stored.2.as_deref()), ("driver", "queued", Some("continue_after_api_error")));
-        assert_eq!(stored.3, "Your last turn was ended by an API error (server_error), not by you. If you were not finished, continue where you stopped; check what is already done before repeating anything.");
+        assert_eq!((stored.0.as_str(), stored.1.as_str(), stored.2.as_deref()), ("driver", "queued", Some("resume_after_pause")));
+        assert_eq!(stored.3, "The user paused this project while you were working, and has resumed it. Your turn was interrupted: continue where you stopped; check what is already done before repeating anything.");
 
         let claimed = f.claim(run, Route::Resume).await.unwrap().expect("the message");
         assert_eq!((claimed.follow_up.from, claimed.by.as_str(), claimed.follow_up.tag.as_str()), (Sender::BotHq, "driver", tag.as_str()));
-        assert!(crate::native::hook::block_reason(&claimed.follow_up).starts_with(&format!("[follow-up {tag} from bot-hq itself, not the user] Your last turn")));
+        assert!(crate::native::hook::block_reason(&claimed.follow_up).starts_with(&format!("[follow-up {tag} from bot-hq itself, not the user] The user paused this project")));
         assert_eq!(f.awaiting_receipt().await.unwrap()[0].from, Sender::BotHq);
         // Not known to have arrived, and sent again: the new one is bot-hq's own too.
         f.mark_uncertain(&tag, claimed.offer).await.unwrap();
@@ -1469,8 +1515,11 @@ mod tests {
         let claimed = f.claim(run, Route::Resume).await.unwrap().expect("the message, again");
         assert_eq!((claimed.follow_up.from, claimed.by.as_str(), claimed.follow_up.tag == again), (Sender::BotHq, "driver", true));
 
-        // The other reason, in its two wordings; and who it may be journaled under.
-        assert!(Own::ResumeAfterPause { waited: false }.text().starts_with("The user paused this project while you were working, and has resumed it."));
+        // The other wording of it, and the other reason; and who it may be journaled under.
+        assert_eq!(
+            Own::ContinueAfterApiError { error: "server_error".into() }.text(),
+            "Your last turn was ended by an API error (server_error), not by you. If you were not finished, continue where you stopped; check what is already done before repeating anything."
+        );
         let waited = Own::ResumeAfterPause { waited: true }.text();
         assert!(waited.contains("Your question was not answered, and this message is not an answer to it: ask it again") && !waited.contains("  "), "{waited}");
         assert_eq!((Own::ResumeAfterPause { waited: true }.kind(), Own::ContinueAfterApiError { error: "x".into() }.kind()), ("resume_after_pause", "continue_after_api_error"));
@@ -1567,6 +1616,72 @@ mod tests {
         let tag = f.continue_after_failure(run).await.unwrap().expect("with no project row and no start on record");
         let by: String = sqlx::query_scalar("SELECT from_actor FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
         assert_eq!(by, "user");
+    }
+
+    /// EYES-2 becabf8d. bot-hq's continue can wait an hour for its session
+    /// to be retired. A session that goes on by itself meanwhile ends its
+    /// turn as turns do, and its hook asks: the continue is taken back
+    /// before anything is looked for, whether or not the watcher has read
+    /// the record since (here it has not: the failure still stands on the
+    /// run), so the session is not told to continue once more. A message of
+    /// somebody's own takes the continue's place, and is not behind it. One
+    /// that has left keeps its record. And the claim itself takes a
+    /// continue only for a wake, for the failure that still stands.
+    #[tokio::test]
+    async fn a_continue_that_still_waits_is_taken_back_when_the_session_goes_on_or_is_sent_a_message() {
+        async fn failed(db: &NativeDb) -> (FollowUps, i64, String) {
+            let (f, run) = world(db).await;
+            sqlx::query("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+            let tag = f.continue_after_failure(run).await.unwrap().expect("the continue");
+            (f, run, tag)
+        }
+        // The session went on and ended a turn; its hook asks before the watcher has read anything.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = failed(&db).await;
+        assert!(matches!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { count: 1, .. }), "the stale continue was handed over at a turn's end");
+        assert_eq!(state(&f, &tag).await, "cancelled");
+        // Nothing is queued in its place for the same failure, which still stands on the run.
+        assert_eq!(f.continue_after_failure(run).await.unwrap(), None);
+        // Another session's question takes nothing back.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = failed(&db).await;
+        assert_eq!(f.at_turn_end(&question(run, "another-session")).await.unwrap(), AtTurnEnd::NotTheRuns);
+        assert_eq!(state(&f, &tag).await, "queued");
+
+        // Somebody's own message: the continue is taken back in the change that queues it, and the
+        // session's next turn end is handed that message, not the continue.
+        let mine = f.enqueue(run, "Stop what you were doing; fix the import first.", Sender::User).await.unwrap();
+        assert_eq!((state(&f, &tag).await.as_str(), state(&f, &mine).await.as_str()), ("cancelled", "queued"));
+        let AtTurnEnd::Claimed(claimed) = f.at_turn_end(&question(run, SESSION)).await.unwrap() else { panic!("the user's message was not handed over") };
+        assert_eq!((claimed.follow_up.tag, claimed.follow_up.from), (mine, Sender::User));
+
+        // A continue that has left keeps its record, whatever comes: claimed, and not known to have arrived.
+        for left in ["claimed", "uncertain"] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run, tag) = failed(&db).await;
+            sqlx::query("UPDATE follow_ups SET state = ?, claim_route = 'resume', claimed_at = 'then', offers = 1 WHERE tag = ?").bind(left).bind(&tag).execute(db.pool()).await.unwrap();
+            f.at_turn_end(&question(run, SESSION)).await.unwrap();
+            f.enqueue(run, "Go on.", Sender::Driver).await.unwrap();
+            assert_eq!(f.withdraw_continues(run).await.unwrap(), 0);
+            assert_eq!(state(&f, &tag).await, left);
+        }
+
+        // The claim's own statement, where nothing took the continue back first: never at a turn's
+        // end; with a wake only while the failure it was queued for stands.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = failed(&db).await;
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
+        for gone in ["UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL", "UPDATE runs SET failed_turn_at = '2026-11-24T13:10:00.000Z', failed_turn_error = 'server_error'"] {
+            sqlx::query(gone).execute(db.pool()).await.unwrap();
+            assert_eq!(f.claim(run, Route::Resume).await.unwrap(), None, "{gone}");
+        }
+        assert_eq!(state(&f, &tag).await, "queued");
+        sqlx::query("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z'").execute(db.pool()).await.unwrap();
+        // And a message of somebody's own that waits behind a continue the claim does not take is taken.
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, 'fu-00000000000b', 'Go on.', 'user', 'queued', 'then')").bind(run).execute(db.pool()).await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().map(|claimed| claimed.follow_up.tag), Some("fu-00000000000b".to_string()));
+        let woken_with = f.claim(run, Route::Resume).await.unwrap().expect("the continue, for the failure that stands");
+        assert_eq!((woken_with.follow_up.tag, woken_with.follow_up.from), (tag, Sender::BotHq));
     }
 
     /// What the judging tests read: rows as Claude Code writes them.

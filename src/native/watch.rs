@@ -1305,9 +1305,17 @@ impl Watcher {
             (None, None) => {}
             (Some((at, _)), Some(was)) if was == at => {}
             (None, Some(_)) => {
-                let written = sqlx::query("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL WHERE id = ? AND ended_at IS NULL").bind(run.id).execute(self.db.pool()).await?;
+                // The session went on: bot-hq's continue for that failure, where it still waits, is
+                // taken back in the change that takes the failure off the run.
+                let mut change = self.db.begin_writing().await?;
+                let written = sqlx::query("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL WHERE id = ? AND ended_at IS NULL").bind(run.id).execute(&mut *change).await?;
+                let taken_back = FollowUps::withdraw_continues_within(&mut change, run.id).await?;
+                change.commit().await?;
                 if written.rows_affected() == 1 {
                     self.say(changes, run.change(What::FailedTurn(false)));
+                }
+                if taken_back > 0 {
+                    tracing::info!(run = run.id, "bot-hq's own continue was taken back: the session went on by itself");
                 }
             }
             (Some((at, error)), _) => {
@@ -4117,6 +4125,22 @@ mod tests {
         let woken = w.list.woken();
         assert_eq!(woken.len(), 1);
         assert!(woken[0].1.starts_with(&format!("[follow-up {tag} from bot-hq itself, not the user] Your last turn was ended by an API error (server_error), not by you.")), "{}", woken[0].1);
+
+        // EYES-2 becabf8d: the session goes on by itself while the continue still waits (work of
+        // its own brought a turn). The look that reads that takes the failure off the run and the
+        // continue back, in one change; nothing is queued for it again.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("server_error"))]);
+        w.tick().await;
+        let tag = own(&w).await[0].0.clone();
+        w.writes(SESSIONS[0], &[said_row(SESSIONS[0], "2026-11-24T12:20:00.000Z", "The build finished; going on.")]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&of(1, What::FailedTurn(false))), "{changes:?}");
+        assert_eq!(own(&w).await, [(tag, "cancelled".to_string())]);
+        w.tick().await;
+        assert_eq!(own(&w).await.len(), 1);
+        assert!(w.list.woken().is_empty());
 
         // A task on hold when its turn failed: nothing is queued, at any look, until the hold is taken off.
         let w = World::new().await;

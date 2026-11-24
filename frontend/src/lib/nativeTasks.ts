@@ -811,7 +811,7 @@ export interface MessageWords extends Worded {
 }
 
 /** Where a message stands. `runOver`: the run it is for has ended. */
-export function messageWords(message: Pick<MessageView, "state" | "route">, runOver: boolean): MessageWords {
+export function messageWords(message: Pick<MessageView, "state" | "route"> & Partial<Pick<MessageView, "from">>, runOver: boolean): MessageWords {
   const none = { detail: null, sendAgain: false, drop: false, reuse: false };
   switch (message.state) {
     case "queued":
@@ -834,6 +834,9 @@ export function messageWords(message: Pick<MessageView, "state" | "route">, runO
         reuse: false,
       };
     case "cancelled":
+      // A message of bot-hq's own that never left: bot-hq takes its own back when it is no longer
+      // what the session is to be told (the session went on, or somebody sent it a message).
+      if (message.from === "bot-hq") return { ...none, label: "Taken back", tone: "neutral", detail: "it was never sent: the session went on by itself, somebody sent it a message of their own, or it was dropped" };
       return { ...none, label: "Dropped", tone: "neutral" };
     default:
       return { ...none, label: message.state, tone: "neutral" };

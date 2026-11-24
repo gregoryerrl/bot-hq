@@ -753,6 +753,9 @@ describe("a message, in its place in line", () => {
       drop: true,
       reuse: false,
     });
+    // A message of bot-hq's own that never left is said as taken back, not as dropped by somebody.
+    expect(messageWords(message({ state: "cancelled", from: "bot-hq" }), false)).toMatchObject({ label: "Taken back", tone: "neutral", sendAgain: false, drop: false });
+    expect(fromWord("bot-hq")).toBe("bot-hq itself");
     expect(messageWords(message({ state: "cancelled" }), false)).toMatchObject({
       label: "Dropped",
       tone: "neutral",
