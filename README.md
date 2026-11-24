@@ -178,8 +178,11 @@ differently from a session:
   Asking for a stop, a removal or a hold, Deliver now and opening a task's
   terminal stay yours: the Driver has no tool for them, and bot-hq refuses them
   from it. (bot-hq itself stops a session only by its own rules: to deliver a
-  waiting message to a session at rest, to make room for a waiting start, or to
-  stop an unexpected copy that one of its own wakes started.)
+  waiting message to a session at rest, to settle a session Claude Code retired
+  before it is woken, to stop the session of a task that was dropped, or to
+  stop an unexpected copy that one of its own wakes started. A project's limit
+  counts tasks in progress: a task marked done or dropped holds no place while
+  its session is idle or asleep, and nothing is stopped to make room.)
 - **What bot-hq checks, and what it does not.** In a Driver turn that took a voice
   hand-over that is not, word for word, what you said last, bot-hq refuses every
   change through its own tools and declines the approvals Codex asks for in that
@@ -188,10 +191,10 @@ differently from a session:
   follows your Codex settings, which bot-hq leaves as they are: whatever they allow
   without asking runs in any turn, outside those checks.
 
-Known limits, among others: a session whose row in Claude Code's list stays unclear
-(Claude Code 2.1.330 leaves a session whose idle worker it retired `blocked`, with
-no process id and no status) is shown as not known, and bot-hq does not recover it
-by itself; one order in which Codex reports a voice hand-over cannot be told apart,
+Known limits, among others: a session whose row in Claude Code's list is unclear in
+any shape but the one a retirement leaves is shown as not known, and bot-hq does not
+recover it by itself (the retired one, `blocked` with no process id and no status,
+is settled with Claude Code's own stop when something needs it); one order in which Codex reports a voice hand-over cannot be told apart,
 so the voice repeating a request Codex dropped can count as yours until Codex
 reports the repeat; speech the voice service reports as yours is taken as yours, an
 echo of the Driver's own audio included, and as of 2026-11-24 no physical-audio

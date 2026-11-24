@@ -151,6 +151,53 @@ pub fn read_stop(reply: &CliReply) -> Told {
     }
 }
 
+/// What `claude daemon status` says of Claude Code's background service,
+/// which owns every background session's worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// It runs.
+    Running,
+    /// It is not running, and its roster holds no worker. The service runs on
+    /// demand and, in its own help's words, "exits once no client is
+    /// connected and no background session is running" (2.1.331): so no
+    /// background session has a process, a `claude stop` reaches nobody, and
+    /// none is on its way. (Its `daemon stop --keep-workers` leaves workers
+    /// running without it: those are in the roster, and then this is not
+    /// said.)
+    DownWithNoWorkers,
+    /// Anything else: the command did not run, or said something that was
+    /// not recorded.
+    NotKnown,
+}
+
+/// Read a run of `claude daemon status`, as recorded on 2.1.331.
+///
+/// Running: it exits with 0 and prints, on stdout, lines that open `pid:`
+/// and, under `bg sessions:`, `bg workers:   3 running (control.sock), 3 in
+/// roster.json`. Not running: it exits with 1 and prints, on stderr, `not
+/// running` as its first line, and `bg workers:   0 in roster.json (control
+/// unreachable)`. Only those two shapes are read; a "not running" whose
+/// roster holds workers, or names no count, is not known.
+pub fn read_service(reply: &CliReply) -> Service {
+    let Ran::Finished { code: Some(code) } = reply.ran else {
+        return Service::NotKnown;
+    };
+    let said = |text: &str, opens: &str| text.lines().map(str::trim).find_map(|line| line.strip_prefix(opens).map(|rest| rest.trim().to_string()));
+    match code {
+        0 if said(&reply.stdout, "pid:").is_some_and(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0)) => Service::Running,
+        1 => {
+            let first = reply.stderr.lines().map(str::trim).find(|line| !line.is_empty());
+            let no_workers = said(&reply.stderr, "bg workers:").is_some_and(|workers| workers == "0 in roster.json" || workers.starts_with("0 in roster.json "));
+            if first == Some("not running") && no_workers && reply.stdout.trim().is_empty() {
+                Service::DownWithNoWorkers
+            } else {
+                Service::NotKnown
+            }
+        }
+        _ => Service::NotKnown,
+    }
+}
+
 /// Read the removal of the session `short_id`. A refusal, as recorded, opens
 /// with a line `kept <short id> — its worktree is still at …` (the session
 /// has unpushed commits, or uncommitted changes). Only that line, naming
@@ -356,6 +403,11 @@ pub fn argv_remove(short_id: &str, discard: Option<&str>) -> Result<Vec<OsString
 /// of the id, so whoever calls this makes sure no other session's name
 /// holds the short id; it wakes a session that has no process; and leaving
 /// it (Ctrl+Z) does not stop the session.
+/// `claude daemon status`: whether Claude Code's background service runs.
+pub fn argv_service() -> Vec<OsString> {
+    vec!["daemon".into(), "status".into()]
+}
+
 pub fn argv_attach(short_id: &str) -> Result<Vec<OsString>, String> {
     Ok(vec!["attach".into(), checked_short_id(short_id)?.into()])
 }
@@ -376,6 +428,12 @@ pub trait ClaudeCli: Send + Sync {
     fn agents(&self) -> BoxFuture<'_, CliReply>;
     fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply>;
     fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    /// Whether Claude Code's background service runs, as `claude daemon
+    /// status` says it ([`read_service`]). A connector that does not ask
+    /// says nothing, which is read as not known.
+    fn service(&self) -> BoxFuture<'_, CliReply> {
+        Box::pin(async { CliReply::not_started("this Claude connector does not ask after the background service") })
+    }
 }
 
 /// How long each command may run before it is killed.
@@ -512,6 +570,10 @@ impl ClaudeCli for RealClaude {
 
     fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
         Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop))
+    }
+
+    fn service(&self) -> BoxFuture<'_, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents))
     }
 
     fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
@@ -689,6 +751,46 @@ mod tests {
     /// unpushed commits, and with uncommitted changes.
     const KEPT_UNPUSHED: &str = "kept 2db186c2 — its worktree is still at “/private/tmp/pivot-probe/repo/.claude/worktrees/bg-one-notes”\n  4 unpushed commits on “worktree-bg-one-notes”: 1f39baa “Append driver follow-up line to notes.txt” and 3 more. They exist on no remote, so deleting the worktree would lose them.\n  push them and run 'claude rm 2db186c2' again, or discard the worktree and its commits: claude rm 2db186c2 --discard-unpushed 1f39baa78ad5c148c48a6ce2db3f0dc444f21b31@8ec36f9933e31900b5f93eface72af21\n";
     const KEPT_UNCOMMITTED: &str = "kept 56898fcb — its worktree is still at “/private/tmp/pivot-probe/repo/.claude/worktrees/kept-local”\n  The worktree has uncommitted changes. Deleting it would lose them.\n  commit or stash them and run 'claude rm 56898fcb' again, or delete the session from 'claude agents' (ctrl+x twice) to discard them\n";
+
+    /// `claude daemon status`, word for word as 2.1.331 printed it on
+    /// 2026-11-24: with the service running (stdout, status 0), and in a
+    /// config folder whose service had never run (stderr, status 1).
+    const SERVICE_RUNS: &str = "pid:     11979\nversion: 2.1.331\nuptime:  51129s\norigin:  transient — started on-demand by `claude` (pid 11973) in /x/checkouts/throwaway\n\
+config:  /Users/x/.claude/daemon.json\nlog:     /Users/x/.claude/daemon.log\n\nbg sessions:\n  sock dir:     /tmp/cc-daemon-501/7caec286\n  control.sock: reachable\n\
+  bg workers:   3 running (control.sock), 3 in roster.json\n  roster.json:  updated 304s ago\n  daemon.log:   49.7KB at /Users/x/.claude/daemon.log\n";
+    const SERVICE_DOWN: &str = "not running\n\nbg sessions:\n  sock dir:     /tmp/cc-daemon-501/04dc0471\n  control.sock: unreachable (connect ENOENT /tmp/cc-daemon-501/04dc0471/control.sock)\n\
+  bg workers:   0 in roster.json (control unreachable)\n  roster.json:  absent\n  daemon.log:   absent\n";
+
+    /// The service is said to be down with no worker only by the recorded
+    /// words, on the recorded stream, with the recorded status: a wake is
+    /// made on that word. Everything else is not known.
+    #[test]
+    fn the_service_is_down_with_no_workers_only_as_it_was_recorded() {
+        assert_eq!(read_service(&finished(0, SERVICE_RUNS, "")), Service::Running);
+        assert_eq!(read_service(&finished(1, "", SERVICE_DOWN)), Service::DownWithNoWorkers);
+        assert_eq!(read_service(&finished(1, "", "not running\n\nbg sessions:\n  bg workers:   0 in roster.json\n")), Service::DownWithNoWorkers);
+        for (reply, what) in [
+            (finished(1, "", &SERVICE_DOWN.replace("0 in roster.json", "2 in roster.json")), "workers left in the roster"),
+            (finished(1, "", &SERVICE_DOWN.replace("0 in roster.json", "10 in roster.json")), "ten workers, which opens with a nought nowhere"),
+            (finished(1, "", &SERVICE_DOWN.replace("bg workers:   0 in roster.json (control unreachable)\n", "")), "no count of workers"),
+            (finished(1, "", &SERVICE_DOWN.replace("not running", "not responding")), "other first words"),
+            (finished(1, "", &format!("warning: something\n{SERVICE_DOWN}")), "another first line"),
+            (finished(0, "", SERVICE_DOWN), "the words with another status"),
+            (finished(1, SERVICE_DOWN, ""), "the words on the other stream"),
+            (finished(1, "pid: 4", SERVICE_DOWN), "both at once"),
+            (finished(2, "", SERVICE_DOWN), "another status"),
+            (finished(0, &SERVICE_RUNS.replace("pid:     11979", "pid:     none"), ""), "no process id"),
+            (finished(0, "", ""), "nothing said"),
+            (finished(1, "", ""), "nothing said, with an error"),
+            (CliReply { ran: Ran::TimedOut, stdout: String::new(), stderr: SERVICE_DOWN.into() }, "killed at its time limit"),
+            (CliReply { ran: Ran::Finished { code: None }, stdout: String::new(), stderr: SERVICE_DOWN.into() }, "its end not seen"),
+            (CliReply::not_started("`claude` was not found"), "never run"),
+        ] {
+            assert_eq!(read_service(&reply), Service::NotKnown, "{what}");
+        }
+        assert!(SERVICE_DOWN.contains("bg workers:   0 in roster.json (control unreachable)\n") && SERVICE_RUNS.contains("3 in roster.json"), "the recorded words are not what the cases above change");
+        assert_eq!(argv_service(), ["daemon", "status"].map(OsString::from));
+    }
 
     #[test]
     fn a_stop_or_a_removal_is_done_refused_never_run_or_not_known() {

@@ -1527,7 +1527,7 @@ mod tests {
             // A runner that believes the list at once, with its files in a folder of the test's own.
             let native = projects.path().join("native");
             let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let watcher = Arc::new(Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace));
             let world = Self { db, list, follow_ups, runner, projects, watcher };
@@ -1827,7 +1827,14 @@ mod tests {
         json!({"id": &session[..8], "sessionId": session, "kind": "background", "cwd": CHECKOUT, "state": "blocked", "startedAt": 1})
     }
 
-    const RETIRED_WHY: &str = "row_unclear: Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`";
+    const RETIRED_WHY: &str = "session_retired: Claude Code's list shows this session's row as `blocked` with no process id and no status: the row its service leaves of a session it retired after about an hour at a prompt. \
+                               That row does not say the session has no process, so nothing is woken from it; `claude stop` settles it either way, and keeps the conversation and the worktree";
+
+    /// A row that says neither "alive" nor "stopped", and is not what a
+    /// retirement leaves: no process id, and a state nobody recorded.
+    fn unsaid(session: &str) -> Value {
+        json!({"id": &session[..8], "sessionId": session, "kind": "background", "cwd": CHECKOUT, "state": "suspended", "startedAt": 1})
+    }
 
     /// The reproducer of 2026-11-23: a session last seen idle whose worker
     /// Claude Code retired. What the list shows of it now is written down as
@@ -1867,13 +1874,13 @@ mod tests {
         let w = World::new().await;
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         w.tick().await;
-        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.list.shows(vec![unsaid(SESSIONS[0])]);
         assert_eq!(w.tick().await, [sight(1, "unknown")]);
 
         // The message is kept, and why it waits names what is missing.
         let (tag, report) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
         assert_eq!((report.state, report.code), (State::Nothing, "row_unclear"), "{report:?}");
-        assert!(report.text.contains("its state is `blocked`") && report.text.contains("cannot be told"), "{}", report.text);
+        assert!(report.text.contains("its state is `suspended`") && report.text.contains("cannot be told"), "{}", report.text);
         let because = w.of_run(1, "waits_because").await.unwrap();
         assert!(because.starts_with("row_unclear: Claude Code's list shows this session's row with no process id"), "{because}");
         // However often it is looked at, nothing is sent, claimed or written down as begun.
@@ -1916,7 +1923,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_not_known_that_is_seen_alive_again_has_its_message_wait_for_its_turn_end() {
         let w = World::new().await;
-        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.list.shows(vec![unsaid(SESSIONS[0])]);
         assert_eq!(w.tick().await, [sight(1, "unknown")]);
         assert_eq!(last_alive(&w, 1).await, (None, None));
         let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
@@ -2255,7 +2262,7 @@ mod tests {
         let checkout = w.projects.path().join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         sqlx::query("UPDATE projects_native SET checkout_path = ? WHERE project = 'pilot'").bind(checkout.to_string_lossy().as_ref()).execute(w.db.pool()).await.unwrap();
-        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.list.shows(vec![unsaid(SESSIONS[0])]);
         w.tick().await;
         let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
         let refused = open_terminal(&w).await.expect_err("a terminal was opened on a row that does not say");
@@ -2281,7 +2288,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_from_not_known_keeps_to_a_hold_and_to_an_open_view() {
         let w = World::new().await;
-        w.list.shows(vec![retired(SESSIONS[0])]);
+        w.list.shows(vec![unsaid(SESSIONS[0])]);
         w.tick().await;
         let (tag, _) = w.runner.follow_up(1, TEXT, crate::native::runner::Actor::User).await.unwrap();
         w.runner.hold(1, true, crate::native::runner::Actor::User).await.unwrap();

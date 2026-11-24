@@ -237,8 +237,13 @@ pub type Moment = Arc<dyn Fn(Ended) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type Counted = Arc<dyn Fn(i64) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// What keeps a run's waiting messages back, whichever way they would go
-/// (`r`: the run, `t`: its task).
-const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL";
+/// (`r`: the run, `t`: its task): a hold, an open view, a run that is over,
+/// and a task that was dropped. A dropped task is to do nothing more, and
+/// dropping it puts no hold on: so it is asked here, in the statement that
+/// takes the message, and a turn that ends while the session is being told
+/// to stop for the drop (or after a stop that could not be made) is handed
+/// nothing.
+const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL AND t.status <> 'dropped'";
 
 /// Nothing that was begun for the run's session is unsettled: asked at a
 /// turn's end besides (`r`: the run). A wake whose message is accepted has
@@ -386,8 +391,8 @@ impl FollowUps {
 
     /// Take the run's oldest waiting message for `route`. One statement: of
     /// two routes asking at once, one gets it, and nothing is taken while the
-    /// task is on hold or its session is open in a task view, nor for a run
-    /// that is over (a turn's end can come late, when its session has been
+    /// task is on hold, was dropped, or its session is open in a task view,
+    /// nor for a run that is over (a turn's end can come late, when its session has been
     /// removed: what it were given would leave for nobody). Nor is
     /// anything taken at a turn's end while a wake, a stop, a removal or a
     /// "deliver now" of the session is under way or was begun and not
@@ -1308,6 +1313,34 @@ mod tests {
         FollowUps::set_attached_within(&mut change, run, true).await.unwrap();
         change.commit().await.unwrap();
         assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
+    }
+
+    /// EYES-2 `189a3b47`. A dropped task is to do nothing more, and dropping
+    /// it puts no hold on. Its session may end a turn while it is being told
+    /// to stop for the drop, or after a stop that could not be made: that
+    /// turn end is handed nothing, by the statement that takes the message
+    /// itself, and no wake's claim takes it either. The message is kept, and
+    /// goes if the task is agreed again; the turn end is counted as any is.
+    #[tokio::test]
+    async fn nothing_is_taken_for_a_task_that_was_dropped() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let kept = f.enqueue(run, "Continue where you stopped.", Sender::Driver).await.unwrap();
+        sqlx::query("UPDATE tasks SET status = 'dropped'").execute(db.pool()).await.unwrap();
+        // The hook's own question, as a turn that ends just then asks it.
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false, count: 1 });
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
+        assert_eq!(f.claim(run, Route::Resume).await.unwrap(), None);
+        assert_eq!(state(&f, &kept).await, "queued");
+        // Agreed again (or running, or done): it goes as any message does.
+        for status in ["agreed", "running", "done"] {
+            sqlx::query("UPDATE tasks SET status = 'dropped'").execute(db.pool()).await.unwrap();
+            assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None, "{status}");
+            sqlx::query("UPDATE tasks SET status = ?").bind(status).execute(db.pool()).await.unwrap();
+            let out = f.claim(run, Route::TurnEnd).await.unwrap().unwrap_or_else(|| panic!("{status}: nothing was taken"));
+            assert!(f.accept(&out.follow_up.tag).await.unwrap());
+            f.enqueue(run, "another", Sender::Driver).await.unwrap();
+        }
     }
 
     /// Finding 6548e725, in the order that went wrong: the claim is already

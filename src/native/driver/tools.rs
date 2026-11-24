@@ -924,7 +924,7 @@ pub(in crate::native) fn start_request_shown(request: &crate::native::deferred::
         }
     }
     let means = match request.state.as_str() {
-        "pending" => "Nothing has been launched for it. bot-hq launches it by itself when the project has room, oldest request first, after checking the task again. To make that room it may stop one idle session of a task marked done whose last turn end said nothing is in flight or scheduled (room_stops: what came of each); withdrawing does not undo such a stop. It can be withdrawn until then (task_start_withdraw, for a request the Driver made; the user can cancel any).",
+        "pending" => "Nothing has been launched for it. bot-hq launches it by itself when the project has room, oldest request first, after checking the task again. The limit counts tasks in progress: a task marked done or dropped holds no place while its session is idle or asleep, so marking a finished task done makes room, and nothing is stopped for it (room_stops lists stops an earlier build made). It can be withdrawn until then (task_start_withdraw, for a request the Driver made; the user can cancel any).",
         "claimed" => "bot-hq has claimed it and its launch is under way or just made: it can no longer be withdrawn, and withdrawing would not undo a launch. The task shows what came of it.",
         _ => "Its launch's outcome is not known. It is never launched again by itself. bot-hq looks for its session by name; the user can give it up.",
     };
@@ -1652,6 +1652,10 @@ impl DriverTools {
                 if matches!(some, Some(Logged::NotWritten(_))) {
                     answer.insert("holds".into(), json!("The status holds all the same: the line in the task's file is a note of it."));
                 }
+                // A dropped task's session is told to stop by bot-hq: what became of that, in its words.
+                if let Some(session) = &marked.session {
+                    answer.insert("session".into(), json!(short(session, SAID_BYTES)));
+                }
             }
         }
         Ok((true, Value::Object(answer)))
@@ -1689,7 +1693,7 @@ impl DriverTools {
         answer.insert("task".into(), json!(task));
         if started.report.state == State::Waiting {
             put(&mut answer, "request", started.request.map(|request| json!(request)));
-            answer.insert("means".into(), json!("Not started. The start waits for room in the project as this request; nothing has been launched. Do not say that the task was started. bot-hq launches it by itself when there is room, unless it is withdrawn first; to make that room it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled."));
+            answer.insert("means".into(), json!("Not started. The start waits for room in the project as this request; nothing has been launched. Do not say that the task was started. bot-hq launches it by itself when there is room, unless it is withdrawn first. The limit counts tasks in progress: a task marked done or dropped holds no place while its session is idle or asleep, so marking a finished task done makes room. Its wait_text names which tasks hold the places."));
         }
         if selection != Default::default() {
             answer.insert("requested_settings".into(),json!(selection));
@@ -1705,7 +1709,7 @@ impl DriverTools {
         only(&args, &["request"])?;
         let request = id_of(&args, "request")?;
         let answer = match self.area.withdraw_start(&self.project, request).await? {
-            Cancelled::Done => json!({"request": request, "withdrawn": true, "means": "Nothing was launched for it, and nothing will be. A stop bot-hq had already made to make room for it, if any, is not undone."}),
+            Cancelled::Done => json!({"request": request, "withdrawn": true, "means": "Nothing was launched for it, and nothing will be."}),
             Cancelled::NotWaiting(state) => {
                 let means = if matches!(state.as_str(), "claimed" | "uncertain") {
                     "It was claimed already: its launch may be under way, and is not undone. Read the task to see what came of it."
@@ -1881,15 +1885,15 @@ pub fn specs() -> Value {
             json!({"task": whole, "run": whole, "start_line": whole, "max_lines": {"type": "integer", "minimum": 1, "maximum": MOST_LINES}, "revision": text}), &["task", "run"]),
         tool("task_write", "Make a task, or revise one. Without `task`: a new task from `title`, an optional `source` (where it came from) and a `brief`; it begins as an idea. With `task`: replace its `brief`, its `decisions`, or both, each whole; this needs the `receipt` of the task_read it was written from, and lands only if the task's file is still exactly what that read saw.",
             json!({"task": whole, "receipt": text, "title": text, "source": text, "brief": text, "decisions": text}), &[]),
-        tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.) idea is refused, with nothing changed, while the task has a session that is not over, whatever that session is doing.",
+        tool("task_mark", "Say what a task is now: idea, agreed, done or dropped. It is recorded as marked by the Driver, with the time. (`running` is written by a start.) idea is refused, with nothing changed, while the task has a session that is not over, whatever that session is doing. done and dropped free the task's place for a start that waits (a finished task's idle or sleeping session holds none). dropped also has bot-hq tell the task's session to stop, when it has one that runs: the answer's `session` says what became of that; its run, worktree and conversation are kept, and nothing more is sent to it while it is dropped.",
             json!({"task": whole, "status": {"type": "string", "enum": ["idea", "agreed", "done", "dropped"]}}), &["task", "status"]),
         tool("task_archive", "Archive a done task of this project: it is put away from the planner's tasks and listed under Archived (tasks_list with archived true). Organization only: its file, runs, session, terminal and worktree stay as they are. Only a done task is archived: any other is refused (`not_done`) with nothing changed. One that is archived already is left as it is (`already_archived`). A task that is marked anything but done later leaves the archive by itself.",
             json!({"task": whole}), &["task"]),
         tool("task_restore", "Restore an archived task of this project: the same task, still done, back among the planner's tasks. One that is not archived is left as it is (`not_archived`).",
             json!({"task": whole}), &["task"]),
-        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started. When the project has no room for it now (at its limit, or its checkout taken), the start waits as a start request (state waiting, with its request id): nothing is launched until bot-hq launches it by itself when there is room, oldest request first; do not start it again. To make that room bot-hq may stop one idle session of a task marked done whose last turn end said nothing is in flight or scheduled: that session keeps its run, worktree and conversation, and the request's room_stops say what came of it.",
+        tool("task_start", "Start a task's session, from its file as it is at that moment. Optionally select the native Claude model alias or name and effort for this new run. Omitted controls use harness defaults, or preserve the blocked start on a trust retry. Only a task that is agreed is started. When the project has no room for it now (at its limit, or its checkout taken), the start waits as a start request (state waiting, with its request id): nothing is launched until bot-hq launches it by itself when there is room, oldest request first; do not start it again. The limit counts tasks in progress: a task that is not marked done or dropped holds a place while its session lives, idle or not; a task marked done or dropped holds none while its session is idle or asleep. So what makes room is marking a finished task done, or dropping one: the request's wait_text names the tasks that hold the places. Nothing is stopped to make room.",
             json!({"task": whole,"model":text,"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]}}), &["task"]),
-        tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone, and neither is a stop bot-hq already made to make room for it.",
+        tool("task_start_withdraw", "Withdraw a start request that still waits for room (its id is the `request` tasks_list or task_read shows under start_request). Only a request the Driver made; the user's are the user's. A request that was already claimed is not undone.",
             json!({"request": whole}), &["request"]),
         tool("task_follow_up", "Send a task's session a message. `run` is the run task_read showed: a message written for one run is not given to another. It goes at the end of the session's turn, or wakes a session that has no process. bot-hq does not stop a session that it sees working or waiting; one that it last saw idle, and whose last turn end named nothing still to come, it stops and wakes with the message, unless which session its short id names is in doubt. Where it cannot tell, the message waits, and the answer says why.",
             json!({"task": whole, "run": whole, "text": text}), &["task", "run", "text"]),
@@ -2075,7 +2079,9 @@ mod tests {
             room_stops: vec![],
         };
         assert!(start_request_shown(&request).get("room_stops").is_none(), "a request with no stop showed some");
-        assert!(start_request_shown(&request)["means"].as_str().unwrap().contains("withdrawing does not undo such a stop"));
+        // What makes room is said with it: the limit counts tasks in progress, and nothing is stopped.
+        let means = start_request_shown(&request)["means"].as_str().unwrap().to_string();
+        assert!(means.contains("a task marked done or dropped holds no place while its session is idle or asleep") && means.contains("nothing is stopped for it"), "{means}");
         request.room_stops = vec![
             stop(1, "failed", Some("not_attempted: its task changed")),
             stop(2, "unknown", Some("still_running: session 2db186c2 was told to stop to make room, and the list still shows it with a process (idle)")),

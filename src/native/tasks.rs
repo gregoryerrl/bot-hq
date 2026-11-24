@@ -153,6 +153,11 @@ pub struct Marked {
     /// The task was archived, and this change of its status took it out of
     /// the archive, in the same statement (`archive.rs`).
     pub unarchived: bool,
+    /// What became of the task's session when the task was dropped, in
+    /// words: it is told to stop then (`Runner::stop_dropped`). `None` when
+    /// nothing was asked of a session: the task was not dropped by this
+    /// change, or had no session that runs.
+    pub session: Option<String>,
 }
 
 /// What a task is started with, or why it is not to be started now.
@@ -460,7 +465,7 @@ impl Tasks {
         let (had, archived): (String, Option<String>) = sqlx::query_as("SELECT status, archived_at FROM tasks WHERE id = ?").bind(task).fetch_one(&mut *writing).await?;
         if had == status {
             writing.rollback().await?;
-            return Ok(Marked { status: had, logged: None, unarchived: false });
+            return Ok(Marked { status: had, logged: None, unarchived: false, session: None });
         }
         let at = now();
         // Back to an idea only while no run of the task is unended: tested where it is written, in one
@@ -489,7 +494,7 @@ impl Tasks {
             );
         }
         let logged = self.log_held(&project, task, number, by, what).await;
-        Ok(Marked { status: status.to_string(), logged: Some(logged), unarchived: archived.is_some() && status != "done" })
+        Ok(Marked { status: status.to_string(), logged: Some(logged), unarchived: archived.is_some() && status != "done", session: None })
     }
 
     /// Add a line to the task's log: who, and what.

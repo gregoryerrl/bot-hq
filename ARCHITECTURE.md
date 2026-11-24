@@ -2928,9 +2928,13 @@ folder; its runs are in the Context Library's notes, not here.
   is missing, from the same judgment (`registry::sight_and_why`, `Unclear`):
   `registry_unreadable` (the list could not be read), `row_unclear` (the
   session's own row, read, with its own short id and nothing unreadable
-  beside it, shows neither a live process nor the stopped row: Claude Code
-  2.1.330 leaves a session whose idle worker it retired as `blocked` with no
-  process id and no status, which is one) or `row_in_doubt` (which entry,
+  beside it, shows neither a live process nor the stopped row),
+  `session_retired` (that row is exactly the one Claude Code 2.1.330 and
+  2.1.331 leave of a session whose worker their service retired after about
+  an hour at a prompt: `blocked`, with no process id and no status;
+  `registry::retired`. Still not "no process", and nothing is woken from it,
+  but there is something to do about it: "A retired session is settled",
+  below) or `row_in_doubt` (which entry,
   or which short id, is the session's cannot be told: an entry of the
   session's that cannot be read, any entry that cannot be read or names no
   session, several rows, or a row whose short id is missing or not its own).
@@ -2982,13 +2986,15 @@ folder; its runs are in the Context Library's notes, not here.
   - **Only the user asks** for a session to be stopped or removed, for a
     message to be delivered now, for a hold or its end, or for an unsettled
     operation to be given up. The Driver's requests for these are refused in
-    code. A stop that is asked for holds the task first. Two stops are asked
+    code. A stop that is asked for holds the task first. Three stops are asked
     for by nobody, and hold nothing: bot-hq's own, of a session that is idle
     and was said to be at rest, to wake it with the message that waits ("A
-    message for a session at rest is delivered by waking it", below); and
-    bot-hq's own, of a session that is done with, to make room for its
-    project's first waiting start ("Room made by a stop", below). Each is on
-    record with what set it going. A removal that Claude Code refuses because work would be lost
+    message for a session at rest is delivered by waking it", below); of a
+    session Claude Code's service retired, to settle its row ("A retired
+    session is settled", below); and of the session of a task that was
+    dropped ("A dropped task", below). Each is on record with what set it
+    going (`trigger` in its payload: `at_rest`, `settle_retired`, `dropped`).
+    Nothing is stopped to make room for a start. A removal that Claude Code refuses because work would be lost
     is shown in Claude Code's own words, and `--discard-unpushed` is passed
     only on a second, explicit asking, with the token those words name.
   - **A request can be bound to the run it was asked of** (`of`). What the
@@ -3032,9 +3038,7 @@ folder; its runs are in the Context Library's notes, not here.
     at the area's end) tries each project's first pending request whose look
     is due. Inside the task's turn and then the project's activation turn
     the runner asks everything again (above), then the setup, the list and
-    the room, then reads the brief from the task's file as it is then (at
-    the limit, only once a session could be stopped to make room, and
-    before any is touched: "Room made by a stop", below); and
+    the room, then reads the brief from the task's file as it is then; and
     only then claims, in one `BEGIN IMMEDIATE` change that inserts its start
     operation and moves the request from `pending` only if it is still
     pending, still first in its project, of the same project and checkout,
@@ -3063,11 +3067,9 @@ folder; its runs are in the Context Library's notes, not here.
     lands first is the one. The user cancels any request, the Driver only
     its own (`task_start_withdraw`). A claimed request is not cancelled, and
     nothing launched is undone; cancelling touches no run, worktree, view or
-    conversation. Likewise a stop to make room for it: a cancel that lands
-    before the stop is written down stops nothing; one that lands after it
-    keeps the start from being launched, and does not undo the stop.
-  - **What is not done.** No session is attached, woken or resumed for a
-    waiting start, and none is stopped but as "Room made by a stop" says; a
+    conversation.
+  - **What is not done.** No session is attached, woken, resumed or stopped
+    for a waiting start; a
     client left in the view of the task's last run is left as it is (a start
     made at once ends it first). The waiting start runs under its asker's
     own name and goes through every check a start of that asker's does;
@@ -3086,91 +3088,32 @@ folder; its runs are in the Context Library's notes, not here.
     by itself, by the user's Stop or Remove, by a higher limit, or by the
     one stop below; a delivery at rest stops and wakes a session again in
     one activation, and "give it up" frees no live session.
-  - **Room made by a stop** (`Runner::room_for`, `make_room`,
-    `stop_for_room`). Only for a project at its limit (`at_capacity`, never
-    `checkout_in_use` or setup), only for its first pending request, once
-    that request passed every check: bot-hq stops one session that is done
-    with, and the launch follows in the same turns. A session is stopped
-    only when all of this holds, asked of the list that showed the limit,
-    again once its task is the try's own, again of a list read anew, and
-    the database's part once more in the statement that writes the stop
-    down: its task is of the project, marked done and not held; its run is
-    not over and not open in a terminal; nothing begun for its task is
-    unsettled (of any kind), but for what was begun for one of its runs
-    that is over; no message of its run waits, is on its way or was never
-    seen to arrive; the list shows it idle with a process id, as the run's
-    own background session beyond doubt (its full and short id, the only
-    session with that short id and under the run's name, `state` done,
-    nothing in the list that cannot be read); its last turn end said
-    nothing is in flight or scheduled and that word still stands (so never
-    after a restart, before a turn end says it anew); and stopping it alone
-    makes room (at the limit with it, below without it, no other task's
-    session in the checkout itself). Whether any session could be stopped
-    is found first, taking nothing (`room_for`); only then is the request's
-    brief read, and only after that is any session touched: a project in
-    which nothing could be stopped waits as before, its brief unread. The
-    candidates are the idle sessions, the one whose turn ended longest ago
-    first; a candidate's task is taken only if nobody has it (`now_or_not`:
-    the project's turn is held, and waiting there could wait for good), and
-    the first that passes is the only one tried in that look. No session is
-    stopped to make room while an earlier such stop in the project, of a
-    run that is not over, is under way or not known. The order of the stop:
-    a list read anew and every check; the stop written down, as a `stop` of
-    the request's asker with the payload `{"trigger": "make_room",
-    "request", "for_task", "for_number", "asked_by"}`, in one statement
-    that asks once more that the request is pending and first, its task
-    startable, the limit and checkout unchanged, the session's task and run
-    as chosen, nothing unsettled and no message open, and no other such
-    stop unsettled; a list read anew (the session as before, the room still
-    hanging on it alone); `sending_at` written into the payload in a
-    statement that asks the session's task once more (a hold, a mark, a
-    view, a message or an operation that came meanwhile leaves it alone);
-    the word of rest taken and the run asked about and moved on, back to
-    back, so that anything that happened to the session since it was
-    chosen leaves it alone, and a try that ends before this keeps the word
-    for a later look; the stop, with nothing waited for between that and
-    it. Room is then believed only from a list read anew that shows the
-    session with no process and the project with room; the launch is any
-    claim's, once. What it comes to is on the stop's own record: `stopped`;
-    `not_attempted` (nothing sent); `not_run`; `outcome_unknown` (its
-    command's answer is not known); `still_running` (the list plainly shows
-    a process after it); `stop_unconfirmed` (the list could not be read, no
-    longer shows the session, or cannot be told: no sighting either way).
-    Once a stop is written down, what the look before it saw is no word on
-    the project any more: a stop not sent waits as `rechecking`, and the
-    last three, which are not known, as `stop_not_known`, each with only
-    what came of the stop. The not known ones are never repeated, and they
-    hold back every other stop to make room in the project and every
-    message to the session until they are settled: `still_running` and
-    `stop_unconfirmed`, whose command answered, by a later look that shows
-    the session with no process (`settle_room_stops_seen`, at each look of
-    a waiting start of the project, settled as `no_process_later`: such a
-    look cannot tell this stop from the user's own Stop or the session's
-    own end); `outcome_unknown` only by the user's "give it up", which
-    keeps what the stop had come to beside the user's word. One whose run
-    is over (a removal, say) holds nothing back. A try cut off is settled
-    from its record at once (`room_stop_cut_short`), and after a restart by
-    `reconcile`: never about to be sent is `not_attempted`, about to be
-    sent is not known. The stopped session keeps its run, worktree and
-    conversation, and can be woken again; its page lists the stop as
-    bot-hq's own (`trigger` `make_room`), and the request lists it
-    (`StartRequestView::room_stops`, for the Driver the newest three of an
-    open request) whatever became of the request. Not seen, and so not
-    excluded: a turn that begins in the instant before the stop; a client
-    of the user's own that attaches outside bot-hq just then (it is cut off
-    by the stop); and a hold or a mark (they take no turn of the runner's)
-    that lands after the statement that marks the stop as about to be sent.
-    The brief launched is the one read before the stop, up to the stop's
-    wait (`Waits::stopped`) older than the launch. A try that is written
-    down and then finds something changed is a `not_attempted` row: a list
-    that answers at the try's first read and not at its second would leave
-    one per look of the request while it does so (paced as its looks are:
-    5 s apart at first, doubling to 30 s, sooner on a nudge), and the
-    request lists every one.
-  - Nothing else that runs unattended stops a session to make room: a
-    session whose task is not marked done, or that is not at rest by a
-    standing word, keeps its place, and the request's words name each idle
-    one with why it was not stopped.
+  - **The limit is on tasks in progress, and nothing is stopped to make
+    room** (`Runner::others_in`; changed 2026-11-24). A session counts
+    against its project's limit when its task is not finished with (not
+    marked done or dropped), whatever the session is doing; a finished
+    task's session counts only while it is at work (working, or waiting
+    for a person), in a state the list does not tell, about to be set going
+    by bot-hq itself (a wake that is not settled, a start or wake made a
+    moment ago), or asleep with an opening in a terminal that is not
+    settled, whose client may still launch its worker. A finished task's
+    session that is idle, asleep or retired holds no place, with its
+    terminal open or not. So the limit is on what bot-hq starts and wakes:
+    a session its user types into counts from the next look on, while it
+    works, and the project can be one over by the user's own hand until
+    that turn ends. A session is counted again by the wake that would set
+    it going, which asks the same of the others. The checkout's own rule is
+    apart: a session that is alive in the checkout itself, finished task or
+    not, keeps every other task out of it. Marking a task done or dropped
+    brings the project's waiting starts forward (`Native::mark`), and so
+    does a session seen idle, retired, asleep or gone
+    (`deferred::may_make_room`).
+    Until 2026-11-24 an idle session of a done task held its place, and
+    bot-hq stopped one to make room for a waiting start (`trigger`
+    `make_room`, 2026-11-23). That left a place held whenever such a
+    session could not be stopped (its terminal open, no word of rest after
+    a restart of the app, a row that did not say), and is gone. The stops
+    it made stay on record, and a request still lists them (`room_stops`).
   - **The line keeps its order.** A request whose look could not be made
     keeps its place and the line's order: the cause (the list, the
     database, the project's files) is not known to be its task's alone. Its
@@ -3328,7 +3271,9 @@ folder; its runs are in the Context Library's notes, not here.
   names, from a run's recorded `sight`, `unknown_because` and
   `identity_doubt`, what the runner refuses whoever asks (`gone` and
   `unknown`: Deliver now, Stop, a new terminal; `unknown` other than
-  `row_unclear`: a removal too); the board passes it as `RunView.refused`,
+  `row_unclear`: a removal too; `session_retired`: none, since each remedy
+  settles that session first, unless the short id it goes by is in doubt,
+  and then all four); the board passes it as `RunView.refused`,
   the planner leaves those buttons out and says why, and the Driver is
   shown them as refused now and told never to suggest them. **Whether a
   session is alive and what may be done to it by its short id are kept
@@ -3392,11 +3337,47 @@ folder; its runs are in the Context Library's notes, not here.
   client is not started twice. Once the list shows the session again, the
   terminal opens on the run's own session as before (a wake when it is
   stopped, under every rule of an opening, and no wake of a message
-  beside it). **Not recovered by itself:** a session whose row stays `row_unclear`
-  (such as 2.1.330's retired worker, `blocked` with no process id and no
-  status) is not woken: nothing in the list or anywhere bot-hq reads proves
-  that its process is gone for good, and a short id in a log or a missing
-  process id is no such proof; its message waits, said as that. A message that was never seen to arrive can be sent again (a new
+  beside it). **A retired session is settled** (`Runner::settle_retired`;
+  2026-11-24). Claude Code's service retires a worker that sat at a prompt
+  for about an hour (its log: `bg retire <short>: idle-prompt`), and after
+  a turn that an API error ended a session sits at exactly such a prompt.
+  The row it leaves (`session_retired`) does not prove that no process is
+  behind it, and nothing is woken from it. A stop needs no such proof:
+  `claude stop` on a session with no process only marks its row stopped
+  (measured on six sessions, 2.1.330 and 2.1.331), and on one alive at a
+  prompt it ends the process; either way the conversation and the worktree
+  are kept. So when a message waits for such a session (and a wake would
+  not be held back by the limit, the checkout, a hold or a view), when the
+  user asks for Deliver now, Stop or its terminal, or when its task is
+  dropped, bot-hq tells it to stop, on record as a `stop` of whoever's
+  request it serves with the payload `{"trigger": "settle_retired"}`, and
+  goes on from a list read anew: the stopped row is woken as any is. It is
+  asked only of that exact row under a short id beyond doubt, read again
+  right before the stop, and not while a view, an opening, a wake or a
+  start made a moment ago may be setting the session going; a try that did
+  not settle it is not repeated for five minutes; a stop whose answer is
+  not known holds everything back as any stop does. What is left to chance
+  is a terminal attached to the session from outside bot-hq at that
+  moment, which is cut off. **When the service is not running.** It runs on
+  demand and, in its own help's words, "exits once no client is connected
+  and no background session is running": the morning after, every session
+  is retired and a stop reaches nobody. After a stop that settled nothing,
+  `claude daemon status` is asked (`claude_cli::read_service`); when it
+  says `not running` with `0 in roster.json`, as recorded, the stop is on
+  record as `service_down` (reached nobody, none on its way) and the
+  retired session is woken as it is, on that word alone; the wake starts
+  the service again, and a copy would be caught as for any wake. A status
+  with a worker left in the roster, or one that does not answer, is not
+  that word. What `claude stop` itself prints with the service down was
+  not recorded; nothing is read from it. **Still not recovered by itself:**
+  a session whose row is `row_unclear` in any other shape, or in doubt.
+  **A dropped task** is sent nothing: the statement that takes a message
+  refuses a dropped task on every route (`followups::NOT_KEPT_BACK`), so a
+  turn that ends while its session is being stopped is handed nothing; and
+  marking a task dropped tells its session to stop when it has one that
+  runs or was retired (`Runner::stop_dropped`, payload `{"trigger":
+  "dropped"}`, no hold; run, worktree and conversation kept). The mark's
+  answer says what became of it (`Marked.session`). A message that was never seen to arrive can be sent again (a new
   message, in the old one's place in line) or dropped. Text is at most
   20,000 bytes; its mark in the session is `[follow-up fu-<12 hex> from …`.
 - **A message for a session at rest is delivered by waking it** (`rest.rs`,

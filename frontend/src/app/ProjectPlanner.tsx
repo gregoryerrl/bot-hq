@@ -621,7 +621,7 @@ function RunLimit({ project, limit, action, readAgain }: { project: string; limi
         <span className="font-code-sm text-code-sm text-muted">
           {most === null
             ? `A whole number from ${LIMIT_BOUNDS.least} to ${LIMIT_BOUNDS.most}.`
-            : `From ${LIMIT_BOUNDS.least} to ${LIMIT_BOUNDS.most}. Lowering it stops nothing.`}
+            : `From ${LIMIT_BOUNDS.least} to ${LIMIT_BOUNDS.most}: tasks in progress that bot-hq starts or wakes. A task marked done or dropped holds no place while its session is idle or asleep; a session you type into yourself counts while it works. Lowering it stops nothing.`}
         </span>
       </div>
     </details>

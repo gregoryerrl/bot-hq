@@ -3199,7 +3199,13 @@ log: LogLineView | null;
  * The task was archived, and this change of its status took it out of
  * the archive.
  */
-unarchived: boolean }
+unarchived: boolean; 
+/**
+ * What became of the task's session when this change dropped the task
+ * (it is told to stop then), in words. `null` when nothing was asked of
+ * a session.
+ */
+session: string | null }
 /**
  * One MCP server visible to the user's claude-code, with the trap flagged.
  */

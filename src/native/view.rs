@@ -717,7 +717,7 @@ mod tests {
             let list = Arc::new(Listing::default());
             let native = dir.path().join("native");
             let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             let follow_ups = FollowUps::new(db.clone());
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let terminals = Arc::new(TerminalRegistry::new());
@@ -759,10 +759,10 @@ mod tests {
             *self.list.rows.lock().unwrap() = vec![row];
         }
 
-        /// The list shows the session as Claude Code 2.1.330 lists one whose idle worker it
-        /// retired: its own row, `blocked`, with no process id and no status.
-        fn shows_retired(&self) {
-            let row = json!({"id": &SESSION[..8], "sessionId": SESSION, "kind": "background", "cwd": self.checkout().display().to_string(), "state": "blocked", "startedAt": 1});
+        /// The list shows the session with a row that says neither "alive" nor "stopped", and is not
+        /// what a retirement leaves: its own row, with no process id, in a state nobody recorded.
+        fn shows_unsaid(&self) {
+            let row = json!({"id": &SESSION[..8], "sessionId": SESSION, "kind": "background", "cwd": self.checkout().display().to_string(), "state": "suspended", "startedAt": 1});
             *self.list.rows.lock().unwrap() = vec![row];
         }
 
@@ -874,11 +874,11 @@ mod tests {
             let views = w.views.clone();
             async move { views.open(1, None, None).await.unwrap().expect_err("a terminal was opened that the list could not vouch for") }
         };
-        // Not known: the retired worker's row, then a list that cannot be read.
-        w.shows_retired();
+        // Not known: a row that does not say, then a list that cannot be read.
+        w.shows_unsaid();
         let refused = refused_on(&w).await;
         assert_eq!((refused.state, refused.code), (State::Nothing, "row_unclear"), "{refused:?}");
-        assert!(refused.text.contains("its state is `blocked`, not `done` or `stopped`"), "{}", refused.text);
+        assert!(refused.text.contains("its state is `suspended`, not `done` or `stopped`"), "{}", refused.text);
         assert!(refused.text.contains("It can be asked for again once the list shows the session alive or stopped"), "{}", refused.text);
         *w.list.unreadable.lock().unwrap() = true;
         let refused = refused_on(&w).await;
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(w.started_for(), ["2db186c2"]);
         assert_eq!(w.record().await, on_record(1, &["attach running"]));
         // The list cannot say again: the terminal that is open is shown again, and nothing is started or written.
-        w.shows_retired();
+        w.shows_unsaid();
         let again = w.open().await;
         assert_eq!((again.terminal, again.wakes), (opened.terminal, false));
         assert_eq!((w.starts(), w.record().await), (1, on_record(1, &["attach running"])));

@@ -107,6 +107,10 @@ pub struct MarkedView {
     /// The task was archived, and this change of its status took it out of
     /// the archive.
     pub unarchived: bool,
+    /// What became of the task's session when this change dropped the task
+    /// (it is told to stop then), in words. `null` when nothing was asked of
+    /// a session.
+    pub session: Option<String>,
 }
 
 /// What became of a start.
@@ -281,7 +285,7 @@ impl From<Created> for CreatedView {
 
 impl From<Marked> for MarkedView {
     fn from(marked: Marked) -> Self {
-        Self { status: marked.status, log: marked.logged.map(log_line), unarchived: marked.unarchived }
+        Self { status: marked.status, log: marked.logged.map(log_line), unarchived: marked.unarchived, session: marked.session }
     }
 }
 
@@ -915,9 +919,12 @@ mod tests {
         assert_eq!(log_line(Logged::Written(missed.clone())), LogLineView { written: true, account: Some(missed), why_not: None, warning: Some(library::NOT_INDEXED_ADVICE.into()) });
         assert_eq!(log_line(Logged::NotWritten("the file has changed".into())), LogLineView { written: false, account: None, why_not: Some("the file has changed".into()), warning: None });
 
-        let marked = MarkedView::from(Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("no".into())), unarchived: false });
-        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}, "unarchived": false}));
-        assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None, unarchived: false }).log, None);
+        let marked = MarkedView::from(Marked { status: "agreed".into(), logged: Some(Logged::NotWritten("no".into())), unarchived: false, session: None });
+        assert_eq!(serde_json::to_value(&marked).unwrap(), json!({"status": "agreed", "log": {"written": false, "account": null, "why_not": "no", "warning": null}, "unarchived": false, "session": null}));
+        // A drop says what became of the task's session beside it.
+        let dropped = MarkedView::from(Marked { status: "dropped".into(), logged: Some(Logged::Written("ok".into())), unarchived: false, session: Some("session 2db186c2 was stopped because its task was dropped.".into()) });
+        assert_eq!(dropped.session.as_deref(), Some("session 2db186c2 was stopped because its task was dropped."));
+        assert_eq!(MarkedView::from(Marked { status: "agreed".into(), logged: None, unarchived: false, session: None }).log, None);
 
         let started = TaskStartedView::from(Started { report: report(State::Succeeded, "started"), logged: Some(Logged::Written("ok".into())), left_over: Some("a client has not ended".into()), request: None });
         assert_eq!((started.report.code.as_str(), started.log.map(|log| log.written), started.left_over.as_deref()), ("started", Some(true), Some("a client has not ended")));

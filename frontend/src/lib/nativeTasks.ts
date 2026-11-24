@@ -223,6 +223,16 @@ function unknownWords(run: Pick<RunView, "unknown_because">): string | null {
 }
 
 /**
+ * Whether the session's row is the one Claude Code's service leaves of a
+ * worker it retired after about an hour at a prompt (`session_retired`). It
+ * is still not known to have no process, but it is no dead end: a message,
+ * Stop and its terminal each settle it first, with Claude Code's own stop.
+ */
+export function retiredByClaudeCode(run: Pick<RunView, "sight" | "unknown_because"> | null | undefined): boolean {
+  return run?.sight === "unknown" && (run.unknown_because?.startsWith("session_retired:") ?? false);
+}
+
+/**
  * What puts in doubt the session a command taking its short id alone would
  * reach (`RunView.identity_doubt`): of the short id itself, which every such
  * command goes by (`short_id`), or of `claude attach` alone (`attach`).
@@ -258,6 +268,9 @@ export function sightWords(run: Pick<RunView, "session" | "sight" | "waiting_for
     case "gone":
       return { label: "Gone", tone: "error", detail: "Claude Code no longer lists it" };
     case "unknown":
+      if (retiredByClaudeCode(run)) {
+        return { label: "Retired", tone: "neutral", detail: "Claude Code retired its worker after about an hour at a prompt; a message, or opening its terminal, settles and wakes it" };
+      }
       // Every look writes why it could not tell; no reason yet means no look has been made.
       return { label: "Not known", tone: "warning", detail: unknownWords(run) ?? "bot-hq has not looked at it in Claude Code's list yet" };
     default:
@@ -339,6 +352,18 @@ export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_bec
       {
         tone: "neutral",
         text: "bot-hq has not looked at this session in Claude Code's list yet, which it does within seconds; until then Deliver now, Stop, a new terminal and its removal wait for that look.",
+      },
+    ];
+  }
+  if (retiredByClaudeCode(run) && doubt === null) {
+    // What a retirement leaves: said as what it is, with what bot-hq does about it.
+    return [
+      {
+        tone: "neutral",
+        text:
+          "Claude Code's service retired this session's worker after about an hour at a prompt (its row is `blocked`, with no process). Its conversation and its worktree are kept. " +
+          "bot-hq settles it with Claude Code's own stop when a message waits for it, when you stop it, or when you open its terminal, and wakes it from there; " +
+          "when Claude Code's service is not running at all, it is woken as it is.",
       },
     ];
   }
@@ -608,11 +633,11 @@ export function actionsFor(task: TaskView): TaskAction[] {
 
 /** What a start does when the project is busy, for whoever is about to ask for it. */
 export const START_WORDS =
-  "If the project has room, the task starts now. If it is at its limit, or its checkout is taken, the start waits instead of being refused: bot-hq starts it by itself once there is room, oldest start first, after checking the task again. To make that room it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled; that session keeps its run, worktree and conversation, and can be woken again. You can cancel the start while it waits.";
+  "If the project has room, the task starts now. If it is at its limit, or its checkout is taken, the start waits instead of being refused: bot-hq starts it by itself once there is room, oldest start first, after checking the task again. The limit counts tasks in progress: a task marked done or dropped holds no place while its session is idle or asleep, so nothing is stopped to make room. You can cancel the start while it waits.";
 
 /** What cancelling a waiting start does. */
 export const CANCEL_START_WORDS =
-  "The start that waits is cancelled: nothing has been launched for it, and nothing will be. If bot-hq has claimed it in the meantime, its launch goes on and is not undone; a session bot-hq already stopped to make room for it stays stopped.";
+  "The start that waits is cancelled: nothing has been launched for it, and nothing will be. If bot-hq has claimed it in the meantime, its launch goes on and is not undone.";
 
 const WAITS_BECAUSE: Record<string, string> = {
   at_capacity: "the project is running as many tasks as its limit allows",
@@ -897,7 +922,9 @@ export function describeMarked(marked: MarkedView): Outcome {
     return { tone: "neutral", headline: `The task is ${what} already`, code: null, lines: ["Nothing was changed, and nothing was noted."] };
   }
   const log = logLines(marked.log);
-  const lines = marked.unarchived ? ["It is no longer archived: only a done task stays in the archive.", ...log.lines] : log.lines;
+  const lines = marked.unarchived ? ["It is no longer archived: only a done task stays in the archive.", ...log.lines] : [...log.lines];
+  // A dropped task's session is told to stop by bot-hq: what became of that, in its words.
+  if (marked.session !== null) lines.push(`Its session: ${marked.session}`);
   return { tone: log.bad ? "warning" : "success", headline: `The task is ${what} now`, code: null, lines };
 }
 

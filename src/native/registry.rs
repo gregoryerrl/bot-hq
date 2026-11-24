@@ -22,9 +22,18 @@
 //! - **What is not known is said with why.** Beside `Unknown`,
 //!   [`sight_and_why`] names what is missing ([`Unclear`]): the list could
 //!   not be read, the session's own row shows neither a live process nor the
-//!   stopped row (a row of 2.1.330's, `blocked` with no process id and no
-//!   status, is one), or which entry is the session's cannot be told. The
+//!   stopped row, or which entry is the session's cannot be told. The
 //!   reason is given by the same judgment as the sight, never beside it.
+//! - **The retired row is named.** Claude Code's service retires a worker
+//!   that sat at a prompt for about an hour and leaves its row `blocked`,
+//!   with no process id and no status (2.1.330, 2.1.331; its own log says
+//!   `bg retire <short>: idle-prompt`). That row is still not "no process":
+//!   nothing is woken from it. But it is told apart from every other row
+//!   that does not say ([`Unclear::Retired`], [`retired`]), because there is
+//!   something to do about it that needs no guess: `claude stop` on a
+//!   session with no process only marks its row stopped, and on one that is
+//!   alive at a prompt it ends the process and keeps the conversation
+//!   (`Runner::settle_retired`).
 
 use serde::Deserialize;
 
@@ -165,24 +174,29 @@ impl Sight {
 /// sight that is certain. It comes with [`Sight::Unknown`], and only with it
 /// ([`sight_and_why`]).
 ///
-/// Three kinds, told apart because what can be done differs: the list as a
+/// Four kinds, told apart because what can be done differs: the list as a
 /// whole could not be read (`Unread`); the session's own row was read, and
-/// shows neither a live process nor the stopped row as recorded (`Row`); or
-/// which entry is the session's cannot be told (`Doubt`: an entry of it that
-/// could not be read, entries that name no session, or several rows).
+/// shows neither a live process nor the stopped row as recorded (`Row`);
+/// that row is exactly the one Claude Code's service leaves of a worker it
+/// retired at a prompt (`Retired`: see [`retired`]); or which entry is the
+/// session's cannot be told (`Doubt`: an entry of it that could not be read,
+/// entries that name no session, or several rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unclear {
     Unread,
     Row(String),
+    Retired(String),
     Doubt(String),
 }
 
 impl Unclear {
-    /// Its word: `registry_unreadable`, `row_unclear` or `row_in_doubt`.
+    /// Its word: `registry_unreadable`, `row_unclear`, `session_retired` or
+    /// `row_in_doubt`.
     pub fn code(&self) -> &'static str {
         match self {
             Unclear::Unread => "registry_unreadable",
             Unclear::Row(_) => "row_unclear",
+            Unclear::Retired(_) => RETIRED,
             Unclear::Doubt(_) => "row_in_doubt",
         }
     }
@@ -191,7 +205,7 @@ impl Unclear {
     pub fn words(&self) -> String {
         match self {
             Unclear::Unread => "Claude Code's list of sessions could not be read".to_string(),
-            Unclear::Row(words) | Unclear::Doubt(words) => words.clone(),
+            Unclear::Row(words) | Unclear::Retired(words) | Unclear::Doubt(words) => words.clone(),
         }
     }
 
@@ -200,6 +214,30 @@ impl Unclear {
     pub fn stored(&self) -> String {
         format!("{}: {}", self.code(), self.words())
     }
+}
+
+/// The word of [`Unclear::Retired`], as it opens what is kept on a run
+/// (`runs.unknown_because`).
+pub const RETIRED: &str = "session_retired";
+
+/// Whether the session's own row is the one Claude Code's service leaves of
+/// a worker it retired: exactly one row for the session, read whole; a
+/// background session; state `blocked`; no process id, no status and no
+/// wait; under the session's own short id, which no other row carries; and
+/// nothing in the list that cannot be read. Anything less is a row that does
+/// not say, and nothing is done about it.
+///
+/// It says what the row looks like, not that the session has no process:
+/// that is said only by the stopped row ([`Sight::NoProcess`]).
+pub fn retired(registry: &Registry, session_id: &str) -> bool {
+    if registry.unreadable() > 0 {
+        return false;
+    }
+    let Some(row) = row_of(registry, session_id) else {
+        return false;
+    };
+    let own_short = row.id.as_deref().is_some_and(|short| short.len() == 8 && session_id.starts_with(short) && by_short_id(registry, short).is_some());
+    own_short && row.pid.is_none() && row.status.is_none() && row.waiting_for.is_none() && row.kind.as_deref() == Some("background") && row.state.as_deref() == Some("blocked")
 }
 
 /// A value the list shows, as it is named in words: on one line, and cut
@@ -318,6 +356,11 @@ fn judge(registry: Option<&Registry>, session_id: &str) -> Result<Sight, Unclear
     }
     // No process id. That alone says nothing: the row must be the stopped row
     // as it was recorded, and no other entry may be about this session.
+    if retired(registry, session_id) {
+        let words = "Claude Code's list shows this session's row as `blocked` with no process id and no status: the row its service leaves of a session it retired after about an hour at a prompt. \
+                     That row does not say the session has no process, so nothing is woken from it; `claude stop` settles it either way, and keeps the conversation and the worktree";
+        return Err(Unclear::Retired(words.to_string()));
+    }
     let mut short_of = Vec::new();
     match row.kind.as_deref() {
         Some("background") => {}
@@ -476,7 +519,7 @@ impl IdentityDoubt {
 pub fn identity_doubt(registry: &Registry, session_id: &str, recorded: Option<&str>, sight: &Sight, why: Option<&Unclear>) -> Option<IdentityDoubt> {
     let certain = match (sight, why) {
         (Sight::Gone, _) => return None,
-        (Sight::Unknown, Some(Unclear::Row(_))) => false,
+        (Sight::Unknown, Some(Unclear::Row(_) | Unclear::Retired(_))) => false,
         (Sight::Unknown, _) => return None,
         _ => true,
     };
@@ -790,13 +833,12 @@ mod tests {
         };
 
         // The retired worker's row: the session's own, read whole, and neither alive nor stopped.
+        // It is named as that row, and still not known.
         let why = unclear(&retired(OURS));
-        assert_eq!(why.code(), "row_unclear");
-        assert_eq!(
-            why.words(),
-            "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`"
-        );
-        assert_eq!(why.stored(), format!("row_unclear: {}", why.words()));
+        assert_eq!(why.code(), "session_retired");
+        assert!(why.words().starts_with("Claude Code's list shows this session's row as `blocked` with no process id and no status"), "{}", why.words());
+        assert!(why.words().contains("does not say the session has no process"), "{}", why.words());
+        assert_eq!(why.stored(), format!("session_retired: {}", why.words()));
 
         // A list that cannot be read at all.
         assert_eq!(sight_and_why(None, OURS), (Sight::Unknown, Some(Unclear::Unread)));
@@ -866,6 +908,47 @@ mod tests {
         let long = "x".repeat(200);
         let why = unclear(&format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "{long}\nnext"}}"#));
         assert!(why.words().len() < 300 && !why.words().contains('\n'), "{}", why.words());
+    }
+
+    /// The retired row is that row and no other: every way it can differ
+    /// leaves a row that does not say, of which nothing is settled.
+    #[test]
+    fn only_the_exact_row_a_retirement_leaves_is_named_retired() {
+        let is = |rows: &str| super::retired(&parse(&recorded(rows)).unwrap(), OURS);
+        let why = |rows: &str| sight_and_why(Some(&parse(&recorded(rows)).unwrap()), OURS);
+        assert!(is(&retired(OURS)), "the row as 2.1.330 and 2.1.331 leave it");
+        assert!(matches!(why(&retired(OURS)), (Sight::Unknown, Some(Unclear::Retired(_)))));
+        // Its folder and its start are no part of it: the list names the checkout for a session
+        // that has no process, whatever worktree it has.
+        let bare = format!(r#"{{"id": "2db186c2", "kind": "background", "sessionId": "{OURS}", "state": "blocked"}}"#);
+        assert!(is(&bare));
+        // Everything else is.
+        let twin = r#"{"id": "2db186c2", "kind": "background", "sessionId": "2db186c2-0000-4000-8000-000000000000", "state": "blocked"}"#;
+        for (near, what) in [
+            (bare.replace(r#""state": "blocked""#, r#""state": "blocked", "pid": 4242"#), "a process id"),
+            (bare.replace(r#""state": "blocked""#, r#""state": "blocked", "pid": 0"#), "a process id that names none"),
+            (bare.replace(r#""state": "blocked""#, r#""state": "blocked", "status": "idle""#), "a status"),
+            (bare.replace(r#""state": "blocked""#, r#""state": "blocked", "waitingFor": "input needed""#), "a wait"),
+            (bare.replace("blocked", "working"), "another state"),
+            (bare.replace("blocked", "Blocked"), "another spelling"),
+            (bare.replace(r#""state": "blocked""#, r#""x": 1"#), "no state"),
+            (bare.replace("background", "interactive"), "another kind"),
+            (bare.replace(r#""kind": "background", "#, ""), "no kind"),
+            (bare.replace(r#""id": "2db186c2""#, r#""id": "ffffffff""#), "another short id"),
+            (bare.replace(r#""id": "2db186c2", "#, ""), "no short id"),
+            (format!("{bare}, {twin}"), "another session under its short id"),
+            (format!("{bare}, {bare}"), "two rows"),
+            (format!("{bare}, {{}}"), "an entry that names no session"),
+            (format!(r#"{bare}, {{"sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "pid": "x"}}"#), "an entry that cannot be read"),
+            (format!(r#"{{"sessionId": "{OURS}", "pid": "x"}}"#), "its own entry unreadable"),
+            (r#"{"id": "aaaaaaaa", "kind": "background", "sessionId": "aaaaaaaa-0000-0000-0000-000000000000", "state": "blocked"}"#.to_string(), "another session's retired row"),
+        ] {
+            assert!(!is(&near), "{what}: {near}");
+            assert!(!matches!(why(&near), (_, Some(Unclear::Retired(_)))), "{what}: {near}");
+        }
+        // And the stopped row is not it: that one is certain.
+        assert!(!is(&bare.replace("blocked", "stopped")) && !is(&bare.replace("blocked", "done")));
+        assert_eq!(why(&bare.replace("blocked", "stopped")), (Sight::NoProcess, None));
     }
 
     /// `sight` as it was before it gave reasons (base 8f45499), kept here word

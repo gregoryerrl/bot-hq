@@ -621,8 +621,26 @@ impl Native {
     }
 
     /// Say what a task is now: see [`Tasks::set_status`].
+    ///
+    /// A task that this change drops has its session told to stop
+    /// ([`Runner::stop_dropped`]): what became of that is said beside the
+    /// mark, and a stop that failed takes nothing back of it.
     pub async fn mark(&self, task: i64, status: &str, by: Actor) -> anyhow::Result<Marked> {
-        let marked = self.tasks.set_status(task, status, by).await;
+        let mut marked = self.tasks.set_status(task, status, by).await;
+        if let Ok(done) = &mut marked {
+            let changed = done.logged.is_some();
+            if changed && done.status == "dropped" {
+                done.session = match self.runner.stop_dropped(task, by).await {
+                    Ok(report) => report.map(|report| report.text),
+                    Err(failed) => Some(format!("its session could not be told to stop: {failed:#}")),
+                };
+            }
+            // A task that is finished with holds no place while its session is idle or asleep
+            // (`Runner::others_in`): a start that waits for room is looked at now, not at its pace.
+            if changed && matches!(done.status.as_str(), "done" | "dropped") {
+                self.nudge_task(task).await;
+            }
+        }
         self.changed_task(task).await;
         marked
     }
@@ -942,8 +960,7 @@ async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
 
 /// What tries the starts that wait for room, for [`deferred::serve`]: the
 /// runner decides and launches ([`Runner::try_waiting`]), with the task's
-/// brief read from its file once there is room, or before a session is
-/// stopped to make room, as a start reads it. A
+/// brief read from its file once there is room, as a start reads it. A
 /// start that was made is noted in the task's log, as a start is. Unlike
 /// a start that is asked for now, nothing of a view is ended here: a client
 /// left in the view of the task's last run stays as it is, and the new run
@@ -1210,7 +1227,7 @@ mod tests {
                         Ok(cmd)
                     })
                 },
-                waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO },
+                waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO },
                 watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
                 // No long wait for a client that does not leave.
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
@@ -1856,7 +1873,7 @@ mod tests {
         assert_eq!(before.0 .0, "idea");
 
         // Said again: nothing is written.
-        assert_eq!(area.mark(task, "idea", Actor::User).await.unwrap(), Marked { status: "idea".into(), logged: None, unarchived: false });
+        assert_eq!(area.mark(task, "idea", Actor::User).await.unwrap(), Marked { status: "idea".into(), logged: None, unarchived: false, session: None });
         assert_eq!(record_of(&area, &w, task).await, before);
         // Not started from here: not a second run, not a second session.
         let refused = area.start(task, Actor::User).await.unwrap();

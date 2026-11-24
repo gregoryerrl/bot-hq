@@ -26,6 +26,7 @@ import {
   roomStopWords,
   CANCEL_START_WORDS,
   START_WORDS,
+  retiredByClaudeCode,
   askingWords,
   describeCancel,
   describeCreated,
@@ -846,7 +847,7 @@ describe("what a command answered with", () => {
       why_not: null,
       warning: "It is saved. A search of the library may be stale; do not save it a second time.",
     };
-    expect(describeMarked({ status: "done", log: warned, unarchived: false })).toEqual({
+    expect(describeMarked({ status: "done", log: warned, unarchived: false, session: null })).toEqual({
       tone: "warning",
       headline: "The task is done now",
       code: null,
@@ -855,8 +856,8 @@ describe("what a command answered with", () => {
         "It is saved. A search of the library may be stale; do not save it a second time.",
       ],
     });
-    expect(describeMarked({ status: "agreed", log: written, unarchived: false })).toMatchObject({ tone: "success", headline: "The task is agreed now" });
-    expect(describeMarked({ status: "idea", log: null, unarchived: false })).toEqual({
+    expect(describeMarked({ status: "agreed", log: written, unarchived: false, session: null })).toMatchObject({ tone: "success", headline: "The task is agreed now" });
+    expect(describeMarked({ status: "idea", log: null, unarchived: false, session: null })).toEqual({
       tone: "neutral",
       headline: "The task is an idea already",
       code: null,
@@ -1179,9 +1180,19 @@ describe("the archive", () => {
     expect(describeShelved(shelved("new_word", false))).toMatchObject({ tone: "neutral", headline: "new_word", code: "new_word" });
   });
 
+  it("says what became of a dropped task's session beside the mark", () => {
+    const written: LogLineView = { written: true, account: "wrote tasks/0003.md", why_not: null, warning: null };
+    expect(describeMarked({ status: "dropped", log: written, unarchived: false, session: "session 2db186c2 was stopped because its task was dropped." })).toEqual({
+      tone: "success",
+      headline: "The task is dropped now",
+      code: null,
+      lines: ["The task's log: wrote tasks/0003.md", "Its session: session 2db186c2 was stopped because its task was dropped."],
+    });
+  });
+
   it("says when a mark took a task out of the archive, and counts the archive with the project", () => {
     const written: LogLineView = { written: true, account: "wrote tasks/0003.md", why_not: null, warning: null };
-    expect(describeMarked({ status: "agreed", log: written, unarchived: true }).lines).toEqual([
+    expect(describeMarked({ status: "agreed", log: written, unarchived: true, session: null }).lines).toEqual([
       "It is no longer archived: only a done task stays in the archive.",
       "The task's log: wrote tasks/0003.md",
     ]);
@@ -1262,10 +1273,37 @@ describe("a start that waits for room", () => {
     expect(describeStartCancel({ cancelled: false, state: "claimed", text: "already claimed." })).toEqual({ tone: "warning", headline: "Cancel the waiting start: not done", code: "claimed", lines: ["already claimed."] });
   });
 
-  it("says before a start or a cancel that a done idle session may be stopped for room, and that a cancel does not undo that", () => {
-    expect(START_WORDS).toContain("it may stop the idle session of a task marked done whose last turn end said nothing is in flight or scheduled");
-    expect(START_WORDS).toContain("keeps its run, worktree and conversation");
-    expect(CANCEL_START_WORDS).toContain("a session bot-hq already stopped to make room for it stays stopped");
+  it("says before a start that the limit counts tasks in progress, and that nothing is stopped to make room", () => {
+    expect(START_WORDS).toContain("The limit counts tasks in progress: a task marked done or dropped holds no place while its session is idle or asleep, so nothing is stopped to make room");
+    expect(START_WORDS).not.toContain("it may stop");
+    expect(CANCEL_START_WORDS).toContain("its launch goes on and is not undone");
+    expect(CANCEL_START_WORDS).not.toContain("stopped");
+  });
+
+  it("says a session Claude Code retired as that, with what settles it, and offers what reaches it", () => {
+    const retired = {
+      session: "2db186c2-7d3d-43d9-9ecd-d75125f27323",
+      sight: "unknown",
+      waiting_for: null,
+      unknown_because: "session_retired: Claude Code's list shows this session's row as `blocked` with no process id and no status",
+      identity_doubt: null,
+      refused: [] as string[],
+    };
+    expect(retiredByClaudeCode(retired)).toBe(true);
+    expect(sightWords(retired)).toMatchObject({ label: "Retired", tone: "neutral" });
+    const notes = sightNotes(retired);
+    expect(notes).toHaveLength(1);
+    expect(notes[0].tone).toBe("neutral");
+    expect(notes[0].text).toContain("retired this session's worker after about an hour at a prompt");
+    expect(notes[0].text).toContain("settles it with Claude Code's own stop when a message waits for it, when you stop it, or when you open its terminal");
+    expect(terminalNote(retired)).toBeNull();
+    // Any other row that does not say is still not known, in the words it had.
+    const unsaid = { ...retired, unknown_because: "row_unclear: its state is `suspended`", refused: ["deliver_now", "stop", "open"] };
+    expect(retiredByClaudeCode(unsaid)).toBe(false);
+    expect(sightWords(unsaid).label).toBe("Not known");
+    // And a retired one whose short id is in doubt is said with that doubt, as any row that is not known.
+    const doubted = { ...retired, identity_doubt: "short_id_in_doubt: its row's short id is not the one the run recorded", refused: ["deliver_now", "stop", "open", "remove"] };
+    expect(sightNotes(doubted)[0].text).toContain("Which session its short id names is in doubt too");
   });
 
   it("tells each stop made to make room as it ended, and a process seen apart from a stop not confirmed", () => {

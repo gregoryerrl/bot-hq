@@ -34,10 +34,14 @@
 //! are refused here, in code, and written down. Putting a task on hold and
 //! taking it off are the user's too; that refusal is an error to the caller
 //! and no operation, so whoever passes the Driver's requests on keeps it.
-//! bot-hq makes two stops of its own, asked for by nobody, and neither holds
+//! bot-hq makes three stops of its own, asked for by nobody, and none holds
 //! the task: of a session at rest, to wake it with the message that waits
-//! ([`Runner::pump`]), and of a session that is done with, to make room for
-//! its project's first waiting start ([`Runner::try_waiting`]).
+//! ([`Runner::pump`]); of a session Claude Code's service retired, to settle
+//! its row before it is woken, stopped or opened ([`Runner::settle_retired`]);
+//! and of the session of a task that was dropped ([`Runner::stop_dropped`]).
+//! Nothing is stopped to make room for a start: a project's limit is on
+//! tasks in progress, and a finished task's session that is not at work
+//! holds no place ([`Runner::others_in`]).
 //!
 //! **A stop the user asks for holds the task first.** Nothing more is sent
 //! to the session by itself from that moment, whether the session then
@@ -146,7 +150,6 @@
 //! with one exception that has to exist: a start whose reply was lost is
 //! found again by the name bot-hq gave it, which no other session can have.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -158,7 +161,7 @@ use serde_json::json;
 use sqlx::Row;
 
 use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
-use crate::native::claude_cli::{read_removal, read_reply, read_stop, ClaudeCli, CliReply, Ran, Reply, Told};
+use crate::native::claude_cli::{read_removal, read_reply, read_service, read_stop, ClaudeCli, CliReply, Ran, Reply, Service, Told};
 use crate::native::db::{now, NativeDb};
 use crate::native::deferred;
 use crate::native::followups::{Again, Claimed, FollowUps, Route};
@@ -228,11 +231,23 @@ pub struct Waits {
     /// measured on 2.1.328). A start keeps the project's turn for this long
     /// at most: see [`Runner::until_placed`].
     pub placed: Duration,
+    /// Between two tries to settle a session Claude Code's service retired
+    /// ([`Runner::settle_retired`]), after one that did not settle it: a
+    /// stop that cannot be run (the service is down) is not asked for again
+    /// at every look.
+    pub settle_again: Duration,
 }
 
 impl Default for Waits {
     fn default() -> Self {
-        Self { stopped: Duration::from_secs(20), listed: Duration::from_secs(5), poll: Duration::from_millis(500), settle: Duration::from_secs(15), placed: Duration::from_secs(10) }
+        Self {
+            stopped: Duration::from_secs(20),
+            listed: Duration::from_secs(5),
+            poll: Duration::from_millis(500),
+            settle: Duration::from_secs(15),
+            placed: Duration::from_secs(10),
+            settle_again: Duration::from_secs(300),
+        }
     }
 }
 
@@ -342,6 +357,22 @@ enum ToStop {
     Cannot(&'static str, String),
 }
 
+/// What became of settling a session Claude Code's service retired: see
+/// [`Runner::settle_retired`].
+enum Settled {
+    /// It was told to stop, and its row is the stopped row now: it has no
+    /// process, as the list says.
+    NoProcess,
+    /// The stop reached nobody, because Claude Code's background service is
+    /// not running and its roster holds no worker: no background session has
+    /// a process ([`Service::DownWithNoWorkers`]). The row is as it was; the
+    /// session can be woken from it on this word, and a wake starts the
+    /// service again.
+    ServiceDown,
+    /// It was not settled: what it came to instead.
+    Not(Report),
+}
+
 /// What ends a run's view for the runner, before the runner stops or removes
 /// the run's session ([`Runner::set_detach`]). It is the views'
 /// (`src/native/view.rs`). Both are asked while the runner holds the run's
@@ -440,38 +471,6 @@ impl Unseen {
     }
 }
 
-/// What became of a try to make room for a start that waits: see
-/// [`Runner::make_room`].
-enum Room {
-    /// A session was stopped for it, and the list showed it with no
-    /// process: its session id, its task's number, and the stop's
-    /// operation.
-    Made { session: String, number: i64, op: i64 },
-    /// Nothing was written down for a stop: why, in words that follow why
-    /// the start waits (they open with ". "), so that what the look before
-    /// saw still stands as the last word on the project.
-    NotMade(String),
-    /// A stop was written down and nothing was sent (not attempted, or not
-    /// run): what came of it, in words of their own. The try's own later
-    /// look may have seen otherwise than the look before it, so that one is
-    /// no word on the project any more.
-    NotSent(String),
-    /// A stop was sent, and whether it stopped the session is not known:
-    /// what is known, in words of their own. What the look before the stop
-    /// saw is no word on the project any more.
-    NotKnown(String),
-}
-
-/// The sessions [`Runner::room_for`] found that could be stopped to make
-/// room, in the order they would be tried: each with its task and its
-/// session id; the words for the idle sessions that could not be; and the
-/// project's limit they were counted against.
-struct Candidates {
-    found: Vec<(i64, Run, String)>,
-    why_not: Vec<String>,
-    limit: i64,
-}
-
 /// What else of a project holds a place: see [`Runner::others_in`].
 struct Others {
     running: i64,
@@ -497,6 +496,17 @@ struct Run {
     /// The run's own worktree, once the list has shown its session there:
     /// see [`own_worktree_seen`].
     own_worktree: Option<String>,
+    /// What its task is said to be now (`tasks.status`): a task marked done
+    /// or dropped is finished with, and its session holds a place only
+    /// while it is at work ([`Runner::others_in`]).
+    task_status: String,
+}
+
+impl Run {
+    /// Whether the run's task is finished with: marked done, or dropped.
+    fn finished(&self) -> bool {
+        matches!(self.task_status.as_str(), "done" | "dropped")
+    }
 }
 
 /// The name bot-hq gives a run's session: which project, task and run it is,
@@ -532,8 +542,11 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 /// project's checkout itself: what the rules about the checkout ask.
 ///
 /// A live process's listed folder takes precedence. For a verified stopped
-/// row or the observed startup row, use the run's recorded worktree if
-/// available. An ambiguous listing keeps the shared checkout reserved.
+/// row, the observed startup row, or the row a retirement leaves
+/// ([`retired_row`]: no process is listed for it, and the list names the
+/// checkout for every session without one), use the run's recorded worktree
+/// if available. Any other ambiguous listing keeps the shared checkout
+/// reserved.
 fn in_a_place_of_its_own(listed: &Registry, run: &Run, sight: &Sight, checkout: &Path) -> bool {
     let Some(session) = run.session.as_deref() else { return false };
     let row = registry::row_of(listed, session);
@@ -547,7 +560,18 @@ fn in_a_place_of_its_own(listed: &Registry, run: &Run, sight: &Sight, checkout: 
             && r.id.as_deref().is_some_and(|id| id.len() == 8 && session.starts_with(id))
             && r.cwd.is_some() && r.pid.is_none_or(|pid| pid > 0)
     });
-    (matches!(sight, Sight::NoProcess) || starting) && (run.own_worktree.is_some() || elsewhere)
+    (matches!(sight, Sight::NoProcess) || starting || retired_row(listed, run, session)) && (run.own_worktree.is_some() || elsewhere)
+}
+
+/// Whether the list shows the run's session as the row Claude Code's service
+/// leaves of a worker it retired ([`registry::retired`]: the session's one
+/// row, by its full id, read whole), under a short id that is the run's own
+/// beyond doubt ([`own_short`]: the one it recorded, carried by no other
+/// row). That row is what [`Runner::settle_retired`] acts on, and nothing
+/// wider. It is found by the session's id, as every row of a run is; the
+/// name it carries is not asked, as it is not asked by the user's Stop.
+fn retired_row(listed: &Registry, run: &Run, session: &str) -> bool {
+    registry::retired(listed, session) && own_short(Some(listed), run).is_ok()
 }
 
 /// Where a run's own worktree is: under the project's checkout, in the
@@ -678,38 +702,6 @@ fn identity_doubt_of(listed: Option<&Registry>, run: &Run, session: &str, sight:
     registry::identity_doubt(listed?, session, run.short.as_deref(), sight, why)
 }
 
-/// The short id of the run's session, when Claude Code's list shows it as
-/// one that may be stopped to make room ([`Runner::make_room`]): idle, with
-/// a process id; the run's own beyond doubt ([`own_short`]: its full id
-/// with the short id the run recorded, no other session with that short
-/// id, and nothing in the list that cannot be read); a background session
-/// under the run's own name, and the only session listed under that name;
-/// and done by Claude Code's own word for its state. A row that lacks any
-/// of it says nothing that a stop could be made on: a missing process id
-/// least of all. `Err` says what is missing, in words.
-fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, Cow<'static, str>> {
-    if registry::sight(Some(listed), session) != Sight::Idle {
-        return Err("the list does not show it idle with a process".into());
-    }
-    let short = own_short(Some(listed), run).map_err(|(_, why)| why)?;
-    let Some(row) = registry::row_of(listed, session) else {
-        return Err("the list does not show its row beyond doubt".into());
-    };
-    let shown_as_it_should_be = row.kind.as_deref() == Some("background")
-        && row.pid.is_some_and(|pid| pid > 0)
-        && row.status.as_deref() == Some("idle")
-        && row.state.as_deref() == Some("done")
-        && row.waiting_for.is_none()
-        && row.name.as_deref() == Some(run.name.as_str());
-    if !shown_as_it_should_be {
-        return Err("the list does not show it as the run's own background session, done, idle and with a process".into());
-    }
-    if registry::named(listed, &run.name).len() != 1 {
-        return Err("more than one session is listed under its run's name".into());
-    }
-    Ok(short)
-}
-
 /// The remedies the runner refuses, whoever asks, on the evidence a run's
 /// look records: `runs.sight`; for `unknown` its reason
 /// (`runs.unknown_because`, `<code>: <words>`); and what puts in doubt the
@@ -731,6 +723,10 @@ fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, C
 ///   nothing is set going, stopped or attached on a guess. A removal too,
 ///   unless the reason is the session's own row (`row_unclear`): which row
 ///   is the session's is then beyond doubt, and the removal goes by it.
+///   But for the row a retirement leaves (`session_retired`): none. Each
+///   remedy settles that session first, with Claude Code's own stop
+///   ([`Runner::settle_retired`]), and goes on from what the list shows
+///   then.
 /// - `unknown` with no reason written (no look of this build has been
 ///   made), and a word this build does not know: all four.
 ///
@@ -738,8 +734,10 @@ fn own_idle_row(listed: &Registry, run: &Run, session: &str) -> Result<String, C
 /// id in doubt ([`own_short`]; a session seen alive is reported as alive
 /// beside such a doubt, and one seen with no process as that):
 ///
-/// - `short_id_in_doubt`: of a session seen alive, all four (Deliver now and
-///   Stop stop it by its short id); of one with no process, the terminal
+/// - `short_id_in_doubt`: of a session seen alive, and of one whose row is
+///   what a retirement leaves, all four (Deliver now and Stop stop it by its
+///   short id, and so does what settles a retired one); of one with no
+///   process, the terminal
 ///   and a removal (a wake goes by the full id, and a stop finds nothing to
 ///   stop); beside its own row that does not say, a removal too. A wake's
 ///   answer, which names a short id, is still read as ever: a session is
@@ -762,13 +760,17 @@ pub fn refused_on(sight: &str, unknown_because: Option<&str>, identity_doubt: Op
     let by_the_sight: &[&str] = match sight {
         "working" | "idle" | "waiting" | "no_process" => &[],
         "gone" => return ALL[..3].to_vec(),
+        // The row a retirement leaves: each of them settles it first (`Runner::settle_retired`).
+        "unknown" if code(unknown_because) == Some(registry::RETIRED) => &[],
         "unknown" if code(unknown_because) == Some("row_unclear") => &ALL[..3],
         _ => return ALL.to_vec(),
     };
     let alive = matches!(sight, "working" | "idle" | "waiting");
+    // What a retirement leaves is settled by its short id, whatever is asked of it.
+    let retired = sight == "unknown" && code(unknown_because) == Some(registry::RETIRED);
     let by_the_doubt: &[&str] = match code(identity_doubt) {
         None => &[],
-        Some("short_id_in_doubt") if alive => &ALL,
+        Some("short_id_in_doubt") if alive || retired => &ALL,
         Some("short_id_in_doubt") => &["open", "remove"],
         Some("attach_in_doubt") => &["open"],
         Some(_) => &ALL,
@@ -830,11 +832,6 @@ pub struct Runner {
     /// launch.
     #[cfg(test)]
     after_the_claim: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
-    /// For the tests: when set, a stop to make room says so on the first
-    /// once everything before it is asked, and waits at the second before
-    /// it is written down.
-    #[cfg(test)]
-    before_the_admission: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl Runner {
@@ -854,13 +851,11 @@ impl Runner {
             after_the_journal: Default::default(),
             #[cfg(test)]
             after_the_claim: Default::default(),
-            #[cfg(test)]
-            before_the_admission: Default::default(),
         }
     }
 
-    /// A delivery at rest, or a stop to make room, has written its try
-    /// down: held here when the test says so.
+    /// A delivery at rest, or the settling of a retired session, has written
+    /// its try down: held here when the test says so.
     #[cfg(test)]
     async fn journaled(&self) {
         let gate = self.after_the_journal.lock().unwrap().clone();
@@ -1010,16 +1005,6 @@ impl Runner {
         lock.lock_owned().await
     }
 
-    /// Be the one operation on `task_id` now, or not at all: nothing is
-    /// waited for. For whoever holds a project's turn
-    /// ([`Self::one_activation_in`]) and would act on another task of it:
-    /// an operation on that task may itself wait for the project's turn, so
-    /// waiting for it there could wait for good.
-    fn now_or_not(&self, task_id: i64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let lock = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(task_id).or_default().clone();
-        lock.try_lock_owned().ok()
-    }
-
     /// Wait to be the one start or wake in `project`, from the look at what
     /// else runs there to the session's showing in the list.
     pub(crate) async fn one_activation_in(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1130,10 +1115,11 @@ impl Runner {
             settings: row.try_get("launch_settings_path")?,
             set_going_at: row.try_get("set_going_at")?,
             own_worktree: row.try_get("own_worktree")?,
+            task_status: row.try_get("task_status")?,
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, t.number \
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, t.number, t.status AS task_status \
         FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
@@ -1149,16 +1135,35 @@ impl Runner {
     }
 
     /// What else of the project holds a place right now, as the list shows
-    /// it: how many sessions other than `except`'s are running, and the
-    /// task, if any, whose session is in the checkout itself. A session
-    /// with no process, or gone from the list, holds no place; but one with
-    /// a wake that is not settled, one that was set going a moment ago, one
-    /// that is open in a view (whoever types there wakes it), or one an
-    /// opening may still wake, holds its place whatever the list shows. One
-    /// whose state or place
-    /// cannot be told counts as running, and as in the checkout. And one
-    /// that is not counted still keeps others out of the checkout it was
-    /// in while a removal of it is not settled.
+    /// it: how many sessions other than `except`'s count against the
+    /// project's limit, and the task, if any, whose session is in the
+    /// checkout itself.
+    ///
+    /// **The limit is on tasks in progress.** A session counts when its
+    /// task is not finished with (not marked done or dropped), whatever the
+    /// session is doing; and a finished task's session counts only while it
+    /// is at work: working or waiting for a person, about to be set going
+    /// by bot-hq itself (a wake that is not settled, a start or wake made a
+    /// moment ago), or in a state the list does not tell. A finished task's
+    /// session that is idle, asleep, or retired by Claude Code's service
+    /// holds no place, with its terminal open or not: the limit is on what
+    /// bot-hq starts and wakes, and a session its user types into counts
+    /// from the next look on, while it works. (It is counted again by the
+    /// wake that would set it going: a wake asks the same of the others.)
+    ///
+    /// A session with no process, or gone from the list, holds no place;
+    /// but one with a wake that is not settled, one that was set going a
+    /// moment ago, one that is open in a view (whoever types there wakes
+    /// it), or one an opening may still wake, holds its place whatever the
+    /// list shows. Of a finished task's sleeping session only what may
+    /// still launch its worker does: a wake or a start of bot-hq's own, and
+    /// an opening in a terminal that is not settled, through to its end
+    /// (EYES-2 `229653ae`); a view that is merely on record as open does
+    /// not. One whose state or place cannot be told counts as running, and
+    /// as in the checkout: but the row a retirement leaves is told
+    /// ([`retired_row`]), and such a session is where its run recorded it.
+    /// And one that is not counted still keeps others out of the checkout it
+    /// was in while a removal of it is not settled.
     async fn others_in(&self, name: &str, project: &Project, listed: &Registry, except: Option<i64>) -> Result<Others> {
         let mut others = Others { running: 0, in_checkout: None, holders: Vec::new() };
         for other in self.live_runs_in(name).await? {
@@ -1172,12 +1177,16 @@ impl Runner {
             // No process, or no row at all: no place is held, unless something may still set the
             // session going. A wake that is not settled may still arrive; a missing row does not
             // say it cannot. And a start or a wake that answered a moment ago may not show yet.
-            let holds_no_place = match sight {
-                Sight::Gone | Sight::NoProcess => {
-                    !(other.attached || self.wake_unsettled(other.id).await? || self.attach_unsettled(other.id).await? || self.going(&other).await? != Going::No)
-                }
-                _ => false,
+            let asleep = matches!(sight, Sight::Gone | Sight::NoProcess);
+            // What may still set a sleeping session going: bot-hq's own wake or start; an opening
+            // in a terminal that is not settled (its client may still launch the worker); and a
+            // view that is on record as open, with no such opening.
+            let (set_going_by_us, opening, viewed) = if asleep {
+                (self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No, self.attach_unsettled(other.id).await?, other.attached)
+            } else {
+                (false, false, false)
             };
+            let holds_no_place = asleep && !set_going_by_us && !opening && !viewed;
             // In a place of its own only when the list says where it is, and that is not the checkout.
             let in_a_place_of_its_own = in_a_place_of_its_own(listed, &other, &sight, &project.checkout_path);
             if holds_no_place {
@@ -1191,8 +1200,20 @@ impl Runner {
                 }
                 continue;
             }
-            others.running += 1;
-            others.holders.push((other.task_number, sight.as_str()));
+            // A finished task's session counts only while it is at work, or may be.
+            let counted = !other.finished()
+                || match &sight {
+                    Sight::Working | Sight::Waiting(_) => true,
+                    Sight::Idle => false,
+                    Sight::Unknown => !other.session.as_deref().is_some_and(|session| retired_row(listed, &other, session)),
+                    // Asleep: only what may still launch its worker holds its place, through to
+                    // its end. A view on record with no opening under way launches nothing.
+                    Sight::NoProcess | Sight::Gone => set_going_by_us || opening,
+                };
+            if counted {
+                others.running += 1;
+                others.holders.push((other.task_number, sight.as_str()));
+            }
             if !in_a_place_of_its_own {
                 others.in_checkout.get_or_insert(other.task_number);
             }
@@ -1432,13 +1453,12 @@ impl Runner {
         let others = self.others_in(name, project, listed, None).await?;
         let limit = self.limit_of(name).await?;
         if others.running >= limit {
-            // Which sessions hold the places, as the list shows them: a session that is idle holds
-            // its place as long as its process lives. Nothing here stops it: only a start that waits
-            // may have one stopped for it, and says so ([`Self::make_room`]).
+            // Which sessions hold the places, as the list shows them: the session of a task in
+            // progress holds its place as long as its process lives, idle or not. Nothing stops it.
             let holders = others.holders.iter().map(|(number, sight)| format!("task {number} ({sight})")).collect::<Vec<_>>().join(", ");
             let mut text = format!("{} tasks of `{name}` are running; its limit is {limit}. Holding places: {holders}", others.running);
             if others.holders.iter().any(|(_, sight)| *sight == "idle") {
-                text.push_str(". An idle session holds its place until its process ends or it is stopped");
+                text.push_str(". A task that is not marked done or dropped holds its place while its session lives, idle or not");
             }
             return Ok(Some(("at_capacity", text)));
         }
@@ -1504,8 +1524,7 @@ impl Runner {
     /// a start checks is checked again, now, inside the task's turn and the
     /// project's; and only then is it claimed, in one change with its start
     /// operation, before anything is launched. `brief` reads the task's
-    /// brief as it is at that moment, once it is known that there is room,
-    /// or that a session could be stopped to make some.
+    /// brief as it is at that moment, once it is known that there is room.
     ///
     /// A request that no longer waits, or that is not the project's first,
     /// is left alone. One whose task, run, hold, project or checkout is no
@@ -1513,14 +1532,12 @@ impl Runner {
     /// finds no room waits on, paced. A claim is spent once: it is never
     /// made again for the same request, whatever its launch comes to.
     ///
-    /// **Room made by a stop.** When the project is at its limit, and the
-    /// request is valid whole and its brief was read, one session that is
-    /// done with may be stopped for it ([`Self::make_room`]). The launch
-    /// follows in the same turns only once a list read anew shows that
-    /// session with no process and the project with room; then it is the
-    /// claim and launch of any waiting start, and the request is launched
-    /// once. Otherwise the request waits on, and its text says what became
-    /// of the stop.
+    /// **Nothing is stopped to make room.** A project's limit is on tasks in
+    /// progress ([`Self::others_in`]): a finished task's session that is
+    /// idle, asleep or retired holds no place, so every place that is held
+    /// belongs to a task that is not finished with, or to a session at
+    /// work. A start that finds no room waits until one of those ends, is
+    /// marked done, or is dropped.
     pub(crate) async fn try_waiting<B, BF>(&self, request: i64, brief: B) -> Result<deferred::Tried>
     where
         B: FnOnce(i64) -> BF,
@@ -1561,62 +1578,15 @@ impl Runner {
         let Some(listed) = self.listed().await else {
             return waits("registry_unreadable", "Claude Code's list of sessions cannot be read, so what else runs in the project is not known".into(), true).await;
         };
-        // A stop to make room whose command answered, and whose session this list shows with no
-        // process, is settled as made: it holds nothing back any more.
-        self.settle_room_stops_seen(&asked.project, &listed).await?;
-        // The brief is read once: when there is room, or before a session is stopped to make room.
-        let mut brief = Some(brief);
-        let mut prompt = None;
+        // No room, by the limit or by the checkout: the start waits, and is looked at again in time.
+        // Nothing is stopped for it: a finished task's session that is not at work holds no place
+        // ([`Self::others_in`]), so every place that is held is held by a task in progress.
         if let Some((code, text)) = self.no_room(&asked.project, &project, &listed).await? {
-            // A session is stopped to make room only for a project at its limit, and only for its first
-            // request, once that is valid whole: every other lack of room waits as it did.
-            if code != "at_capacity" {
-                return waits(code, text, false).await;
-            }
-            // Whether any session could be stopped is found without taking anything: where none could,
-            // the start waits as it did, and its brief is not read for it.
-            let candidates = match self.room_for(&asked, &task, &project, &listed).await? {
-                Ok(candidates) => candidates,
-                Err(why) => return waits(code, format!("{text}{why}"), false).await,
-            };
-            // Read before any session is touched: a request that could not be launched stops nothing.
-            let read = brief.take().context("the brief was read twice")?;
-            prompt = match self.brief_for(request, task.id, read).await? {
-                Ok(prompt) => Some(prompt),
-                Err(tried) => return Ok(tried),
-            };
-            match self.make_room(&asked, &task, &project, &listed, candidates).await? {
-                Room::NotMade(why) => return waits(code, format!("{text}{why}"), false).await,
-                // Once a stop was written down, what the look before it saw is no word on the project
-                // any more: only what came of the stop is said, and the next look asks anew.
-                Room::NotSent(said) => return waits("rechecking", said, false).await,
-                Room::NotKnown(said) => return waits("stop_not_known", said, false).await,
-                Room::Made { session, number, op } => {
-                    // Room is believed from a list read anew, and only from one that shows the
-                    // stopped session with no process: never from the stop's own answer.
-                    let made = format!("Task {number}'s session was stopped to make room for this start (operation {op})");
-                    let Some(fresh) = self.listed().await else {
-                        let text = format!("Claude Code's list of sessions cannot be read, so what else runs in the project is not known. {made}");
-                        return waits("registry_unreadable", text, true).await;
-                    };
-                    let sight = registry::sight(Some(&fresh), &session);
-                    if sight != Sight::NoProcess {
-                        let text = format!("{made}, and the list read since does not show it with no process (what it shows of it: {}): the start is looked at again", sight.as_str());
-                        return waits("rechecking", text, false).await;
-                    }
-                    if let Some((code, text)) = self.no_room(&asked.project, &project, &fresh).await? {
-                        // The look read since is the latest word on the project.
-                        return waits(code, format!("{text}. {made}"), false).await;
-                    }
-                }
-            }
+            return waits(code, text, false).await;
         }
-        let prompt = match prompt {
-            Some(prompt) => prompt,
-            None => match self.brief_for(request, task.id, brief.take().context("the brief was read twice")?).await? {
-                Ok(prompt) => prompt,
-                Err(tried) => return Ok(tried),
-            },
+        let prompt = match self.brief_for(request, task.id, brief).await? {
+            Ok(prompt) => prompt,
+            Err(tried) => return Ok(tried),
         };
         // The claim: its start operation and the request's new state in one change, which asks
         // once more, in its own statement, everything that may have changed outside the task's
@@ -1698,499 +1668,6 @@ impl Runner {
         }
     }
 
-    /// The sessions that could be stopped to make room for the first start
-    /// that waits in a project at its limit, as `listed` shows them, found
-    /// and decided without taking anything and without the request's brief:
-    /// `Err` says why none could, in words that follow why the start waits;
-    /// `Ok` gives them in the order they would be tried, with the words for
-    /// the idle sessions that could not. Asked first, so that a project in
-    /// which nothing could be stopped never has the request's brief read for
-    /// it: that is read only when there is room, or when a stop could make
-    /// some. What has to hold of a session: see [`Self::make_room`].
-    async fn room_for(&self, asked: &deferred::Waiting, waiting: &Task, project: &Project, listed: &Registry) -> Result<Result<Candidates, String>> {
-        let name = asked.project.as_str();
-        if let Some((op, number)) = self.room_stop_unsettled(name).await? {
-            return Ok(Err(format!(
-                ". Task {number}'s session was to be stopped to make room earlier (operation {op}), and that is not settled: no other session is stopped to make room until it is, or until you give it up on task {number}"
-            )));
-        }
-        let limit = self.limit_of(name).await?;
-        let (mut found, mut why_not) = (Vec::new(), Vec::new());
-        for (task_id, run) in self.room_candidates(name, waiting.id).await? {
-            let Some(session) = run.session.clone() else { continue };
-            // Only a session the list shows idle could be stopped; the others are not spoken of.
-            if registry::sight(Some(listed), &session) != Sight::Idle {
-                continue;
-            }
-            match self.why_not_stopped(task_id, &run, &session, listed, project, name, limit).await? {
-                Some(why) => why_not.push(format!("task {} ({why})", run.task_number)),
-                None => found.push((task_id, run, session)),
-            }
-        }
-        if found.is_empty() {
-            return Ok(Err(if why_not.is_empty() { String::new() } else { format!(". Not stopped to make room: {}", why_not.join("; ")) }));
-        }
-        Ok(Ok(Candidates { found, why_not, limit }))
-    }
-
-    /// Make room for the first start that waits in a project at its limit,
-    /// by stopping one session that is done with: bot-hq's own stop, asked
-    /// for by nobody, on record under the request's asker. Asked by
-    /// [`Self::try_waiting`] alone, inside the request's task's turn and the
-    /// project's, once the request is valid whole, [`Self::room_for`] found
-    /// `candidates`, and the request's brief was read.
-    ///
-    /// A session is stopped only when all of this holds of it, asked of the
-    /// list that showed the project at its limit, again once its task is
-    /// this try's own, again of a list read anew, and the database's part
-    /// once more in the statement that writes the stop down
-    /// ([`Self::why_not_stopped`], [`Self::admit_room_stop`]):
-    ///
-    /// - its task is of the project and marked done, and is not on hold;
-    /// - its run is not over, and not open in a task's terminal;
-    /// - nothing begun for its task is unsettled (an opening, a wake, a
-    ///   stop, a removal, a "deliver now", a start, a giving up), but for
-    ///   what was begun for one of its runs that is over;
-    /// - no message of its run waits, is on its way, or was never seen to
-    ///   arrive;
-    /// - Claude Code's list shows it idle with a process id, as the run's
-    ///   own background session beyond doubt ([`own_idle_row`]);
-    /// - its last turn end said that nothing is in flight and nothing is
-    ///   scheduled, and that word still stands ([`crate::native::rest`]). So
-    ///   never after a restart of the app, before a turn end says it anew;
-    /// - stopping it alone makes room: the project is at its limit with it,
-    ///   below it without it, and no other task's session is in the checkout
-    ///   itself.
-    ///
-    /// **One session per try, and none while another such stop is
-    /// unsettled.** The candidates are the project's sessions that the list
-    /// shows idle, the one whose turn ended longest ago first. A candidate's
-    /// task is taken only if nobody has it ([`Self::now_or_not`]): the
-    /// project's turn is held here, and an operation on that task may be
-    /// waiting for it. The first that passes is the one: whatever its stop
-    /// comes to, no other is tried before the request's next look. And no
-    /// session is stopped to make room while an earlier stop to make room in
-    /// the project, of a run that is not over, is under way or not known:
-    /// that one may still stop its session, and room may come of it.
-    ///
-    /// The stop itself: [`Self::stop_for_room`].
-    async fn make_room(&self, asked: &deferred::Waiting, waiting: &Task, project: &Project, listed: &Registry, candidates: Candidates) -> Result<Room> {
-        let name = asked.project.as_str();
-        let Candidates { found, mut why_not, limit } = candidates;
-        for (task_id, run, session) in found {
-            let Some(_its_turn) = self.now_or_not(task_id) else {
-                why_not.push(format!("task {} (something else is being done for it right now)", run.task_number));
-                continue;
-            };
-            // What was read before its turn was taken is read again.
-            let Some(run) = self.live_run(task_id).await?.filter(|now| now.id == run.id && now.session.as_deref() == Some(session.as_str())) else {
-                why_not.push(format!("task {} (its run changed)", run.task_number));
-                continue;
-            };
-            if let Some(why) = self.why_not_stopped(task_id, &run, &session, listed, project, name, limit).await? {
-                why_not.push(format!("task {} ({why})", run.task_number));
-                continue;
-            }
-            // The one: whatever its stop comes to, no other session is tried in this look.
-            return self.stop_for_room(asked, waiting, task_id, &run, &session, project, limit).await;
-        }
-        Ok(Room::NotMade(format!(". Not stopped to make room: {}", why_not.join("; "))))
-    }
-
-    /// A stop to make room whose command answered that it was done, and that
-    /// was left not known only because the list did not show its session
-    /// with no process in time (`still_running`, `stop_unconfirmed`), is
-    /// settled once a list shows that session with no process: its command
-    /// is not on its way any more, and the session has none. It is settled
-    /// as `no_process_later`, not as stopped: the user's own Stop, or the
-    /// session's own end, would look the same. One whose command's own
-    /// answer is not known (`outcome_unknown`) is left as it is: it may still
-    /// arrive, so only the user's "give it up" settles it. Its task is taken
-    /// only if nobody has it, and it is written only while it is still not
-    /// known.
-    async fn settle_room_stops_seen(&self, project: &str, listed: &Registry) -> Result<()> {
-        let sql = format!(
-            "SELECT x.id, x.task_id, r.claude_session_id, x.outcome FROM ops x JOIN tasks t ON t.id = x.task_id JOIN runs r ON r.id = x.run_id
-              WHERE t.project = ? AND x.state = 'unknown' AND r.ended_at IS NULL AND {} ORDER BY x.id",
-            deferred::IS_ROOM_STOP
-        );
-        let open: Vec<(i64, i64, Option<String>, Option<String>)> = sqlx::query_as(&sql).bind(project).fetch_all(self.db.pool()).await?;
-        for (op, task, session, outcome) in open {
-            let answered = outcome.as_deref().is_some_and(|outcome| outcome.starts_with("still_running:") || outcome.starts_with("stop_unconfirmed:"));
-            let Some(session) = session.filter(|_| answered) else { continue };
-            if registry::sight(Some(listed), &session) != Sight::NoProcess {
-                continue;
-            }
-            let Some(_its_turn) = self.now_or_not(task) else { continue };
-            // Settled, and not said to be this stop's doing: the user's own Stop, or the session's own
-            // end, would look the same.
-            let text = format!(
-                "no_process_later: its command had answered, and a later look showed the session with no process; whether this stop or something else ended it is not told apart. Before that: {}",
-                outcome.unwrap_or_default()
-            );
-            sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ? WHERE id = ? AND state = 'unknown'").bind(text).bind(now()).bind(op).execute(self.db.pool()).await?;
-        }
-        Ok(())
-    }
-
-    /// The project's sessions that could be stopped to make room for task
-    /// `except`'s start: every run of another task of the project that is
-    /// not over, with its task's id, the one whose turn ended longest ago
-    /// first. Which of them may be stopped is [`Self::why_not_stopped`]'s.
-    async fn room_candidates(&self, project: &str, except: i64) -> Result<Vec<(i64, Run)>> {
-        let sql = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, t.number, t.id AS task_id
-                     FROM runs r JOIN tasks t ON t.id = r.task_id
-                    WHERE t.project = ? AND t.id != ? AND r.ended_at IS NULL
-                    ORDER BY COALESCE(r.turn_end_at, r.started_at, ''), r.id";
-        let rows = sqlx::query(sql).bind(project).bind(except).fetch_all(self.db.pool()).await?;
-        rows.iter().map(|row| Ok((row.try_get("task_id")?, Self::run_of(row)?))).collect()
-    }
-
-    /// A stop to make room in `project` that is under way or not known, of
-    /// a run that is not over, if there is one: its operation and its task's
-    /// number. While there is, no other session of the project is stopped
-    /// to make room. (One of a run that is over, by a removal say, can make
-    /// no room any more and stop nothing that matters: it holds nothing
-    /// back, and stays not known on record.)
-    async fn room_stop_unsettled(&self, project: &str) -> Result<Option<(i64, i64)>> {
-        let sql = format!(
-            "SELECT x.id, t.number FROM ops x JOIN tasks t ON t.id = x.task_id
-              WHERE t.project = ? AND x.state IN ('queued', 'running', 'unknown') AND {} AND {} ORDER BY x.id LIMIT 1",
-            deferred::IS_ROOM_STOP,
-            deferred::RUN_NOT_OVER
-        );
-        Ok(sqlx::query_as(&sql).bind(project).fetch_optional(self.db.pool()).await?)
-    }
-
-    /// Why the session of `run` (of the task `task_id`) is not one to stop
-    /// to make room in the project `name`, at its limit `limit`, as `listed`
-    /// shows it: in words, for the request's text. `None` when it is one:
-    /// see [`Self::make_room`] for what has to hold.
-    #[allow(clippy::too_many_arguments)]
-    async fn why_not_stopped(&self, task_id: i64, run: &Run, session: &str, listed: &Registry, project: &Project, name: &str, limit: i64) -> Result<Option<String>> {
-        let (status, hold, of): (String, bool, String) = sqlx::query_as("SELECT status, hold, project FROM tasks WHERE id = ?").bind(task_id).fetch_one(self.db.pool()).await?;
-        if of != name {
-            return Ok(Some("its task is of another project now".into()));
-        }
-        if status != "done" {
-            return Ok(Some(format!("its task is `{status}`, not marked done")));
-        }
-        if hold {
-            return Ok(Some("its task is on hold".into()));
-        }
-        if run.attached {
-            return Ok(Some("it is open in a task's terminal".into()));
-        }
-        let unsettled: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM ops x WHERE x.task_id = ? AND x.state IN ('queued', 'running', 'unknown') AND {}", deferred::RUN_NOT_OVER))
-            .bind(task_id)
-            .fetch_one(self.db.pool())
-            .await?;
-        if unsettled > 0 {
-            return Ok(Some("something begun for its task is not settled".into()));
-        }
-        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state IN ('queued', 'claimed', 'uncertain')").bind(run.id).fetch_one(self.db.pool()).await?;
-        if messages > 0 {
-            return Ok(Some("a message for it waits, is on its way, or was never seen to arrive".into()));
-        }
-        if let Err(why) = own_idle_row(listed, run, session) {
-            return Ok(Some(why.into()));
-        }
-        match self.follow_ups.rests().standing(run.id).word {
-            Some(Word::AtRest) => {}
-            Some(Word::OwnWork) => return Ok(Some("its last turn end named work or a schedule of its own still to come".into())),
-            Some(Word::NotKnown) => return Ok(Some("its last turn end did not say whether anything is still to come".into())),
-            None => return Ok(Some("nothing is known of its rest since something last happened to it: its next turn end says it".into())),
-        }
-        let with_it = self.others_in(name, project, listed, None).await?;
-        let without = self.others_in(name, project, listed, Some(run.id)).await?;
-        if with_it.running < limit {
-            return Ok(Some("the project has room without stopping it".into()));
-        }
-        if without.running >= limit {
-            return Ok(Some("stopping it alone would not make room".into()));
-        }
-        if let Some(number) = without.in_checkout {
-            return Ok(Some(format!("task {number}'s session is in the project's checkout itself, so stopping it would not make room")));
-        }
-        Ok(None)
-    }
-
-    /// Stop the session of `run`, which [`Self::make_room`] chose, for the
-    /// request `asked` of the task `waiting`. The caller holds the
-    /// request's task, the run's task and the project's turn. In this
-    /// order:
-    ///
-    /// 1. a list read anew has to show all [`Self::why_not_stopped`] asks;
-    /// 2. the stop is written down, in one statement that asks the database
-    ///    once more that the request still waits and is the project's first,
-    ///    that its task could still be started, that the project's limit and
-    ///    checkout are as they were, and that the session's task and run are
-    ///    as they were. The request and its asker are on record with it
-    ///    ([`Self::admit_room_stop`]). A cancel of the request that lands
-    ///    before that statement stops nothing; one that lands after it keeps
-    ///    the start from being launched, and does not undo the stop;
-    /// 3. a list read anew has to show the session as before, and the room
-    ///    still to hang on it alone;
-    /// 4. that the stop is about to be sent is written down, in a statement
-    ///    that asks the session's task once more: a hold, a mark, a view, a
-    ///    message or another operation that came meanwhile leaves the
-    ///    session alone ([`Self::room_stop_sending`]);
-    /// 5. the word of rest is taken, and the run asked about once more and
-    ///    moved on, back to back ([`crate::native::rest::Rests::consume`],
-    ///    [`crate::native::rest::Rests::advance_if`]): anything that happened
-    ///    to the session since step 1 (a turn end, activity a look showed,
-    ///    something done to it) leaves it alone. Taken only here, the word
-    ///    outlives a try that stops before it, so a session that is done,
-    ///    and has no turn end coming, can still be stopped by a later look;
-    /// 6. the stop, with nothing waited for since step 5, and the list
-    ///    until it shows the session with no process.
-    ///
-    /// A try that is not made is on record as `not_attempted`; a stop that
-    /// could not be run as `not_run`. A stop whose answer is not known, or
-    /// after which the list does not show the session with no process, is
-    /// not known, and is never repeated: it holds back every other stop to
-    /// make room in the project, and every message to the session, until it
-    /// is settled. One whose command answered is settled as made by a later
-    /// list that shows the session with no process
-    /// ([`Self::settle_room_stops_seen`]); one whose command's answer is not
-    /// known only by the user's "give it up". What breaks off after step 2 is
-    /// settled at once from what is on record ([`Self::room_stop_cut_short`]),
-    /// as [`Self::reconcile`] settles it after a restart. The session's run,
-    /// worktree and conversation are kept: it is stopped, not removed, and
-    /// can be woken again.
-    #[allow(clippy::too_many_arguments)]
-    async fn stop_for_room(&self, asked: &deferred::Waiting, waiting: &Task, task_id: i64, run: &Run, session: &str, project: &Project, limit: i64) -> Result<Room> {
-        let (name, number) = (asked.project.as_str(), run.task_number);
-        // A list read now is as old as its beginning: what it shows of the session is said for its rest first.
-        // Another runner can admit and finish a stop while this one checks the list.
-        // Its completed operation also invalidates this capacity observation.
-        let observed_through: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM ops").fetch_one(self.db.pool()).await?;
-        let began = self.follow_ups.rests().generation(run.id);
-        let Some(listed) = self.listed().await else {
-            return Ok(Room::NotMade(". Claude Code's list could not be read again before a session was to be stopped to make room: nothing was stopped".into()));
-        };
-        self.saw(run.id, began, &registry::sight(Some(&listed), session));
-        if let Some(why) = self.why_not_stopped(task_id, run, session, &listed, project, name, limit).await? {
-            return Ok(Room::NotMade(format!(". Not stopped to make room: task {number} ({why})")));
-        }
-        let stands = self.follow_ups.rests().standing(run.id);
-        let short = match (stands.word, own_idle_row(&listed, run, session)) {
-            (Some(Word::AtRest), Ok(short)) => short,
-            _ => return Ok(Room::NotMade(format!(". Not stopped to make room: task {number} (it changed as it was looked at)"))),
-        };
-        #[cfg(test)]
-        self.admission_gate().await;
-        let Some(op) = self.admit_room_stop(asked, task_id, run, session, &short, limit, observed_through).await? else {
-            return Ok(Room::NotMade(format!(
-                ". Task {number}'s session was about to be stopped to make room, and something either one needs had changed as that was to be written down: nothing was stopped"
-            )));
-        };
-        self.journaled().await;
-        let stopping = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(self.room_stop(op, asked, waiting, task_id, run, session, project, stands.generation)))
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the stop of task {number}'s session to make room broke off")));
-        match stopping {
-            Ok(room) => Ok(room),
-            Err(failed) => {
-                // Broke off in bot-hq: settled now from what is on record, never made again.
-                if let Err(also) = self.room_stop_cut_short(op, "the try broke off in bot-hq").await {
-                    tracing::warn!(op, "a stop to make room that broke off could not be settled: {also:#}");
-                }
-                Err(failed)
-            }
-        }
-    }
-
-    /// Write the stop to make room down, in one statement that asks the
-    /// database once more what it was chosen by: the request still waits,
-    /// is the first of its project, of the same checkout, its task could be
-    /// started (agreed or running, not held, no problem, no run); the
-    /// project's limit is the one the room was counted with; the session's
-    /// task is of the project, done and not held, its run not over and not
-    /// open in a view, with the same session; nothing begun for that task is
-    /// unsettled (but for its runs that are over), no message of the run
-    /// waits, is on its way or was never seen to arrive; and no other stop
-    /// to make room in the project, of a run that is not over, is
-    /// unsettled. All of it, or nothing is written. Its asker is the
-    /// request's, and its payload names the request, its task and its asker.
-    #[allow(clippy::too_many_arguments)]
-    async fn admit_room_stop(&self, asked: &deferred::Waiting, task_id: i64, run: &Run, session: &str, short: &str, limit: i64, observed_through: i64) -> Result<Option<i64>> {
-        let sql = format!(
-            "INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at)
-             SELECT ?1, ?2, 'stop', r.requested_by,
-                    json_object('trigger', '{trigger}', 'request', r.id, 'for_task', r.task_id, 'for_number', b.number, 'asked_by', r.requested_by),
-                    'running', ?3
-               FROM start_requests r JOIN tasks b ON b.id = r.task_id
-              WHERE r.id = ?4 AND r.state = 'pending' AND r.project = ?5 AND r.checkout_path = ?6
-                AND NOT EXISTS (SELECT 1 FROM start_requests o WHERE o.project = ?5 AND {in_line} AND o.id < ?4)
-                AND b.project = ?5 AND b.status IN ('agreed', 'running') AND b.hold = 0 AND b.problem IS NULL
-                AND NOT EXISTS (SELECT 1 FROM runs br WHERE br.task_id = b.id AND br.ended_at IS NULL)
-                AND EXISTS (SELECT 1 FROM projects_native p WHERE p.project = ?5 AND p.checkout_path = ?6 AND p.max_running = ?7)
-                AND EXISTS (SELECT 1 FROM tasks a JOIN runs ar ON ar.task_id = a.id
-                             WHERE a.id = ?1 AND ar.id = ?2 AND a.project = ?5 AND a.status = 'done' AND a.hold = 0
-                               AND ar.ended_at IS NULL AND ar.attached = 0 AND ar.claude_session_id = ?8 AND ar.short_id = ?9)
-                AND NOT EXISTS (SELECT 1 FROM ops x WHERE x.task_id = ?1 AND x.state IN ('queued', 'running', 'unknown') AND {not_over})
-                AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = ?2 AND f.state IN ('queued', 'claimed', 'uncertain'))
-                AND NOT EXISTS (SELECT 1 FROM ops x JOIN tasks t ON t.id = x.task_id
-                                 WHERE t.project = ?5 AND {room_stop} AND (x.id > ?10 OR (x.state IN ('queued', 'running', 'unknown') AND {not_over})))",
-            trigger = deferred::MAKE_ROOM,
-            in_line = deferred::IN_LINE,
-            room_stop = deferred::IS_ROOM_STOP,
-            not_over = deferred::RUN_NOT_OVER,
-        );
-        let mut writing = self.db.begin_writing().await?;
-        let written = sqlx::query(&sql)
-            .bind(task_id)
-            .bind(run.id)
-            .bind(now())
-            .bind(asked.id)
-            .bind(&asked.project)
-            .bind(&asked.checkout_path)
-            .bind(limit)
-            .bind(session)
-            .bind(short)
-            .bind(observed_through)
-            .execute(&mut *writing)
-            .await?;
-        if written.rows_affected() != 1 {
-            // Nothing was written in it: dropping it rolls it back.
-            return Ok(None);
-        }
-        let op = written.last_insert_rowid();
-        writing.commit().await?;
-        Ok(Some(op))
-    }
-
-    /// Steps 3 to 6 of [`Self::stop_for_room`], for the stop on record as
-    /// `op`. `seen`: the run's generation with the word "at rest" standing,
-    /// as step 1 read it.
-    #[allow(clippy::too_many_arguments)]
-    async fn room_stop(&self, op: i64, asked: &deferred::Waiting, waiting: &Task, task_id: i64, run: &Run, session: &str, project: &Project, seen: u64) -> Result<Room> {
-        let (name, number) = (asked.project.as_str(), run.task_number);
-        let not_made = |code: &'static str, text: String| async move {
-            self.finish(op, Some(run.id), State::Failed, code, format!("{text}. Nothing was stopped")).await?;
-            Ok::<_, anyhow::Error>(Room::NotSent(format!("Task {number}'s session was to be stopped to make room (operation {op}), and was not: {text}. Nothing was stopped")))
-        };
-        // 3. A list read anew: everything before this took its time. What it shows of the session is said
-        // for its rest first: activity seen here takes the word away, as any look's does.
-        let began = self.follow_ups.rests().generation(run.id);
-        let Some(listed) = self.listed().await else {
-            return not_made("not_attempted", "Claude Code's list of sessions cannot be read".into()).await;
-        };
-        self.saw(run.id, began, &registry::sight(Some(&listed), session));
-        let short = match own_idle_row(&listed, run, session) {
-            Ok(short) => short,
-            Err(why) => return not_made("not_attempted", why.into()).await,
-        };
-        let limit = self.limit_of(name).await?;
-        let with_it = self.others_in(name, project, &listed, None).await?;
-        let without = self.others_in(name, project, &listed, Some(run.id)).await?;
-        if with_it.running < limit || without.running >= limit || without.in_checkout.is_some() {
-            return not_made("not_attempted", "the project's room no longer hangs on this session alone".into()).await;
-        }
-        // 4. About to be sent, on record; the session's task asked about once more.
-        if !self.room_stop_sending(op, task_id, run.id).await? {
-            return not_made("not_attempted", "its task changed before the stop was sent (a hold, a mark, a view, a message or another operation)".into()).await;
-        }
-        // 5. The word taken, and the last asking with the run's moving on, back to back: nothing is
-        // waited for from here to the stop.
-        let fenced = self.follow_ups.rests().consume(run.id, seen).is_some_and(|taken| self.follow_ups.rests().advance_if(run.id, taken));
-        if !fenced {
-            return not_made("not_attempted", "something happened to the session since it was chosen (a turn end, activity a look showed, or something done to it)".into()).await;
-        }
-        // 6. The stop.
-        let stopped = self.claude.stop(&short).await;
-        let told = format!("Task {number}'s session was told to stop to make room for this start (operation {op})");
-        match read_stop(&stopped) {
-            Told::NotRun => return not_made("not_run", format!("the stop could not be run: {}", said(&stopped))).await,
-            Told::Unknown => {
-                let text = format!("{} No other session is stopped to make room until this is settled, or until you give it up.", Self::stop_not_known(&short, &stopped));
-                self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await?;
-                return Ok(Room::NotKnown(format!(
-                    "A stop was sent to task {number}'s session to make room for this start (operation {op}), and whether it reached it is not known. No other session is stopped to make room until that is settled, or until you give it up on task {number}"
-                )));
-            }
-            Told::Done | Told::Refused => {}
-        }
-        // Stopped is what a list read since shows, and only "no process" is that. Whatever else it
-        // shows, the stop stays not known: a process that is seen may stop yet, and a list that says
-        // nothing either way is no sighting of one.
-        if let Err(unseen) = self.until_stopped(session).await {
-            let then = match unseen {
-                Unseen::Alive(_) => "whether it stops is not known",
-                _ => "whether it stopped is not known",
-            };
-            let text = format!(
-                "session {short} was told to stop to make room, and {}: {then}. No other session is stopped to make room until this is settled, or until you give it up",
-                unseen.words()
-            );
-            self.finish(op, Some(run.id), State::Unknown, unseen.code(), text).await?;
-            return Ok(Room::NotKnown(format!(
-                "{told}, and {}: {then}. No other session is stopped to make room until that is settled, or until you give it up on task {number}",
-                unseen.words()
-            )));
-        }
-        let whose = if asked.by == Actor::Driver { "the Driver" } else { "you" };
-        let text = format!(
-            "session {short} was stopped to make room for task {} (start request {}, asked for by {whose}). Its run, its worktree and its conversation are kept: it can be woken again",
-            waiting.number, asked.id
-        );
-        self.finish(op, Some(run.id), State::Succeeded, "stopped", text).await?;
-        Ok(Room::Made { session: session.to_string(), number, op })
-    }
-
-    /// Write down that the stop to make room on record as `op` is about to
-    /// be sent (`sending_at` in its payload), in one statement that asks
-    /// once more that the session's task is done and not held, its run not
-    /// over and not open in a view, nothing else begun for the task is
-    /// unsettled, and no message of the run waits, is on its way or was
-    /// never seen to arrive. `false`: something of that changed, and nothing
-    /// was written. From this mark on the stop may have been sent: one that
-    /// the app went away under is not known after a restart; one without it
-    /// stopped nothing.
-    async fn room_stop_sending(&self, op: i64, task_id: i64, run: i64) -> Result<bool> {
-        let mut writing = self.db.begin_writing().await?;
-        let written = sqlx::query(&format!(
-            "UPDATE ops SET payload = json_set(payload, '$.sending_at', ?1)
-              WHERE id = ?2 AND state = 'running'
-                AND EXISTS (SELECT 1 FROM tasks a JOIN runs ar ON ar.task_id = a.id
-                             WHERE a.id = ?3 AND ar.id = ?4 AND a.status = 'done' AND a.hold = 0 AND ar.ended_at IS NULL AND ar.attached = 0)
-                AND NOT EXISTS (SELECT 1 FROM ops x WHERE x.task_id = ?3 AND x.id != ?2 AND x.state IN ('queued', 'running', 'unknown') AND {})
-                AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = ?4 AND f.state IN ('queued', 'claimed', 'uncertain'))",
-            deferred::RUN_NOT_OVER
-        ))
-        .bind(now())
-        .bind(op)
-        .bind(task_id)
-        .bind(run)
-        .execute(&mut *writing)
-        .await?;
-        writing.commit().await?;
-        Ok(written.rows_affected() == 1)
-    }
-
-    /// Settle a stop to make room that is still under way on record, but
-    /// whose try broke off (`why`: in bot-hq, or the app went away), by what
-    /// is on record of it: one that was never about to be sent stopped
-    /// nothing (failed, `not_attempted`); one that was may have been sent,
-    /// and is not known. `None`: it was not under way. Asked while its task
-    /// is the caller's.
-    async fn room_stop_cut_short(&self, op: i64, why: &str) -> Result<Option<Report>> {
-        let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as("SELECT run_id, payload FROM ops WHERE id = ? AND state = 'running'").bind(op).fetch_optional(self.db.pool()).await?;
-        let Some((run, payload)) = row else {
-            return Ok(None);
-        };
-        let sending = payload.as_deref().and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok()).is_some_and(|payload| !payload["sending_at"].is_null());
-        Ok(Some(if sending {
-            let text = format!(
-                "{why} after the stop to make room may have been sent: whether the session was stopped is not known. No other session is stopped to make room until this is settled, or until you give it up"
-            );
-            self.finish(op, run, State::Unknown, "outcome_unknown", text).await?
-        } else {
-            self.finish(op, run, State::Failed, "not_attempted", format!("{why} before the stop to make room was sent. Nothing was stopped")).await?
-        }))
-    }
-
     /// Settle a start operation whose own launch broke off in bot-hq (an
     /// error, not an answer), by what is on record of it, as [`Self::reconcile`]
     /// does for one the app went away under: no run reserved, or a run with
@@ -2224,17 +1701,6 @@ impl Runner {
         let outcome = if code == "already_started" { "superseded" } else { "stale" };
         let settled = deferred::settle_pending(&self.db, request, outcome, &format!("{code}: {text}")).await?;
         Ok(if settled { deferred::Tried::Settled { outcome, code: code.to_string() } } else { deferred::Tried::Nothing })
-    }
-
-    /// Held here in the tests, once everything a stop to make room asks
-    /// before it is written down is asked: see `before_the_admission`.
-    #[cfg(test)]
-    async fn admission_gate(&self) {
-        let gate = self.before_the_admission.lock().unwrap().clone();
-        if let Some((reached, go_on)) = gate {
-            reached.add_permits(1);
-            go_on.acquire().await.expect("the test's gate").forget();
-        }
     }
 
     /// Held here in the tests, once a claim is written down and before its
@@ -2626,6 +2092,10 @@ impl Runner {
         if task.hold {
             return Ok(Report::nothing("held", "the task is on hold"));
         }
+        // A task that was dropped is sent nothing: its session is not woken, and not stopped to be.
+        if task.status == "dropped" {
+            return Ok(Report::nothing("task_dropped", "the task is dropped: nothing is sent to its session. The message is kept, and goes if the task is agreed again"));
+        }
         if run.attached {
             return Ok(Report::nothing("open_in_a_view", "the task's session is open in a task view"));
         }
@@ -2636,6 +2106,8 @@ impl Runner {
         // What a session at rest was stopped for, once it was: whatever the
         // pump comes to after that is that try's own outcome.
         let mut at_rest: Option<i64> = None;
+        // A session Claude Code's service retired is settled once in a pump, and the list read anew.
+        let mut settled = false;
         loop {
             // Exactly "no process", and nothing else, lets a session be woken;
             // and not even that while the list may not have caught up with a
@@ -2651,6 +2123,27 @@ impl Runner {
             self.saw(run.id, began, &sight);
             if sight.is_alive() {
                 self.caught_up(&run).await?;
+            }
+            // The row a retirement leaves says nothing a wake could be made on. It is settled
+            // first, with Claude Code's own stop; what the list shows then decides the rest.
+            if let Some(retired) = listed.as_ref().filter(|listed| !settled && retired_row(listed, &run, &session)) {
+                settled = true;
+                // What keeps a wake back is asked before the session is told anything, as before a
+                // delivery at rest: a session settled for a message that could not go was told for nothing.
+                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, retired).await? {
+                    let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+                    return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
+                }
+                let by = self.first_waiting_from(run.id).await?;
+                match self.settle_retired(task_id, &run, &session, &by, json!({"message": true})).await? {
+                    Settled::NoProcess => continue,
+                    Settled::ServiceDown => {
+                        let fresh = self.listed().await;
+                        let woke = self.wake(task_id, &task, &run, &session, &project, fresh.as_ref(), true).await?;
+                        return self.came_to(at_rest, &run, woke).await;
+                    }
+                    Settled::Not(kept) => return self.came_to(at_rest, &run, kept).await,
+                }
             }
             // A session that is idle and was said to be at rest is stopped
             // and woken with the message ([`Self::stop_at_rest`]): once in a
@@ -2699,7 +2192,7 @@ impl Runner {
             }
             if sight == Sight::NoProcess {
                 // By the list that showed it so, and by no other.
-                let woke = self.wake(task_id, &task, &run, &session, &project, listed.as_ref()).await?;
+                let woke = self.wake(task_id, &task, &run, &session, &project, listed.as_ref(), false).await?;
                 return self.came_to(at_rest, &run, woke).await;
             }
             // Idle, and said to be at rest. What a wake asks last is asked
@@ -2719,6 +2212,142 @@ impl Runner {
                 Err(ended) => return Ok(ended),
             }
         }
+    }
+
+    /// Who sent the message of the run that would go first: `user` or
+    /// `driver`, as the schema names an operation's asker. What bot-hq does
+    /// by itself for a waiting message is on record under its sender.
+    async fn first_waiting_from(&self, run: i64) -> Result<String> {
+        let from: Option<String> = sqlx::query_scalar("SELECT from_actor FROM follow_ups WHERE run_id = ? AND state = 'queued' ORDER BY COALESCE(in_place_of, id), id LIMIT 1").bind(run).fetch_optional(self.db.pool()).await?;
+        Ok(from.unwrap_or_else(|| "user".to_string()))
+    }
+
+    /// Settle a session that Claude Code's service retired: tell it to stop,
+    /// with Claude Code's own `claude stop`, and see its row become the
+    /// stopped row ([`Settled::NoProcess`]: whoever asked goes on from a list
+    /// read anew), or find that there was nobody to tell
+    /// ([`Settled::ServiceDown`]: the session can be woken as it is).
+    /// Otherwise what it came to instead.
+    ///
+    /// The service retires a worker that sat at a prompt for about an hour
+    /// (its log: `bg retire <short>: idle-prompt`) and leaves the row
+    /// `blocked` with no process id. That row does not say that there is no
+    /// process, and nothing is woken from it: waking a session that is alive
+    /// starts a copy. A stop needs no such certainty. On a session with no
+    /// process it only marks the row stopped (measured by hand on five
+    /// sessions, 2.1.330 and 2.1.331, November 22 to 24); on one that is
+    /// alive at a prompt it ends the process; either way the conversation
+    /// and the worktree are kept, and when the service is down it refuses
+    /// and nothing is done. What is left to chance is a terminal attached to
+    /// the session from outside bot-hq at that moment, which is cut off.
+    ///
+    /// Asked only of [`retired_row`], by the caller and again here of a list
+    /// read anew right before the stop; and not while anything that may set
+    /// the session going is under way (a view, an opening, a wake, a start
+    /// or wake made a moment ago). The caller holds the run's task and has
+    /// asked [`Self::lifecycle_unsettled`]. On record as a `stop` under `by`
+    /// (`user` or `driver`: whoever's request it serves), told apart by its
+    /// payload, `{"trigger": "settle_retired", "for": …}`. It puts no hold
+    /// on the task. One that did not settle the session is not tried again
+    /// before [`Waits::settle_again`] has passed.
+    async fn settle_retired(&self, task_id: i64, run: &Run, session: &str, by: &str, for_what: serde_json::Value) -> Result<Settled> {
+        const KEPT: &str = "The session is left as it is, and what waits for it waits";
+        let not = |code: &'static str, text: String| Ok(Settled::Not(Report::nothing(code, text)));
+        if run.attached {
+            return not("open_in_a_view", format!("the task's session is open in a task view. {KEPT}"));
+        }
+        if self.attach_unsettled(run.id).await? {
+            return not("operation_unsettled", format!("an opening of this session in a terminal is not settled: its client may still wake the session. {KEPT}"));
+        }
+        if self.wake_unsettled(run.id).await? {
+            return not("wake_unsettled", format!("an earlier wake of this session was begun and is not settled: it may still be on its way. {KEPT}"));
+        }
+        if self.going(run).await? != Going::No {
+            return not("just_set_going", format!("the session was started or woken a moment ago, and Claude Code's list may not show its process yet. {KEPT}"));
+        }
+        // Not again so soon after a try that did not settle it.
+        let last: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT COALESCE(finished_at, started_at, ''), outcome FROM ops
+              WHERE run_id = ? AND kind = 'stop' AND state = 'failed' AND json_valid(payload) AND json_extract(payload, '$.trigger') = 'settle_retired' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(run.id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some((at, outcome)) = last {
+            let lately = chrono::DateTime::parse_from_rfc3339(&at).is_ok_and(|at| chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle_again));
+            if lately {
+                let text = format!(
+                    "Claude Code's service retired this session, and a try to settle it with a stop did not ({}). It is tried again in time. {KEPT}",
+                    outcome.as_deref().and_then(|outcome| outcome.lines().next()).unwrap_or("its outcome was not written")
+                );
+                return not(registry::RETIRED, text);
+            }
+        }
+        let op = self.begin(task_id, Some(run.id), "stop", by, json!({"trigger": "settle_retired", "for": for_what})).await?;
+        self.journaled().await;
+        // Read anew, right before the stop: everything above took its time.
+        let listed = self.listed().await;
+        if !listed.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
+            let shown = registry::sight(listed.as_ref(), session);
+            let text = format!("the list no longer shows the session's row as the one a retirement leaves (what it shows of it now: {}). Nothing was told to the session", shown.as_str());
+            return Ok(Settled::Not(self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await?));
+        }
+        let short = match own_short(listed.as_ref(), run) {
+            Ok(short) => short,
+            Err((code, why)) => return Ok(Settled::Not(self.finish(op, Some(run.id), State::Failed, code, format!("{why}. Nothing was told to the session")).await?)),
+        };
+        self.follow_ups.rests().moved(run.id);
+        let stopped = self.claude.stop(&short).await;
+        let told = read_stop(&stopped);
+        if told == Told::NotRun {
+            let text = format!("the stop could not be run: {}. Nothing was told to the session", said(&stopped));
+            return Ok(Settled::Not(self.finish(op, Some(run.id), State::Failed, "not_run", text).await?));
+        }
+        // A stop whose own answer is not known is not waited on: the list is not asked what such a stop did.
+        let unseen = match told {
+            Told::Unknown => None,
+            _ => match self.until_stopped(session).await {
+                Ok(()) => {
+                    let text = format!("session {short}, which Claude Code's service had retired at a prompt, was told to stop and shows no process now. Its run, its worktree and its conversation are kept: it can be woken");
+                    self.finish(op, Some(run.id), State::Succeeded, "settled", text).await?;
+                    return Ok(Settled::NoProcess);
+                }
+                Err(unseen) => Some(unseen),
+            },
+        };
+        // The stop did not settle it. Was there anybody to tell? Claude Code's service runs on demand
+        // and exits once no background session is running: when it is not running, and its roster
+        // holds no worker, the stop reached nobody, none is on its way, and the session has no
+        // process. Said only of the row as it still is, read once more.
+        if self.service_is_down().await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
+            let text = format!("{} Its run, its worktree and its conversation are kept: it can be woken, and a wake starts the service again", Self::nobody_to_stop(&short, &stopped));
+            self.finish(op, Some(run.id), State::Succeeded, "service_down", text).await?;
+            return Ok(Settled::ServiceDown);
+        }
+        Ok(Settled::Not(match unseen {
+            None => self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", Self::stop_not_known(&short, &stopped)).await?,
+            Some(unseen) => {
+                let text = format!("session {short}, which Claude Code's service had retired, was told to stop; {}. Nothing more was done", unseen.words());
+                self.finish(op, Some(run.id), State::Failed, unseen.code(), text).await?
+            }
+        }))
+    }
+
+    /// The words for a stop that reached nobody because Claude Code's
+    /// background service is not running.
+    fn nobody_to_stop(short: &str, stopped: &CliReply) -> String {
+        format!(
+            "Claude Code's background service is not running, and its roster holds no worker: the stop of session {short} reached nobody ({}), none is on its way, and no background session has a process.",
+            said(stopped).lines().next().unwrap_or("it said nothing")
+        )
+    }
+
+    /// Whether Claude Code's background service is not running, with no
+    /// worker in its roster ([`Service::DownWithNoWorkers`]): asked only
+    /// after a stop that settled nothing, to tell a stop that reached nobody
+    /// from one that may still arrive.
+    async fn service_is_down(&self) -> bool {
+        read_service(&self.claude.service().await) == Service::DownWithNoWorkers
     }
 
     /// What a look at the list showed of a run's session, said for what is
@@ -2912,11 +2541,19 @@ impl Runner {
     /// `listed` is the list that showed the session with no process: the
     /// caller's reason to wake it. Without one nothing is asked, and nothing
     /// is woken.
-    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: Option<&Registry>) -> Result<Report> {
+    ///
+    /// `service_down`: the caller has it from [`Self::settle_retired`] that
+    /// Claude Code's background service is not running and holds no worker
+    /// ([`Settled::ServiceDown`]). On that word, and on no other, a session
+    /// whose row is what a retirement leaves ([`retired_row`]) is woken as
+    /// one with no process is; the wake starts the service again.
+    #[allow(clippy::too_many_arguments)]
+    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: Option<&Registry>, service_down: bool) -> Result<Report> {
         let Some(listed) = listed else {
             return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
         };
-        if registry::sight(Some(listed), session) != Sight::NoProcess {
+        let asleep = registry::sight(Some(listed), session) == Sight::NoProcess || (service_down && retired_row(listed, run, session));
+        if !asleep {
             return Ok(Report::nothing("waits_for_the_turn_end", "the list does not show the session with no process; the message waits"));
         }
         if let Some(not_now) = self.not_set_going(task, run, session, project, listed).await? {
@@ -3262,6 +2899,8 @@ impl Runner {
                 }
             }
             Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
+            // The row a retirement leaves: the pump below settles it first, and wakes it then.
+            Sight::Unknown if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) => {}
             Sight::Unknown => {
                 let (code, why) = Self::cannot_tell(unclear.as_ref());
                 // As for the message the pump keeps (`kept_unclear`): a turn end's claim does not look at the list.
@@ -3331,30 +2970,112 @@ impl Runner {
         // its time, and the session can be set going meanwhile: a line typed
         // into the view just before it ended wakes a session that sleeps.
         // What the list showed before the view was touched decides nothing.
-        match Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+        let listed = self.listed().await;
+        // The row a retirement leaves: when its stop reaches nobody because Claude Code's service
+        // is not running, the session has no process, and that is what the user asked for.
+        let retired = listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session));
+        match Self::to_stop(listed.as_ref(), &run, &session) {
             ToStop::Cannot(code, why) => self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}{note}")).await,
             ToStop::NoProcess => self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process. {HELD}{note}")).await,
             ToStop::Runs(short) => {
                 self.caught_up(&run).await?;
                 let stopped = self.claude.stop(&short).await;
-                match read_stop(&stopped) {
-                    Told::NotRun => {
-                        let text = format!("the stop could not be run: {}. Nothing was sent to the session. {HELD}{note}", said(&stopped));
-                        return self.finish(op, Some(run.id), State::Failed, "not_run", text).await;
-                    }
-                    Told::Unknown => {
-                        let text = format!("{} {HELD}{note}", Self::stop_not_known(&short, &stopped));
-                        return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await;
-                    }
-                    Told::Done | Told::Refused => {}
+                let told = read_stop(&stopped);
+                if told == Told::NotRun {
+                    let text = format!("the stop could not be run: {}. Nothing was sent to the session. {HELD}{note}", said(&stopped));
+                    return self.finish(op, Some(run.id), State::Failed, "not_run", text).await;
                 }
-                if self.shows_no_process(&session).await {
-                    self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}{note}")).await
-                } else {
-                    self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop; its stopped state could not be confirmed. {HELD}{note}")).await
+                if told != Told::Unknown && self.shows_no_process(&session).await {
+                    return self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}{note}")).await;
                 }
+                if retired && self.service_is_down().await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+                    return self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("{} {HELD}{note}", Self::nobody_to_stop(&short, &stopped))).await;
+                }
+                if told == Told::Unknown {
+                    let text = format!("{} {HELD}{note}", Self::stop_not_known(&short, &stopped));
+                    return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await;
+                }
+                self.finish(op, Some(run.id), State::Failed, "still_running", format!("session {short} was told to stop; its stopped state could not be confirmed. {HELD}{note}")).await
             }
         }
+    }
+
+    /// The task was dropped: stop its session, if it has one that runs, or
+    /// one Claude Code's service retired. A dropped task is to do nothing
+    /// more, and the Driver, who may drop a task, has no stop of its own.
+    /// `None` when there was nothing to stop, or nothing that could be told.
+    ///
+    /// Unlike the user's Stop it puts no hold on the task: a dropped task is
+    /// sent nothing anyway ([`Self::pump_once`]), and one that is agreed
+    /// again is to go on. Its view is ended first, as a stop ends it. The
+    /// run, its worktree and its conversation are kept. On record as a
+    /// `stop` under whoever dropped the task, payload `{"trigger":
+    /// "dropped"}`. Nothing is stopped while something else begun for the
+    /// session is not settled, or while what the list shows of it cannot be
+    /// told: the answer says so, and the session then holds its place as
+    /// any session in that state does.
+    pub async fn stop_dropped(&self, task_id: i64, by: Actor) -> Result<Option<Report>> {
+        let _one = self.one_at_a_time(task_id).await;
+        let task = self.task(task_id).await?;
+        if task.status != "dropped" {
+            return Ok(None);
+        }
+        let Some(run) = self.live_run(task_id).await? else {
+            return Ok(None);
+        };
+        let Some(session) = run.session.clone() else {
+            return Ok(None);
+        };
+        if let Some(what) = self.lifecycle_unsettled(run.id, None).await? {
+            return Ok(Some(Report::nothing("operation_unsettled", format!("{}. The dropped task's session was not told to stop", Self::not_settled(what)))));
+        }
+        let short = match Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+            ToStop::NoProcess => return Ok(None),
+            ToStop::Cannot("session_gone", _) => return Ok(None),
+            ToStop::Cannot(code, why) => return Ok(Some(Report::nothing(code, format!("{why}. The dropped task's session was not told to stop")))),
+            ToStop::Runs(short) => short,
+        };
+        let op = self.begin(task_id, Some(run.id), "stop", by.word(), json!({"trigger": "dropped", "short": short})).await?;
+        self.follow_ups.rests().moved(run.id);
+        let view = self.detach(task_id, run.id).await;
+        if let Detached::NotWritten(why) = &view {
+            let text = format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was told to the session");
+            return Ok(Some(self.finish(op, Some(run.id), State::Failed, "view_not_closed", text).await?));
+        }
+        let note = view.note();
+        // Read again: seeing the view's client out takes its time.
+        let listed = self.listed().await;
+        let retired = listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session));
+        let short = match Self::to_stop(listed.as_ref(), &run, &session) {
+            ToStop::NoProcess => return Ok(Some(self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the dropped task's session has no process.{note}")).await?)),
+            ToStop::Cannot(code, why) => return Ok(Some(self.finish(op, Some(run.id), State::Failed, code, format!("{why}.{note}")).await?)),
+            ToStop::Runs(short) => short,
+        };
+        self.caught_up(&run).await?;
+        let stopped = self.claude.stop(&short).await;
+        let told = read_stop(&stopped);
+        if told == Told::NotRun {
+            let text = format!("the stop could not be run: {}. Nothing was sent to the session.{note}", said(&stopped));
+            return Ok(Some(self.finish(op, Some(run.id), State::Failed, "not_run", text).await?));
+        }
+        let unseen = match told {
+            Told::Unknown => None,
+            _ => match self.until_stopped(&session).await {
+                Ok(()) => {
+                    let text = format!("session {short} was stopped because its task was dropped. Its run, its worktree and its conversation are kept.{note}");
+                    return Ok(Some(self.finish(op, Some(run.id), State::Succeeded, "stopped", text).await?));
+                }
+                Err(unseen) => Some(unseen),
+            },
+        };
+        // A retired session whose stop reached nobody, Claude Code's service not running: it has no process.
+        if retired && self.service_is_down().await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+            return Ok(Some(self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("{}{note}", Self::nobody_to_stop(&short, &stopped))).await?));
+        }
+        Ok(Some(match unseen {
+            None => self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", format!("{}{note}", Self::stop_not_known(&short, &stopped))).await?,
+            Some(unseen) => self.finish(op, Some(run.id), State::Failed, unseen.code(), format!("session {short} was told to stop because its task was dropped; {}.{note}", unseen.words())).await?,
+        }))
     }
 
     /// What a stop finds of the run's session in the list as it is read.
@@ -3369,6 +3090,12 @@ impl Runner {
                 }
             },
             Sight::Gone => ToStop::Cannot("session_gone", "Claude Code no longer lists the session".to_string()),
+            // The row a retirement leaves: a stop settles it, whether or not a process is behind it
+            // ([`Self::settle_retired`]); the short id is the run's own beyond doubt, or it is not that row.
+            Sight::Unknown if listed.is_some_and(|listed| retired_row(listed, run, session)) => match own_short(listed, run) {
+                Ok(short) => ToStop::Runs(short),
+                Err((code, why)) => ToStop::Cannot(code, why),
+            },
             // Whose the short id is comes first; then what the list does not say.
             Sight::Unknown => match own_short(listed, run) {
                 Err((code, why)) => ToStop::Cannot(code, format!("{why}. Stop can be asked for again once the list shows the session alive or stopped, under a short id beyond doubt")),
@@ -3534,17 +3261,6 @@ impl Runner {
         // One change: they are given up and what each wake among them
         // carried becomes the user's to decide, or neither.
         let mut giving_up = self.db.begin_writing().await?;
-        // A stop to make room keeps, beside the user's word, what it had come to: whether it was
-        // sent, and what the list showed after it, are no less true for being given up.
-        sqlx::query(
-            "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user; before that: ' || COALESCE(outcome, 'under way'), finished_at = ?
-              WHERE run_id = ? AND kind = 'stop' AND state IN ('running', 'unknown')
-                AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.trigger') END = 'make_room'",
-        )
-        .bind(now())
-        .bind(run.id)
-        .execute(&mut *giving_up)
-        .await?;
         let given_up = sqlx::query(
             "UPDATE ops SET state = 'failed', outcome = 'released: given up by the user', finished_at = ? WHERE run_id = ? AND kind IN ('resume', 'stop', 'remove', 'deliver_now', 'attach') AND state IN ('running', 'unknown') RETURNING payload",
         )
@@ -3688,7 +3404,18 @@ impl Runner {
         // like a start or a wake: one at a time, from this look at the list
         // on.
         let _activating = self.one_activation_in(&task.project).await;
-        let listed = self.listed().await;
+        let mut listed = self.listed().await;
+        // A session Claude Code's service retired is settled first: its terminal then wakes it,
+        // as it wakes any session that has no process.
+        let mut service_down = false;
+        if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+            match self.settle_retired(task_id, &run, &session, "user", json!({"terminal": true})).await? {
+                Settled::NoProcess => {}
+                Settled::ServiceDown => service_down = true,
+                Settled::Not(kept) => return Ok(Err(Report { text: format!("{} Its terminal was not opened", kept.text), ..kept })),
+            }
+            listed = self.listed().await;
+        }
         let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
         let wakes = match sight {
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
@@ -3696,6 +3423,8 @@ impl Runner {
                 false
             }
             Sight::NoProcess => true,
+            // Claude Code's service is not running: the session has no process, and its terminal wakes it.
+            Sight::Unknown if service_down && listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) => true,
             Sight::Gone => return refused("session_gone", "Claude Code no longer lists the session".into()),
             Sight::Unknown => {
                 // Refused before anything of an opening is written down, and with when it can be.
@@ -3969,17 +3698,6 @@ impl Runner {
                 continue;
             };
             let (run_id, kind, by): (Option<i64>, String, String) = (row.try_get("run_id")?, row.try_get("kind")?, row.try_get("requested_by")?);
-            // A stop to make room is settled by what is on record of it: one that was never about to
-            // be sent stopped nothing, one that was may have been sent. One that is not known already
-            // keeps its own words: nothing the list shows now says whether its command arrived.
-            if kind == "stop" && deferred::is_room_stop(row.try_get::<Option<String>, _>("payload")?.as_deref()) {
-                if row.try_get::<String, _>("state")? == "running" {
-                    if let Some(report) = self.room_stop_cut_short(op, "the app went away").await? {
-                        settled.push(report);
-                    }
-                }
-                continue;
-            }
             let run = match run_id {
                 Some(run_id) => {
                     let sql = format!("{} WHERE r.id = ?", Self::RUNS);
@@ -4219,6 +3937,19 @@ mod tests {
         on_its_way: Kept<Vec<(String, String)>>,
         /// Removals that are still on their way: the short id each was given.
         removals_on_their_way: Kept<Vec<String>>,
+        /// What `claude daemon status` says: `None` for a service that runs.
+        service: Kept<Option<ServiceSays>>,
+    }
+
+    /// What the stand-in's `claude daemon status` says of a service that does not run as usual.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum ServiceSays {
+        /// Not running, with no worker in its roster: as recorded.
+        DownWithNoWorkers,
+        /// Not running, with a worker left in its roster.
+        DownWithAWorkerLeft,
+        /// The command does not answer in time.
+        Nothing,
     }
 
     fn ok(stdout: String) -> CliReply {
@@ -4259,6 +3990,7 @@ mod tests {
                 held_at_stop: Default::default(),
                 on_its_way: Default::default(),
                 removals_on_their_way: Default::default(),
+                service: Default::default(),
             }
         }
 
@@ -4266,9 +3998,9 @@ mod tests {
             self.calls.lock().unwrap().clone()
         }
 
-        /// The calls that are not reads of the list.
+        /// The calls that are not reads of the list, nor of the service's status.
         fn commands(&self) -> Vec<String> {
-            self.calls().into_iter().filter(|call| call != "agents").collect()
+            self.calls().into_iter().filter(|call| call != "agents" && call != "service").collect()
         }
 
         async fn note(&self, call: String, with_database: bool) {
@@ -4525,6 +4257,20 @@ mod tests {
             })
         }
 
+        fn service(&self) -> BoxFuture<'_, CliReply> {
+            Box::pin(async move {
+                self.note("service".to_string(), false).await;
+                const DOWN: &str = "not running\n\nbg sessions:\n  sock dir:     /tmp/cc-daemon-501/04dc0471\n  control.sock: unreachable (connect ENOENT /tmp/cc-daemon-501/04dc0471/control.sock)\n  bg workers:   0 in roster.json (control unreachable)\n  roster.json:  absent\n";
+                let says = *self.service.lock().unwrap();
+                match says {
+                    None => ok("pid:     11979\nversion: 2.1.331\n\nbg sessions:\n  control.sock: reachable\n  bg workers:   1 running (control.sock), 1 in roster.json\n".to_string()),
+                    Some(ServiceSays::DownWithNoWorkers) => failed(DOWN),
+                    Some(ServiceSays::DownWithAWorkerLeft) => failed(&DOWN.replace("0 in roster.json", "1 in roster.json")),
+                    Some(ServiceSays::Nothing) => timed_out(),
+                }
+            })
+        }
+
         fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("remove {short_id} {}", discard.unwrap_or("-")), false).await;
@@ -4615,7 +4361,7 @@ mod tests {
             let fake = Arc::new(Fake::new(db.clone()));
             let queue = FollowUps::new(db.clone());
             let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed, settle_again: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
             runner.register("pilot", &root.join("user"), None).await.unwrap();
             let mut world = Self { dir, db, fake, runner, queue, task: 0 };
@@ -4687,10 +4433,16 @@ mod tests {
             sqlx::query("UPDATE runs SET set_going_at = '2020-01-01T00:00:00.000Z' WHERE set_going_at IS NOT NULL").execute(self.db.pool()).await.unwrap();
         }
 
+        /// Another runner over the same database and the same stand-in, with other waits.
+        fn with_waits(&self, waits: Waits) -> Runner {
+            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
+            Runner::new(self.db.clone(), self.fake.clone(), Checkouts::new(), self.queue.clone(), places).with_waits(waits)
+        }
+
         /// A runner as an app that was restarted has it: a new one, over the same database.
         fn restarted(&self, settle: Duration) -> Runner {
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO, settle_again: Duration::ZERO };
             Runner::new(self.db.clone(), self.fake.clone(), Checkouts::new(), self.queue.clone(), places).with_waits(waits)
         }
     }
@@ -5573,6 +5325,15 @@ mod tests {
             }
             rows.push(row);
         }
+
+        /// The task's session is listed with a row that says neither "alive" nor "stopped", and is
+        /// not the one a retirement leaves: no process id, and a state nobody recorded.
+        fn show_unsaid(&self, session: &str) {
+            self.show_retired(session);
+            for row in self.fake.rows.lock().unwrap().iter_mut().filter(|row| row["sessionId"] == session) {
+                row["state"] = json!("suspended");
+            }
+        }
     }
 
     /// The unknown-only branch, in the runner. A message for a session whose
@@ -5584,12 +5345,12 @@ mod tests {
     #[tokio::test]
     async fn a_message_for_a_session_whose_row_does_not_say_is_kept_with_what_is_missing() {
         let w = started().await;
-        w.show_retired(SESSIONS[0]);
+        w.show_unsaid(SESSIONS[0]);
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "row_unclear"), "{report:?}");
         assert_eq!(
             report.text,
-            "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `blocked`, not `done` or `stopped`, \
+            "Claude Code's list shows this session's row with no process id, and not as the stopped row bot-hq wakes a session from: its state is `suspended`, not `done` or `stopped`, \
              so whether the session has a process cannot be told. The message is kept: it goes at the session's next turn end, if the session is alive and has one, \
              or with a wake once the list shows it stopped. bot-hq does not wake or stop the session by itself on this evidence, and refuses Deliver now, Stop and a new terminal"
         );
@@ -5646,8 +5407,10 @@ mod tests {
         Alive(Shown),
         NoProcess,
         Gone,
-        /// Its own row, read, that is neither alive nor stopped: a retired worker's.
+        /// Its own row, read, that is neither alive nor stopped, nor what a retirement leaves.
         Unclear,
+        /// Its own row as Claude Code's service leaves it of a worker it retired.
+        Retired,
         /// Its own row with a process id and a status nobody recorded.
         UnclearWithAProcess,
         /// The stopped row beside an entry that names no session.
@@ -5693,6 +5456,7 @@ mod tests {
                 Evidence::NoProcess => ("no_process", None, None),
                 Evidence::Gone => ("gone", None, None),
                 Evidence::Unclear | Evidence::UnclearWithAProcess => ("unknown", Some("row_unclear"), None),
+                Evidence::Retired => ("unknown", Some("session_retired"), None),
                 Evidence::InDoubt | Evidence::WithoutItsShortId | Evidence::UnclearBesideAnUnreadableEntry | Evidence::UnclearWithASharedShortId => ("unknown", Some("row_in_doubt"), None),
                 Evidence::Unread => ("unknown", Some("registry_unreadable"), None),
                 Evidence::IdleBesideAnEntryThatNamesNoSession | Evidence::IdleUnderAnotherShortId => ("idle", None, SHORT_ID),
@@ -5701,7 +5465,7 @@ mod tests {
                 Evidence::IdleWithItsShortIdInAName => ("idle", None, ATTACH),
                 Evidence::NoProcessBesideAnotherUnreadableEntry | Evidence::NoProcessWithASharedShortId => ("no_process", None, SHORT_ID),
                 Evidence::NoProcessWithItsShortIdInAName => ("no_process", None, ATTACH),
-                Evidence::UnclearUnderAnotherShortId => ("unknown", Some("row_unclear"), SHORT_ID),
+                Evidence::UnclearUnderAnotherShortId => ("unknown", Some("session_retired"), SHORT_ID),
             }
         }
 
@@ -5717,7 +5481,8 @@ mod tests {
                 Evidence::Alive(how) => self.show(SESSIONS[0], how),
                 Evidence::NoProcess => self.show(SESSIONS[0], Shown::NoProcess),
                 Evidence::Gone => self.show(SESSIONS[0], Shown::Absent),
-                Evidence::Unclear => self.show_retired(SESSIONS[0]),
+                Evidence::Unclear => self.show_unsaid(SESSIONS[0]),
+                Evidence::Retired => self.show_retired(SESSIONS[0]),
                 Evidence::UnclearWithAProcess | Evidence::UnclearBesideAnUnreadableEntry => {
                     self.show(SESSIONS[0], Shown::Working);
                     let mut rows = self.fake.rows.lock().unwrap();
@@ -5783,6 +5548,7 @@ mod tests {
             Evidence::NoProcess,
             Evidence::Gone,
             Evidence::Unclear,
+            Evidence::Retired,
             Evidence::UnclearWithAProcess,
             Evidence::InDoubt,
             Evidence::WithoutItsShortId,
@@ -5851,6 +5617,10 @@ mod tests {
         }
         assert_eq!(refused_on("gone", None, None), ["deliver_now", "stop", "open"]);
         assert_eq!(refused_on("unknown", Some("row_unclear: its state is `blocked`"), None), ["deliver_now", "stop", "open"]);
+        // What a retirement leaves is settled first by each remedy: none is left out, unless the short id it goes by is in doubt.
+        assert_eq!(refused_on("unknown", Some("session_retired: Claude Code's list shows this session's row as `blocked`"), None), [] as [&str; 0]);
+        assert_eq!(refused_on("unknown", Some("session_retired: …"), Some("short_id_in_doubt: its row's short id is not the one the run recorded")), ALL);
+        assert_eq!(refused_on("unknown", Some("session_retired: …"), Some("attach_in_doubt: another session's name holds it")), ["open"]);
         for doubt in ["row_in_doubt: two rows", "registry_unreadable: Claude Code's list of sessions could not be read"] {
             assert_eq!(refused_on("unknown", Some(doubt), None), ALL, "{doubt}");
         }
@@ -6368,7 +6138,7 @@ mod tests {
         w.show_retired(SESSIONS[0]);
         sqlx::query("UPDATE runs SET short_id = 'aaaaaaaa' WHERE id = 1").execute(w.db.pool()).await.unwrap();
         let (_, report) = w.runner.follow_up(w.task, "Also update the README.", Actor::User).await.unwrap();
-        assert_eq!(word(&report), (State::Nothing, "row_unclear"), "{report:?}");
+        assert_eq!(word(&report), (State::Nothing, "session_retired"), "{report:?}");
         assert!(
             report.text.ends_with(
                 "and refuses Deliver now, Stop, a new terminal and a removal (which session the run's short id names is in doubt too: its row's short id `2db186c2` is not the one the run recorded)"
@@ -6378,6 +6148,471 @@ mod tests {
         );
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Failed, "not_the_runs_own"));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
+    }
+
+    /// The tasks of November 22 to 24 that stalled for good: Claude Code's
+    /// service retires a worker that sat at a prompt, and leaves its row
+    /// `blocked` with no process id. A message for such a session is not
+    /// kept for a turn end that cannot come: the session is settled with
+    /// Claude Code's own stop, which the row then shows, and woken with the
+    /// message by the ordinary wake. On record as a stop of the message's
+    /// sender, told apart by its payload; and no hold is put on the task.
+    #[tokio::test]
+    async fn a_message_for_a_session_claude_code_retired_goes_once_the_session_is_settled() {
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        let (tag, report) = w.runner.follow_up(w.task, "Continue where you stopped.", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        let commands = w.fake.commands();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_eq!(commands[0], format!("stop {}", short(SESSIONS[0])));
+        assert!(commands[1].starts_with(&format!("resume {} in ", SESSIONS[0])) && commands[1].contains(&tag), "{commands:?}");
+        assert_eq!(w.ops().await[1..], ["stop driver succeeded settled", "resume driver succeeded woke"]);
+        let payload: String = w.one("SELECT payload FROM ops WHERE kind = 'stop'").await;
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), json!({"trigger": "settle_retired", "for": {"message": true}}));
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks WHERE id = 1").await, 0, "settling a retired session put the task on hold");
+        assert_eq!(w.states().await, ["claimed 1"]);
+        // The user's Deliver now on such a session does the same, where it was refused before.
+        let w = started().await;
+        w.long_ago().await;
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        w.show_retired(SESSIONS[0]);
+        let delivered = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        assert_eq!(w.ops().await[1..], ["deliver_now user succeeded woke", "stop user succeeded settled", "resume user succeeded woke"]);
+    }
+
+    /// The row a retirement leaves is acted on only as that row, and never
+    /// while something may be setting the session going: an open view, an
+    /// opening or a wake that is not settled, a start or wake made a moment
+    /// ago, a hold. Then nothing is told to the session, and the message
+    /// waits with the reason.
+    #[tokio::test]
+    async fn a_retired_session_is_left_alone_while_something_may_set_it_going() {
+        // Just set going: the list may not have caught up.
+        let w = World::settling(Duration::from_secs(60)).await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.calls.lock().unwrap().clear();
+        w.show_retired(SESSIONS[0]);
+        let (_, report) = w.runner.follow_up(w.task, "Read this.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "just_set_going"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // A wake that is not settled.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'resume', 'user', '{\"tag\":\"fu-000000000000\"}', 'unknown', 'then')").execute(w.db.pool()).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "wake_unsettled"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // An opening that is not settled.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, 'attach', 'user', 'unknown', 'then')").execute(w.db.pool()).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "operation_unsettled"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // On hold, or open in a view: the pump says so before it looks at the list.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        w.runner.hold(w.task, true, Actor::User).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "held"));
+        w.runner.hold(w.task, false, Actor::User).await.unwrap();
+        w.queue.set_attached(1, true).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "open_in_a_view"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+
+        // The short id is not the one the run recorded: not a row to act on by it.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        sqlx::query("UPDATE runs SET short_id = 'aaaaaaaa' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "session_retired"), "{report:?}");
+        assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+    }
+
+    /// What a stop that settles a retired session comes to, each way it can
+    /// end: never run, its answer not known, answered and the row unchanged.
+    /// None of them wakes the session; one that was not run is not tried
+    /// again at every look; one whose answer is not known holds everything
+    /// back until it is settled, as any stop does.
+    #[tokio::test]
+    async fn a_stop_that_does_not_settle_a_retired_session_wakes_nothing() {
+        // Never run (the service is not there): on record, and not tried again before its time.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        let patient = w.with_waits(Waits { stopped: Duration::from_millis(100), listed: Duration::from_millis(100), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::from_secs(3600) });
+        w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+        let report = patient.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
+        let again = patient.pump(w.task).await.unwrap();
+        assert_eq!(word(&again), (State::Nothing, "session_retired"), "{again:?}");
+        assert!(again.text.contains("did not (not_run") && again.text.contains("It is tried again in time"), "{}", again.text);
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "it was tried again at once");
+        assert_eq!(w.states().await, ["queued 0"]);
+        // Once its time has passed it is tried again, and settles.
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+
+        // Its answer is not known: nothing more is done, and nothing is sent until that is settled.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))]);
+
+        // It answered, and the list does not show the session with no process: not settled, said as
+        // it ended, nothing woken. The row as it was; a list that cannot be read; no row at all; and
+        // the stopped row beside an entry nobody can read.
+        for (stop, seen) in [
+            (Stop::ChangesNothing, "what the list shows of the session cannot be told"),
+            (Stop::AndTheListCannotBeRead, "Claude Code's list of sessions could not be read"),
+            (Stop::AndTheRowIsGone, "the list no longer shows the session at all"),
+            (Stop::AndAnEntryNobodyCanReadIsListed, "what the list shows of the session cannot be told"),
+        ] {
+            let w = started().await;
+            w.long_ago().await;
+            w.show_retired(SESSIONS[0]);
+            w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+            w.fake.stops.lock().unwrap().push_back(stop);
+            let report = w.runner.pump(w.task).await.unwrap();
+            assert_eq!(word(&report), (State::Failed, "stop_unconfirmed"), "{stop:?}: {report:?}");
+            assert!(report.text.contains(seen), "{stop:?}: {}", report.text);
+            assert_eq!((w.fake.commands(), w.states().await), (vec![format!("stop {}", short(SESSIONS[0]))], vec!["queued 0".to_string()]), "{stop:?}");
+        }
+    }
+
+    /// The user's Stop and a terminal on a session Claude Code retired:
+    /// both were refused on that row, and left the user with nothing to do.
+    /// A Stop stops it (the task on hold, as for any stop of the user's); a
+    /// terminal settles it first, and then wakes it as it wakes any session
+    /// that has no process.
+    #[tokio::test]
+    async fn the_users_stop_and_terminal_reach_a_session_claude_code_retired() {
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Succeeded, "stopped"), "{stopped:?}");
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))]);
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks WHERE id = 1").await, 1);
+        assert_eq!(registry::sight(registry::read(&w.fake.agents().await).as_ref(), SESSIONS[0]), Sight::NoProcess);
+
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        let (opened, asked) = w.open(w.task).await;
+        let viewed = opened.expect("its terminal was refused");
+        assert!(viewed.wakes && asked.is_some(), "a terminal on a settled session wakes it");
+        assert_eq!(w.ops().await[1..], ["stop user succeeded settled", "attach user running "]);
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))]);
+        // And one that could not be settled opens nothing.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+        let refused = refusal(w.open(w.task).await);
+        assert_eq!(word(&refused), (State::Failed, "not_run"), "{refused:?}");
+        assert!(refused.text.ends_with("Its terminal was not opened"), "{}", refused.text);
+        assert_eq!(w.attached().await, 0);
+    }
+
+    /// Claude Code's service runs on demand and exits once no background
+    /// session is running: the morning after, every session is retired and
+    /// there is no service for a stop to reach. A stop that errors is then
+    /// not a stop that may still arrive: `claude daemon status` says the
+    /// service is not running and holds no worker, and on that word the
+    /// retired session is woken as one with no process is (the wake starts
+    /// the service again). With a worker left in the roster, or a status
+    /// that does not answer, the stop stays not known, as any stop does.
+    #[tokio::test]
+    async fn with_the_service_not_running_a_retired_session_is_woken_as_it_is() {
+        for stop in [Stop::ExitsWithAnError, Stop::ChangesNothing] {
+            let w = started().await;
+            w.long_ago().await;
+            w.show_retired(SESSIONS[0]);
+            *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+            w.fake.stops.lock().unwrap().push_back(stop);
+            let (tag, report) = w.runner.follow_up(w.task, "Continue where you stopped.", Actor::Driver).await.unwrap();
+            assert_eq!(word(&report), (State::Succeeded, "woke"), "{stop:?}: {report:?}");
+            let commands = w.fake.commands();
+            assert_eq!(commands.len(), 2, "{stop:?}: {commands:?}");
+            assert!(commands[0] == format!("stop {}", short(SESSIONS[0])) && commands[1].starts_with(&format!("resume {} in ", SESSIONS[0])) && commands[1].contains(&tag), "{commands:?}");
+            assert_eq!(w.ops().await[1..], ["stop driver succeeded service_down", "resume driver succeeded woke"], "{stop:?}");
+            let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
+            assert!(outcome.contains("reached nobody") && outcome.contains("a wake starts the service again"), "{outcome}");
+        }
+
+        // Not that word: a worker left in the roster, a status that does not answer, a service that runs.
+        for says in [Some(ServiceSays::DownWithAWorkerLeft), Some(ServiceSays::Nothing), None] {
+            let w = started().await;
+            w.long_ago().await;
+            w.show_retired(SESSIONS[0]);
+            *w.fake.service.lock().unwrap() = says;
+            w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+            let (_, report) = w.runner.follow_up(w.task, "Continue where you stopped.", Actor::Driver).await.unwrap();
+            assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{says:?}: {report:?}");
+            assert_eq!((w.fake.commands(), w.states().await), (vec![format!("stop {}", short(SESSIONS[0]))], vec!["queued 0".to_string()]), "{says:?}");
+        }
+
+        // The word is about the row a retirement leaves, and about nothing else: a session that
+        // is alive, whose stop errors while the status says "not running", is not woken on it.
+        let w = started().await;
+        w.long_ago().await;
+        w.show(SESSIONS[0], Shown::Idle);
+        w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+        *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Unknown, "outcome_unknown"), "{report:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("resume ")), "{:?}", w.fake.commands());
+
+        // The user's Stop, and a drop, of a retired session with the service not running: it has no process.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let stopped = w.runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&stopped), (State::Succeeded, "no_process"), "{stopped:?}");
+        assert!(stopped.text.contains("reached nobody"), "{}", stopped.text);
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+        *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let dropped = w.runner.stop_dropped(w.task, Actor::Driver).await.unwrap().unwrap();
+        assert_eq!(word(&dropped), (State::Succeeded, "no_process"), "{dropped:?}");
+
+        // And a terminal on it: opened, and it wakes the session.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let (opened, asked) = w.open(w.task).await;
+        assert!(opened.expect("its terminal was refused").wakes && asked.is_some());
+        assert_eq!(w.ops().await[1..], ["stop user succeeded service_down", "attach user running "]);
+    }
+
+    /// A project's limit is on tasks in progress. A task that is marked
+    /// done, or dropped, holds no place with a session that is idle, asleep
+    /// or retired, whether or not its terminal is open; it holds one while
+    /// its session is at work, or in a state the list does not tell. A task
+    /// that is not finished with holds its place whatever its session does.
+    #[tokio::test]
+    async fn a_finished_tasks_session_holds_a_place_only_while_it_is_at_work() {
+        #[derive(Debug, Clone, Copy)]
+        enum Its {
+            Shown(Shown),
+            Retired,
+            Unsaid,
+            /// Asleep, with a view on record as open and no opening under way.
+            AsleepWithItsTerminalOpen,
+            /// Asleep, with an opening in a terminal that is not settled: its client may still launch the worker.
+            AsleepWithAnOpeningNotSettled(&'static str),
+        }
+        for (status, its, room) in [
+            ("done", Its::Shown(Shown::Idle), true),
+            ("dropped", Its::Shown(Shown::Idle), true),
+            ("done", Its::Retired, true),
+            ("dropped", Its::Retired, true),
+            ("done", Its::AsleepWithItsTerminalOpen, true),
+            ("done", Its::AsleepWithAnOpeningNotSettled("running"), false),
+            ("done", Its::AsleepWithAnOpeningNotSettled("unknown"), false),
+            ("dropped", Its::AsleepWithAnOpeningNotSettled("running"), false),
+            ("done", Its::AsleepWithAnOpeningNotSettled("succeeded"), true),
+            ("done", Its::Shown(Shown::NoProcess), true),
+            ("done", Its::Shown(Shown::Working), false),
+            ("done", Its::Shown(Shown::Waiting), false),
+            ("dropped", Its::Shown(Shown::Working), false),
+            ("done", Its::Unsaid, false),
+            // Not finished with: a task in progress, whatever its session does.
+            ("running", Its::Shown(Shown::Idle), false),
+            ("running", Its::Retired, false),
+            ("running", Its::AsleepWithItsTerminalOpen, false),
+            ("running", Its::Shown(Shown::NoProcess), true),
+        ] {
+            let w = started().await;
+            w.long_ago().await;
+            sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+            sqlx::query("UPDATE tasks SET status = ? WHERE id = 1").bind(status).execute(w.db.pool()).await.unwrap();
+            match its {
+                Its::Shown(how) => w.show(SESSIONS[0], how),
+                Its::Retired => w.show_retired(SESSIONS[0]),
+                Its::Unsaid => w.show_unsaid(SESSIONS[0]),
+                Its::AsleepWithItsTerminalOpen => {
+                    w.show(SESSIONS[0], Shown::NoProcess);
+                    w.queue.set_attached(1, true).await.unwrap();
+                }
+                Its::AsleepWithAnOpeningNotSettled(state) => {
+                    w.show(SESSIONS[0], Shown::NoProcess);
+                    sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, 'attach', 'user', ?, 'then')").bind(state).execute(w.db.pool()).await.unwrap();
+                }
+            }
+            let second = w.new_task(2, "agreed").await;
+            let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+            let expected = if room { (State::Succeeded, "started") } else { (State::Failed, "at_capacity") };
+            assert_eq!(word(&report), expected, "{status}, {its:?}: {report:?}");
+        }
+    }
+
+    /// A session Claude Code retired is where its run recorded it: the list
+    /// names the checkout for every session that has no process, and that
+    /// kept every later start of the project out (`checkout_in_use`) for as
+    /// long as the retired row stood. Without a record of a worktree of its
+    /// own the checkout stays reserved, as for any row that does not say
+    /// where its session is.
+    #[tokio::test]
+    async fn a_retired_session_with_a_worktree_on_record_keeps_nobody_out_of_the_checkout() {
+        for recorded in [true, false] {
+            let w = started().await;
+            w.long_ago().await;
+            // Listed in the checkout itself, as the list names it for a session with no process.
+            w.show_retired(SESSIONS[0]);
+            let checkout = w.checkout();
+            for row in w.fake.rows.lock().unwrap().iter_mut() {
+                row["cwd"] = json!(checkout.display().to_string());
+            }
+            if recorded {
+                let name: String = w.one("SELECT name_tag FROM runs WHERE id = 1").await;
+                sqlx::query("UPDATE runs SET own_worktree = ? WHERE id = 1").bind(own_worktree(&checkout, &name).display().to_string()).execute(w.db.pool()).await.unwrap();
+            }
+            let second = w.new_task(2, "agreed").await;
+            let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+            let expected = if recorded { (State::Succeeded, "started") } else { (State::Failed, "checkout_in_use") };
+            assert_eq!(word(&report), expected, "worktree on record: {recorded}: {report:?}");
+        }
+    }
+
+    /// The checkout's own rule is apart from the limit (EYES-2, 2026-11-24).
+    /// A finished task's session that is alive in the checkout itself holds
+    /// no place in the count, and still keeps every other task out of the
+    /// checkout: nothing is stopped for it, and a start waits with that
+    /// reason, with room to spare, until the session has moved or stopped.
+    #[tokio::test]
+    async fn a_finished_tasks_live_session_in_the_checkout_itself_still_keeps_others_out_of_it() {
+        for status in ["done", "dropped"] {
+            let w = started().await;
+            w.long_ago().await;
+            sqlx::query("UPDATE tasks SET status = ? WHERE id = 1").bind(status).execute(w.db.pool()).await.unwrap();
+            w.fake.show(SESSIONS[0], None, Shown::Idle, &w.checkout());
+            let second = w.new_task(2, "agreed").await;
+            let waits = w.runner.start_when(second, "brief", Actor::Driver, Default::default(), None, WhenBusy::Wait).await.unwrap();
+            assert_eq!(word(&waits), (State::Waiting, "waiting_for_room"), "{status}: {waits:?}");
+            let because: String = w.one("SELECT waits_because FROM start_requests WHERE id = 1").await;
+            assert_eq!(because, "checkout_in_use", "{status}");
+            assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop ")), "{status}: {:?}", w.fake.commands());
+            // Once it has stopped, the start that waits is launched.
+            w.show(SESSIONS[0], Shown::NoProcess);
+            let launched = w.runner.try_waiting(1, |_task: i64| async { Ok(crate::native::tasks::AtLaunch::Brief("brief".into())) }).await.unwrap();
+            assert!(matches!(&launched, deferred::Tried::Launched(report) if word(report) == (State::Succeeded, "started")), "{status}: {launched:?}");
+        }
+    }
+
+    /// A dropped task is to do nothing more. Nothing is sent to its session
+    /// (the message is kept, and says why); and dropping it tells its
+    /// session to stop, when it has one that runs or one Claude Code
+    /// retired: with no hold, its run and conversation kept. Where there is
+    /// nothing to stop, or the list does not say, nothing is told.
+    #[tokio::test]
+    async fn a_dropped_task_is_sent_nothing_and_its_session_is_told_to_stop() {
+        // Nothing is sent, whatever the session does: not at rest, not asleep, not retired.
+        for retired in [false, true] {
+            let w = started().await;
+            w.long_ago().await;
+            if retired {
+                w.show_retired(SESSIONS[0]);
+            } else {
+                w.show(SESSIONS[0], Shown::NoProcess);
+            }
+            sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+            let (_, report) = w.runner.follow_up(w.task, "Continue.", Actor::Driver).await.unwrap();
+            assert_eq!(word(&report), (State::Nothing, "task_dropped"), "{report:?}");
+            assert_eq!((w.fake.commands(), w.states().await), (vec![], vec!["queued 0".to_string()]));
+        }
+
+        // Dropping it stops a session that runs, and one that was retired.
+        for (how, by) in [(Some(Shown::Working), Actor::User), (Some(Shown::Idle), Actor::Driver), (None, Actor::Driver)] {
+            let w = started().await;
+            w.long_ago().await;
+            match how {
+                Some(how) => w.show(SESSIONS[0], how),
+                None => w.show_retired(SESSIONS[0]),
+            }
+            // Not dropped: nothing is done.
+            assert!(w.runner.stop_dropped(w.task, by).await.unwrap().is_none());
+            sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+            let report = w.runner.stop_dropped(w.task, by).await.unwrap().expect("nothing was done for a session that runs");
+            assert_eq!(word(&report), (State::Succeeded, "stopped"), "{how:?}: {report:?}");
+            assert!(report.text.contains("was stopped because its task was dropped"), "{}", report.text);
+            assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "{how:?}");
+            assert_eq!(w.ops().await[1..], [format!("stop {} succeeded stopped", by.word())]);
+            assert_eq!(w.one::<i64>("SELECT hold FROM tasks WHERE id = 1").await, 0, "dropping a task put it on hold");
+            assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE ended_at IS NULL").await, 1, "its run was ended");
+        }
+
+        // EYES-2 `189a3b47`: a drop whose stop could not be made, or is still on its way, with a
+        // message waiting. A turn of the session that ends then is handed nothing by its hook.
+        for stop in [Stop::NeverRuns, Stop::ExitsWithAnError, Stop::ChangesNothing] {
+            let w = started().await;
+            w.long_ago().await;
+            w.show(SESSIONS[0], Shown::Working);
+            w.queue.enqueue(1, "Continue where you stopped.", Sender::Driver).await.unwrap();
+            sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+            w.fake.stops.lock().unwrap().push_back(stop);
+            let report = w.runner.stop_dropped(w.task, Actor::Driver).await.unwrap().expect("nothing was said of a stop that did not stop it");
+            assert_ne!(report.state, State::Succeeded, "{stop:?}: {report:?}");
+            assert_eq!(w.one::<i64>("SELECT hold FROM tasks WHERE id = 1").await, 0);
+            let asked = crate::native::hook::TurnEnd {
+                v: crate::native::hook::PROTOCOL,
+                run: 1,
+                session_id: SESSIONS[0].into(),
+                stop_hook_active: false,
+                transcript_path: None,
+                last_message: Default::default(),
+                in_flight: None,
+                scheduled: None,
+            };
+            let answered = w.queue.at_turn_end(&asked).await.unwrap();
+            assert!(matches!(answered, crate::native::followups::AtTurnEnd::Nothing { open: false, .. }), "{stop:?}: a dropped task's session was handed its message: {answered:?}");
+            assert_eq!(w.states().await, ["queued 0"], "{stop:?}");
+        }
+
+        // Nothing to stop, or nothing that can be told: nothing is told to the session.
+        for how in [Some(Shown::NoProcess), Some(Shown::Absent), None] {
+            let w = started().await;
+            w.long_ago().await;
+            match how {
+                Some(how) => w.show(SESSIONS[0], how),
+                None => w.show_unsaid(SESSIONS[0]),
+            }
+            sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = 1").execute(w.db.pool()).await.unwrap();
+            let report = w.runner.stop_dropped(w.task, Actor::User).await.unwrap();
+            match how {
+                Some(_) => assert!(report.is_none(), "{how:?}: {report:?}"),
+                None => assert_eq!(word(&report.expect("a row that does not say was passed over in silence")), (State::Nothing, "row_unclear")),
+            }
+            assert_eq!((w.fake.commands(), w.ops().await.len()), (vec![], 1), "{how:?}");
+        }
     }
 
     /// EYES-2 23273209, 99d4b9ad. A session that was said to be at rest and
@@ -9581,7 +9816,7 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)));
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
+            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             Arc::new(Runner::new(self.db.clone(), self.fake.clone(), Checkouts::with_env(env), self.queue.clone(), places).with_waits(waits))
         }
     }
@@ -10120,7 +10355,7 @@ mod tests {
     /// holds the place and why it was not stopped. Only the process going
     /// away (here: shown with no process, as a stop, an exit or a removal
     /// leaves it) makes room then. (A session whose task IS marked done is
-    /// another matter: see the tests of `make_room` below.)
+    /// another matter: idle, it holds no place at all.)
     #[tokio::test]
     async fn an_idle_worker_whose_task_is_not_marked_done_keeps_its_place_and_nothing_stops_it() {
         let w = World::full().await;
@@ -10135,8 +10370,8 @@ mod tests {
         let (state, because, checks, said): (String, String, i64, String) = sqlx::query_as("SELECT state, waits_because, checks, wait_text FROM start_requests").fetch_one(w.db.pool()).await.unwrap();
         assert_eq!((state.as_str(), because.as_str()), ("pending", "at_capacity"));
         assert!(checks >= 5, "{checks}");
-        // Why it waits names what holds the place, and why bot-hq did not stop it.
-        assert!(said.contains("Holding places: task 1 (idle)") && said.contains("Not stopped to make room: task 1 (its task is `running`, not marked done)"), "{said}");
+        // Why it waits names what holds the place, and why an idle session does.
+        assert!(said.contains("Holding places: task 1 (idle)") && said.contains("A task that is not marked done or dropped holds its place while its session lives, idle or not"), "{said}");
         assert!(w.fake.commands().iter().all(|call| call.starts_with("launch bhq-pilot-t1-")), "something was done to a session for a waiting start: {:?}", w.fake.commands());
         let row = w.fake.rows.lock().unwrap()[0].clone();
         assert_eq!((row["pid"].as_i64(), row["status"].as_str(), row["state"].as_str()), (Some(4242), Some("idle"), Some("done")));
@@ -10422,10 +10657,11 @@ mod tests {
         for (what, makes_room) in [
             (What::Sight("no_process"), true),
             (What::Sight("gone"), true),
-            (What::Sight("idle"), false),
+            // A finished task's session that goes idle, or is retired, holds no place any more.
+            (What::Sight("idle"), true),
+            (What::Sight("unknown"), true),
             (What::Sight("working"), false),
             (What::Sight("waiting"), false),
-            (What::Sight("unknown"), false),
             (What::Said, false),
             (What::Waits, false),
             (What::Wake("woke"), false),
@@ -10436,7 +10672,7 @@ mod tests {
             assert_eq!(waiting::may_make_room(&what), makes_room, "{what:?}");
         }
         // The words it matches are the list's own.
-        assert_eq!((Sight::NoProcess.as_str(), Sight::Gone.as_str()), ("no_process", "gone"));
+        assert_eq!((Sight::NoProcess.as_str(), Sight::Gone.as_str(), Sight::Idle.as_str(), Sight::Unknown.as_str()), ("no_process", "gone", "idle", "unknown"));
     }
 
     /// A held task's start cannot wait, so it is not put behind the starts
@@ -10453,21 +10689,12 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Room made by a stop (`Runner::make_room`).
+    // A start that waits at the limit. (Nothing is stopped to make room for
+    // it any more: a finished task's session that is not at work holds no
+    // place, so every place that is held is a task in progress.)
     // ------------------------------------------------------------------
 
-    use crate::native::board::detail;
-
     impl World {
-        /// Task 1's session, which holds a place, is idle with a process,
-        /// its task is marked done, and its last turn end said that nothing
-        /// is in flight or scheduled. Its run.
-        async fn done_with(&self) -> i64 {
-            sqlx::query("UPDATE tasks SET status = 'done' WHERE number = 1").execute(self.db.pool()).await.unwrap();
-            self.show(SESSIONS[0], Shown::Idle);
-            self.told(Word::AtRest).await
-        }
-
         /// Task `number`, agreed, whose start waits for room, asked for by `by`. Its id.
         async fn waits_for_room(&self, number: i64, by: Actor) -> i64 {
             let task = self.new_task(number, "agreed").await;
@@ -10476,83 +10703,11 @@ mod tests {
             task
         }
 
-        /// A project at its limit of one, held by task 1's session that is
-        /// done with, and task 2 waiting for room as request 1, asked for by
-        /// `by`. Task 1's run, and task 2's id.
-        async fn room_wanted(by: Actor) -> (Self, i64, i64) {
-            let w = World::full().await;
-            let run = w.done_with().await;
-            let second = w.waits_for_room(2, by).await;
-            (w, run, second)
-        }
-
-        /// Task `number`, started beside task 1 (the limit raised to two for
-        /// it) and shown at work in a worktree of its own; the limit is then
-        /// `limit`. Its id, its run and its session.
-        async fn beside(&self, number: i64, worktree: &str, limit: i64) -> (i64, i64, String) {
-            sqlx::query("UPDATE projects_native SET max_running = 2").execute(self.db.pool()).await.unwrap();
-            let task = self.new_task(number, "agreed").await;
-            assert_eq!(word(&self.runner.start(task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
-            let (run, session): (i64, String) = sqlx::query_as("SELECT id, claude_session_id FROM runs WHERE task_id = ?").bind(task).fetch_one(self.db.pool()).await.unwrap();
-            self.fake.show(&session, None, Shown::Working, &self.checkout().join(".claude/worktrees").join(worktree));
-            sqlx::query("UPDATE projects_native SET max_running = ?").bind(limit).execute(self.db.pool()).await.unwrap();
-            (task, run, session)
-        }
-
-        /// Task `task`'s session, shown idle in `worktree`, its task marked
-        /// done, and its last turn end said at rest.
-        async fn done_with_too(&self, task: i64, run: i64, session: &str, worktree: &str) {
-            sqlx::query("UPDATE tasks SET status = 'done' WHERE id = ?").bind(task).execute(self.db.pool()).await.unwrap();
-            self.fake.show(session, None, Shown::Idle, &self.checkout().join(".claude/worktrees").join(worktree));
-            self.rest_of(run, Word::AtRest);
-        }
-
-        /// As if the run's last turn end had named `word`, and its exchange had gone through.
-        fn rest_of(&self, run: i64, word: Word) {
-            let place = self.queue.rests().asking(run);
-            assert!(self.queue.rests().publish(place, word));
-        }
-
-        /// Every stop made to make room, the oldest first:
-        /// `task-number state code sending`, with `-` for what is not there.
-        async fn room_stops(&self) -> Vec<String> {
-            let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT t.number, o.state, o.outcome, json_extract(o.payload, '$.sending_at') FROM ops o JOIN tasks t ON t.id = o.task_id
-                  WHERE o.kind = 'stop' AND json_valid(o.payload) AND json_extract(o.payload, '$.trigger') = 'make_room' ORDER BY o.id",
-            )
-            .fetch_all(self.db.pool())
-            .await
-            .unwrap();
-            rows.into_iter()
-                .map(|(number, state, outcome, sending)| {
-                    let code = outcome.map(|outcome| outcome.split(':').next().unwrap().to_string()).unwrap_or_else(|| "-".into());
-                    format!("{number} {state} {code} {}", if sending.is_some() { "sending" } else { "-" })
-                })
-                .collect()
-        }
-
-        /// The stop commands that were run.
-        fn stops(&self) -> Vec<String> {
-            self.fake.commands().into_iter().filter(|call| call.starts_with("stop ")).collect()
-        }
-
         /// What request 1 says of why it waits.
         async fn wait_text(&self) -> String {
             self.one("SELECT COALESCE(wait_text, '') FROM start_requests WHERE id = 1").await
         }
 
-        /// A runner as an app that was restarted has it, with the messages'
-        /// side made anew: it knows nothing of any session's rest, which is
-        /// kept in memory only. The new messages' side is returned with it.
-        fn forgetful(&self) -> (Arc<Runner>, FollowUps) {
-            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.path("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
-                .into_iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
-            let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO };
-            let queue = FollowUps::new(self.db.clone());
-            (Arc::new(Runner::new(self.db.clone(), self.fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits)), queue)
-        }
     }
 
     /// The answer of a try that found no room and stopped nothing that made it.
@@ -10560,840 +10715,13 @@ mod tests {
         Tried::Waits { code: "at_capacity".into(), faulted: false }
     }
 
-    /// The one-slot case: a project at its limit, held by a session whose
-    /// task is marked done, that the list shows idle with a process, and
-    /// whose last turn end said that nothing is in flight or scheduled. The
-    /// first start that waits has it stopped, and is launched in the same
-    /// look, once. The stop is on record as the request's asker's, naming
-    /// the request; the stopped session keeps its run, its worktree and its
-    /// conversation, is held by nothing, and can be woken again. The request
-    /// and the stopped task's page both show the stop.
+    /// A start at the limit waits as it did, and its brief is not read for
+    /// it: a brief that is wrong for a moment does not settle a request
+    /// that has no room anyway. And nothing is stopped for it, however idle
+    /// the session of a task in progress is, and whatever its last turn end
+    /// said of its rest.
     #[tokio::test]
-    async fn a_done_idle_session_at_rest_is_stopped_to_make_room_and_the_waiting_start_is_launched_once() {
-        for by in [Actor::User, Actor::Driver] {
-            let (w, run, second) = World::room_wanted(by).await;
-            let Tried::Launched(report) = w.runner.try_waiting(1, brief).await.unwrap() else { panic!("{by:?}: not launched") };
-            assert_eq!(word(&report), (State::Succeeded, "started"), "{by:?}: {report:?}");
-            let commands = w.fake.commands();
-            assert_eq!(commands.len(), 3, "{by:?}: {commands:?}");
-            assert!(commands[0].starts_with("launch bhq-pilot-t1-") && commands[2].starts_with("launch bhq-pilot-t2-"), "{by:?}: {commands:?}");
-            assert_eq!(commands[1], format!("stop {}", short(SESSIONS[0])), "{by:?}");
-            let asker = by.word();
-            assert_eq!(
-                w.ops().await,
-                ["start user succeeded started".to_string(), format!("start {asker} failed at_capacity"), format!("stop {asker} succeeded stopped"), format!("start {asker} succeeded started")],
-                "{by:?}"
-            );
-            let payload: Value = serde_json::from_str(&w.one::<String>("SELECT payload FROM ops WHERE kind = 'stop'").await).unwrap();
-            assert_eq!(
-                (&payload["trigger"], &payload["request"], &payload["for_task"], &payload["for_number"], &payload["asked_by"]),
-                (&json!("make_room"), &json!(1), &json!(second), &json!(2), &json!(asker)),
-                "{by:?}"
-            );
-            assert!(payload["sending_at"].is_string(), "{by:?}: {payload}");
-            // Stopped, not removed: its run goes on with its session, its task is as it was, nothing holds it.
-            let kept: (Option<String>, String, i64, String) =
-                sqlx::query_as("SELECT r.ended_at, t.status, t.hold, r.claude_session_id FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").bind(run).fetch_one(w.db.pool()).await.unwrap();
-            assert_eq!(kept, (None, "done".to_string(), 0, SESSIONS[0].to_string()), "{by:?}");
-            assert_eq!(registry::sight(registry::read(&w.fake.agents().await).as_ref(), SESSIONS[0]), Sight::NoProcess, "{by:?}");
-            assert!(!w.fake.commands().iter().any(|call| call.starts_with("remove ")), "{by:?}");
-            // Its word of rest went with the stop.
-            assert_eq!(w.queue.rests().standing(run).word, None, "{by:?}");
-            // Launched once: the claim follows its operation, and is spent.
-            waiting::follow_claims(&w.db).await.unwrap();
-            assert_eq!(w.requests().await, ["1 settled started"], "{by:?}");
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Nothing, "{by:?}");
-            assert_eq!((w.launches(), w.stops().len()), (2, 1), "{by:?}");
-            assert_eq!(w.room_stops().await, ["1 succeeded stopped sending"], "{by:?}");
-            // The history. A payload that is not JSON on another stop is no stop to make room, and breaks no read.
-            sqlx::query("INSERT INTO ops (task_id, kind, requested_by, payload, state) VALUES (1, 'stop', 'user', 'not json', 'failed')").execute(w.db.pool()).await.unwrap();
-            let page = detail(&w.db, second).await.unwrap().unwrap();
-            let stops = &page.start_requests[0].room_stops;
-            assert_eq!(stops.iter().map(|stop| (stop.number, stop.state.as_str(), stop.sending)).collect::<Vec<_>>(), [(1, "succeeded", true)], "{by:?}");
-            let said = stops[0].outcome.as_deref().unwrap();
-            assert!(said.starts_with("stopped: session 2db186c2 was stopped to make room for task 2 (start request 1, asked for by"), "{by:?}: {said}");
-            let theirs = detail(&w.db, w.task).await.unwrap().unwrap();
-            let stop = theirs.ops.iter().find(|op| op.trigger.as_deref() == Some("make_room")).expect("the stop is on the stopped task's page");
-            assert_eq!((stop.kind.as_str(), stop.by.as_str(), stop.state.as_str()), ("stop", asker, "succeeded"), "{by:?}");
-            assert!(theirs.task.unsettled.is_empty(), "{by:?}");
-        }
-    }
-
-    /// What is pending for a session, or for its task, keeps it from being
-    /// stopped to make room: its task not marked done, a hold, its terminal
-    /// open or an opening of it not settled, anything else begun for its task
-    /// and not settled (of every kind, under way or not known), a message
-    /// that waits, is on its way or was never seen to arrive. Nothing is
-    /// stopped, nothing is written down for a stop, the start waits, and its
-    /// words say why. A message that arrived, or was dropped, keeps nothing
-    /// back.
-    #[tokio::test]
-    async fn a_session_with_anything_pending_for_it_or_its_task_is_not_stopped_to_make_room() {
-        let mut cases: Vec<(String, &str)> = vec![
-            ("UPDATE tasks SET status = 'running' WHERE id = 1".into(), "its task is `running`, not marked done"),
-            ("UPDATE tasks SET status = 'agreed' WHERE id = 1".into(), "its task is `agreed`, not marked done"),
-            ("UPDATE tasks SET status = 'dropped' WHERE id = 1".into(), "its task is `dropped`, not marked done"),
-            ("UPDATE tasks SET hold = 1 WHERE id = 1".into(), "its task is on hold"),
-            ("UPDATE runs SET attached = 1 WHERE id = 1".into(), "it is open in a task's terminal"),
-        ];
-        for kind in ["start", "resume", "deliver_now", "stop", "remove", "release", "attach"] {
-            for state in ["running", "unknown"] {
-                let begun = format!("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, '{kind}', 'user', '{state}', 'now')");
-                cases.push((begun, "something begun for its task is not settled"));
-            }
-        }
-        for state in ["queued", "claimed", "uncertain"] {
-            let message = format!("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (1, 'fu-00000000000{}', 'Read this.', 'user', '{state}', 'now')", state.len());
-            cases.push((message, "a message for it waits, is on its way, or was never seen to arrive"));
-        }
-        for (change, why) in cases {
-            let (w, run, _) = World::room_wanted(Actor::User).await;
-            sqlx::query(&change).execute(w.db.pool()).await.unwrap();
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet(), "{change}");
-            assert_eq!((w.stops(), w.room_stops().await, w.launches()), (vec![], vec![], 1), "{change}");
-            let said = w.wait_text().await;
-            assert!(said.contains(&format!("Not stopped to make room: task 1 ({why})")), "{change}: {said}");
-            assert_eq!(w.requests().await, ["1 pending -"], "{change}");
-            // Its word of rest is not used up by a try that was not made.
-            assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "{change}");
-        }
-        // A message that arrived, or was dropped, keeps nothing back.
-        for state in ["accepted", "cancelled"] {
-            let (w, _, _) = World::room_wanted(Actor::User).await;
-            sqlx::query(&format!("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (1, 'fu-000000000001', 'Read this.', 'user', '{state}', 'now')"))
-                .execute(w.db.pool())
-                .await
-                .unwrap();
-            assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"), "{state}");
-            assert_eq!((w.stops().len(), w.launches()), (1, 2), "{state}");
-        }
-    }
-
-    /// Only a word of rest that stands lets a session be stopped to make
-    /// room: its last turn end named nothing in flight and nothing
-    /// scheduled, and nothing has happened to the session since. Work of its
-    /// own in flight or scheduled, a turn end that did not say, a word that
-    /// something since took away, and a restart of the app (the word is kept
-    /// in memory only) each leave it alone. A turn end that says it anew lets
-    /// it be stopped.
-    #[tokio::test]
-    async fn only_a_standing_word_of_rest_lets_a_session_be_stopped_to_make_room() {
-        for (said, why) in [
-            (Some(Word::OwnWork), "its last turn end named work or a schedule of its own still to come"),
-            (Some(Word::NotKnown), "its last turn end did not say whether anything is still to come"),
-            (None, "nothing is known of its rest since something last happened to it"),
-        ] {
-            let (w, run, _) = World::room_wanted(Actor::User).await;
-            match said {
-                Some(word) => w.rest_of(run, word),
-                None => w.queue.rests().moved(run),
-            }
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet(), "{said:?}");
-            assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]), "{said:?}");
-            let text = w.wait_text().await;
-            assert!(text.contains(why), "{said:?}: {text}");
-            // Said anew: it is stopped, and the start is launched.
-            w.rest_of(run, Word::AtRest);
-            assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"), "{said:?}");
-            assert_eq!((w.stops().len(), w.launches()), (1, 2), "{said:?}");
-        }
-        // After a restart nothing is known of any session's rest: nothing is stopped until a turn end says it anew.
-        let (w, run, _) = World::room_wanted(Actor::User).await;
-        let (after, queue) = w.forgetful();
-        after.reconcile().await.unwrap();
-        for _ in 0..3 {
-            assert_eq!(after.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        }
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]));
-        let place = queue.rests().asking(run);
-        assert!(queue.rests().publish(place, Word::AtRest));
-        assert!(matches!(after.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        assert_eq!((w.stops().len(), w.launches()), (1, 2));
-    }
-
-    /// A session is stopped to make room only on what Claude Code's list
-    /// shows of it, beyond doubt: idle with a process id, the run's own
-    /// background session under the run's own name, done by its own state,
-    /// the only session with its short id and under its name, and nothing in
-    /// the list that cannot be read. A row without a process id says nothing
-    /// a stop could be made on. Only a session the list shows idle is named
-    /// in the start's words.
-    #[tokio::test]
-    async fn a_session_is_stopped_to_make_room_only_when_the_list_shows_it_idle_and_its_own_beyond_doubt() {
-        fn ours(rows: &mut [Value]) -> &mut Value {
-            rows.iter_mut().find(|row| row["sessionId"] == SESSIONS[0]).expect("the session is listed")
-        }
-        type Bend = fn(&mut Vec<Value>);
-        let not_its_own = "the list does not show it as the run's own background session, done, idle and with a process";
-        let cases: [(&str, Bend, Option<&str>); 11] = [
-            ("working", |rows| (ours(rows)["status"], ours(rows)["state"]) = (json!("busy"), json!("working")), None),
-            ("waiting", |rows| (ours(rows)["status"], ours(rows)["state"], ours(rows)["waitingFor"]) = (json!("waiting"), json!("blocked"), json!("input needed")), None),
-            ("no process id", |rows| _ = ours(rows).as_object_mut().unwrap().remove("pid"), None),
-            ("a process id that is none", |rows| ours(rows)["pid"] = json!(0), None),
-            ("an entry of its own that cannot be read", |rows| rows.push(json!({"sessionId": SESSIONS[0], "pid": "x"})), None),
-            ("blocked by its own state", |rows| ours(rows)["state"] = json!("blocked"), Some(not_its_own)),
-            ("not a background session", |rows| ours(rows)["kind"] = json!("interactive"), Some(not_its_own)),
-            ("under another name", |rows| ours(rows)["name"] = json!("someone-elses"), Some(not_its_own)),
-            (
-                "a copy under its name",
-                |rows| {
-                    let name = ours(rows)["name"].clone();
-                    rows.push(json!({"id": short(COPY), "sessionId": COPY, "name": name, "kind": "background", "pid": 4343, "status": "busy", "state": "working"}));
-                },
-                Some("more than one session is listed under its run's name"),
-            ),
-            (
-                "its short id on another session",
-                |rows| rows.push(json!({"id": short(SESSIONS[0]), "sessionId": "2db186c2-0000-0000-0000-000000000000", "kind": "background", "state": "done"})),
-                Some("which session the run's short id names is in doubt: another session's row in Claude Code's list has the same short id `2db186c2`"),
-            ),
-            (
-                "an entry that names no session",
-                |rows| rows.push(json!({})),
-                Some("which session the run's short id names is in doubt: Claude Code's list has an entry that names no session, which could carry this session's short id"),
-            ),
-        ];
-        for (case, bend, why) in cases {
-            let (w, run, _) = World::room_wanted(Actor::User).await;
-            bend(&mut w.fake.rows.lock().unwrap());
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet(), "{case}");
-            assert_eq!((w.stops(), w.room_stops().await, w.launches()), (vec![], vec![], 1), "{case}");
-            let said = w.wait_text().await;
-            match why {
-                Some(why) => assert!(said.contains(&format!("Not stopped to make room: task 1 ({why})")), "{case}: {said}"),
-                None => assert!(!said.contains("Not stopped to make room"), "{case}: {said}"),
-            }
-            // No stop was tried, so nothing took the word away.
-            assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "{case}");
-        }
-    }
-
-    /// A session is stopped only when that alone makes room in its own
-    /// project: not in a project over its limit (the limit was lowered
-    /// under its sessions), not while another task's session is in the
-    /// checkout itself, and never a session of another project, however
-    /// done with it is.
-    #[tokio::test]
-    async fn a_session_is_stopped_only_when_that_alone_makes_room_in_its_own_project() {
-        // Over the limit: two sessions run, and the limit is one.
-        let w = World::full().await;
-        w.beside(3, "c-task", 1).await;
-        w.done_with().await;
-        w.waits_for_room(2, Actor::User).await;
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        let said = w.wait_text().await;
-        assert!(said.contains("Not stopped to make room: task 1 (stopping it alone would not make room)"), "{said}");
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]));
-
-        // Another task's session is in the project's checkout itself.
-        let w = World::full().await;
-        sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap();
-        let third = w.new_task(3, "agreed").await;
-        assert_eq!(word(&w.runner.start(third, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
-        w.done_with().await;
-        w.waits_for_room(2, Actor::User).await;
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        let said = w.wait_text().await;
-        assert!(said.contains("Not stopped to make room: task 1 (task 3's session is in the project's checkout itself, so stopping it would not make room)"), "{said}");
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]));
-
-        // Another project's session that is done with is never stopped for this project's start.
-        let w = World::full().await;
-        w.show(SESSIONS[0], Shown::Idle);
-        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('other', '/u/other', '/n/other', 'x', 'now')").execute(w.db.pool()).await.unwrap();
-        let theirs = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('other', 1, 'tasks/001.md', 'X', 'done', 'now', 'now')")
-            .execute(w.db.pool())
-            .await
-            .unwrap()
-            .last_insert_rowid();
-        let their_run = sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at) VALUES (?, 'bhq-other-t1-r1-0000', ?, ?, 'then')")
-            .bind(theirs)
-            .bind(SESSIONS[2])
-            .bind(short(SESSIONS[2]))
-            .execute(w.db.pool())
-            .await
-            .unwrap()
-            .last_insert_rowid();
-        w.fake.show(SESSIONS[2], Some("bhq-other-t1-r1-0000"), Shown::Idle, Path::new("/n/other/.claude/worktrees/bhq-other-t1-r1-0000"));
-        w.rest_of(their_run, Word::AtRest);
-        w.waits_for_room(2, Actor::User).await;
-        for _ in 0..3 {
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        }
-        let said = w.wait_text().await;
-        assert!(said.contains("Not stopped to make room: task 1 (its task is `running`, not marked done)") && !said.contains("other"), "{said}");
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]));
-    }
-
-    /// No session is stopped to make room while an earlier stop to make room
-    /// in the project is not known: it may still stop its session, and room
-    /// may come of it. Meanwhile nothing is sent to the session it was for.
-    /// Given up by the user, it holds nothing back any more: the next look
-    /// may stop another session that is done with, and the start is
-    /// launched once.
-    #[tokio::test]
-    async fn no_second_session_is_stopped_while_an_earlier_stop_to_make_room_is_not_known() {
-        let w = World::full().await;
-        let (third, third_run, third_session) = w.beside(3, "c-task", 2).await;
-        let first_run = w.done_with().await;
-        w.done_with_too(third, third_run, &third_session, "c-task").await;
-        w.waits_for_room(2, Actor::User).await;
-        // The first stop's own answer is not known.
-        w.fake.stops.lock().unwrap().push_back(Stop::TimesOutAndTheSessionGoesOn);
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "stop_not_known".into(), faulted: false });
-        assert_eq!((w.stops().len(), w.room_stops().await), (1, vec!["1 unknown outcome_unknown sending".to_string()]));
-        // The next looks stop nothing more, though task 3's session is done with as well.
-        for _ in 0..3 {
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        }
-        assert_eq!((w.stops().len(), w.launches()), (1, 2));
-        let said = w.wait_text().await;
-        assert!(said.contains("Task 1's session was to be stopped to make room earlier") && said.contains("that is not settled"), "{said}");
-        // Nothing is sent to the session the stop was for.
-        let tag = w.queue.enqueue(first_run, "Read this.", Sender::User).await.unwrap();
-        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
-        assert_eq!(w.states().await, ["queued 0"]);
-        // The user gives it up: task 3's session is stopped for the start, which is launched once.
-        assert!(w.runner.cancel(&tag, Actor::User).await.unwrap());
-        assert_eq!(w.runner.release(w.task, Actor::User).await.unwrap().code, "released");
-        let Tried::Launched(report) = w.runner.try_waiting(1, brief).await.unwrap() else { panic!("not launched") };
-        assert_eq!(word(&report), (State::Succeeded, "started"));
-        assert_eq!(w.room_stops().await, ["1 failed released sending", "3 succeeded stopped sending"]);
-        // Given up, it keeps what it had come to beside the user's word: that is no proof either way.
-        let given_up: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop' AND task_id = 1").await;
-        assert!(given_up.starts_with("released: given up by the user; before that: outcome_unknown: whether session 2db186c2 was told to stop is not known"), "{given_up}");
-        assert_eq!(w.stops(), [format!("stop {}", short(SESSIONS[0])), format!("stop {}", short(&third_session))]);
-        waiting::follow_claims(&w.db).await.unwrap();
-        assert_eq!((w.requests().await, w.launches()), (vec!["1 settled started".to_string()], 3));
-    }
-
-    /// The task of a session that would be stopped is taken only if nobody
-    /// has it: the try holds the project's turn, and what holds that task
-    /// may be waiting for the project's turn itself (as a wake, an opening
-    /// or a start does). Here something holds task 1 and then waits for the
-    /// project's turn, while the try holds it: the try passes the session
-    /// over at once, says so, and lets the turn go; the next look stops it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_session_whose_task_is_busy_is_passed_over_without_waiting_for_it() {
-        let (w, _, _) = World::room_wanted(Actor::User).await;
-        let before = w.list_reads();
-        let gate = w.hold_the_list_after(0);
-        let trying = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.try_waiting(1, brief).await.unwrap() }
-        });
-        // The try holds the request's task and the project's turn, and reads the list.
-        w.reading_the_list(before + 1).await;
-        let holding = Arc::new(tokio::sync::Semaphore::new(0));
-        let busy = tokio::spawn({
-            let (runner, holding) = (w.runner.clone(), holding.clone());
-            async move {
-                let _task = runner.one_at_a_time(1).await;
-                holding.add_permits(1);
-                let _turn = runner.one_activation_in("pilot").await;
-            }
-        });
-        holding.acquire().await.unwrap().forget();
-        gate.add_permits(100);
-        let tried = tokio::time::timeout(Duration::from_secs(10), trying).await.expect("the try waited for a task it holds the project's turn against").unwrap();
-        assert_eq!(tried, no_room_yet());
-        let said = w.wait_text().await;
-        assert!(said.contains("Not stopped to make room: task 1 (something else is being done for it right now)"), "{said}");
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]));
-        tokio::time::timeout(Duration::from_secs(10), busy).await.expect("what held the task never got the project's turn").unwrap();
-        // Nobody holds it now: the next look stops it, and the start is launched.
-        assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        assert_eq!((w.stops().len(), w.launches()), (1, 2));
-    }
-
-    /// A cancel that lands before the stop is written down stops nothing:
-    /// no stop is on record, and the session keeps its word of rest. One
-    /// that lands after it keeps the start from being launched and does not
-    /// undo the stop: both are on record, and the request shows, cancelled,
-    /// the stop that was made for it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cancel_before_the_stop_is_written_down_stops_nothing_and_one_after_it_launches_nothing() {
-        // Before: cancelled while the list is read anew for the stop, just before it is written down.
-        let (w, run, _) = World::room_wanted(Actor::User).await;
-        let before = w.list_reads();
-        let gate = w.hold_the_list_after(1);
-        let trying = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.try_waiting(1, brief).await.unwrap() }
-        });
-        w.reading_the_list(before + 2).await;
-        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
-        gate.add_permits(100);
-        trying.await.unwrap();
-        assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]), "a request cancelled before its stop was written down had a session stopped");
-        assert_eq!((w.requests().await, w.launches()), (vec!["1 cancelled -".to_string()], 1));
-        assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest));
-
-        // After: written down, then cancelled; the stop goes on, and nothing is launched.
-        let (w, _, second) = World::room_wanted(Actor::Driver).await;
-        let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
-        *w.runner.after_the_journal.lock().unwrap() = Some((reached.clone(), go_on.clone()));
-        let trying = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.try_waiting(1, brief).await.unwrap() }
-        });
-        reached.acquire().await.unwrap().forget();
-        assert_eq!(w.room_stops().await, ["1 running - -"]);
-        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::Driver).await.unwrap(), Cancelled::Done);
-        go_on.add_permits(1);
-        assert_eq!(trying.await.unwrap(), Tried::Nothing);
-        assert_eq!(w.stops(), [format!("stop {}", short(SESSIONS[0]))]);
-        assert_eq!(w.room_stops().await, ["1 succeeded stopped sending"]);
-        assert_eq!((w.requests().await, w.launches()), (vec!["1 cancelled -".to_string()], 1));
-        let page = detail(&w.db, second).await.unwrap().unwrap();
-        let request = &page.start_requests[0];
-        assert_eq!((request.state.as_str(), request.cancelled_by.as_deref()), ("cancelled", Some("driver")));
-        assert_eq!(request.room_stops.iter().map(|stop| (stop.number, stop.state.as_str())).collect::<Vec<_>>(), [(1, "succeeded")]);
-    }
-
-    /// Whatever brings the session back to work, or holds it, between the
-    /// stop's writing down and its sending leaves it alone: a turn end that
-    /// comes in, activity a look of the watcher's shows, the list showing it
-    /// at work, with no process or gone, a message queued for it, a hold, its
-    /// terminal opened, its task marked again, room made otherwise, a higher
-    /// limit. The try is on record as not attempted, nothing is stopped, and
-    /// the start waits. (`sending` says whether the mark before the send was
-    /// written: only the last askings come after it.)
-    #[tokio::test]
-    async fn a_session_that_comes_back_to_work_as_it_is_about_to_be_stopped_is_left_alone() {
-        #[derive(Debug, Clone, Copy)]
-        enum Meanwhile {
-            TurnEnd(Word),
-            Activity,
-            Listed(Shown),
-            Message,
-            Hold,
-            View,
-            Marked,
-            RoomOtherwise,
-            LimitRaised,
-        }
-        for meanwhile in [
-            Meanwhile::TurnEnd(Word::OwnWork),
-            Meanwhile::TurnEnd(Word::AtRest),
-            Meanwhile::Activity,
-            Meanwhile::Listed(Shown::Working),
-            Meanwhile::Listed(Shown::Waiting),
-            Meanwhile::Listed(Shown::NoProcess),
-            Meanwhile::Listed(Shown::Absent),
-            Meanwhile::Message,
-            Meanwhile::Hold,
-            Meanwhile::View,
-            Meanwhile::Marked,
-            Meanwhile::RoomOtherwise,
-            Meanwhile::LimitRaised,
-        ] {
-            let w = World::full().await;
-            let other = match meanwhile {
-                Meanwhile::RoomOtherwise => Some(w.beside(3, "c-task", 2).await.2),
-                _ => None,
-            };
-            let run = w.done_with().await;
-            w.waits_for_room(2, Actor::User).await;
-            let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
-            *w.runner.after_the_journal.lock().unwrap() = Some((reached.clone(), go_on.clone()));
-            let trying = tokio::spawn({
-                let runner = w.runner.clone();
-                async move { runner.try_waiting(1, brief).await.unwrap() }
-            });
-            reached.acquire().await.unwrap().forget();
-            match meanwhile {
-                Meanwhile::TurnEnd(word) => w.rest_of(run, word),
-                Meanwhile::Activity => w.queue.rests().observed(run, w.queue.rests().generation(run), rest::Seen::Active),
-                Meanwhile::Listed(how) => w.show(SESSIONS[0], how),
-                // Straight into the queue: through the runner (`follow_up_of`) it would wait for task 1, which this
-                // try holds, so what is pinned here is the database's own asking before the send.
-                Meanwhile::Message => _ = w.queue.enqueue(run, "Read this.", Sender::Driver).await.unwrap(),
-                Meanwhile::Hold => w.runner.hold(w.task, true, Actor::User).await.unwrap(),
-                Meanwhile::View => _ = sqlx::query("UPDATE runs SET attached = 1 WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap(),
-                Meanwhile::Marked => _ = sqlx::query("UPDATE tasks SET status = 'agreed' WHERE id = 1").execute(w.db.pool()).await.unwrap(),
-                Meanwhile::RoomOtherwise => w.fake.show(other.as_deref().unwrap(), None, Shown::NoProcess, &w.checkout().join(".claude/worktrees/c-task")),
-                Meanwhile::LimitRaised => _ = sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap(),
-            }
-            go_on.add_permits(1);
-            assert_eq!(trying.await.unwrap(), Tried::Waits { code: "rechecking".into(), faulted: false }, "{meanwhile:?}");
-            assert_eq!(w.stops(), [] as [String; 0], "{meanwhile:?}: a session was stopped that had come back to work, or was held");
-            // Only a turn end and activity come after the mark before the send: they are its last askings.
-            let sending = if matches!(meanwhile, Meanwhile::TurnEnd(_) | Meanwhile::Activity) { "sending" } else { "-" };
-            assert_eq!(w.room_stops().await, [format!("1 failed not_attempted {sending}")], "{meanwhile:?}");
-            assert_eq!((w.requests().await, w.launches()), (vec!["1 pending -".to_string()], if other.is_some() { 2 } else { 1 }), "{meanwhile:?}");
-            let said = w.wait_text().await;
-            assert!(said.starts_with("Task 1's session was to be stopped to make room (operation ") && said.contains("and was not:"), "{meanwhile:?}: {said}");
-            // What the look before the stop saw ("Holding places: task 1 (idle)") is no word on the project any more.
-            assert!(!said.contains("Holding places") && !said.contains("are running"), "{meanwhile:?}: {said}");
-            // The word of rest is taken only at the last asking: a try that ended before it keeps the word for a
-            // later look, but for activity that was seen (by the watcher, or by the try's own reading of the list).
-            let stands = match meanwhile {
-                Meanwhile::TurnEnd(word) => Some(word),
-                Meanwhile::Activity | Meanwhile::Listed(Shown::Working | Shown::Waiting) => None,
-                _ => Some(Word::AtRest),
-            };
-            assert_eq!(w.queue.rests().standing(run).word, stands, "{meanwhile:?}");
-        }
-    }
-
-    /// A stop to make room that does not end in "no process" is said as it
-    /// ended, and nothing is launched on it. A process that the list plainly
-    /// shows (`still_running`) is told apart from a list that says nothing
-    /// either way: one that cannot be read, a row that is gone, an entry
-    /// that cannot be told beside it (`stop_unconfirmed`); none of those is
-    /// said to show a process. Either way the stop stays not known, owns
-    /// that, and is never repeated: the next looks stop nothing. A stop that
-    /// could not be run stopped nothing, and is failed. What the planner
-    /// shows of each (the stop's outcome, the request's words) says which.
-    #[tokio::test]
-    async fn a_stop_to_make_room_that_does_not_end_in_no_process_is_said_as_it_ended() {
-        let unconfirmed = "its stopped state could not be confirmed";
-        for (how, state, code, says) in [
-            (Stop::NeverRuns, "failed", "not_run", "the stop could not be run"),
-            (Stop::TimesOutAndTheSessionGoesOn, "unknown", "outcome_unknown", "whether session 2db186c2 was told to stop is not known: it did not answer in time"),
-            (Stop::ExitsWithAnError, "unknown", "outcome_unknown", "whether session 2db186c2 was told to stop is not known: it ended with an error"),
-            (Stop::ChangesNothing, "unknown", "still_running", "the list still shows it with a process (idle): whether it stops is not known"),
-            (Stop::AndTheListCannotBeRead, "unknown", "stop_unconfirmed", "Claude Code's list of sessions could not be read: whether it stopped is not known"),
-            (Stop::AndTheRowIsGone, "unknown", "stop_unconfirmed", "the list no longer shows the session at all: whether it stopped is not known"),
-            (Stop::AndAnEntryNobodyCanReadIsListed, "unknown", "stop_unconfirmed", "what the list shows of the session cannot be told: whether it stopped is not known"),
-        ] {
-            let (w, _, second) = World::room_wanted(Actor::User).await;
-            let name: String = w.one("SELECT name_tag FROM runs WHERE id = 1").await;
-            w.fake.stops.lock().unwrap().push_back(how);
-            let tried = w.runner.try_waiting(1, brief).await.unwrap();
-            let not_known = state == "unknown";
-            let waits = if not_known { "stop_not_known" } else { "rechecking" };
-            assert_eq!(tried, Tried::Waits { code: waits.into(), faulted: false }, "{how:?}");
-            assert_eq!(w.launches(), 1, "{how:?}: a start was launched on a stop that did not end in no process");
-            assert_eq!(w.room_stops().await, [format!("1 {state} {code} sending")], "{how:?}");
-            let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
-            assert!(outcome.contains(says), "{how:?}: {outcome}");
-            let sighting = matches!(how, Stop::ChangesNothing);
-            assert_eq!(outcome.contains("still shows it with a process"), sighting, "{how:?}: {outcome}");
-            assert_eq!(outcome.contains(unconfirmed), code == "stop_unconfirmed", "{how:?}: {outcome}");
-            // The planner's words: the request says what became of the stop, the same way, and once a stop was
-            // sent and is not known, nothing of what the look before it saw (sessions "running", an "idle" holder).
-            let said = w.wait_text().await;
-            assert!(said.to_lowercase().contains("task 1's session") && said.contains("(operation 3)"), "{how:?}: {said}");
-            if code == "outcome_unknown" {
-                assert!(said.starts_with("A stop was sent to task 1's session") && said.contains("whether it reached it is not known"), "{how:?}: {said}");
-            }
-            assert_eq!(said.contains("still shows it with a process"), sighting, "{how:?}: {said}");
-            assert_eq!(said.contains(unconfirmed), code == "stop_unconfirmed", "{how:?}: {said}");
-            assert!(!said.contains("Holding places") && !said.contains("are running"), "{how:?}: {said}");
-            let page = detail(&w.db, second).await.unwrap().unwrap();
-            let request = &page.start_requests[0];
-            let shown = &request.room_stops[0];
-            assert_eq!((shown.state.as_str(), shown.outcome.as_deref().map(|outcome| outcome.split(':').next().unwrap())), (state, Some(code)), "{how:?}");
-            assert_eq!(request.waits_because.as_deref(), Some(waits), "{how:?}");
-            // The Driver's words, from this very record: the stop as it ended, a process seen apart from a stop
-            // not confirmed, and neither said to have stopped.
-            let driver = crate::native::driver::tools::start_request_shown(request);
-            let stop = &driver["room_stops"][0];
-            assert_eq!((stop["task"].clone(), stop["state"].clone(), stop["outcome"].clone()), (json!(1), json!(state), json!(code)), "{how:?}: {driver}");
-            let means = stop["means"].as_str().unwrap();
-            assert!(!means.contains("was stopped for this request"), "{how:?}: {means}");
-            assert_eq!(means.contains("still showed it with a process"), sighting, "{how:?}: {means}");
-            assert_eq!(means.contains("could not be confirmed"), code == "stop_unconfirmed", "{how:?}: {means}");
-            assert_eq!(driver["waits_because"], json!(waits), "{how:?}");
-            // Never repeated: the next looks stop nothing more, also with the session idle under its own name, the
-            // list whole, and its word said anew; the stop that is not known is what holds them back.
-            w.fake.unreadable.store(false, Ordering::SeqCst);
-            w.fake.rows.lock().unwrap().retain(|row| row.get("sessionId").is_some());
-            w.fake.show(SESSIONS[0], Some(&name), Shown::Idle, &w.checkout().join(".claude/worktrees/a-task"));
-            w.rest_of(w.run().await, Word::AtRest);
-            for _ in 0..2 {
-                w.runner.try_waiting(1, brief).await.unwrap();
-            }
-            let again = if not_known { 0 } else { 1 };
-            assert_eq!((w.stops().len(), w.room_stops().await.len()), (1 + again, 1 + again), "{how:?}: a second stop was sent after one that is not known");
-            if not_known {
-                let said = w.wait_text().await;
-                assert!(said.contains("was to be stopped to make room earlier") && said.contains("that is not settled"), "{how:?}: {said}");
-            }
-        }
-    }
-
-    /// A stop to make room that the app went away under is settled by what
-    /// is on record of it. One that was never about to be sent stopped
-    /// nothing: it is failed, and the new app, which knows nothing of any
-    /// session's rest, stops nothing until a turn end says so anew. One that
-    /// was about to be sent may have been: it is not known, keeps its words
-    /// through any further restart, holds back every other stop to make room
-    /// and every message to its session, and the start is launched once, on
-    /// a list that shows room, and never on a guess.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_stop_to_make_room_cut_short_by_a_restart_is_settled_by_what_was_sent() {
-        // Gone after the stop was written down, before it was about to be sent.
-        let (w, run, _) = World::room_wanted(Actor::User).await;
-        let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
-        *w.runner.after_the_journal.lock().unwrap() = Some((reached.clone(), go_on));
-        let cut = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.try_waiting(1, brief).await }
-        });
-        reached.acquire().await.unwrap().forget();
-        cut.abort();
-        let _ = cut.await;
-        assert_eq!(w.room_stops().await, ["1 running - -"]);
-        let (after, queue) = w.forgetful();
-        let settled = after.reconcile().await.unwrap();
-        assert!(settled.iter().any(|report| report.code == "not_attempted"), "{settled:?}");
-        assert_eq!(w.room_stops().await, ["1 failed not_attempted -"]);
-        let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
-        assert!(outcome.contains("the app went away before the stop to make room was sent. Nothing was stopped"), "{outcome}");
-        assert_eq!(after.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        assert_eq!(w.stops(), [] as [String; 0]);
-        let place = queue.rests().asking(run);
-        assert!(queue.rests().publish(place, Word::AtRest));
-        assert!(matches!(after.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        assert_eq!((w.stops().len(), w.launches()), (1, 2));
-
-        // Gone while the stop was on its way: it is not known after the restart.
-        let w = World::full().await;
-        let (third, third_run, third_session) = w.beside(3, "c-task", 2).await;
-        let run = w.done_with().await;
-        w.done_with_too(third, third_run, &third_session, "c-task").await;
-        w.waits_for_room(2, Actor::User).await;
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *w.fake.stop_gate.lock().unwrap() = Some(gate);
-        let cut = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.try_waiting(1, brief).await }
-        });
-        let limit = Instant::now() + Duration::from_secs(10);
-        while w.stops().is_empty() {
-            assert!(Instant::now() < limit, "the stop was never sent");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        cut.abort();
-        let _ = cut.await;
-        *w.fake.stop_gate.lock().unwrap() = None;
-        assert_eq!(w.room_stops().await, ["1 running - sending"]);
-        let (after, queue) = w.forgetful();
-        after.reconcile().await.unwrap();
-        assert_eq!(w.room_stops().await, ["1 unknown outcome_unknown sending"]);
-        let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
-        assert!(outcome.contains("the app went away after the stop to make room may have been sent: whether the session was stopped is not known"), "{outcome}");
-        // Both sessions said at rest anew: neither is stopped, while that stop is not known.
-        for at_rest in [run, third_run] {
-            let place = queue.rests().asking(at_rest);
-            assert!(queue.rests().publish(place, Word::AtRest));
-        }
-        for _ in 0..3 {
-            assert_eq!(after.try_waiting(1, brief).await.unwrap(), no_room_yet());
-        }
-        assert_eq!(w.stops().len(), 1);
-        // And a restart once more keeps its words.
-        let (again, _) = w.forgetful();
-        again.reconcile().await.unwrap();
-        assert_eq!(w.one::<String>("SELECT outcome FROM ops WHERE kind = 'stop'").await, outcome);
-        // Nothing is sent to its session meanwhile.
-        w.queue.enqueue(run, "Read this.", Sender::User).await.unwrap();
-        assert_eq!(word(&after.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
-        // The stop had arrived after all: a list that shows the session with no process makes room, and the
-        // start is launched once on it, with no second stop.
-        w.show(SESSIONS[0], Shown::NoProcess);
-        assert!(matches!(after.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        waiting::follow_claims(&w.db).await.unwrap();
-        assert_eq!((w.requests().await, w.launches(), w.stops().len()), (vec!["1 settled started".to_string()], 3, 1));
-        assert_eq!(w.room_stops().await, ["1 unknown outcome_unknown sending"]);
-    }
-
-    /// A project with two sessions done with, and one start that waits.
-    async fn two_done_with() -> World {
-        let w = World::full().await;
-        let (third, third_run, third_session) = w.beside(3, "c-task", 2).await;
-        w.done_with().await;
-        w.done_with_too(third, third_run, &third_session, "c-task").await;
-        w.waits_for_room(2, Actor::User).await;
-        w
-    }
-
-    /// Tries side by side: rounds of the server at once, and runners with
-    /// no lock in common (as two apps over one database would be) that both
-    /// found a session that could be stopped before either took one. One
-    /// session is stopped, and the start is launched once. (Which of their
-    /// guards turns the second runner away depends on the timing here; the
-    /// statement that writes a stop down is pinned on its own by
-    /// `runners_at_the_stops_writing_at_once_stop_one_session`.)
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tries_at_once_stop_one_session_and_launch_the_start_once() {
-        let w = two_done_with().await;
-        w.due_now().await;
-        let serve = Arc::new(Bare(w.runner.clone()));
-        let rounds: Vec<_> = (0..4)
-            .map(|_| {
-                let (db, serve) = (w.db.clone(), serve.clone());
-                tokio::spawn(async move { waiting::round(&db, serve.as_ref()).await.unwrap() })
-            })
-            .collect();
-        for round in rounds {
-            round.await.unwrap();
-        }
-        waiting::follow_claims(&w.db).await.unwrap();
-        assert_eq!((w.stops().len(), w.room_stops().await.len(), w.launches()), (1, 1, 3));
-        assert_eq!(w.requests().await, ["1 settled started"]);
-
-        for _ in 0..3 {
-            let w = two_done_with().await;
-            let (a, b) = (w.runner.clone(), w.reborn());
-            // Both read the brief at once: each has found a session that could be stopped, and taken none yet.
-            let both = Arc::new(tokio::sync::Barrier::new(2));
-            let at_once = |both: Arc<tokio::sync::Barrier>| {
-                move |_task: i64| async move {
-                    both.wait().await;
-                    Ok(AtLaunch::Brief("brief".to_string()))
-                }
-            };
-            let (brief_a, brief_b) = (at_once(both.clone()), at_once(both));
-            let (one, two) = tokio::join!(tokio::spawn(async move { a.try_waiting(1, brief_a).await.unwrap() }), tokio::spawn(async move { b.try_waiting(1, brief_b).await.unwrap() }));
-            let tried = [one.unwrap(), two.unwrap()];
-            assert_eq!(tried.iter().filter(|tried| matches!(tried, Tried::Launched(_))).count(), 1, "{tried:?}");
-            assert_eq!((w.stops().len(), w.launches()), (1, 3), "{tried:?}: {:?}", w.room_stops().await);
-            assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE kind = 'start' AND payload LIKE '%\"request\":1%'").await, 1);
-            assert_eq!(w.room_stops().await.iter().filter(|stop| stop.contains("succeeded")).count(), 1, "{:?}", w.room_stops().await);
-        }
-    }
-
-    /// The request is checked whole before any session is touched. One that
-    /// went stale, whose brief cannot be launched from, or whose model and
-    /// effort cannot be read settles with nothing stopped; one whose brief,
-    /// task files or list cannot be read waits with nothing stopped; and one
-    /// that is not the project's first is left alone.
-    #[tokio::test]
-    async fn nothing_is_stopped_for_a_request_that_could_not_be_launched_now() {
-        type Refusal = fn(i64) -> futures::future::BoxFuture<'static, Result<AtLaunch>>;
-        let refusals: [(Refusal, Tried); 4] = [
-            (|_| Box::pin(async { Ok(AtLaunch::Refused("no_brief", "nothing under ## Brief".into())) }), Tried::Settled { outcome: "stale", code: "no_brief".into() }),
-            (|_| Box::pin(async { Ok(AtLaunch::Brief("   ".into())) }), Tried::Settled { outcome: "stale", code: "no_brief".into() }),
-            (|_| Box::pin(async { Ok(AtLaunch::Refused("task_files_unread", "a file cannot be read".into())) }), Tried::Waits { code: "task_files_unread".into(), faulted: true }),
-            (|_| Box::pin(async { anyhow::bail!("the library could not be read") }), Tried::Waits { code: "brief_unread".into(), faulted: true }),
-        ];
-        for (read, expected) in refusals {
-            let (w, run, _) = World::room_wanted(Actor::User).await;
-            assert_eq!(w.runner.try_waiting(1, read).await.unwrap(), expected);
-            assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]), "{expected:?}");
-            assert_eq!(w.queue.rests().standing(run).word, Some(Word::AtRest), "{expected:?}");
-        }
-        for (change, expected) in [
-            ("UPDATE tasks SET hold = 1 WHERE number = 2", Tried::Settled { outcome: "stale", code: "on_hold".into() }),
-            ("UPDATE start_requests SET selection = 'not json'", Tried::Settled { outcome: "stale", code: "selection_unreadable".into() }),
-        ] {
-            let (w, _, _) = World::room_wanted(Actor::User).await;
-            sqlx::query(change).execute(w.db.pool()).await.unwrap();
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), expected, "{change}");
-            assert_eq!((w.stops(), w.room_stops().await), (vec![], vec![]), "{change}");
-        }
-        // The list cannot be read.
-        let (w, _, _) = World::room_wanted(Actor::User).await;
-        w.fake.unreadable.store(true, Ordering::SeqCst);
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "registry_unreadable".into(), faulted: true });
-        assert_eq!(w.stops(), [] as [String; 0]);
-        // Not the project's first: a second request is left alone, and only the first has a session stopped for it.
-        let (w, _, _) = World::room_wanted(Actor::User).await;
-        w.waits_for_room(3, Actor::User).await;
-        assert_eq!(w.runner.try_waiting(2, brief).await.unwrap(), Tried::Nothing);
-        assert_eq!(w.stops(), [] as [String; 0]);
-        assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        let payload: String = w.one("SELECT payload FROM ops WHERE kind = 'stop'").await;
-        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap()["request"], json!(1));
-    }
-
-    /// After a stop to make room, the launch is made in the same look only
-    /// on a list read anew that shows the stopped session with no process:
-    /// one that shows it alive again (a client of the user's attached), or
-    /// no longer shows it, or cannot be read, launches nothing then. The
-    /// stop stands as made, and the start waits for its next look.
-    #[tokio::test]
-    async fn a_start_is_launched_after_a_stop_only_on_a_fresh_list_that_shows_the_session_with_no_process() {
-        for (then, code) in [(Some(Shown::Working), "rechecking"), (Some(Shown::Absent), "rechecking"), (None, "registry_unreadable")] {
-            let (w, _, _) = World::room_wanted(Actor::User).await;
-            // The try's own read, the read before the stop is written down, the read before it is sent and the
-            // read that sees it stopped go through; the read anew before the launch is held.
-            let before = w.list_reads();
-            let gate = w.hold_the_list_after(4);
-            let trying = tokio::spawn({
-                let runner = w.runner.clone();
-                async move { runner.try_waiting(1, brief).await.unwrap() }
-            });
-            w.reading_the_list(before + 5).await;
-            assert_eq!(w.room_stops().await, ["1 succeeded stopped sending"], "{then:?}");
-            match then {
-                Some(how) => w.show(SESSIONS[0], how),
-                None => w.fake.unreadable.store(true, Ordering::SeqCst),
-            }
-            gate.add_permits(100);
-            let tried = trying.await.unwrap();
-            assert_eq!(tried, Tried::Waits { code: code.into(), faulted: then.is_none() }, "{then:?}");
-            assert_eq!((w.launches(), w.requests().await), (1, vec!["1 pending -".to_string()]), "{then:?}");
-            let said = w.wait_text().await;
-            assert!(said.contains("Task 1's session was stopped to make room for this start"), "{then:?}: {said}");
-        }
-    }
-
-    /// A stop to make room that is not known holds back the project's other
-    /// such stops only while its run goes on. Once the user has removed that
-    /// task's session (its run is over), it can make no room and stop nothing
-    /// that matters: a later waiting start may have another session stopped,
-    /// and the stop that was not known stays not known on record.
-    #[tokio::test]
-    async fn a_stop_not_known_of_a_run_that_is_over_holds_nothing_back() {
-        let w = two_done_with().await;
-        w.fake.stops.lock().unwrap().push_back(Stop::TimesOutAndTheSessionGoesOn);
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "stop_not_known".into(), faulted: false });
-        assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), no_room_yet(), "a second stop was let through while the first is not known");
-        assert_eq!(w.stops().len(), 1);
-        // The user removes task 1's session: its run is over, and the project has room for task 2's start.
-        assert_eq!(w.runner.remove(w.task, Actor::User, None).await.unwrap().code, "removed");
-        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM runs WHERE task_id = 1 AND ended_at IS NULL").await, 0);
-        assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"));
-        let second_session: String = w.one("SELECT r.claude_session_id FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.number = 2").await;
-        w.fake.show(&second_session, None, Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
-        // The project is at its limit again (task 2 at work, task 3 idle and done with), and task 4's start waits:
-        // task 3's session is stopped for it, though the stop of task 1's is still not known on record.
-        w.waits_for_room(4, Actor::User).await;
-        let tried = w.runner.try_waiting(2, brief).await.unwrap();
-        let said: Option<String> = w.one("SELECT wait_text FROM start_requests WHERE id = 2").await;
-        let Tried::Launched(report) = tried else { panic!("not launched: {tried:?}: {said:?}") };
-        assert_eq!(word(&report), (State::Succeeded, "started"));
-        assert_eq!(w.room_stops().await, ["1 unknown outcome_unknown sending", "3 succeeded stopped sending"]);
-        assert_eq!((w.stops().len(), w.launches()), (2, 4));
-    }
-
-    /// A stop to make room whose command answered, left not known only
-    /// because the list did not show the session with no process in time,
-    /// is settled as made by a later look that does show it so; and then
-    /// holds nothing back. One whose command's answer is not known stays not
-    /// known, whatever the list shows later: that stop may still arrive.
-    #[tokio::test]
-    async fn a_stop_whose_command_answered_is_settled_by_a_later_look_that_shows_no_process() {
-        for (how, code) in [(Stop::ChangesNothing, "still_running"), (Stop::AndTheRowIsGone, "stop_unconfirmed"), (Stop::TimesOutAndTheSessionGoesOn, "outcome_unknown")] {
-            let (w, _, _) = World::room_wanted(Actor::User).await;
-            let name: String = w.one("SELECT name_tag FROM runs WHERE id = 1").await;
-            w.fake.stops.lock().unwrap().push_back(how);
-            assert_eq!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Waits { code: "stop_not_known".into(), faulted: false }, "{how:?}");
-            assert_eq!(w.room_stops().await, [format!("1 unknown {code} sending")], "{how:?}");
-            // A later look shows the session with no process: room, and the start is launched on it.
-            w.fake.show(SESSIONS[0], Some(&name), Shown::NoProcess, &w.checkout().join(".claude/worktrees/a-task"));
-            assert!(matches!(w.runner.try_waiting(1, brief).await.unwrap(), Tried::Launched(ref report) if report.code == "started"), "{how:?}");
-            assert_eq!((w.stops().len(), w.launches()), (1, 2), "{how:?}");
-            let settled = if code == "outcome_unknown" { format!("1 unknown {code} sending") } else { "1 succeeded no_process_later sending".to_string() };
-            assert_eq!(w.room_stops().await, [settled], "{how:?}");
-            if code != "outcome_unknown" {
-                // Settled, keeping what it had come to, and not said to be this stop's doing.
-                let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
-                assert!(outcome.contains("whether this stop or something else ended it is not told apart") && outcome.contains(&format!("Before that: {code}: ")), "{how:?}: {outcome}");
-            }
-        }
-    }
-
-    /// Where nothing could be stopped, a start at the limit waits as it did,
-    /// and its brief is not read for it: a brief that is wrong for a moment
-    /// does not settle a request that no stop could serve.
-    #[tokio::test]
-    async fn with_nothing_that_could_be_stopped_the_brief_is_not_read_and_the_start_waits_as_it_did() {
+    async fn a_start_that_waits_at_the_limit_reads_no_brief_and_stops_nothing() {
         let w = World::full().await;
         w.show(SESSIONS[0], Shown::Idle);
         w.told(Word::AtRest).await;
@@ -11406,47 +10734,18 @@ mod tests {
                 async { Ok(AtLaunch::Refused("no_brief", "nothing under ## Brief".into())) }
             }
         };
+        w.fake.calls.lock().unwrap().clear();
         assert_eq!(w.runner.try_waiting(1, refusing).await.unwrap(), no_room_yet());
-        assert!(!read.load(Ordering::SeqCst), "the brief was read with no session that could be stopped");
+        assert!(!read.load(Ordering::SeqCst), "the brief was read for a start that has no room");
         assert_eq!(w.requests().await, ["1 pending -"]);
-        assert!(w.wait_text().await.contains("Not stopped to make room: task 1 (its task is `running`, not marked done)"));
+        assert!(w.wait_text().await.contains("Holding places: task 1 (idle)"), "{}", w.wait_text().await);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "something was stopped to make room");
+        // The task is marked done: its idle session holds no place any more, and the start is
+        // claimed and launched at the next try, with nothing stopped for it.
+        sqlx::query("UPDATE tasks SET status = 'done' WHERE number = 1").execute(w.db.pool()).await.unwrap();
+        let launched = w.runner.try_waiting(1, |_task: i64| async { Ok(AtLaunch::Brief("brief".into())) }).await.unwrap();
+        assert!(matches!(&launched, Tried::Launched(report) if word(report) == (State::Succeeded, "started")), "{launched:?}");
+        assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop ")), "{:?}", w.fake.commands());
     }
 
-    /// Two runners with no lock in common (as two apps over one database
-    /// would be), each past every check with a different session chosen,
-    /// both at the statement that writes the stop down at once: only one
-    /// stop is written, the other is turned away by that statement itself,
-    /// and the start is launched once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn runners_at_the_stops_writing_at_once_stop_one_session() {
-        for _ in 0..3 {
-            let w = two_done_with().await;
-            let (a, b) = (w.runner.clone(), w.reborn());
-            // Task 1 is busy for the second runner alone: it chooses task 3's session, the first chooses task 1's.
-            let busy = b.one_at_a_time(1).await;
-            let mut gates = Vec::new();
-            for runner in [&a, &b] {
-                let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
-                *runner.before_the_admission.lock().unwrap() = Some((reached.clone(), go_on.clone()));
-                gates.push((reached, go_on));
-            }
-            let (one, two) = (tokio::spawn({
-                let a = a.clone();
-                async move { a.try_waiting(1, brief).await.unwrap() }
-            }), tokio::spawn({
-                let b = b.clone();
-                async move { b.try_waiting(1, brief).await.unwrap() }
-            }));
-            for (reached, _) in &gates {
-                reached.acquire().await.unwrap().forget();
-            }
-            for (_, go_on) in &gates {
-                go_on.add_permits(1);
-            }
-            let tried = [one.await.unwrap(), two.await.unwrap()];
-            drop(busy);
-            assert_eq!(tried.iter().filter(|tried| matches!(tried, Tried::Launched(_))).count(), 1, "{tried:?}");
-            assert_eq!((w.stops().len(), w.room_stops().await.len(), w.launches()), (1, 1, 3), "{tried:?}: {:?}", w.room_stops().await);
-        }
-    }
 }

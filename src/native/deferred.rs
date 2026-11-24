@@ -92,17 +92,6 @@ pub const MAKE_ROOM: &str = "make_room";
 /// counts.
 pub(crate) const IS_ROOM_STOP: &str = "x.kind = 'stop' AND CASE WHEN json_valid(x.payload) THEN json_extract(x.payload, '$.trigger') END = 'make_room'";
 
-/// The condition, on an operation named `x`, that the run it is of is not
-/// over (or that it names none). What was begun for a run that is over can
-/// reach nothing that a stop to make room could disturb, nor make room: it
-/// holds nothing back from that run's task, nor from its project.
-pub(crate) const RUN_NOT_OVER: &str = "NOT EXISTS (SELECT 1 FROM runs er WHERE er.id = x.run_id AND er.ended_at IS NOT NULL)";
-
-/// Whether an operation's payload is a stop to make room's.
-pub(crate) fn is_room_stop(payload: Option<&str>) -> bool {
-    payload.and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok()).is_some_and(|payload| payload["trigger"] == MAKE_ROOM)
-}
-
 /// A stop that bot-hq made to make room for a start request, as the request
 /// is shown with it: the stop's own operation, on the history of the task
 /// whose session it was.
@@ -582,11 +571,14 @@ pub fn serve<S: Serve>(db: NativeDb, serving: Arc<S>, tick: Duration) -> Serving
 }
 
 /// Whether what the watcher saw change of a run may have made room in its
-/// project: its session seen with no process, or gone from the list. Only
-/// then are the project's waiting starts looked at sooner ([`nudge`]);
+/// project: its session seen with no process, or gone from the list; or
+/// seen idle, or in the row a retirement leaves (said as not known), which
+/// frees the place of a task that is finished with (`Runner::others_in`:
+/// whether the run's task is, is asked by the look this brings forward).
+/// Only then are the project's waiting starts looked at sooner ([`nudge`]);
 /// nothing else the watcher sees moves their pace.
 pub fn may_make_room(what: &crate::native::watch::What) -> bool {
-    matches!(what, crate::native::watch::What::Sight("no_process" | "gone"))
+    matches!(what, crate::native::watch::What::Sight("no_process" | "gone" | "idle" | "unknown"))
 }
 
 /// Every request of a task, the newest first: at most [`SHOWN`], each with
