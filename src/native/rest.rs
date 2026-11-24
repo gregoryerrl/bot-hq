@@ -36,6 +36,16 @@
 //!   the list was being read, so it carries the generation it began under,
 //!   and changes nothing when that has moved.
 //!
+//! - **A turn that an API error ended, read in the session's own record**
+//!   ([`Rests::turn_failed`]): Claude Code runs no turn-end hook for such a
+//!   turn and names no work of the session's own for it, so a word kept
+//!   before that turn says nothing of the session any more. It is taken
+//!   away, and so is a claim on it that has not acted yet, when the word
+//!   was kept before the error was written. Not fenced by a look's
+//!   generation as activity in the list is: the row is in the record
+//!   whenever the look began, and a claim moves the generation itself. Only
+//!   a turn end heard after the error says "at rest" again.
+//!
 //! Whoever acts on the word takes it away first ([`Rests::consume`]), and
 //! asks once more at the moment of the act, in the same step that moves
 //! the run on ([`Rests::advance_if`]). Activity that a look shows between
@@ -59,6 +69,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
 
 /// What a turn's end said of what is still to come for the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,6 +154,9 @@ struct State {
     /// The word "at rest" was taken to be acted on, and the act is still to
     /// come ([`Rests::consume`], [`Rests::advance_if`]).
     taken: bool,
+    /// When the word that stands, or that was taken and not acted on yet,
+    /// was kept: bot-hq's clock at [`Rests::publish`].
+    said_at: Option<DateTime<Utc>>,
 }
 
 impl State {
@@ -149,6 +164,7 @@ impl State {
         self.generation += 1;
         self.word = None;
         self.taken = false;
+        self.said_at = None;
     }
 }
 
@@ -188,7 +204,7 @@ impl Rests {
             // Kept under a generation of its own: a look that began before
             // this is older than the word, and changes nothing of it.
             state.move_on();
-            (state.word, state.said) = (Some(word), state.generation);
+            (state.word, state.said, state.said_at) = (Some(word), state.generation, Some(Utc::now()));
             true
         })
     }
@@ -240,9 +256,31 @@ impl Rests {
             if state.generation != seen || state.word != Some(Word::AtRest) {
                 return None;
             }
+            // The claim is on that word: it keeps the word's time.
+            let said_at = state.said_at;
             state.move_on();
-            state.taken = true;
+            (state.taken, state.said_at) = (true, said_at);
             Some(state.generation)
+        })
+    }
+
+    /// The session's own record shows that an API error ended its last turn,
+    /// at `failed_at` (Claude Code's time on that row). A word that was kept
+    /// before then, and a claim on such a word that has not acted yet, are
+    /// taken away: that turn came after the word, with no turn-end question,
+    /// and nothing says what work of its own it left. A word kept after the
+    /// error is a newer turn's, and stands. Says whether anything was taken.
+    ///
+    /// Whenever it is said, by whichever look: the row is in the record, and
+    /// a claim has moved the generation by itself, so the generation a look
+    /// began under tells nothing here (EYES-2 6f5d2f46).
+    pub fn turn_failed(&self, run: i64, failed_at: DateTime<Utc>) -> bool {
+        self.with(run, |state| {
+            let older = (state.word.is_some() || state.taken) && state.said_at.is_none_or(|said| said <= failed_at);
+            if older {
+                state.move_on();
+            }
+            older
         })
     }
 
@@ -473,5 +511,52 @@ mod tests {
         // What a look shows of a session with no word changes no mark.
         rests.observed(7, rests.generation(7), Seen::Active);
         assert_eq!(rests.standing(7).mark(), none);
+    }
+    /// EYES-2 6f5d2f46: a turn that an API error ended takes away the word
+    /// kept before it, and a claim on that word that has not acted yet,
+    /// whenever it is read and whatever generation the reading began under;
+    /// and nothing but a turn end heard after the error says "at rest"
+    /// again.
+    #[test]
+    fn a_failed_turn_takes_the_older_word_and_any_claim_on_it_away() {
+        let later = || Utc::now() + chrono::Duration::seconds(1);
+        // The word stands; the error is written after it.
+        let rests = Rests::default();
+        let standing = said(&rests, 7, Word::AtRest);
+        assert!(rests.turn_failed(7, later()));
+        assert_eq!(rests.standing(7).word, None);
+        assert_eq!(rests.consume(7, standing.generation), None);
+        assert_eq!(rests.consume(7, rests.standing(7).generation), None);
+        // Said again: nothing more to take.
+        assert!(!rests.turn_failed(7, later()));
+        // Any other word of before it goes the same way.
+        for word in [Word::OwnWork, Word::NotKnown] {
+            said(&rests, 7, word);
+            assert!(rests.turn_failed(7, later()));
+            assert_eq!(rests.standing(7).word, None);
+        }
+
+        // A pump has taken the word and has not acted yet (it moved the generation by that): the
+        // claim is gone, and its last asking fails.
+        let rests = Rests::default();
+        let standing = said(&rests, 7, Word::AtRest);
+        let taken = rests.consume(7, standing.generation).expect("the word was there to take");
+        assert!(rests.turn_failed(7, later()));
+        assert!(!rests.advance_if(7, taken), "a session whose last turn failed was stopped on a word from before it");
+
+        // A turn end heard AFTER the error is a newer turn's: its word stands, and can be acted on.
+        let rests = Rests::default();
+        let failed_at = Utc::now() - chrono::Duration::seconds(5);
+        let standing = said(&rests, 7, Word::AtRest);
+        assert!(!rests.turn_failed(7, failed_at));
+        assert_eq!(rests.standing(7).word, Some(Word::AtRest));
+        let taken = rests.consume(7, standing.generation).unwrap();
+        assert!(!rests.turn_failed(7, failed_at));
+        assert!(rests.advance_if(7, taken));
+        // With nothing standing nothing is moved: a question that is being heard is not disturbed.
+        let rests = Rests::default();
+        let held = rests.asking(7);
+        assert!(!rests.turn_failed(7, later()));
+        assert!(rests.publish(held, Word::AtRest));
     }
 }

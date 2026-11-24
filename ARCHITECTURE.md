@@ -3243,11 +3243,16 @@ folder; its runs are in the Context Library's notes, not here.
     `last_turn_failed`. **bot-hq does not stop such a session for a waiting
     message**, also when an older turn end had said it was at rest: Claude
     Code names no background work for a failed turn, so nothing says a stop
-    would end none. The message waits and says so; it goes with a wake once
-    the session is stopped (Stop, or Claude Code's retirement of the idle
-    worker about an hour later, settled as any retired session), at the
-    session's next turn end if work of its own brings one, or at once with
-    the user's Deliver now. A failure is seen at the look after its row is
+    would end none. What was known of the session's rest from before that
+    turn is taken away when the error is read, with any claim on it that has
+    not acted yet (`Rests::turn_failed`, by the word's time against the
+    error's), so that only a turn end heard after the error allows a
+    delivery at rest again. The message waits and says so; it goes with a
+    wake once Claude Code retires the idle worker about an hour later
+    (settled as any retired session), at the session's next turn end if work
+    of its own brings one, or at once with the user's Deliver now. The
+    user's Stop is no delivery: it holds the task, and a message goes after
+    the hold is released. A failure is seen at the look after its row is
     written, not at the instant.
   - **What the Driver is told.** bot-hq's own message, saved and shown as
     bot-hq's: fixed words that name the task, the run and the hand-over's

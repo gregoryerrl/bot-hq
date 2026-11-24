@@ -714,8 +714,9 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
 /// What a failed last turn means for whoever follows the task, in the
 /// Driver's own tools' terms.
 const LAST_TURN_FAILED: &str = "an API error ended the session's last turn and nothing has followed in its record. The session is idle with its process, and no turn end comes by itself \
-    unless work of its own brings one. A message sent with task_follow_up waits: it goes when the session is stopped (the user's Stop, or Claude Code's own retirement of an idle \
-    session after about an hour) and is then woken with it, or at once with the user's Deliver now, which ends work the session may still have running. \
+    unless work of its own brings one. A message sent with task_follow_up waits, and bot-hq does not stop the session for it: it goes with a wake once Claude Code retires the idle \
+    session by itself, about an hour after the error, or at once with the user's Deliver now, which stops the session and ends work it may still have running. \
+    The user's Stop is no delivery: it puts the task on hold, and a message goes only after the hold is released. \
     An error that waiting does not cure (authentication_failed, billing_error, invalid_request, model_not_found) needs the user";
 
 /// A run as the Driver is shown it: its identity, whether it is the task's
@@ -2024,7 +2025,8 @@ mod tests {
         for session in [run_shown(&failed, false, PREVIEWS[0]), row_shown(&task_with(failed.clone()), false)["run"].clone()] {
             assert_eq!((session["sight"].as_str(), session["last_turn_failed"]["error"].as_str(), session["last_turn_failed"]["at"].as_str()), (Some("idle"), Some("server_error"), Some("2026-11-24T12:02:27.164Z")), "{session}");
             let means = session["last_turn_failed"]["means"].as_str().unwrap();
-            assert!(means.contains("task_follow_up waits") && means.contains("the user's Deliver now") && !means.contains("  "), "{means}");
+            assert!(means.contains("task_follow_up waits, and bot-hq does not stop the session for it") && means.contains("at once with the user's Deliver now") && !means.contains("  "), "{means}");
+            assert!(means.contains("The user's Stop is no delivery: it puts the task on hold"), "{means}");
         }
         // The list could not be read: removing its session is refused too.
         let mut unread = run.clone();

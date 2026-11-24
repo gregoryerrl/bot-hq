@@ -2441,7 +2441,8 @@ impl Runner {
         // for such a turn, so there is nothing to say that a stop would end none (EYES-2,
         // 2026-11-24). What lets the message go is said.
         if let Some(error) = failed {
-            let goes = "The message goes when the session is stopped and woken with it: by Stop, or once Claude Code retires the idle session by itself, about an hour after the error";
+            let goes = "bot-hq does not stop the session for the message. It goes with a wake once Claude Code retires the idle session by itself, about an hour after the error \
+                        (a Stop holds the task: the message then goes after the hold is released)";
             return match doubt {
                 Some(IdentityDoubt::ShortId(words)) => (
                     "short_id_in_doubt",
@@ -2531,7 +2532,7 @@ impl Runner {
         // The last asking, and the run's moving on, in one step. Nothing is
         // waited for between it and the stop.
         if !self.follow_ups.rests().advance_if(run.id, taken) {
-            let text = "a turn end of the session came in while this was being prepared: what was known of its rest no longer holds. Nothing was stopped; the message waits";
+            let text = "a turn end of the session came in while this was being prepared, or its record showed a turn that an API error ended: what was known of its rest no longer holds. Nothing was stopped; the message waits";
             return Ok(Err(self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await?));
         }
         Ok(match self.stop_and_see(op, run, session, &short).await? {
@@ -6391,7 +6392,12 @@ mod tests {
         sqlx::query("UPDATE runs SET failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
         let (tag, report) = w.runner.follow_up(w.task, "The connection is back: go on.", Actor::Driver).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
-        for said in ["an API error (server_error) ended its last turn", "by Stop, or once Claude Code retires the idle session by itself", "Deliver now, which ends any work the session still has running"] {
+        for said in [
+            "an API error (server_error) ended its last turn",
+            "bot-hq does not stop the session for the message. It goes with a wake once Claude Code retires the idle session by itself",
+            "a Stop holds the task: the message then goes after the hold is released",
+            "Deliver now, which ends any work the session still has running",
+        ] {
             assert!(report.text.contains(said), "{}", report.text);
         }
         // Nothing was told to the session, at this pump or the next; the word of its rest is left as it was.
@@ -6417,12 +6423,43 @@ mod tests {
         w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
         let report = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
-        // Once its record no longer ends so, a session at rest is one again.
+
+        // EYES-2 6f5d2f46. The look that reads the error takes the older word away
+        // (`Rests::turn_failed`, as the watcher says it). When the session's record no longer
+        // ends in the error, nothing of that word is back: the message still waits, with nothing
+        // stopped, until a turn end heard after the error says "at rest" again.
         let (w, run) = at_rest().await;
+        let later = chrono::Utc::now() + chrono::Duration::seconds(1);
+        assert!(w.queue.rests().turn_failed(run, later));
         sqlx::query("UPDATE runs SET failed_turn_at = 't', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
         assert_eq!(word(&w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap().1), (State::Nothing, "waits_for_the_turn_end"));
         sqlx::query("UPDATE runs SET failed_turn_at = NULL, failed_turn_error = NULL WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        assert!(report.text.contains("nothing is known of its rest since something last happened to it"), "{}", report.text);
+        assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
+        w.told(Word::AtRest).await;
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // The interleaving: a pump read the run before the error was on record, took the word and
+        // wrote its try down; then the look reads the error. Nothing is stopped.
+        let (w, run) = at_rest().await;
+        let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        *w.runner.after_the_journal.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
+        let sending = tokio::spawn({
+            let (runner, task) = (Arc::clone(&w.runner), w.task);
+            async move { runner.follow_up(task, "Read this.", Actor::User).await.unwrap() }
+        });
+        reached.acquire().await.unwrap().forget();
+        assert_eq!(w.ops().await[1..], ["deliver_now user running "]);
+        assert!(w.queue.rests().turn_failed(run, chrono::Utc::now() + chrono::Duration::seconds(1)));
+        sqlx::query("UPDATE runs SET failed_turn_at = 't', failed_turn_error = 'server_error' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        go_on.add_permits(1);
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "not_attempted"), "{report:?}");
+        assert!(report.text.contains("its record showed a turn that an API error ended"), "{}", report.text);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session whose last turn failed was stopped on a word from before it");
+        assert_eq!((w.ops().await[1..].to_vec(), w.states().await), (vec!["deliver_now user failed not_attempted".to_string()], vec!["queued 0".to_string()]));
     }
 
     /// Claude Code's service runs on demand and exits once no background

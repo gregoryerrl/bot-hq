@@ -52,6 +52,7 @@ import {
   requestedWords,
   sightWords,
   sightNotes,
+  apiErrorWords,
   lastSeenAlive,
   terminalNote,
   statusWord,
@@ -248,12 +249,21 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     expect(rest).toEqual([]);
     expect(note.tone).toBe("error");
     expect(note.text).toMatch(/^An API error \(the server could not be reached, or failed\) ended this session's last turn at 2026-11-24T12:02:27\.164Z\./);
-    expect(note.text).toMatch(/press Deliver now \(that stops and wakes it, and ends any command it still has running\)/);
-    expect(note.text).toMatch(/until Claude Code retires the idle session by itself, about an hour after the error/);
+    expect(note.text).toMatch(/press Deliver now \(that stops the session, ends any command it still has running, and wakes it with the message\)/);
+    expect(note.text).toMatch(/A message that is only sent waits: bot-hq does not stop the session for it\. It goes once Claude Code retires the idle session by itself, about an hour after the error/);
+    // Stop is not a way to deliver: it holds the task.
+    expect(note.text).toMatch(/Stop puts the task on hold: a message then goes only after the hold is released\.$/);
     expect(note.text).not.toMatch(/needs you/);
     // A kind that waiting does not cure says so; a word not known here is shown as it is.
     expect(sightNotes(run({ sight: "idle", failed_turn: { at: "t", error: "authentication_failed" } }))[0].text).toMatch(/the sign-in was refused.*does not pass by waiting: it needs you/);
     expect(sightWords(run({ sight: "idle", failed_turn: { at: "t", error: "odd_new_word" } })).detail).toMatch(/^an API error \(odd_new_word\) ended/);
+    // A word that an object has by inheritance is a word like any other, and nothing throws (EYES-2 e0d14570).
+    for (const inherited of ["constructor", "toString", "hasOwnProperty", "__proto__", "valueOf"]) {
+      const odd = run({ sight: "idle", failed_turn: { at: "t", error: inherited } });
+      expect(apiErrorWords(inherited)).toBe(`an API error (${inherited})`);
+      expect(sightWords(odd).detail).toBe(`an API error (${inherited}) ended its last turn; it is idle and goes on with a message`);
+      expect(sightNotes(odd)[0].text.startsWith(`An API error (${inherited}) ended this session's last turn at t.`)).toBe(true);
+    }
     // Seen working again (a wake is under way), the old row says nothing of now.
     expect(sightWords(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } })).label).toBe("Working");
     expect(sightNotes(run({ sight: "working", failed_turn: { at: "t", error: "server_error" } }))).toEqual([]);

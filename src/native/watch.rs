@@ -1287,6 +1287,13 @@ impl Watcher {
     /// counted turn ends is told. Only a record read to its end says how the
     /// session stands.
     async fn failed_turn(&self, run: &Watched, facts: &Facts, changes: &mut Vec<Change>) -> Result<()> {
+        // Before anything is written: whatever was known of the session's rest from before that
+        // turn is gone, and so is a claim on it that has not acted yet (EYES-2 6f5d2f46). Said at
+        // every such reading, whatever the run already has: it takes away only what is older than
+        // the error, and only a turn end heard after the error says "at rest" again.
+        if let Some((at, _)) = facts.failed_turn() {
+            self.follow_ups.rests().turn_failed(run.id, at);
+        }
         let stands = facts.failed_turn().map(|(at, error)| (at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), error));
         match (stands, run.failed_turn_at.as_deref()) {
             (None, None) => {}
@@ -4004,5 +4011,52 @@ mod tests {
         assert!(said_so(&telling(&w, AT_ONCE).0.tick().await.unwrap(), true));
         assert_eq!(failed().await, (Some("2026-11-24T15:13:30.000Z".to_string()), Some("overloaded_error".to_string()), 2, Some("2026-11-24T16:00:00.000Z".to_string())));
         assert_eq!(told.lock().unwrap().clone(), vec![1, 1]);
+    }
+
+    /// EYES-2 6f5d2f46: the look that reads a failed turn takes away what was
+    /// known of the session's rest from before it, and a claim on that word
+    /// that a pump has made and not acted on yet. When the session goes on
+    /// and its record no longer ends in the error, nothing of that old word
+    /// comes back: only a turn end heard after the error says "at rest"
+    /// again.
+    #[tokio::test]
+    async fn a_failed_turn_takes_away_what_was_known_of_the_sessions_rest_before_it() {
+        use crate::native::rest::Word;
+        use crate::native::transcript::recorded::api_error_row;
+        let at_rest = |w: &World| {
+            let rests = w.follow_ups.rests();
+            let place = rests.asking(1);
+            assert!(rests.publish(place, Word::AtRest));
+            rests.standing(1)
+        };
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        // A turn end said "at rest"; then, by something bot-hq did not see, another turn that an API error ended.
+        at_rest(&w);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(1), FIRST_PROMPT), api_error_row(SESSIONS[0], &from_now(2), json!("server_error"))]);
+        assert!(w.tick().await.contains(&of(1, What::FailedTurn(true))));
+        assert_eq!(w.follow_ups.rests().standing(1).word, None);
+        // The session goes on: the failed turn is taken off the run, and the old word does not come back.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(3), "The connection is back.")]);
+        assert!(w.tick().await.contains(&of(1, What::FailedTurn(false))));
+        assert_eq!(w.follow_ups.rests().standing(1).word, None);
+
+        // A pump took the word a moment before the look read the error: its claim is gone, and its last asking fails.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let standing = at_rest(&w);
+        let taken = w.follow_ups.rests().consume(1, standing.generation).expect("the word was there to take");
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(1), FIRST_PROMPT), api_error_row(SESSIONS[0], &from_now(2), json!("server_error"))]);
+        w.tick().await;
+        assert!(!w.follow_ups.rests().advance_if(1, taken), "a session whose last turn failed was stopped on a word from before it");
+
+        // A turn end heard after the error is a newer turn's word, and is left: the record that
+        // still ends in the error is behind it (the next look reads on).
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(-20), FIRST_PROMPT), api_error_row(SESSIONS[0], &from_now(-10), json!("server_error"))]);
+        at_rest(&w);
+        w.tick().await;
+        assert_eq!(w.follow_ups.rests().standing(1).word, Some(Word::AtRest));
     }
 }

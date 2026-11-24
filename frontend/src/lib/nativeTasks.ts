@@ -246,23 +246,25 @@ function doubtOf(run: Pick<RunView, "identity_doubt">): { of: "short_id" | "atta
 }
 
 /** Claude Code's word for an API error, in plain words; its own word where none is known here. */
-const API_ERRORS: Record<string, string> = {
-  server_error: "an API error (the server could not be reached, or failed)",
-  overloaded: "an API error (the service was overloaded)",
-  rate_limit: "an API error (a rate limit)",
-  authentication_failed: "an API error (the sign-in was refused)",
-  billing_error: "an API error (billing)",
-  invalid_request: "an API error (the request was refused as invalid)",
-  model_not_found: "an API error (the model was not found)",
-  max_output_tokens: "an API error (the output limit was reached)",
-  unknown: "an API error",
-};
+const API_ERRORS = new Map<string, string>([
+  ["server_error", "an API error (the server could not be reached, or failed)"],
+  ["overloaded", "an API error (the service was overloaded)"],
+  ["rate_limit", "an API error (a rate limit)"],
+  ["authentication_failed", "an API error (the sign-in was refused)"],
+  ["billing_error", "an API error (billing)"],
+  ["invalid_request", "an API error (the request was refused as invalid)"],
+  ["model_not_found", "an API error (the model was not found)"],
+  ["max_output_tokens", "an API error (the output limit was reached)"],
+  ["unknown", "an API error"],
+]);
 
 /** Kinds of API error that waiting does not cure: these need the user. */
 const NEEDS_THE_USER = ["authentication_failed", "billing_error", "invalid_request", "model_not_found"];
 
+/** Always words: a word that is not known here is shown as it is (looked up in a map of its own
+ *  words only, so that `constructor` or `toString` is a word like any other). */
 export function apiErrorWords(error: string): string {
-  return API_ERRORS[error] ?? `an API error (${error})`;
+  return API_ERRORS.get(error) ?? `an API error (${error})`;
 }
 
 /** The run's session as Claude Code's list showed it at bot-hq's last look:
@@ -370,8 +372,9 @@ function failedTurnNote(run: Pick<RunView, "sight"> & Partial<Pick<RunView, "fai
     tone: "error",
     text:
       `${apiErrorWords(failed.error).replace(/^an /, "An ")} ended this session's last turn at ${failed.at}. It is idle with its process, and nothing more comes by itself.${cure} ` +
-      "To make it go on, send it a message and press Deliver now (that stops and wakes it, and ends any command it still has running), or type in its terminal. " +
-      "A message that is only sent waits until the session is stopped, or until Claude Code retires the idle session by itself, about an hour after the error; bot-hq then wakes it with the message.",
+      "To make it go on now, send it a message and press Deliver now (that stops the session, ends any command it still has running, and wakes it with the message), or type in its terminal. " +
+      "A message that is only sent waits: bot-hq does not stop the session for it. It goes once Claude Code retires the idle session by itself, about an hour after the error (bot-hq then wakes it with the message), " +
+      "or at a turn end that work of the session's own brings. Stop puts the task on hold: a message then goes only after the hold is released.",
   };
 }
 
