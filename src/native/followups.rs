@@ -1427,10 +1427,15 @@ mod socket {
         // ([`FollowUps::hold_turn_end`]). A message that waited was handed over by the first look,
         // as at any turn's end. A turn end that names nothing in flight, or does not say, ends
         // the hold: it is offered as before, and its own message covers the ones before it.
-        let own_work = Word::of(asked.in_flight, asked.scheduled) == Word::OwnWork;
+        let mut own_work = Word::of(asked.in_flight, asked.scheduled) == Word::OwnWork;
         if let AtTurnEnd::Nothing { count, .. } = &found {
             if own_work && offered.is_some() {
-                let _ = follow_ups.hold_turn_end(asked.run, *count).await;
+                // A hold that could not be made (its lookup failed) would leave nobody to say when
+                // it runs out: such a turn end is told as any other is (EYES-2, 2026-11-24).
+                if let Err(failed) = follow_ups.hold_turn_end(asked.run, *count).await {
+                    tracing::warn!(run = asked.run, "a turn end could not be held back, and is told as any: {failed:#}");
+                    own_work = false;
+                }
             } else {
                 follow_ups.release_hold(asked.run);
             }
