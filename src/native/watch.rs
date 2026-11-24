@@ -87,7 +87,7 @@ use tokio::sync::broadcast;
 
 use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
-use crate::native::followups::{FollowUps, Route, Stored, TurnEnded};
+use crate::native::followups::{Counted, FollowUps, Route, Stored, TurnEnded};
 use crate::native::registry::{self, AgentRow, IdentityDoubt, Registry, Sight, Unclear};
 use crate::native::rest;
 use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
@@ -123,6 +123,9 @@ pub enum What {
     /// A session that is not the run's own is listed under the run's name.
     /// It is written down (`copies`), and never taken as the run's.
     Stray { session: String },
+    /// So many turn ends in its session's record that no hook had reported
+    /// were counted on the run ([`FollowUps::judge_turn_ends`]).
+    TurnEnds(u32),
 }
 
 /// How long the watcher waits, and how much it reads at once.
@@ -513,6 +516,9 @@ pub struct Watcher {
     tried: std::sync::Mutex<HashMap<(Kind, i64), Tried>>,
     flight: Flight,
     health: std::sync::Mutex<Health>,
+    /// Who is told that a turn's end was counted on a run from its record,
+    /// as the hook's server tells them of one a hook reported.
+    counted: Option<Counted>,
 }
 
 /// The runs whose turn ends were heard since the last look.
@@ -542,7 +548,14 @@ impl Watcher {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
-        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default() }
+        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default(), counted: None }
+    }
+
+    /// Who is told when a turn's end that no hook reported was counted on a
+    /// run from its session's record.
+    pub fn telling(mut self, counted: Option<Counted>) -> Self {
+        self.counted = counted;
+        self
     }
 
     pub fn with_pace(mut self, pace: Pace) -> Self {
@@ -1220,6 +1233,20 @@ impl Watcher {
             // Only a record read to its end says what was said LAST.
             self.said(at.run, at.record.follow.facts(), changes).await?;
         }
+        if matches!(at.look, Look::Read { .. }) {
+            // The turn ends in what has been read so far, held against what the hooks reported:
+            // one that no hook reported (the app was not running, its socket was not there) is
+            // counted here. A row that can be read is one whose hooks are through, so nothing is
+            // judged too early; and each is judged once, whatever is read again.
+            let judged = self.follow_ups.judge_turn_ends(at.run.id, at.record.follow.facts()).await?;
+            if judged.counted > 0 {
+                tracing::info!(run = at.run.id, counted = judged.counted, "turn ends that no hook reported were counted from the session's record");
+                self.say(changes, at.run.change(What::TurnEnds(judged.counted)));
+                if let Some(counted) = &self.counted {
+                    counted(at.run.id).await;
+                }
+            }
+        }
         let mut anew = false;
         for message in mine {
             anew |= self.settle(doubts, at, message, under_way.contains(&message.tag), changes).await?;
@@ -1367,6 +1394,7 @@ mod tests {
     use super::*;
     use crate::native::checkout::Checkouts;
     use crate::native::claude_cli::{CliReply, Ran};
+    use crate::native::followups::AtTurnEnd;
     use crate::native::hook::{block_reason, FollowUp, Sender, TurnEnd, PROTOCOL};
     use crate::native::runner::{Places, Waits};
     use crate::native::transcript::recorded::{ask_row, feedback_row, prompt_row, result_row, said_row, turn_end_row};
@@ -3783,5 +3811,99 @@ mod tests {
         assert!(w.of_run(1, "waits_because").await.unwrap().starts_with("operation_unsettled: "), "{:?}", w.of_run(1, "waits_because").await);
         assert_eq!(state().await, "unknown");
         assert_eq!((w.list.woken(), w.state_of(&tag).await.as_str()), (vec![], "queued"));
+    }
+
+    /// A time `secs` seconds from now (before it, when negative), as rows and the database have it.
+    fn from_now(secs: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    /// Run 1's turn ends: counted, and the receipts its counted hooks left.
+    async fn turn_ends(w: &World) -> (i64, i64) {
+        sqlx::query_as("SELECT turn_ends, (SELECT COUNT(*) FROM turn_end_receipts WHERE run_id = 1) FROM runs WHERE id = 1").fetch_one(w.db.pool()).await.unwrap()
+    }
+
+    /// A watcher over `w` that begins now (the app was started again) and
+    /// says whom it tells of a counted turn end.
+    fn telling(w: &World, pace: Pace) -> (Watcher, Arc<Mutex<Vec<i64>>>) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let counted: Counted = {
+            let told = Arc::clone(&told);
+            Arc::new(move |run| {
+                let told = Arc::clone(&told);
+                Box::pin(async move { told.lock().unwrap().push(run) })
+            })
+        };
+        (w.begun_again(pace).telling(Some(counted)), told)
+    }
+
+    /// The turn end that was lost on 2026-11-24: a session ended a turn
+    /// while the app was not running, so no hook reached it. The session's
+    /// own record has that turn's row; the first look that reads it counts
+    /// it, says so, and tells whoever is told of counted turn ends. Once:
+    /// not at a later look, and not by a watcher that begins anew (the next
+    /// restart). A turn end a hook did report is not counted from its row,
+    /// whether the row is read by the watcher that was there or by the next
+    /// one (the app went away right after the hook).
+    #[tokio::test]
+    async fn a_turn_end_no_hook_reported_is_counted_from_the_record_once_and_said() {
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.run(&format!("UPDATE runs SET recovered_to = '{}' WHERE id = 1", from_now(-3600))).await;
+        // The turn before the restart: reported by its hook, counted, and its row written.
+        assert!(matches!(w.follow_ups.at_turn_end(&turn_end()).await.unwrap(), AtTurnEnd::Nothing { count: 1, .. }));
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(-1200), FIRST_PROMPT), turn_end_row(SESSIONS[0], &from_now(1))]);
+        assert_eq!(turn_ends(&w).await, (1, 1));
+        // The app is started again, and the session has ended one more turn meanwhile.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(2), "Go on."), turn_end_row(SESSIONS[0], &from_now(3))]);
+        let (again, told) = telling(&w, AT_ONCE);
+        let changes = again.tick().await.unwrap();
+        assert!(changes.contains(&of(1, What::TurnEnds(1))), "{changes:?}");
+        assert_eq!((turn_ends(&w).await, told.lock().unwrap().clone()), ((2, 0), vec![1]));
+        // Nothing more at the next look, nor after the next restart, nor for the watcher that was there before.
+        for watcher in [&again, &telling(&w, AT_ONCE).0, &*w.watcher] {
+            let changes = watcher.tick().await.unwrap();
+            assert!(!changes.iter().any(|change| matches!(change, Change::Run { what: What::TurnEnds(_), .. })), "{changes:?}");
+        }
+        assert_eq!((turn_ends(&w).await, told.lock().unwrap().clone()), ((2, 0), vec![1]));
+
+        // While the app runs: a hook that does not reach it (its socket is gone), then a look.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(4), "And on."), turn_end_row(SESSIONS[0], &from_now(5))]);
+        assert!(again.tick().await.unwrap().contains(&of(1, What::TurnEnds(1))));
+        // And one that does: counted by the hook, then the app goes away; the next one reads the row.
+        assert!(matches!(w.follow_ups.at_turn_end(&turn_end()).await.unwrap(), AtTurnEnd::Nothing { count: 4, .. }));
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(6), "Once more."), turn_end_row(SESSIONS[0], &from_now(7))]);
+        let (third, told_then) = telling(&w, AT_ONCE);
+        let changes = third.tick().await.unwrap();
+        assert!(!changes.iter().any(|change| matches!(change, Change::Run { what: What::TurnEnds(_), .. })), "{changes:?}");
+        assert_eq!((turn_ends(&w).await, told.lock().unwrap().clone(), told_then.lock().unwrap().clone()), ((4, 0), vec![1, 1], vec![]));
+    }
+
+    /// A record that is read a part at a look: every turn end in it that no
+    /// hook reported is counted, each once, however the parts fall. And a
+    /// run that ended is not judged.
+    #[tokio::test]
+    async fn turn_ends_are_counted_from_a_record_read_in_parts_each_once() {
+        let w = World::pacing(Pace { look_bytes: 2_000, ..AT_ONCE }).await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        w.run(&format!("UPDATE runs SET recovered_to = '{}' WHERE id = 1", from_now(-3600))).await;
+        let rows: Vec<String> = (0..17).flat_map(|nth| [prompt_row(SESSIONS[0], &from_now(-1700 + nth * 100), "Go on."), turn_end_row(SESSIONS[0], &from_now(-1650 + nth * 100))]).collect();
+        assert!(rows.iter().map(String::len).sum::<usize>() > 6_000, "the record is read at one look");
+        w.writes(SESSIONS[0], &rows);
+        let (mut counted, mut looks) = (0, 0);
+        for _ in 0..40 {
+            let changes = w.tick().await;
+            let now: u32 = changes.iter().map(|change| match change { Change::Run { what: What::TurnEnds(counted), .. } => *counted, _ => 0 }).sum();
+            looks += usize::from(now > 0);
+            counted += now;
+        }
+        assert_eq!((counted, turn_ends(&w).await), (17, (17, 0)));
+        assert!(looks > 1, "the record was read at one look");
+
+        // A run that has ended: its record says nothing any more.
+        w.run("UPDATE runs SET ended_at = 'then' WHERE id = 1").await;
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(1), "Go on."), turn_end_row(SESSIONS[0], &from_now(2))]);
+        w.tick().await;
+        assert_eq!(turn_ends(&w).await, (17, 0));
     }
 }

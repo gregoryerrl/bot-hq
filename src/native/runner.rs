@@ -1797,7 +1797,10 @@ impl Runner {
         }
         let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
         let name = name_for(&task.project, task.number, nth);
-        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at) VALUES (?, ?, ?, ?)")
+        // With its cursor over its session's record from its first moment: every turn end of
+        // the run is later, and is judged against what its hooks report
+        // ([`FollowUps::judge_turn_ends`]).
+        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, started_at, recovered_to) VALUES (?1, ?2, ?3, ?4, ?4)")
             .bind(task_id)
             .bind(&name)
             .bind(&base.head)
@@ -4494,6 +4497,11 @@ mod tests {
         let status: (String, Option<String>) = sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(w.task).fetch_one(w.db.pool()).await.unwrap();
         assert_eq!(status, ("running".to_string(), Some("driver".to_string())));
         assert_eq!((report.run, report.op), (Some(1), Some(1)));
+        // The run has its cursor over its session's record from its first moment: its first
+        // turn end, like every later one, is judged against what its hooks report.
+        let (started, cursor): (String, Option<String>) = sqlx::query_as("SELECT started_at, recovered_to FROM runs").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(cursor.as_deref(), Some(started.as_str()));
+        assert!(chrono::DateTime::parse_from_rfc3339(&started).is_ok(), "{started}");
     }
 
     #[tokio::test]

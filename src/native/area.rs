@@ -270,14 +270,18 @@ impl Native {
         let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_waits(config.waits));
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
-        let watcher = Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace));
-        let tasks = Arc::new(Tasks::new(db.clone(), config.files));
-        let waiting_tick = config.watch_pace.look;
-        let (last_push, library_pace) = (config.last_push, config.library_pace);
         // Nothing of a Driver is started here: a keeper is made by the first word for its project.
         // They hear the closing word of the app's owner themselves: a conversation is ended at that
         // word, and not only at the area's own end, which waits for every command to leave first.
         let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone(), config.home.join(".claude.json")));
+        // A turn's end the watcher counts from a session's record is said to the Drivers as one
+        // the hook's server counted is: there may be one a Driver was not told of.
+        let told = drivers.as_ref().map(|drivers| drivers_counted(db.clone(), Arc::clone(drivers)));
+        let watcher =
+            Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace).telling(told));
+        let tasks = Arc::new(Tasks::new(db.clone(), config.files));
+        let waiting_tick = config.watch_pace.look;
+        let (last_push, library_pace) = (config.last_push, config.library_pace);
         let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
         let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, drivers, checkouts_dir, watching: None,
             hooks: None,
@@ -1446,6 +1450,68 @@ mod tests {
         assert_eq!(turns().await, [user, own.clone(), own.clone(), own]);
         codex.notify("turn/completed", over("t4")).await;
         // Nothing more is told: nothing is untold.
+        assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A turn's end that no hook reported (the app was not running when the
+    /// session ended its turn) is not lost to the Driver either: the watcher
+    /// counts it from the session's own record, and the Driver is told of it
+    /// as of any turn end it was not told of. With no conversation that is
+    /// once there is one and its turn is over; with a Driver at rest it is
+    /// at once, by the watcher's own word to the Drivers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_end_no_hook_reported_is_counted_from_the_record_and_told_to_the_driver() {
+        use crate::native::driver::keep::stand_in::{TestWorld, THREAD};
+        use crate::native::transcript::recorded::{prompt_row, turn_end_row};
+        use std::io::Write;
+        let w = World::new();
+        let driven = Arc::new(TestWorld::default());
+        let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
+        let config = Config { driver: Some(DriverSetup { world: Arc::clone(&driven) as Arc<dyn keep::World>, limits }), ..w.config() };
+        let area = Native::bring_up(config, Wanted::told(false)).await.expect("the area starts");
+        w.a_running_task(&area).await;
+        let from_now = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE runs SET recovered_to = ? WHERE id = 1").bind(from_now(-3600)).execute(area.db.pool()).await.unwrap();
+        // The session's record, where Claude Code keeps it under the user's home.
+        let record = w.dir.path().join("home/.claude/projects/-x-native-pilot--claude-worktrees-t1").join(format!("{SESSION}.jsonl"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let writes = |rows: &[String]| {
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&record).unwrap();
+            for row in rows {
+                writeln!(file, "{row}").unwrap();
+            }
+        };
+        let counts = || async { sqlx::query_as::<_, (i64, i64, Option<i64>)>("SELECT turn_ends, told_turn_ends, told_unsure FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
+        let over = |turn: &'static str| json!({"threadId": THREAD, "turn": {"id": turn, "status": "completed"}});
+
+        // A turn ended ten minutes ago; no hook reported it, and there is no conversation.
+        writes(&[prompt_row(SESSION, &from_now(-1200), "Fix the export button."), turn_end_row(SESSION, &from_now(-600))]);
+        eventually_async("the turn end is counted from the record", || async { counts().await == (1, 0, None) }).await;
+        let drivers = Arc::clone(area.drivers().expect("the Drivers"));
+        assert!(matches!(drivers.status("pilot").standing, keep::Standing::Absent), "a turn's end began a conversation");
+
+        // A conversation: once its first turn is over, the Driver is told.
+        let (mut codex, _seen) = driven.prepare();
+        drivers.say("pilot", "r-1", None, "Hello.").await.expect("the first message");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        codex.notify("turn/completed", over("t1")).await;
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (run 1), turn end 1, at 20"), "{text}");
+        eventually_async("the Driver is on record as told", || async { counts().await == (1, 1, None) }).await;
+        codex.notify("turn/completed", over("t2")).await;
+        eventually("the Driver at rest", || drivers.status("pilot").turn.is_none() && drivers.status("pilot").waiting == 0 && matches!(drivers.status("pilot").standing, keep::Standing::Running(_))).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The Driver is at rest, and another turn ends with no hook: told at once.
+        writes(&[prompt_row(SESSION, &from_now(-300), "And the import button."), turn_end_row(SESSION, &from_now(-1))]);
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("task 1 (run 1), turn end 2, at 20") && !text.contains("turn end 1,"), "{text}");
+        eventually_async("the Driver is on record as told of the second", || async { counts().await == (2, 2, None) }).await;
+        codex.notify("turn/completed", over("t3")).await;
         assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
