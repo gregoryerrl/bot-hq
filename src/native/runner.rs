@@ -1146,7 +1146,9 @@ impl Runner {
     /// by bot-hq itself (a wake that is not settled, a start or wake made a
     /// moment ago), or in a state the list does not tell. A finished task's
     /// session that is idle, asleep, or retired by Claude Code's service
-    /// holds no place, with its terminal open or not: the limit is on what
+    /// holds no place, with its terminal open or not, unless a wake or an
+    /// opening that is not settled may still launch its worker (asked of a
+    /// retired row as of a stopped one): the limit is on what
     /// bot-hq starts and wakes, and a session its user types into counts
     /// from the next look on, while it works. (It is counted again by the
     /// wake that would set it going: a wake asks the same of the others.)
@@ -1178,10 +1180,14 @@ impl Runner {
             // session going. A wake that is not settled may still arrive; a missing row does not
             // say it cannot. And a start or a wake that answered a moment ago may not show yet.
             let asleep = matches!(sight, Sight::Gone | Sight::NoProcess);
+            // The row a retirement leaves is asked the same as a sleeping one: with Claude Code's
+            // service not running such a session is woken, and its terminal opened, from that very
+            // row, and the row stays as it is until the worker shows (EYES-2 `928a02fb`).
+            let retired = sight == Sight::Unknown && other.session.as_deref().is_some_and(|session| retired_row(listed, &other, session));
             // What may still set a sleeping session going: bot-hq's own wake or start; an opening
             // in a terminal that is not settled (its client may still launch the worker); and a
             // view that is on record as open, with no such opening.
-            let (set_going_by_us, opening, viewed) = if asleep {
+            let (set_going_by_us, opening, viewed) = if asleep || retired {
                 (self.wake_unsettled(other.id).await? || self.going(&other).await? != Going::No, self.attach_unsettled(other.id).await?, other.attached)
             } else {
                 (false, false, false)
@@ -1205,9 +1211,11 @@ impl Runner {
                 || match &sight {
                     Sight::Working | Sight::Waiting(_) => true,
                     Sight::Idle => false,
-                    Sight::Unknown => !other.session.as_deref().is_some_and(|session| retired_row(listed, &other, session)),
-                    // Asleep: only what may still launch its worker holds its place, through to
-                    // its end. A view on record with no opening under way launches nothing.
+                    // Asleep, or retired: only what may still launch its worker holds its place,
+                    // through to its end, whichever of the two its row spells. A view on record
+                    // with no opening under way launches nothing. Any other row that does not say
+                    // counts.
+                    Sight::Unknown => !retired || set_going_by_us || opening,
                     Sight::NoProcess | Sight::Gone => set_going_by_us || opening,
                 };
             if counted {
@@ -6429,6 +6437,14 @@ mod tests {
             AsleepWithItsTerminalOpen,
             /// Asleep, with an opening in a terminal that is not settled: its client may still launch the worker.
             AsleepWithAnOpeningNotSettled(&'static str),
+            /// Retired, with an opening in a terminal that is not settled: with Claude Code's
+            /// service not running, a terminal is opened on that very row and wakes it.
+            RetiredWithAnOpeningNotSettled(&'static str),
+            /// Retired, with a wake that is not settled: with the service not running, it is
+            /// woken from that very row.
+            RetiredWithAWakeNotSettled(&'static str),
+            /// Retired, and set going a moment ago: the list may not show its process yet.
+            RetiredAndJustSetGoing,
         }
         for (status, its, room) in [
             ("done", Its::Shown(Shown::Idle), true),
@@ -6440,6 +6456,16 @@ mod tests {
             ("done", Its::AsleepWithAnOpeningNotSettled("unknown"), false),
             ("dropped", Its::AsleepWithAnOpeningNotSettled("running"), false),
             ("done", Its::AsleepWithAnOpeningNotSettled("succeeded"), true),
+            // EYES-2 `928a02fb`: the same of a retired row, whose worker a service-down wake or
+            // terminal may still launch while the row still reads retired.
+            ("done", Its::RetiredWithAnOpeningNotSettled("running"), false),
+            ("done", Its::RetiredWithAnOpeningNotSettled("unknown"), false),
+            ("dropped", Its::RetiredWithAnOpeningNotSettled("running"), false),
+            ("done", Its::RetiredWithAnOpeningNotSettled("succeeded"), true),
+            ("done", Its::RetiredWithAWakeNotSettled("running"), false),
+            ("done", Its::RetiredWithAWakeNotSettled("unknown"), false),
+            ("done", Its::RetiredWithAWakeNotSettled("failed"), true),
+            ("done", Its::RetiredAndJustSetGoing, false),
             ("done", Its::Shown(Shown::NoProcess), true),
             ("done", Its::Shown(Shown::Working), false),
             ("done", Its::Shown(Shown::Waiting), false),
@@ -6467,9 +6493,28 @@ mod tests {
                     w.show(SESSIONS[0], Shown::NoProcess);
                     sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, 'attach', 'user', ?, 'then')").bind(state).execute(w.db.pool()).await.unwrap();
                 }
+                Its::RetiredWithAnOpeningNotSettled(state) => {
+                    w.show_retired(SESSIONS[0]);
+                    sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (1, 1, 'attach', 'user', ?, 'then')").bind(state).execute(w.db.pool()).await.unwrap();
+                }
+                Its::RetiredWithAWakeNotSettled(state) => {
+                    w.show_retired(SESSIONS[0]);
+                    sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'resume', 'driver', '{\"tag\":\"fu-000000000000\"}', ?, 'then')")
+                        .bind(state)
+                        .execute(w.db.pool())
+                        .await
+                        .unwrap();
+                }
+                Its::RetiredAndJustSetGoing => {
+                    w.show_retired(SESSIONS[0]);
+                    sqlx::query("UPDATE runs SET set_going_at = ? WHERE id = 1").bind(now()).execute(w.db.pool()).await.unwrap();
+                }
             }
             let second = w.new_task(2, "agreed").await;
-            let report = w.runner.start(second, "brief", Actor::User).await.unwrap();
+            // A runner that gives the list a minute to show a session that was just set going, where that is the case.
+            let patient = w.with_waits(Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::from_secs(60), placed: Duration::ZERO, settle_again: Duration::ZERO });
+            let runner = if matches!(its, Its::RetiredAndJustSetGoing) { &patient } else { &*w.runner };
+            let report = runner.start(second, "brief", Actor::User).await.unwrap();
             let expected = if room { (State::Succeeded, "started") } else { (State::Failed, "at_capacity") };
             assert_eq!(word(&report), expected, "{status}, {its:?}: {report:?}");
         }
