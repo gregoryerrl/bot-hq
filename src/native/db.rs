@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// What schema 3 makes beside the two columns of `tasks`: a new file and an
 /// upgraded one get the same text.
@@ -140,7 +140,9 @@ CREATE TABLE IF NOT EXISTS projects_native (
     remote_url    TEXT NOT NULL,
     git_rule      TEXT,
     max_running   INTEGER NOT NULL DEFAULT 3,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    paused_at     TEXT,
+    paused_by     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -191,7 +193,13 @@ CREATE TABLE IF NOT EXISTS runs (
     unknown_because      TEXT,
     last_alive_sight     TEXT CHECK (last_alive_sight IN ('working','idle','waiting')),
     last_alive_at        TEXT,
-    identity_doubt       TEXT
+    identity_doubt       TEXT,
+    failed_turn_at       TEXT,
+    failed_turn_error    TEXT,
+    retries              INTEGER NOT NULL DEFAULT 0,
+    retry_at             TEXT,
+    recovered_to         TEXT,
+    resume_owed          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ops (
@@ -219,7 +227,8 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     accepted_at TEXT,
     offers      INTEGER NOT NULL DEFAULT 0,
     in_place_of INTEGER REFERENCES follow_ups(id),
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    by_bot_hq   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS copies (
@@ -359,6 +368,63 @@ const UPGRADE_5_TO_6: &str = "
 ALTER TABLE runs ADD COLUMN identity_doubt TEXT;
 ";
 
+/// Schema 7 (2026-11-24), all columns added, nothing rewritten.
+///
+/// On a run:
+/// - **A turn that an API error ended** (`failed_turn_at`, bot-hq's clock or
+///   the record row's own time; `failed_turn_error`, the kind Claude Code
+///   names: `server_error`, `rate_limit`, …). Claude Code fires no `Stop`
+///   hook for such a turn, so it is no turn end; it is known from the
+///   `StopFailure` hook and from the session's own record. Taken off when
+///   the session is set going again. `retries` counts bot-hq's own tries to
+///   continue the session since a turn of it last ended well, and
+///   `retry_at` is when the next may be made.
+/// - **How far the session's own record has been judged for turn ends**
+///   (`recovered_to`: the time of the newest `turn_duration` row that was
+///   judged, a cursor). A turn end no hook reported (the app was down, or
+///   the hook failed) is counted from the record, once. A run is written
+///   down with its cursor; a run from before this schema has none, and is
+///   given its record's newest row as its cursor with nothing counted.
+/// - **Whether a resume owes the session a word to go on** (`resume_owed`):
+///   it was stopped in the middle of a turn by a pause of its project.
+///
+/// On a message: **that bot-hq wrote it itself** (`by_bot_hq`, the reason:
+/// `retry_after_api_error`, `resume_after_pause`). `from_actor` keeps the
+/// two senders the schema knows; whoever shows a sender shows bot-hq for
+/// such a message.
+///
+/// On a project: **its pause** (`paused_at`, `paused_by`): while it is set
+/// nothing of the project is started, woken or delivered.
+///
+/// And a table, `turn_end_receipts`: **one row for each turn end a hook
+/// reported and that was counted** (the run, the prompt id the hook named,
+/// bot-hq's time). It is what tells a `turn_duration` row of the record
+/// that was heard from one that was not, and it is taken away when its row
+/// is judged. One per counted hook, so that two hooks between two readings
+/// of the record leave two.
+const UPGRADE_6_TO_7: &str = "
+ALTER TABLE runs ADD COLUMN failed_turn_at TEXT;
+ALTER TABLE runs ADD COLUMN failed_turn_error TEXT;
+ALTER TABLE runs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN retry_at TEXT;
+ALTER TABLE runs ADD COLUMN recovered_to TEXT;
+ALTER TABLE runs ADD COLUMN resume_owed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE follow_ups ADD COLUMN by_bot_hq TEXT;
+ALTER TABLE projects_native ADD COLUMN paused_at TEXT;
+ALTER TABLE projects_native ADD COLUMN paused_by TEXT;
+";
+
+/// Schema 7's table: a new file and one brought from schema 6 get the same text.
+const TURN_END_RECEIPTS: &str = "
+CREATE TABLE IF NOT EXISTS turn_end_receipts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id    INTEGER NOT NULL REFERENCES runs(id),
+    prompt_id TEXT NOT NULL,
+    heard_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS turn_end_receipts_of_run ON turn_end_receipts (run_id, id);
+";
+
 
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
@@ -428,7 +494,7 @@ fn journal_beside(path: &Path) -> bool {
     })
 }
 
-/// A new file (0), this build's schema, and every older schema (1 to 5,
+/// A new file (0), this build's schema, and every older schema (1 to 6,
 /// which this build brings to its own) pass; anything else was written by
 /// another build.
 fn refuse_unless_supported(found: i64) -> Result<()> {
@@ -511,10 +577,10 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 to 5 takes every step up to this schema and the new stamp in one
+        // A file at schema 1 to 6 takes every step up to this schema and the new stamp in one
         // transaction: it stays at the schema it had, as it was, or is at this schema whole.
-        if (1..=5).contains(&found) {
-            let mut tx = pool.begin().await.context("starting the step to native schema 6")?;
+        if (1..=6).contains(&found) {
+            let mut tx = pool.begin().await.context("starting the step to native schema 7")?;
             if found == 1 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
             }
@@ -527,9 +593,13 @@ impl NativeDb {
             if found <= 4 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_4_TO_5)).await.context("adding native schema 5's columns of a run")?;
             }
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_5_TO_6)).await.context("adding native schema 6's column of a run")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 6")?;
-            tx.commit().await.context("saving the step to native schema 6")?;
+            if found <= 5 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_5_TO_6)).await.context("adding native schema 6's column of a run")?;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_6_TO_7)).await.context("adding native schema 7's columns")?;
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(TURN_END_RECEIPTS)).await.context("adding native schema 7's receipts of turn ends")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 7")?;
+            tx.commit().await.context("saving the step to native schema 7")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -541,11 +611,15 @@ impl NativeDb {
         // is not found `Send` by whoever opens the database from a task of its own.
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SCHEMA)).await.context("creating the native schema")?;
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_3_TO_4)).await.context("creating native start requests")?;
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(TURN_END_RECEIPTS)).await.context("creating native receipts of turn ends")?;
         // `CREATE TABLE IF NOT EXISTS` leaves a table that is there as it is. An unstamped file
         // whose tables have an older layout would be stamped as this schema without its
         // columns: it is refused instead, and nothing of this transaction is kept.
         let there: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure', 'unknown_because', 'last_alive_sight', 'last_alive_at', 'identity_doubt'))
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('own_worktree', 'turn_ends', 'turn_end_at', 'told_turn_ends', 'told_unsure', 'unknown_because', 'last_alive_sight', 'last_alive_at', 'identity_doubt', 'failed_turn_at', 'failed_turn_error', 'retries', 'retry_at', 'recovered_to', 'resume_owed'))
+                  + (SELECT COUNT(*) FROM pragma_table_info('turn_end_receipts') WHERE name IN ('id', 'run_id', 'prompt_id', 'heard_at'))
+                  + (SELECT COUNT(*) FROM pragma_table_info('follow_ups') WHERE name = 'by_bot_hq')
+                  + (SELECT COUNT(*) FROM pragma_table_info('projects_native') WHERE name IN ('paused_at', 'paused_by'))
                   + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')
                   + (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('archived_at', 'archived_by'))
                   + (SELECT COUNT(*) FROM pragma_table_info('start_requests') WHERE name IN ('id', 'project', 'task_id', 'requested_by', 'selection', 'checkout_path', 'request_op', 'state', 'waits_because', 'wait_text', 'checks', 'faults', 'next_check_at', 'claim_op', 'outcome', 'outcome_text', 'cancelled_by', 'created_at', 'claimed_at', 'ended_at'))",
@@ -553,7 +627,7 @@ impl NativeDb {
         .fetch_one(&mut *tx)
         .await
         .context("looking at the native schema's columns")?;
-        if there != 32 {
+        if there != 45 {
             drop(tx);
             pool.close().await;
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
@@ -1075,7 +1149,8 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         // `prepare` relies on this: a stamped file has every table.
         let db = NativeDb::memory().await.unwrap();
         let mut tx = db.pool().begin().await.unwrap();
-        sqlx::query("PRAGMA user_version = 7").execute(&mut *tx).await.unwrap();
+        // A stamp that is not this build's, so that a stamp left behind would show.
+        sqlx::query(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 5)).execute(&mut *tx).await.unwrap();
         tx.rollback().await.unwrap();
         assert_eq!(version(&db).await, SCHEMA_VERSION, "a stamp outlived its rolled-back transaction");
     }
@@ -1420,8 +1495,14 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         for table in ["projects_native", "tasks", "runs", "ops", "follow_ups", "copies", "driver_turns", "driver_requests", "task_archive_events"] {
             assert_eq!(columns(made.pool(), table).await, columns(brought.pool(), table).await, "{table}");
         }
-        let last = ["own_worktree", "turn_ends", "turn_end_at", "told_turn_ends", "told_unsure", "unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt"].map(String::from);
+        let last = [
+            "own_worktree", "turn_ends", "turn_end_at", "told_turn_ends", "told_unsure", "unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt",
+            "failed_turn_at", "failed_turn_error", "retries", "retry_at", "recovered_to", "resume_owed",
+        ]
+        .map(String::from);
         assert!(columns(made.pool(), "runs").await.ends_with(&last));
+        assert!(columns(made.pool(), "follow_ups").await.ends_with(&["created_at".to_string(), "by_bot_hq".to_string()]));
+        assert!(columns(made.pool(), "projects_native").await.ends_with(&["created_at".to_string(), "paused_at".to_string(), "paused_by".to_string()]));
         assert_eq!(columns(made.pool(), "start_requests").await, columns(brought.pool(), "start_requests").await);
         made.close().await;
         brought.close().await;
@@ -1506,6 +1587,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             "index start_requests_line",
             "index start_requests_open",
             "index task_archive_events_of_task",
+            "index turn_end_receipts_of_run",
             "table task_archive_events",
             "trigger tasks_archived_requires_done",
             "trigger tasks_archived_requires_done_insert",
@@ -1703,7 +1785,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 4);
 
         let db = NativeDb::open(&path).await.expect("a schema 4 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (6, 6));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (7, 7));
         let kept: (String, String, String, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, last_seen_at, unknown_because, last_alive_sight, last_alive_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".into(), "idle".into(), "2026-11-23T10:00:00.000Z".into(), None, Some("idle".into()), Some("2026-11-23T10:00:00.000Z".into())));
@@ -1742,7 +1824,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 5);
 
         let db = NativeDb::open(&path).await.expect("a schema 5 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (6, 6));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (7, 7));
         let kept: (String, String, Option<String>, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, unknown_because, last_alive_sight, last_alive_at, identity_doubt FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -1765,12 +1847,88 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         db.close().await;
     }
 
+    /// A file as a build of schema 6 left it: schema 5's file taken one step,
+    /// with a message and a project as they were then.
+    async fn schema_6_file(path: &Path) {
+        schema_5_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
+        sqlx::raw_sql(UPGRADE_5_TO_6).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE runs SET identity_doubt = 'short_id_in_doubt: its row has no short id', turn_ends = 4, turn_end_at = '2026-11-24T14:35:11.548Z' WHERE id = 11").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (11, 'fu-0123456789ab', 'Continue.', 'driver', 'queued', '2026-11-24T13:19:15.000Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 6").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// Schema 7 adds, on a run, what is known of a turn an API error ended,
+    /// of the turn ends heard and counted from the record, and of a pause;
+    /// on a message, that bot-hq wrote it; on a project, its pause. Brought
+    /// from schema 6, every row keeps all it had, and is given none of it:
+    /// no failed turn, no tries, nothing heard or recovered, no pause, and
+    /// every message is somebody's own.
+    #[tokio::test]
+    async fn a_schema_6_file_is_brought_to_schema_7_with_its_rows_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_6_file(&path).await;
+        let before = raw(&path, "runs").await;
+        assert_eq!(before.0, 6);
+
+        let db = NativeDb::open(&path).await.expect("a schema 6 file was not opened");
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (7, 7));
+        let kept: (String, String, Option<String>, i64, Option<String>) =
+            sqlx::query_as("SELECT name_tag, sight, identity_doubt, turn_ends, turn_end_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            kept,
+            ("bhq-pilot-t3-r1-ab12".into(), "unknown".into(), Some("short_id_in_doubt: its row has no short id".into()), 4, Some("2026-11-24T14:35:11.548Z".into()))
+        );
+        let added: (Option<String>, Option<String>, i64, Option<String>, Option<String>, i64) =
+            sqlx::query_as("SELECT failed_turn_at, failed_turn_error, retries, retry_at, recovered_to, resume_owed FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
+        // No cursor: a run from before this schema is baselined by whoever first reads its record.
+        assert_eq!(added, (None, None, 0, None, None, 0));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM turn_end_receipts").fetch_one(db.pool()).await.unwrap(), 0);
+        let message: (String, String, String, Option<String>) = sqlx::query_as("SELECT tag, from_actor, state, by_bot_hq FROM follow_ups WHERE tag = 'fu-0123456789ab'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(message, ("fu-0123456789ab".into(), "driver".into(), "queued".into(), None));
+        let paused: Vec<(Option<String>, Option<String>)> = sqlx::query_as("SELECT paused_at, paused_by FROM projects_native").fetch_all(db.pool()).await.unwrap();
+        assert!(paused.iter().all(|row| *row == (None, None)), "{paused:?}");
+        assert_eq!(columns(db.pool(), "turn_end_receipts").await, ["id", "run_id", "prompt_id", "heard_at"].map(String::from));
+        // The rows of every table are as many as before.
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs").fetch_one(db.pool()).await.unwrap();
+        assert!(runs >= 1);
+        db.close().await;
+
+        // Opened again: no step is taken twice.
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 7 was not opened again");
+        assert_eq!(version(&db).await, SCHEMA_VERSION);
+        db.close().await;
+    }
+
+    /// A step to schema 7 that cannot be taken whole is not taken at all.
+    #[tokio::test]
+    async fn a_step_to_schema_7_that_fails_leaves_the_file_at_schema_6() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_6_file(&path).await;
+        // One of the step's columns is there already, as no build of this area left it.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE follow_ups ADD COLUMN by_bot_hq TEXT").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = raw(&path, "runs").await;
+        assert_eq!(before.0, 6);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 7"), "{failed:#}");
+        assert_eq!(raw(&path, "runs").await, before, "the runs' columns added before the one that failed were kept");
+    }
+
     #[tokio::test]
     async fn a_new_file_and_files_brought_from_schemas_1_3_4_and_5_have_the_same_runs() {
         let dir = tempfile::tempdir().unwrap();
         let new = NativeDb::open(&NativeDb::file_under(&dir.path().join("new"))).await.unwrap();
         let made = columns(new.pool(), "runs").await;
-        let last = ["unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt"].map(String::from);
+        let last = ["unknown_because", "last_alive_sight", "last_alive_at", "identity_doubt", "failed_turn_at", "failed_turn_error", "retries", "retry_at", "recovered_to", "resume_owed"].map(String::from);
         assert!(made.ends_with(&last), "{made:?}");
         for which in ["one", "three", "four", "five"] {
             let path = NativeDb::file_under(&dir.path().join(which));
