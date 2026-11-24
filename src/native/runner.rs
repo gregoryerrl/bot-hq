@@ -459,6 +459,31 @@ pub struct Resumed {
     pub why: Option<&'static str>,
     /// The sessions that were interrupted and get bot-hq's message.
     pub continued: Vec<Continued>,
+    /// The sessions the pause marked as interrupted that could not be
+    /// continued yet, with why: each is asked about again by itself.
+    pub kept: Vec<KeptOwed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptOwed {
+    pub task: i64,
+    pub number: i64,
+    pub run: i64,
+    pub why: String,
+}
+
+/// What became of a run's mark that a pause interrupted it
+/// ([`Runner::continue_owed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owed {
+    /// It has none.
+    None,
+    /// bot-hq's own message was queued for it, and the mark is cleared.
+    Queued(String),
+    /// It cannot be told yet: the mark stays, and why.
+    Kept(String),
+    /// It was not interrupted after all, or is not to be continued: cleared.
+    Cleared(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,6 +590,9 @@ struct Run {
     /// turn, while its record ends so (`runs.failed_turn_error`, written by
     /// the watcher's last look that read the record to its end).
     failed_turn: Option<String>,
+    /// A pause interrupted its session, and that is still to be continued
+    /// (`runs.resume_owed`: 1 it was working, 2 it was waiting for an answer).
+    resume_owed: i64,
 }
 
 impl Run {
@@ -1201,10 +1229,11 @@ impl Runner {
             own_worktree: row.try_get("own_worktree")?,
             task_status: row.try_get("task_status")?,
             failed_turn: row.try_get::<Option<String>, _>("failed_turn_at")?.map(|_| row.try_get::<Option<String>, _>("failed_turn_error").ok().flatten().unwrap_or_else(|| "unknown".into())),
+            resume_owed: row.try_get("resume_owed")?,
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, r.failed_turn_at, r.failed_turn_error, t.number, t.status AS task_status \
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, r.failed_turn_at, r.failed_turn_error, r.resume_owed, t.number, t.status AS task_status \
         FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
@@ -2193,9 +2222,15 @@ impl Runner {
         let Some(session) = run.session.clone() else {
             return Ok(Report::nothing("no_session", "the task's run has no session yet"));
         };
+        // A session that a pause interrupted is continued here, once that can be told: its
+        // message is queued before what waits is counted, and goes with this very pump.
+        let owed = self.continue_owed(&task, &run, &session).await?;
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
-            return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+            return Ok(match owed {
+                Owed::Kept(why) => Report::nothing("resume_owed", format!("a pause interrupted this session, and it is not continued yet: {why}")),
+                _ => Report::nothing("nothing_waiting", "no message is waiting"),
+            });
         }
         if let Some(what) = self.lifecycle_unsettled(run.id, within).await? {
             return Ok(Report::nothing("operation_unsettled", Self::not_settled(what)));
@@ -3297,64 +3332,109 @@ impl Runner {
         };
         // Something begun for the session that is not settled may still set it going, or stop it:
         // nothing is added to that, and nothing is confirmed of it.
+        let not_settled = |what: &str| format!("{what} of this session was begun and is not settled, so whether it runs is not confirmed; pause again once that is settled, or given up");
         let unsettled = match self.lifecycle_unsettled(run.id, None).await? {
             Some(what) => Some(what),
             None if self.wake_unsettled(run.id).await? => Some("a wake"),
-            None if self.attach_unsettled(run.id).await? => Some("an opening in a terminal"),
             None => None,
         };
         if let Some(what) = unsettled {
-            return Ok(came_to(Some(run.id), "not_confirmed", false, format!("{what} of this session was begun and is not settled, so whether it runs is not confirmed; pause again once that is settled, or given up")));
+            return Ok(came_to(Some(run.id), "not_confirmed", false, not_settled(what)));
         }
-        let listed = self.listed().await;
-        if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
-            return Ok(came_to(Some(run.id), "no_process", false, "Claude Code had retired its worker: it has no process, and is left as it is".into()));
+        // Its terminal first, whatever the list shows of the session: a client that is still
+        // there wakes a sleeping session at the next key. The pause is on record, so no new one
+        // is opened meanwhile. A client that does not end leaves nothing confirmed.
+        self.follow_ups.rests().moved(run.id);
+        let view = self.detach(task_id, run.id).await;
+        if let Detached::NotWritten(why) = &view {
+            let text = format!("the task's terminal could not be closed: its end could not be written down ({why}). Nothing was told to the session");
+            return Ok(came_to(Some(run.id), "not_confirmed", false, text));
         }
-        let sight = registry::sight(listed.as_ref(), &session);
-        let short = match Self::to_stop(listed.as_ref(), &run, &session) {
-            ToStop::NoProcess => return Ok(came_to(Some(run.id), "no_process", false, "it has no process".into())),
-            ToStop::Cannot("session_gone", _) => return Ok(came_to(Some(run.id), "no_process", false, "Claude Code no longer lists it".into())),
-            ToStop::Cannot(_, why) => return Ok(came_to(Some(run.id), "not_known", false, format!("{why}. Nothing was told to it"))),
-            ToStop::Runs(short) => short,
+        let client_left = matches!(view, Detached::StillRuns);
+        let note = view.note();
+        // An opening that is still not settled once its view was seen out (its client could not
+        // be made, or its end is not known) may yet wake the session.
+        if !client_left && self.attach_unsettled(run.id).await? {
+            return Ok(came_to(Some(run.id), "not_confirmed", false, not_settled("an opening in a terminal")));
+        }
+        // The run as it is now: its view's end is written on it.
+        let Some(run) = self.live_run(task_id).await? else {
+            return Ok(came_to(None, "no_process", false, "its run is over".into()));
         };
-        // What it was doing: written on the run BEFORE anything is told to it.
+        // What is confirmed of a session is said once nothing can still wake it behind this.
+        let confirmed = |outcome: &'static str, resumes: bool, text: String| {
+            if client_left {
+                came_to(Some(run.id), "not_confirmed", resumes, format!("{text} But its terminal's client has not ended, and can still wake it.{note}"))
+            } else {
+                came_to(Some(run.id), outcome, resumes, text)
+            }
+        };
+        // The list, read once the terminal is out of the way: only this reading decides.
+        let listed = self.listed().await;
+        let (sight, unclear) = registry::sight_and_why(listed.as_ref(), &session);
+        // A session that was started or woken a moment ago may not show its process yet.
+        if !sight.is_alive() && self.going(&run).await? != Going::No {
+            let text = "it was started or woken a moment ago, and Claude Code's list may not show its process yet: nothing is confirmed of it. Pause again in a moment";
+            return Ok(came_to(Some(run.id), "not_confirmed", false, text.into()));
+        }
+        // What a retirement leaves says neither that a worker runs nor that none does. It is
+        // settled as a message would have it settled: Claude Code's own stop, and its row seen
+        // stopped, or its service's own word that it is down with no worker left.
+        if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+            return Ok(match self.settle_retired(task_id, &run, &session, by.word(), json!({"pause": true})).await? {
+                Settled::NoProcess => confirmed("no_process", false, "Claude Code had retired its worker; it was settled with Claude Code's own stop, and has no process".into()),
+                Settled::ServiceDown => confirmed("no_process", false, "Claude Code had retired its worker, and its background service is not running: no worker is there".into()),
+                Settled::Not(kept) => came_to(Some(run.id), "not_confirmed", false, format!("Claude Code had retired its worker, and that could not be settled: {}", kept.text)),
+            });
+        }
+        let short = match sight {
+            Sight::NoProcess => return Ok(confirmed("no_process", false, "Claude Code's list shows it stopped: it has no process".into())),
+            // No row is no evidence of a worker, and none that there is no worker.
+            Sight::Gone => return Ok(came_to(Some(run.id), "not_confirmed", false, "Claude Code no longer lists it, which does not say whether a worker of it runs. Nothing was told to it".into())),
+            Sight::Unknown => {
+                let (_, why) = Self::cannot_tell(unclear.as_ref());
+                return Ok(came_to(Some(run.id), "not_known", false, format!("{why}. Nothing was told to it")));
+            }
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => match own_short(listed.as_ref(), &run) {
+                Ok(short) => short,
+                Err((_, why)) => return Ok(came_to(Some(run.id), "not_known", false, format!("{why}, and it is not stopped by a short id that could reach another session. Nothing was told to it"))),
+            },
+        };
+        // What it is doing at this last look before it is told to stop, and the stop itself, are
+        // written down in ONE change, and nothing is waited for between that and the stop: so the
+        // mark is there exactly when a stop was sent or is about to be (EYES-2 edac263c).
         let (was, owed) = match sight {
             Sight::Working => ("working", 1),
             Sight::Waiting(_) => ("waiting", 2),
             _ => ("idle", 0),
         };
-        sqlx::query("UPDATE runs SET resume_owed = ? WHERE id = ?").bind(owed).bind(run.id).execute(self.db.pool()).await?;
-        let op = self.begin(task_id, Some(run.id), "stop", by.word(), json!({"trigger": "pause", "short": short, "was": was})).await?;
-        self.follow_ups.rests().moved(run.id);
         let resumes = owed > 0;
-        let view = self.detach(task_id, run.id).await;
-        if let Detached::NotWritten(why) = &view {
-            let text = format!("the task's view could not be closed: its end could not be written down ({why}). Nothing was told to the session");
-            self.finish(op, Some(run.id), State::Failed, "view_not_closed", text.clone()).await?;
-            return Ok(came_to(Some(run.id), "not_stopped", resumes, text));
-        }
-        let note = view.note();
-        // Read again: seeing the view's client out takes its time.
-        let listed = self.listed().await;
-        let short = match Self::to_stop(listed.as_ref(), &run, &session) {
-            ToStop::NoProcess => {
-                self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the session has no process.{note}")).await?;
-                return Ok(came_to(Some(run.id), "no_process", resumes, format!("it has no process any more (it was {was}).{note}")));
-            }
-            ToStop::Cannot(code, why) => {
-                self.finish(op, Some(run.id), State::Failed, code, format!("{why}.{note}")).await?;
-                return Ok(came_to(Some(run.id), "not_known", resumes, format!("{why}. Nothing was told to it.{note}")));
-            }
-            ToStop::Runs(short) => short,
-        };
         self.caught_up(&run).await?;
+        let op = {
+            let mut change = self.db.begin_writing().await?;
+            sqlx::query("UPDATE runs SET resume_owed = ? WHERE id = ?").bind(owed).bind(run.id).execute(&mut *change).await?;
+            let op = sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (?, ?, 'stop', ?, ?, 'running', ?)")
+                .bind(task_id)
+                .bind(run.id)
+                .bind(by.word())
+                .bind(json!({"trigger": "pause", "short": short, "was": was}).to_string())
+                .bind(now())
+                .execute(&mut *change)
+                .await?
+                .last_insert_rowid();
+            change.commit().await?;
+            op
+        };
         let stopped = self.claude.stop(&short).await;
         let told = read_stop(&stopped);
         if told == Told::NotRun {
-            // Known not to have run: nothing was interrupted, and nothing is to be continued for it.
-            sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(self.db.pool()).await?;
+            // Known not to have run: nothing was interrupted. The mark goes with the stop's
+            // outcome, in one change.
             let text = format!("the stop could not be run: {}. Nothing was sent to the session.{note}", said(&stopped));
-            self.finish(op, Some(run.id), State::Failed, "not_run", text.clone()).await?;
+            let mut change = self.db.begin_writing().await?;
+            sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(&mut *change).await?;
+            sqlx::query("UPDATE ops SET state = 'failed', outcome = ?, finished_at = ? WHERE id = ?").bind(format!("not_run: {text}")).bind(now()).bind(op).execute(&mut *change).await?;
+            change.commit().await?;
             return Ok(came_to(Some(run.id), "not_stopped", false, text));
         }
         if told == Told::Unknown {
@@ -3367,7 +3447,7 @@ impl Runner {
                 let text = format!("session {short} was stopped for the project's pause (it was {was}). Its run, its worktree and its conversation are kept.{note}");
                 self.finish(op, Some(run.id), State::Succeeded, "stopped", text).await?;
                 let after = if resumes { "it is continued when the project is resumed" } else { "it was idle, and stays asleep until something is sent to it" };
-                Ok(came_to(Some(run.id), "stopped", resumes, format!("stopped (it was {was}); {after}.{note}")))
+                Ok(confirmed("stopped", resumes, format!("stopped (it was {was}); {after}.")))
             }
             Err(unseen) => {
                 let text = format!("session {short} was told to stop for the project's pause; {}.{note}", unseen.words());
@@ -3377,24 +3457,97 @@ impl Runner {
         }
     }
 
+    /// Continue a run that a pause interrupted, once it can be told that it
+    /// was (`runs.resume_owed`): asked by every pump of its task, so by the
+    /// resume itself and then by the watcher for as long as the mark is
+    /// there. The caller holds the task.
+    ///
+    /// - Its project is paused, its task is on hold, the stop the pause sent
+    ///   is not settled, or what the list shows of its session cannot be
+    ///   told (not read, no row, a row that says neither): the mark is KEPT,
+    ///   and asked about again. Nothing is forgotten on a gap (EYES-2
+    ///   33fab4ca).
+    /// - Its session is seen with no process, and its task goes on: bot-hq's
+    ///   own message is queued and the mark cleared, in one change that
+    ///   asks for the mark again. Once.
+    /// - Its session is seen alive, or is what a retirement leaves: the stop
+    ///   never reached it, or it went on by itself since. The mark is
+    ///   cleared and nothing is queued: it was not interrupted.
+    /// - Its task is done, dropped or no longer running: cleared.
+    async fn continue_owed(&self, task: &Task, run: &Run, session: &str) -> Result<Owed> {
+        if run.resume_owed == 0 {
+            return Ok(Owed::None);
+        }
+        if self.paused(&task.project).await?.is_some() {
+            return Ok(Owed::Kept("the project is paused".into()));
+        }
+        let clear = |why: &'static str| async move {
+            sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(self.db.pool()).await?;
+            Ok::<_, anyhow::Error>(Owed::Cleared(why))
+        };
+        if !matches!(task.status.as_str(), "running" | "agreed") {
+            return clear("its task is no longer in progress").await;
+        }
+        let unsettled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'stop' AND state IN ('running', 'unknown') AND json_extract(payload, '$.trigger') = 'pause'")
+            .bind(run.id)
+            .fetch_one(self.db.pool())
+            .await?;
+        if unsettled > 0 {
+            return Ok(Owed::Kept("the stop that the pause sent to it is not settled: whether it was interrupted is not known yet. It is continued once that is settled, or given up".into()));
+        }
+        if task.hold {
+            return Ok(Owed::Kept("the task is on hold: it is continued when the hold is taken off".into()));
+        }
+        let listed = self.listed().await;
+        if listed.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
+            return clear("Claude Code retired its worker at a prompt: it had gone on by itself").await;
+        }
+        let (sight, unclear) = registry::sight_and_why(listed.as_ref(), session);
+        match sight {
+            Sight::Working | Sight::Idle | Sight::Waiting(_) => clear("its session is alive: the pause's stop did not reach it, or it went on by itself").await,
+            Sight::Gone => Ok(Owed::Kept("Claude Code does not list its session now; it is continued once the list shows it stopped".into())),
+            Sight::Unknown => {
+                let (_, why) = Self::cannot_tell(unclear.as_ref());
+                Ok(Owed::Kept(format!("{why}; it is continued once the list shows it stopped")))
+            }
+            Sight::NoProcess => {
+                // Under whoever paused: the pause's own stop says who.
+                let by: Option<String> = sqlx::query_scalar("SELECT requested_by FROM ops WHERE run_id = ? AND kind = 'stop' AND json_extract(payload, '$.trigger') = 'pause' ORDER BY id DESC LIMIT 1")
+                    .bind(run.id)
+                    .fetch_optional(self.db.pool())
+                    .await?;
+                let by = by.filter(|by| matches!(by.as_str(), "user" | "driver")).unwrap_or_else(|| "user".to_string());
+                let mut change = self.db.begin_writing().await?;
+                // Asked again from the writer's place: only one asker finds the mark.
+                let owed: i64 = sqlx::query_scalar("SELECT resume_owed FROM runs WHERE id = ? AND ended_at IS NULL").bind(run.id).fetch_optional(&mut *change).await?.unwrap_or(0);
+                if owed == 0 {
+                    return Ok(Owed::None);
+                }
+                let own = crate::native::followups::Own::ResumeAfterPause { waited: owed == 2 };
+                let tag = FollowUps::enqueue_own_within(&mut change, run.id, &own, &by).await?;
+                sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(&mut *change).await?;
+                change.commit().await?;
+                self.follow_ups.tell_queued(run.id);
+                Ok(Owed::Queued(tag))
+            }
+        }
+    }
+
     /// Take a project's pause off, and continue what it interrupted.
     ///
-    /// One change: the pause off, and for each run that was marked at the
-    /// pause as interrupted (`resume_owed`), whose task is running and not
-    /// on hold, and whose session Claude Code's list (read just before)
-    /// shows with no process: bot-hq's own message queued, and the mark
-    /// cleared. A marked run whose session is alive after all, or whose task
-    /// is held, done or dropped by now, has its mark cleared and gets no
-    /// message. So a second resume finds nothing to continue: once per run.
-    /// With a list that cannot be read nothing is resumed: it is asked again.
-    ///
-    /// After the change the ordinary ways go on: each such session is woken
-    /// with its message, waiting messages of the project's other tasks are
-    /// tried, and its waiting starts are looked at. `all`: only a project
-    /// that "pause all" paused is resumed.
+    /// The pause is taken off, and then each task of the project that the
+    /// pause interrupted (`resume_owed`), or that has a message waiting, is
+    /// tried, each on its own: what a marked run comes to is decided there
+    /// ([`Self::continue_owed`]: bot-hq's own message queued and the mark
+    /// cleared in one change when its session is seen stopped; the mark kept
+    /// while that cannot be told, and asked about again by the watcher; the
+    /// mark cleared with no message for a session that was not interrupted
+    /// after all). So a second resume, and every later look, continues
+    /// nothing a second time. The project's waiting starts are looked at.
+    /// `all`: only a project that "pause all" paused is resumed.
     pub async fn resume(&self, project: &str, by: Actor, all: bool) -> Result<Resumed> {
-        let none = |why: &'static str| Resumed { project: project.to_string(), resumed: false, why: Some(why), continued: Vec::new() };
-        let continued = {
+        let none = |why: &'static str| Resumed { project: project.to_string(), resumed: false, why: Some(why), continued: Vec::new(), kept: Vec::new() };
+        let before: i64 = {
             // After a pause that is still stopping, whole; then the project's turn, as whatever
             // sets a session going holds it.
             let _pausing = self.one_pause_of(project).await;
@@ -3406,52 +3559,53 @@ impl Runner {
             if all && !paused_by.as_deref().is_some_and(|who| who.ends_with(":all")) {
                 return Ok(none("paused_by_itself"));
             }
-            let Some(listed) = self.listed().await else {
-                return Ok(none("registry_unreadable"));
-            };
-            let mut change = self.db.begin_writing().await?;
-            let owed = sqlx::query(
-                "SELECT r.id, r.task_id, r.claude_session_id, r.resume_owed, t.number, t.status, t.hold FROM runs r JOIN tasks t ON t.id = r.task_id
-                  WHERE t.project = ? AND r.ended_at IS NULL AND r.resume_owed <> 0 ORDER BY r.id",
-            )
-            .bind(project)
-            .fetch_all(&mut *change)
-            .await?;
-            let mut continued = Vec::new();
-            for row in owed {
-                let (run, task, session, owed): (i64, i64, Option<String>, i64) = (row.try_get("id")?, row.try_get("task_id")?, row.try_get("claude_session_id")?, row.try_get("resume_owed")?);
-                let goes_on = row.try_get::<String, _>("status")? == "running" && row.try_get::<i64, _>("hold")? == 0;
-                let asleep = session.as_deref().is_some_and(|session| registry::sight(Some(&listed), session) == Sight::NoProcess);
-                if goes_on && asleep {
-                    let own = crate::native::followups::Own::ResumeAfterPause { waited: owed == 2 };
-                    let tag = FollowUps::enqueue_own_within(&mut change, run, &own, by.word()).await?;
-                    continued.push(Continued { task, number: row.try_get("number")?, run, tag });
-                }
-                sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run).execute(&mut *change).await?;
-            }
-            sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL WHERE project = ?").bind(project).execute(&mut *change).await?;
-            change.commit().await?;
-            continued
+            let before = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM follow_ups").fetch_one(self.db.pool()).await?;
+            sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL WHERE project = ?").bind(project).execute(self.db.pool()).await?;
+            before
         };
-        for one in &continued {
-            self.follow_ups.tell_queued(one.run);
-        }
-        // What waited through the pause is tried now, each task on its own: its messages, and the project's waiting starts.
+        // `by` is who took the pause off; what is continued is on record under who paused.
+        let _ = by;
+        // What waited through the pause is tried now, each task on its own: what the pause
+        // interrupted, its waiting messages, and the project's waiting starts.
         if let Err(failed) = deferred::nudge(&self.db, project).await {
             tracing::warn!("the starts that wait in a resumed project could not be looked at sooner: {failed:#}");
         }
-        let waiting: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT r.task_id FROM runs r JOIN tasks t ON t.id = r.task_id JOIN follow_ups f ON f.run_id = r.id WHERE t.project = ? AND r.ended_at IS NULL AND f.state = 'queued' ORDER BY r.task_id",
+        let to_try: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT r.task_id FROM runs r JOIN tasks t ON t.id = r.task_id
+              WHERE t.project = ? AND r.ended_at IS NULL
+                AND (r.resume_owed <> 0 OR EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued'))
+              ORDER BY r.task_id",
         )
         .bind(project)
         .fetch_all(self.db.pool())
         .await?;
-        for task in waiting {
+        for task in to_try {
             if let Err(failed) = self.pump(task).await {
-                tracing::warn!(task, "a waiting message could not be tried after the project was resumed: {failed:#}");
+                tracing::warn!(task, "what waited for a task could not be tried after its project was resumed: {failed:#}");
             }
         }
-        Ok(Resumed { project: project.to_string(), resumed: true, why: None, continued })
+        let continued = sqlx::query_as::<_, (i64, i64, i64, String)>(
+            "SELECT r.task_id, t.number, r.id, f.tag FROM follow_ups f JOIN runs r ON r.id = f.run_id JOIN tasks t ON t.id = r.task_id
+              WHERE t.project = ? AND f.id > ? AND f.by_bot_hq = 'resume_after_pause' ORDER BY f.id",
+        )
+        .bind(project)
+        .bind(before)
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .map(|(task, number, run, tag)| Continued { task, number, run, tag })
+        .collect();
+        // What the pause interrupted and could not be continued yet: the watcher asks again.
+        let kept = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
+            "SELECT r.task_id, t.number, r.id, r.waits_because FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL AND r.resume_owed <> 0 ORDER BY r.id",
+        )
+        .bind(project)
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .map(|(task, number, run, why)| KeptOwed { task, number, run, why: why.unwrap_or_else(|| "it is asked about again shortly".into()) })
+        .collect();
+        Ok(Resumed { project: project.to_string(), resumed: true, why: None, continued, kept })
     }
 
     /// What a stop finds of the run's session in the list as it is read.
@@ -6908,16 +7062,15 @@ mod tests {
         assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups WHERE by_bot_hq = 'resume_after_pause'").await, 2);
     }
 
-    /// What a pause does not confirm, and what a resume does with a mark
-    /// that no longer fits: a session with something unsettled, one the
-    /// list does not tell, a stop that could not be run (nothing was
-    /// interrupted: no mark), a stop whose outcome is not known (the mark
-    /// stays); and at resume a marked session that is alive after all, or
-    /// whose task is on hold, done or dropped by then, gets no message.
-    /// An app that went away between a pause's mark and its stop loses
-    /// nothing: the mark is on the run, and resume reads it.
+    /// What a pause does not confirm (EYES-2 2c8abfb2): a session with
+    /// something unsettled; one the list does not tell, or does not list;
+    /// one that was set going a moment ago and may not show yet; one whose
+    /// terminal's client would not end. What a retirement leaves is settled
+    /// with Claude Code's own stop before it is called stopped. A stop that
+    /// could not be run interrupted nothing, and leaves no mark; one whose
+    /// outcome is not known keeps it.
     #[tokio::test]
-    async fn a_pause_says_what_it_could_not_confirm_and_a_resume_continues_only_what_was_stopped() {
+    async fn a_pause_confirms_only_what_it_has_evidence_for() {
         // Something unsettled for the session: nothing is told to it, and it is not confirmed.
         let w = started().await;
         w.long_ago().await;
@@ -6926,16 +7079,79 @@ mod tests {
         assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len()), ("not_confirmed", false, 0), "{paused:?}");
         assert!(paused.sessions[0].text.starts_with("a wake of this session was begun and is not settled"), "{}", paused.sessions[0].text);
 
-        // The list does not tell: nothing is told to it. A list that cannot be read: the same, and no resume.
+        // The list does not tell, or has no row for it: nothing is told to it, and nothing is confirmed.
         let w = started().await;
         w.long_ago().await;
         w.show_unsaid(SESSIONS[0]);
         let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
         assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len(), owed(&w).await), ("not_known", false, 0, vec![0]), "{paused:?}");
-        // A retired session has no process, and is left as it is.
+        w.show(SESSIONS[0], Shown::Absent);
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len()), ("not_confirmed", false, 0), "{paused:?}");
+        assert!(paused.sessions[0].text.contains("does not say whether a worker of it runs"), "{}", paused.sessions[0].text);
+
+        // Shown stopped, but started or woken a moment ago: its process may not show yet.
+        let w = World::settling(Duration::from_secs(3600)).await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.fake.calls.lock().unwrap().clear();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len()), ("not_confirmed", false, 0), "{paused:?}");
+        assert!(paused.sessions[0].text.contains("may not show its process yet"), "{}", paused.sessions[0].text);
+        // Long enough ago, the same row is evidence.
+        w.long_ago().await;
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet()), ("no_process", true), "{paused:?}");
+
+        // What a retirement leaves: settled with Claude Code's own stop, and then seen stopped.
+        let w = started().await;
+        w.long_ago().await;
         w.show_retired(SESSIONS[0]);
         let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
-        assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len()), ("no_process", true, 0), "{paused:?}");
+        assert_eq!((paused.sessions[0].outcome, paused.quiet(), owed(&w).await), ("no_process", true, vec![0]), "{paused:?}");
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))]);
+        assert_eq!(registry::sight(registry::read(&w.fake.agents().await).as_ref(), SESSIONS[0]), Sight::NoProcess);
+        // One that could not be settled is not confirmed.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet()), ("not_confirmed", false), "{paused:?}");
+
+        // Its terminal is closed first, whatever the list shows of it; a client that does not end
+        // can still wake it, so nothing is confirmed, stopped or not.
+        for stopped_row in [false, true] {
+            let w = started().await;
+            w.long_ago().await;
+            let views = w.views(Seen::StillRuns);
+            assert!(w.open(w.task).await.0.is_ok());
+            if stopped_row {
+                w.show(SESSIONS[0], Shown::NoProcess);
+                w.long_ago().await;
+            }
+            let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+            assert_eq!((paused.sessions[0].outcome, paused.quiet()), ("not_confirmed", false), "{stopped_row}: {paused:?}");
+            assert!(paused.sessions[0].text.contains("its terminal's client has not ended, and can still wake it"), "{}", paused.sessions[0].text);
+            assert_eq!(views.asked(), ["see out 1 1"], "{stopped_row}");
+        }
+        // A client that ends: its view's end is written, and what the list shows then is confirmed.
+        let w = started().await;
+        w.long_ago().await;
+        let views = w.views(Seen::Ended { left_by_itself: true });
+        assert!(w.open(w.task).await.0.is_ok());
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.attached().await), ("stopped", true, 0), "{paused:?}");
+        assert_eq!(views.asked(), ["see out 1 1", "give up 1 1"]);
+        // One that had to be ended by force leaves its opening not settled, as it does for a Stop:
+        // nothing is told to the session, and nothing is confirmed, until that is given up.
+        let w = started().await;
+        w.long_ago().await;
+        w.views(Seen::Ended { left_by_itself: false });
+        assert!(w.open(w.task).await.0.is_ok());
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.quiet(), w.fake.commands().len()), ("not_confirmed", false, 0), "{paused:?}");
+        assert!(paused.sessions[0].text.starts_with("an opening in a terminal of this session was begun and is not settled"), "{}", paused.sessions[0].text);
 
         // A stop that could not be run interrupted nothing: no mark. One whose outcome is not known keeps it.
         for (stop, outcome, mark) in [(Stop::NeverRuns, "not_stopped", 0), (Stop::TimesOutAndTheSessionGoesOn, "not_confirmed", 1), (Stop::ChangesNothing, "not_confirmed", 1)] {
@@ -6945,44 +7161,14 @@ mod tests {
             let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
             assert_eq!((paused.sessions[0].outcome, paused.quiet(), owed(&w).await), (outcome, false, vec![mark]), "{paused:?}");
         }
-
-        // The app went away after the mark and the stop, before the stop's outcome was written
-        // (EYES-2): the next app reads the mark, and resume continues the session.
+        // The mark and the stop's journal are one change, written at the last look before the
+        // stop: a session seen idle at that look has none (EYES-2 edac263c).
         let w = started().await;
         w.long_ago().await;
-        sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'user'").execute(w.db.pool()).await.unwrap();
+        w.show(SESSIONS[0], Shown::Idle);
         sqlx::query("UPDATE runs SET resume_owed = 1").execute(w.db.pool()).await.unwrap();
-        w.show(SESSIONS[0], Shown::NoProcess);
-        let reborn = w.restarted(Duration::ZERO);
-        let resumed = reborn.resume("pilot", Actor::User, false).await.unwrap();
-        assert_eq!(resumed.continued.len(), 1);
-        assert!(w.fake.commands().iter().any(|command| command.starts_with(&format!("resume {} ", SESSIONS[0]))), "{:?}", w.fake.commands());
-
-        // A marked session that is alive after all (its stop never landed): the mark goes, no message.
-        // And one whose task is held, done or dropped by the resume.
-        for change in ["", "UPDATE tasks SET hold = 1", "UPDATE tasks SET status = 'done'", "UPDATE tasks SET status = 'dropped'"] {
-            let w = started().await;
-            w.long_ago().await;
-            sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'user'").execute(w.db.pool()).await.unwrap();
-            sqlx::query("UPDATE runs SET resume_owed = 1").execute(w.db.pool()).await.unwrap();
-            if change.is_empty() {
-                w.show(SESSIONS[0], Shown::Working);
-            } else {
-                w.show(SESSIONS[0], Shown::NoProcess);
-                sqlx::query(change).execute(w.db.pool()).await.unwrap();
-            }
-            let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
-            assert_eq!((resumed.resumed, resumed.continued.len(), owed(&w).await, w.fake.commands().len()), (true, 0, vec![0], 0), "{change:?}");
-            assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups").await, 0, "{change:?}");
-        }
-        // With a list that cannot be read nothing is resumed, and nothing is lost: asked again, it is.
-        let w = started().await;
-        w.long_ago().await;
-        sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'user'").execute(w.db.pool()).await.unwrap();
-        sqlx::query("UPDATE runs SET resume_owed = 2").execute(w.db.pool()).await.unwrap();
-        w.shows(Evidence::Unread);
-        let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
-        assert_eq!((resumed.resumed, resumed.why, owed(&w).await, pause_of(&w).await.0.is_some()), (false, Some("registry_unreadable"), vec![2], true));
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.sessions[0].resumes, owed(&w).await), ("stopped", false, vec![0]), "{paused:?}");
 
         // "Resume all" resumes what "pause all" paused, and leaves a project paused by itself as it is.
         let w = started().await;
@@ -6996,6 +7182,96 @@ mod tests {
         assert!(w.runner.resume("pilot", Actor::User, true).await.unwrap().resumed);
         // A project that is not known is an error, not a pause.
         assert!(w.runner.pause("nowhere", Actor::User, false).await.is_err());
+    }
+
+    /// EYES-2 33fab4ca. A resume forgets nothing it cannot tell: a marked
+    /// session whose state the list does not say, or whose stop is not
+    /// settled, keeps its mark, says why, and is continued by a later look,
+    /// exactly once. One that is alive after all was not interrupted: its
+    /// mark goes, with no message. A held task keeps its mark until the hold
+    /// is taken off; a task that is finished with loses it.
+    #[tokio::test]
+    async fn a_resume_keeps_what_it_cannot_tell_and_continues_it_once_it_can() {
+        async fn marked(mark: i64) -> World {
+            let w = started().await;
+            w.long_ago().await;
+            sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'driver'").execute(w.db.pool()).await.unwrap();
+            sqlx::query("UPDATE runs SET resume_owed = ?").bind(mark).execute(w.db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'stop', 'driver', '{\"trigger\":\"pause\",\"was\":\"working\"}', 'succeeded', 'then')").execute(w.db.pool()).await.unwrap();
+            w.fake.calls.lock().unwrap().clear();
+            w
+        }
+        let wakes = |w: &World| w.fake.commands().iter().filter(|command| command.starts_with("resume ")).count();
+        let own = |w: &World| {
+            let db = w.db.clone();
+            async move { sqlx::query_as::<_, (String, String)>("SELECT from_actor, state FROM follow_ups WHERE by_bot_hq = 'resume_after_pause' ORDER BY id").fetch_all(db.pool()).await.unwrap() }
+        };
+
+        // Not told by the list at the resume (a gap while the network changes): kept, with why.
+        for gap in [Evidence::Unread, Evidence::Unclear, Evidence::Gone] {
+            let w = marked(1).await;
+            w.shows(gap);
+            let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+            assert!(resumed.resumed && resumed.continued.is_empty(), "{gap:?}: {resumed:?}");
+            assert_eq!((resumed.kept.iter().map(|one| one.number).collect::<Vec<_>>(), owed(&w).await, wakes(&w), pause_of(&w).await.0), (vec![1], vec![1], 0, None), "{gap:?}");
+            assert!(resumed.kept[0].why.starts_with("resume_owed: a pause interrupted this session, and it is not continued yet: "), "{}", resumed.kept[0].why);
+            // Asked about again, as the watcher asks: still kept; then the list shows it stopped, and it is continued, once.
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "resume_owed"), "{gap:?}");
+            w.fake.unreadable.store(false, Ordering::SeqCst);
+            w.show(SESSIONS[0], Shown::NoProcess);
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"), "{gap:?}");
+            assert_eq!((owed(&w).await, wakes(&w)), (vec![0], 1), "{gap:?}");
+            assert_eq!(own(&w).await, [("driver".to_string(), "claimed".to_string())], "{gap:?}: on record under who paused");
+            assert_eq!(word(&w.runner.pump(w.task).await.unwrap()).1, "nothing_waiting", "{gap:?}");
+            assert_eq!((own(&w).await.len(), wakes(&w)), (1, 1), "{gap:?}");
+        }
+
+        // The app went away while the pause's stop was under way: the stop is not settled when the
+        // next app resumes. Kept; and once the stop is settled (it had stopped the session), continued once.
+        let w = marked(2).await;
+        sqlx::query("UPDATE ops SET state = 'running' WHERE kind = 'stop'").execute(w.db.pool()).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let reborn = w.restarted(Duration::ZERO);
+        reborn.reconcile().await.unwrap();
+        let resumed = reborn.resume("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((resumed.continued.len(), resumed.kept.len(), owed(&w).await, wakes(&w)), (0, 1, vec![2], 0), "{resumed:?}");
+        assert!(resumed.kept[0].why.contains("the stop that the pause sent to it is not settled"), "{}", resumed.kept[0].why);
+        sqlx::query("UPDATE ops SET state = 'succeeded' WHERE kind = 'stop'").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&reborn.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert!(w.fake.commands().iter().any(|command| command.contains("while you were waiting for an answer")), "{:?}", w.fake.commands());
+        reborn.pump(w.task).await.unwrap();
+        assert_eq!((owed(&w).await, wakes(&w), own(&w).await.len()), (vec![0], 1, 1));
+
+        // Alive after all (the stop never reached it), or retired at a prompt since (it had gone on
+        // by itself): not interrupted. The mark goes, and nothing is queued.
+        for alive in [Evidence::Alive(Shown::Working), Evidence::Alive(Shown::Idle), Evidence::Retired] {
+            let w = marked(1).await;
+            w.shows(alive);
+            let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+            assert_eq!((resumed.resumed, resumed.continued.len(), resumed.kept.len(), owed(&w).await, w.fake.commands().len(), own(&w).await.len()), (true, 0, 0, vec![0], 0, 0), "{alive:?}");
+        }
+        // On hold: kept until the hold is taken off, then continued. Finished with: the mark goes.
+        let w = marked(1).await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query("UPDATE tasks SET hold = 1").execute(w.db.pool()).await.unwrap();
+        let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((resumed.kept.len(), owed(&w).await, wakes(&w)), (1, vec![1], 0), "{resumed:?}");
+        sqlx::query("UPDATE tasks SET hold = 0").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!((owed(&w).await, wakes(&w)), (vec![0], 1));
+        for finished in ["done", "dropped"] {
+            let w = marked(1).await;
+            w.show(SESSIONS[0], Shown::NoProcess);
+            sqlx::query("UPDATE tasks SET status = ?").bind(finished).execute(w.db.pool()).await.unwrap();
+            let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+            assert_eq!((resumed.continued.len(), resumed.kept.len(), owed(&w).await, w.fake.commands().len()), (0, 0, vec![0], 0), "{finished}");
+        }
+        // While the project is paused a mark is only kept, whoever asks.
+        let w = marked(1).await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!((word(&report), owed(&w).await, wakes(&w)), ((State::Nothing, "resume_owed"), vec![1], 0), "{report:?}");
+        assert!(report.text.ends_with("the project is paused"), "{}", report.text);
     }
 
     /// A start that may wait, asked while its project is paused, waits as a

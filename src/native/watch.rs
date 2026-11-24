@@ -901,7 +901,7 @@ impl Watcher {
         // statement, so that a message queued meanwhile keeps its word.
         let cleared: Vec<i64> = sqlx::query_scalar(
             "UPDATE runs SET waits_because = NULL
-              WHERE ended_at IS NULL AND waits_because IS NOT NULL
+              WHERE ended_at IS NULL AND waits_because IS NOT NULL AND resume_owed = 0
                 AND NOT EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = runs.id AND f.state = 'queued')
           RETURNING id",
         )
@@ -915,7 +915,7 @@ impl Watcher {
                     (SELECT COUNT(*) FROM ops o WHERE o.run_id = r.id AND o.state IN ('running', 'unknown')) AS unsettled
                FROM runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.ended_at IS NULL AND r.claude_session_id IS NOT NULL
-                AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')
+                AND (r.resume_owed <> 0 OR EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued'))
               ORDER BY r.id",
         )
         .fetch_all(self.db.pool())
@@ -4161,5 +4161,39 @@ mod tests {
         w.tick().await;
         w.tick().await;
         assert_eq!((own(&w).await, w.of_run(1, "failed_turn_error").await.as_deref()), (vec![], Some("authentication_failed")));
+    }
+
+    /// EYES-2 33fab4ca: what a pause interrupted and a resume could not
+    /// continue (the list did not tell of the session then) is asked about
+    /// by the watcher at its looks, with no message waiting for the run. It
+    /// says why it waits; once the list shows the session stopped it is
+    /// continued with bot-hq's own message, once.
+    #[tokio::test]
+    async fn what_a_pause_interrupted_is_continued_by_a_look_once_its_session_is_seen_stopped() {
+        let w = World::new().await;
+        w.run("UPDATE runs SET resume_owed = 1 WHERE id = 1").await;
+        w.run("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'stop', 'user', '{\"trigger\":\"pause\",\"was\":\"working\"}', 'succeeded', 'then')").await;
+        w.list.shows(vec![unsaid(SESSIONS[0])]);
+        for _ in 0..3 {
+            w.tick().await;
+        }
+        assert!(w.list.woken().is_empty());
+        let because = w.of_run(1, "waits_because").await.unwrap();
+        assert!(because.starts_with("resume_owed: a pause interrupted this session, and it is not continued yet: "), "{because}");
+        assert_eq!(w.of_run(1, "CAST(resume_owed AS TEXT)").await.as_deref(), Some("1"));
+        // The list shows it stopped: continued, by bot-hq's own word.
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        let changes = w.tick().await;
+        assert!(changes.contains(&of(1, What::Wake("woke"))), "{changes:?}");
+        let woken = w.list.woken();
+        assert_eq!(woken.len(), 1);
+        assert!(woken[0].1.contains("from bot-hq itself, not the user] The user paused this project while you were working, and has resumed it."), "{}", woken[0].1);
+        assert_eq!(w.of_run(1, "CAST(resume_owed AS TEXT)").await.as_deref(), Some("0"));
+        for _ in 0..3 {
+            w.tick().await;
+        }
+        assert_eq!(w.list.woken().len(), 1);
+        let own: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE by_bot_hq = 'resume_after_pause'").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(own, 1);
     }
 }
