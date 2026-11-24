@@ -65,7 +65,7 @@ use sqlx::Row;
 use tokio::time::Instant;
 
 use crate::native::db::{now, NativeDb};
-use crate::native::hook::{FollowUp, LastMessage, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
+use crate::native::hook::{is_prompt_id, FollowUp, LastMessage, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
 use crate::native::rest::{Rests, Token};
 
 #[cfg(unix)]
@@ -684,7 +684,19 @@ impl FollowUps {
                 // takes loses nothing; and whatever keeps a message back (a hold, an open view)
                 // keeps no count back. A look that hands a message over is not counted: that
                 // session goes on. What the question is answered with later does not change this.
-                let count = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ? RETURNING turn_ends").bind(now()).bind(asked.run).fetch_one(self.db.pool()).await?;
+                // Counted with its receipt, in one change: the prompt the hook named, by which the
+                // turn's own row in the session's record is later known to have been heard, and
+                // is not counted a second time from the record. Checked here too: what comes
+                // over the socket is whatever was written to it. A hook that named no prompt
+                // leaves no receipt, and its row is then counted from the record as well: an
+                // earlier build's hook, for the turns that end before its session is next woken.
+                let mut counting = self.db.begin_writing().await?;
+                let at = now();
+                let count = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ? RETURNING turn_ends").bind(&at).bind(asked.run).fetch_one(&mut *counting).await?;
+                if let Some(prompt) = asked.prompt.as_deref().filter(|prompt| is_prompt_id(prompt)) {
+                    sqlx::query("INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) VALUES (?, ?, ?)").bind(asked.run).bind(prompt).bind(&at).execute(&mut *counting).await?;
+                }
+                counting.commit().await?;
                 self.looked().await;
                 AtTurnEnd::Nothing { open: self.open_at_turn_end(asked.run).await?, count }
             }
@@ -1110,6 +1122,45 @@ mod tests {
             assert_eq!(f.at_turn_end(&not_the_runs).await.unwrap(), AtTurnEnd::NotTheRuns);
         }
         assert_eq!(counted().await.0, 3);
+    }
+
+    /// A turn end that is counted leaves a receipt: its run, the prompt the
+    /// hook named, and the time it was counted, written with the count in one
+    /// change. One per counted hook: two under one prompt leave two. A turn
+    /// end that is answered with a message is not counted and leaves none
+    /// (that turn goes on); and nothing that could not be an id is kept,
+    /// whatever came over the socket (EYES-2, 2026-11-24).
+    #[tokio::test]
+    async fn a_counted_turn_end_leaves_a_receipt_of_the_prompt_its_hook_named() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let receipts = || async { sqlx::query_as::<_, (i64, String, String)>("SELECT run_id, prompt_id, heard_at FROM turn_end_receipts ORDER BY id").fetch_all(db.pool()).await.unwrap() };
+        let asked = |prompt: Option<&str>| TurnEnd { prompt: prompt.map(str::to_string), ..question(run, SESSION) };
+        const A: &str = "ad91f5c1-9b4f-42c4-893a-f26fcef90ab2";
+        const B: &str = "1f2a11f3-577c-4c11-ae02-ff6921968287";
+
+        assert!(matches!(f.at_turn_end(&asked(Some(A))).await.unwrap(), AtTurnEnd::Nothing { count: 1, .. }));
+        let kept = receipts().await;
+        assert_eq!(kept.iter().map(|(run, prompt, _)| (*run, prompt.as_str())).collect::<Vec<_>>(), [(run, A)]);
+        let at: Option<String> = sqlx::query_scalar("SELECT turn_end_at FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(Some(&kept[0].2), at.as_ref(), "the receipt and the count were not written at one time");
+        // A second end under the same prompt, and one under another: one receipt each.
+        f.at_turn_end(&asked(Some(A))).await.unwrap();
+        f.at_turn_end(&asked(Some(B))).await.unwrap();
+        assert_eq!(receipts().await.iter().map(|(_, prompt, _)| prompt.as_str()).collect::<Vec<_>>(), [A, A, B]);
+        // Answered with a message: not counted, no receipt.
+        f.enqueue(run, "Go on.", Sender::User).await.unwrap();
+        assert!(matches!(f.at_turn_end(&asked(Some(B))).await.unwrap(), AtTurnEnd::Claimed(_)));
+        assert_eq!(receipts().await.len(), 3);
+        // No prompt named, or what is no id: counted, and no receipt.
+        for no_id in [None, Some(""), Some("short"), Some("has a space in it, and is long enough"), Some("'; DROP TABLE runs; --")] {
+            f.at_turn_end(&asked(no_id)).await.unwrap();
+        }
+        assert_eq!(receipts().await.len(), 3);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap(), 8);
+        // Not the run's own session: nothing counted, nothing kept.
+        assert_eq!(f.at_turn_end(&TurnEnd { prompt: Some(A.into()), ..question(run, "another-session") }).await.unwrap(), AtTurnEnd::NotTheRuns);
+        assert_eq!(receipts().await.len(), 3);
     }
 
     /// What a turn's end is given, and what an acceptance settles, also turn
