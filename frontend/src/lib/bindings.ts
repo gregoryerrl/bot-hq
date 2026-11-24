@@ -786,7 +786,8 @@ async nativeProjectResume(project: string) : Promise<Result<ProjectResumeView, A
 }
 },
 /**
- * Pause every enabled project that is not paused already.
+ * Pause every enabled project. One that is paused already keeps its own
+ * pause and is looked at again: the answer is of every enabled project.
  */
 async nativePauseAll() : Promise<Result<ProjectPauseView[], AppError>> {
     try {

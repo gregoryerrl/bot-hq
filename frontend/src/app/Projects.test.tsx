@@ -297,6 +297,8 @@ describe("Projects — `native:changed`", () => {
     });
     renderProjects();
     expect((await screen.findByRole("button", { name: "Resume all" })).hasAttribute("disabled")).toBe(true);
+    // Pause all is offered whatever is paused already: it looks at every project again.
+    expect(screen.getByRole("button", { name: "Pause all" }).hasAttribute("disabled")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Pause all" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/ends commands the sessions have running/)).toBeTruthy();
@@ -308,5 +310,30 @@ describe("Projects — `native:changed`", () => {
     fireEvent.click(screen.getByRole("button", { name: "Resume all" }));
     expect(await screen.findByText("The projects that were paused together are resumed")).toBeTruthy();
     expect(screen.getByText("Continued with a message of bot-hq's own: task 1.")).toBeTruthy();
+  });
+
+  // EYES-2 e09c8d73: with every project paused already, Pause all is still offered, and its
+  // answer is what each project shows NOW: one unconfirmed session keeps "every session seen
+  // stopped" from being said.
+  it("offers Pause all over projects that are paused already, and never says stopped over one that is not", async () => {
+    const alreadyPaused = { ...pilot, paused_at: "2026-11-24T13:40:00.000Z", paused_by: "user", alive: 1 };
+    answers({
+      native_health: ready,
+      native_projects: [alreadyPaused],
+      list_projects: [registered("pilot", "/Users/u/Projects/pilot")],
+      native_pause_all: [
+        { project: "pilot", paused_at: alreadyPaused.paused_at, paused_by: "user", newly: false, quiet: false, sessions: [{ task: 1, number: 1, outcome: "not_confirmed", resumes: true, text: "a wake of this session was begun and is not settled, so whether it runs is not confirmed; pause again once that is settled, or given up" }] },
+        { project: "other", paused_at: "2026-11-24T14:00:00.000Z", paused_by: "user:all", newly: true, quiet: true, sessions: [] },
+      ],
+    });
+    renderProjects();
+    const pauseAll = await screen.findByRole("button", { name: "Pause all" });
+    expect(pauseAll.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(pauseAll);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Pause all" }));
+    expect(await screen.findByText("The projects are paused, but not every session is confirmed stopped")).toBeTruthy();
+    expect(screen.queryByText(/Every project is paused, and every session of their tasks was seen stopped/)).toBeNull();
+    expect(screen.getByText(/Task 1: a wake of this session was begun and is not settled/)).toBeTruthy();
+    expect(screen.getByText("other is paused: every session of its tasks was seen stopped")).toBeTruthy();
   });
 });

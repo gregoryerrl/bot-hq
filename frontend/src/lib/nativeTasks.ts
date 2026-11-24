@@ -1166,7 +1166,7 @@ export const PAUSE_WORDS =
 
 /** The same, for every enabled project. */
 export const PAUSE_ALL_WORDS =
-  "Every enabled project that is not paused already is paused: " +
+  "Every enabled project is paused (one that is paused already keeps its own pause, and is looked at again): " +
   PAUSE_WORDS.replace("this project's tasks", "their tasks").replace("resume the project nothing in it", "resume them nothing in them").replace("about this project's native tasks only", "about those projects' native tasks only");
 
 /** Who paused a project, in words. */

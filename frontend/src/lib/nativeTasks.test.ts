@@ -1147,7 +1147,7 @@ describe("where the planner stands", () => {
     expect(untold.text).toMatch(/by you, with every project: .* of 1 session Claude Code's list does not tell: it is not confirmed quiet\. 1 interrupted session is continued when it is resumed\.$/);
     expect(PAUSE_WORDS).toMatch(/ends commands the sessions have running/);
     expect(PAUSE_WORDS).toMatch(/not the Driver's own conversation or voice link, and not classic sessions\.$/);
-    expect(PAUSE_ALL_WORDS).toMatch(/^Every enabled project that is not paused already is paused: Every session of their tasks/);
+    expect(PAUSE_ALL_WORDS).toMatch(/^Every enabled project is paused \(one that is paused already keeps its own pause, and is looked at again\): Every session of their tasks/);
 
     const session = (number: number, outcome: string, resumes: boolean, text: string) => ({ task: number, number, outcome, resumes, text });
     const view = { project: "pilot", paused_at: "t", paused_by: "user", newly: true, quiet: true, sessions: [session(1, "stopped", true, "stopped (it was working); it is continued when the project is resumed."), session(2, "no_process", false, "it has no process")] };

@@ -3309,8 +3309,11 @@ folder; its runs are in the Context Library's notes, not here.
     task is on hold; once the session is seen stopped, bot-hq's own message
     is queued and the mark cleared in one change (once); a session seen
     alive was not interrupted, and a message somebody sent it meanwhile is
-    what continues it: the mark is cleared with nothing queued. "Resume all"
-    resumes what "Pause all" paused and leaves a project paused by itself.
+    what continues it: the mark is cleared with nothing queued. "Pause all"
+    pauses every enabled project and answers for each as it sees it now, one
+    that was paused already included (it keeps its own pause, and is
+    stopped again where something is still alive); "Resume all" resumes
+    what "Pause all" paused and leaves a project paused by itself.
     A pause ends commands the sessions have running, an idle session's too;
     a resume does not bring them back and wakes no session that was idle.
     Not part of it: the Driver's own conversation and voice link, classic

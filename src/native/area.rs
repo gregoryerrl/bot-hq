@@ -640,16 +640,18 @@ impl Native {
         })
     }
 
-    /// Pause every enabled project that is not paused already, one after
-    /// another, remembered as paused together. A project that was paused
-    /// by itself before is left as it is, and is not in the answer. The
-    /// user's alone.
+    /// Pause every enabled project, one after another: one that is not
+    /// paused is paused and remembered as paused together; one that is
+    /// paused already keeps its own pause (and so stays paused at "resume
+    /// all"), and is paused AGAIN all the same, which stops what is still
+    /// alive in it and says what it sees now. So the answer is of every
+    /// enabled project, as this call saw it: "every session seen stopped"
+    /// is never said over a project that was not looked at (EYES-2
+    /// e09c8d73). The user's alone.
     pub async fn pause_all(&self) -> anyhow::Result<Vec<ProjectPauseView>> {
         let mut all = Vec::new();
         for project in self.projects().await? {
-            if project.paused_at.is_none() {
-                all.push(self.pause_one(&project.project, Actor::User, true).await?);
-            }
+            all.push(self.pause_one(&project.project, Actor::User, true).await?);
         }
         Ok(all)
     }
@@ -1586,6 +1588,39 @@ mod tests {
         eventually_async("the Driver is on record as told of the second", || async { counts().await == (2, 2, None) }).await;
         codex.notify("turn/completed", over("t3")).await;
         assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// EYES-2 e09c8d73. "Pause all" answers for every enabled project, as it
+    /// sees each now: a project that was paused by itself, with a session
+    /// that could not be stopped then, is looked at again and is in the
+    /// answer as not quiet, so that nothing says every session is stopped
+    /// over a project nobody looked at. It keeps its own pause: "resume all"
+    /// resumes what was paused together, and leaves it paused.
+    #[tokio::test]
+    async fn pause_all_looks_again_at_a_project_that_is_paused_already_and_leaves_its_own_pause() {
+        let w = World::new();
+        let area = w.up().await;
+        w.a_running_task(&area).await;
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('other', '/x/user/other', '/x/native/other', 'git@example.invalid:other.git', 'then')").execute(area.db.pool()).await.unwrap();
+        let pauses = || async { sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT project, paused_at IS NOT NULL, paused_by FROM projects_native ORDER BY project").fetch_all(area.db.pool()).await.unwrap() };
+        // pilot is paused by itself; this world's `claude` cannot stop a session, so its one session stays alive.
+        let own = area.pause_project("pilot", Actor::User).await.unwrap();
+        assert!(own.newly && !own.quiet && own.sessions.len() == 1, "{own:?}");
+        assert_eq!(pauses().await, [("other".to_string(), false, None), ("pilot".to_string(), true, Some("user".to_string()))]);
+
+        let all = area.pause_all().await.unwrap();
+        let said: Vec<(&str, bool, bool, usize)> = all.iter().map(|one| (one.project.as_str(), one.newly, one.quiet, one.sessions.len())).collect();
+        assert_eq!(said, [("other", true, true, 0), ("pilot", false, false, 1)], "{all:?}");
+        assert!(!all.iter().all(|one| one.quiet), "every session was said to be stopped over a project that was not looked at");
+        assert_eq!(all[1].sessions[0].outcome, "not_stopped", "{all:?}");
+        // pilot keeps its own pause; other is paused together.
+        assert_eq!(pauses().await, [("other".to_string(), true, Some("user:all".to_string())), ("pilot".to_string(), true, Some("user".to_string()))]);
+
+        let resumed = area.resume_all().await.unwrap();
+        assert_eq!(resumed.iter().map(|one| (one.project.as_str(), one.resumed)).collect::<Vec<_>>(), [("other", true)]);
+        assert_eq!(pauses().await, [("other".to_string(), false, None), ("pilot".to_string(), true, Some("user".to_string()))]);
+        assert!(area.resume_project("pilot", Actor::User).await.unwrap().resumed);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

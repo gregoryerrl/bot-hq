@@ -591,7 +591,8 @@ pub async fn native_project_resume(native: tauri::State<'_, Arc<NativeHandle>>, 
     Ok(area.resume_project(&project, Actor::User).await?)
 }
 
-/// Pause every enabled project that is not paused already.
+/// Pause every enabled project. One that is paused already keeps its own
+/// pause and is looked at again: the answer is of every enabled project.
 #[tauri::command]
 #[specta::specta]
 pub async fn native_pause_all(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<Vec<ProjectPauseView>, AppError> {

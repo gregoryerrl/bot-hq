@@ -35,7 +35,6 @@ export function Projects() {
   // answer is kept; the headline says "every session seen stopped" only when each of them did.
   const [askingAll, setAskingAll] = useState(false);
   const pausedWithAll = (enabled.data ?? []).filter((p) => p.paused_by?.endsWith(":all")).length;
-  const notPaused = (enabled.data ?? []).filter((p) => p.paused_at === null).length;
   const pauseAll = () => {
     setAskingAll(false);
     return action.run(
@@ -52,7 +51,7 @@ export function Projects() {
         const quiet = all.every((one) => one.quiet);
         return {
           tone: quiet ? "success" : "warning",
-          headline: all.length === 0 ? "No project was left to pause" : quiet ? "Every project is paused, and every session of their tasks was seen stopped" : "The projects are paused, but not every session is confirmed stopped",
+          headline: all.length === 0 ? "No project is enabled" : quiet ? "Every project is paused, and every session of their tasks was seen stopped" : "The projects are paused, but not every session is confirmed stopped",
           code: null,
           lines: each.flatMap((one) => [one.headline, ...one.lines.slice(0, -1)]).concat(
             all.length === 0 ? [] : ["That is of these projects' native tasks only: not the Drivers' own conversations or voice links, and not classic sessions."],
@@ -145,7 +144,7 @@ export function Projects() {
             Pause every project's tasks (before a change of network, for one)
           </span>
           <div className="flex gap-2">
-            <Button size="sm" disabled={action.busy !== null || notPaused === 0} onClick={() => setAskingAll(true)}>
+            <Button size="sm" disabled={action.busy !== null} onClick={() => setAskingAll(true)}>
               {action.busy === "Pausing every project" ? "Pausing…" : "Pause all"}
             </Button>
             <Button size="sm" variant="primary" disabled={action.busy !== null || pausedWithAll === 0} onClick={() => void resumeAll()}>
