@@ -3200,6 +3200,27 @@ folder; its runs are in the Context Library's notes, not here.
     runs at most, the oldest first, saved and handed over like any other,
     with no hand-over record beside it. With no conversation the counts
     wait on their runs: a turn's end begins none.
+  - **A turn end that leaves the session's own work in flight is held
+    back.** Claude Code names what is in flight at a turn's end
+    (`background_tasks`, `session_crons`): a session that waits for its own
+    background commands ends a turn each time one reports (twenty in 46
+    minutes on 2026-11-24, each a Driver turn of nothing new). Such a turn
+    end is counted and receipted like any, and a message that waits is
+    handed over by its question like at any turn's end; but it is not
+    offered to the Driver, its question is not kept open, and its run is
+    left out of the look for turn ends that were not told, by that look's
+    own statement and before its limit of twelve (`keep::HeldBack`, asked
+    of `FollowUps::held_runs`). The hold is in memory
+    (`FollowUps::hold_turn_end`): it begins only when everything before was
+    told, and its first deadline stands (`TURN_ENDS_HELD`, ten minutes: a
+    later such turn end neither pushes it out nor begins a new one while
+    earlier ones are untold). It ends when the run ends a turn that names
+    nothing in flight, or does not say (told at once, as before); when a
+    turn of the run is ended by an API error, or a turn end of it is found
+    that no hook reported (released before the Drivers are told); or when
+    it runs out, which the watcher says to the Drivers once. After a
+    restart nothing is held. The cost: the Driver hears of such a session's
+    progress up to ten minutes later.
   - **A turn end no hook reported is counted from the session's own
     record.** A hook reaches nobody while the app is not running (a restart)
     or its socket is not there. Claude Code writes a turn's own row

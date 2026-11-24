@@ -151,6 +151,15 @@ pub const MESSAGE_CHARS: usize = 100_000;
 /// How many runs one message of turn ends that were not told names at most.
 /// The others stay untold, and go with the next.
 pub const UNTOLD_AT_ONCE: usize = 12;
+
+/// Which runs' turn ends are held back from the Drivers right now: turn ends
+/// that left work of the session's own in flight, for a while
+/// ([`crate::native::followups::FollowUps::hold_turn_end`]). Asked at every
+/// look for turn ends that were not told, and applied in the look's own
+/// statement, before its limit: a held run takes no place among the runs a
+/// message names, so twelve of them cannot hide a thirteenth that failed or
+/// finished (EYES-2, 2026-11-24).
+pub type HeldBack = Arc<dyn Fn() -> Vec<i64> + Send + Sync>;
 /// The most bytes the id of a message has.
 const REQUEST_BYTES: usize = 64;
 /// How many turns one page of the history holds.
@@ -1179,6 +1188,8 @@ struct Keeper {
     shown: Arc<Mutex<Shown>>,
     changes: broadcast::Sender<Changed>,
     gate: Gate,
+    /// Which runs' turn ends are held back, when anybody holds any back.
+    held_back: Option<HeldBack>,
     /// The area is ending: no new word is taken.
     closing: bool,
     conv: Option<Conv>,
@@ -2326,6 +2337,7 @@ impl Keeper {
     /// One write, as a job.
     fn write(&self, write: Write) -> BoxFuture<'static, Written> {
         let (db, project, gate) = (self.db.clone(), self.project.clone(), self.gate.clone());
+        let held_back = self.held_back.clone();
         match write {
             Write::Lookup { request, asked, text, reply } => Box::pin(async move {
                 gate.pass().await;
@@ -2391,13 +2403,18 @@ impl Keeper {
             Write::Untold { candidates } => Box::pin(async move {
                 gate.pass().await;
                 // The oldest first, and so many at most: the others stay untold, and go with the next.
+                // The runs that are held back now, asked at this look and left out by the statement
+                // itself, before its limit.
+                let held = serde_json::to_string(&held_back.map(|held| held()).unwrap_or_default()).unwrap_or_else(|_| "[]".into());
                 let found = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>)>(
                     "SELECT r.id, r.task_id, t.number, r.turn_ends, r.turn_end_at
                        FROM runs r JOIN tasks t ON t.id = r.task_id
-                      WHERE t.project = ? AND r.turn_ends > MAX(r.told_turn_ends, COALESCE(r.told_unsure, 0))
-                      ORDER BY r.turn_end_at, r.id LIMIT ?",
+                      WHERE t.project = ?1 AND r.turn_ends > MAX(r.told_turn_ends, COALESCE(r.told_unsure, 0))
+                        AND r.id NOT IN (SELECT value FROM json_each(?2))
+                      ORDER BY r.turn_end_at, r.id LIMIT ?3",
                 )
                 .bind(&project)
+                .bind(held)
                 .bind(candidates)
                 .fetch_all(db.pool())
                 .await
@@ -2679,6 +2696,8 @@ pub struct Drivers {
     /// What a keeper's end came to, once it was seen, by project.
     left: Mutex<HashMap<String, Result<Left, String>>>,
     gate: Gate,
+    /// Which runs' turn ends are held back, once the area has said who knows.
+    held_back: std::sync::OnceLock<HeldBack>,
     /// Waited at by a reading of the history once it has its rows, when set.
     #[cfg(test)]
     before_holders: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -2701,11 +2720,19 @@ impl Drivers {
             closing: AtomicBool::new(false),
             left: Mutex::default(),
             gate: Gate::default(),
+            held_back: Default::default(),
             #[cfg(test)]
             before_holders: Mutex::default(),
             #[cfg(test)]
             history_reads: Default::default(),
         })
+    }
+
+    /// Say who knows which runs' turn ends are held back ([`HeldBack`]). Said
+    /// once, by the area, before any keeper is made; a keeper made before it
+    /// was said holds nothing back.
+    pub fn hold_back(&self, held: HeldBack) {
+        let _ = self.held_back.set(held);
     }
 
     /// The requests Codex puts to the Drivers' hosts.
@@ -2803,6 +2830,7 @@ impl Drivers {
             shown: Arc::clone(&shown),
             changes: self.changes.clone(),
             gate: self.gate.clone(),
+            held_back: self.held_back.get().cloned(),
             closing: false,
             conv: None,
             last: None,
@@ -5757,6 +5785,46 @@ mod tests {
         until_counts(&t.db, 1, (1, 1, None)).await;
         turn_over(&mut codex, "t3").await;
         assert!(codex.hears_nothing().await);
+    }
+
+    /// Runs whose turn ends are held back (their session keeps work of its
+    /// own in flight) are left out of the message by the look's own
+    /// statement, before its limit of twelve: twelve held runs, all older,
+    /// do not hide a thirteenth that is not held (EYES-2, 2026-11-24). A
+    /// run that is held no longer is told at the next look; what was held
+    /// is asked for at each look, not kept from an earlier one.
+    #[tokio::test]
+    async fn runs_that_are_held_back_take_no_place_among_the_twelve_a_message_names() {
+        let t = world().await;
+        // Thirteen runs, each with one turn end: runs 2 to 13 are the older, and are held back.
+        for n in 1..=13 {
+            a_run(&t.db, 100 + n, n, 1, &format!("2026-11-19T10:{:02}:00.000Z", 30 - n)).await;
+        }
+        let held = Arc::new(Mutex::new((2..=13).collect::<Vec<i64>>()));
+        t.drivers.hold_back({
+            let held = Arc::clone(&held);
+            Arc::new(move || held.lock().unwrap().clone())
+        });
+        let (mut codex, _seen, _first) = begun(&t).await;
+        turn_over(&mut codex, "t1").await;
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert_eq!(text.matches(", run ").count(), 1, "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 101 (task id 101, run 1), turn end 1, at 2026-11-19T10:29:00.000Z. ")), "{text}");
+        until_counts(&t.db, 1, (1, 1, None)).await;
+        assert_eq!(counts(&t.db, 13).await, (1, 0, None), "a run that is held back was settled");
+        // While they are held nothing more is told.
+        turn_over(&mut codex, "t2").await;
+        assert!(codex.hears_nothing().await, "a held run was told");
+        // Run 13's hold runs out; whoever watches the holds says so: it is told, alone.
+        held.lock().unwrap().retain(|run| *run != 13);
+        t.drivers.untold(PROJECT);
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 113 (task id 113, run 13), turn end 1, at 2026-11-19T10:17:00.000Z. ")), "{text}");
+        assert_eq!(text.matches(", run ").count(), 1, "{text}");
+        until_counts(&t.db, 13, (1, 1, None)).await;
+        assert_eq!(counts(&t.db, 12).await, (1, 0, None));
     }
 
     /// A turn end that is told while its hook's question is held open names

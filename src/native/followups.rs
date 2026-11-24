@@ -317,6 +317,13 @@ pub struct FollowUps {
     /// What each run's last turn end said of its session's rest, and whether
     /// that still holds ([`crate::native::rest`]).
     rests: Rests,
+    /// The runs whose turn ends are held back from the Driver for a while,
+    /// because they left work of the session's own in flight: see
+    /// [`Self::hold_turn_end`]. In memory only: after a restart nothing is
+    /// held, and what is untold is told at the next occasion.
+    holds: Arc<std::sync::Mutex<std::collections::HashMap<i64, Hold>>>,
+    /// How long such turn ends are held back at most ([`TURN_ENDS_HELD`]).
+    held_for: std::time::Duration,
     /// For the tests: when set, a turn's end that found no waiting message
     /// says so on the first and waits at the second before it answers.
     #[cfg(test)]
@@ -334,11 +341,75 @@ impl FollowUps {
             turn_ends: tokio::sync::broadcast::channel(64).0,
             queued: tokio::sync::broadcast::channel(64).0,
             rests: Rests::default(),
+            holds: Arc::default(),
+            held_for: TURN_ENDS_HELD,
             #[cfg(test)]
             after_a_look: Arc::default(),
             #[cfg(test)]
             before_the_lookup: Arc::default(),
         }
+    }
+
+    /// How long turn ends that left work in flight are held back at most.
+    pub fn holding_for(mut self, held_for: std::time::Duration) -> Self {
+        self.held_for = held_for;
+        self
+    }
+
+    /// A turn of `run` has ended with work of the session's own still in
+    /// flight (a command in the background, a schedule that will wake it),
+    /// and was counted as turn end `count`. Such a turn end is routine
+    /// progress: the session goes on by itself. It is not told to the
+    /// Driver at once, and is held back from the message of turn ends that
+    /// were not told, until the run ends a turn with nothing in flight
+    /// ([`Self::release_hold`]) or [`TURN_ENDS_HELD`] has passed.
+    ///
+    /// **The first deadline stands.** A hold begins only when everything
+    /// before this turn end was told (`told_turn_ends`, or named in a
+    /// message whose outcome is not known). While earlier turn ends of the
+    /// run are untold, held or past their hold, nothing is changed: a turn
+    /// end that comes just as the hold runs out does not push it out, and
+    /// what was held stays to be told (EYES-2, 2026-11-24).
+    pub async fn hold_turn_end(&self, run: i64, count: i64) -> Result<()> {
+        let told: Option<i64> = sqlx::query_scalar("SELECT MAX(told_turn_ends, COALESCE(told_unsure, 0)) FROM runs WHERE id = ?").bind(run).fetch_optional(self.db.pool()).await?;
+        if told.is_some_and(|told| count - 1 <= told) {
+            let until = std::time::Instant::now() + self.held_for;
+            self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(run, Hold { until, said: false });
+        }
+        Ok(())
+    }
+
+    /// The run's turn ends are held back no longer: it ended a turn with
+    /// nothing in flight, a turn of it failed, or a turn end of it was
+    /// found that no hook had reported.
+    pub fn release_hold(&self, run: i64) {
+        self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&run);
+    }
+
+    /// The runs whose turn ends are held back from the Driver right now.
+    pub fn held_runs(&self) -> Vec<i64> {
+        let now = std::time::Instant::now();
+        let mut held: Vec<i64> = self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().filter(|(_, hold)| now < hold.until).map(|(run, _)| *run).collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// The runs whose hold has run out since this was last asked: each is
+    /// given once, for whoever says to the Drivers that something may be
+    /// untold. The hold's entry stays, run out, until the run is released
+    /// or a new hold begins: so that nothing begins a new one over turn
+    /// ends that are still untold.
+    pub fn holds_run_out(&self) -> Vec<i64> {
+        let now = std::time::Instant::now();
+        let mut out = Vec::new();
+        for (run, hold) in self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter_mut() {
+            if now >= hold.until && !hold.said {
+                hold.said = true;
+                out.push(*run);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// A turn's end has looked for a waiting message and found none: held
@@ -1032,6 +1103,20 @@ impl FollowUps {
 /// that has not happened yet.
 const CONTINUE_STILL_MEANT: &str = "(f.by_bot_hq IS NULL OR (?1 = 'resume' AND (f.by_bot_hq <> 'continue_after_api_error' OR (r.failed_turn_at IS NOT NULL AND r.retry_at = r.failed_turn_at))))";
 
+/// How long the turn ends of a session that keeps work of its own in flight
+/// are held back from its project's Driver at most: a session that waits for
+/// its own background commands ends a turn each time one reports (twenty in
+/// 46 minutes on 2026-11-24, thirteen of them in 80 seconds), and each was a
+/// Driver turn of nothing new.
+pub const TURN_ENDS_HELD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A run's hold: until when, and whether its running out was said.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    until: std::time::Instant,
+    said: bool,
+}
+
 /// Claude Code's words for an API error that waiting can cure: bot-hq
 /// queues its own continue for these and for no other. `server_error` was
 /// seen (the API host could not be reached, 2026-11-24, 2.1.331); the other
@@ -1335,11 +1420,26 @@ mod socket {
         // until its answer is written: a claim is made and its answer sent,
         // or neither.
         let (found, place) = follow_ups.heard(&asked).await.ok()?;
+        // A turn that ended with work of the session's own still in flight is routine progress:
+        // the session goes on by itself. It was counted like any; it is not offered to anybody,
+        // its question is not kept open, and nobody is told that something may be untold, until
+        // the run ends a turn with nothing in flight or the hold runs out
+        // ([`FollowUps::hold_turn_end`]). A message that waited was handed over by the first look,
+        // as at any turn's end. A turn end that names nothing in flight, or does not say, ends
+        // the hold: it is offered as before, and its own message covers the ones before it.
+        let own_work = Word::of(asked.in_flight, asked.scheduled) == Word::OwnWork;
+        if let AtTurnEnd::Nothing { count, .. } = &found {
+            if own_work && offered.is_some() {
+                let _ = follow_ups.hold_turn_end(asked.run, *count).await;
+            } else {
+                follow_ups.release_hold(asked.run);
+            }
+        }
         // A first look that handed nothing over counted the turn's end on its run.
-        let counted = offered.as_ref().and_then(|offered| offered.counted.clone()).filter(|_| matches!(found, AtTurnEnd::Nothing { .. }));
+        let counted = offered.as_ref().and_then(|offered| offered.counted.clone()).filter(|_| matches!(found, AtTurnEnd::Nothing { .. }) && !own_work);
         let claimed = match (found, offered, offer) {
             (AtTurnEnd::Claimed(claimed), ..) => Some(claimed),
-            (AtTurnEnd::Nothing { open: true, count }, Some(offered), Some(offer)) => {
+            (AtTurnEnd::Nothing { open: true, count }, Some(offered), Some(offer)) if !own_work => {
                 let through = (offered.moment)(Ended { count, run: asked.run, last_message: asked.last_message.clone(), offer: offer.clone() });
                 // The question is kept open, and nothing is claimed meanwhile: a stop ends this wait at once.
                 let stopped = tokio::select! {
@@ -1761,6 +1861,53 @@ mod tests {
             f.enqueue(run, "Go on.", Sender::Driver).await.unwrap();
             assert_eq!(state(&f, &tag).await, left);
         }
+    }
+
+    /// The hold on a run's turn ends, in its three rules. It begins only
+    /// when everything before was told. Its first deadline stands: a turn
+    /// end that comes later, or just as it runs out, neither pushes it out
+    /// nor begins a new one while earlier ones are untold, so what was held
+    /// stays to be told. Its running out is given once, and a release ends
+    /// it at once.
+    #[tokio::test]
+    async fn a_hold_begins_when_all_before_was_told_and_its_first_deadline_stands() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let f = f.holding_for(Duration::from_millis(120));
+        let told = |count: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query("UPDATE runs SET told_turn_ends = ?").bind(count).execute(db.pool()).await.unwrap();
+            }
+        };
+        assert!(f.held_runs().is_empty() && f.holds_run_out().is_empty());
+        // Turn end 1, with nothing before it: held.
+        f.hold_turn_end(run, 1).await.unwrap();
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![run], vec![]));
+        // Turn ends 2 and 3 while 1 is untold: the first deadline stands.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        f.hold_turn_end(run, 2).await.unwrap();
+        f.hold_turn_end(run, 3).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(f.held_runs(), [] as [i64; 0], "a later turn end pushed the hold out");
+        assert_eq!(f.holds_run_out(), [run]);
+        assert_eq!(f.holds_run_out(), [] as [i64; 0], "its running out was given twice");
+        // Just as it has run out, turn end 4: the earlier ones are still untold, so nothing is held anew.
+        f.hold_turn_end(run, 4).await.unwrap();
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![], vec![]));
+        // The Driver was told of all four. Turn end 5 begins a hold of its own; told only through
+        // a message whose outcome is not known counts as told for this.
+        told(4).await;
+        f.hold_turn_end(run, 5).await.unwrap();
+        assert_eq!(f.held_runs(), [run]);
+        f.release_hold(run);
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![], vec![]));
+        sqlx::query("UPDATE runs SET told_unsure = 6").execute(db.pool()).await.unwrap();
+        f.hold_turn_end(run, 7).await.unwrap();
+        assert_eq!(f.held_runs(), [run]);
+        // A run that is not there holds nothing.
+        f.hold_turn_end(run + 50, 1).await.unwrap();
+        assert_eq!(f.held_runs(), [run]);
     }
 
     /// What the judging tests read: rows as Claude Code writes them.
@@ -3144,6 +3291,80 @@ mod tests {
             serving_some(&server, 0).await;
             assert!(count().await == 1 && heard.try_recv().is_err(), "a turn's end that was answered at its first look was counted, or said");
             assert!(offered.try_recv().is_err(), "it was offered");
+        }
+
+        /// A turn that ends with work of the session's own in flight
+        /// (2026-11-24: thirteen such ends in 80 seconds, each a Driver turn
+        /// of nothing new). It is counted like any; it is not offered to
+        /// anybody, its question is answered at once, and nobody is told
+        /// that something may be untold: the run is held back. A message
+        /// that waits is handed over by that very question, once, as at
+        /// any turn's end (EYES-2, 2026-11-24). The next turn end that names
+        /// nothing in flight is offered as before, and ends the hold.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_turn_end_that_leaves_work_in_flight_is_counted_and_held_back_and_a_waiting_message_goes_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = NativeDb::open(&NativeDb::file_under(dir.path())).await.unwrap();
+            let (f, run) = world(&db).await;
+            let (told, mut offered) = tokio::sync::mpsc::unbounded_channel();
+            let through = Arc::new(tokio::sync::Semaphore::new(0));
+            let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<i64>();
+            let counted: Counted = Arc::new(move |run| {
+                let said = said.clone();
+                Box::pin(async move {
+                    let _ = said.send(run);
+                })
+            });
+            let offer = Offered { moment: moment(told, Arc::clone(&through)), wait: LONG, counted: Some(counted) };
+            let server = HookServer::bind_with(&dir.path().join("hook.sock"), f.clone(), Some(offer)).await.unwrap();
+            let count = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap() };
+            let with_work = |in_flight: Option<u32>, scheduled: Option<u32>| TurnEnd { in_flight, scheduled, ..question(run, SESSION) };
+
+            // A command of its own is still running: answered at once with nothing, though the offer would hold the question open.
+            for (nth, asked) in [with_work(Some(2), Some(0)), with_work(Some(0), Some(1))].into_iter().enumerate() {
+                let began = std::time::Instant::now();
+                let mut caller = Caller::asking(server.path(), &asked).await;
+                assert_eq!(caller.hear().await, r#"{"follow_up":null}"#);
+                assert!(began.elapsed() < Duration::from_secs(3), "its question was kept open: {:?}", began.elapsed());
+                drop(caller);
+                serving_some(&server, 0).await;
+                assert_eq!(count().await, nth as i64 + 1);
+            }
+            assert!(offered.try_recv().is_err(), "a turn end that left work in flight was offered");
+            assert!(heard.try_recv().is_err(), "somebody was told that a turn end may be untold");
+            assert_eq!(f.held_runs(), [run]);
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM turn_end_receipts").fetch_one(db.pool()).await.unwrap(), 2, "a held turn end left no receipt");
+
+            // A message of the user's waits when the next such turn ends: it is that question's answer, once.
+            let tag = f.enqueue(run, "Stop after the tests.", Sender::User).await.unwrap();
+            let mut caller = Caller::asking(server.path(), &with_work(Some(1), Some(0))).await;
+            let answer = caller.hear().await;
+            assert!(answer.contains(&tag) && answer.contains("Stop after the tests."), "{answer}");
+            caller.say(r#"{"outcome":"printed"}"#).await;
+            drop(caller);
+            serving_some(&server, 0).await;
+            assert_eq!((state(&f, &tag).await.as_str(), count().await), ("claimed", 2));
+            let mut caller = Caller::asking(server.path(), &with_work(Some(1), Some(0))).await;
+            assert_eq!(caller.hear().await, r#"{"follow_up":null}"#, "the message was handed over a second time");
+            drop(caller);
+            serving_some(&server, 0).await;
+            assert!(offered.try_recv().is_err() && heard.try_recv().is_err());
+
+            // Its work is done: this turn end names nothing in flight. Offered as any, and the hold is over.
+            let mut caller = Caller::asking(server.path(), &with_work(Some(0), Some(0))).await;
+            let ended = tokio::time::timeout(Duration::from_secs(5), offered.recv()).await.expect("the turn's end was not offered").unwrap();
+            assert_eq!((ended.run, ended.count), (run, 4));
+            assert_eq!(f.held_runs(), [] as [i64; 0]);
+            through.add_permits(1);
+            assert_eq!(caller.hear().await, r#"{"follow_up":null}"#);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), heard.recv()).await.expect("nobody was told of the counted turn end"), Some(run));
+            drop(caller);
+            serving_some(&server, 0).await;
+            // One that does not say what is in flight (an older Claude Code) is told as before, too.
+            let mut caller = Caller::asking(server.path(), &with_work(None, None)).await;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), offered.recv()).await.expect("not offered").unwrap().count, 5);
+            through.add_permits(1);
+            caller.hear().await;
         }
 
         /// In time: a message that is queued while the turn's end is held

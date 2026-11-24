@@ -159,6 +159,11 @@ pub struct Pace {
     pub look: Duration,
     /// From one look to the next while nothing is.
     pub quiet: Duration,
+    /// How long the turn ends of a session that keeps work of its own in
+    /// flight are held back from its project's Driver at most
+    /// ([`crate::native::followups::FollowUps::hold_turn_end`]); the watcher
+    /// says so to the Drivers when a hold has run out.
+    pub turn_ends_held: Duration,
 }
 
 impl Default for Pace {
@@ -170,6 +175,7 @@ impl Default for Pace {
             after_end: Duration::from_secs(600),
             look: Duration::from_secs(3),
             quiet: Duration::from_secs(15),
+            turn_ends_held: crate::native::followups::TURN_ENDS_HELD,
         }
     }
 }
@@ -695,6 +701,13 @@ impl Watcher {
             self.follow_ups.rests().observed(*run, began.get(run).copied().unwrap_or_default(), shown);
         }
         let (out, records_read) = self.read_records(kept, &runs, &seen, &mut changes).await?;
+        // Turn ends that were held back because their session had work of its own in flight, and
+        // whose hold has run out: the Drivers are told that something may be untold, once.
+        if let Some(counted) = &self.counted {
+            for run in self.follow_ups.holds_run_out() {
+                counted(run).await;
+            }
+        }
         // A run whose failed turn stands is asked at every look whether bot-hq's own continue is
         // to be queued for it: what kept it back (a hold, a pause, a message of somebody's) may be gone.
         for run in runs.iter().filter(|run| run.failed_turn_at.is_some()) {
@@ -1255,6 +1268,8 @@ impl Watcher {
             let judged = self.follow_ups.judge_turn_ends(at.run.id, at.record.follow.facts()).await?;
             if judged.counted > 0 {
                 tracing::info!(run = at.run.id, counted = judged.counted, "turn ends that no hook reported were counted from the session's record");
+                // Nothing says what such a turn left in flight: it is told like any, and what was held of the run with it.
+                self.follow_ups.release_hold(at.run.id);
                 self.say(changes, at.run.change(What::TurnEnds(judged.counted)));
                 if let Some(counted) = &self.counted {
                     counted(at.run.id).await;
@@ -1335,6 +1350,8 @@ impl Watcher {
                     .await?;
                 change.commit().await?;
                 tracing::info!(run = run.id, error, counted = counts, "a session's turn was ended by an API error");
+                // A failure is no routine progress: what was held back of the run is told with it.
+                self.follow_ups.release_hold(run.id);
                 self.say(changes, run.change(What::FailedTurn(true)));
                 if counts {
                     if let Some(counted) = &self.counted {
@@ -1504,7 +1521,7 @@ mod tests {
     const TEXT: &str = "Also add a test for the empty file.";
     /// No wait at all: what was seen decides alone. And the runner is asked
     /// again only when something changed.
-    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600), look: Duration::from_millis(5), quiet: Duration::from_millis(5) };
+    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600), look: Duration::from_millis(5), quiet: Duration::from_millis(5), turn_ends_held: Duration::from_secs(600) };
 
     /// A stand-in for `claude` that has only a list: the rows the test set,
     /// or nothing that can be read.
@@ -4161,6 +4178,48 @@ mod tests {
         w.tick().await;
         w.tick().await;
         assert_eq!((own(&w).await, w.of_run(1, "failed_turn_error").await.as_deref()), (vec![], Some("authentication_failed")));
+    }
+
+    /// Turn ends that were held back from the Driver (their session kept
+    /// work of its own in flight): when a hold has run out, the look says to
+    /// the Drivers that something may be untold, once. And a hold does not
+    /// outlive what is no routine progress: a turn that an API error ended,
+    /// or a turn end found in the record that no hook reported, releases it
+    /// before the Drivers are told (EYES-2, 2026-11-24).
+    #[tokio::test]
+    async fn a_hold_that_has_run_out_is_said_once_and_a_failure_releases_it_at_once() {
+        use crate::native::transcript::recorded::api_error_row;
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let (watcher, told) = telling(&w, AT_ONCE);
+        let short = w.follow_ups.clone().holding_for(Duration::from_millis(60));
+        short.hold_turn_end(1, 1).await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![1], vec![]));
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![], vec![1]), "its running out was not said, or said twice");
+
+        // Held for long; then its turn fails. Released by the look that reads the failure, and the Drivers are told of that.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let (watcher, told) = telling(&w, AT_ONCE);
+        w.follow_ups.hold_turn_end(1, 1).await.unwrap();
+        assert_eq!(w.follow_ups.held_runs(), [1]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], "2026-11-24T11:11:00.000Z", FIRST_PROMPT), api_error_row(SESSIONS[0], "2026-11-24T12:02:27.164Z", json!("authentication_failed"))]);
+        watcher.tick().await.unwrap();
+        assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![], vec![1]));
+
+        // The same for a turn end that no hook reported: nothing says what it left in flight.
+        let w = World::new().await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+        let (watcher, told) = telling(&w, AT_ONCE);
+        w.run(&format!("UPDATE runs SET recovered_to = '{}' WHERE id = 1", from_now(-3600))).await;
+        w.follow_ups.hold_turn_end(1, 1).await.unwrap();
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(-1200), FIRST_PROMPT), turn_end_row(SESSIONS[0], &from_now(-600))]);
+        watcher.tick().await.unwrap();
+        assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![], vec![1]));
     }
 
     /// EYES-2 33fab4ca: what a pause interrupted and a resume could not

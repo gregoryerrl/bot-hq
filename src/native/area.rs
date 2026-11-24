@@ -264,7 +264,7 @@ impl Native {
         let said = |failed: anyhow::Error| format!("{failed:#}");
         let dir = native_dir(&config.local_dir);
         let db = NativeDb::open(&NativeDb::file_under(&config.local_dir)).await.map_err(said)?;
-        let follow_ups = FollowUps::new(db.clone());
+        let follow_ups = FollowUps::new(db.clone()).holding_for(config.watch_pace.turn_ends_held);
         let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
         let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_waits(config.waits));
@@ -274,6 +274,12 @@ impl Native {
         // They hear the closing word of the app's owner themselves: a conversation is ended at that
         // word, and not only at the area's own end, which waits for every command to leave first.
         let drivers = config.driver.map(|setup| Drivers::new(db.clone(), Requests::new(db.clone()), setup.world, setup.limits, wanted.clone(), config.home.join(".claude.json")));
+        // Which runs' turn ends are held back for a while (their session had work of its own in
+        // flight): the follow-ups know, and the Drivers' looks for untold turn ends ask them.
+        if let Some(drivers) = &drivers {
+            let holds = follow_ups.clone();
+            drivers.hold_back(Arc::new(move || holds.held_runs()));
+        }
         // A turn's end the watcher counts from a session's record is said to the Drivers as one
         // the hook's server counted is: there may be one a Driver was not told of.
         let told = drivers.as_ref().map(|drivers| drivers_counted(db.clone(), Arc::clone(drivers)));
@@ -1591,6 +1597,86 @@ mod tests {
         eventually_async("the Driver is on record as told of the second", || async { counts().await == (2, 2, None) }).await;
         codex.notify("turn/completed", over("t3")).await;
         assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A session that keeps work of its own in flight ends a turn each time
+    /// a background command reports (2026-11-24: twenty turn ends in 46
+    /// minutes, each a Driver turn of nothing new). Such a turn end is
+    /// counted and is not told to a Driver at rest: neither at once, nor by
+    /// the look for turn ends that were not told. When the hold has run out
+    /// the Driver is told of the run once, by its newest count; and the turn
+    /// end that names nothing in flight is told at once, as any.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn turn_ends_that_leave_work_in_flight_are_held_back_from_a_driver_at_rest_and_told_once_the_hold_runs_out() {
+        use crate::native::driver::keep::stand_in::{TestWorld, THREAD};
+        let w = World::new();
+        let driven = Arc::new(TestWorld::default());
+        let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
+        let held = Duration::from_millis(900);
+        let config = Config {
+            driver: Some(DriverSetup { world: Arc::clone(&driven) as Arc<dyn keep::World>, limits }),
+            watch_pace: watch::Pace { turn_ends_held: held, ..w.config().watch_pace },
+            ..w.config()
+        };
+        let area = Native::bring_up(config, Wanted::told(false)).await.expect("the area starts");
+        w.a_running_task(&area).await;
+        // The hook, with what Claude Code names as in flight at that turn's end.
+        let hook = |in_flight: usize| {
+            let socket = w.socket();
+            tokio::task::spawn_blocking(move || {
+                let args: Vec<String> = ["turn-end", "--socket", &socket.display().to_string(), "--run", "1"].into_iter().map(str::to_string).collect();
+                let work: Vec<Value> = (0..in_flight).map(|n| json!({"id": format!("bg-{n}")})).collect();
+                let input = json!({"session_id": SESSION, "stop_hook_active": false, "last_assistant_message": "Waiting for the test run.", "background_tasks": work, "session_crons": []}).to_string();
+                let (mut out, began) = (Vec::new(), std::time::Instant::now());
+                assert_eq!(crate::native::hook::run(&args, input.as_bytes(), &mut out), 0);
+                (String::from_utf8(out).unwrap(), began.elapsed())
+            })
+        };
+        let counts = || async { sqlx::query_as::<_, (i64, i64, Option<i64>)>("SELECT turn_ends, told_turn_ends, told_unsure FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
+        let over = |turn: &'static str| json!({"threadId": THREAD, "turn": {"id": turn, "status": "completed"}});
+        let drivers = Arc::clone(area.drivers().expect("the Drivers"));
+        // A conversation, at rest.
+        let (mut codex, _seen) = driven.prepare();
+        drivers.say("pilot", "r-1", None, "Hello.").await.expect("the first message");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        codex.notify("turn/completed", over("t1")).await;
+        eventually("the Driver at rest", || drivers.status("pilot").turn.is_none() && drivers.status("pilot").waiting == 0 && matches!(drivers.status("pilot").standing, keep::Standing::Running(_))).await;
+
+        // Three turn ends with a command still running: each answered at once, counted, and not told.
+        let began = std::time::Instant::now();
+        for _ in 0..3 {
+            let (printed, took) = hook(1).await.unwrap();
+            assert_eq!(printed, "");
+            assert!(took < Duration::from_secs(3), "a turn end that left work in flight was held open: {took:?}");
+        }
+        assert_eq!(counts().await, (3, 0, None));
+        // Another word to the Driver meanwhile: the turn's end of it looks for what was not told, and finds the run held back.
+        drivers.untold("pilot");
+        if began.elapsed() < held / 2 {
+            assert!(codex.hears_nothing().await, "a held turn end was told to a Driver at rest");
+        }
+        // The hold runs out: told once, by the run's newest count.
+        let asked = codex.takes("t2").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(began.elapsed() >= held, "it was told after {:?}, before its hold of {held:?} had run out", began.elapsed());
+        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (task id 1, run 1), turn end 3, at 20"), "{text}");
+        eventually_async("the Driver is on record as told", || async { counts().await == (3, 3, None) }).await;
+        codex.notify("turn/completed", over("t2")).await;
+        eventually("the Driver at rest again", || drivers.status("pilot").turn.is_none() && drivers.status("pilot").waiting == 0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Its work is done: this turn end names nothing in flight, and is told at once, as any.
+        let asking = hook(0);
+        let asked = codex.takes("t3").await;
+        let text = asked["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[bot-hq, not the user] The session of task 1 (task id 1, run 1) has ended a turn."), "{text}");
+        codex.notify("turn/completed", over("t3")).await;
+        let (printed, _) = asking.await.unwrap();
+        assert_eq!(printed, "");
+        eventually_async("the fourth is told", || async { counts().await == (4, 4, None) }).await;
+        assert!(codex.hears_nothing().await);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
