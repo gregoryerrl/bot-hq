@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use sqlx::Row;
 use tokio::time::Instant;
@@ -67,6 +68,7 @@ use tokio::time::Instant;
 use crate::native::db::{now, NativeDb};
 use crate::native::hook::{is_prompt_id, FollowUp, LastMessage, Outcome, Sender, TurnEnd, MARK_OPENS, PROTOCOL};
 use crate::native::rest::{Rests, Token};
+use crate::native::transcript::Facts;
 
 #[cfg(unix)]
 pub use socket::{HookServer, Offered, StillServing};
@@ -703,6 +705,136 @@ impl FollowUps {
         };
         Ok((found, Some(place)))
     }
+
+    /// Hold the turn ends in a reading of run `run`'s record against the
+    /// turn ends its hooks reported, and count those no hook reported.
+    ///
+    /// A hook can fail to reach bot-hq: the app is not running (a restart),
+    /// or its socket is not there. Claude Code writes a turn's own row
+    /// (`turn_duration`) all the same, and writes it AFTER the turn's `Stop`
+    /// hooks are through. So when such a row can be read, a hook of its turn
+    /// that did reach bot-hq has been counted already, and left its receipt
+    /// (`turn_end_receipts`): no question can still come for a row that is
+    /// there. Each row later than the run's cursor (`runs.recovered_to`, the
+    /// time of the newest row judged) is judged once, in the record's order:
+    ///
+    /// - **Heard**, when a receipt of the run vouches for it: one written at
+    ///   most [`RECEIPT_STANDS_SECS`] before the row and not after it, whose
+    ///   prompt is the row's (or either names none), with nothing between
+    ///   the two that shows the turn went on after that hook: no row of a
+    ///   hook's reason in the record, and no message claimed at a turn's end.
+    ///   Bounded by the row, so a later turn's claim takes nothing from an
+    ///   earlier turn's receipt.
+    /// - **Counted** otherwise, as a hook's is (`turn_ends`, `turn_end_at`
+    ///   where it is later): whoever follows the task is told of it as of
+    ///   any turn end they were not told of.
+    ///
+    /// Either way every receipt written up to that row has had its turn and
+    /// is removed, and the cursor moves to the row, in the one change that
+    /// counts: a second judging, or one after a restart, counts nothing
+    /// again. A run with no cursor is one an earlier build began: its cursor
+    /// is set to now, and nothing before it is judged (what its hooks
+    /// reported then left no receipts to judge by).
+    ///
+    /// **What the record cannot tell apart.** A hook that was counted and
+    /// whose message, claimed while its question was open, is not known to
+    /// have arrived: a turn's end that follows within the time is counted,
+    /// though it may be the one the hook reported. Counted twice in doubt,
+    /// never lost.
+    pub async fn judge_turn_ends(&self, run: i64, facts: &Facts) -> Result<Judged> {
+        let read = |text: &str| DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc));
+        let cursor: Option<Option<String>> = sqlx::query_scalar("SELECT recovered_to FROM runs WHERE id = ? AND ended_at IS NULL").bind(run).fetch_optional(self.db.pool()).await?;
+        let Some(cursor) = cursor else {
+            return Ok(Judged::default());
+        };
+        let Some(read_to) = cursor.as_deref().and_then(read) else {
+            // No cursor: an earlier build's run. (Or one that cannot be read, which is put right
+            // the same way.) From now on its rows are judged.
+            if cursor.is_some() {
+                tracing::warn!(run, "a run's record cursor could not be read; it is set to now");
+            }
+            sqlx::query("UPDATE runs SET recovered_to = ?1 WHERE id = ?2 AND recovered_to IS ?3").bind(now()).bind(run).bind(&cursor).execute(self.db.pool()).await?;
+            return Ok(Judged::default());
+        };
+        if !facts.turn_ends().any(|(at, _)| at > read_to) {
+            return Ok(Judged::default());
+        }
+        let mut change = self.db.begin_writing().await?;
+        // Asked again from the writer's place: another judging may have come first.
+        let cursor: Option<String> = sqlx::query_scalar("SELECT recovered_to FROM runs WHERE id = ? AND ended_at IS NULL").bind(run).fetch_optional(&mut *change).await?.flatten();
+        let Some(mut read_to) = cursor.as_deref().and_then(read) else {
+            return Ok(Judged::default());
+        };
+        let receipts: Vec<(Option<String>, DateTime<Utc>)> = sqlx::query_as::<_, (Option<String>, String)>("SELECT prompt_id, heard_at FROM turn_end_receipts WHERE run_id = ? ORDER BY heard_at, id")
+            .bind(run)
+            .fetch_all(&mut *change)
+            .await?
+            .into_iter()
+            .filter_map(|(prompt, heard)| Some((prompt, read(&heard)?)))
+            .collect();
+        let mut went_on: Vec<DateTime<Utc>> = sqlx::query_scalar::<_, String>("SELECT claimed_at FROM follow_ups WHERE run_id = ? AND claim_route = 'turn_end' AND claimed_at IS NOT NULL")
+            .bind(run)
+            .fetch_all(&mut *change)
+            .await?
+            .iter()
+            .filter_map(|claimed| read(claimed))
+            .collect();
+        went_on.extend_from_slice(facts.went_on());
+        let stands = chrono::Duration::seconds(RECEIPT_STANDS_SECS);
+        let (mut judged, mut newest_counted) = (Judged::default(), None);
+        // The row judged before the one at hand, in this judging: the receipts written up to it
+        // have had their turn.
+        let mut spent_to: Option<DateTime<Utc>> = None;
+        for (at, prompt) in facts.turn_ends() {
+            if at <= read_to {
+                continue;
+            }
+            let vouched = receipts.iter().any(|(named, heard)| {
+                spent_to.is_none_or(|spent| *heard > spent)
+                    && *heard <= at
+                    && at - *heard <= stands
+                    && (named.is_none() || prompt.is_none() || named.as_deref() == prompt)
+                    && !went_on.iter().any(|then| then > heard && *then <= at)
+            });
+            if vouched {
+                judged.heard += 1;
+            } else {
+                judged.counted += 1;
+                newest_counted = Some(at);
+            }
+            (read_to, spent_to) = (at, Some(at));
+        }
+        let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        if let Some(at) = newest_counted {
+            sqlx::query("UPDATE runs SET turn_ends = turn_ends + ?1, turn_end_at = CASE WHEN turn_end_at IS NULL OR turn_end_at < ?2 THEN ?2 ELSE turn_end_at END WHERE id = ?3")
+                .bind(i64::from(judged.counted))
+                .bind(stamp(at))
+                .bind(run)
+                .execute(&mut *change)
+                .await?;
+        }
+        sqlx::query("DELETE FROM turn_end_receipts WHERE run_id = ?1 AND heard_at <= ?2").bind(run).bind(stamp(read_to)).execute(&mut *change).await?;
+        sqlx::query("UPDATE runs SET recovered_to = ?1 WHERE id = ?2").bind(stamp(read_to)).bind(run).execute(&mut *change).await?;
+        change.commit().await?;
+        Ok(judged)
+    }
+}
+
+/// How long after a hook's turn end was counted the turn's own row in the
+/// session's record may be written and still be taken for that hook's: the
+/// hook's question may be kept open ([`crate::native::hook::TURN_END_WAIT`]),
+/// and the user's own `Stop` hooks run beside ours before Claude Code writes
+/// the row.
+pub const RECEIPT_STANDS_SECS: i64 = 120;
+
+/// What a judging of a record's turn ends came to
+/// ([`FollowUps::judge_turn_ends`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Judged {
+    /// Turn ends a hook had reported.
+    pub heard: u32,
+    /// Turn ends no hook had reported: counted now.
+    pub counted: u32,
 }
 
 /// Whether what the hook said after an answer sends the message back to the
@@ -1164,6 +1296,299 @@ mod tests {
         // Not the run's own session: nothing counted, nothing kept.
         assert_eq!(f.at_turn_end(&TurnEnd { prompt: Some(A.into()), ..question(run, "another-session") }).await.unwrap(), AtTurnEnd::NotTheRuns);
         assert_eq!(receipts().await.len(), 8);
+    }
+
+    /// What the judging tests read: rows as Claude Code writes them.
+    mod record {
+        use crate::native::transcript::recorded::{feedback_row, prompt_row, turn_end_row};
+        use crate::native::transcript::Facts;
+
+        pub const P1: &str = "f424e5bf-0000-4000-8000-000000000001";
+        pub const P2: &str = "fe5787e4-0000-4000-8000-000000000002";
+        pub const P3: &str = "5b9a9b1e-0000-4000-8000-000000000003";
+
+        fn under(row: String, prompt: Option<&str>) -> String {
+            let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+            match prompt {
+                Some(prompt) => row["promptId"] = serde_json::json!(prompt),
+                None => {
+                    row.as_object_mut().unwrap().remove("promptId");
+                }
+            }
+            row.to_string()
+        }
+
+        /// A prompt at `at` under `prompt` (none: a row that names no prompt).
+        pub fn prompt(at: &str, prompt: Option<&str>) -> String {
+            under(prompt_row(super::SESSION, at, "Go on."), prompt)
+        }
+
+        /// A turn's own row at `at`.
+        pub fn end(at: &str) -> String {
+            turn_end_row(super::SESSION, at)
+        }
+
+        /// The row of a hook's reason at `at`: the turn went on.
+        pub fn went_on(at: &str, prompt: Option<&str>) -> String {
+            under(feedback_row(super::SESSION, at, "Run the linter before you stop."), prompt)
+        }
+
+        pub fn read(lines: &[String]) -> Facts {
+            let mut facts = Facts::default();
+            for line in lines {
+                facts.take_line(line, super::SESSION);
+            }
+            facts
+        }
+    }
+
+    /// What a run has of turn ends: how many, when the last, the cursor, and the receipts left.
+    async fn turn_ends_of(db: &NativeDb, run: i64) -> (i64, Option<String>, Option<String>, i64) {
+        let (count, at, cursor): (i64, Option<String>, Option<String>) = sqlx::query_as("SELECT turn_ends, turn_end_at, recovered_to FROM runs WHERE id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM turn_end_receipts WHERE run_id = ?").bind(run).fetch_one(db.pool()).await.unwrap();
+        (count, at, cursor, receipts)
+    }
+
+    /// A hook's turn end as it was counted at `at`: the count and its receipt.
+    async fn counted_at(db: &NativeDb, run: i64, prompt: Option<&str>, at: &str) {
+        sqlx::query("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ?").bind(at).bind(run).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) VALUES (?, ?, ?)").bind(run).bind(prompt).bind(at).execute(db.pool()).await.unwrap();
+    }
+
+    async fn cursor_at(db: &NativeDb, run: i64, at: &str) {
+        sqlx::query("UPDATE runs SET recovered_to = ? WHERE id = ?").bind(at).bind(run).execute(db.pool()).await.unwrap();
+    }
+
+    /// A message claimed at a turn's end of `run` at `at`.
+    async fn claimed_at_a_turn_end(db: &NativeDb, run: i64, tag: &str, at: &str, state: &str) {
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (?, ?, 'Go on.', 'driver', ?, 'turn_end', ?, 1, 'then')")
+            .bind(run)
+            .bind(tag)
+            .bind(state)
+            .bind(at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    /// The shape that was lost on 2026-11-24: a turn's end the hook reported
+    /// and that was counted, its own row six seconds later, and then a turn
+    /// that ended while the app was not running. The first is known to have
+    /// been heard; the second is counted, once, however often the record is
+    /// read after that, by the same reading or by one begun anew (a restart).
+    #[tokio::test]
+    async fn a_turn_end_no_hook_reported_is_counted_once_from_the_sessions_record() {
+        use record::*;
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T13:30:00.000Z").await;
+        // Two ends under one prompt at the hook (a message was handed over at the first, which is
+        // not counted), one row for the turn.
+        counted_at(&db, run, Some(P2), "2026-11-24T14:35:11.548Z").await;
+        let mut lines = vec![
+            prompt("2026-11-24T14:30:00.000Z", Some(P2)),
+            went_on("2026-11-24T14:34:42.000Z", Some(P2)),
+            end("2026-11-24T14:35:17.412Z"),
+        ];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 1, counted: 0 });
+        assert_eq!(turn_ends_of(&db, run).await, (1, Some("2026-11-24T14:35:11.548Z".into()), Some("2026-11-24T14:35:17.412Z".into()), 0));
+
+        // The app is away; the session ends another turn.
+        lines.extend([prompt("2026-11-24T14:50:00.000Z", Some(P3)), end("2026-11-24T15:02:47.103Z")]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        let counted = (2, Some("2026-11-24T15:02:47.103Z".into()), Some("2026-11-24T15:02:47.103Z".into()), 0);
+        assert_eq!(turn_ends_of(&db, run).await, counted);
+        // Read again, as often as it may be: nothing more.
+        for _ in 0..3 {
+            assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+            assert_eq!(FollowUps::new(db.clone()).judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        }
+        assert_eq!(turn_ends_of(&db, run).await, counted);
+        // A run that has ended is judged no more.
+        lines.extend([prompt("2026-11-24T15:10:00.000Z", Some(P1)), end("2026-11-24T15:11:00.000Z")]);
+        sqlx::query("UPDATE runs SET ended_at = 'then' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        assert_eq!(turn_ends_of(&db, run).await, counted);
+        assert_eq!(f.judge_turn_ends(run + 50, &read(&lines)).await.unwrap(), Judged::default());
+    }
+
+    /// Several ends that no hook reported, between two that one did: each is
+    /// counted, in one change, and the hooks' own are not counted again.
+    /// Seventeen in a row are seventeen (no list of what was seen is kept
+    /// that could be outrun). The time of the last turn end is the latest
+    /// there is, whichever way it came.
+    #[tokio::test]
+    async fn every_missed_turn_end_is_counted_and_the_hooks_own_are_not_counted_again() {
+        use record::*;
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+        let mut lines = vec![prompt("2026-11-24T09:59:00.000Z", Some(P1)), end("2026-11-24T10:00:00.300Z")];
+        // B and C: nobody heard.
+        lines.extend([prompt("2026-11-24T10:01:00.000Z", Some(P2)), end("2026-11-24T10:01:30.000Z")]);
+        lines.extend([prompt("2026-11-24T10:02:00.000Z", Some(P3)), end("2026-11-24T10:02:30.000Z")]);
+        // D: reported, and counted, before any of this was read.
+        const P4: &str = "0d0d0d0d-0000-4000-8000-000000000004";
+        counted_at(&db, run, Some(P4), "2026-11-24T10:05:00.000Z").await;
+        lines.extend([prompt("2026-11-24T10:04:00.000Z", Some(P4)), end("2026-11-24T10:05:03.000Z")]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 2, counted: 2 });
+        // Four in all; the last turn end is D's hook, which is later than C's row.
+        assert_eq!(turn_ends_of(&db, run).await, (4, Some("2026-11-24T10:05:00.000Z".into()), Some("2026-11-24T10:05:03.000Z".into()), 0));
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+
+        // Seventeen more that nobody heard, read at once.
+        for minute in 10..27 {
+            lines.extend([prompt(&format!("2026-11-24T10:{minute}:00.000Z"), None), end(&format!("2026-11-24T10:{minute}:30.000Z"))]);
+        }
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 17 });
+        assert_eq!(turn_ends_of(&db, run).await, (21, Some("2026-11-24T10:26:30.000Z".into()), Some("2026-11-24T10:26:30.000Z".into()), 0));
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+    }
+
+    /// A receipt vouches for a row only while nothing shows that the turn
+    /// went on after its hook, up to that row and no further: a message
+    /// claimed at a turn's end while the question was open, or the row of a
+    /// hook's reason in the record (ours, or one of the user's own hooks).
+    /// What a LATER turn's hook claims takes nothing from an earlier turn's
+    /// receipt (EYES-2, 2026-11-24).
+    #[tokio::test]
+    async fn a_receipt_does_not_vouch_for_the_end_of_a_turn_that_went_on_after_its_hook() {
+        use record::*;
+        // Counted at 10:00:00; a message is claimed at that turn's end at 10:00:10 (the question
+        // was open); the turn goes on and really ends at 10:00:40, with no hook.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+        claimed_at_a_turn_end(&db, run, "fu-aaaaaaaaaaaa", "2026-11-24T10:00:10.000Z", "accepted").await;
+        let lines = [prompt("2026-11-24T09:59:00.000Z", Some(P1)), end("2026-11-24T10:00:40.000Z")];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await, (2, Some("2026-11-24T10:00:40.000Z".into()), Some("2026-11-24T10:00:40.000Z".into()), 0));
+
+        // The same told by the record alone: a hook of the user's own gave a reason at 10:00:10.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+        let lines = [prompt("2026-11-24T09:59:00.000Z", Some(P1)), went_on("2026-11-24T10:00:10.000Z", Some(P1)), end("2026-11-24T10:00:40.000Z")];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await.0, 2);
+
+        // Hook A counted at 10:00:00, A's row at 10:00:05; then the next turn's hook B claims a
+        // message at 10:00:10 and that turn goes on. Read at 10:00:20: A's row was heard.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+        claimed_at_a_turn_end(&db, run, "fu-bbbbbbbbbbbb", "2026-11-24T10:00:10.000Z", "claimed").await;
+        let lines = [
+            prompt("2026-11-24T09:59:00.000Z", Some(P1)),
+            end("2026-11-24T10:00:05.000Z"),
+            prompt("2026-11-24T10:00:06.000Z", Some(P2)),
+            went_on("2026-11-24T10:00:10.100Z", Some(P2)),
+        ];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 1, counted: 0 });
+        assert_eq!(turn_ends_of(&db, run).await, (1, Some("2026-11-24T10:00:00.000Z".into()), Some("2026-11-24T10:00:05.000Z".into()), 0));
+    }
+
+    /// One receipt per counted hook, each good for one row: two hooks that
+    /// named no prompt and one end nobody reported, all between two readings
+    /// of the record, are two heard and one counted, wherever the unheard
+    /// one lies. And a receipt stands for a limited time, for a row of its
+    /// own prompt where both name one.
+    #[tokio::test]
+    async fn each_receipt_vouches_for_one_row_of_its_own_time_and_prompt() {
+        use record::*;
+        for missed in 0..3 {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+            let mut lines = Vec::new();
+            for (nth, second) in ["00", "10", "20"].into_iter().enumerate() {
+                if nth != missed {
+                    counted_at(&db, run, None, &format!("2026-11-24T10:00:{second}.000Z")).await;
+                }
+                lines.extend([prompt(&format!("2026-11-24T10:00:{second}.000Z"), None), end(&format!("2026-11-24T10:00:{second}.500Z"))]);
+            }
+            assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 2, counted: 1 }, "the unheard one was number {missed}");
+            assert_eq!(turn_ends_of(&db, run).await.0, 3);
+            assert_eq!(turn_ends_of(&db, run).await.3, 0);
+        }
+
+        // To the millisecond: a row at the end of the time is the hook's, one past it is not.
+        for (row, judged) in [("2026-11-24T10:02:00.000Z", Judged { heard: 1, counted: 0 }), ("2026-11-24T10:02:00.001Z", Judged { heard: 0, counted: 1 })] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+            counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+            assert_eq!(f.judge_turn_ends(run, &read(&[prompt("2026-11-24T09:59:00.000Z", Some(P1)), end(row)])).await.unwrap(), judged, "{row}");
+            // The receipt is gone either way: it has had its turn.
+            assert_eq!(turn_ends_of(&db, run).await.3, 0);
+        }
+        // A receipt written after the row is not that row's (it stays, for its own).
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+        counted_at(&db, run, Some(P1), "2026-11-24T10:00:01.000Z").await;
+        assert_eq!(f.judge_turn_ends(run, &read(&[prompt("2026-11-24T09:59:00.000Z", Some(P1)), end("2026-11-24T10:00:00.000Z")])).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await.3, 1);
+
+        // Another prompt's receipt is not this row's; where the row names none, the time decides.
+        for (named, judged) in [(Some(P2), Judged { heard: 0, counted: 1 }), (Some(P1), Judged { heard: 1, counted: 0 }), (None, Judged { heard: 1, counted: 0 })] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            cursor_at(&db, run, "2026-11-24T09:00:00.000Z").await;
+            counted_at(&db, run, Some(P1), "2026-11-24T10:00:00.000Z").await;
+            assert_eq!(f.judge_turn_ends(run, &read(&[prompt("2026-11-24T09:59:00.000Z", named), end("2026-11-24T10:00:05.000Z")])).await.unwrap(), judged, "{named:?}");
+        }
+    }
+
+    /// A run begun by this build has its cursor from its first moment, so
+    /// its first turn end is judged like every other: counted once when no
+    /// hook reported it. A run of an earlier build has none: its cursor is
+    /// set at its first judging, nothing before that is counted (what its
+    /// hooks reported left no receipts), and what comes after is judged.
+    #[tokio::test]
+    async fn a_new_runs_first_missed_end_is_counted_and_an_earlier_builds_run_is_judged_from_now_on() {
+        use record::*;
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        cursor_at(&db, run, "2026-11-24T10:00:00.000Z").await;
+        let lines = [prompt("2026-11-24T10:00:01.000Z", Some(P1)), end("2026-11-24T10:03:00.000Z")];
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        assert_eq!(turn_ends_of(&db, run).await.0, 1);
+
+        // An earlier build's run: four turn ends in its record, three of them counted then.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        sqlx::query("UPDATE runs SET turn_ends = 3, turn_end_at = '2026-11-24T14:35:11.548Z' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+        let mut lines: Vec<String> = ["13:46:31", "14:12:00", "14:35:17", "15:02:47"].into_iter().flat_map(|at| [prompt(&format!("2026-11-24T{at}.000Z"), None), end(&format!("2026-11-24T{at}.500Z"))]).collect();
+        let before = now();
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        let (count, _, cursor, _) = turn_ends_of(&db, run).await;
+        assert_eq!(count, 3);
+        let cursor = cursor.expect("a cursor");
+        assert!(cursor >= before && cursor <= now(), "{cursor}");
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+        assert_eq!(turn_ends_of(&db, run).await, (3, Some("2026-11-24T14:35:11.548Z".into()), Some(cursor.clone()), 0));
+        // What ends after that is judged: here, with no hook.
+        let later = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        lines.extend([prompt(&later, None), end(&later)]);
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await, (4, Some(later.clone()), Some(later), 0));
+
+        // A hook of this build that was counted before an earlier build's run got its cursor
+        // still vouches for its own row, which comes after.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let heard = now();
+        counted_at(&db, run, Some(P1), &heard).await;
+        assert_eq!(f.judge_turn_ends(run, &read(&[])).await.unwrap(), Judged::default());
+        let row = (chrono::Utc::now() + chrono::Duration::seconds(6)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        assert_eq!(f.judge_turn_ends(run, &read(&[prompt(&heard, Some(P1)), end(&row)])).await.unwrap(), Judged { heard: 1, counted: 0 });
+        assert_eq!(turn_ends_of(&db, run).await, (1, Some(heard), Some(row), 0));
     }
 
     /// What a turn's end is given, and what an acceptance settles, also turn
