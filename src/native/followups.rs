@@ -1579,6 +1579,19 @@ mod tests {
         assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 0, counted: 1 });
         assert_eq!(turn_ends_of(&db, run).await, (4, Some(later.clone()), Some(later), 0));
 
+        // An earlier build's run as the step to this schema leaves it when it had a turn end
+        // counted: its cursor at that turn end, and one receipt for it with no prompt. The row
+        // of that turn end is heard; the one that ended while the app was stopped is counted.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        sqlx::query("UPDATE runs SET turn_ends = 3, turn_end_at = '2026-11-24T14:35:11.548Z', recovered_to = '2026-11-24T14:35:11.548Z' WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) VALUES (?, NULL, '2026-11-24T14:35:11.548Z')").bind(run).execute(db.pool()).await.unwrap();
+        let lines: Vec<String> =
+            [("13:46:25", "13:46:31"), ("14:11:00", "14:12:00"), ("14:30:00", "14:35:17"), ("14:50:00", "15:02:47")].into_iter().flat_map(|(asked, ended)| [prompt(&format!("2026-11-24T{asked}.000Z"), Some(P1)), end(&format!("2026-11-24T{ended}.000Z"))]).collect();
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged { heard: 1, counted: 1 });
+        assert_eq!(turn_ends_of(&db, run).await, (4, Some("2026-11-24T15:02:47.000Z".into()), Some("2026-11-24T15:02:47.000Z".into()), 0));
+        assert_eq!(f.judge_turn_ends(run, &read(&lines)).await.unwrap(), Judged::default());
+
         // A hook of this build that was counted before an earlier build's run got its cursor
         // still vouches for its own row, which comes after.
         let db = NativeDb::memory().await.unwrap();

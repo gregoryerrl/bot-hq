@@ -427,6 +427,29 @@ CREATE TABLE IF NOT EXISTS turn_end_receipts (
 CREATE INDEX IF NOT EXISTS turn_end_receipts_of_run ON turn_end_receipts (run_id, id);
 ";
 
+/// What a file brought from schema 6 is given for the runs that have not
+/// ended and have a turn end counted: the cursor over the session's record
+/// at that last counted turn end, and one receipt for it, with no prompt (an
+/// earlier build kept none). From there on the record is judged as a run of
+/// this build's is ([`crate::native::followups::FollowUps::judge_turn_ends`]):
+/// the row of that last counted turn end, written a few seconds after its
+/// hook, is known as heard by the receipt, and a turn that ended after it
+/// with no hook (while the app was stopped for the very restart that brings
+/// this schema, or for an earlier one) is counted. A run with no turn end
+/// counted has nothing to judge from: it gets its cursor at its first
+/// judging, and nothing before that is counted.
+///
+/// Measured read-only on the installed schema 6 file on 2026-11-24 (39
+/// runs that had not ended, 35 of them with a turn end counted): for 34 the
+/// record held exactly one turn's row after the last counted turn end,
+/// between 0.006 and 20.03 seconds after it (20: a question kept open to
+/// its end); the other held that row, 6.2 seconds after, and one more, 27
+/// minutes later, which was the turn end lost to a restart that day.
+const SEED_6_TO_7: &str = "
+UPDATE runs SET recovered_to = turn_end_at WHERE turn_end_at IS NOT NULL AND ended_at IS NULL;
+INSERT INTO turn_end_receipts (run_id, prompt_id, heard_at) SELECT id, NULL, turn_end_at FROM runs WHERE turn_end_at IS NOT NULL AND ended_at IS NULL ORDER BY id;
+";
+
 
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
@@ -600,6 +623,7 @@ impl NativeDb {
             }
             sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_6_TO_7)).await.context("adding native schema 7's columns")?;
             sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(TURN_END_RECEIPTS)).await.context("adding native schema 7's receipts of turn ends")?;
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(SEED_6_TO_7)).await.context("giving the runs of native schema 6 their cursors and receipts")?;
             sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 7")?;
             tx.commit().await.context("saving the step to native schema 7")?;
             return Ok(Self { pool, closing: Default::default() });
@@ -1856,6 +1880,9 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
         sqlx::raw_sql(UPGRADE_5_TO_6).execute(&pool).await.unwrap();
         sqlx::query("UPDATE runs SET identity_doubt = 'short_id_in_doubt: its row has no short id', turn_ends = 4, turn_end_at = '2026-11-24T14:35:11.548Z' WHERE id = 11").execute(&pool).await.unwrap();
+        // A run that ended with turn ends counted, and one that has counted none.
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, sight, turn_ends, turn_end_at, started_at, ended_at) VALUES (21, 7, 'bhq-pilot-t3-r4-0a0a', 'gone', 2, '2026-11-23T10:00:00.000Z', 'then', 'then')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, sight, started_at) VALUES (22, 7, 'bhq-pilot-t3-r5-0b0b', 'idle', 'then')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (11, 'fu-0123456789ab', 'Continue.', 'driver', 'queued', '2026-11-24T13:19:15.000Z')")
             .execute(&pool)
             .await
@@ -1888,9 +1915,15 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         );
         let added: (Option<String>, Option<String>, i64, Option<String>, Option<String>, i64) =
             sqlx::query_as("SELECT failed_turn_at, failed_turn_error, retries, retry_at, recovered_to, resume_owed FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
-        // No cursor: a run from before this schema is baselined by whoever first reads its record.
-        assert_eq!(added, (None, None, 0, None, None, 0));
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM turn_end_receipts").fetch_one(db.pool()).await.unwrap(), 0);
+        // Its cursor over its session's record is at its last counted turn end, with that turn
+        // end's receipt: what its record holds after it is judged like a new run's.
+        assert_eq!(added, (None, None, 0, None, Some("2026-11-24T14:35:11.548Z".into()), 0));
+        let receipts: Vec<(i64, Option<String>, String)> = sqlx::query_as("SELECT run_id, prompt_id, heard_at FROM turn_end_receipts ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(receipts, [(11, None, "2026-11-24T14:35:11.548Z".to_string())]);
+        // A run that ended, and one with no turn end counted, are given neither: the first is
+        // judged no more, the second gets its cursor at its first judging.
+        let others: Vec<(i64, Option<String>)> = sqlx::query_as("SELECT id, recovered_to FROM runs WHERE id <> 11 ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert!(others.len() >= 2 && others.iter().all(|(_, cursor)| cursor.is_none()), "{others:?}");
         let message: (String, String, String, Option<String>) = sqlx::query_as("SELECT tag, from_actor, state, by_bot_hq FROM follow_ups WHERE tag = 'fu-0123456789ab'").fetch_one(db.pool()).await.unwrap();
         assert_eq!(message, ("fu-0123456789ab".into(), "driver".into(), "queued".into(), None));
         let paused: Vec<(Option<String>, Option<String>)> = sqlx::query_as("SELECT paused_at, paused_by FROM projects_native").fetch_all(db.pool()).await.unwrap();
