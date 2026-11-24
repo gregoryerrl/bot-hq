@@ -289,12 +289,15 @@ pub type Counted = Arc<dyn Fn(i64) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// What keeps a run's waiting messages back, whichever way they would go
 /// (`r`: the run, `t`: its task): a hold, an open view, a run that is over,
+/// a project that is paused (nothing of it is handed anything, at a turn's
+/// end or with a wake, until it is resumed: [`crate::native::runner`]),
 /// and a task that was dropped. A dropped task is to do nothing more, and
 /// dropping it puts no hold on: so it is asked here, in the statement that
 /// takes the message, and a turn that ends while the session is being told
 /// to stop for the drop (or after a stop that could not be made) is handed
 /// nothing.
-const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL AND t.status <> 'dropped'";
+const NOT_KEPT_BACK: &str = "t.hold = 0 AND r.attached = 0 AND r.ended_at IS NULL AND t.status <> 'dropped' \
+    AND NOT EXISTS (SELECT 1 FROM projects_native paused WHERE paused.project = t.project AND paused.paused_at IS NOT NULL)";
 
 /// Nothing that was begun for the run's session is unsettled: asked at a
 /// turn's end besides (`r`: the run). A wake whose message is accepted has
@@ -2269,6 +2272,31 @@ mod tests {
             assert!(f.accept(&out.follow_up.tag).await.unwrap());
             f.enqueue(run, "another", Sender::Driver).await.unwrap();
         }
+    }
+
+    /// A paused project's sessions are handed nothing: a turn that ends
+    /// while the pause is stopping them (or in a session a stop did not
+    /// reach) gets no message, by the statement that takes one, and no
+    /// wake's claim takes one either. The message is kept, and goes once
+    /// the project is resumed; the turn end is counted as any is. Another
+    /// project's pause keeps nothing back.
+    #[tokio::test]
+    async fn nothing_is_taken_while_the_project_is_paused() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        for project in ["pilot", "other"] {
+            sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES (?1, '/u/' || ?1, '/n/' || ?1, 'git@example.invalid:x.git', 'then')").bind(project).execute(db.pool()).await.unwrap();
+        }
+        let kept = f.enqueue(run, "Continue where you stopped.", Sender::Driver).await.unwrap();
+        sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'user' WHERE project = 'pilot'").execute(db.pool()).await.unwrap();
+        assert_eq!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { open: false, count: 1 });
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
+        assert_eq!(f.claim(run, Route::Resume).await.unwrap(), None);
+        assert_eq!(state(&f, &kept).await, "queued");
+        // Another project's pause is not this one's.
+        sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL WHERE project = 'pilot'").execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE projects_native SET paused_at = 'then', paused_by = 'user' WHERE project = 'other'").execute(db.pool()).await.unwrap();
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().map(|claimed| claimed.follow_up.tag), Some(kept));
     }
 
     /// Finding 6548e725, in the order that went wrong: the claim is already
