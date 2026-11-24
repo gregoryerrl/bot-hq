@@ -4214,11 +4214,12 @@ told_unsure: number | null;
  * The session's last turn was ended by an API error, and its record
  * shows nothing said to it or by it since: read from the session's own
  * record at bot-hq's last look that read it to its end. Claude Code
- * runs no turn-end hook for such a turn, so a message for the session
- * waits until it is stopped (by Stop, or by Claude Code's own
- * retirement of an idle worker, after about an hour), unless work of
- * the session's own brings another turn. `null`: its record does not
- * end so, as far as that look read.
+ * runs no turn-end hook for such a turn, and bot-hq does not stop the
+ * session for a message: one waits until Claude Code retires the idle
+ * worker by itself (about an hour later; it is then settled and woken),
+ * until work of the session's own brings another turn, or until the
+ * user's Deliver now. `null`: its record does not end so, as far as
+ * that look read.
  */
 failed_turn: FailedTurnView | null }
 /**
