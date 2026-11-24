@@ -472,8 +472,9 @@ impl FollowUps {
         let from = sender_word(from)?;
         let mut change = self.db.begin_writing().await?;
         // Somebody's own word for the session comes instead of bot-hq's "continue", not behind
-        // it: a continue that still waits is taken back in the change that queues this.
-        Self::withdraw_continues_within(&mut change, run_id).await?;
+        // or before it: a message of bot-hq's own that still waits (after an API error, after a
+        // pause) is taken back in the change that queues this.
+        Self::withdraw_own_within(&mut change, run_id).await?;
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
             .bind(run_id)
             .bind(&tag)
@@ -505,10 +506,34 @@ impl FollowUps {
         Ok(taken.rows_affected())
     }
 
-    /// [`Self::withdraw_continues_within`], as a change of its own.
-    pub async fn withdraw_continues(&self, run_id: i64) -> Result<u64> {
+    /// Take back every message of bot-hq's own for `run_id` that still
+    /// waits, whatever its reason: closed, never sent; one that has left
+    /// keeps its record. bot-hq's own messages only tell a session to go on,
+    /// so they are for a session that nothing else has set going: taken
+    /// back when the session ends a turn (it went on), and when somebody
+    /// sends it a message of their own (that message is what it is told,
+    /// and no "continue" comes after it). As a part of the caller's change.
+    pub async fn withdraw_own_within(within: &mut sqlx::SqliteConnection, run_id: i64) -> Result<u64> {
+        let taken = sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE run_id = ? AND state = 'queued' AND by_bot_hq IS NOT NULL")
+            .bind(run_id)
+            .execute(&mut *within)
+            .await
+            .context("taking back bot-hq's own messages")?;
+        Ok(taken.rows_affected())
+    }
+
+    /// [`Self::withdraw_own_within`], as a change of its own.
+    pub async fn withdraw_own(&self, run_id: i64) -> Result<u64> {
         let mut alone = self.db.pool().acquire().await?;
-        Self::withdraw_continues_within(&mut alone, run_id).await
+        Self::withdraw_own_within(&mut alone, run_id).await
+    }
+
+    /// Whether a message somebody sent the run's session is on its way or
+    /// may have arrived: queued, claimed, or not known to have arrived, and
+    /// not one of bot-hq's own. Such a message sets the session going by
+    /// itself, with what its sender wants of it.
+    pub async fn somebodys_message_within(within: &mut sqlx::SqliteConnection, run_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM follow_ups WHERE run_id = ? AND by_bot_hq IS NULL AND state IN ('queued', 'claimed', 'uncertain'))").bind(run_id).fetch_one(&mut *within).await?)
     }
 
     /// Say that the run's session is open in a task view, or no longer is.
@@ -833,8 +858,10 @@ impl FollowUps {
         // gone on since any turn an API error ended, whether or not its record has been read
         // since. A continue of bot-hq's own that still waits is for a failure that is behind it:
         // taken back before anything is looked for, so that it is never this question's answer
-        // and nothing somebody sent stands behind it (EYES-2 becabf8d).
-        self.withdraw_continues(asked.run).await?;
+        // and nothing somebody sent stands behind it (EYES-2 becabf8d). The same of bot-hq's
+        // continue after a pause: a session that ended a turn was set going by something else,
+        // and is not told to continue after it (EYES-2 f6769e20).
+        self.withdraw_own(asked.run).await?;
         let found = match self.claim(asked.run, Route::TurnEnd).await? {
             Some(claimed) => AtTurnEnd::Claimed(claimed),
             None => {
@@ -996,12 +1023,14 @@ impl FollowUps {
     }
 }
 
-/// Part of a claim's own statement (aliases `f`, `r`, `?1` the route):
-/// bot-hq's continue after an API error is taken only for a wake, and only
+/// Part of a claim's own statement (aliases `f`, `r`, `?1` the route): a
+/// message of bot-hq's own is taken only for a wake, never at a turn's end
+/// (a session that ends a turn has gone on by other means); and its
+/// continue after an API error only
 /// while the failure it was queued for is the one that stands on its run.
 /// Whatever takes a stale one back does so first; this is what holds when
 /// that has not happened yet.
-const CONTINUE_STILL_MEANT: &str = "(f.by_bot_hq IS NOT 'continue_after_api_error' OR (?1 = 'resume' AND r.failed_turn_at IS NOT NULL AND r.retry_at = r.failed_turn_at))";
+const CONTINUE_STILL_MEANT: &str = "(f.by_bot_hq IS NULL OR (?1 = 'resume' AND (f.by_bot_hq <> 'continue_after_api_error' OR (r.failed_turn_at IS NOT NULL AND r.retry_at = r.failed_turn_at))))";
 
 /// Claude Code's words for an API error that waiting can cure: bot-hq
 /// queues its own continue for these and for no other. `server_error` was
@@ -1665,7 +1694,7 @@ mod tests {
             sqlx::query("UPDATE follow_ups SET state = ?, claim_route = 'resume', claimed_at = 'then', offers = 1 WHERE tag = ?").bind(left).bind(&tag).execute(db.pool()).await.unwrap();
             f.at_turn_end(&question(run, SESSION)).await.unwrap();
             f.enqueue(run, "Go on.", Sender::Driver).await.unwrap();
-            assert_eq!(f.withdraw_continues(run).await.unwrap(), 0);
+            assert_eq!(f.withdraw_own(run).await.unwrap(), 0);
             assert_eq!(state(&f, &tag).await, left);
         }
 
@@ -1685,6 +1714,53 @@ mod tests {
         assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap().map(|claimed| claimed.follow_up.tag), Some("fu-00000000000b".to_string()));
         let woken_with = f.claim(run, Route::Resume).await.unwrap().expect("the continue, for the failure that stands");
         assert_eq!((woken_with.follow_up.tag, woken_with.follow_up.from), (tag, Sender::BotHq));
+    }
+
+    /// EYES-2 f6769e20. bot-hq's continue after a pause is for a session
+    /// that nothing else sets going. It is the message of a wake, never the
+    /// answer to a turn's end; a session that ends a turn was set going by
+    /// something else, and the continue is taken back; a message somebody
+    /// sends takes its place. One that has left keeps its record.
+    #[tokio::test]
+    async fn a_continue_after_a_pause_is_never_handed_over_at_a_turns_end_or_behind_somebodys_message() {
+        async fn resumed(db: &NativeDb) -> (FollowUps, i64, String) {
+            let (f, run) = world(db).await;
+            let mut change = db.begin_writing().await.unwrap();
+            let tag = FollowUps::enqueue_own_within(&mut change, run, &Own::ResumeAfterPause { waited: false }, "user").await.unwrap();
+            change.commit().await.unwrap();
+            (f, run, tag)
+        }
+        // The claim itself: for a wake, and not at a turn's end.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = resumed(&db).await;
+        assert_eq!(f.claim(run, Route::TurnEnd).await.unwrap(), None);
+        assert_eq!(state(&f, &tag).await, "queued");
+        assert_eq!(f.claim(run, Route::Resume).await.unwrap().map(|claimed| (claimed.follow_up.tag, claimed.follow_up.from)), Some((tag, Sender::BotHq)));
+        // The session ends a turn while it still waits (something else set it going): taken back, nothing handed over.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = resumed(&db).await;
+        assert!(matches!(f.at_turn_end(&question(run, SESSION)).await.unwrap(), AtTurnEnd::Nothing { .. }));
+        assert_eq!(state(&f, &tag).await, "cancelled");
+        // Somebody's message: it takes the continue's place, and is what the next turn end is handed.
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run, tag) = resumed(&db).await;
+        let mine = f.enqueue(run, "Answer this question and stop: which file was it?", Sender::User).await.unwrap();
+        assert_eq!((state(&f, &tag).await.as_str(), state(&f, &mine).await.as_str()), ("cancelled", "queued"));
+        let mut asking = db.pool().acquire().await.unwrap();
+        assert!(FollowUps::somebodys_message_within(&mut asking, run).await.unwrap());
+        drop(asking);
+        // One that has left keeps its record, and is no message of somebody's.
+        for left in ["claimed", "uncertain"] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run, tag) = resumed(&db).await;
+            sqlx::query("UPDATE follow_ups SET state = ?, claim_route = 'resume', claimed_at = 'then', offers = 1 WHERE tag = ?").bind(left).bind(&tag).execute(db.pool()).await.unwrap();
+            let mut asking = db.pool().acquire().await.unwrap();
+            assert!(!FollowUps::somebodys_message_within(&mut asking, run).await.unwrap());
+            drop(asking);
+            f.at_turn_end(&question(run, SESSION)).await.unwrap();
+            f.enqueue(run, "Go on.", Sender::Driver).await.unwrap();
+            assert_eq!(state(&f, &tag).await, left);
+        }
     }
 
     /// What the judging tests read: rows as Claude Code writes them.

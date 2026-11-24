@@ -3473,6 +3473,9 @@ impl Runner {
     /// - Its session is seen alive, or is what a retirement leaves: the stop
     ///   never reached it, or it went on by itself since. The mark is
     ///   cleared and nothing is queued: it was not interrupted.
+    /// - Somebody's own message for it is queued, on its way, or not known
+    ///   to have arrived: that message sets it going. The mark is cleared
+    ///   and nothing of bot-hq's own is queued beside it.
     /// - Its task is done, dropped or no longer running: cleared.
     async fn continue_owed(&self, task: &Task, run: &Run, session: &str) -> Result<Owed> {
         if run.resume_owed == 0 {
@@ -3522,6 +3525,15 @@ impl Runner {
                 let owed: i64 = sqlx::query_scalar("SELECT resume_owed FROM runs WHERE id = ? AND ended_at IS NULL").bind(run.id).fetch_optional(&mut *change).await?.unwrap_or(0);
                 if owed == 0 {
                     return Ok(Owed::None);
+                }
+                // A message somebody sent it meanwhile sets it going, with what they want of it:
+                // that is what continues it. bot-hq adds no "continue" of its own beside it, which
+                // would spur another turn after theirs (EYES-2 f6769e20). Asked in the change that
+                // clears the mark.
+                if FollowUps::somebodys_message_within(&mut change, run.id).await? {
+                    sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(&mut *change).await?;
+                    change.commit().await?;
+                    return Ok(Owed::Cleared("a message that was sent to it sets it going"));
                 }
                 let own = crate::native::followups::Own::ResumeAfterPause { waited: owed == 2 };
                 let tag = FollowUps::enqueue_own_within(&mut change, run.id, &own, &by).await?;
@@ -7182,6 +7194,54 @@ mod tests {
         assert!(w.runner.resume("pilot", Actor::User, true).await.unwrap().resumed);
         // A project that is not known is an error, not a pause.
         assert!(w.runner.pause("nowhere", Actor::User, false).await.is_err());
+    }
+
+    /// EYES-2 f6769e20. "Answer this question and stop", sent while the
+    /// project is paused: at the resume that message is what sets the
+    /// interrupted session going, and bot-hq queues no "continue" of its own
+    /// beside it, so the session's turn end hands nothing over and no second
+    /// turn is spurred. Sent right after a resume whose continue still waits
+    /// (the project was at its limit), it takes that continue's place.
+    #[tokio::test]
+    async fn a_message_sent_during_a_pause_is_what_continues_the_session_and_no_continue_is_added() {
+        let w = started().await;
+        w.long_ago().await;
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.sessions[0].resumes, owed(&w).await), ("stopped", true, vec![1]));
+        let (mine, kept) = w.runner.follow_up(w.task, "Answer this question and stop: which file was it?", Actor::User).await.unwrap();
+        assert_eq!(word(&kept), (State::Nothing, "project_paused"));
+        w.fake.calls.lock().unwrap().clear();
+        let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+        assert!(resumed.resumed && resumed.continued.is_empty() && resumed.kept.is_empty(), "{resumed:?}");
+        assert_eq!(w.fake.commands(), [format!("resume {} in {}: [follow-up {mine} from the user, through bot-hq] Answer this question and stop: which file was it?", SESSIONS[0], w.checkout().display())]);
+        assert_eq!(owed(&w).await, [0]);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups").await, 1, "a continue of bot-hq's own was queued beside the user's message");
+        // The session answers, and its turn ends: nothing more is handed to it.
+        w.show(SESSIONS[0], Shown::Idle);
+        assert!(!w.a_turn_end_is_given().await, "the session was told to continue after it was asked to stop");
+        // Asked again, by the watcher's later looks: nothing is queued.
+        w.runner.pump(w.task).await.unwrap();
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups").await, 1);
+
+        // A continue that could not go at the resume (the project is at its limit) still waits;
+        // the user's message then takes its place.
+        let w = started().await;
+        w.long_ago().await;
+        w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let other = w.new_task(2, "running").await;
+        sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at, recovered_to) VALUES (?, 'bhq-pilot-t2-r1-0b0b', ?, ?, 'then', 'then')").bind(other).bind(SESSIONS[1]).bind(short(SESSIONS[1])).execute(w.db.pool()).await.unwrap();
+        w.fake.show(SESSIONS[1], Some("bhq-pilot-t2-r1-0b0b"), Shown::Working, &w.checkout().join(".claude/worktrees/b-task"));
+        w.fake.calls.lock().unwrap().clear();
+        sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL").execute(w.db.pool()).await.unwrap();
+        let report = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "at_capacity"), "{report:?}");
+        let own: Vec<(String, String)> = sqlx::query_as("SELECT tag, state FROM follow_ups WHERE by_bot_hq = 'resume_after_pause'").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(own.iter().map(|(_, state)| state.as_str()).collect::<Vec<_>>(), ["queued"]);
+        let (mine, _) = w.runner.follow_up(w.task, "Answer this question and stop.", Actor::Driver).await.unwrap();
+        let states: Vec<(String, String)> = sqlx::query_as("SELECT tag, state FROM follow_ups ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(states, [(own[0].0.clone(), "cancelled".to_string()), (mine, "queued".to_string())]);
+        assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
     }
 
     /// EYES-2 33fab4ca. A resume forgets nothing it cannot tell: a marked
