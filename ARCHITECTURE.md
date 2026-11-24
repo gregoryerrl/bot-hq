@@ -3319,8 +3319,11 @@ folder; its runs are in the Context Library's notes, not here.
     Not part of it: the Driver's own conversation and voice link, classic
     sessions, and a session somebody attaches to outside bot-hq.
   - **What the Driver is told.** bot-hq's own message, saved and shown as
-    bot-hq's: fixed words that name the task, the run and the hand-over's
-    own id (`prompts::turn_end`). What the session last said (the `Stop`
+    bot-hq's: fixed words that name the task by its number in the project
+    (what the planner shows, and what the user calls it), the task and the
+    run by the ids the tools take, said as ids, and the hand-over's own id
+    (`prompts::turn_end`; the message of turn ends that were not told names
+    each run the same way). What the session last said (the `Stop`
     hook's own `last_assistant_message`, made safe whole by the hook before
     its end is kept) and the task's brief come beside it in the sixth
     record, which names the same hand-over (`memory.rs`). With every other

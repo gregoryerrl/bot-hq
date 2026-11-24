@@ -1002,9 +1002,9 @@ fn drivers_moment(db: NativeDb, drivers: Arc<Drivers>) -> Moment {
     Arc::new(move |ended: Ended| {
         let (db, drivers) = (db.clone(), Arc::clone(&drivers));
         Box::pin(async move {
-            let of: Result<Option<(i64, String)>, _> = sqlx::query_as("SELECT t.id, t.project FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").bind(ended.run).fetch_optional(db.pool()).await;
-            let Ok(Some((task, project))) = of else { return };
-            let offered = keep::TaskTurnEnd { task, count: ended.count, run: ended.run, last_message: ended.last_message, offer: ended.offer };
+            let of: Result<Option<(i64, i64, String)>, _> = sqlx::query_as("SELECT t.id, t.number, t.project FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").bind(ended.run).fetch_optional(db.pool()).await;
+            let Ok(Some((task, number, project))) = of else { return };
+            let offered = keep::TaskTurnEnd { task, number, count: ended.count, run: ended.run, last_message: ended.last_message, offer: ended.offer };
             if let Ok(through) = drivers.turn_ended(&project, offered).await {
                 let _ = through.await;
             }
@@ -1437,6 +1437,9 @@ mod tests {
         let config = Config { driver: Some(DriverSetup { world: Arc::clone(&driven) as Arc<dyn keep::World>, limits }), ..w.config() };
         let area = Native::bring_up(config, Wanted::told(false)).await.expect("the area starts");
         w.a_running_task(&area).await;
+        // The planner shows this task as number 11; its id, which the tools take, is 1. What the
+        // Driver is told names the number first, and the ids as ids.
+        sqlx::query("UPDATE tasks SET number = 11 WHERE id = 1").execute(area.db.pool()).await.unwrap();
         // The hook, as Claude Code runs it at the end of a turn of the task's session: what it printed, and how long it took.
         let hook = |said: &'static str| {
             let socket = w.socket();
@@ -1474,7 +1477,7 @@ mod tests {
         codex.notify("turn/completed", over("t1")).await;
         let asked = codex.takes("t2").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (run 1), turn end 1, at 20"), "{text}");
+        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 11 (task id 1, run 1), turn end 1, at 20"), "{text}");
         let entry: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turn_end"]["value"].as_str().unwrap()).unwrap();
         assert!(entry["state"].as_str().is_some_and(|state| state.starts_with("none")) && entry.get("hand_over").is_none(), "{entry}");
         eventually_async("the Driver is on record as told", || async { counts().await == (1, 1, None) }).await;
@@ -1488,7 +1491,7 @@ mod tests {
         let asking = hook("All tests pass. Shall I open the pull request?");
         let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("[bot-hq, not the user] The session of task 1 (run 1) has ended a turn."), "{text}");
+        assert!(text.starts_with("[bot-hq, not the user] The session of task 11 (task id 1, run 1) has ended a turn."), "{text}");
         let entry: Value = serde_json::from_str(asked["additionalContext"]["bot_hq_turn_end"]["value"].as_str().unwrap()).unwrap();
         assert_eq!((entry["task"].as_i64(), entry["run"].as_i64(), entry["last_message"]["end"].as_str()), (Some(1), Some(1), Some("All tests pass. Shall I open the pull request?")), "{entry}");
         assert!(text.ends_with(&format!("names the hand-over {}.", entry["hand_over"].as_str().unwrap())), "{text}");
@@ -1520,7 +1523,7 @@ mod tests {
         codex.notify("turn/completed", over("t3")).await;
         let asked = codex.takes("t4").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.contains("task 1 (run 1), turn end 3, at 20") && !text.contains("turn end 2") && !text.contains("Opened."), "{text}");
+        assert!(text.contains("task 11 (task id 1, run 1), turn end 3, at 20") && !text.contains("turn end 2") && !text.contains("Opened."), "{text}");
         eventually_async("the Driver is on record as told of the third", || async { counts().await == (3, 3, None) }).await;
         assert_eq!(turns().await, [user, own.clone(), own.clone(), own]);
         codex.notify("turn/completed", over("t4")).await;
@@ -1574,7 +1577,7 @@ mod tests {
         codex.notify("turn/completed", over("t1")).await;
         let asked = codex.takes("t2").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (run 1), turn end 1, at 20"), "{text}");
+        assert!(text.starts_with("[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 1 (task id 1, run 1), turn end 1, at 20"), "{text}");
         eventually_async("the Driver is on record as told", || async { counts().await == (1, 1, None) }).await;
         codex.notify("turn/completed", over("t2")).await;
         eventually("the Driver at rest", || drivers.status("pilot").turn.is_none() && drivers.status("pilot").waiting == 0 && matches!(drivers.status("pilot").standing, keep::Standing::Running(_))).await;
@@ -1584,7 +1587,7 @@ mod tests {
         writes(&[prompt_row(SESSION, &from_now(-300), "And the import button."), turn_end_row(SESSION, &from_now(-1))]);
         let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.contains("task 1 (run 1), turn end 2, at 20") && !text.contains("turn end 1,"), "{text}");
+        assert!(text.contains("task 1 (task id 1, run 1), turn end 2, at 20") && !text.contains("turn end 1,"), "{text}");
         eventually_async("the Driver is on record as told of the second", || async { counts().await == (2, 2, None) }).await;
         codex.notify("turn/completed", over("t3")).await;
         assert!(codex.hears_nothing().await, "the Driver was told again of what it had been told");

@@ -37,6 +37,9 @@ TASKS
 - A task that gathers information is briefed to write what it found to REPORT.md in the root of its worktree, and not to commit that file.
 - You can select a native task model and effort at launch. Say which settings were requested; a successful start alone does not verify the effective model or effort. At needs trust, direct the user to Trust checkout in the planner and retry the same agreed task.
 - Start a task only after the user has said, in this conversation, that the list is settled, and only a task that is agreed. Mark a task agreed only when the user agreed to it.
+- When the user has settled a part of the work that can go ahead by itself, start that part: do not hold it back for a decision that the work itself is meant to inform. Say what you started and what still waits for them.
+- A task has two numbers. Its number is what the planner shows and what you say to the user. Its id (`task`) is what your tools take. bot-hq's own messages name both.
+- A session that sleeps, was stopped, or was retired by Claude Code goes on when a message is sent to it (task_follow_up): bot-hq wakes it. One whose last turn an API error ended is alive, and is not stopped for a message: task_read says what makes it go on. A start that finds no room waits by itself; a task marked done or dropped frees its place.
 - A task is done only after you have read what its session reports and checked it against the task's brief and against the messages that bot-hq records as the user's for that run. Say what you checked. If the messages were cut, withheld or could not be read, say that you did not see them all: do not conclude that the user asked for nothing more.
 - Keep the task files and the project's notes current: a decision the user makes goes into the task or the library when it is made.
 - Archive a done task (task_archive) only when the user asks; task_restore undoes it. It stops and removes nothing. tasks_list shows archived tasks only with archived true.
@@ -65,7 +68,7 @@ WHEN A TASK'S TURN ENDS
 - bot-hq keeps that session from going idle for at most 20 seconds after its turn ended. A message you send it with task_follow_up within that time reaches it at once; a later one goes like any other. Send one only if the session asked something that the task's brief, its decisions, the user's messages to that session or the user's own words in this conversation answer, or if its report leaves out something that the brief or one of those messages asks for. Do not ask a session to explain work that one of the user's messages asked for. Otherwise send nothing, and say in one line what the session reported.
 
 WHAT IS THE USER'S ALONE
-- You have no tool to stop a task, remove one, deliver a message at once, put a task on hold or take it off, send a message again, drop one, or open a task's terminal. The file driver-boundaries.md is the user's: read it, and never change it.
+- You have no tool to stop a single task, remove one, deliver a message at once, put a task on hold or take it off, send a message again, drop one, or open a task's terminal. The file driver-boundaries.md is the user's: read it, and never change it.
 - Do none of these another way: not with a shell command, not by editing a file, not through git or claude. If one of them is needed, say so to the user and leave it to them.
 ";
 
@@ -80,26 +83,29 @@ pub fn instructions() -> &'static str {
 pub const TURN_END_OPENS: &str = "[bot-hq, not the user]";
 
 /// What bot-hq tells the Driver when a task's session has ended a turn.
-/// Fixed words and three ids: the task and the run as the Driver's tools
-/// take them, read from bot-hq's own records, and the hand-over's own id,
-/// which bot-hq makes (letters, digits and hyphens). Nothing stored is in
-/// it: what the session said and the task's brief come beside it, as a
-/// record that names the same hand-over.
-pub fn turn_end(task: i64, run: i64, hand_over: &str) -> String {
-    format!("{TURN_END_OPENS} The session of task {task} (run {run}) has ended a turn. task_read lists the messages that were sent to it. What it last said and the task's brief are in the block <external_bot_hq_turn_end> that names the hand-over {hand_over}.")
+/// Fixed words and four numbers: the task by the number its project shows
+/// it under, which is what the user knows it by; the task and the run as
+/// the Driver's tools take them (their ids), said as that; all read from
+/// bot-hq's own records; and the hand-over's own id, which bot-hq makes
+/// (letters, digits and hyphens). Nothing stored is in it: what the session
+/// said and the task's brief come beside it, as a record that names the
+/// same hand-over.
+pub fn turn_end(number: i64, task: i64, run: i64, hand_over: &str) -> String {
+    format!("{TURN_END_OPENS} The session of task {number} (task id {task}, run {run}) has ended a turn. task_read lists the messages that were sent to it. What it last said and the task's brief are in the block <external_bot_hq_turn_end> that names the hand-over {hand_over}.")
 }
 
 /// What bot-hq tells the Driver of turn ends it was not told of when they
 /// came: it was busy then, or had no conversation. Fixed words, and for each
-/// run the task and the run as the Driver's tools take them, which turn end
-/// of the run it is, and when bot-hq counted it: all read from bot-hq's own
-/// records. Nothing a session said is in it.
-pub fn turn_ends_untold(ended: &[(i64, i64, i64, Option<String>)]) -> String {
+/// run the task by its number in the project, the task and the run as the
+/// Driver's tools take them, which turn end of the run it is, and when
+/// bot-hq counted it: all read from bot-hq's own records. Nothing a session
+/// said is in it.
+pub fn turn_ends_untold(ended: &[(i64, i64, i64, i64, Option<String>)]) -> String {
     let each: Vec<String> = ended
         .iter()
-        .map(|(task, run, count, at)| match at {
-            Some(at) => format!("task {task} (run {run}), turn end {count}, at {at}"),
-            None => format!("task {task} (run {run}), turn end {count}"),
+        .map(|(number, task, run, count, at)| match at {
+            Some(at) => format!("task {number} (task id {task}, run {run}), turn end {count}, at {at}"),
+            None => format!("task {number} (task id {task}, run {run}), turn end {count}"),
         })
         .collect();
     format!("{TURN_END_OPENS} These sessions ended a turn that you were not told of when it ended: {}. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report.", each.join("; "))
@@ -118,10 +124,11 @@ mod tests {
     /// messages do, and names the tools that show the rest.
     #[test]
     fn the_message_of_turn_ends_that_were_not_told_is_fixed_words_and_ids() {
-        let one = turn_ends_untold(&[(3, 7, 2, Some("2026-11-19T10:00:00.000Z".into()))]);
-        assert_eq!(one, "[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 3 (run 7), turn end 2, at 2026-11-19T10:00:00.000Z. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report.");
-        let two = turn_ends_untold(&[(3, 7, 2, None), (4, 9, 1, Some("then".into()))]);
-        assert!(two.starts_with(TURN_END_OPENS) && two.contains(": task 3 (run 7), turn end 2; task 4 (run 9), turn end 1, at then. Each may"), "{two}");
+        // The planner's number first (what the user calls the task), the tools' ids named as ids.
+        let one = turn_ends_untold(&[(11, 31, 33, 2, Some("2026-11-19T10:00:00.000Z".into()))]);
+        assert_eq!(one, "[bot-hq, not the user] These sessions ended a turn that you were not told of when it ended: task 11 (task id 31, run 33), turn end 2, at 2026-11-19T10:00:00.000Z. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report.");
+        let two = turn_ends_untold(&[(3, 3, 7, 2, None), (4, 4, 9, 1, Some("then".into()))]);
+        assert!(two.starts_with(TURN_END_OPENS) && two.contains(": task 3 (task id 3, run 7), turn end 2; task 4 (task id 4, run 9), turn end 1, at then. Each may"), "{two}");
         // Every tool it names is a tool there is.
         for word in two.split(|c: char| !(c.is_ascii_lowercase() || c == '_')).filter(|word| word.contains('_')) {
             assert!(NAMES.contains(&word), "the message names `{word}`, which is no tool");
@@ -142,8 +149,10 @@ mod tests {
         // a message of turn ends that were not told is; 9,000 until the fix of 2026-11-23 added what a
         // run's sight is now, and that what bot-hq refuses on it is never suggested; 9,500 until its
         // follow-up of 2026-11-24 named the doubt of a short id among that evidence; 9,700 until the
-        // pause of a project's tasks got its rule.)
-        assert!(INSTRUCTIONS.len() < 10_000, "{} bytes", INSTRUCTIONS.len());
+        // pause of a project's tasks got its rule; 10,000 until a task's two numbers, what makes a
+        // session go on, and "start what is settled" were said, from the user's day with the
+        // Driver on 2026-11-24.)
+        assert!(INSTRUCTIONS.len() < 10_800, "{} bytes", INSTRUCTIONS.len());
         for rule in [
             "Never tell the user that they said, decided or approved something unless they did so in this conversation.",
             "Never make up a date, a deadline or how long something will take.",
@@ -278,21 +287,21 @@ mod tests {
         assert_eq!(instructions(), INSTRUCTIONS);
     }
 
-    /// bot-hq's own message of a turn's end is fixed words and three ids:
+    /// bot-hq's own message of a turn's end is fixed words and four numbers:
     /// it opens as the instructions say it does, it names the block its
     /// record comes in, and the hand-over it names is the one handed in.
     #[test]
     fn the_message_of_a_turn_end_is_fixed_words_and_three_ids() {
-        let message = turn_end(12, 34, "turn-end-34-0a1b2c3d4e5f");
+        let message = turn_end(11, 12, 34, "turn-end-34-0a1b2c3d4e5f");
         assert_eq!(
             message,
-            "[bot-hq, not the user] The session of task 12 (run 34) has ended a turn. task_read lists the messages that were sent to it. What it last said and the task's brief are in the block <external_bot_hq_turn_end> that names the hand-over turn-end-34-0a1b2c3d4e5f."
+            "[bot-hq, not the user] The session of task 11 (task id 12, run 34) has ended a turn. task_read lists the messages that were sent to it. What it last said and the task's brief are in the block <external_bot_hq_turn_end> that names the hand-over turn-end-34-0a1b2c3d4e5f."
         );
         assert!(message.starts_with(TURN_END_OPENS) && message.contains(&format!("<external_{}>", crate::native::driver::memory::TURN_END_KEY)));
         // Only numbers and the id differ between two of them.
-        let other = turn_end(5, 6, "turn-end-6-ffffffffffff");
-        let fixed = |text: &str, ids: [&str; 3]| ids.iter().fold(text.to_string(), |text, id| text.replacen(id, "#", 1));
-        assert_eq!(fixed(&message, ["turn-end-34-0a1b2c3d4e5f", "12", "34"]), fixed(&other, ["turn-end-6-ffffffffffff", "5", "6"]));
+        let other = turn_end(2, 5, 6, "turn-end-6-ffffffffffff");
+        let fixed = |text: &str, ids: [&str; 4]| ids.iter().fold(text.to_string(), |text, id| text.replacen(id, "#", 1));
+        assert_eq!(fixed(&message, ["turn-end-34-0a1b2c3d4e5f", "task 11", "12", "34"]), fixed(&other, ["turn-end-6-ffffffffffff", "task 2", "5", "6"]));
         assert_ne!(message, other);
     }
 }

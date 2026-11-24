@@ -538,6 +538,9 @@ enum Left {
 #[derive(Debug, Clone)]
 pub struct TaskTurnEnd {
     pub count: i64,
+    /// The task's number in its project: what the planner shows, and what
+    /// the user calls it.
+    pub number: i64,
     /// The task and the run, by their ids: read from bot-hq's own records.
     pub task: i64,
     pub run: i64,
@@ -587,6 +590,8 @@ impl Own {
 struct Untold {
     run: i64,
     task: i64,
+    /// The task's number in its project.
+    number: i64,
     count: i64,
     at: Option<String>,
 }
@@ -1399,7 +1404,7 @@ impl Keeper {
                     // Reserved here and now: no other turn end is taken until this one is over.
                     let request = format!("turn-end-{}-{}", ended.run, &uuid::Uuid::new_v4().simple().to_string()[..12]);
                     let (over, through) = oneshot::channel();
-                    let text = prompts::turn_end(ended.task, ended.run, &request);
+                    let text = prompts::turn_end(ended.number, ended.task, ended.run, &request);
                     let handed = HandedOver { id: request.clone(), task: ended.task, run: ended.run, last_message: ended.last_message };
                     // Told as being saved before its saving begins, like any message.
                     self.saving.insert(request.clone());
@@ -1681,7 +1686,7 @@ impl Keeper {
             return;
         };
         let request = format!("turn-ends-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let text = prompts::turn_ends_untold(&found.iter().map(|one| (one.task, one.run, one.count, one.at.clone())).collect::<Vec<_>>());
+        let text = prompts::turn_ends_untold(&found.iter().map(|one| (one.number, one.task, one.run, one.count, one.at.clone())).collect::<Vec<_>>());
         let carries: Vec<(i64, i64)> = found.iter().map(|one| (one.run, one.count)).collect();
         // Told as being saved before its saving begins, like any message.
         self.saving.insert(request.clone());
@@ -2386,8 +2391,8 @@ impl Keeper {
             Write::Untold { candidates } => Box::pin(async move {
                 gate.pass().await;
                 // The oldest first, and so many at most: the others stay untold, and go with the next.
-                let found = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
-                    "SELECT r.id, r.task_id, r.turn_ends, r.turn_end_at
+                let found = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>)>(
+                    "SELECT r.id, r.task_id, t.number, r.turn_ends, r.turn_end_at
                        FROM runs r JOIN tasks t ON t.id = r.task_id
                       WHERE t.project = ? AND r.turn_ends > MAX(r.told_turn_ends, COALESCE(r.told_unsure, 0))
                       ORDER BY r.turn_end_at, r.id LIMIT ?",
@@ -2396,7 +2401,7 @@ impl Keeper {
                 .bind(candidates)
                 .fetch_all(db.pool())
                 .await
-                .map(|rows| rows.into_iter().map(|(run, task, count, at)| Untold { run, task, count, at }).collect())
+                .map(|rows| rows.into_iter().map(|(run, task, number, count, at)| Untold { run, task, number, count, at }).collect())
                 .context("reading which turn ends the Driver was not told of");
                 Written::Untold(found)
             }),
@@ -5351,7 +5356,7 @@ mod tests {
     /// offered, and the offer by itself.
     fn turn_end_of_a_task(held_for: Duration) -> (TaskTurnEnd, Offer) {
         let offer = Offer::until(Instant::now() + held_for);
-        (TaskTurnEnd { count: 1, task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
+        (TaskTurnEnd { count: 1, number: 3, task: 3, run: 7, last_message: LastMessage::Given { text: "All tests pass. Shall I go on?".into(), cut: false }, offer: offer.clone() }, offer)
     }
 
     #[tokio::test]
@@ -5562,7 +5567,7 @@ mod tests {
 
         let asked = codex.takes("t2").await;
         let text = asked["input"][0]["text"].as_str().expect("the message's text").to_string();
-        assert!(text.starts_with("[bot-hq, not the user] The session of task 3 (run 7) has ended a turn."), "{text}");
+        assert!(text.starts_with("[bot-hq, not the user] The session of task 3 (task id 3, run 7) has ended a turn."), "{text}");
         let context = asked["additionalContext"].as_object().expect("the records");
         assert_eq!(context.len(), 6);
         assert_eq!(generations(&asked["additionalContext"]), [1; 6]);
@@ -5669,6 +5674,8 @@ mod tests {
         let (mut codex, _seen, first) = begun(&t).await;
         // The first turn runs. A session ends a turn meanwhile, and the hook's server says so.
         a_run(&t.db, 3, 7, 1, "2026-11-19T10:00:00.000Z").await;
+        // The planner shows the task as number 11; 3 is its id, which the tools take.
+        sqlx::query("UPDATE tasks SET number = 11 WHERE id = 3").execute(t.db.pool()).await.unwrap();
         t.drivers.untold(PROJECT);
         assert!(codex.hears_nothing().await, "the Driver was told of a turn's end while its own turn ran");
         assert_eq!(automated(&t.db).await.len(), 0);
@@ -5678,7 +5685,7 @@ mod tests {
         let heard = codex.hear().await;
         assert_eq!(heard["method"], "turn/start", "{heard}");
         let text = heard["params"]["input"][0]["text"].as_str().expect("the message's text").to_string();
-        assert_eq!(text, format!("{UNTOLD_OPENS}task 3 (run 7), turn end 1, at 2026-11-19T10:00:00.000Z. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report."));
+        assert_eq!(text, format!("{UNTOLD_OPENS}task 11 (task id 3, run 7), turn end 1, at 2026-11-19T10:00:00.000Z. Each may have gone on since. task_read shows what each last said and the messages it was sent; task_report reads a run's report."));
         // The six records, and the sixth says that no hand-over comes with this message.
         let context = heard["params"]["additionalContext"].as_object().expect("the records");
         let entry: Value = serde_json::from_str(context[memory::TURN_END_KEY]["value"].as_str().unwrap()).unwrap();
@@ -5706,7 +5713,7 @@ mod tests {
         turn_over(&mut codex, "t2").await;
         let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 3 (run 7), turn end 2, at 2026-11-19T10:05:00.000Z. ")), "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 11 (task id 3, run 7), turn end 2, at 2026-11-19T10:05:00.000Z. ")), "{text}");
         until_counts(&t.db, 7, (2, 2, None)).await;
         assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string()), Some("[[7,2]]".to_string())]);
         // Nothing is untold now: nothing more is said, whoever says that something may be there.
@@ -5738,15 +5745,15 @@ mod tests {
         let asked = codex.takes("t2").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
         // The twelve whose turn ends are the oldest: runs 13 down to 2.
-        let named: Vec<i64> = text.match_indices("(run ").map(|(at, _)| text[at + 5..].split(')').next().unwrap().parse().unwrap()).collect();
+        let named: Vec<i64> = text.match_indices(", run ").map(|(at, _)| text[at + 6..].split(')').next().unwrap().parse().unwrap()).collect();
         assert_eq!(named, (2..=13).rev().collect::<Vec<i64>>(), "{text}");
-        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 113 (run 13), turn end 1, at 2026-11-19T10:17:00.000Z; task 112 (run 12), ")), "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 113 (task id 113, run 13), turn end 1, at 2026-11-19T10:17:00.000Z; task 112 (task id 112, run 12), ")), "{text}");
         until_counts(&t.db, 13, (1, 1, None)).await;
         assert_eq!(counts(&t.db, 1).await, (1, 0, None), "a run the message did not name was settled by it");
         turn_over(&mut codex, "t2").await;
         let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 101 (run 1), turn end 1, at 2026-11-19T10:29:00.000Z. ")), "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 101 (task id 101, run 1), turn end 1, at 2026-11-19T10:29:00.000Z. ")), "{text}");
         until_counts(&t.db, 1, (1, 1, None)).await;
         turn_over(&mut codex, "t3").await;
         assert!(codex.hears_nothing().await);
@@ -5765,7 +5772,7 @@ mod tests {
         let (ended, _) = turn_end_of_a_task(Duration::from_secs(30));
         let _through = t.drivers.turn_ended(PROJECT, ended).await.expect("a Driver at rest took no turn end");
         let asked = codex.takes("t2").await;
-        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with("[bot-hq, not the user] The session of task 3 (run 7) has ended a turn.")));
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with("[bot-hq, not the user] The session of task 3 (task id 3, run 7) has ended a turn.")));
         until_counts(&t.db, 7, (1, 1, None)).await;
         assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string())]);
         // Its turn over, nothing is untold: no second telling of the same turn end.
@@ -5790,7 +5797,7 @@ mod tests {
         // It is told with what was not told, once the Driver is seen to be at rest again.
         t.drivers.untold(PROJECT);
         let asked = codex.takes("t3").await;
-        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with(&format!("{UNTOLD_OPENS}task 3 (run 7), turn end 2, at 2026-11-19T10:05:00.000Z. "))), "{asked}");
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.starts_with(&format!("{UNTOLD_OPENS}task 3 (task id 3, run 7), turn end 2, at 2026-11-19T10:05:00.000Z. "))), "{asked}");
         until_counts(&t.db, 7, (2, 2, None)).await;
     }
 
@@ -5823,8 +5830,8 @@ mod tests {
         turn_over(&mut codex, "t2").await;
         let asked = codex.takes("t3").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert_eq!(text.matches("(run ").count(), 1);
-        assert!(text.contains("(run 13)"));
+        assert_eq!(text.matches(", run ").count(), 1);
+        assert!(text.contains(", run 13)"));
         until_counts(&t.db, 13, (1, 1, None)).await;
     }
 
@@ -5856,7 +5863,7 @@ mod tests {
         another_turn_end(&t.db, 7, "2026-11-19T10:09:00.000Z").await;
         t.drivers.untold(PROJECT);
         let asked = codex.takes("t3").await;
-        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (run 7), turn end 2, at 2026-11-19T10:09:00.000Z")), "{asked}");
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (task id 3, run 7), turn end 2, at 2026-11-19T10:09:00.000Z")), "{asked}");
         until_counts(&t.db, 7, (2, 2, Some(1))).await;
     }
 
@@ -5879,7 +5886,7 @@ mod tests {
         // The next time something may be there, it is named again, in another message.
         t.drivers.untold(PROJECT);
         let asked = codex.takes("t2").await;
-        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (run 7), turn end 1, at 2026-11-19T10:00:00.000Z")), "{asked}");
+        assert!(asked["input"][0]["text"].as_str().is_some_and(|text| text.contains("task 3 (task id 3, run 7), turn end 1, at 2026-11-19T10:00:00.000Z")), "{asked}");
         until_counts(&t.db, 7, (1, 1, None)).await;
         assert_eq!(carried(&t.db).await, [Some("[[7,1]]".to_string()), Some("[[7,1]]".to_string())]);
     }
@@ -5942,7 +5949,7 @@ mod tests {
         turn_over(&mut codex, "t1").await;
         let asked = codex.takes("t2").await;
         let text = asked["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 4 (run 8), turn end 1, at 2026-11-19T10:01:00.000Z. ")) && !text.contains("run 7"), "{text}");
+        assert!(text.starts_with(&format!("{UNTOLD_OPENS}task 4 (task id 4, run 8), turn end 1, at 2026-11-19T10:01:00.000Z. ")) && !text.contains("run 7"), "{text}");
         until_counts(&t.db, 8, (1, 1, None)).await;
         assert_eq!(counts(&t.db, 7).await, (2, 0, Some(2)));
     }
