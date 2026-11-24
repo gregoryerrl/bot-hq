@@ -398,7 +398,9 @@ ALTER TABLE runs ADD COLUMN identity_doubt TEXT;
 ///
 /// And a table, `turn_end_receipts`: **one row for each turn end a hook
 /// reported and that was counted** (the run, the prompt id the hook named,
-/// bot-hq's time). It is what tells a `turn_duration` row of the record
+/// bot-hq's time). The prompt id is `NULL` for a hook that named none (an
+/// earlier build's) or named what is no id: such a receipt is matched to a
+/// row of the record by its time alone. It is what tells a `turn_duration` row of the record
 /// that was heard from one that was not, and it is taken away when its row
 /// is judged. One per counted hook, so that two hooks between two readings
 /// of the record leave two.
@@ -419,7 +421,7 @@ const TURN_END_RECEIPTS: &str = "
 CREATE TABLE IF NOT EXISTS turn_end_receipts (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id    INTEGER NOT NULL REFERENCES runs(id),
-    prompt_id TEXT NOT NULL,
+    prompt_id TEXT,
     heard_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS turn_end_receipts_of_run ON turn_end_receipts (run_id, id);
