@@ -187,6 +187,18 @@ impl std::fmt::Debug for McpTokenProof {
 
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
+    /// A native task's session ended a turn that the planner tells of
+    /// (`native::area::TurnEndSeen`): journaled for controllers as
+    /// `native_turn_end` under the session id `native:<project>`, and of no
+    /// interest to anybody else.
+    NativeTurnEnd {
+        project: String,
+        task: i64,
+        number: i64,
+        run: i64,
+        count: i64,
+        failed: Option<String>,
+    },
     /// Configuration saved outside the desktop editor.
     ConfigurationChanged,
     PendingChoice(PendingChoice),

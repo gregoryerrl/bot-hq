@@ -239,6 +239,24 @@ impl ControlEventJournal {
                     })
                     .await;
             }
+            // One row for each turn end of a run, however often its count is said: the run and
+            // the count are its identity. The session id is the project's own pseudo-session, which
+            // a watch may name; no real session has a colon in its id's first six characters.
+            SignalingEvent::NativeTurnEnd { project, task, number, run, count, failed } => {
+                let how = match failed {
+                    Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
+                    None => String::new(),
+                };
+                return self
+                    .insert_once(&storage, NewControlEvent {
+                        session_id: crate::storage::native_event_session(project),
+                        kind: "native_turn_end".into(),
+                        ref_id: Some(format!("run-{run}-turn-{count}")),
+                        detail: Some(cut(&format!("task {number} (task id {task}, run {run}) of `{project}` has ended a turn (its turn end {count}){how}. app_control native task_read shows what it last said."))),
+                        ..Default::default()
+                    })
+                    .await;
+            }
             SignalingEvent::HaltsCleared { session_id } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "halt_cleared".into(),
@@ -441,6 +459,43 @@ mod tests {
 
     async fn rows(storage: &Storage) -> Vec<crate::storage::ControlEvent> {
         storage.control_events_page(0, None, None, 100).await.unwrap().events
+    }
+
+    /// A native task's turn end is one row for each count of its run, however
+    /// often the count is said, under the project's own pseudo-session; a
+    /// watch that names the kind (and, if it names sessions, that one) takes
+    /// it as pending, and a watch that names no kinds does not: a turn end
+    /// is no state that needs a controller by itself.
+    #[tokio::test]
+    async fn a_native_turn_end_is_one_row_for_each_count_and_only_a_watch_that_names_it_takes_it() {
+        let (bridge, storage, journal) = fixture().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let named = bridge.control_watch_upsert(&storage, &actor, "turns", Some(vec!["native:pilot".into()]), Some(vec!["native_turn_end".into()]), false).await.unwrap();
+        let every = bridge.control_watch_upsert(&storage, &actor, "every", None, Some(vec!["native_turn_end".into()]), false).await.unwrap();
+        let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
+        let other = bridge.control_watch_upsert(&storage, &actor, "other", Some(vec!["native:elsewhere".into()]), Some(vec!["native_turn_end".into()]), false).await.unwrap();
+        for bad in ["native:", "native: ", "nativex"] {
+            let refused = bridge.control_watch_upsert(&storage, &actor, "bad", Some(vec![bad.into()]), None, false).await.unwrap_err().to_string();
+            assert!(refused.contains("does not exist"), "{bad}: {refused}");
+        }
+        let ended = |count: i64, failed: Option<&str>| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 33, count, failed: failed.map(str::to_string) };
+        for event in [ended(4, None), ended(4, None), ended(5, Some("server_error"))] {
+            journal.record(&event).await;
+        }
+        let rows = rows(&storage).await;
+        assert_eq!(rows.iter().map(|r| (r.session_id.as_str(), r.kind.as_str(), r.ref_id.as_deref())).collect::<Vec<_>>(), [("native:pilot", "native_turn_end", Some("run-33-turn-4")), ("native:pilot", "native_turn_end", Some("run-33-turn-5"))]);
+        let (first, second) = (rows[0].detail.as_deref().unwrap(), rows[1].detail.as_deref().unwrap());
+        assert!(first.starts_with("task 11 (task id 31, run 33) of `pilot` has ended a turn (its turn end 4).") && !first.contains("API error"), "{first}");
+        assert!(second.contains("was ended by an API error (server_error)"), "{second}");
+        let page = storage.control_events_page(0, Some(&["native:pilot".to_string()]), Some(&["native_turn_end".to_string()]), 10).await.unwrap();
+        assert_eq!(page.events.len(), 2);
+        let pending = |watch: &crate::storage::ControlWatch| {
+            let (storage, id) = (storage.clone(), watch.request_id.clone());
+            async move { storage.control_watch(actor.participant_id, &id).await.unwrap().unwrap().pending_since }
+        };
+        assert_eq!((pending(&named).await, pending(&every).await), (Some(rows[0].id), Some(rows[0].id)));
+        assert_eq!((pending(&default).await, pending(&other).await), (None, None));
     }
 
     /// Every journaled variant lands as its kind with the fields a controller

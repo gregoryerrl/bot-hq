@@ -122,7 +122,29 @@ pub struct Config {
     /// The projects' Drivers. `None`: this area keeps none, and says so to
     /// whoever asks for one.
     pub driver: Option<DriverSetup>,
+    /// Who else is told of a turn's end that was counted on a run, beside
+    /// the project's Driver: the app's own journal for controllers. `None`:
+    /// nobody.
+    pub turn_ends: Option<TurnEnds>,
 }
+
+/// A turn's end that was counted on a run, as it is said outside the area:
+/// read from the area's own records when the count was said. `count` is how
+/// many turn ends the run has by then; `failed` is the API error that ended
+/// the run's last turn, when the run's record has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEndSeen {
+    pub project: String,
+    pub task: i64,
+    pub number: i64,
+    pub run: i64,
+    pub count: i64,
+    pub failed: Option<String>,
+}
+
+/// Whoever is told of a turn's end outside the area. It is called from the
+/// hook's server and from the watcher, and must not wait.
+pub type TurnEnds = Arc<dyn Fn(TurnEndSeen) + Send + Sync>;
 
 impl Config {
     /// The area as the app runs it: the real `claude`, the real Codex for
@@ -152,6 +174,7 @@ impl Config {
             watch_pace: watch::Pace::default(),
             view_pace: view::Pace::default(),
             driver: Some(DriverSetup { world: Arc::new(world), limits: Limits::default() }),
+            turn_ends: None,
         }
     }
 }
@@ -232,6 +255,8 @@ pub struct Native {
     watcher: Arc<Watcher>,
     /// The keepers of the projects' Drivers. `None`: this area keeps none.
     drivers: Option<Arc<Drivers>>,
+    /// Who else is told of a counted turn end ([`Config::turn_ends`]).
+    turn_ends: Option<TurnEnds>,
     /// The one folder that holds every project's native checkout: where a
     /// run's report is reached from ([`Self::report`]).
     checkouts_dir: PathBuf,
@@ -282,14 +307,15 @@ impl Native {
         }
         // A turn's end the watcher counts from a session's record is said to the Drivers as one
         // the hook's server counted is: there may be one a Driver was not told of.
-        let told = drivers.as_ref().map(|drivers| drivers_counted(db.clone(), Arc::clone(drivers)));
+        let told = counted_by(db.clone(), drivers.clone(), config.turn_ends.clone());
         let watcher =
             Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace).telling(told));
         let tasks = Arc::new(Tasks::new(db.clone(), config.files));
         let waiting_tick = config.watch_pace.look;
         let (last_push, library_pace) = (config.last_push, config.library_pace);
         let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
-        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, drivers, checkouts_dir, watching: None,
+        let turn_ends = config.turn_ends;
+        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, drivers, turn_ends, checkouts_dir, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -332,7 +358,7 @@ impl Native {
         let offered = self.drivers.as_ref().map(|drivers| Offered {
             moment: drivers_moment(self.db.clone(), Arc::clone(drivers)),
             wait: crate::native::hook::TURN_END_WAIT,
-            counted: Some(drivers_counted(self.db.clone(), Arc::clone(drivers))),
+            counted: counted_by(self.db.clone(), Some(Arc::clone(drivers)), self.turn_ends.clone()),
         });
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind_with(socket, self.follow_ups.clone(), offered).await?));
         // Making the server waited: the word may have come meanwhile. Asked again, so that
@@ -1072,6 +1098,40 @@ fn drivers_counted(db: NativeDb, drivers: Arc<Drivers>) -> Counted {
     })
 }
 
+/// Everybody who is told that a turn's end was counted on a run: the
+/// project's Driver ([`drivers_counted`]), and whoever the app named beside
+/// it ([`Config::turn_ends`]), which is told the run's task and its count as
+/// the area's records have them at that moment. The same count can be said
+/// more than once: whoever is told keeps what it has by the run and the
+/// count. `None` when there is nobody to tell.
+#[cfg(unix)]
+fn counted_by(db: NativeDb, drivers: Option<Arc<Drivers>>, also: Option<TurnEnds>) -> Option<Counted> {
+    let to_drivers = drivers.map(|drivers| drivers_counted(db.clone(), drivers));
+    if to_drivers.is_none() && also.is_none() {
+        return None;
+    }
+    Some(Arc::new(move |run: i64| {
+        let (db, to_drivers, also) = (db.clone(), to_drivers.clone(), also.clone());
+        Box::pin(async move {
+            if let Some(also) = also {
+                let seen: Result<Option<(String, i64, i64, i64, Option<String>)>, _> = sqlx::query_as(
+                    "SELECT t.project, t.id, t.number, r.turn_ends, CASE WHEN r.failed_turn_at IS NOT NULL THEN COALESCE(r.failed_turn_error, 'unknown') END
+                       FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ? AND r.turn_ends > 0",
+                )
+                .bind(run)
+                .fetch_optional(db.pool())
+                .await;
+                if let Ok(Some((project, task, number, count, failed))) = seen {
+                    also(TurnEndSeen { project, task, number, run, count, failed });
+                }
+            }
+            if let Some(to_drivers) = to_drivers {
+                to_drivers(run).await;
+            }
+        })
+    }))
+}
+
 /// The project a task belongs to. `None` when that cannot be told: whoever
 /// is told then reads every project again.
 async fn project_of(db: &NativeDb, task: i64) -> Option<String> {
@@ -1352,6 +1412,7 @@ mod tests {
                 // No long wait for a client that does not leave.
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
                 driver: None,
+                turn_ends: None,
             }
         }
 
@@ -1649,9 +1710,15 @@ mod tests {
         let driven = Arc::new(TestWorld::default());
         let limits = Limits { start: Duration::from_secs(5), reap: Duration::from_secs(2), own_end: Duration::from_millis(200) };
         let held = Duration::from_millis(900);
+        // Who else is told of a counted turn end (the app's journal for controllers): what it was told.
+        let also: Arc<Mutex<Vec<TurnEndSeen>>> = Arc::default();
         let config = Config {
             driver: Some(DriverSetup { world: Arc::clone(&driven) as Arc<dyn keep::World>, limits }),
             watch_pace: watch::Pace { turn_ends_held: held, ..w.config().watch_pace },
+            turn_ends: Some({
+                let also = Arc::clone(&also);
+                Arc::new(move |seen| also.lock().unwrap().push(seen))
+            }),
             ..w.config()
         };
         let area = Native::bring_up(config, Wanted::told(false)).await.expect("the area starts");
@@ -1691,6 +1758,7 @@ mod tests {
         drivers.untold("pilot");
         if began.elapsed() < held / 2 {
             assert!(codex.hears_nothing().await, "a held turn end was told to a Driver at rest");
+            assert_eq!(*also.lock().unwrap(), [], "a held turn end was said outside the area");
         }
         // The hold runs out: told once, by the run's newest count.
         let asked = codex.takes("t2").await;
@@ -1712,6 +1780,43 @@ mod tests {
         assert_eq!(printed, "");
         eventually_async("the fourth is told", || async { counts().await == (4, 4, None) }).await;
         assert!(codex.hears_nothing().await);
+        // Outside the area the same two were said, as the Driver was told them: the run by its
+        // count when its hold ran out, and the turn end that left nothing in flight. A count
+        // may be said more than once; no other count was.
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None };
+        let mut said = also.lock().unwrap().clone();
+        said.dedup();
+        assert_eq!(said, [seen(3), seen(4)]);
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// Who is told of a counted turn end outside the area is told what the
+    /// area's records hold of the run then: its task by both numbers, its
+    /// count, and the API error on record for its last turn. A run with no
+    /// turn end, and a run there is not, are said to nobody; with nobody to
+    /// tell there is nothing to call.
+    #[tokio::test]
+    async fn a_counted_turn_end_is_said_outside_the_area_as_the_records_have_it() {
+        let w = World::new();
+        let area = w.up().await;
+        w.a_running_task(&area).await;
+        assert!(counted_by(area.db.clone(), None, None).is_none());
+        let also: Arc<Mutex<Vec<TurnEndSeen>>> = Arc::default();
+        let counted = counted_by(area.db.clone(), None, Some({
+            let also = Arc::clone(&also);
+            Arc::new(move |seen| also.lock().unwrap().push(seen))
+        }))
+        .expect("somebody is told");
+        counted(1).await;
+        counted(7).await;
+        assert_eq!(*also.lock().unwrap(), [], "a run with no turn end, or no run at all, was said");
+        sqlx::query("UPDATE tasks SET number = 11 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET turn_ends = 4 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        counted(1).await;
+        sqlx::query("UPDATE runs SET turn_ends = 5, failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        counted(1).await;
+        let seen = |count: i64, failed: Option<&str>| TurnEndSeen { project: "pilot".into(), task: 1, number: 11, run: 1, count, failed: failed.map(str::to_string) };
+        assert_eq!(*also.lock().unwrap(), [seen(4, None), seen(5, Some("server_error"))]);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

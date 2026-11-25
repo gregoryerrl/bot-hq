@@ -35,8 +35,18 @@ pub fn default_kind_matches(kind: &str, detail: Option<&str>) -> bool {
 pub const WATCHABLE_KINDS: &[&str] = &[
     "message", "decision_pending", "decision_resolved", "halt_declared", "halt_cleared", "session_closed", "health",
     "activity", "gate_urgent", "participant_changed", "doc_changed", "findings_changed", "phase_vote",
-    "journal_restart", "journal_gap", "watch_dropped",
+    "journal_restart", "journal_gap", "watch_dropped", "native_turn_end",
 ];
+
+/// The prefix of the pseudo-session a native project's events are journaled
+/// under (`native:<project>`): what a watch's `sessions` may name beside
+/// real sessions.
+pub const NATIVE_EVENT_PREFIX: &str = "native:";
+
+/// The session id a native project's events carry in the journal.
+pub fn native_event_session(project: &str) -> String {
+    format!("{NATIVE_EVENT_PREFIX}{project}")
+}
 /// How many watches one controller may hold.
 pub const MAX_WATCHES_PER_CONTROLLER: usize = 8;
 

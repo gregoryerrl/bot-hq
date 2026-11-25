@@ -159,6 +159,13 @@ impl SignalingBridge {
         let _ = self.native.set((Arc::downgrade(native), Arc::downgrade(self)));
     }
 
+    /// Say a native task's counted turn end to whoever listens to the bridge:
+    /// the control-event journal keeps it for controllers' watches. It never
+    /// waits, and nobody listening is no failure.
+    pub fn native_turn_end(&self, seen: crate::native::area::TurnEndSeen) {
+        let _ = self.event_tx.send(SignalingEvent::NativeTurnEnd { project: seen.project, task: seen.task, number: seen.number, run: seen.run, count: seen.count, failed: seen.failed });
+    }
+
     fn native_owner(&self) -> Result<Arc<NativeHandle>> {
         self.native.get().and_then(|(owner, _)| owner.upgrade()).context("the native planner is not part of this run of bot-hq")
     }
@@ -630,6 +637,7 @@ mod chain {
             watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
             view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
             driver: None,
+            turn_ends: None,
         };
         owner.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         for _ in 0..1000 {

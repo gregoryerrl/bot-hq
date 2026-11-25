@@ -436,7 +436,11 @@ pub fn start(
     native.begin(move |wanted| async move {
         let exe = std::env::current_exe().map_err(|failed| format!("where the bot-hq program is could not be told: {failed}"))?;
         let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
-        let area = Native::bring_up(Config::real(local_dir, exe, home, Library::new(bridge), terminals, owner, search), wanted.clone()).await?;
+        // A turn's end the planner tells of is said to the bridge too, for controllers' watches.
+        let journal = Arc::clone(&bridge);
+        let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals, owner, search);
+        config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
+        let area = Native::bring_up(config, wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
         if wanted.still() {
             forward_changes(area.changes(), move |change| emit(change));

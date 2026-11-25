@@ -4087,11 +4087,23 @@ project, …}`; an operation that is not in that file's table is refused.
   credentials taken out, a revision only from a read's receipt. One set of
   tools is kept for each controller participant and project. A refusal of
   theirs is an answer with `did: false`, not an error.
+- **A wake at a task's turn end.** The area says a counted turn end to a
+  sink beside the project's Driver (`native::area::Config::turn_ends`,
+  `counted_by`): the same moments at which a Driver is told, so a turn end
+  that leaves the session's own work in flight is held back here too, and
+  one that the watcher counts from a session's record after a restart is
+  said then. The app's sink is the bridge
+  (`SignalingBridge::native_turn_end`, a `SignalingEvent::NativeTurnEnd`),
+  and the control-event journal keeps it as kind `native_turn_end` under
+  the pseudo-session `native:<project>`, one row for each count of a run
+  (`ref_id` `run-<run>-turn-<count>`), with the task's two numbers and the
+  API error on record for the run's last turn in its detail. A watch takes
+  it only when it names the kind; its `sessions` may name `native:<project>`.
+  It is never among a watch's default kinds.
 - **Not offered:** a task's terminal, Claude Code's interactive trust prompt
   for a new checkout (a start that needs it is refused with that reason, and
-  the user answers the prompt in the planner), the project Drivers' own
-  conversations, and any notice of a task's turn end: a controller reads the
-  task again at its own wake-ups.
+  the user answers the prompt in the planner), and the project Drivers' own
+  conversations.
 
 ## The menu bar (an opt-in preference, macOS)
 

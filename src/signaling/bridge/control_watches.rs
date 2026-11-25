@@ -722,6 +722,11 @@ impl SignalingBridge {
                 actor.session_id
             );
             for target in targets {
+                // A native project's events are journaled under `native:<project>`: no session
+                // of that id exists, and none can (the project is checked when its events are read).
+                if target.strip_prefix(crate::storage::NATIVE_EVENT_PREFIX).is_some_and(|project| !project.trim().is_empty()) {
+                    continue;
+                }
                 anyhow::ensure!(storage.get_session(target).await?.is_some(), "session {target} does not exist");
             }
         }
