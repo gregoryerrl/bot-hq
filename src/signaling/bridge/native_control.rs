@@ -137,8 +137,15 @@ fn nothing_left(args: &Map<String, Value>, operation: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a change made in the area, picked out of its answer for the audit
-/// row: the ids by which the planner's own rows are found.
+/// What a change came to in the area, picked out of its answer for the
+/// audit row: the ids by which the planner's own rows are found, and the
+/// words that say whether it was done (an operation's `state` and `code`,
+/// the tools' `did`, and the like), with the start of what was said of it.
+/// An answer is no proof that a change was made: a stop that was not
+/// confirmed and a removal that was refused are answers too, and a repeat
+/// under the request's id has to say the same as the first call did
+/// (EYES-2 a3b745e2). What the request itself named stands; the first of a
+/// word that is found is kept, the answer's own before what it holds.
 fn made(answer: &Value, into: &mut Map<String, Value>) {
     let Some(object) = answer.as_object() else { return };
     for (key, value) in object {
@@ -146,10 +153,44 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
             "op" | "run" | "tag" | "request" | "task" | "number" if value.is_i64() || value.is_string() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
-            "report" | "answer" | "sent_again" => made(value, into),
+            "state" | "code" | "outcome" | "status" if value.is_string() => {
+                into.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            "did" | "dropped" | "hold" | "saved" | "withdrawn" | "registered" | "enabled" | "resumed" | "paused" | "changed" | "every_session_seen_stopped" if value.is_boolean() => {
+                into.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            "text" => {
+                if let Some(text) = value.as_str() {
+                    into.entry("said".to_string()).or_insert_with(|| json!(&text[..crate::text::floor_char_boundary(text, 400)]));
+                }
+            }
             _ => {}
         }
     }
+    // After the answer's own words: what it holds of an operation.
+    for inner in ["answer", "report", "sent_again"] {
+        if let Some(inner) = object.get(inner) {
+            made(inner, into);
+        }
+    }
+}
+
+/// Whether a call's record says that the change was made: the tools' own
+/// word first, then a message sent again, then an operation's state, then a
+/// message dropped. A record with none of them is of an operation that
+/// answers only when it has done what was asked.
+fn was_made(recorded: &Value) -> bool {
+    if let Some(did) = recorded["did"].as_bool() {
+        return did;
+    }
+    // A message sent again (`sent_again`): `queued` is the message waiting anew; `run_over` is none.
+    if matches!(recorded["operation"].as_str(), Some("message_send_again")) {
+        return recorded["outcome"] == "queued";
+    }
+    if let Some(state) = recorded["state"].as_str() {
+        return state == "succeeded";
+    }
+    recorded["dropped"].as_bool().unwrap_or(true)
 }
 
 impl SignalingBridge {
@@ -249,15 +290,19 @@ impl SignalingBridge {
                 anyhow::ensure!(first_detail["request_sha"] == detail["request_sha"], "`request_id` {id} was used for another {operation} (audit {first}): a request_id names one request. Nothing was done; ask under a new id");
                 detail.insert("repeat_of".into(), json!(first));
                 let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail).to_string()).bind(audit).execute(storage.pool()).await;
-                let mut made_then = Map::new();
-                made(&first_detail, &mut made_then);
-                let means = match (outcome.as_str(), first_detail["did"].as_bool()) {
-                    ("ok", Some(false)) => "This request was asked before under this request_id and was answered with a refusal or a wait (`first_did` false): nothing was done then that this would repeat, and it was NOT asked again. Read the task, then ask under a new request_id.",
-                    ("ok", _) => "This request was asked before under this request_id and went through: it was NOT made again. `made` names what it made in the planner; read the task for what became of it.",
+                // What the first call recorded of itself, as it is: its ids and the words of its outcome.
+                let mut recorded = first_detail.as_object().cloned().unwrap_or_default();
+                for own in ["request_id", "request_sha", "error"] {
+                    recorded.remove(own);
+                }
+                let first_made = (outcome == "ok").then(|| was_made(&first_detail));
+                let means = match (outcome.as_str(), first_made) {
+                    ("ok", Some(true)) => "This request was asked before under this request_id, and its record says the change was made: it was NOT made again. `first_result` holds the ids of what it made in the planner; read the task for what became of it.",
+                    ("ok", _) => "This request was asked before under this request_id and was ANSWERED, but its record does NOT say the change was made (`first_result`: an operation whose state is not `succeeded`, a refusal, or a wait). It was NOT asked again. Read the task and the operation `first_result` names, then ask under a new request_id if it is still wanted.",
                     ("failed", _) => "This request was asked before under this request_id and failed with `error`: it was NOT asked again. If the error says that nothing was changed, ask under a new request_id; otherwise read the task first.",
                     _ => "This request was asked before under this request_id and no end of it is on record: it may be under way still, or bot-hq was stopped while it ran. It was NOT asked again. Read the task to see what became of it before asking under a new request_id.",
                 };
-                return Ok(json!({"repeated": true, "request_id": id, "first_audit_id": first, "first_outcome": outcome, "first_did": first_detail.get("did"), "made": made_then, "error": first_detail.get("error"), "means": means}));
+                return Ok(json!({"repeated": true, "request_id": id, "first_audit_id": first, "first_outcome": outcome, "first_made": first_made, "first_result": recorded, "error": first_detail.get("error"), "means": means}));
             }
             // This call is the first under its id: said before anything is asked of the area, and
             // not asked at all when that cannot be said.
@@ -308,8 +353,6 @@ impl SignalingBridge {
         if let (false, Some(may)) = (answer.success, may) {
             may().await?;
         }
-        // Whether the tools did it is part of the call's record: a repeat under its id says so.
-        detail.insert("did".into(), json!(answer.success));
         let said = serde_json::from_str::<Value>(&answer.text).unwrap_or(Value::String(answer.text));
         Ok(json!({"project": project, "did": answer.success, "answer": said}))
     }
@@ -518,17 +561,44 @@ mod tests {
         }
     }
 
-    /// What a change made is picked out of its answer, wherever the answer
-    /// keeps it, and nothing else is.
+    /// What a change came to is picked out of its answer, wherever the
+    /// answer keeps it: the ids, the words of its outcome and the start of
+    /// what was said. What the request named stands, the answer's own word
+    /// goes before what it holds, and nothing else is kept.
     #[test]
-    fn what_a_change_made_is_named_for_the_audit() {
+    fn what_a_change_came_to_is_named_for_the_audit() {
         let mut into = Map::new();
-        made(&json!({"project": "pilot", "did": true, "answer": {"op": 41, "run": 9, "tag": "fu-0123456789ab", "text": "secret words", "means": "…"}}), &mut into);
-        assert_eq!(Value::Object(into), json!({"op": 41, "run": 9, "tag": "fu-0123456789ab"}));
+        made(&json!({"project": "pilot", "did": true, "answer": {"op": 41, "run": 9, "tag": "fu-0123456789ab", "state": "nothing_to_do", "code": "waits_for_the_turn_end", "text": "x".repeat(900), "means": "…", "did": false}}), &mut into);
+        assert_eq!(into.remove("said").unwrap().as_str().unwrap().len(), 400);
+        assert_eq!(Value::Object(into), json!({"did": true, "op": 41, "run": 9, "tag": "fu-0123456789ab", "state": "nothing_to_do", "code": "waits_for_the_turn_end"}));
         let mut into = Map::new();
         into.insert("task".into(), json!(3));
-        made(&json!({"task": 4, "report": {"op": 7, "run": null, "state": "failed", "code": "run_changed", "text": "…"}}), &mut into);
-        assert_eq!(Value::Object(into), json!({"task": 3, "op": 7}), "what the request named stands, and a null is no id");
+        made(&json!({"task": 4, "report": {"op": 7, "run": null, "state": "failed", "code": "run_changed", "text": "Nothing was done"}}), &mut into);
+        assert_eq!(Value::Object(into), json!({"task": 3, "op": 7, "state": "failed", "code": "run_changed", "said": "Nothing was done"}), "what the request named stands, and a null is no id");
+    }
+
+    /// Whether a call's record says its change was made. An answer alone
+    /// never does: an operation that did not succeed, a refusal of the
+    /// tools', a message that was not dropped and one that could not be sent
+    /// again are records of a change that was NOT made.
+    #[test]
+    fn a_record_says_a_change_was_made_only_when_its_own_words_do() {
+        for (recorded, made) in [
+            (json!({"operation": "task_stop", "op": 7, "state": "succeeded", "code": "stopped"}), true),
+            (json!({"operation": "task_stop", "op": 7, "state": "unknown", "code": "stop_not_confirmed"}), false),
+            (json!({"operation": "task_remove", "op": 8, "state": "failed", "code": "remove_refused"}), false),
+            (json!({"operation": "task_start", "did": false, "state": "waiting", "request": 3}), false),
+            // The tools' word goes first: a message that was saved is saved, whatever became of sending it on.
+            (json!({"operation": "task_follow_up", "did": true, "state": "nothing_to_do", "tag": "fu-0123456789ab"}), true),
+            (json!({"operation": "message_cancel", "dropped": false}), false),
+            (json!({"operation": "message_cancel", "dropped": true}), true),
+            (json!({"operation": "message_send_again", "outcome": "queued", "state": "nothing_to_do"}), true),
+            (json!({"operation": "message_send_again", "outcome": "run_over"}), false),
+            (json!({"operation": "task_hold", "hold": true}), true),
+            (json!({"operation": "project_set_limit"}), true),
+        ] {
+            assert_eq!(was_made(&recorded), made, "{recorded}");
+        }
     }
 }
 
@@ -777,10 +847,13 @@ mod chain {
         assert_eq!(listed["projects"].as_array().unwrap().iter().map(|one| one["project"].as_str().unwrap()).collect::<Vec<_>>(), ["pilot"]);
         assert_eq!(w.audited().await, ("native_projects".to_string(), "ok".to_string(), json!({"operation": "projects"})));
 
+
         let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "Fix the export button", "brief": "Make it download a CSV."})).await.unwrap();
         assert_eq!(made["did"], true, "{made}");
         let task = made["answer"]["task"].as_i64().expect("the new task's id");
-        assert_eq!(w.audited().await, ("native_task_write".to_string(), "ok".to_string(), json!({"operation": "task_write", "project": "pilot", "did": true, "task": task, "number": 1})));
+        let (operation, outcome, detail) = w.audited().await;
+        assert_eq!((operation.as_str(), outcome.as_str()), ("native_task_write", "ok"));
+        assert_eq!((detail["project"].clone(), detail["did"].clone(), detail["task"].clone(), detail["number"].clone(), detail["status"].clone()), (json!("pilot"), json!(true), json!(task), json!(1), json!("idea")), "{detail}");
 
         let marked = w.ask(json!({"operation": "task_mark", "project": "pilot", "task": task, "status": "agreed"})).await.unwrap();
         assert_eq!((marked["did"].clone(), marked["answer"]["status"].clone()), (json!(true), json!("agreed")), "{marked}");
@@ -943,7 +1016,7 @@ mod chain {
         let first_audit: i64 = sqlx::query_scalar("SELECT MAX(id) FROM application_control_audit").fetch_one(w.storage.pool()).await.unwrap();
         // The same fields in another order are the same request.
         let again = w.ask(json!({"request_id": "m-1", "text": "Go on.", "run": 1, "task": task, "project": "pilot", "operation": "task_follow_up"})).await.unwrap();
-        assert_eq!((again["repeated"].clone(), again["first_audit_id"].clone(), again["first_outcome"].clone(), again["made"]["tag"].clone()), (json!(true), json!(first_audit), json!("ok"), json!(tag)), "{again}");
+        assert_eq!((again["repeated"].clone(), again["first_audit_id"].clone(), again["first_outcome"].clone(), again["first_made"].clone(), again["first_result"]["tag"].clone()), (json!(true), json!(first_audit), json!("ok"), json!(true), json!(tag)), "{again}");
         assert_eq!(messages().await, 1, "a repeated request was made again");
         assert_eq!(w.audited().await.2["repeat_of"], json!(first_audit));
         // Another request under the same id is refused, and one under no id is made as ever.
@@ -951,17 +1024,37 @@ mod chain {
         assert_eq!(messages().await, 1);
         w.ask(json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 1, "text": "Go on."})).await.unwrap();
         assert_eq!(messages().await, 2);
-        // Two at once under one id: one message.
+        // Two at once under one id: one message. A third call follows the call that made it,
+        // whichever of the two has the lower audit id.
         let (a, b) = tokio::join!(w.ask(message("m-2", "And this.")), w.ask(message("m-2", "And this.")));
-        let repeats = [a.unwrap(), b.unwrap()].iter().filter(|answer| answer["repeated"] == true).count();
-        assert_eq!((repeats, messages().await), (1, 3));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (made_it, repeat) = if a["repeated"] == true { (&b, &a) } else { (&a, &b) };
+        assert_eq!((repeat["repeated"].clone(), made_it["repeated"].clone(), messages().await), (json!(true), Value::Null, 3));
+        let third = w.ask(message("m-2", "And this.")).await.unwrap();
+        assert_eq!((third["first_audit_id"].clone(), third["first_result"]["tag"].clone(), third["first_made"].clone()), (repeat["first_audit_id"].clone(), made_it["answer"]["tag"].clone(), json!(true)), "{third}");
+        assert_eq!(messages().await, 3);
         // A first call that failed is not tried again under its id, and its failure is said.
         let failing = json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 99, "text": "Go on.", "request_id": "m-3"});
         let failed = w.ask(failing.clone()).await.unwrap();
         assert_eq!(failed["did"], false, "{failed}");
         let again = w.ask(failing).await.unwrap();
-        assert_eq!((again["repeated"].clone(), again["first_did"].clone()), (json!(true), json!(false)), "{again}");
-        assert!(again["means"].as_str().unwrap().contains("refusal or a wait"), "{again}");
+        assert_eq!((again["repeated"].clone(), again["first_made"].clone(), again["first_result"]["did"].clone()), (json!(true), json!(false), json!(false)), "{again}");
+        assert!(again["means"].as_str().unwrap().contains("does NOT say the change was made"), "{again}");
+        // A stop that Claude Code did not confirm, and a removal it did not make: each is an
+        // answer, with its operation in the planner, and neither is a change that was made. A
+        // repeat says exactly that, by the same operation (EYES-2 a3b745e2).
+        for (operation, id) in [("task_stop", "x-1"), ("task_remove", "x-2")] {
+            let asked = json!({"operation": operation, "project": "pilot", "task": task, "request_id": id});
+            let first = w.ask(asked.clone()).await.unwrap();
+            let (state, op) = (first["report"]["state"].as_str().unwrap().to_string(), first["report"]["op"].as_i64().expect("the operation's id"));
+            assert_ne!(state, "succeeded", "the stand-in for Claude Code did this after all: {first}");
+            let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops").fetch_one(&planner).await.unwrap();
+            let again = w.ask(asked).await.unwrap();
+            assert_eq!((again["repeated"].clone(), again["first_outcome"].clone(), again["first_made"].clone()), (json!(true), json!("ok"), json!(false)), "{operation}: {again}");
+            assert_eq!((again["first_result"]["state"].clone(), again["first_result"]["code"].clone(), again["first_result"]["op"].clone()), (json!(state), first["report"]["code"].clone(), json!(op)), "{operation}: {again}");
+            assert!(again["means"].as_str().unwrap().contains("does NOT say the change was made"), "{again}");
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ops").fetch_one(&planner).await.unwrap(), before, "{operation} was asked of the area again");
+        }
         let failing = json!({"operation": "task_stop", "project": "pilot", "task": 999, "request_id": "s-1"});
         assert!(refused(w.ask(failing.clone()).await).contains("no task 999"));
         let (_, outcome, detail) = w.audited().await;

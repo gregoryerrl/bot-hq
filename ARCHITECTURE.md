@@ -4086,10 +4086,15 @@ project, …}`; an operation that is not in that file's table is refused.
   of the caller's own. The call writes the id and a hash of what was asked
   into its audit row before the area is asked; a later call of the same
   operation by the same participant under that id finds that row
-  (`Storage::control_audit_first_under`) and is answered from it
-  (`repeated`, how the first call ended, what it made, its error), and
-  nothing is asked of the area again: also when the first call failed, and
-  when no end of it is on record. The look and the call's own word are one
+  (`Storage::control_audit_first_under`: the call that wrote the id down as
+  its own, never one that was itself answered as a repeat, whatever their
+  audit ids) and is answered from it: `repeated`, how that call ended,
+  whether its record says the change was made (`first_made`: an answer is
+  no proof of that; a stop that was not confirmed and a removal that was
+  refused are answers too), what it recorded (`first_result`: the planner's
+  ids, the operation's state and code, the start of what was said) and its
+  error. Nothing is asked of the area again: also when the first call
+  failed, and when no end of it is on record. The look and the call's own word are one
   step under a lock of the bridge's, so of two calls at once one is the
   first. The same id with another request is refused. No table was added:
   the id lives in the audit row's detail. Without an id a retry is a new
