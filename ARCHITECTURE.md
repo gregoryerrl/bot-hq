@@ -4156,7 +4156,11 @@ project, …}`; an operation that is not in that file's table is refused.
   say that the text is neither the user's nor a decision of the user's,
   the row is saved `automated`. With a conversation there it is taken only
   by a Driver at rest; with none it begins one, as the user's first message
-  does (`Keeper::bind`), and the row that began it is bot-hq's.
+  does (`Keeper::bind`), and the row that began it is bot-hq's. The call is
+  answered by the write itself, once the row is in the database: "saved" is
+  never said of a row that is not, a write that fails is a refusal with
+  nothing handed over, and what became of the hand-over to Codex is the
+  row's `delivery`, read apart.
   `driver_history` says of a turn's `from` what it is: the way the turn
   came in, not who wrote it (an agent's relays typed into the panel are
   stored as `user`), and that a saved turn is never a fresh authorization.

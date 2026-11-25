@@ -795,8 +795,9 @@ impl SignalingBridge {
                 // A Driver is kept for a project that is enabled, and for no other.
                 owner.admit()?.board(project).await?.with_context(|| format!("the project `{project}` is not enabled for native tasks: it has no Driver"))?;
                 let relayed = owner.drivers()?.relay(project, crate::native::driver::prompts::relayed(&who, &words)).await.map_err(|refused| anyhow::anyhow!("{}", refused.0))?;
-                Ok(json!({"project": project, "saved": true, "tag": relayed.saved_as, "conversation": relayed.conversation, "began_the_conversation": relayed.began,
-                    "means": "Your words were handed to the project's Driver as a message of bot-hq's own that names you: saved as `automated`, never as the user's. The Driver answers in its own conversation: read driver_history for what it says. With a conversation there it takes such a message only at rest; with none, your words began one (Codex was started for it under the user's own settings), and driver_end ends it."}))
+                // Said of a row that is in the database: `relay` answers only then.
+                Ok(json!({"project": project, "saved": true, "tag": relayed.saved_as, "turn": relayed.turn, "conversation": relayed.conversation, "began_the_conversation": relayed.began, "delivery": "waiting",
+                    "means": "Your words are saved in the project Driver's record as a message of bot-hq's own that names you: `automated`, never the user's. SAVED is not DELIVERED: the hand-over to Codex comes after this answer, and what became of it is the `delivery` of turn `turn` in driver_history (waiting, handing, submitted, not_sent, unknown); the Driver's own answer is read there too. With a conversation there it takes such a message only at rest; with none, your words began one (Codex is started for it under the user's own settings), and driver_end ends it."}))
             }
             "driver_interrupt" => {
                 let (conversation, turn) = (text(&mut args, "conversation")?, text(&mut args, "turn")?);
@@ -1504,6 +1505,10 @@ mod chain {
         assert!(handed.starts_with("[bot-hq, not the user] A message for you from `hands` of session s1,") && handed.ends_with("\n\nTask 3 can be marked done."), "{handed}");
         let (_, _, detail) = w.audited().await;
         assert_eq!((detail["tag"].clone(), detail["saved"].clone()), (said["tag"].clone(), json!(true)), "{detail}");
+        // Saved is said of the row that is there, and delivery apart from it.
+        let (tag, delivery): (String, Option<String>) = sqlx::query_as("SELECT request, delivery FROM driver_turns WHERE id = ?").bind(said["turn"].as_i64().expect("the saved turn's row")).fetch_one(&planner).await.unwrap();
+        assert_eq!((json!(tag), said["delivery"].clone()), (said["tag"].clone(), json!("waiting")));
+        assert!(delivery.is_some(), "the saved relay has no delivery on record");
         // In the Driver's record the words are bot-hq's own, and no turn of the user's holds them.
         let by: Vec<(String, String)> = sqlx::query_as("SELECT role, channel FROM driver_turns WHERE text LIKE '%Task 3 can be marked done.%'").fetch_all(&planner).await.unwrap();
         assert_eq!(by, [("automated".to_string(), "automated".to_string())]);

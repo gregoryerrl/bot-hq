@@ -640,11 +640,14 @@ async fn settle_carried(within: &mut sqlx::SqliteConnection, carries: &[(i64, i6
     Ok(())
 }
 
-/// What became of a controller's words for a Driver: the id they are saved
-/// under, the conversation they are in, and whether they began it.
+/// What became of a controller's words for a Driver: the id and the row
+/// they are saved under, the conversation they are in, and whether they
+/// began it. It says that the row is saved, and nothing of its hand-over to
+/// Codex: that is on the row (`delivery`), and comes later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relayed {
     pub saved_as: String,
+    pub turn: i64,
     pub conversation: String,
     pub began: bool,
 }
@@ -661,7 +664,7 @@ enum Ask {
     /// Words of a controller's for the Driver, as bot-hq's own message.
     /// Taken only by a Driver at rest; answered with the id it is saved
     /// under.
-    Relay { text: String, reply: oneshot::Sender<Result<Relayed, Refused>> },
+    Relay { request: String, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
     /// A turn's end was counted on a run of the project: there may be one
     /// the Driver was not told of. Looked for once the Driver is at rest.
     Untold,
@@ -1443,7 +1446,7 @@ impl Keeper {
                 });
                 let _ = reply.send(came);
             }
-            Ask::Relay { text, reply } => {
+            Ask::Relay { request, text, reply } => {
                 // With no conversation there it begins one, as a first message does: a controller
                 // that runs a project while its user is away has no window to begin one in. With
                 // one there it is taken only at rest.
@@ -1451,15 +1454,20 @@ impl Keeper {
                     true => self.bind(None),
                     false => self.at_rest().map(|conversation| (conversation, false)),
                 };
-                let came = bound.map_err(|refused| Refused(refused.0.replacen("the Driver was not told of the turn's end", "nothing was handed to the Driver, and nothing was saved", 1))).map(|(conversation, opened)| {
-                    let request = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-                    // Told as being saved before its saving begins, like any message.
-                    self.saving.insert(request.clone());
-                    self.lane.push_back(Write::Insert { request: request.clone(), text, conversation: conversation.clone(), opened, ended: Some(Own::Relay), reply: None });
-                    self.dirty = true;
-                    Relayed { saved_as: request, conversation, began: opened }
-                });
-                let _ = reply.send(came);
+                match bound {
+                    Err(refused) => {
+                        let _ = reply.send(Err(Refused(refused.0.replacen("the Driver was not told of the turn's end", "nothing was handed to the Driver, and nothing was saved", 1))));
+                    }
+                    // Answered by the write itself, once the row is in the database or could not
+                    // be put there (`Written::Inserted`): never before. Whoever asked is told
+                    // "saved" only of a row that is saved (EYES-2 38646c5c).
+                    Ok((conversation, opened)) => {
+                        // Told as being saved before its saving begins, like any message.
+                        self.saving.insert(request.clone());
+                        self.lane.push_back(Write::Insert { request, text, conversation, opened, ended: Some(Own::Relay), reply: Some(reply) });
+                        self.dirty = true;
+                    }
+                }
             }
             // Looked for when the Driver is at rest, and not before: see `look_for_untold`.
             Ask::Untold => self.untold_due = true,
@@ -3012,9 +3020,14 @@ impl Drivers {
     /// rest, and refused at once otherwise; nothing is saved for a refusal.
     /// With none, it begins one, as the user's first message does: Codex is
     /// started for it under the user's own settings. Whoever calls this has
-    /// made sure that the project is enabled for native tasks. Answered
-    /// with the id the message is saved under and its conversation; the
-    /// Driver's answer is read from its saved turns.
+    /// made sure that the project is enabled for native tasks.
+    ///
+    /// Answered once the message's row is in the database, and not before:
+    /// with the id and the row it is saved under and its conversation. A
+    /// row that could not be saved is a refusal, and nothing is handed over
+    /// for it. The hand-over to Codex comes after the answer, and what
+    /// became of it is on the row (`delivery`); the Driver's own answer is
+    /// read from its saved turns.
     pub async fn relay(&self, project: &str, text: String) -> Result<Relayed, Refused> {
         if text.trim().is_empty() {
             return Err(Refused("the message is empty: nothing was saved".to_string()));
@@ -3023,7 +3036,14 @@ impl Drivers {
         if many > MESSAGE_CHARS {
             return Err(Refused(format!("the message has {many} characters, and one message has at most {MESSAGE_CHARS}: nothing was saved")));
         }
-        self.ask(project, true, move |reply| Ask::Relay { text, reply }).await
+        let request = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let said = {
+            let request = request.clone();
+            self.ask(project, true, move |reply| Ask::Relay { request, text, reply }).await?
+        };
+        // Whether it began its conversation is on the row that was saved.
+        let began = sqlx::query_scalar::<_, i64>("SELECT opened FROM driver_turns WHERE id = ?").bind(said.turn).fetch_optional(self.db.pool()).await.ok().flatten().is_some_and(|opened| opened != 0);
+        Ok(Relayed { saved_as: request, turn: said.turn, conversation: said.conversation, began })
     }
 
     /// Say that a turn's end was counted on a run of `project`: there may
@@ -5676,6 +5696,67 @@ mod tests {
         // An empty one is refused.
         assert!(t.drivers.relay(PROJECT, "  ".to_string()).await.is_err());
         assert_eq!(automated(&t.db).await.len(), 1);
+    }
+
+    /// A relay is answered once its row is in the database, and not before
+    /// (EYES-2 38646c5c): while the write waits, whoever asked has no
+    /// answer and no row is there; a write that fails is a refusal, with no
+    /// row, and nothing is handed to Codex for it; the Driver is free for
+    /// the next relay afterwards. A relay that was to begin a conversation
+    /// and could not be saved leaves none begun.
+    #[tokio::test]
+    async fn a_relay_is_answered_as_saved_only_once_its_row_is_saved() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        // The writer is held: no answer, and no row.
+        let gate = t.drivers.hold_writes();
+        let asking = {
+            let drivers = Arc::clone(&t.drivers);
+            tokio::spawn(async move { drivers.relay(PROJECT, "Held at the writer.".to_string()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!asking.is_finished(), "a relay was answered before its row was written");
+        assert_eq!(automated(&t.db).await.len(), 0);
+        gate.add_permits(1_000);
+        let relayed = asking.await.unwrap().expect("the relay, once it is written");
+        let saved = automated(&t.db).await;
+        assert_eq!((saved.len(), saved[0].0, saved[0].2.as_deref()), (1, relayed.turn, Some(relayed.saved_as.as_str())));
+        assert_eq!((relayed.conversation.as_str(), relayed.began), (first.conversation.as_str(), false));
+        codex.takes("t2").await;
+        until_delivery(&t.db, relayed.turn, "submitted").await;
+        turn_over(&mut codex, "t2").await;
+        until("the turn to be over", || t.drivers.status(PROJECT).turn.is_none() && t.drivers.status(PROJECT).waiting == 0).await;
+
+        // The write fails: refused, no row, nothing handed over, and the Driver takes the next one.
+        t.drivers.fail_write(Some("insert"));
+        let refused = t.drivers.relay(PROJECT, "This one is lost.".to_string()).await.expect_err("a relay whose row was not saved was answered as saved");
+        assert!(refused.0.starts_with("the message could not be saved"), "{}", refused.0);
+        assert_eq!(automated(&t.db).await.len(), 1);
+        assert!(codex.hears_nothing().await, "something was handed to Codex for a row that was never saved");
+        t.drivers.fail_write(None);
+        gate.add_permits(1_000);
+        let next = t.drivers.relay(PROJECT, "This one is kept.".to_string()).await.expect("the Driver was not free after a failed save");
+        assert_eq!(automated(&t.db).await.len(), 2);
+        assert!(next.turn > relayed.turn);
+    }
+
+    /// A relay that was to begin a conversation and could not be saved
+    /// leaves no conversation begun: Codex is not started, and the next
+    /// relay begins one.
+    #[tokio::test]
+    async fn a_relay_that_could_not_be_saved_begins_no_conversation() {
+        let t = world().await;
+        t.drivers.fail_write(Some("insert"));
+        let refused = t.drivers.relay(PROJECT, "Lost before it began.".to_string()).await.expect_err("a relay whose row was not saved began a conversation");
+        assert!(refused.0.starts_with("the message could not be saved"), "{}", refused.0);
+        assert_eq!((automated(&t.db).await.len(), t.world.launched.load(Ordering::SeqCst)), (0, 0));
+        t.drivers.fail_write(None);
+        let (mut codex, _seen) = t.world.prepare();
+        let relayed = t.drivers.relay(PROJECT, "Now it begins.".to_string()).await.expect("the next relay");
+        assert!(relayed.began, "{relayed:?}");
+        codex.first_steps().await;
+        codex.takes("t1").await;
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1);
     }
 
     /// With no conversation there, a controller's words begin one, as the
