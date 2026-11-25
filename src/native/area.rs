@@ -551,6 +551,7 @@ impl Native {
     /// Replace whole sections of a task's file over the text its reviser
     /// read: see [`Tasks::revise`].
     pub async fn revise(&self, task: i64, seen_path: &str, seen: &str, change: Revision<'_>, by: Actor) -> anyhow::Result<Revised> {
+        crate::native::asked::still().await?;
         let revised = self.tasks.revise(task, seen_path, seen, change, by).await;
         // Also after a refusal: the look a revision makes may have changed the task's row.
         self.changed_task(task).await;
@@ -560,6 +561,7 @@ impl Native {
     /// Make a project known to the area: its native checkout is made, and
     /// a project that is new here gets the usual rule for git.
     pub async fn enable(&self, project: &str, user_repo: &Path) -> anyhow::Result<()> {
+        crate::native::asked::still().await?;
         // The rule goes in with the project's row and at no other time. No rule is a choice its
         // user can have made since: enabling the project again, or twice at once, does not undo it.
         self.runner.register(project, user_repo, Some(DEFAULT_GIT_RULE)).await?;
@@ -570,6 +572,7 @@ impl Native {
     /// Say what a project's tasks are told about git. Nothing, when `rule`
     /// is blank.
     pub async fn set_git_rule(&self, project: &str, rule: &str) -> anyhow::Result<()> {
+        crate::native::asked::still().await?;
         let rule = Some(rule.trim()).filter(|rule| !rule.is_empty());
         let done = sqlx::query("UPDATE projects_native SET git_rule = ? WHERE project = ?").bind(rule).bind(project).execute(self.db.pool()).await?;
         anyhow::ensure!(done.rows_affected() == 1, "the project `{project}` is not enabled for native tasks");
@@ -585,6 +588,7 @@ impl Native {
     /// Lowering it stops nothing. The runner asks for the limit only when a
     /// session is to be set going, a start or a wake, and reads it then.
     pub async fn set_max_running(&self, project: &str, most: i64) -> anyhow::Result<Result<(), LimitRefused>> {
+        crate::native::asked::still().await?;
         if !MOST_AT_ONCE.contains(&most) {
             let (least, largest) = (*MOST_AT_ONCE.start(), *MOST_AT_ONCE.end());
             return Ok(Err(LimitRefused(format!("a project runs {least} to {largest} tasks at a time; {most} is not taken"))));
@@ -611,6 +615,7 @@ impl Native {
     }
 
     async fn pause_one(&self, project: &str, by: Actor, all: bool) -> anyhow::Result<ProjectPauseView> {
+        crate::native::asked::still().await?;
         let paused = self.runner.pause(project, by, all).await;
         // Said whatever it came to: the pause is written before anything is stopped.
         self.changed(Some(project));
@@ -634,6 +639,7 @@ impl Native {
     }
 
     async fn resume_one(&self, project: &str, by: Actor, all: bool) -> anyhow::Result<ProjectResumeView> {
+        crate::native::asked::still().await?;
         let resumed = self.runner.resume(project, by, all).await;
         self.changed(Some(project));
         let resumed = resumed?;
@@ -696,6 +702,7 @@ impl Native {
     /// can be read neither before the look nor after it: nothing is known to
     /// have changed then, and the look's own answer says what is wrong.
     pub async fn look(&self, project: &str) -> anyhow::Result<Synced> {
+        crate::native::asked::still().await?;
         let before = self.rows_of(project).await.ok();
         let found = self.tasks.sync(project).await;
         if self.rows_of(project).await.ok() != before {
@@ -713,6 +720,7 @@ impl Native {
 
     /// Make a new task: see [`Tasks::create`].
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str, by: Actor) -> anyhow::Result<Created> {
+        crate::native::asked::still().await?;
         let made = self.tasks.create(project, title, source, brief, by).await;
         // Also after a failure: the task's file may have been saved.
         self.changed(Some(project));
@@ -725,6 +733,7 @@ impl Native {
     /// ([`Runner::stop_dropped`]): what became of that is said beside the
     /// mark, and a stop that failed takes nothing back of it.
     pub async fn mark(&self, task: i64, status: &str, by: Actor) -> anyhow::Result<Marked> {
+        crate::native::asked::still().await?;
         let mut marked = self.tasks.set_status(task, status, by).await;
         if let Ok(done) = &mut marked {
             let changed = done.logged.is_some();
@@ -749,6 +758,7 @@ impl Native {
     /// only: nothing of the task's sessions, terminal, worktree or runs is
     /// touched, and the runner and the watcher go on as before.
     pub async fn archive(&self, project: &str, task: i64, by: Actor) -> anyhow::Result<ShelvedView> {
+        crate::native::asked::still().await?;
         let shelved = archive::archive(&self.db, project, task, by).await?;
         if shelved.changed {
             self.changed(Some(project));
@@ -758,6 +768,7 @@ impl Native {
 
     /// Restore an archived task of `project`: see [`archive::restore`].
     pub async fn restore(&self, project: &str, task: i64, by: Actor) -> anyhow::Result<ShelvedView> {
+        crate::native::asked::still().await?;
         let shelved = archive::restore(&self.db, project, task, by).await?;
         if shelved.changed {
             self.changed(Some(project));
@@ -794,6 +805,7 @@ impl Native {
     /// [`Self::start_selected`], saying whether a start that finds no room
     /// in the project may wait for it: see [`Runner::start_when`].
     pub async fn start_when(&self,task:i64,by:Actor,selection:crate::native::claude_cli::TaskSelection,expected_failure:Option<i64>,when_busy:WhenBusy)->anyhow::Result<Started> {
+        crate::native::asked::still().await?;
         let started = self.start_in_order(task, by,selection,expected_failure,when_busy).await;
         // Said last, after everything a start writes, and whatever became of it: its look at the
         // task's file may have written a problem down even when nothing was started.
@@ -807,6 +819,7 @@ impl Native {
     /// cancels only what it asked for. A request that was claimed is not
     /// cancelled: its launch may be under way, and nothing of it is undone.
     pub async fn cancel_start(&self, project: &str, request: i64, by: Actor) -> anyhow::Result<Cancelled> {
+        crate::native::asked::still().await?;
         let cancelled = deferred::cancel(&self.db, project, request, by).await;
         self.changed(Some(project));
         cancelled
@@ -862,6 +875,7 @@ impl Native {
     /// request's own. A window passes the run it showed; `None` asks for
     /// whichever run the task has.
     pub async fn follow_up(&self, task: i64, of: Option<i64>, text: &str, by: Actor) -> anyhow::Result<(String, Report)> {
+        crate::native::asked::still().await?;
         let sent = self.runner.follow_up_of(task, of, text, by).await;
         self.changed_task(task).await;
         sent
@@ -870,6 +884,7 @@ impl Native {
     /// Send again a message whose arrival was never seen: see
     /// [`Runner::send_again`]. The user's alone.
     pub async fn send_again(&self, tag: &str, by: Actor) -> anyhow::Result<SentAgain> {
+        crate::native::asked::still().await?;
         let sent = self.runner.send_again(tag, by).await;
         self.changed_message(tag).await;
         sent
@@ -878,6 +893,7 @@ impl Native {
     /// Drop a message that still waits, or whose arrival was never seen:
     /// see [`Runner::cancel`]. The user's alone.
     pub async fn cancel(&self, tag: &str, by: Actor) -> anyhow::Result<bool> {
+        crate::native::asked::still().await?;
         let dropped = self.runner.cancel(tag, by).await;
         self.changed_message(tag).await;
         dropped
@@ -885,6 +901,7 @@ impl Native {
 
     /// Put the task on hold, or take it off: see [`Runner::hold`].
     pub async fn hold(&self, task: i64, on: bool, by: Actor) -> anyhow::Result<()> {
+        crate::native::asked::still().await?;
         let held = self.runner.hold(task, on, by).await;
         self.changed_task(task).await;
         held
@@ -892,6 +909,7 @@ impl Native {
 
     /// See [`Runner::deliver_now_of`].
     pub async fn deliver_now(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        crate::native::asked::still().await?;
         let report = self.runner.deliver_now_of(task, of, by).await;
         self.changed_task(task).await;
         report
@@ -899,6 +917,7 @@ impl Native {
 
     /// See [`Runner::stop_of`].
     pub async fn stop(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        crate::native::asked::still().await?;
         let report = self.runner.stop_of(task, of, by).await;
         self.nudge_task(task).await;
         self.changed_task(task).await;
@@ -907,6 +926,7 @@ impl Native {
 
     /// See [`Runner::remove_of`].
     pub async fn remove(&self, task: i64, of: Option<i64>, by: Actor, discard: Option<&str>) -> anyhow::Result<Report> {
+        crate::native::asked::still().await?;
         let report = self.runner.remove_of(task, of, by, discard).await;
         self.nudge_task(task).await;
         self.changed_task(task).await;
@@ -915,6 +935,7 @@ impl Native {
 
     /// See [`Runner::release_of`].
     pub async fn release(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
+        crate::native::asked::still().await?;
         let report = self.runner.release_of(task, of, by).await;
         self.nudge_task(task).await;
         self.changed_task(task).await;

@@ -1501,6 +1501,8 @@ impl Runner {
     #[allow(clippy::too_many_arguments)]
     async fn start_inner(&self, task_id:i64, prompt:&str, by:Actor, mut selection:crate::native::claude_cli::TaskSelection, expected_failure:Option<i64>, when_busy: WhenBusy, left_over: &mut Option<String>)->Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let task = self.task(task_id).await?;
         if when_busy == WhenBusy::Wait {
             if let Some((id, state)) = deferred::open_of(self.db.pool(), task_id).await? {
@@ -1536,6 +1538,8 @@ impl Runner {
             return self.finish(op, None, State::Failed, code, text).await;
         }
         let _activating = self.one_activation_in(&task.project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // Asked inside the project's turn: a pause that came while this start waited for its turn
         // is seen here, and a pause that comes now waits for this start to show before it stops
         // what runs ([`Self::pause`]).
@@ -1698,11 +1702,15 @@ impl Runner {
             return Ok(Tried::Nothing);
         };
         let _one = self.one_at_a_time(first.task).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // Read again once the task is this try's own: a cancel or a claim may have come first.
         let Some(asked) = deferred::waiting(self.db.pool(), request).await?.filter(|asked| asked.state == "pending") else {
             return Ok(Tried::Nothing);
         };
         let _activating = self.one_activation_in(&asked.project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let first_in_line: bool = sqlx::query_scalar(&format!("SELECT NOT EXISTS (SELECT 1 FROM start_requests o WHERE o.project = ? AND {} AND o.id < ?)", deferred::IN_LINE))
             .bind(&asked.project)
             .bind(asked.id)
@@ -2123,6 +2131,8 @@ impl Runner {
     /// operation was begun.)
     pub async fn follow_up_of(&self, task_id: i64, of: Option<i64>, text: &str, from: Actor) -> Result<(String, Report)> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let run = self.live_run(task_id).await?.filter(|run| run.session.is_some());
         let run = run.with_context(|| format!("task {task_id} has no session to send a follow-up to"))?;
         if let Some(asked) = of.filter(|asked| *asked != run.id) {
@@ -2170,6 +2180,8 @@ impl Runner {
             .await?;
         let task_id = task_id.with_context(|| format!("{tag} is not a message waiting for that decision"))?;
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // One change: the old message is closed, its text waits again, and the wake that
         // carried it is given up; or none of the three.
         let mut again = self.db.begin_writing().await?;
@@ -2208,6 +2220,8 @@ impl Runner {
     /// is seen to have stopped.
     pub async fn pump(&self, task_id: i64) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         self.pump_one(task_id, None).await
     }
 
@@ -2265,6 +2279,8 @@ impl Runner {
         // A wake is an activation in the project, like a start: one at a
         // time, from this look at the list to the session's showing in it.
         let _activating = self.one_activation_in(&task.project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // A paused project: nothing is woken, stopped for a message, or settled. Asked inside the
         // project's turn, as a start asks it.
         if let Some(since) = self.paused(&task.project).await? {
@@ -3028,6 +3044,8 @@ impl Runner {
     /// [`Self::users_only`].
     pub async fn deliver_now_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let task = self.task(task_id).await?;
         let op = match self.users_only(task_id, "deliver_now", by, of).await? {
             Ok(op) => op,
@@ -3133,6 +3151,8 @@ impl Runner {
     /// nothing, closes no view and stops nothing ([`Self::users_only`]).
     pub async fn stop_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         self.task(task_id).await?;
         let op = match self.users_only(task_id, "stop", by, of).await? {
             Ok(op) => op,
@@ -3206,6 +3226,8 @@ impl Runner {
     /// any session in that state does.
     pub async fn stop_dropped(&self, task_id: i64, by: Actor) -> Result<Option<Report>> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let task = self.task(task_id).await?;
         if task.status != "dropped" {
             return Ok(None);
@@ -3308,6 +3330,8 @@ impl Runner {
         // One pause or resume of the project at a time, whole: a resume asked while this one
         // still stops sessions comes after it.
         let _pausing = self.one_pause_of(project).await;
+        // Asked again here and no later: a pause that has written its mark runs whole.
+        crate::native::asked::still().await?;
         let who = if all { format!("{}:all", by.word()) } else { by.word().to_string() };
         let newly = sqlx::query("UPDATE projects_native SET paused_at = ?1, paused_by = ?2 WHERE project = ?3 AND paused_at IS NULL").bind(now()).bind(&who).bind(project).execute(self.db.pool()).await?.rows_affected() == 1;
         // Every live task of the project, and the project's turn: in that order, as everything
@@ -3580,6 +3604,8 @@ impl Runner {
             // sets a session going holds it.
             let _pausing = self.one_pause_of(project).await;
             let _turn = self.one_activation_in(project).await;
+            // Whoever asked may have lost the word to while this waited.
+            crate::native::asked::still().await?;
             let paused: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT paused_at, paused_by FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
             let Some((Some(_), paused_by)) = paused else {
                 return Ok(none("not_paused"));
@@ -3689,6 +3715,8 @@ impl Runner {
     /// another, it is given to nothing ([`Self::users_only`]).
     pub async fn remove_of(&self, task_id: i64, of: Option<i64>, by: Actor, discard: Option<&str>) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         self.task(task_id).await?;
         let op = match self.users_only(task_id, "remove", by, of).await? {
             Ok(op) => op,
@@ -3777,6 +3805,8 @@ impl Runner {
     /// ([`Self::users_only`]).
     pub async fn release_of(&self, task_id: i64, of: Option<i64>, by: Actor) -> Result<Report> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         self.task(task_id).await?;
         let op = match self.users_only(task_id, "release", by, of).await? {
             Ok(op) => op,
@@ -3919,6 +3949,8 @@ impl Runner {
         P: FnOnce(i64, M) -> T,
     {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let task = self.task(task_id).await?;
         let refused = |code: &'static str, text: String| Ok(Err(Report::nothing(code, text)));
         let run = self.live_run(task_id).await?;
@@ -3962,6 +3994,8 @@ impl Runner {
         // like a start or a wake: one at a time, from this look at the list
         // on.
         let _activating = self.one_activation_in(&task.project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // A paused project's sessions are stopped, and a terminal would wake this one behind the
         // pause's back: refused, so that what the pause said of the project stays so.
         if let Some(since) = self.paused(&task.project).await? {
@@ -4108,6 +4142,8 @@ impl Runner {
         let task_id: Option<i64> = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = ?").bind(run).fetch_optional(self.db.pool()).await?;
         let task_id = task_id.with_context(|| format!("there is no run {run}"))?;
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let Some(left_by_itself) = the_end().await else {
             return Ok(false);
         };
@@ -4188,6 +4224,8 @@ impl Runner {
     /// ended is not touched: its start refuses by itself.
     pub async fn end_last_view(&self, task_id: i64) -> Result<Option<String>> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         self.end_last_view_held(task_id).await
     }
 
@@ -4222,6 +4260,8 @@ impl Runner {
     /// then finds it settled.
     pub async fn look_again(&self, task_id: i64) -> Result<Option<Report>> {
         let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // Read once the task is this look's own.
         let Some(run) = self.live_run(task_id).await? else {
             return Ok(None);
@@ -4255,6 +4295,8 @@ impl Runner {
         let mut settled = Vec::new();
         for (op, task_id) in open {
             let _one = self.one_at_a_time(task_id).await;
+            // Whoever asked may have lost the word to while this waited.
+            crate::native::asked::still().await?;
             let now_open = sqlx::query("SELECT run_id, kind, requested_by, state, payload FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
             let Some(row) = now_open else {
                 // Settled while this waited its turn.

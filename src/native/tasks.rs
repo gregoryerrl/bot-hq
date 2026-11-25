@@ -264,6 +264,8 @@ impl Tasks {
     /// nothing.
     pub async fn sync(&self, project: &str) -> Result<Synced> {
         let _one = self.one_at_a_time(project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         Ok(self.sync_looked(project).await?.found)
     }
 
@@ -279,6 +281,8 @@ impl Tasks {
     pub async fn create(&self, project: &str, title: &str, source: Option<&str>, brief: &str, by: Actor) -> Result<Created> {
         anyhow::ensure!(!title.trim().is_empty(), "a task needs a title");
         let _one = self.one_at_a_time(project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let looked = self.sync_looked(project).await?;
         // A file that is only no task file does not keep a task from being made; one that was not read does.
         anyhow::ensure!(looked.found.complete, "which task numbers are taken cannot be told while a file under `{FOLDER}/` cannot be read: {}", looked.missed());
@@ -323,6 +327,8 @@ impl Tasks {
     pub async fn brief_at_launch(&self, task: i64) -> Result<AtLaunch> {
         let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let looked = self.sync_looked(&project).await?;
         if !looked.found.complete {
             let why = format!("task {number} is not started while a file under `{FOLDER}/` cannot be read, because that file may carry its number: {}", looked.missed());
@@ -398,6 +404,8 @@ impl Tasks {
         anyhow::ensure!(change.brief.is_some() || change.decisions.is_some(), "a revision names what it changes: the brief, the decisions, or both");
         let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         let looked = self.sync_looked(&project).await?;
         // As for a start: a file that was missed may carry the task's number.
         anyhow::ensure!(looked.found.complete, "task {number} is not revised while a file under `{FOLDER}/` cannot be read, because that file may carry its number: {}", looked.missed());
@@ -458,6 +466,8 @@ impl Tasks {
         };
         let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         // Read and written in the writer's place: what the task had, archive included, is what the
         // write changes. The database takes an archived task out of the archive in the same statement
         // when its status leaves done (`archive.rs`).
@@ -501,6 +511,8 @@ impl Tasks {
     pub async fn log(&self, task: i64, by: Actor, what: &str) -> Result<Logged> {
         let (project, number) = self.row(task).await?;
         let _one = self.one_at_a_time(&project).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
         Ok(self.log_held(&project, task, number, by, what).await)
     }
 

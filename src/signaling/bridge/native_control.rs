@@ -23,6 +23,7 @@
 //! to the write.
 use super::*;
 use crate::native::area::NativeHandle;
+use crate::native::asked::StillMay;
 use crate::native::driver::host::{ToolCall, Tools};
 use crate::native::driver::tools::{DriverTools, ForController};
 use crate::native::library::Library;
@@ -162,6 +163,23 @@ impl SignalingBridge {
         self.native.get().and_then(|(owner, _)| owner.upgrade()).context("the native planner is not part of this run of bot-hq")
     }
 
+    /// The question a change is asked under: whether the controller that
+    /// holds `claim` still holds the grant (its snapshot and its live role),
+    /// is the same participant, and has not been paused, cancelled or
+    /// replaced since the ticket was made.
+    fn native_still_may(&self, claim: &crate::signaling::ControlClaim) -> Result<StillMay> {
+        let bridge = self.native.get().and_then(|(_, bridge)| bridge.upgrade()).context("the native planner is not part of this run of bot-hq")?;
+        let claim = claim.clone();
+        Ok(Arc::new(move || {
+            let (bridge, claim) = (Arc::clone(&bridge), claim.clone());
+            Box::pin(async move {
+                let now = bridge.controller_authority(&claim.actor.session_id, &claim.actor.slug).await?;
+                anyhow::ensure!(now == claim.actor, "controller identity changed");
+                claim.check(&bridge)
+            })
+        }))
+    }
+
     /// The tools of one controller for one project: made at its first call,
     /// and kept, for a read's receipt has to be known at the write.
     async fn native_tools(&self, actor: &ControlActor, project: &str, owner: &Arc<NativeHandle>) -> Result<Arc<DriverTools>> {
@@ -190,15 +208,31 @@ impl SignalingBridge {
         };
         let &(operation, _, kind, by) = OPERATIONS.iter().find(|one| one.0 == named).with_context(|| format!("there is no native operation `{}`. The operations: {}", &named[..crate::text::floor_char_boundary(&named, 60)], names()))?;
         let owner = self.native_owner()?;
-        if kind == Kind::Change {
+        let may = match kind {
+            Kind::Read => None,
             // No ticket, no change: `app_control` makes one for every operation `changes` names.
-            self.authorize_control_effect(claim.context("a native change needs its ticket")?).await?;
-        }
+            Kind::Change => Some(self.native_still_may(claim.context("a native change needs its ticket")?)?),
+        };
         let mut detail = Map::new();
         detail.insert("operation".into(), json!(operation));
-        let answered = match by {
-            By::Tools => self.native_by_tools(actor, operation, args, &owner, &mut detail).await,
-            By::Here => self.native_here(storage, operation, args, &owner, &mut detail).await,
+        let (asked_under, owner_of) = (may.clone(), &owner);
+        let asking = async move {
+            let answered = match by {
+                By::Tools => self.native_by_tools(actor, operation, args, owner_of, &mut detail, asked_under.as_ref()).await,
+                By::Here => self.native_here(storage, operation, args, owner_of, &mut detail).await,
+            };
+            (answered, detail)
+        };
+        // A change is asked under the controller's ticket: admitted here, and again by the area
+        // on its way in and each time it has waited for a lock (`native::asked`), so that a
+        // Pause, a replaced runtime or a grant taken back during such a wait wins (EYES-2
+        // 69ef4cc7).
+        let (answered, mut detail) = match &may {
+            None => asking.await,
+            Some(may) => {
+                may().await?;
+                crate::native::asked::under(Arc::clone(may), asking).await
+            }
         };
         // What was asked and what it made, beside who asked: written whatever the answer was,
         // for a change that failed half-way has its rows in the planner too. A failure's own
@@ -216,7 +250,7 @@ impl SignalingBridge {
     /// controller. A refusal of theirs is an answer here, with `did` false:
     /// it says what the task is and what to do, which an error's one line
     /// would lose (a start that waits for room is one).
-    async fn native_by_tools(&self, actor: &ControlActor, operation: &'static str, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, detail: &mut Map<String, Value>) -> Result<Value> {
+    async fn native_by_tools(&self, actor: &ControlActor, operation: &'static str, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, detail: &mut Map<String, Value>, may: Option<&StillMay>) -> Result<Value> {
         let project = text(&mut args, "project")?;
         detail.insert("project".into(), json!(project));
         if let Some(task) = args.get("task").and_then(Value::as_i64) {
@@ -224,6 +258,11 @@ impl SignalingBridge {
         }
         let tools = self.native_tools(actor, &project, owner).await?;
         let answer = tools.call(&ToolCall { tool: operation.to_string(), arguments: Value::Object(args), call_id: None, thread_id: None, turn_id: None, namespace: None }).await;
+        // The tools answer a refusal in words. One that came of the controller's own standing is
+        // no answer of theirs: it is this call's failure, and is audited as one.
+        if let (false, Some(may)) = (answer.success, may) {
+            may().await?;
+        }
         let said = serde_json::from_str::<Value>(&answer.text).unwrap_or(Value::String(answer.text));
         Ok(json!({"project": project, "did": answer.success, "answer": said}))
     }
@@ -448,6 +487,9 @@ mod chain {
     struct Listing {
         rows: std::sync::Mutex<Vec<Value>>,
         launched: std::sync::Mutex<Vec<String>>,
+        /// A gate every launch waits at, when set: a start that is held
+        /// here holds its task and its project's turn.
+        hold: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
 
     fn never() -> CliReply {
@@ -457,6 +499,10 @@ mod chain {
     impl ClaudeCli for Listing {
         fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
+                let gate = self.hold.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.expect("the test's gate").forget();
+                }
                 let session = {
                     let mut launched = self.launched.lock().unwrap();
                     launched.push(prompt.to_string());
@@ -500,6 +546,7 @@ mod chain {
         bridge: Arc<SignalingBridge>,
         storage: Storage,
         owner: Arc<NativeHandle>,
+        list: Arc<Listing>,
         proof: Option<McpTokenProof>,
         tracker: Arc<crate::core::activity::ActivityTracker>,
     }
@@ -536,6 +583,7 @@ mod chain {
         storage.upsert_project("pilot", "pilot", Some(root.join("user").to_str().unwrap()), None, None).await.unwrap();
 
         let reads = library.clone();
+        let list = Arc::new(Listing::default());
         let owner = NativeHandle::new();
         let config = Config {
             local_dir: root.join("local"),
@@ -545,7 +593,7 @@ mod chain {
             last_push: Arc::new(move || reads.last_push()),
             library_pace: Duration::from_millis(20),
             terminals: Arc::new(TerminalRegistry::new()),
-            claude: Arc::new(Listing::default()),
+            claude: list.clone(),
             client: Arc::new(|_: &str| -> std::result::Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
             checkouts: Checkouts::with_env(
                 [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
@@ -575,7 +623,7 @@ mod chain {
         let proof = bridge.mcp_token_proof("s1", "hands", Some("secret-token"));
         let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
         bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
-        World { dir, bridge, storage, owner, proof, tracker }
+        World { dir, bridge, storage, owner, list, proof, tracker }
     }
 
     impl World {
@@ -587,6 +635,39 @@ mod chain {
         async fn ask_as(&self, slug: &str, request: Value) -> Result<Value> {
             let request: AppControlRequest = serde_json::from_value(json!({"action": "native", "request": request}))?;
             self.bridge.app_control("s1", slug, request, self.proof.as_ref()).await.map(|reply| reply["result"].clone())
+        }
+
+        /// The same call, in a task of its own: for one that has to wait.
+        fn asking(&self, request: Value) -> tokio::task::JoinHandle<Result<Value>> {
+            let (bridge, proof) = (Arc::clone(&self.bridge), self.proof.clone());
+            tokio::spawn(async move {
+                let request: AppControlRequest = serde_json::from_value(json!({"action": "native", "request": request}))?;
+                bridge.app_control("s1", "hands", request, proof.as_ref()).await.map(|reply| reply["result"].clone())
+            })
+        }
+
+        /// An agreed task of `pilot` whose start, asked by the user, is held
+        /// at its launch: the start has the task and the project's turn. The
+        /// task, the start, and the gate that lets it go on.
+        async fn a_start_held_at_its_launch(&self, title: &str) -> (i64, tokio::task::JoinHandle<()>, Arc<tokio::sync::Semaphore>) {
+            let made = self.owner.admit().unwrap().create("pilot", title, None, "Do it.", Actor::User).await.unwrap();
+            self.owner.admit().unwrap().mark(made.task, "agreed", Actor::User).await.unwrap();
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.list.hold.lock().unwrap() = Some(Arc::clone(&gate));
+            let (owner, task) = (Arc::clone(&self.owner), made.task);
+            let starting = tokio::spawn(async move {
+                let started = owner.admit().unwrap().start_asked(task, Actor::User, Default::default(), None).await.unwrap();
+                assert_eq!(started.report.code, "started", "{started:?}");
+            });
+            for _ in 0..400 {
+                if gate.available_permits() == 0 && Arc::strong_count(&gate) > 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The launch has the gate (it is the third holder of it), so the start holds its locks.
+            assert!(Arc::strong_count(&gate) > 2, "the start never reached its launch");
+            (made.task, starting, gate)
         }
 
         /// The planner's own database.
@@ -724,6 +805,45 @@ mod chain {
             assert!(refused(w.ask(request).await).contains("revoked"));
         }
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks").fetch_one(&planner).await.unwrap(), 1, "a controller without its grant took a hold off");
+    }
+
+    /// A change that is admitted and then waits for a task's turn is asked
+    /// again when it has the turn: the user's Pause of the controller's
+    /// session during that wait wins, and nothing is saved or stopped. The
+    /// same wait without a Pause ends in the change (EYES-2 69ef4cc7).
+    #[tokio::test]
+    async fn a_change_that_waited_for_its_turn_is_refused_when_its_controller_was_paused_meanwhile() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let planner = w.planner().await;
+        let message = |task: i64| json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": task, "text": "Go on."});
+
+        // Without a Pause: the message waits for the start, and is saved once the start is through.
+        let (first, starting, gate) = w.a_start_held_at_its_launch("One").await;
+        let waiting = w.asking(message(first));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiting.is_finished(), "the message did not wait for the task's turn");
+        gate.add_permits(1);
+        starting.await.unwrap();
+        let sent = waiting.await.unwrap().unwrap();
+        assert_eq!(sent["did"], true, "{sent}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM follow_ups").fetch_one(&planner).await.unwrap(), 1);
+
+        // With one: both changes that waited are refused, and none of them took effect.
+        let (second, starting, gate) = w.a_start_held_at_its_launch("Two").await;
+        let (message, stop) = (w.asking(message(second)), w.asking(json!({"operation": "task_stop", "project": "pilot", "task": second})));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!message.is_finished() && !stop.is_finished(), "the changes did not wait for the task's turn");
+        w.tracker.set_paused(true);
+        gate.add_permits(1);
+        starting.await.unwrap();
+        for refused_one in [message.await.unwrap(), stop.await.unwrap()] {
+            let said = refused(refused_one);
+            assert!(said.contains("paused"), "{said}");
+        }
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT COUNT(*) FROM follow_ups), (SELECT COUNT(*) FROM ops WHERE kind <> 'start')").fetch_one(&planner).await.unwrap(), (1, 0), "a change of a paused controller took effect");
+        let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM application_control_audit ORDER BY id DESC LIMIT 2").fetch_all(w.storage.pool()).await.unwrap();
+        assert_eq!(outcomes, ["failed", "failed"]);
     }
 
     /// A checkout that is no project of bot-hq's yet is registered, enabled

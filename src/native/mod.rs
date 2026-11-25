@@ -13,6 +13,7 @@
 
 pub mod archive;
 pub mod area;
+pub mod asked;
 pub mod board;
 pub mod checkout;
 pub mod claude_cli;

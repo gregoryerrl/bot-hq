@@ -4046,9 +4046,16 @@ project, …}`; an operation that is not in that file's table is refused.
 
 - **Authority** is `app_control`'s own: the grant in the participant's
   snapshot AND its live role, the caller not paused. A change takes a ticket
-  on the controller's own session and is admitted once more immediately
-  before the area is asked (`authorize_control_effect`): the user's Pause, a
-  replaced runtime and a revoked grant stop it. Reads take no ticket.
+  on the controller's own session and is asked under it
+  (`native::asked::under`): whether the controller still holds the grant, is
+  the same participant and was not paused, cancelled or replaced is asked
+  before the area is asked, again on the change's way into the area, and
+  again each time the change has waited for a lock there (a task's turn, the
+  project's one activation, a pause that is still stopping sessions). So the
+  user's Pause, a replaced runtime and a revoked grant win over a change
+  that was already waiting; a pause of a project that has written its mark
+  runs whole. What the window, a project's Driver and bot-hq itself ask is
+  asked under no such question. Reads take no ticket.
 - **What it may do** is what the user does in the planner's window, in any
   project: read (`health`, `projects`, `tasks_list`, `task_read`,
   `task_report`); make and revise a task, mark, archive and restore it;
