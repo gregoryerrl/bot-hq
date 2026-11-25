@@ -222,6 +222,47 @@ impl SignalingBridge {
         };
         let mut detail = Map::new();
         detail.insert("operation".into(), json!(operation));
+        // A change may be asked under an id of the caller's own: asked again under it, it is not
+        // made again. Only a change takes one; on a read the field is no field of the operation.
+        let request_id = match (kind, args.get("request_id")) {
+            (Kind::Read, _) | (Kind::Change, None | Some(Value::Null)) => None,
+            (Kind::Change, Some(Value::String(id))) if !id.is_empty() && id.len() <= 120 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte)) => Some(id.clone()),
+            (Kind::Change, Some(_)) => anyhow::bail!("`request_id` is 1 to 120 characters of letters, digits and - _ . :"),
+        };
+        if let Some(id) = &request_id {
+            args.remove("request_id");
+            // What was asked, apart from the id: the same id with something else is another request.
+            let asked: std::collections::BTreeMap<&String, &Value> = args.iter().collect();
+            let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&(operation, &asked))?));
+            detail.insert("request_id".into(), json!(id));
+            detail.insert("request_sha".into(), json!(sha));
+        }
+        if let Some(may) = &may {
+            may().await?;
+        }
+        if let Some(id) = &request_id {
+            // One step for the look and this call's own word: of two calls under one id at once,
+            // the second finds the first.
+            let _one = self.native_requests.lock().await;
+            if let Some((first, outcome, first_detail)) = storage.control_audit_first_under(actor, audit_name(&json!({"operation": operation})), id, audit).await? {
+                let first_detail: Value = first_detail.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(Value::Null);
+                anyhow::ensure!(first_detail["request_sha"] == detail["request_sha"], "`request_id` {id} was used for another {operation} (audit {first}): a request_id names one request. Nothing was done; ask under a new id");
+                detail.insert("repeat_of".into(), json!(first));
+                let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail).to_string()).bind(audit).execute(storage.pool()).await;
+                let mut made_then = Map::new();
+                made(&first_detail, &mut made_then);
+                let means = match (outcome.as_str(), first_detail["did"].as_bool()) {
+                    ("ok", Some(false)) => "This request was asked before under this request_id and was answered with a refusal or a wait (`first_did` false): nothing was done then that this would repeat, and it was NOT asked again. Read the task, then ask under a new request_id.",
+                    ("ok", _) => "This request was asked before under this request_id and went through: it was NOT made again. `made` names what it made in the planner; read the task for what became of it.",
+                    ("failed", _) => "This request was asked before under this request_id and failed with `error`: it was NOT asked again. If the error says that nothing was changed, ask under a new request_id; otherwise read the task first.",
+                    _ => "This request was asked before under this request_id and no end of it is on record: it may be under way still, or bot-hq was stopped while it ran. It was NOT asked again. Read the task to see what became of it before asking under a new request_id.",
+                };
+                return Ok(json!({"repeated": true, "request_id": id, "first_audit_id": first, "first_outcome": outcome, "first_did": first_detail.get("did"), "made": made_then, "error": first_detail.get("error"), "means": means}));
+            }
+            // This call is the first under its id: said before anything is asked of the area, and
+            // not asked at all when that cannot be said.
+            sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail.clone()).to_string()).bind(audit).execute(storage.pool()).await.context("the request's id could not be written down: nothing was asked")?;
+        }
         let (asked_under, owner_of) = (may.clone(), &owner);
         let asking = async move {
             let answered = match by {
@@ -236,14 +277,11 @@ impl SignalingBridge {
         // 69ef4cc7).
         let (answered, mut detail) = match &may {
             None => asking.await,
-            Some(may) => {
-                may().await?;
-                crate::native::asked::under(Arc::clone(may), asking).await
-            }
+            Some(may) => crate::native::asked::under(Arc::clone(may), asking).await,
         };
         // What was asked and what it made, beside who asked: written whatever the answer was,
         // for a change that failed half-way has its rows in the planner too. A failure's own
-        // words take this row's place when the audit is finished.
+        // words are added to this row as its `error` when the audit is finished.
         if let Ok(answer) = &answered {
             made(answer, &mut detail);
         }
@@ -270,6 +308,8 @@ impl SignalingBridge {
         if let (false, Some(may)) = (answer.success, may) {
             may().await?;
         }
+        // Whether the tools did it is part of the call's record: a repeat under its id says so.
+        detail.insert("did".into(), json!(answer.success));
         let said = serde_json::from_str::<Value>(&answer.text).unwrap_or(Value::String(answer.text));
         Ok(json!({"project": project, "did": answer.success, "answer": said}))
     }
@@ -740,7 +780,7 @@ mod chain {
         let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "Fix the export button", "brief": "Make it download a CSV."})).await.unwrap();
         assert_eq!(made["did"], true, "{made}");
         let task = made["answer"]["task"].as_i64().expect("the new task's id");
-        assert_eq!(w.audited().await, ("native_task_write".to_string(), "ok".to_string(), json!({"operation": "task_write", "project": "pilot", "task": task, "number": 1})));
+        assert_eq!(w.audited().await, ("native_task_write".to_string(), "ok".to_string(), json!({"operation": "task_write", "project": "pilot", "did": true, "task": task, "number": 1})));
 
         let marked = w.ask(json!({"operation": "task_mark", "project": "pilot", "task": task, "status": "agreed"})).await.unwrap();
         assert_eq!((marked["did"].clone(), marked["answer"]["status"].clone()), (json!(true), json!("agreed")), "{marked}");
@@ -878,6 +918,61 @@ mod chain {
         assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT COUNT(*) FROM follow_ups), (SELECT COUNT(*) FROM ops WHERE kind <> 'start')").fetch_one(&planner).await.unwrap(), (1, 0), "a change of a paused controller took effect");
         let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM application_control_audit ORDER BY id DESC LIMIT 2").fetch_all(w.storage.pool()).await.unwrap();
         assert_eq!(outcomes, ["failed", "failed"]);
+    }
+
+    /// A change asked under a `request_id` is made once: asked again under
+    /// it (a reply that was lost), it is answered from the first call's
+    /// record and nothing is done; two at once make one; the same id with
+    /// another request is refused; a first call that failed is not tried
+    /// again under its id, and says what it failed with.
+    #[tokio::test]
+    async fn a_change_asked_again_under_its_request_id_is_not_made_again() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let planner = w.planner().await;
+        let (task, starting, gate) = w.a_start_held_at_its_launch("One").await;
+        gate.add_permits(1);
+        starting.await.unwrap();
+        let messages = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM follow_ups").fetch_one(&planner).await.unwrap() };
+        let message = |id: &str, text: &str| json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 1, "text": text, "request_id": id});
+
+        let first = w.ask(message("m-1", "Go on.")).await.unwrap();
+        let tag = first["answer"]["tag"].as_str().expect("the message's tag").to_string();
+        let (_, _, detail) = w.audited().await;
+        assert_eq!((detail["request_id"].clone(), detail["tag"].clone()), (json!("m-1"), json!(tag)), "{detail}");
+        let first_audit: i64 = sqlx::query_scalar("SELECT MAX(id) FROM application_control_audit").fetch_one(w.storage.pool()).await.unwrap();
+        // The same fields in another order are the same request.
+        let again = w.ask(json!({"request_id": "m-1", "text": "Go on.", "run": 1, "task": task, "project": "pilot", "operation": "task_follow_up"})).await.unwrap();
+        assert_eq!((again["repeated"].clone(), again["first_audit_id"].clone(), again["first_outcome"].clone(), again["made"]["tag"].clone()), (json!(true), json!(first_audit), json!("ok"), json!(tag)), "{again}");
+        assert_eq!(messages().await, 1, "a repeated request was made again");
+        assert_eq!(w.audited().await.2["repeat_of"], json!(first_audit));
+        // Another request under the same id is refused, and one under no id is made as ever.
+        assert!(refused(w.ask(message("m-1", "Stop.")).await).contains("names one request"));
+        assert_eq!(messages().await, 1);
+        w.ask(json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 1, "text": "Go on."})).await.unwrap();
+        assert_eq!(messages().await, 2);
+        // Two at once under one id: one message.
+        let (a, b) = tokio::join!(w.ask(message("m-2", "And this.")), w.ask(message("m-2", "And this.")));
+        let repeats = [a.unwrap(), b.unwrap()].iter().filter(|answer| answer["repeated"] == true).count();
+        assert_eq!((repeats, messages().await), (1, 3));
+        // A first call that failed is not tried again under its id, and its failure is said.
+        let failing = json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": 99, "text": "Go on.", "request_id": "m-3"});
+        let failed = w.ask(failing.clone()).await.unwrap();
+        assert_eq!(failed["did"], false, "{failed}");
+        let again = w.ask(failing).await.unwrap();
+        assert_eq!((again["repeated"].clone(), again["first_did"].clone()), (json!(true), json!(false)), "{again}");
+        assert!(again["means"].as_str().unwrap().contains("refusal or a wait"), "{again}");
+        let failing = json!({"operation": "task_stop", "project": "pilot", "task": 999, "request_id": "s-1"});
+        assert!(refused(w.ask(failing.clone()).await).contains("no task 999"));
+        let (_, outcome, detail) = w.audited().await;
+        assert_eq!((outcome.as_str(), detail["request_id"].clone()), ("failed", json!("s-1")), "a failure took the request's id out of its record: {detail}");
+        let again = w.ask(failing).await.unwrap();
+        assert_eq!((again["repeated"].clone(), again["first_outcome"].clone()), (json!(true), json!("failed")), "{again}");
+        assert!(again["error"].as_str().is_some_and(|error| error.contains("no task 999")), "{again}");
+        // An id is the caller's own word: a malformed one is refused, and a read takes none.
+        assert!(refused(w.ask(json!({"operation": "task_stop", "project": "pilot", "task": task, "request_id": "has spaces"})).await).contains("request_id"));
+        let read = w.ask(json!({"operation": "task_read", "project": "pilot", "task": task, "request_id": "r-1"})).await.unwrap();
+        assert_eq!(read["did"], false, "a read took a request id: {read}");
     }
 
     /// Two registrations of one name with two checkouts, at once: one makes

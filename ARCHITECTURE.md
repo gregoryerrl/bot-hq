@@ -4079,8 +4079,21 @@ project, …}`; an operation that is not in that file's table is refused.
   from another: that is in the classic `application_control_audit`, whose
   row for each call names the controller, `native_<operation>`, and in its
   detail the project, the task and what a change made in the planner (the
-  operation's id, the run, a message's tag, a start request). A retry is a
-  new call with a row of its own; nothing is deduplicated.
+  operation's id, the run, a message's tag, a start request). A failure's
+  words are added to that detail as its `error`
+  (`Storage::finish_control_audit` keeps a detail that is an object).
+- **A change is made once under its `request_id`.** A change may carry an id
+  of the caller's own. The call writes the id and a hash of what was asked
+  into its audit row before the area is asked; a later call of the same
+  operation by the same participant under that id finds that row
+  (`Storage::control_audit_first_under`) and is answered from it
+  (`repeated`, how the first call ended, what it made, its error), and
+  nothing is asked of the area again: also when the first call failed, and
+  when no end of it is on record. The look and the call's own word are one
+  step under a lock of the bridge's, so of two calls at once one is the
+  first. The same id with another request is refused. No table was added:
+  the id lives in the audit row's detail. Without an id a retry is a new
+  call.
 - **What answers.** A task's files and sessions are read through the project
   Driver's own tools (`DriverTools` over `tools::ForController`): answers
   bounded to 24 KiB, files that are not for an agent's eyes withheld,

@@ -105,10 +105,31 @@ impl Storage {
     pub async fn finish_control_audit(&self, id: i64, error: Option<&str>) -> Result<()> {
         let detail = error.map(|s| crate::policy::secret_scan::redact_string(s.to_string()));
         let detail = detail.map(|s| s[..crate::text::floor_char_boundary(&s, 2000)].to_string());
-        sqlx::query("UPDATE application_control_audit SET outcome = ?, detail = COALESCE(?, detail), finished_at = ? WHERE id = ? AND outcome = 'started'")
+        // A failure's words take the detail's place, but for a detail that is an object already
+        // (what a call wrote down of itself before it failed: its operation, its target, the id
+        // it was asked under): there the words are added as its `error`, and the rest stands.
+        sqlx::query("UPDATE application_control_audit SET outcome = ?1, \
+            detail = CASE WHEN ?2 IS NULL THEN detail \
+                          WHEN json_valid(detail) AND json_type(detail) = 'object' THEN json_set(detail, '$.error', ?2) \
+                          ELSE ?2 END, \
+            finished_at = ?3 WHERE id = ?4 AND outcome = 'started'")
             .bind(if error.is_some() { "failed" } else { "ok" }).bind(detail).bind(now_utc()).bind(id)
             .execute(&self.pool).await?;
         Ok(())
+    }
+
+    /// The first call a controller made of `operation` under `request_id`,
+    /// other than the call `not` itself: its audit id, how it ended
+    /// (`started` when no end was recorded), and its detail. The id is read
+    /// from the detail a call wrote of itself, so only a call that wrote one
+    /// is found.
+    pub async fn control_audit_first_under(&self, actor: &ControlActor, operation: &str, request_id: &str, not: i64) -> Result<Option<(i64, String, Option<String>)>> {
+        Ok(sqlx::query_as("SELECT id, outcome, detail FROM application_control_audit \
+            WHERE source_session = ? AND source_participant = ? AND operation = ? AND id <> ? \
+              AND CASE WHEN json_valid(detail) AND json_type(detail) = 'object' THEN json_extract(detail, '$.request_id') END = ? \
+            ORDER BY id LIMIT 1")
+            .bind(&actor.session_id).bind(actor.participant_id).bind(operation).bind(not).bind(request_id)
+            .fetch_optional(&self.pool).await?)
     }
 
     pub async fn control_audit_page(

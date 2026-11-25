@@ -601,6 +601,10 @@ pub struct SignalingBridge {
     /// action `native` (`native_control`). Unset in tests and before the app
     /// has made the area's owner.
     native: std::sync::OnceLock<(Weak<crate::native::area::NativeHandle>, Weak<SignalingBridge>)>,
+    /// One at a time for the native changes that are asked under a
+    /// `request_id`: the look for an earlier call under that id and this
+    /// call's own word of it are one step (`native_control`).
+    native_requests: Mutex<()>,
     /// The project Driver's tools as a controller holds them: one set for
     /// each controller participant (its session, its id) and project
     /// (`native_control`). A session's are dropped when it is unregistered.
@@ -847,6 +851,7 @@ impl SignalingBridge {
             app_handle: std::sync::OnceLock::new(),
             app_state: std::sync::OnceLock::new(),
             native: std::sync::OnceLock::new(),
+            native_requests: Mutex::new(()),
             native_tools: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             control_ticket_observer: std::sync::Mutex::new(None),
