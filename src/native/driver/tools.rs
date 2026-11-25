@@ -300,6 +300,65 @@ impl Area for Handle<Native> {
     }
 }
 
+/// The app's area for a classic session's controller (`app_control`,
+/// action `native`): the same tools, asked as [`Actor::Controller`], so that
+/// what they do is the user's to do by the user's grant and is written down
+/// as a Driver's. Who may hold one is the classic side's to decide, before
+/// it makes one: nothing here asks. A lookup and a decision's source belong
+/// to a Driver's own conversation, and a controller has none here.
+pub struct ForController(pub Arc<Handle<Native>>);
+
+impl Area for ForController {
+    fn research<'a>(&'a self, _: &'a str, _: String, _: String, _: Value, _: Option<(PathBuf,Refuses)>) -> BoxFuture<'a,Result<String>> {
+        Box::pin(async { bail!("a lookup belongs to a project Driver's own conversation: it is not offered to a controller") })
+    }
+    fn decision_source<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(i64,String,String)>> {
+        Box::pin(async { bail!("a decision's source belongs to a project Driver's own conversation: it is not offered to a controller") })
+    }
+    fn whose(&self, task: i64) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move { self.0.admit()?.whose(task).await })
+    }
+    fn board<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<Option<Board>>> {
+        Box::pin(async move { self.0.admit()?.board(project).await })
+    }
+    fn page(&self, task: i64) -> BoxFuture<'_, Result<Option<(TaskPage, Option<String>)>>> {
+        Box::pin(async move { self.0.admit()?.page_with_text(task).await })
+    }
+    fn create<'a>(&'a self, project: &'a str, title: &'a str, source: Option<&'a str>, brief: &'a str) -> BoxFuture<'a, Result<Created>> {
+        Box::pin(async move { self.0.admit()?.create(project, title, source, brief, Actor::Controller).await })
+    }
+    fn revise<'a>(&'a self, task: i64, seen_path: &'a str, seen: &'a str, change: Revision<'a>) -> BoxFuture<'a, Result<Revised>> {
+        Box::pin(async move { self.0.admit()?.revise(task, seen_path, seen, change, Actor::Controller).await })
+    }
+    fn mark<'a>(&'a self, task: i64, status: &'a str) -> BoxFuture<'a, Result<Marked>> {
+        Box::pin(async move { self.0.admit()?.mark(task, status, Actor::Controller).await })
+    }
+    fn archive<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { self.0.admit()?.archive(project, task, Actor::Controller).await })
+    }
+    fn restore<'a>(&'a self, project: &'a str, task: i64) -> BoxFuture<'a, Result<ShelvedView>> {
+        Box::pin(async move { self.0.admit()?.restore(project, task, Actor::Controller).await })
+    }
+    fn pause<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectPauseView>> {
+        Box::pin(async move { self.0.admit()?.pause_project(project, Actor::Controller).await })
+    }
+    fn resume<'a>(&'a self, project: &'a str) -> BoxFuture<'a, Result<crate::native::board::ProjectResumeView>> {
+        Box::pin(async move { self.0.admit()?.resume_project(project, Actor::Controller).await })
+    }
+    fn start(&self, task: i64, selection:crate::native::claude_cli::TaskSelection) -> BoxFuture<'_, Result<Started>> {
+        Box::pin(async move { self.0.admit()?.start_asked(task, Actor::Controller, selection, None).await.map_err(|failed| library::unsettled(failed.context("what became of the start is not known"))) })
+    }
+    fn withdraw_start<'a>(&'a self, project: &'a str, request: i64) -> BoxFuture<'a, Result<Cancelled>> {
+        Box::pin(async move { self.0.admit()?.cancel_start(project, request, Actor::Controller).await })
+    }
+    fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>> {
+        Box::pin(async move { self.0.admit()?.follow_up(task, Some(run), text, Actor::Controller).await })
+    }
+    fn report(&self, task: i64, run: i64) -> BoxFuture<'_, Result<Option<RunReport>>> {
+        Box::pin(async move { self.0.admit()?.report(task, run).await })
+    }
+}
+
 /// The same owner, held weakly: for what lives inside the area the owner
 /// owns (a Driver's keeper, and the tools of its conversations), so that
 /// none of it keeps the area alive. Each call takes hold of the owner for
@@ -676,6 +735,8 @@ fn report(report: &Report) -> Map<String, Value> {
     said.insert("code".into(), json!(report.code));
     said.insert("text".into(), json!(short(&report.text, ACCOUNT_BYTES)));
     put(&mut said, "run", report.run.map(|run| json!(run)));
+    // The operation's own number in bot-hq's records: what a record kept elsewhere names it by.
+    put(&mut said, "op", report.op.map(|op| json!(op)));
     if report.state == State::Unknown {
         said.insert("do_not_repeat".into(), json!("What became of this is not known. It is not to be asked for again: bot-hq looks again by itself, and the task shows what it finds."));
     }

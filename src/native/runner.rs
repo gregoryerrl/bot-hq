@@ -175,21 +175,37 @@ use crate::native::rest::{self, Standing, Word};
 pub enum Actor {
     User,
     Driver,
+    /// A classic session's controller, under the user's application-control
+    /// grant (`app_control`, action `native`). It may ask what only the user
+    /// may ask ([`Self::users_powers`]), and it is written down, and named
+    /// to a task, as a Driver: never as the user. The area's own records
+    /// therefore do not tell it from the project's Driver; which controller
+    /// it was is in the classic application-control audit, beside the id of
+    /// what it asked for.
+    Controller,
 }
 
 impl Actor {
     pub(in crate::native) fn word(self) -> &'static str {
         match self {
             Actor::User => "user",
-            Actor::Driver => "driver",
+            Actor::Driver | Actor::Controller => "driver",
         }
     }
 
     fn sender(self) -> Sender {
         match self {
             Actor::User => Sender::User,
-            Actor::Driver => Sender::Driver,
+            Actor::Driver | Actor::Controller => Sender::Driver,
         }
+    }
+
+    /// Whether what is the user's alone to ask (a stop, a hold, a removal,
+    /// a message sent again or dropped, anybody's start request cancelled)
+    /// is this one's to ask: the user, and whoever the user gave the whole
+    /// application to.
+    pub(in crate::native) fn users_powers(self) -> bool {
+        matches!(self, Actor::User | Actor::Controller)
     }
 }
 
@@ -2145,7 +2161,7 @@ impl Runner {
     ///
     /// Then the new message is sent on if it can be, like any new message.
     pub async fn send_again(&self, tag: &str, by: Actor) -> Result<SentAgain> {
-        ensure!(by == Actor::User, "only you can send a message again");
+        ensure!(by.users_powers(), "only you can send a message again");
         // Whose message it is never changes: its task is read here to know whose turn to wait
         // for. What decides is read by the change itself, once it is this caller's turn.
         let task_id: Option<i64> = sqlx::query_scalar("SELECT runs.task_id FROM follow_ups JOIN runs ON runs.id = follow_ups.run_id WHERE follow_ups.tag = ?")
@@ -2183,7 +2199,7 @@ impl Runner {
     /// nothing was dropped. The message has left and may yet arrive, or has
     /// arrived, or was dropped before, or was never there.
     pub async fn cancel(&self, tag: &str, by: Actor) -> Result<bool> {
-        ensure!(by == Actor::User, "only you can drop a message");
+        ensure!(by.users_powers(), "only you can drop a message");
         self.follow_ups.cancel(tag).await
     }
 
@@ -2976,7 +2992,7 @@ impl Runner {
             None => (run, json!({})),
         };
         let op = self.begin(task_id, on, kind, by.word(), payload).await?;
-        if by != Actor::User {
+        if !by.users_powers() {
             return Ok(Err(self.finish(op, on, State::Failed, "users_only", "only you can ask for this").await?));
         }
         if let Some(asked) = another {
@@ -3828,7 +3844,7 @@ impl Runner {
     /// user stopped stays stopped. Anyone else gets an error, and nothing is
     /// written down here for it.
     pub async fn hold(&self, task_id: i64, on: bool, by: Actor) -> Result<()> {
-        ensure!(by == Actor::User, "only you can put a task on hold or take it off");
+        ensure!(by.users_powers(), "only you can put a task on hold or take it off");
         self.set_hold(task_id, on).await
     }
 
@@ -5757,6 +5773,26 @@ mod tests {
         assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
         assert!(w.runner.hold(w.task, false, Actor::Driver).await.is_err());
         assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1, "the Driver took a hold off");
+    }
+
+    /// A classic session's controller asks what is the user's alone to ask,
+    /// and is written down as a Driver: never as the user.
+    #[tokio::test]
+    async fn a_controller_asks_what_only_the_user_may_and_is_written_down_as_a_driver() {
+        let w = started().await;
+        w.runner.hold(w.task, true, Actor::Controller).await.unwrap();
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        w.runner.hold(w.task, false, Actor::Controller).await.unwrap();
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 0);
+        let (tag, _) = w.runner.follow_up(w.task, "Also update the README.", Actor::Controller).await.unwrap();
+        assert_eq!(w.one::<String>("SELECT from_actor FROM follow_ups").await, "driver", "a controller's message was written down as another's");
+        assert!(w.runner.cancel(&tag, Actor::Driver).await.is_err(), "the project's Driver dropped a message");
+        assert!(w.runner.cancel(&tag, Actor::Controller).await.unwrap(), "a controller could not drop a waiting message");
+        for report in [w.runner.deliver_now(w.task, Actor::Controller).await.unwrap(), w.runner.stop(w.task, Actor::Controller).await.unwrap()] {
+            assert_ne!(report.code, "users_only", "{report:?}");
+        }
+        let ops = w.ops().await;
+        assert!(ops[1..].iter().all(|op| op.contains(" driver ") && !op.contains("users_only")) && ops.len() == 3, "{ops:?}");
     }
 
     #[tokio::test]
@@ -11183,6 +11219,17 @@ mod tests {
         assert_eq!(w.requests().await, ["1 pending -"]);
         assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::User).await.unwrap(), Cancelled::Done);
         assert_eq!(w.one::<String>("SELECT cancelled_by FROM start_requests").await, "user");
+    }
+
+    /// A controller cancels the user's request too, and that is written
+    /// down as a Driver's.
+    #[tokio::test]
+    async fn a_controller_cancels_anybodys_request() {
+        let w = World::full().await;
+        let second = w.new_task(2, "agreed").await;
+        w.start_waiting(second, Actor::User).await;
+        assert_eq!(waiting::cancel(&w.db, "pilot", 1, Actor::Controller).await.unwrap(), Cancelled::Done);
+        assert_eq!(w.one::<String>("SELECT cancelled_by FROM start_requests").await, "driver");
     }
 
     /// A request whose task, run, hold, project or checkout changed while it

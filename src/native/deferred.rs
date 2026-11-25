@@ -359,7 +359,7 @@ pub async fn cancel(db: &NativeDb, project: &str, id: i64, by: Actor) -> Result<
     let Some((state, asked_by)) = row else {
         return Ok(Cancelled::NotFound);
     };
-    if by == Actor::Driver && asked_by != "driver" {
+    if !by.users_powers() && asked_by != "driver" {
         return Ok(Cancelled::NotTheDrivers);
     }
     let done = sqlx::query("UPDATE start_requests SET state = 'cancelled', cancelled_by = ?, ended_at = ? WHERE id = ? AND project = ? AND state = 'pending'")

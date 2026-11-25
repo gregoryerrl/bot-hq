@@ -228,7 +228,7 @@ pub fn holds_a_credential(text: &str) -> bool {
 fn writer_of(by: Actor) -> Writer {
     match by {
         Actor::User => Writer::Planner,
-        Actor::Driver => Writer::Driver,
+        Actor::Driver | Actor::Controller => Writer::Driver,
     }
 }
 
@@ -516,7 +516,7 @@ impl Tasks {
     async fn log_held(&self, project: &str, task: i64, number: i64, by: Actor, what: &str) -> Logged {
         let who = match by {
             Actor::User => "you",
-            Actor::Driver => "driver",
+            Actor::Driver | Actor::Controller => "driver",
         };
         let writer = writer_of(by);
         let when = taskfile::log_stamp();

@@ -655,9 +655,17 @@ impl Native {
     /// is never said over a project that was not looked at (EYES-2
     /// e09c8d73). The user's alone.
     pub async fn pause_all(&self) -> anyhow::Result<Vec<ProjectPauseView>> {
+        self.pause_all_as(Actor::User).await
+    }
+
+    /// [`Self::pause_all`], for whoever has the user's powers: the user, or
+    /// a controller the user gave the application to (written down as a
+    /// Driver's, `driver:all`).
+    pub async fn pause_all_as(&self, by: Actor) -> anyhow::Result<Vec<ProjectPauseView>> {
+        anyhow::ensure!(by.users_powers(), "only you can pause every project");
         let mut all = Vec::new();
         for project in self.projects().await? {
-            all.push(self.pause_one(&project.project, Actor::User, true).await?);
+            all.push(self.pause_one(&project.project, by, true).await?);
         }
         Ok(all)
     }
@@ -665,10 +673,16 @@ impl Native {
     /// Resume every project that "pause all" paused; a project that was
     /// paused by itself stays paused. The user's alone.
     pub async fn resume_all(&self) -> anyhow::Result<Vec<ProjectResumeView>> {
+        self.resume_all_as(Actor::User).await
+    }
+
+    /// [`Self::resume_all`], for whoever has the user's powers.
+    pub async fn resume_all_as(&self, by: Actor) -> anyhow::Result<Vec<ProjectResumeView>> {
+        anyhow::ensure!(by.users_powers(), "only you can resume every project");
         let mut all = Vec::new();
         for project in self.projects().await? {
             if project.paused_by.as_deref().is_some_and(|who| who.ends_with(":all")) {
-                all.push(self.resume_one(&project.project, Actor::User, true).await?);
+                all.push(self.resume_one(&project.project, by, true).await?);
             }
         }
         Ok(all)
