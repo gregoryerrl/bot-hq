@@ -102,6 +102,9 @@ pub(crate) enum AppControlRequest {
         request_id: String,
     },
     Watches,
+    /// The native planner (`bridge::native_control`): `request` is
+    /// `{operation, project, …}`, read by that operation itself.
+    Native { request: Value },
 }
 
 impl AppControlRequest {
@@ -131,6 +134,7 @@ impl AppControlRequest {
             Self::Ack { .. } => ("ack", None),
             Self::Unwatch { .. } => ("unwatch", None),
             Self::Watches => ("watches", None),
+            Self::Native { request } => (super::native_control::audit_name(request), None),
         }
     }
 }
@@ -209,6 +213,11 @@ impl SignalingBridge {
             ),
             // A watch is the controller's own state: the ticket names its own session.
             AppControlRequest::Watch { .. } | AppControlRequest::Ack { .. } | AppControlRequest::Unwatch { .. } => Some(
+                self.control_message_ticket(actor.clone(), proof, source_session.to_string()).await?,
+            ),
+            // The planner is no session: a native change's ticket names the controller's own,
+            // so that its Pause, its replacement and a revoked grant stop the change.
+            AppControlRequest::Native { request } if super::native_control::changes(request) => Some(
                 self.control_message_ticket(actor.clone(), proof, source_session.to_string()).await?,
             ),
             AppControlRequest::Answer {
@@ -296,6 +305,7 @@ impl SignalingBridge {
                     .await
                     .map(|removed| json!({"status": if removed {"removed"} else {"absent"}, "request_id": request_id})),
             },
+            AppControlRequest::Native { request } => self.control_native(&storage, &actor, request, claim.as_ref(), audit).await,
             AppControlRequest::Watches => storage
                 .control_watches_for(actor.participant_id)
                 .await
@@ -487,6 +497,7 @@ impl SignalingBridge {
                 json!({"rows":rows,"next_before_id":next})
             }
             Watch { .. } | Ack { .. } | Unwatch { .. } | Watches => anyhow::bail!("watch operations are routed by the facade"),
+            Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");
                 let page = storage

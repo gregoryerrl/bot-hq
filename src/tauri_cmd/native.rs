@@ -523,11 +523,16 @@ fn admitted(handle: &NativeHandle) -> Result<Admitted<Native>, AppError> {
 #[tauri::command]
 #[specta::specta]
 pub async fn native_health(native: tauri::State<'_, Arc<NativeHandle>>) -> Result<NativeHealthView, AppError> {
+    Ok(health_now(&native))
+}
+
+/// [`native_health`]'s answer, for whoever holds the area's owner.
+pub(crate) fn health_now(native: &NativeHandle) -> NativeHealthView {
     let (watcher, push) = match native.admit() {
         Ok(area) => (Some(area.health()), area.library_push()),
         Err(_) => (None, None),
     };
-    Ok(health_view(native.standing(), native.late_end(), watcher, push))
+    health_view(native.standing(), native.late_end(), watcher, push)
 }
 
 /// The projects that are enabled for native tasks.

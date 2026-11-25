@@ -2583,6 +2583,7 @@ mod tests {
             json!({"action":"ack","request_id":"watch","up_to":55}),
             json!({"action":"unwatch","request_id":"watch"}),
             json!({"action":"watches"}),
+            json!({"action":"native","request":{"operation":"task_start","project":"bench","task":3,"model":"opus"}}),
         ];
         let bridge = SignalingBridge::new();
         let reply = dispatch(req("tools/list", json!({}), 1), &caller(), &bridge).await.unwrap().unwrap();

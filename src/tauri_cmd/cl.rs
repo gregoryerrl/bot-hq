@@ -597,7 +597,7 @@ pub async fn cl_unregister_project(
 /// (`cl_index_search`/`cl_folder_search`). A DB-only project mutation fires no
 /// filesystem-watcher event, so create/delete/rename emit `cl:changed`
 /// themselves or the tree would stay stale until the next disk touch.
-fn emit_project_and_cl_changed(app: &tauri::AppHandle, project: &str) {
+pub(crate) fn emit_project_and_cl_changed(app: &tauri::AppHandle, project: &str) {
     use crate::tauri_events::types::PROJECT_CHANGED;
     let _ = app.emit(PROJECT_CHANGED, ());
     emit_cl_changed(app, Some(project));
@@ -650,6 +650,22 @@ pub async fn cl_create_project(
     description: Option<String>,
 ) -> Result<(), AppError> {
     let name = name.trim().to_string();
+    create_project(&storage, &bridge, &name, working_repo_path.as_deref(), description.as_deref()).await?;
+    emit_project_and_cl_changed(&app, &name);
+    Ok(())
+}
+
+/// What [`cl_create_project`] does, without the window: for whoever else
+/// registers a project (a delegated controller, `app_control` action
+/// `native`, operation `project_register`). `name` is taken as it is given.
+pub(crate) async fn create_project(
+    storage: &Storage,
+    bridge: &SignalingBridge,
+    name: &str,
+    working_repo_path: Option<&str>,
+    description: Option<&str>,
+) -> Result<(), AppError> {
+    let name = name.to_string();
     validate_project_name(&name)?;
     if storage.get_project(&name).await?.is_some() {
         return Err(AppError::Validation(format!(
@@ -659,9 +675,9 @@ pub async fn cl_create_project(
 
     // Row first so the cl_index FK (project_id -> projects.name) holds when the
     // rescan inserts the seeded files. cl_path stays NULL => convention root.
-    let working = working_repo_path.as_deref().filter(|s| !s.trim().is_empty());
+    let working = working_repo_path.filter(|s| !s.trim().is_empty());
     storage
-        .upsert_project(&name, &name, working, description.as_deref(), None)
+        .upsert_project(&name, &name, working, description, None)
         .await?;
 
     let root = bridge
@@ -678,7 +694,6 @@ pub async fn cl_create_project(
         .map_err(|e| AppError::Internal(format!("seed project task panicked: {e}")))??;
 
     bridge.cl_rescan(&name).await?;
-    emit_project_and_cl_changed(&app, &name);
     Ok(())
 }
 

@@ -4036,6 +4036,50 @@ folder; its runs are in the Context Library's notes, not here.
   audio stays out of what the transport reports as the user's speech (the
   limit under "Whose words a turn took") is not checked.
 
+### A classic session's controller in the planner (`app_control`, action `native`)
+
+A classic participant that holds `control_bot_hq` (a user-defined controller
+role; nothing of the role is changed for this) reaches the planner of every
+project through `app_control`'s action `native`
+(`src/signaling/bridge/native_control.rs`). `request` is `{operation,
+project, …}`; an operation that is not in that file's table is refused.
+
+- **Authority** is `app_control`'s own: the grant in the participant's
+  snapshot AND its live role, the caller not paused. A change takes a ticket
+  on the controller's own session and is admitted once more immediately
+  before the area is asked (`authorize_control_effect`): the user's Pause, a
+  replaced runtime and a revoked grant stop it. Reads take no ticket.
+- **What it may do** is what the user does in the planner's window, in any
+  project: read (`health`, `projects`, `tasks_list`, `task_read`,
+  `task_report`); make and revise a task, mark, archive and restore it;
+  start it (model and effort) or withdraw a start that waits; send its
+  session a message, deliver now, stop, hold, release and remove; send a
+  message again or drop it; pause and resume a project or all of them; set a
+  project's limit and its rule for git, look at its task files again;
+  register an existing git checkout as a bot-hq project
+  (`tauri_cmd::cl::create_project`) and enable a registered one.
+- **How it is written down.** The area is asked as `Actor::Controller`: it
+  has the user's own powers (`Actor::users_powers`), and its word in the
+  planner's records, in a task's log and to a task's session is `driver`,
+  never `user`. No schema changed for it. The planner's records therefore do
+  not tell a controller from the project's own Driver, or one controller
+  from another: that is in the classic `application_control_audit`, whose
+  row for each call names the controller, `native_<operation>`, and in its
+  detail the project, the task and what a change made in the planner (the
+  operation's id, the run, a message's tag, a start request). A retry is a
+  new call with a row of its own; nothing is deduplicated.
+- **What answers.** A task's files and sessions are read through the project
+  Driver's own tools (`DriverTools` over `tools::ForController`): answers
+  bounded to 24 KiB, files that are not for an agent's eyes withheld,
+  credentials taken out, a revision only from a read's receipt. One set of
+  tools is kept for each controller participant and project. A refusal of
+  theirs is an answer with `did: false`, not an error.
+- **Not offered:** a task's terminal, Claude Code's interactive trust prompt
+  for a new checkout (a start that needs it is refused with that reason, and
+  the user answers the prompt in the planner), the project Drivers' own
+  conversations, and any notice of a task's turn end: a controller reads the
+  task again at its own wake-ups.
+
 ## The menu bar (an opt-in preference, macOS)
 
 `src/menu_bar.rs`, `src/tauri_cmd/menu_bar.rs`, the checkbox

@@ -1,0 +1,766 @@
+//! A delegated controller's way into the native planner: `app_control`,
+//! action `native`. Who may call it is settled before anything here runs
+//! (`application_control::app_control`: the `control_bot_hq` grant in the
+//! participant's snapshot AND its live role, the caller not paused). A
+//! change is admitted once more, immediately before the area is asked
+//! (`authorize_control_effect`), so that the user's Pause and a revoked
+//! grant win over a call that was already on its way.
+//!
+//! The area is asked as [`Actor::Controller`]: with the user's own powers,
+//! and written down there as a Driver's, never as the user's. The area's
+//! records do not tell one controller from another, or from the project's
+//! own Driver. That is this side's to say: every call has its row in
+//! `application_control_audit` (who, `native_<operation>`), and a change's
+//! row names what it made in the area (the operation's id, the message's
+//! tag, the start request), so a row of the planner's can be traced to the
+//! controller that asked for it.
+//!
+//! What a task's files and sessions say is read through the project Driver's
+//! own tools (`native::driver::tools::DriverTools`): bounded answers, files
+//! "not for an agent's eyes" withheld, credentials taken out, a receipt
+//! from a read before a revision. One set of tools is kept for each
+//! controller participant and project, so that a receipt lives from the read
+//! to the write.
+use super::*;
+use crate::native::area::NativeHandle;
+use crate::native::driver::host::{ToolCall, Tools};
+use crate::native::driver::tools::{DriverTools, ForController};
+use crate::native::library::Library;
+use crate::native::runner::Actor;
+use crate::storage::ControlActor;
+use crate::tauri_cmd::native::{health_now, ReportView, SentAgainView};
+use anyhow::Context;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+/// How an operation is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It changes nothing: no ticket.
+    Read,
+    /// It can change something: admitted immediately before it is asked.
+    Change,
+}
+
+/// Whether the project Driver's own tools answer it, or this file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Tools,
+    Here,
+}
+
+/// Every operation there is: its name, the name of its audit row, what it
+/// is, and who answers it. A name that is not here is refused.
+const OPERATIONS: &[(&str, &str, Kind, By)] = &[
+    ("health", "native_health", Kind::Read, By::Here),
+    ("projects", "native_projects", Kind::Read, By::Here),
+    ("tasks_list", "native_tasks_list", Kind::Read, By::Tools),
+    ("task_read", "native_task_read", Kind::Read, By::Tools),
+    ("task_report", "native_task_report", Kind::Read, By::Tools),
+    ("task_write", "native_task_write", Kind::Change, By::Tools),
+    ("task_mark", "native_task_mark", Kind::Change, By::Tools),
+    ("task_archive", "native_task_archive", Kind::Change, By::Tools),
+    ("task_restore", "native_task_restore", Kind::Change, By::Tools),
+    ("task_start", "native_task_start", Kind::Change, By::Tools),
+    ("task_start_withdraw", "native_task_start_withdraw", Kind::Change, By::Tools),
+    ("task_follow_up", "native_task_follow_up", Kind::Change, By::Tools),
+    ("tasks_pause", "native_tasks_pause", Kind::Change, By::Tools),
+    ("tasks_resume", "native_tasks_resume", Kind::Change, By::Tools),
+    ("task_deliver_now", "native_task_deliver_now", Kind::Change, By::Here),
+    ("task_stop", "native_task_stop", Kind::Change, By::Here),
+    ("task_hold", "native_task_hold", Kind::Change, By::Here),
+    ("task_release", "native_task_release", Kind::Change, By::Here),
+    ("task_remove", "native_task_remove", Kind::Change, By::Here),
+    ("message_send_again", "native_message_send_again", Kind::Change, By::Here),
+    ("message_cancel", "native_message_cancel", Kind::Change, By::Here),
+    ("pause_all", "native_pause_all", Kind::Change, By::Here),
+    ("resume_all", "native_resume_all", Kind::Change, By::Here),
+    ("project_register", "native_project_register", Kind::Change, By::Here),
+    ("project_enable", "native_project_enable", Kind::Change, By::Here),
+    ("project_set_limit", "native_project_set_limit", Kind::Change, By::Here),
+    ("project_set_git_rule", "native_project_set_git_rule", Kind::Change, By::Here),
+    ("project_look", "native_project_look", Kind::Change, By::Here),
+];
+
+/// The audit row's name for a request that names no operation there is.
+const UNKNOWN: &str = "native_unknown";
+
+fn operation_of(request: &Value) -> Option<&'static (&'static str, &'static str, Kind, By)> {
+    let named = request.get("operation")?.as_str()?;
+    OPERATIONS.iter().find(|one| one.0 == named)
+}
+
+/// The name of a request's audit row.
+pub(super) fn audit_name(request: &Value) -> &'static str {
+    operation_of(request).map_or(UNKNOWN, |one| one.1)
+}
+
+/// Whether a request can change something: it then needs a ticket.
+pub(super) fn changes(request: &Value) -> bool {
+    operation_of(request).is_some_and(|one| one.2 == Kind::Change)
+}
+
+/// The operations by name, for a refusal that says what there is.
+fn names() -> String {
+    OPERATIONS.iter().map(|one| one.0).collect::<Vec<_>>().join(", ")
+}
+
+/// A field of the request that has to be there, as text.
+fn text(args: &mut Map<String, Value>, name: &str) -> Result<String> {
+    match args.remove(name) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text),
+        Some(Value::String(_)) | None | Some(Value::Null) => anyhow::bail!("`{name}` is needed"),
+        Some(_) => anyhow::bail!("`{name}` is text"),
+    }
+}
+
+/// A whole number of the request, when it is there.
+fn whole(args: &mut Map<String, Value>, name: &str) -> Result<Option<i64>> {
+    match args.remove(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value.as_i64().filter(|number| *number >= 1).with_context(|| format!("`{name}` is a whole number from 1"))?)),
+    }
+}
+
+fn needed(args: &mut Map<String, Value>, name: &str) -> Result<i64> {
+    whole(args, name)?.with_context(|| format!("`{name}` is needed"))
+}
+
+/// Nothing may be left of a request once its operation has taken what it
+/// knows: a field that is not the operation's is a mistake to say, never
+/// something to pass over.
+fn nothing_left(args: &Map<String, Value>, operation: &str) -> Result<()> {
+    if let Some(name) = args.keys().next() {
+        anyhow::bail!("`{name}` is no field of {operation}");
+    }
+    Ok(())
+}
+
+/// What a change made in the area, picked out of its answer for the audit
+/// row: the ids by which the planner's own rows are found.
+fn made(answer: &Value, into: &mut Map<String, Value>) {
+    let Some(object) = answer.as_object() else { return };
+    for (key, value) in object {
+        match key.as_str() {
+            "op" | "run" | "tag" | "request" | "task" | "number" if value.is_i64() || value.is_string() => {
+                into.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            "report" | "answer" | "sent_again" => made(value, into),
+            _ => {}
+        }
+    }
+}
+
+impl SignalingBridge {
+    /// Give the bridge the native area's owner, once. Held weakly: the area
+    /// is the app's to end.
+    pub fn bind_native(self: &Arc<Self>, native: &Arc<NativeHandle>) {
+        let _ = self.native.set((Arc::downgrade(native), Arc::downgrade(self)));
+    }
+
+    fn native_owner(&self) -> Result<Arc<NativeHandle>> {
+        self.native.get().and_then(|(owner, _)| owner.upgrade()).context("the native planner is not part of this run of bot-hq")
+    }
+
+    /// The tools of one controller for one project: made at its first call,
+    /// and kept, for a read's receipt has to be known at the write.
+    async fn native_tools(&self, actor: &ControlActor, project: &str, owner: &Arc<NativeHandle>) -> Result<Arc<DriverTools>> {
+        let key = (actor.session_id.clone(), actor.participant_id, project.to_string());
+        if let Some(tools) = self.native_tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+            return Ok(Arc::clone(tools));
+        }
+        let board = owner.admit()?.board(project).await?.with_context(|| format!("the project `{project}` is not enabled for native tasks (operation `projects` lists those that are; `project_enable` enables one)"))?;
+        // The library is the bridge's own guarded one, as a project Driver's tools have it.
+        let bridge = self.native.get().and_then(|(_, bridge)| bridge.upgrade()).context("the native planner is not part of this run of bot-hq")?;
+        let library = Library::new(bridge);
+        let tools = Arc::new(DriverTools::new(project, &PathBuf::from(board.project.user_repo), library, Arc::new(ForController(Arc::clone(owner))), None));
+        Ok(Arc::clone(self.native_tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(key).or_insert(tools)))
+    }
+
+    /// One call of `app_control`'s action `native`. `claim` is there for a
+    /// change (`changes`), and is checked here immediately before the area
+    /// is asked.
+    pub(super) async fn control_native(&self, storage: &Storage, actor: &ControlActor, request: Value, claim: Option<&crate::signaling::ControlClaim>, audit: i64) -> Result<Value> {
+        let Value::Object(mut args) = request else {
+            anyhow::bail!("`request` is an object: {{\"operation\": …, \"project\": …, …}}. The operations: {}", names());
+        };
+        let named = match args.remove("operation") {
+            Some(Value::String(named)) => named,
+            _ => anyhow::bail!("`operation` is needed. The operations: {}", names()),
+        };
+        let &(operation, _, kind, by) = OPERATIONS.iter().find(|one| one.0 == named).with_context(|| format!("there is no native operation `{}`. The operations: {}", &named[..crate::text::floor_char_boundary(&named, 60)], names()))?;
+        let owner = self.native_owner()?;
+        if kind == Kind::Change {
+            // No ticket, no change: `app_control` makes one for every operation `changes` names.
+            self.authorize_control_effect(claim.context("a native change needs its ticket")?).await?;
+        }
+        let mut detail = Map::new();
+        detail.insert("operation".into(), json!(operation));
+        let answered = match by {
+            By::Tools => self.native_by_tools(actor, operation, args, &owner, &mut detail).await,
+            By::Here => self.native_here(storage, operation, args, &owner, &mut detail).await,
+        };
+        // What was asked and what it made, beside who asked: written whatever the answer was,
+        // for a change that failed half-way has its rows in the planner too. A failure's own
+        // words take this row's place when the audit is finished.
+        if let Ok(answer) = &answered {
+            made(answer, &mut detail);
+        }
+        if let Err(failed) = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'").bind(Value::Object(detail).to_string()).bind(audit).execute(storage.pool()).await {
+            tracing::warn!(audit, "a native control's audit detail was not written: {failed:#}");
+        }
+        answered
+    }
+
+    /// An operation the project Driver's own tools answer, asked as the
+    /// controller. A refusal of theirs is an answer here, with `did` false:
+    /// it says what the task is and what to do, which an error's one line
+    /// would lose (a start that waits for room is one).
+    async fn native_by_tools(&self, actor: &ControlActor, operation: &'static str, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, detail: &mut Map<String, Value>) -> Result<Value> {
+        let project = text(&mut args, "project")?;
+        detail.insert("project".into(), json!(project));
+        if let Some(task) = args.get("task").and_then(Value::as_i64) {
+            detail.insert("task".into(), json!(task));
+        }
+        let tools = self.native_tools(actor, &project, owner).await?;
+        let answer = tools.call(&ToolCall { tool: operation.to_string(), arguments: Value::Object(args), call_id: None, thread_id: None, turn_id: None, namespace: None }).await;
+        let said = serde_json::from_str::<Value>(&answer.text).unwrap_or(Value::String(answer.text));
+        Ok(json!({"project": project, "did": answer.success, "answer": said}))
+    }
+
+    /// The task is the project's: asked before anything is done to a task.
+    /// One of another project is refused like one that is not there.
+    async fn native_task_of(&self, owner: &Arc<NativeHandle>, project: &str, task: i64) -> Result<()> {
+        match owner.admit()?.whose(task).await? {
+            Some(whose) if whose == project => Ok(()),
+            _ => anyhow::bail!("there is no task {task} in `{project}`. A task is named by the `task` id that tasks_list shows"),
+        }
+    }
+
+    /// An operation that is the window's own: what the user does in the
+    /// planner beyond what a project's Driver may.
+    async fn native_here(&self, storage: &Storage, operation: &'static str, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, detail: &mut Map<String, Value>) -> Result<Value> {
+        let by = Actor::Controller;
+        match operation {
+            "health" => {
+                nothing_left(&args, operation)?;
+                return Ok(serde_json::to_value(health_now(owner))?);
+            }
+            "projects" => {
+                nothing_left(&args, operation)?;
+                return Ok(json!({"projects": owner.admit()?.projects().await?, "note": "The projects that are enabled for native tasks. A project of bot-hq's that is not here is enabled with project_enable; a checkout that is no project of bot-hq's yet is registered with project_register first."}));
+            }
+            "pause_all" => {
+                nothing_left(&args, operation)?;
+                let paused = owner.admit()?.pause_all_as(by).await?;
+                let quiet = paused.iter().all(|one| one.quiet);
+                return Ok(json!({"projects": paused, "every_session_seen_stopped": quiet, "means": "Every enabled project is paused: nothing in them is started, woken or handed a message until resume_all (or tasks_resume for one). `every_session_seen_stopped` is true only when each session of each project's tasks was seen with no process; it is of native tasks only, not of classic sessions or a Driver's own connection."}));
+            }
+            "resume_all" => {
+                nothing_left(&args, operation)?;
+                return Ok(json!({"projects": owner.admit()?.resume_all_as(by).await?, "means": "Every project that pause_all paused is resumed; one that was paused by itself stays paused (tasks_resume resumes it)."}));
+            }
+            _ => {}
+        }
+        let project = text(&mut args, "project")?;
+        detail.insert("project".into(), json!(project));
+        match operation {
+            "project_register" => {
+                let repo = text(&mut args, "repo_path")?;
+                let description = match args.remove("description") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text),
+                    Some(_) => anyhow::bail!("`description` is text"),
+                };
+                nothing_left(&args, operation)?;
+                let path = Path::new(&repo);
+                anyhow::ensure!(path.is_absolute(), "`repo_path` is the absolute path of an existing checkout");
+                let found = tokio::fs::symlink_metadata(path).await.with_context(|| format!("`{repo}` could not be read"))?;
+                anyhow::ensure!(found.is_dir(), "`{repo}` is no folder");
+                anyhow::ensure!(tokio::fs::symlink_metadata(path.join(".git")).await.is_ok(), "`{repo}` is no git checkout (it has no .git)");
+                if let Some(other) = storage.project_by_repo_path(path).await?.filter(|other| *other != project) {
+                    anyhow::bail!("`{repo}` is the repository of the project `{other}` already");
+                }
+                crate::tauri_cmd::cl::create_project(storage, self, &project, Some(&repo), description.as_deref()).await.map_err(|refused| anyhow::anyhow!("{refused}"))?;
+                if let Some(app) = self.app_handle.get() {
+                    crate::tauri_cmd::cl::emit_project_and_cl_changed(app, &project);
+                }
+                Ok(json!({"registered": true, "project": project, "repo_path": repo, "next": "project_enable makes its native checkout (from the repository's remote) and puts it on the planner."}))
+            }
+            "project_enable" => {
+                nothing_left(&args, operation)?;
+                // The repository is read from the project's own row, never taken from the request.
+                let row = storage.get_project(&project).await?.with_context(|| format!("bot-hq has no project `{project}`: register its checkout first (project_register, with repo_path)"))?;
+                let repo = row.working_repo_path.filter(|path| !path.trim().is_empty()).with_context(|| format!("the project `{project}` has no repository set"))?;
+                owner.admit()?.enable(&project, Path::new(&repo)).await?;
+                Ok(json!({"enabled": true, "project": project, "note": "Its first task's start may be refused until Claude Code trusts the native checkout: that is an interactive prompt of Claude Code's own, answered by the user in the planner (the task's page offers it). It cannot be answered from here."}))
+            }
+            "project_set_limit" => {
+                let most = needed(&mut args, "most")?;
+                nothing_left(&args, operation)?;
+                match owner.admit()?.set_max_running(&project, most).await? {
+                    Ok(()) => Ok(json!({"project": project, "may_run_at_once": most, "note": "Lowering it stops nothing."})),
+                    Err(refused) => anyhow::bail!("{}. Nothing was changed.", refused.0),
+                }
+            }
+            "project_set_git_rule" => {
+                let rule = match args.remove("rule") {
+                    Some(Value::String(rule)) => rule,
+                    _ => anyhow::bail!("`rule` is needed, as text (blank: the project's tasks are told nothing about git)"),
+                };
+                nothing_left(&args, operation)?;
+                owner.admit()?.set_git_rule(&project, &rule).await?;
+                Ok(json!({"project": project, "git_rule_set": true}))
+            }
+            "project_look" => {
+                nothing_left(&args, operation)?;
+                let found = owner.admit()?.look(&project).await?;
+                Ok(json!({"project": project, "complete": found.complete, "problems": found.problems.into_iter().map(|(path, why)| json!({"path": path, "why": why})).collect::<Vec<_>>()}))
+            }
+            _ => {
+                let task = needed(&mut args, "task")?;
+                detail.insert("task".into(), json!(task));
+                self.native_task_of(owner, &project, task).await?;
+                self.native_of_a_task(operation, &project, task, args, owner, by).await
+            }
+        }
+    }
+
+    /// What is asked of one task of the project, the user's way.
+    async fn native_of_a_task(&self, operation: &'static str, project: &str, task: i64, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, by: Actor) -> Result<Value> {
+        let report = |report: crate::native::runner::Report| -> Result<Value> { Ok(json!({"project": project, "task": task, "report": ReportView::from(report)})) };
+        match operation {
+            "task_hold" => {
+                let on = match args.remove("on") {
+                    Some(Value::Bool(on)) => on,
+                    _ => anyhow::bail!("`on` is needed: true puts the task on hold, false takes it off"),
+                };
+                nothing_left(&args, operation)?;
+                owner.admit()?.hold(task, on, by).await?;
+                Ok(json!({"project": project, "task": task, "hold": on, "means": "While a task is on hold none of its messages is delivered and nothing wakes its session."}))
+            }
+            "task_deliver_now" | "task_stop" | "task_release" => {
+                let run = whole(&mut args, "run")?;
+                nothing_left(&args, operation)?;
+                let area = owner.admit()?;
+                report(match operation {
+                    "task_deliver_now" => area.deliver_now(task, run, by).await?,
+                    "task_stop" => area.stop(task, run, by).await?,
+                    _ => area.release(task, run, by).await?,
+                })
+            }
+            "task_remove" => {
+                let run = whole(&mut args, "run")?;
+                let discard = match args.remove("discard") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(word)) => Some(word),
+                    Some(_) => anyhow::bail!("`discard` is Claude Code's own word for throwing away work that was not pushed, as a refused removal's text gives it"),
+                };
+                nothing_left(&args, operation)?;
+                report(owner.admit()?.remove(task, run, by, discard.as_deref()).await?)
+            }
+            "message_send_again" | "message_cancel" => {
+                let tag = text(&mut args, "tag")?;
+                nothing_left(&args, operation)?;
+                let area = owner.admit()?;
+                // The message is one of this task's: read from the task's own page.
+                let page = area.page(task).await?.with_context(|| format!("there is no task {task} in `{project}`"))?;
+                anyhow::ensure!(page.detail.runs.iter().any(|run| run.messages.iter().any(|message| message.tag == tag)), "task {task} has no message `{}`: a message is named by the `id` task_read shows", &tag[..crate::text::floor_char_boundary(&tag, 40)]);
+                if operation == "message_cancel" {
+                    let dropped = area.cancel(&tag, by).await?;
+                    return Ok(json!({"project": project, "task": task, "tag": tag, "dropped": dropped, "means": if dropped { "The message is closed: it is no longer offered." } else { "Nothing was dropped: the message has left, has arrived, or was dropped before." }}));
+                }
+                Ok(json!({"project": project, "task": task, "sent_again": SentAgainView::from(area.send_again(&tag, by).await?)}))
+            }
+            other => anyhow::bail!("the native operation `{other}` has no answer here"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every operation has its own audit name, and only a change asks for a
+    /// ticket: a read needs none, and a name that is not there is neither.
+    #[test]
+    fn every_operation_has_one_audit_name_and_its_kind() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, audit, _, _) in OPERATIONS {
+            assert_eq!(*audit, format!("native_{name}"));
+            assert!(seen.insert(*name), "{name} is listed twice");
+            assert_eq!(audit_name(&json!({"operation": name})), *audit);
+        }
+        for read in ["health", "projects", "tasks_list", "task_read", "task_report"] {
+            assert!(!changes(&json!({"operation": read})), "{read} asked for a ticket");
+        }
+        for change in OPERATIONS.iter().filter(|one| !["health", "projects", "tasks_list", "task_read", "task_report"].contains(&one.0)) {
+            assert!(changes(&json!({"operation": change.0})), "{} is a change without a ticket", change.0);
+        }
+        for odd in [json!({"operation": "task_explode"}), json!({"operation": 7}), json!({}), json!("task_stop")] {
+            assert_eq!((audit_name(&odd), changes(&odd)), (UNKNOWN, false), "{odd}");
+        }
+        // The Driver's own tools answer exactly their own names.
+        for (name, _, _, by) in OPERATIONS {
+            assert_eq!(*by == By::Tools, crate::native::driver::tools::NAMES.contains(name), "{name}");
+        }
+    }
+
+    /// What a change made is picked out of its answer, wherever the answer
+    /// keeps it, and nothing else is.
+    #[test]
+    fn what_a_change_made_is_named_for_the_audit() {
+        let mut into = Map::new();
+        made(&json!({"project": "pilot", "did": true, "answer": {"op": 41, "run": 9, "tag": "fu-0123456789ab", "text": "secret words", "means": "…"}}), &mut into);
+        assert_eq!(Value::Object(into), json!({"op": 41, "run": 9, "tag": "fu-0123456789ab"}));
+        let mut into = Map::new();
+        into.insert("task".into(), json!(3));
+        made(&json!({"task": 4, "report": {"op": 7, "run": null, "state": "failed", "code": "run_changed", "text": "…"}}), &mut into);
+        assert_eq!(Value::Object(into), json!({"task": 3, "op": 7}), "what the request named stands, and a null is no id");
+    }
+}
+
+/// The whole chain, with the parts the app runs it with: a real bridge,
+/// storage and library folder, the native area behind its owner with its
+/// runner and database. Only Claude Code is a stand-in.
+#[cfg(all(test, unix))]
+mod chain {
+    use super::super::application_control::AppControlRequest;
+    use super::*;
+    use crate::core::terminal::TerminalRegistry;
+    use crate::native::area::{Config, Native};
+    use crate::native::checkout::Checkouts;
+    use crate::native::claude_cli::{ClaudeCli, CliReply, Ran};
+    use crate::native::db::NativeDb;
+    use crate::native::handle::Standing;
+    use crate::native::runner::Waits;
+    use crate::native::{view, watch};
+    use futures::future::BoxFuture;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::time::Duration;
+
+    const SESSIONS: [&str; 2] = ["2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11", "56898fcb-79be-4d7b-a1b3-0aa0273a2fab"];
+
+    /// A stand-in for `claude`: a session that is started is listed as
+    /// working from then on; nothing else of it runs.
+    #[derive(Default)]
+    struct Listing {
+        rows: std::sync::Mutex<Vec<Value>>,
+        launched: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn never() -> CliReply {
+        CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "not in this test".into() }
+    }
+
+    impl ClaudeCli for Listing {
+        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                let session = {
+                    let mut launched = self.launched.lock().unwrap();
+                    launched.push(prompt.to_string());
+                    SESSIONS[launched.len() - 1]
+                };
+                let own = cwd.join(".claude/worktrees").join(name);
+                fs::create_dir_all(&own).unwrap();
+                self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
+                    "cwd": own.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
+                CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
+            })
+        }
+        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async { never() })
+        }
+        fn agents(&self) -> BoxFuture<'_, CliReply> {
+            Box::pin(async move { CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() } })
+        }
+        fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+            Box::pin(async { never() })
+        }
+        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async { never() })
+        }
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    struct World {
+        dir: tempfile::TempDir,
+        bridge: Arc<SignalingBridge>,
+        storage: Storage,
+        owner: Arc<NativeHandle>,
+        proof: Option<McpTokenProof>,
+        tracker: Arc<crate::core::activity::ActivityTracker>,
+    }
+
+    /// The app's parts, with `pilot` enabled for native tasks, `other`
+    /// registered and not enabled, and a session `s1` whose participant
+    /// `hands` holds the application-control grant in its snapshot and its
+    /// role, with a live runtime.
+    async fn world() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let library_root = root.join("library");
+        fs::create_dir_all(library_root.join("projects/pilot")).unwrap();
+        git(&library_root, &["init", "-q"]);
+        git(&library_root, &["config", "user.email", "test@example.invalid"]);
+        git(&library_root, &["config", "user.name", "test"]);
+        let bridge = SignalingBridge::with_policy(crate::policy::ViolationsLog::new(&root), root.clone());
+        let storage = Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        let library = Library::new(bridge.clone());
+
+        // The user's own checkouts: two clones of one remote.
+        fs::create_dir_all(root.join("seed")).unwrap();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&root.join("seed"), &["init", "-q", "-b", "main"]);
+        fs::write(root.join("seed/README.md"), "one\n").unwrap();
+        git(&root.join("seed"), &["add", "."]);
+        git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
+        git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
+        git(&root.join("seed"), &["push", "-q", "origin", "main"]);
+        for clone in ["user", "second"] {
+            git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), clone]);
+        }
+        storage.upsert_project("pilot", "pilot", Some(root.join("user").to_str().unwrap()), None, None).await.unwrap();
+
+        let reads = library.clone();
+        let owner = NativeHandle::new();
+        let config = Config {
+            local_dir: root.join("local"),
+            exe: PathBuf::from("/Applications/bot-hq"),
+            home: root.join("home"),
+            files: Arc::new(library),
+            last_push: Arc::new(move || reads.last_push()),
+            library_pace: Duration::from_millis(20),
+            terminals: Arc::new(TerminalRegistry::new()),
+            claude: Arc::new(Listing::default()),
+            client: Arc::new(|_: &str| -> std::result::Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+            checkouts: Checkouts::with_env(
+                [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+                    .into_iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            ),
+            waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO },
+            watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
+            view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
+            driver: None,
+        };
+        owner.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
+        for _ in 0..1000 {
+            if owner.standing() != Standing::Starting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(owner.standing(), Standing::Ready);
+        owner.admit().unwrap().enable("pilot", &root.join("user")).await.unwrap();
+
+        storage.create_session("s1", "the controller's", None).await.unwrap();
+        storage.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 's1' AND slug = 'hands'").execute(storage.pool()).await.unwrap();
+        bridge.register_mcp_token("s1", "hands", "secret-token");
+        let proof = bridge.mcp_token_proof("s1", "hands", Some("secret-token"));
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        World { dir, bridge, storage, owner, proof, tracker }
+    }
+
+    impl World {
+        /// One call of the controller's, as `hands` of `s1`.
+        async fn ask(&self, request: Value) -> Result<Value> {
+            self.ask_as("hands", request).await
+        }
+
+        async fn ask_as(&self, slug: &str, request: Value) -> Result<Value> {
+            let request: AppControlRequest = serde_json::from_value(json!({"action": "native", "request": request}))?;
+            self.bridge.app_control("s1", slug, request, self.proof.as_ref()).await.map(|reply| reply["result"].clone())
+        }
+
+        /// The planner's own database.
+        async fn planner(&self) -> sqlx::SqlitePool {
+            let file = NativeDb::file_under(&self.dir.path().join("local"));
+            sqlx::sqlite::SqlitePoolOptions::new().connect(&format!("sqlite://{}", file.display())).await.unwrap()
+        }
+
+        /// The newest audit row: its operation, how it ended, and its detail.
+        async fn audited(&self) -> (String, String, Value) {
+            let (operation, outcome, detail): (String, String, Option<String>) =
+                sqlx::query_as("SELECT operation, outcome, detail FROM application_control_audit ORDER BY id DESC LIMIT 1").fetch_one(self.storage.pool()).await.unwrap();
+            let detail = detail.unwrap_or_default();
+            (operation, outcome, serde_json::from_str(&detail).unwrap_or(Value::String(detail)))
+        }
+    }
+
+    fn refused(answer: Result<Value>) -> String {
+        format!("{:#}", answer.expect_err("it was not refused"))
+    }
+
+    /// A controller makes a task, agrees it, starts it, reads it, sends its
+    /// session a message, drops that message, holds and stops the task: all
+    /// of it written down in the planner as a Driver's, none as the user's,
+    /// and each change's audit row names what it made there.
+    #[tokio::test]
+    async fn a_controller_runs_a_task_from_its_making_to_its_stop_and_none_of_it_is_the_users() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let planner = w.planner().await;
+
+        let listed = w.ask(json!({"operation": "projects"})).await.unwrap();
+        assert_eq!(listed["projects"].as_array().unwrap().iter().map(|one| one["project"].as_str().unwrap()).collect::<Vec<_>>(), ["pilot"]);
+        assert_eq!(w.audited().await, ("native_projects".to_string(), "ok".to_string(), json!({"operation": "projects"})));
+
+        let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "Fix the export button", "brief": "Make it download a CSV."})).await.unwrap();
+        assert_eq!(made["did"], true, "{made}");
+        let task = made["answer"]["task"].as_i64().expect("the new task's id");
+        assert_eq!(w.audited().await, ("native_task_write".to_string(), "ok".to_string(), json!({"operation": "task_write", "project": "pilot", "task": task, "number": 1})));
+
+        let marked = w.ask(json!({"operation": "task_mark", "project": "pilot", "task": task, "status": "agreed"})).await.unwrap();
+        assert_eq!((marked["did"].clone(), marked["answer"]["status"].clone()), (json!(true), json!("agreed")), "{marked}");
+        let started = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task})).await.unwrap();
+        assert_eq!((started["did"].clone(), started["answer"]["code"].clone()), (json!(true), json!("started")), "{started}");
+        let (operation, outcome, detail) = w.audited().await;
+        let (op, run): (i64, i64) = sqlx::query_as("SELECT id, run_id FROM ops WHERE kind = 'start'").fetch_one(&planner).await.unwrap();
+        assert_eq!((operation.as_str(), outcome.as_str()), ("native_task_start", "ok"));
+        assert_eq!((detail["op"].clone(), detail["run"].clone(), detail["task"].clone()), (json!(op), json!(run), json!(task)), "the audit row does not name the planner's own rows: {detail}");
+
+        let read = w.ask(json!({"operation": "task_read", "project": "pilot", "task": task})).await.unwrap();
+        assert_eq!((read["did"].clone(), read["answer"]["status"].clone(), read["answer"]["run"]["run"].clone()), (json!(true), json!("running"), json!(run)), "{read}");
+
+        let sent = w.ask(json!({"operation": "task_follow_up", "project": "pilot", "task": task, "run": run, "text": "Also update the README."})).await.unwrap();
+        let tag = sent["answer"]["tag"].as_str().expect("the message's tag").to_string();
+        assert_eq!(w.audited().await.2["tag"], json!(tag));
+        // What only the user may do in the planner is the controller's too.
+        let dropped = w.ask(json!({"operation": "message_cancel", "project": "pilot", "task": task, "tag": tag})).await.unwrap();
+        assert_eq!(dropped["dropped"], true, "{dropped}");
+        assert!(refused(w.ask(json!({"operation": "message_cancel", "project": "pilot", "task": task, "tag": "fu-ffffffffffff"})).await).contains("has no message"));
+        let held = w.ask(json!({"operation": "task_hold", "project": "pilot", "task": task, "on": true})).await.unwrap();
+        assert_eq!(held["hold"], true);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks").fetch_one(&planner).await.unwrap(), 1);
+        let stopped = w.ask(json!({"operation": "task_stop", "project": "pilot", "task": task, "run": run})).await.unwrap();
+        assert_ne!(stopped["report"]["code"], "users_only", "{stopped}");
+        let stop: i64 = sqlx::query_scalar("SELECT id FROM ops WHERE kind = 'stop'").fetch_one(&planner).await.expect("the stop is on record");
+        assert_eq!((stopped["report"]["op"].clone(), w.audited().await.2["op"].clone()), (json!(stop), json!(stop)));
+
+        // Nothing of it is the user's in the planner's own records, or in the task's file.
+        let by: Vec<String> = sqlx::query_scalar("SELECT requested_by FROM ops UNION ALL SELECT from_actor FROM follow_ups UNION ALL SELECT status_by FROM tasks").fetch_all(&planner).await.unwrap();
+        assert!(by.len() >= 4 && by.iter().all(|who| who == "driver"), "{by:?}");
+        let file = fs::read_to_string(w.dir.path().join("library/projects/pilot/tasks/001-fix-the-export-button.md")).unwrap();
+        assert!(file.contains(" · driver · agreed") && !file.contains(" · you · "), "{file}");
+        // And each call is the controller's in the audit, by its name.
+        let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT source_session, source_slug, operation FROM application_control_audit ORDER BY id").fetch_all(w.storage.pool()).await.unwrap();
+        assert!(rows.iter().all(|(session, slug, operation)| session == "s1" && slug == "hands" && operation.starts_with("native_")), "{rows:?}");
+
+        // The controller's tools for the project are kept (a receipt lives from a read to the
+        // write), and go with its session, not with another's.
+        let kept = || w.bridge.native_tools.lock().unwrap().len();
+        assert_eq!(kept(), 1);
+        w.bridge.unregister_session("another").await;
+        assert_eq!(kept(), 1);
+        w.bridge.unregister_session("s1").await;
+        assert_eq!(kept(), 0);
+    }
+
+    /// What is refused, and that a refusal changes nothing: a caller without
+    /// the grant, a task named under another project, a field that is not
+    /// the operation's, an operation there is not, a limit out of range; and
+    /// a change of a controller that the user paused, or whose grant was
+    /// taken back, while its reads go on only with the grant.
+    #[tokio::test]
+    async fn what_a_controller_is_refused_changes_nothing() {
+        let w = world().await;
+        // Before the app has made the area's owner known: said, and audited as failed.
+        assert!(refused(w.ask(json!({"operation": "projects"})).await).contains("not part of this run"));
+        assert_eq!(w.audited().await.1, "failed");
+        w.bridge.bind_native(&w.owner);
+        let planner = w.planner().await;
+
+        assert!(refused(w.ask_as("eyes", json!({"operation": "projects"})).await).contains("not granted"));
+        let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "One", "brief": "Do it."})).await.unwrap();
+        let task = made["answer"]["task"].as_i64().unwrap();
+        w.storage.upsert_project("other", "other", None, None, None).await.unwrap();
+        for wrong in [
+            json!({"operation": "task_hold", "project": "other", "task": task, "on": true}),
+            json!({"operation": "task_stop", "project": "other", "task": task}),
+            json!({"operation": "task_hold", "project": "pilot", "task": task, "on": true, "also": 1}),
+            json!({"operation": "task_hold", "project": "pilot", "task": task}),
+            json!({"operation": "task_explode", "project": "pilot", "task": task}),
+            json!({"project": "pilot", "task": task}),
+            json!({"operation": "project_set_limit", "project": "pilot", "most": 99}),
+            json!({"operation": "project_enable", "project": "nowhere"}),
+        ] {
+            let said = refused(w.ask(wrong.clone()).await);
+            assert!(!said.is_empty(), "{wrong}");
+            assert_eq!(w.audited().await.1, "failed", "{wrong}: {said}");
+        }
+        assert_eq!(w.audited().await.0, "native_project_enable");
+        let other = w.ask(json!({"operation": "task_read", "project": "other", "task": task})).await;
+        assert!(refused(other).contains("not enabled"));
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT hold FROM tasks), (SELECT COUNT(*) FROM ops)").fetch_one(&planner).await.unwrap(), (0, 0));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT max_running FROM projects_native").fetch_one(&planner).await.unwrap(), 3);
+        w.ask(json!({"operation": "project_set_limit", "project": "pilot", "most": 5})).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT max_running FROM projects_native").fetch_one(&planner).await.unwrap(), 5);
+
+        // The user's Pause of the controller's session stops its changes at once.
+        w.tracker.set_paused(true);
+        assert!(refused(w.ask(json!({"operation": "task_hold", "project": "pilot", "task": task, "on": true})).await).contains("paused"));
+        w.tracker.set_paused(false);
+        w.ask(json!({"operation": "task_hold", "project": "pilot", "task": task, "on": true})).await.unwrap();
+        // A grant taken back from the role stops everything, reads too.
+        sqlx::query("UPDATE roles SET capabilities = '[]' WHERE slug = 'hands'").execute(w.storage.pool()).await.unwrap();
+        for request in [json!({"operation": "task_hold", "project": "pilot", "task": task, "on": false}), json!({"operation": "projects"})] {
+            assert!(refused(w.ask(request).await).contains("revoked"));
+        }
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT hold FROM tasks").fetch_one(&planner).await.unwrap(), 1, "a controller without its grant took a hold off");
+    }
+
+    /// A checkout that is no project of bot-hq's yet is registered, enabled
+    /// and paused with every other project, from the controller's side; a
+    /// folder that is no git checkout, and one that is another project's,
+    /// are refused.
+    #[tokio::test]
+    async fn a_controller_registers_and_enables_a_project_and_pauses_them_all() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let planner = w.planner().await;
+        let root = w.dir.path();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        for (name, path, why) in [("plain", root.join("plain"), "no git checkout"), ("again", root.join("user"), "already"), ("gone", root.join("nowhere"), "could not be read")] {
+            let said = refused(w.ask(json!({"operation": "project_register", "project": name, "repo_path": path.to_str().unwrap()})).await);
+            assert!(said.contains(why), "{name}: {said}");
+            assert!(w.storage.get_project(name).await.unwrap().is_none(), "{name} was registered all the same");
+        }
+        let second = root.join("second");
+        let registered = w.ask(json!({"operation": "project_register", "project": "planner", "repo_path": second.to_str().unwrap(), "description": "The planner."})).await.unwrap();
+        assert_eq!(registered["registered"], true);
+        assert_eq!(w.storage.get_project("planner").await.unwrap().unwrap().working_repo_path.as_deref(), second.to_str());
+        assert!(root.join("library/projects/planner/conventions.md").exists(), "a registered project got no library folder");
+        w.ask(json!({"operation": "project_enable", "project": "planner"})).await.unwrap();
+        let listed = w.ask(json!({"operation": "projects"})).await.unwrap();
+        assert_eq!(listed["projects"].as_array().unwrap().len(), 2, "{listed}");
+        let made = w.ask(json!({"operation": "task_write", "project": "planner", "title": "First", "brief": "Do it."})).await.unwrap();
+        assert_eq!(made["did"], true, "{made}");
+
+        let paused = w.ask(json!({"operation": "pause_all"})).await.unwrap();
+        assert_eq!((paused["projects"].as_array().unwrap().len(), paused["every_session_seen_stopped"].clone()), (2, json!(true)), "{paused}");
+        let by: Vec<Option<String>> = sqlx::query_scalar("SELECT paused_by FROM projects_native").fetch_all(&planner).await.unwrap();
+        assert_eq!(by, [Some("driver:all".to_string()), Some("driver:all".to_string())]);
+        let resumed = w.ask(json!({"operation": "resume_all"})).await.unwrap();
+        assert_eq!(resumed["projects"].as_array().unwrap().len(), 2, "{resumed}");
+        let one = w.ask(json!({"operation": "tasks_pause", "project": "planner"})).await.unwrap();
+        assert_eq!((one["did"].clone(), one["answer"]["by"].clone()), (json!(true), json!("driver")), "{one}");
+        assert_eq!(w.ask(json!({"operation": "resume_all"})).await.unwrap()["projects"].as_array().unwrap().len(), 0, "a project paused by itself was resumed with the others");
+    }
+}

@@ -40,6 +40,7 @@ pub(crate) mod application_admin;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;
+mod native_control;
 pub(crate) mod peer_relay;
 pub(crate) mod webview_lease;
 pub use action_gate::{
@@ -584,6 +585,14 @@ pub struct SignalingBridge {
     /// and during the pre-setup window.
     app_handle: std::sync::OnceLock<tauri::AppHandle>,
     app_state: std::sync::OnceLock<Weak<crate::core::AppState>>,
+    /// The native planner's owner, for a delegated controller's `app_control`
+    /// action `native` (`native_control`). Unset in tests and before the app
+    /// has made the area's owner.
+    native: std::sync::OnceLock<(Weak<crate::native::area::NativeHandle>, Weak<SignalingBridge>)>,
+    /// The project Driver's tools as a controller holds them: one set for
+    /// each controller participant (its session, its id) and project
+    /// (`native_control`). A session's are dropped when it is unregistered.
+    native_tools: std::sync::Mutex<HashMap<(String, i64, String), Arc<crate::native::driver::tools::DriverTools>>>,
     #[cfg(test)]
     control_ticket_observer: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Plan Batch 6 B: the webview lease — who may mutate the bot-hq window
@@ -825,6 +834,8 @@ impl SignalingBridge {
             storage: Mutex::new(None),
             app_handle: std::sync::OnceLock::new(),
             app_state: std::sync::OnceLock::new(),
+            native: std::sync::OnceLock::new(),
+            native_tools: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             control_ticket_observer: std::sync::Mutex::new(None),
             webview_lease: std::sync::Mutex::new(Default::default()),
@@ -1634,6 +1645,9 @@ impl SignalingBridge {
     /// lifetime. Idempotent — absent entries are fine. Called from
     /// `core::close_session`.
     pub async fn unregister_session(&self, session_id: &str) {
+        // A controller's tools for the planner go with its session: a receipt of theirs is no
+        // longer anybody's.
+        self.native_tools.lock().unwrap_or_else(|p| p.into_inner()).retain(|(sid, _, _), _| sid != session_id);
         // An in-flight lifecycle/publication owner keeps the same lock across
         // close; retain it until its final strong reference is gone.
         self.participant_controls.lock().await.retain(|_, lock| lock.strong_count() > 0);

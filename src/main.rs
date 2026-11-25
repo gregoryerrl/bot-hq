@@ -339,6 +339,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // The native area's owner: there before anything can end the app, so that
     // every way out sees the area out. The area itself is started in `setup`.
     let native = bot_hq::native::handle::Handle::<bot_hq::native::area::Native>::new();
+    // A delegated controller reaches the planner through the bridge (`app_control`, action `native`).
+    bridge_arc.bind_native(&native);
     // The menu-bar preference: its one owner is put in this slot at setup,
     // on a system that has the icon. Empty, nothing of it has any effect.
     // There before anything can end the app too: every way out says so to
