@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **A controller can use a task's terminal, and answer Claude Code's trust prompt for a new checkout.** Through `app_control`'s action `native`: `terminal_open`, `terminal_read`, `terminal_type` and `terminal_close` for a task's session (the same terminal the planner shows), and `setup_open`, `setup_read`, `setup_type` and `setup_close` for the terminal in which Claude Code asks whether a project's new checkout is trusted, so that a controller can bring a newly enabled project to its first task without you. What a controller types into a session's terminal reaches the session as if typed there: its record does not name the controller (the application-control audit does), which is why instructions belong in a message and the terminal is for a prompt's keys.
 
+**A controller can read a project's own Driver and hand it words.** `driver_status`, `driver_history`, `driver_interrupt` and `driver_end` through `app_control`'s action `native`, and `driver_say`: the controller's words reach the Driver as a message of bot-hq's own that names the controller, and are kept in the Driver's record as `automated`, never as yours. A request card of Codex's in a Driver's conversation is still yours to answer.
+
 A terminal is read as its screen shows it, with a prompt's mark on the choice it is on (Claude Code's trust prompt starts with its mark on "No, exit": measured on 2.1.332).
 
 **A controller's change in the planner can be retried safely.** A change through `app_control`'s action `native` may carry a `request_id`. Asked again under the same id (after a reply that was lost), it is not made again: the answer says that it is a repeat, how the first call ended and what it made. The same id with another request is refused.

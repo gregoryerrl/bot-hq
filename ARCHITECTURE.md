@@ -4145,7 +4145,21 @@ project, …}`; an operation that is not in that file's table is refused.
   after its opener's last sign), and `setup_read`, `setup_type` and
   `setup_close` read, answer and end it; each asks the project's own record
   whether that terminal is its setup.
-- **Not offered:** the project Drivers' own conversations.
+- **A project's own Driver.** `driver_status` and `driver_history` are the
+  window's own readings (`tauri_cmd::native_driver::status`, `history`), a
+  page of turns cut to what an answer holds. `driver_interrupt` and
+  `driver_end` are the window's. `driver_say` is not: the keeper's one
+  entry for a message saves what comes in as the user's, so a controller's
+  words go in as a message of bot-hq's own (`Drivers::relay`, a fourth kind
+  of own message beside a turn end, untold turn ends and a lookup's
+  report): the fixed words of `prompts::relayed` name the controller and
+  say that the text is neither the user's nor a decision of the user's,
+  the row is saved `automated`, and it is taken only by a Driver at rest
+  with a conversation (a relay begins none).
+- **Not offered:** beginning a Driver's conversation, and answering a
+  request card of Codex's in it: `driver_requests.state` can say only
+  `answered_by_user`, so a controller's answer would be recorded as the
+  user's.
 
 ## The menu bar (an opt-in preference, macOS)
 

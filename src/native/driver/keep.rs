@@ -574,20 +574,24 @@ enum Own {
     /// each run with the count of its turn ends that the message names.
     Untold(Vec<(i64, i64)>),
     Research(String),
+    /// Words a classic session's controller has for the Driver, handed over
+    /// by bot-hq and saved as bot-hq's own: never as the user's. It names no
+    /// turn end.
+    Relay,
 }
 
 impl Own {
     fn handed(&self) -> Option<&HandedOver> {
         match self {
             Own::TurnEnd(handed, _, _) => Some(handed),
-            Own::Untold(_) | Own::Research(_) => None,
+            Own::Untold(_) | Own::Research(_) | Own::Relay => None,
         }
     }
 
     fn offer(&self) -> Option<&Offer> {
         match self {
             Own::TurnEnd(_, offer, _) => Some(offer),
-            Own::Untold(_) | Own::Research(_) => None,
+            Own::Untold(_) | Own::Research(_) | Own::Relay => None,
         }
     }
 }
@@ -645,6 +649,10 @@ enum Ask {
     Say { request: String, asked: Option<String>, text: String, reply: oneshot::Sender<Result<Said, Refused>> },
     /// A task's session has ended a turn. Taken only by a Driver at rest.
     TurnEnded { ended: TaskTurnEnd, reply: oneshot::Sender<Result<Through, Refused>> },
+    /// Words of a controller's for the Driver, as bot-hq's own message.
+    /// Taken only by a Driver at rest; answered with the id it is saved
+    /// under.
+    Relay { text: String, reply: oneshot::Sender<Result<String, Refused>> },
     /// A turn's end was counted on a run of the project: there may be one
     /// the Driver was not told of. Looked for once the Driver is at rest.
     Untold,
@@ -1423,6 +1431,17 @@ impl Keeper {
                     self.lane.push_back(Write::Insert { request, text, conversation, opened: false, ended: Some(Own::TurnEnd(handed, ended.offer, ended.count)), reply: None });
                     self.dirty = true;
                     through
+                });
+                let _ = reply.send(came);
+            }
+            Ask::Relay { text, reply } => {
+                let came = self.at_rest().map_err(|refused| Refused(refused.0.replacen("the Driver was not told of the turn's end", "nothing was handed to the Driver, and nothing was saved", 1))).map(|conversation| {
+                    let request = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                    // Told as being saved before its saving begins, like any message.
+                    self.saving.insert(request.clone());
+                    self.lane.push_back(Write::Insert { request: request.clone(), text, conversation, opened: false, ended: Some(Own::Relay), reply: None });
+                    self.dirty = true;
+                    request
                 });
                 let _ = reply.send(came);
             }
@@ -2372,7 +2391,7 @@ impl Keeper {
                     }
                     let mut change = db.begin_writing().await?;
                     let carries: Vec<(i64, i64)> = match &ended {
-                        None | Some(Own::Research(_)) => Vec::new(),
+                        None | Some(Own::Research(_) | Own::Relay) => Vec::new(),
                         Some(Own::Untold(carries)) => carries.clone(),
                         Some(Own::TurnEnd(handed, _, count)) => vec![(handed.run, *count)],
                     };
@@ -2968,6 +2987,27 @@ impl Drivers {
         self.ask(project, false, move |reply| Ask::TurnEnded { ended, reply }).await
     }
 
+    /// Hand `project`'s Driver words that a classic session's controller has
+    /// for it (`app_control`, action `native`, operation `driver_say`), as a
+    /// message of bot-hq's own: saved and handed over as that, never as the
+    /// user's, and worded so by whoever calls this ([`prompts::relayed`]).
+    ///
+    /// Taken only when the Driver is at rest, and refused at once
+    /// otherwise, and for a project whose Driver has no conversation: a
+    /// relay begins none, and nothing is saved for a refusal. Answered with
+    /// the id the message is saved under; the Driver's answer is read from
+    /// its saved turns.
+    pub async fn relay(&self, project: &str, text: String) -> Result<String, Refused> {
+        if text.trim().is_empty() {
+            return Err(Refused("the message is empty: nothing was saved".to_string()));
+        }
+        let many = text.chars().count();
+        if many > MESSAGE_CHARS {
+            return Err(Refused(format!("the message has {many} characters, and one message has at most {MESSAGE_CHARS}: nothing was saved")));
+        }
+        self.ask(project, false, move |reply| Ask::Relay { text, reply }).await
+    }
+
     /// Say that a turn's end was counted on a run of `project`: there may
     /// be one its Driver was not told of. The keeper looks once the Driver
     /// is at rest. Nothing is done for a project that has no keeper: a
@@ -3122,7 +3162,7 @@ impl Drivers {
 /// The tests' stand-ins for Codex, for its process and for the world around
 /// a keeper: for the tests of this file and of whoever keeps the Drivers.
 #[cfg(test)]
-pub(in crate::native) mod stand_in {
+pub(crate) mod stand_in {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -3131,30 +3171,30 @@ pub(in crate::native) mod stand_in {
     use crate::native::driver::host::{End, Exit, NoTools, Process};
     use crate::native::driver::memory::{Gathered, Handoff, Opening, Summary};
 
-    pub(in crate::native) const PROJECT: &str = "pilot";
-    pub(in crate::native) const THREAD: &str = "thr_driver";
-    pub(in crate::native) const KILLED: &str = "it was ended from outside (signal 9)";
+    pub(crate) const PROJECT: &str = "pilot";
+    pub(crate) const THREAD: &str = "thr_driver";
+    pub(crate) const KILLED: &str = "it was ended from outside (signal 9)";
 
     /// The test's stand-in for the app-server: what it says, and what it hears.
-    pub(in crate::native) struct Codex {
+    pub(crate) struct Codex {
         says: tokio::io::DuplexStream,
         hears: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
     }
 
     impl Codex {
-        pub(in crate::native) async fn say(&mut self, line: Value) {
+        pub(crate) async fn say(&mut self, line: Value) {
             self.says.write_all(format!("{line}\n").as_bytes()).await.unwrap();
             self.says.flush().await.unwrap();
         }
 
         /// The next line it hears: within two seconds, or the test fails.
-        pub(in crate::native) async fn hear(&mut self) -> Value {
+        pub(crate) async fn hear(&mut self) -> Value {
             let line = tokio::time::timeout(Duration::from_secs(2), self.hears.next_line()).await.expect("Codex heard nothing").unwrap().expect("the host closed its side");
             serde_json::from_str(&line).unwrap()
         }
 
         /// The next line it hears within `within`, when one comes.
-        pub(in crate::native) async fn hears(&mut self, within: Duration) -> Option<Value> {
+        pub(crate) async fn hears(&mut self, within: Duration) -> Option<Value> {
             match tokio::time::timeout(within, self.hears.next_line()).await {
                 Ok(Ok(Some(line))) => Some(serde_json::from_str(&line).unwrap()),
                 _ => None,
@@ -3162,12 +3202,12 @@ pub(in crate::native) mod stand_in {
         }
 
         /// Whether it hears nothing for a moment. (The host closing its side is nothing heard, too.)
-        pub(in crate::native) async fn hears_nothing(&mut self) -> bool {
+        pub(crate) async fn hears_nothing(&mut self) -> bool {
             !matches!(tokio::time::timeout(Duration::from_millis(150), self.hears.next_line()).await, Ok(Ok(Some(_))))
         }
 
         /// Answer the host's own request `method`, which is the next thing heard. What it was asked with.
-        pub(in crate::native) async fn answer(&mut self, method: &str, result: Value) -> Value {
+        pub(crate) async fn answer(&mut self, method: &str, result: Value) -> Value {
             let heard = self.hear().await;
             assert_eq!(heard["method"], method, "{heard}");
             self.say(json!({"id": heard["id"], "result": result})).await;
@@ -3175,7 +3215,7 @@ pub(in crate::native) mod stand_in {
         }
 
         /// Refuse the host's own request `method`, which is the next thing heard.
-        pub(in crate::native) async fn refuse(&mut self, method: &str, code: i64, message: &str) -> Value {
+        pub(crate) async fn refuse(&mut self, method: &str, code: i64, message: &str) -> Value {
             let heard = self.hear().await;
             assert_eq!(heard["method"], method, "{heard}");
             self.say(json!({"id": heard["id"], "error": {"code": code, "message": message}})).await;
@@ -3183,7 +3223,7 @@ pub(in crate::native) mod stand_in {
         }
 
         /// The first steps, answered as a Codex that is signed in does.
-        pub(in crate::native) async fn first_steps(&mut self) {
+        pub(crate) async fn first_steps(&mut self) {
             self.answer("initialize", json!({"userAgent": "codex/0.163.0"})).await;
             assert_eq!(self.hear().await["method"], "initialized");
             self.answer("account/read", json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})).await;
@@ -3194,29 +3234,29 @@ pub(in crate::native) mod stand_in {
         }
 
         /// Take a message for the turn `turn`, as Codex does: the answer names the turn.
-        pub(in crate::native) async fn takes(&mut self, turn: &str) -> Value {
+        pub(crate) async fn takes(&mut self, turn: &str) -> Value {
             self.answer("turn/start", json!({"turn": {"id": turn, "status": "inProgress", "items": []}})).await
         }
 
-        pub(in crate::native) async fn notify(&mut self, method: &str, params: Value) {
+        pub(crate) async fn notify(&mut self, method: &str, params: Value) {
             self.say(json!({"method": method, "params": params})).await;
         }
 
         /// A finished message of the Driver's, on `thread`.
-        pub(in crate::native) async fn driver_says(&mut self, thread: &str, turn: &str, item: &str, phase: Option<&str>, text: &str) {
+        pub(crate) async fn driver_says(&mut self, thread: &str, turn: &str, item: &str, phase: Option<&str>, text: &str) {
             self.notify("item/completed", json!({"threadId": thread, "turnId": turn, "completedAtMs": 1, "item": {"type": "agentMessage", "id": item, "text": text, "phase": phase}})).await;
         }
     }
 
     /// The test's stand-in for the process.
-    pub(in crate::native) struct Stand {
+    pub(crate) struct Stand {
         ended: watch::Sender<Option<String>>,
         kills: Arc<AtomicUsize>,
         /// Telling it to end breaks off: the host's own work breaks with it.
-        pub(in crate::native) kill_breaks: bool,
-        pub(in crate::native) last_words: Option<String>,
+        pub(crate) kill_breaks: bool,
+        pub(crate) last_words: Option<String>,
         /// How long after it was told to end it does end, when not at once.
-        pub(in crate::native) dies_after: Option<Duration>,
+        pub(crate) dies_after: Option<Duration>,
     }
 
     impl Drop for Stand {
@@ -3267,51 +3307,51 @@ pub(in crate::native) mod stand_in {
 
     /// What the test sees of a stand-in process.
     #[derive(Clone)]
-    pub(in crate::native) struct Seen {
+    pub(crate) struct Seen {
         ended: watch::Sender<Option<String>>,
         kills: Arc<AtomicUsize>,
     }
 
     impl Seen {
-        pub(in crate::native) fn killed(&self) -> bool {
+        pub(crate) fn killed(&self) -> bool {
             self.kills.load(Ordering::SeqCst) > 0
         }
 
         /// The process ends by itself.
-        pub(in crate::native) fn exits(&self, how: &str) {
+        pub(crate) fn exits(&self, how: &str) {
             self.ended.send_replace(Some(how.to_string()));
         }
     }
 
     /// The world around the keepers, for the tests.
     #[derive(Default)]
-    pub(in crate::native) struct TestWorld {
+    pub(crate) struct TestWorld {
         /// The processes that are ready to be started, in their order.
-        pub(in crate::native) ready: Mutex<VecDeque<Wires>>,
-        pub(in crate::native) launched: AtomicUsize,
+        pub(crate) ready: Mutex<VecDeque<Wires>>,
+        pub(crate) launched: AtomicUsize,
         /// Making a digest breaks off.
-        pub(in crate::native) digest_breaks: AtomicBool,
+        pub(crate) digest_breaks: AtomicBool,
         /// Waited at before a digest is made, when set.
-        pub(in crate::native) before_digest: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        pub(crate) before_digest: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         /// Waited at before the user's checkout is told, when set: the first step of a start.
-        pub(in crate::native) before_start: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        pub(crate) before_start: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         /// The handoff the startup record tells of; none when not set.
-        pub(in crate::native) handoff: Mutex<Option<Handoff>>,
+        pub(crate) handoff: Mutex<Option<Handoff>>,
         /// Waited at before a startup record is read, when set.
-        pub(in crate::native) before_startup: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        pub(crate) before_startup: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         /// How many startup records were made.
-        pub(in crate::native) startups: AtomicUsize,
+        pub(crate) startups: AtomicUsize,
         /// The Driver's tools, when the test gives some; none when not set.
-        pub(in crate::native) tools: Mutex<Option<Arc<dyn Tools>>>,
+        pub(crate) tools: Mutex<Option<Arc<dyn Tools>>>,
     }
 
     impl TestWorld {
         /// Make a stand-in ready for the next start. What the test holds of it.
-        pub(in crate::native) fn prepare(&self) -> (Codex, Seen) {
+        pub(crate) fn prepare(&self) -> (Codex, Seen) {
             self.prepare_with(|_| {})
         }
 
-        pub(in crate::native) fn prepare_with(&self, shape: impl FnOnce(&mut Stand)) -> (Codex, Seen) {
+        pub(crate) fn prepare_with(&self, shape: impl FnOnce(&mut Stand)) -> (Codex, Seen) {
             let (to_codex, codex_hears) = tokio::io::duplex(1 << 16);
             let (codex_says, from_codex) = tokio::io::duplex(1 << 16);
             let (ended, kills) = (watch::channel(None).0, Arc::new(AtomicUsize::new(0)));
@@ -5578,6 +5618,47 @@ mod tests {
     /// Whether whoever waits for a turn end has been told that the Driver is through with it.
     async fn told(through: &mut Through) -> bool {
         tokio::time::timeout(Duration::from_millis(150), through).await.is_ok()
+    }
+
+    /// Words a classic session's controller has for the Driver are handed
+    /// over as a message of bot-hq's own: saved as bot-hq's, never as the
+    /// user's, in the conversation that is there, and once. They are taken
+    /// only by a Driver at rest: while the turn they began runs a second is
+    /// refused and nothing of it is saved, and a project whose Driver has no
+    /// conversation takes none (a relay begins none).
+    #[tokio::test]
+    async fn a_controllers_words_reach_a_driver_at_rest_as_bot_hqs_own_message() {
+        let t = world().await;
+        let (mut codex, _seen, first) = at_rest(&t).await;
+        let text = prompts::relayed("`driver` of session s-00000001", "Task 3 can be marked done: I checked its report.");
+        let request = t.drivers.relay(PROJECT, text.clone()).await.expect("a Driver at rest took no relay");
+        assert!(request.starts_with("relay-"), "{request}");
+
+        let asked = codex.takes("t2").await;
+        assert_eq!(asked["input"][0]["text"].as_str(), Some(text.as_str()));
+        assert!(text.starts_with("[bot-hq, not the user] A message for you from `driver` of session s-00000001,") && text.contains("not the user's") && text.ends_with("\n\nTask 3 can be marked done: I checked its report."), "{text}");
+        let saved = automated(&t.db).await;
+        assert_eq!(saved.len(), 1);
+        until_delivery(&t.db, saved[0].0, "submitted").await;
+        let saved = automated(&t.db).await;
+        assert_eq!((saved[0].1.as_str(), saved[0].2.as_deref(), saved[0].5.as_deref()), (text.as_str(), Some(request.as_str()), Some("t2")));
+        let (conversation, opened, carries): (String, i64, Option<String>) = sqlx::query_as("SELECT conversation, opened, carries FROM driver_turns WHERE id = ?").bind(saved[0].0).fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!((conversation, opened, carries.as_deref().unwrap_or("[]")), (first.conversation.clone(), 0, "[]"), "a relay names no turn end");
+        let of_the_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE role = 'user' AND text LIKE '%marked done%'").fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!(of_the_users, 0, "a controller's words were saved as the user's");
+
+        // While the turn it began runs, a second is refused, and nothing of it is saved.
+        until("the turn it began to run", || t.drivers.status(PROJECT).turn.as_ref().is_some_and(|turn| turn.id == "t2")).await;
+        let refused = t.drivers.relay(PROJECT, "And another.".to_string()).await.expect_err("a Driver in a turn took a relay");
+        assert!(refused.0.starts_with("nothing was handed to the Driver, and nothing was saved: a turn of it runs"), "{}", refused.0);
+        assert_eq!(automated(&t.db).await.len(), 1);
+        turn_over(&mut codex, "t2").await;
+        until("the turn to be over", || t.drivers.status(PROJECT).turn.is_none()).await;
+        // An empty one is refused, and a project with no conversation takes none.
+        assert!(t.drivers.relay(PROJECT, "  ".to_string()).await.is_err());
+        let none = t.drivers.relay("elsewhere", "Hello.".to_string()).await.expect_err("a relay began a conversation");
+        assert!(none.0.contains("has no conversation"), "{}", none.0);
+        assert_eq!(automated(&t.db).await.len(), 1);
     }
 
     /// A Driver at rest is told of a task's turn end in bot-hq's own
