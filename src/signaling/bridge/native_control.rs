@@ -792,9 +792,11 @@ impl SignalingBridge {
                 nothing_left(&args, operation)?;
                 crate::native::asked::still().await?;
                 let who = format!("`{}` of session {}", actor.slug, actor.session_id);
-                let saved_as = owner.drivers()?.relay(project, crate::native::driver::prompts::relayed(&who, &words)).await.map_err(|refused| anyhow::anyhow!("{}", refused.0))?;
-                Ok(json!({"project": project, "saved": true, "tag": saved_as,
-                    "means": "Your words were handed to the project's Driver as a message of bot-hq's own that names you: saved as `automated`, never as the user's. The Driver answers in its own conversation: read driver_history for what it says. It takes such a message only while it is at rest with a conversation that is there."}))
+                // A Driver is kept for a project that is enabled, and for no other.
+                owner.admit()?.board(project).await?.with_context(|| format!("the project `{project}` is not enabled for native tasks: it has no Driver"))?;
+                let relayed = owner.drivers()?.relay(project, crate::native::driver::prompts::relayed(&who, &words)).await.map_err(|refused| anyhow::anyhow!("{}", refused.0))?;
+                Ok(json!({"project": project, "saved": true, "tag": relayed.saved_as, "conversation": relayed.conversation, "began_the_conversation": relayed.began,
+                    "means": "Your words were handed to the project's Driver as a message of bot-hq's own that names you: saved as `automated`, never as the user's. The Driver answers in its own conversation: read driver_history for what it says. With a conversation there it takes such a message only at rest; with none, your words began one (Codex was started for it under the user's own settings), and driver_end ends it."}))
             }
             "driver_interrupt" => {
                 let (conversation, turn) = (text(&mut args, "conversation")?, text(&mut args, "turn")?);
@@ -1474,7 +1476,8 @@ mod chain {
         let planner = w.planner().await;
         let none = w.ask(json!({"operation": "driver_status", "project": "pilot"})).await.unwrap();
         assert_eq!(none["driver"]["conversation"], Value::Null, "{none}");
-        assert!(refused(w.ask(json!({"operation": "driver_say", "project": "pilot", "text": "Hello."})).await).contains("has no conversation"));
+        w.storage.upsert_project("other", "other", None, None, None).await.unwrap();
+        assert!(refused(w.ask(json!({"operation": "driver_say", "project": "other", "text": "Hello."})).await).contains("not enabled for native tasks"));
 
         // The user begins a conversation in the window, and its first turn ends.
         let (mut codex, _seen) = driven.prepare();
@@ -1495,7 +1498,7 @@ mod chain {
         let status = w.ask(json!({"operation": "driver_status", "project": "pilot"})).await.unwrap();
         let conversation = status["driver"]["conversation"].as_str().expect("the conversation").to_string();
         let said = w.ask(json!({"operation": "driver_say", "project": "pilot", "text": "Task 3 can be marked done."})).await.unwrap();
-        assert_eq!(said["saved"], true, "{said}");
+        assert_eq!((said["saved"].clone(), said["began_the_conversation"].clone(), said["conversation"].clone()), (json!(true), json!(false), json!(conversation)), "{said}");
         let asked = codex.takes("t2").await;
         let handed = asked["input"][0]["text"].as_str().unwrap();
         assert!(handed.starts_with("[bot-hq, not the user] A message for you from `hands` of session s1,") && handed.ends_with("\n\nTask 3 can be marked done."), "{handed}");
@@ -1519,8 +1522,8 @@ mod chain {
         assert_eq!(turns[..2], [("user".to_string(), "Let us plan the export.".to_string()), ("driver".to_string(), "Three tasks, then.".to_string())], "{history}");
         assert_eq!(turns[2].0, "automated", "{history}");
         // Another project's Driver is not this one, and ending is asked of the conversation that is named.
-        w.storage.upsert_project("other", "other", None, None, None).await.unwrap();
         assert!(refused(w.ask(json!({"operation": "driver_end", "project": "other", "conversation": conversation})).await).contains("no conversation"));
+
         let ended = w.ask(json!({"operation": "driver_end", "project": "pilot", "conversation": conversation})).await.unwrap();
         assert_eq!(ended["asked"], true, "{ended}");
     }

@@ -4154,12 +4154,12 @@ project, …}`; an operation that is not in that file's table is refused.
   of own message beside a turn end, untold turn ends and a lookup's
   report): the fixed words of `prompts::relayed` name the controller and
   say that the text is neither the user's nor a decision of the user's,
-  the row is saved `automated`, and it is taken only by a Driver at rest
-  with a conversation (a relay begins none).
-- **Not offered:** beginning a Driver's conversation, and answering a
-  request card of Codex's in it: `driver_requests.state` can say only
-  `answered_by_user`, so a controller's answer would be recorded as the
-  user's.
+  the row is saved `automated`. With a conversation there it is taken only
+  by a Driver at rest; with none it begins one, as the user's first message
+  does (`Keeper::bind`), and the row that began it is bot-hq's.
+- **Not offered:** answering a request card of Codex's in a Driver's
+  conversation: `driver_requests.state` can say only `answered_by_user`, so
+  a controller's answer would be recorded as the user's.
 
 ## The menu bar (an opt-in preference, macOS)
 

@@ -640,6 +640,15 @@ async fn settle_carried(within: &mut sqlx::SqliteConnection, carries: &[(i64, i6
     Ok(())
 }
 
+/// What became of a controller's words for a Driver: the id they are saved
+/// under, the conversation they are in, and whether they began it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relayed {
+    pub saved_as: String,
+    pub conversation: String,
+    pub began: bool,
+}
+
 /// A word for a keeper.
 enum Ask {
     VoiceStopTrouble {conversation: String, why: String},
@@ -652,7 +661,7 @@ enum Ask {
     /// Words of a controller's for the Driver, as bot-hq's own message.
     /// Taken only by a Driver at rest; answered with the id it is saved
     /// under.
-    Relay { text: String, reply: oneshot::Sender<Result<String, Refused>> },
+    Relay { text: String, reply: oneshot::Sender<Result<Relayed, Refused>> },
     /// A turn's end was counted on a run of the project: there may be one
     /// the Driver was not told of. Looked for once the Driver is at rest.
     Untold,
@@ -1435,13 +1444,20 @@ impl Keeper {
                 let _ = reply.send(came);
             }
             Ask::Relay { text, reply } => {
-                let came = self.at_rest().map_err(|refused| Refused(refused.0.replacen("the Driver was not told of the turn's end", "nothing was handed to the Driver, and nothing was saved", 1))).map(|conversation| {
+                // With no conversation there it begins one, as a first message does: a controller
+                // that runs a project while its user is away has no window to begin one in. With
+                // one there it is taken only at rest.
+                let bound = match self.conv.is_none() && !self.closing {
+                    true => self.bind(None),
+                    false => self.at_rest().map(|conversation| (conversation, false)),
+                };
+                let came = bound.map_err(|refused| Refused(refused.0.replacen("the Driver was not told of the turn's end", "nothing was handed to the Driver, and nothing was saved", 1))).map(|(conversation, opened)| {
                     let request = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
                     // Told as being saved before its saving begins, like any message.
                     self.saving.insert(request.clone());
-                    self.lane.push_back(Write::Insert { request: request.clone(), text, conversation, opened: false, ended: Some(Own::Relay), reply: None });
+                    self.lane.push_back(Write::Insert { request: request.clone(), text, conversation: conversation.clone(), opened, ended: Some(Own::Relay), reply: None });
                     self.dirty = true;
-                    request
+                    Relayed { saved_as: request, conversation, began: opened }
                 });
                 let _ = reply.send(came);
             }
@@ -2992,12 +3008,14 @@ impl Drivers {
     /// message of bot-hq's own: saved and handed over as that, never as the
     /// user's, and worded so by whoever calls this ([`prompts::relayed`]).
     ///
-    /// Taken only when the Driver is at rest, and refused at once
-    /// otherwise, and for a project whose Driver has no conversation: a
-    /// relay begins none, and nothing is saved for a refusal. Answered with
-    /// the id the message is saved under; the Driver's answer is read from
-    /// its saved turns.
-    pub async fn relay(&self, project: &str, text: String) -> Result<String, Refused> {
+    /// With a conversation there, it is taken only when the Driver is at
+    /// rest, and refused at once otherwise; nothing is saved for a refusal.
+    /// With none, it begins one, as the user's first message does: Codex is
+    /// started for it under the user's own settings. Whoever calls this has
+    /// made sure that the project is enabled for native tasks. Answered
+    /// with the id the message is saved under and its conversation; the
+    /// Driver's answer is read from its saved turns.
+    pub async fn relay(&self, project: &str, text: String) -> Result<Relayed, Refused> {
         if text.trim().is_empty() {
             return Err(Refused("the message is empty: nothing was saved".to_string()));
         }
@@ -3005,7 +3023,7 @@ impl Drivers {
         if many > MESSAGE_CHARS {
             return Err(Refused(format!("the message has {many} characters, and one message has at most {MESSAGE_CHARS}: nothing was saved")));
         }
-        self.ask(project, false, move |reply| Ask::Relay { text, reply }).await
+        self.ask(project, true, move |reply| Ask::Relay { text, reply }).await
     }
 
     /// Say that a turn's end was counted on a run of `project`: there may
@@ -5631,8 +5649,9 @@ mod tests {
         let t = world().await;
         let (mut codex, _seen, first) = at_rest(&t).await;
         let text = prompts::relayed("`driver` of session s-00000001", "Task 3 can be marked done: I checked its report.");
-        let request = t.drivers.relay(PROJECT, text.clone()).await.expect("a Driver at rest took no relay");
-        assert!(request.starts_with("relay-"), "{request}");
+        let relayed = t.drivers.relay(PROJECT, text.clone()).await.expect("a Driver at rest took no relay");
+        let request = relayed.saved_as.clone();
+        assert!(request.starts_with("relay-") && relayed.conversation == first.conversation && !relayed.began, "{relayed:?}");
 
         let asked = codex.takes("t2").await;
         assert_eq!(asked["input"][0]["text"].as_str(), Some(text.as_str()));
@@ -5654,11 +5673,35 @@ mod tests {
         assert_eq!(automated(&t.db).await.len(), 1);
         turn_over(&mut codex, "t2").await;
         until("the turn to be over", || t.drivers.status(PROJECT).turn.is_none()).await;
-        // An empty one is refused, and a project with no conversation takes none.
+        // An empty one is refused.
         assert!(t.drivers.relay(PROJECT, "  ".to_string()).await.is_err());
-        let none = t.drivers.relay("elsewhere", "Hello.".to_string()).await.expect_err("a relay began a conversation");
-        assert!(none.0.contains("has no conversation"), "{}", none.0);
         assert_eq!(automated(&t.db).await.len(), 1);
+    }
+
+    /// With no conversation there, a controller's words begin one, as the
+    /// user's first message does: Codex is started once, and the words go
+    /// out as bot-hq's own message with the first `turn/start`. The row
+    /// that began the conversation is bot-hq's, never the user's.
+    #[tokio::test]
+    async fn a_controllers_words_begin_a_conversation_when_none_is_there() {
+        let t = world().await;
+        let (mut codex, _seen) = t.world.prepare();
+        let text = prompts::relayed("`driver` of session s-00000001", "Which tasks are open?");
+        let relayed = t.drivers.relay(PROJECT, text.clone()).await.expect("the relay that begins a conversation");
+        assert!(relayed.began, "{relayed:?}");
+        codex.first_steps().await;
+        let asked = codex.takes("t1").await;
+        assert_eq!(asked["input"][0]["text"].as_str(), Some(text.as_str()));
+        let saved = automated(&t.db).await;
+        assert_eq!(saved.len(), 1);
+        until_delivery(&t.db, saved[0].0, "submitted").await;
+        let (conversation, opened): (String, i64) = sqlx::query_as("SELECT conversation, opened FROM driver_turns WHERE id = ?").bind(saved[0].0).fetch_one(t.db.pool()).await.unwrap();
+        assert_eq!((conversation, opened), (relayed.conversation.clone(), 1));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM driver_turns WHERE role = 'user'").fetch_one(t.db.pool()).await.unwrap(), 0, "a conversation a controller began has a turn of the user's");
+        assert_eq!(t.world.launched.load(Ordering::SeqCst), 1);
+        // The conversation is there now: the next words wait for it to be at rest, like any.
+        let refused = t.drivers.relay(PROJECT, "And another.".to_string()).await.expect_err("a Driver in its first turn took a relay");
+        assert!(refused.0.contains("nothing was handed to the Driver"), "{}", refused.0);
     }
 
     /// A Driver at rest is told of a task's turn end in bot-hq's own
