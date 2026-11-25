@@ -33,8 +33,10 @@ pub async fn under<F: Future>(may: StillMay, asking: F) -> F::Output {
 }
 
 /// Put the question again, when this was asked under one. A refusal ends
-/// what was asked where it stands: nothing after it is done.
-pub(in crate::native) async fn still() -> anyhow::Result<()> {
+/// what was asked where it stands: nothing after it is done. Public for
+/// what acts for the area outside it (the checkout's setup terminal, a
+/// controller's typing into a task's terminal).
+pub async fn still() -> anyhow::Result<()> {
     let Ok(may) = STILL_MAY.try_with(Arc::clone) else {
         return Ok(());
     };

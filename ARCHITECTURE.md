@@ -4118,10 +4118,24 @@ project, …}`; an operation that is not in that file's table is refused.
   API error on record for the run's last turn in its detail. A watch takes
   it only when it names the kind; its `sessions` may name `native:<project>`.
   It is never among a watch's default kinds.
-- **Not offered:** a task's terminal, Claude Code's interactive trust prompt
-  for a new checkout (a start that needs it is refused with that reason, and
-  the user answers the prompt in the planner), and the project Drivers' own
-  conversations.
+- **Terminals.** `terminal_open` opens a task's view (`Native::view_open`,
+  the same terminal the planner's window shows under `native:run:<run>`)
+  and waits for what the client draws first; `terminal_read` renders the
+  end of its output as plain lines (`core::term_text::render_plain`, which
+  emulates no full screen); `terminal_type` writes text and named keys into
+  it, after asking once more whether the controller may, and answers what
+  it shows once it has been quiet for half a second (four seconds at most);
+  `terminal_close` closes the view. What is typed reaches the session as
+  typed at its terminal: the session's record cannot name the controller,
+  and the audit row keeps the first 200 characters and the keys.
+  `setup_open` starts the checkout's setup terminal
+  (`tauri_cmd::native::checkout_trust_open`, Claude Code itself in the
+  project's native checkout, where it asks whether the folder is trusted),
+  keeps it alive for fifteen minutes (the planner ends one half a minute
+  after its opener's last sign), and `setup_read`, `setup_type` and
+  `setup_close` read, answer and end it; each asks the project's own record
+  whether that terminal is its setup.
+- **Not offered:** the project Drivers' own conversations.
 
 ## The menu bar (an opt-in preference, macOS)
 

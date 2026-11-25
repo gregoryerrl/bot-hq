@@ -81,7 +81,113 @@ const OPERATIONS: &[(&str, &str, Kind, By)] = &[
     ("project_set_limit", "native_project_set_limit", Kind::Change, By::Here),
     ("project_set_git_rule", "native_project_set_git_rule", Kind::Change, By::Here),
     ("project_look", "native_project_look", Kind::Change, By::Here),
+    ("terminal_open", "native_terminal_open", Kind::Change, By::Here),
+    ("terminal_read", "native_terminal_read", Kind::Read, By::Here),
+    ("terminal_type", "native_terminal_type", Kind::Change, By::Here),
+    ("terminal_close", "native_terminal_close", Kind::Change, By::Here),
+    ("setup_open", "native_setup_open", Kind::Change, By::Here),
+    ("setup_read", "native_setup_read", Kind::Read, By::Here),
+    ("setup_type", "native_setup_type", Kind::Change, By::Here),
+    ("setup_close", "native_setup_close", Kind::Change, By::Here),
 ];
+
+/// How much of a terminal a read shows: lines when none are asked for, the
+/// most lines, and the most bytes (the newest are kept).
+const SCREEN_LINES: usize = 60;
+const SCREEN_MOST_LINES: usize = 400;
+const SCREEN_BYTES: usize = 16 * 1024;
+/// How long a typing waits for what the terminal prints back: until it has
+/// been quiet this long, and at most this long in all.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+const SETTLE_MOST: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long a controller's checkout-setup terminal is kept alive: it is ended
+/// half a minute after the last sign of whoever opened it, and a controller
+/// thinks longer than that between two calls.
+const SETUP_KEPT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The most a typing may hold.
+const TYPED_BYTES: usize = 4_000;
+
+/// The end of what a terminal shows, as plain lines (`term_text`: escapes
+/// dropped, overwriting followed; a full-screen program is not emulated, so
+/// its screen reads as the lines it last drew).
+fn screen(bytes: &[u8], lines: Option<i64>) -> String {
+    let text = crate::core::term_text::render_plain(bytes);
+    let many = lines.map_or(SCREEN_LINES, |lines| usize::try_from(lines).unwrap_or(1).clamp(1, SCREEN_MOST_LINES));
+    let all: Vec<&str> = text.lines().collect();
+    let tail = all[all.len().saturating_sub(many)..].join("\n");
+    if tail.len() <= SCREEN_BYTES {
+        return tail;
+    }
+    tail[crate::text::ceil_char_boundary(&tail, tail.len() - SCREEN_BYTES)..].to_string()
+}
+
+/// What a typing sends: `text` as it is (no line end is added), then each of
+/// `keys` by its name. With it, what the audit keeps of it.
+fn keystrokes(args: &mut Map<String, Value>) -> Result<(Vec<u8>, String)> {
+    let text = match args.remove("text") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text,
+        Some(_) => anyhow::bail!("`text` is text"),
+    };
+    let keys = match args.remove("keys") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(keys)) => keys,
+        Some(_) => anyhow::bail!("`keys` is a list of key names"),
+    };
+    anyhow::ensure!(!text.is_empty() || !keys.is_empty(), "`text`, `keys`, or both are needed");
+    anyhow::ensure!(text.len() <= TYPED_BYTES, "`text` is at most {TYPED_BYTES} bytes");
+    let mut bytes = text.clone().into_bytes();
+    let mut named = Vec::new();
+    for key in &keys {
+        let name = key.as_str().context("a key is named in text")?;
+        bytes.extend_from_slice(match name {
+            "enter" => b"\r",
+            "esc" => b"\x1b",
+            "tab" => b"\t",
+            "shift-tab" => b"\x1b[Z",
+            "up" => b"\x1b[A",
+            "down" => b"\x1b[B",
+            "right" => b"\x1b[C",
+            "left" => b"\x1b[D",
+            "backspace" => b"\x7f",
+            "space" => b" ",
+            "ctrl-c" => b"\x03",
+            "ctrl-d" => b"\x04",
+            other => anyhow::bail!("there is no key `{}`: enter, esc, tab, shift-tab, up, down, left, right, backspace, space, ctrl-c, ctrl-d", &other[..crate::text::floor_char_boundary(other, 20)]),
+        });
+        named.push(name);
+    }
+    let kept = format!("{:?}{}", &text[..crate::text::floor_char_boundary(&text, 200)], if named.is_empty() { String::new() } else { format!(" + keys {}", named.join(" ")) });
+    Ok((bytes, kept))
+}
+
+/// Wait for a terminal to have printed what it prints after a typing: until
+/// it has been quiet for [`QUIET`] after something came, and never longer
+/// than [`SETTLE_MOST`].
+async fn settled(term: &crate::core::terminal::SessionTerminal, from: u64) {
+    let began = tokio::time::Instant::now();
+    let (mut seen, mut quiet_since) = (term.current_offset(), began);
+    while began.elapsed() < SETTLE_MOST {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let now = term.current_offset();
+        if now != seen {
+            (seen, quiet_since) = (now, tokio::time::Instant::now());
+        } else if quiet_since.elapsed() >= QUIET && (now != from || began.elapsed() >= QUIET * 3) {
+            break;
+        }
+    }
+}
+
+/// Type into a terminal that is alive, and show what it shows afterwards.
+/// Asked again whether the controller may, immediately before the bytes go.
+async fn typed(term: &crate::core::terminal::SessionTerminal, bytes: &[u8]) -> Result<String> {
+    anyhow::ensure!(!term.is_dead(), "the terminal has ended: nothing was typed");
+    crate::native::asked::still().await?;
+    let from = term.current_offset();
+    term.write_input(bytes)?;
+    settled(term, from).await;
+    Ok(screen(&term.open_view().0, None))
+}
 
 /// The audit row's name for a request that names no operation there is.
 const UNKNOWN: &str = "native_unknown";
@@ -150,13 +256,13 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
     let Some(object) = answer.as_object() else { return };
     for (key, value) in object {
         match key.as_str() {
-            "op" | "run" | "tag" | "request" | "task" | "number" if value.is_i64() || value.is_string() => {
+            "op" | "run" | "tag" | "request" | "task" | "number" | "view" | "terminal" if value.is_i64() || value.is_u64() || value.is_string() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
-            "state" | "code" | "outcome" | "status" if value.is_string() => {
+            "state" | "code" | "outcome" | "status" | "typed" | "attempt" if value.is_string() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
-            "did" | "dropped" | "hold" | "saved" | "withdrawn" | "registered" | "enabled" | "resumed" | "paused" | "changed" | "every_session_seen_stopped" if value.is_boolean() => {
+            "did" | "dropped" | "hold" | "saved" | "withdrawn" | "registered" | "enabled" | "resumed" | "paused" | "changed" | "every_session_seen_stopped" | "opened" | "closed" if value.is_boolean() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
             "text" => {
@@ -190,7 +296,8 @@ fn was_made(recorded: &Value) -> bool {
     if let Some(state) = recorded["state"].as_str() {
         return state == "succeeded";
     }
-    recorded["dropped"].as_bool().unwrap_or(true)
+    // A message dropped, a terminal opened or closed: each says so itself.
+    ["dropped", "opened", "closed"].iter().find_map(|word| recorded[*word].as_bool()).unwrap_or(true)
 }
 
 impl SignalingBridge {
@@ -467,6 +574,7 @@ impl SignalingBridge {
                 owner.admit()?.set_git_rule(&project, &rule).await?;
                 Ok(json!({"project": project, "git_rule_set": true}))
             }
+            "setup_open" | "setup_read" | "setup_type" | "setup_close" => self.native_setup(operation, &project, args, owner).await,
             "project_look" => {
                 nothing_left(&args, operation)?;
                 let found = owner.admit()?.look(&project).await?;
@@ -527,7 +635,134 @@ impl SignalingBridge {
                 }
                 Ok(json!({"project": project, "task": task, "sent_again": SentAgainView::from(area.send_again(&tag, by).await?)}))
             }
+            "terminal_open" => {
+                let run = needed(&mut args, "run")?;
+                nothing_left(&args, operation)?;
+                match owner.admit()?.view_open(task, Some(run), self.app_handle.get().cloned()).await? {
+                    Ok(opened) => {
+                        // The client has only just been started: what it draws first is waited for.
+                        let shows = match self.terminal_registry() {
+                            Some(registry) => match registry.get_any(&crate::native::view::key(opened.run)).await {
+                                Some(term) => {
+                                    settled(&term, 0).await;
+                                    screen(&term.open_view().0, None)
+                                }
+                                None => screen(&opened.snapshot, None),
+                            },
+                            None => screen(&opened.snapshot, None),
+                        };
+                        Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "opened": true, "woke_the_session": opened.wakes, "screen": shows,
+                        "means": "The task's session is open in a terminal: Claude Code's own client, attached to it. terminal_read shows it, terminal_type types into it, terminal_close {view} closes it. While it is open none of the task's waiting messages is delivered, and a session that had no process was woken by the opening: close it as soon as you are done. What is typed there reaches the session as typed at its terminal, with no sender named: say who you are in any words you type, and use task_follow_up for instructions."}))
+                    }
+                    Err(report) => Ok(json!({"project": project, "task": task, "opened": false, "report": ReportView::from(report)})),
+                }
+            }
+            "terminal_read" | "terminal_type" => {
+                let run = needed(&mut args, "run")?;
+                let lines = if operation == "terminal_read" { whole(&mut args, "lines")? } else { None };
+                let typing = if operation == "terminal_type" { Some(keystrokes(&mut args)?) } else { None };
+                nothing_left(&args, operation)?;
+                // The run is one of this task's: its terminal is kept under the run.
+                let page = owner.admit()?.page(task).await?.with_context(|| format!("there is no task {task} in `{project}`"))?;
+                anyhow::ensure!(page.detail.runs.iter().any(|one| one.run.id == run), "task {task} has no run {run}: a run is named by the `run` task_read shows");
+                let registry = self.terminal_registry().context("the app's terminals are not there yet")?;
+                let term = registry.get_any(&crate::native::view::key(run)).await.with_context(|| format!("the terminal of task {task}'s run {run} is not open: terminal_open opens it"))?;
+                match typing {
+                    None => Ok(json!({"project": project, "task": task, "run": run, "ended": term.is_dead(), "screen": screen(&term.open_view().0, lines)})),
+                    Some((bytes, kept)) => {
+                        let shows = typed(&term, &bytes).await?;
+                        Ok(json!({"project": project, "task": task, "run": run, "typed": kept, "screen": shows}))
+                    }
+                }
+            }
+            "terminal_close" => {
+                let view = needed(&mut args, "view")?;
+                nothing_left(&args, operation)?;
+                let closed = owner.admit()?.view_close(task, u64::try_from(view).unwrap_or(0)).await?;
+                Ok(json!({"project": project, "task": task, "view": view, "closed": closed, "means": if closed { "The terminal is closed: the task's waiting messages are delivered again." } else { "Nothing was closed: that is not the task's newest terminal. terminal_open names the view it opened." }}))
+            }
             other => anyhow::bail!("the native operation `{other}` has no answer here"),
+        }
+    }
+
+    /// The environment a checkout's setup terminal is started with: the
+    /// app's own.
+    fn native_setup_env(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        #[cfg(test)]
+        if let Some(env) = self.native_setup_env.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() {
+            return env;
+        }
+        std::env::vars_os().collect()
+    }
+
+    /// The checkout's setup terminal of a project: Claude Code itself,
+    /// started in the project's native checkout, where it asks whether the
+    /// folder is trusted. The planner opens the same terminal for the user
+    /// (`tauri_cmd::native::checkout_trust_open`); a controller reads and
+    /// answers it through here.
+    async fn native_setup(&self, operation: &'static str, project: &str, mut args: Map<String, Value>, owner: &Arc<NativeHandle>) -> Result<Value> {
+        let registry = Arc::clone(self.terminal_registry().context("the app's terminals are not there yet")?);
+        if operation == "setup_open" {
+            let (task, failure) = (whole(&mut args, "task")?, whole(&mut args, "failure")?);
+            nothing_left(&args, operation)?;
+            anyhow::ensure!(task.is_some() == failure.is_some(), "`task` and `failure` go together: the task whose start was refused for the checkout's trust, and the operation id (`op`) of that refused start. Neither, to prepare a project before any task is started in it");
+            let attempt = uuid::Uuid::new_v4().to_string();
+            let opened = crate::tauri_cmd::native::checkout_trust_open(Arc::clone(&registry), owner, self.app_handle.get().cloned(), project, task.zip(failure), &attempt, self.native_setup_env()).await.map_err(|refused| anyhow::anyhow!("{refused}"))?;
+            // Kept alive for the controller, which is no window that says so every few seconds.
+            let (weak, of, id) = (Arc::downgrade(owner), project.to_string(), opened.terminal);
+            tokio::spawn(async move {
+                let until = tokio::time::Instant::now() + SETUP_KEPT;
+                while tokio::time::Instant::now() < until {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    let alive = weak.upgrade().and_then(|owner| owner.admit().ok().map(|area| area.runner.setup_ping(&of, id)));
+                    if alive != Some(true) {
+                        break;
+                    }
+                }
+            });
+            let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
+            let shows = match registry.get_any(&key).await {
+                Some(term) => {
+                    settled(&term, 0).await;
+                    screen(&term.open_view().0, None)
+                }
+                None => String::new(),
+            };
+            return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "opened": true, "screen": shows,
+                "means": "This is Claude Code itself, started in the project's native checkout: where it asks whether the folder is trusted, setup_type {attempt, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
+        }
+        let attempt = text(&mut args, "attempt")?;
+        let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
+        let term = registry.get_any(&key).await.context("there is no setup terminal under that `attempt` (setup_open gives one)")?;
+        // It is this project's: the project's own record of its setup terminal says so, and a
+        // terminal that has ended is no longer on it.
+        let its_own = owner.admit()?.runner.setup_ping(project, term.id());
+        match operation {
+            "setup_read" => {
+                let lines = whole(&mut args, "lines")?;
+                nothing_left(&args, operation)?;
+                anyhow::ensure!(its_own || term.is_dead(), "that setup terminal is not `{project}`'s");
+                Ok(json!({"project": project, "attempt": attempt, "ended": term.is_dead(), "screen": screen(&term.open_view().0, lines)}))
+            }
+            "setup_type" => {
+                let (bytes, kept) = keystrokes(&mut args)?;
+                nothing_left(&args, operation)?;
+                anyhow::ensure!(its_own, "that setup terminal is not `{project}`'s, or has ended: nothing was typed");
+                let shows = typed(&term, &bytes).await?;
+                Ok(json!({"project": project, "attempt": attempt, "typed": kept, "screen": shows}))
+            }
+            _ => {
+                nothing_left(&args, operation)?;
+                anyhow::ensure!(its_own || term.is_dead(), "that setup terminal is not `{project}`'s");
+                if !term.is_dead() {
+                    term.kill();
+                }
+                let ended = tokio::time::timeout(std::time::Duration::from_secs(5), term.wait_dead()).await.is_ok();
+                if ended {
+                    registry.end_same(&key, &term).await;
+                }
+                Ok(json!({"project": project, "attempt": attempt, "closed": ended, "means": if ended { "The setup terminal has ended. A task of the project can be started." } else { "It was told to end and has not ended yet: ask again." }}))
+            }
         }
     }
 }
@@ -546,10 +781,11 @@ mod tests {
             assert!(seen.insert(*name), "{name} is listed twice");
             assert_eq!(audit_name(&json!({"operation": name})), *audit);
         }
-        for read in ["health", "projects", "tasks_list", "task_read", "task_report"] {
+        const READS: [&str; 7] = ["health", "projects", "tasks_list", "task_read", "task_report", "terminal_read", "setup_read"];
+        for read in READS {
             assert!(!changes(&json!({"operation": read})), "{read} asked for a ticket");
         }
-        for change in OPERATIONS.iter().filter(|one| !["health", "projects", "tasks_list", "task_read", "task_report"].contains(&one.0)) {
+        for change in OPERATIONS.iter().filter(|one| !READS.contains(&one.0)) {
             assert!(changes(&json!({"operation": change.0})), "{} is a change without a ticket", change.0);
         }
         for odd in [json!({"operation": "task_explode"}), json!({"operation": 7}), json!({}), json!("task_stop")] {
@@ -699,6 +935,12 @@ mod chain {
     /// `hands` holds the application-control grant in its snapshot and its
     /// role, with a live runtime.
     async fn world() -> World {
+        world_with(None).await
+    }
+
+    /// The same, with what a task's terminal client runs: a `/bin/sh`
+    /// script. `None`: no client can be made.
+    async fn world_with(client: Option<&'static str>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let library_root = root.join("library");
@@ -726,6 +968,9 @@ mod chain {
         storage.upsert_project("pilot", "pilot", Some(root.join("user").to_str().unwrap()), None, None).await.unwrap();
 
         let reads = library.clone();
+        // One set of terminals, the app's: the area's views and the bridge's reads are of the same.
+        let terminals = Arc::new(TerminalRegistry::new());
+        bridge.set_terminal_registry(Arc::clone(&terminals));
         let list = Arc::new(Listing::default());
         let owner = NativeHandle::new();
         let config = Config {
@@ -735,9 +980,14 @@ mod chain {
             files: Arc::new(library),
             last_push: Arc::new(move || reads.last_push()),
             library_pace: Duration::from_millis(20),
-            terminals: Arc::new(TerminalRegistry::new()),
+            terminals: Arc::clone(&terminals),
             claude: list.clone(),
-            client: Arc::new(|_: &str| -> std::result::Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+            client: Arc::new(move |short: &str| -> std::result::Result<portable_pty::CommandBuilder, String> {
+                let script = client.ok_or("no client in this test")?;
+                let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+                cmd.args(["-c", script, "client", short]);
+                Ok(cmd)
+            }),
             checkouts: Checkouts::with_env(
                 [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                     .into_iter()
@@ -803,7 +1053,8 @@ mod chain {
                 let started = owner.admit().unwrap().start_asked(task, Actor::User, Default::default(), None).await.unwrap();
                 assert_eq!(started.report.code, "started", "{started:?}");
             });
-            for _ in 0..400 {
+            // Up to twenty seconds: with many tests at once a start takes its time to its launch.
+            for _ in 0..4000 {
                 if gate.available_permits() == 0 && Arc::strong_count(&gate) > 2 {
                     break;
                 }
@@ -1066,6 +1317,89 @@ mod chain {
         assert!(refused(w.ask(json!({"operation": "task_stop", "project": "pilot", "task": task, "request_id": "has spaces"})).await).contains("request_id"));
         let read = w.ask(json!({"operation": "task_read", "project": "pilot", "task": task, "request_id": "r-1"})).await.unwrap();
         assert_eq!(read["did"], false, "a read took a request id: {read}");
+    }
+
+    /// A stand-in for Claude Code's client, and for Claude Code at its trust
+    /// prompt: it says that it is there, and says back each line it is given.
+    const ECHOES: &str = "echo ready; while IFS= read -r line; do echo \"got:$line\"; done";
+
+    /// A controller opens a task's terminal, reads it, types into it and
+    /// closes it: what it types reaches the client, and the terminal of a
+    /// run that is not the task's, or that is not open, is not reached.
+    #[tokio::test]
+    async fn a_controller_opens_reads_types_into_and_closes_a_tasks_terminal() {
+        let w = world_with(Some(ECHOES)).await;
+        w.bridge.bind_native(&w.owner);
+        let (task, starting, gate) = w.a_start_held_at_its_launch("One").await;
+        gate.add_permits(1);
+        starting.await.unwrap();
+        let at = |operation: &str| json!({"operation": operation, "project": "pilot", "task": task, "run": 1});
+        assert!(refused(w.ask(at("terminal_read")).await).contains("is not open"));
+        let opened = w.ask(at("terminal_open")).await.unwrap();
+        assert_eq!(opened["opened"], true, "{opened}");
+        assert!(opened["screen"].as_str().unwrap().contains("ready"), "the opening did not wait for what the client draws first: {opened}");
+        let view = opened["view"].as_i64().expect("the view's number");
+        let read = w.ask(at("terminal_read")).await.unwrap();
+        assert!(read["screen"].as_str().unwrap().contains("ready") && read["ended"] == false, "{read}");
+        let mut typing = at("terminal_type");
+        typing["text"] = json!("hello there");
+        typing["keys"] = json!(["enter"]);
+        let typed = w.ask(typing).await.unwrap();
+        assert!(typed["screen"].as_str().unwrap().contains("got:hello there"), "{typed}");
+        let (_, _, detail) = w.audited().await;
+        assert_eq!((detail["typed"].clone(), detail["run"].clone()), (json!("\"hello there\" + keys enter"), json!(1)), "what was typed is not in the audit: {detail}");
+        // Another run, a key there is not, and nothing to type: refused, and nothing reaches the client.
+        for (wrong, why) in [(json!({"run": 9, "text": "x"}), "has no run 9"), (json!({"run": 1, "keys": ["f13"]}), "no key"), (json!({"run": 1}), "are needed")] {
+            let mut asked = at("terminal_type");
+            for (key, value) in wrong.as_object().unwrap() {
+                asked[key] = value.clone();
+            }
+            let said = refused(w.ask(asked).await);
+            assert!(said.contains(why), "{said}");
+        }
+        assert!(!w.ask(at("terminal_read")).await.unwrap()["screen"].as_str().unwrap().contains("got:x"));
+        let closed = w.ask(json!({"operation": "terminal_close", "project": "pilot", "task": task, "view": view})).await.unwrap();
+        assert_eq!(closed["closed"], true, "{closed}");
+    }
+
+    /// A controller opens the checkout's setup terminal of a project, reads
+    /// Claude Code's prompt there, answers it and ends it; while it is open
+    /// the project's record names it, and afterwards it does not.
+    #[tokio::test]
+    async fn a_controller_answers_the_checkouts_setup_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        // A stand-in for `claude` on the PATH the terminal is started with.
+        let bin = w.dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("claude"), "#!/bin/sh\necho 'Do you trust the files in this folder?'\nIFS= read -r answer\necho \"answered:[$answer]\"\nsleep 30\n").unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        *w.bridge.native_setup_env.lock().unwrap() = Some(vec![("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()).into()), ("HOME".into(), w.dir.path().join("home").into_os_string())]);
+
+        assert!(refused(w.ask(json!({"operation": "setup_open", "project": "pilot", "task": 1})).await).contains("go together"));
+        let opened = w.ask(json!({"operation": "setup_open", "project": "pilot"})).await.unwrap();
+        let attempt = opened["attempt"].as_str().expect("the attempt").to_string();
+        assert!(opened["screen"].as_str().unwrap().contains("Do you trust the files in this folder?"), "{opened}");
+        assert!(w.owner.admit().unwrap().runner.setup_live("pilot"));
+        assert!(refused(w.ask(json!({"operation": "setup_open", "project": "pilot"})).await).contains("already open"));
+        // Of another project it is not reached.
+        w.storage.upsert_project("other", "other", None, None, None).await.unwrap();
+        assert!(refused(w.ask(json!({"operation": "setup_type", "project": "other", "attempt": attempt, "keys": ["enter"]})).await).contains("is not `other`'s"));
+        let typed = w.ask(json!({"operation": "setup_type", "project": "pilot", "attempt": attempt, "text": "1", "keys": ["enter"]})).await.unwrap();
+        assert!(typed["screen"].as_str().unwrap().contains("answered:[1]"), "{typed}");
+        let read = w.ask(json!({"operation": "setup_read", "project": "pilot", "attempt": attempt, "lines": 5})).await.unwrap();
+        assert!(read["screen"].as_str().unwrap().contains("answered:[1]") && read["ended"] == false, "{read}");
+        let closed = w.ask(json!({"operation": "setup_close", "project": "pilot", "attempt": attempt})).await.unwrap();
+        assert_eq!(closed["closed"], true, "{closed}");
+        for _ in 0..200 {
+            if !w.owner.admit().unwrap().runner.setup_live("pilot") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!w.owner.admit().unwrap().runner.setup_live("pilot"), "the project still has a setup terminal on record");
+        assert!(refused(w.ask(json!({"operation": "setup_read", "project": "pilot", "attempt": attempt})).await).contains("no setup terminal"));
     }
 
     /// Two registrations of one name with two checkouts, at once: one makes

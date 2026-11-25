@@ -605,6 +605,10 @@ pub struct SignalingBridge {
     /// `request_id`: the look for an earlier call under that id and this
     /// call's own word of it are one step (`native_control`).
     native_requests: Mutex<()>,
+    /// The environment a controller's checkout-setup terminal is started
+    /// with, in a test: the app's own otherwise.
+    #[cfg(test)]
+    native_setup_env: std::sync::Mutex<Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>>,
     /// The project Driver's tools as a controller holds them: one set for
     /// each controller participant (its session, its id) and project
     /// (`native_control`). A session's are dropped when it is unregistered.
@@ -852,6 +856,8 @@ impl SignalingBridge {
             app_state: std::sync::OnceLock::new(),
             native: std::sync::OnceLock::new(),
             native_requests: Mutex::new(()),
+            #[cfg(test)]
+            native_setup_env: std::sync::Mutex::new(None),
             native_tools: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             control_ticket_observer: std::sync::Mutex::new(None),

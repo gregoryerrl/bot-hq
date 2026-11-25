@@ -812,7 +812,7 @@ pub async fn native_follow_up_cancel(native: tauri::State<'_, Arc<NativeHandle>>
     Ok(area.cancel(&tag, Actor::User).await?)
 }
 
-fn setup_terminal_key(attempt: &str) -> Result<String, AppError> {
+pub(crate) fn setup_terminal_key(attempt: &str) -> Result<String, AppError> {
     let id = uuid::Uuid::parse_str(attempt).map_err(|_| AppError::Validation("invalid setup attempt".into()))?;
     Ok(format!("native:checkout-trust:{id}"))
 }
@@ -844,6 +844,8 @@ pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRe
     let key = setup_terminal_key(&attempt)?;
     let area = admitted(&native)?;
     let _activation = area.runner.one_activation_in(project).await;
+    // Whoever asked on a controller's behalf may have lost the word to while this waited.
+    crate::native::asked::still().await.map_err(|refused| AppError::Unauthorized(format!("{refused:#}")))?;
     if area.runner.setup_live(project) {
         return Err(AppError::Conflict("Checkout setup is already open for this project.".into()));
     }

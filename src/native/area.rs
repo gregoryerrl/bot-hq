@@ -972,6 +972,7 @@ impl Native {
     /// the run it was asked for of, passed on as it is. The user's alone:
     /// nothing of a view is for the Driver.
     pub async fn view_open(&self, task: i64, of: Option<i64>, app: Option<tauri::AppHandle>) -> anyhow::Result<Result<Opened, Report>> {
+        crate::native::asked::still().await?;
         let opened = self.views.open(task, of, app).await;
         self.changed_task(task).await;
         opened
