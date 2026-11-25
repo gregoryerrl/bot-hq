@@ -118,15 +118,20 @@ impl Storage {
         Ok(())
     }
 
-    /// The first call a controller made of `operation` under `request_id`,
-    /// other than the call `not` itself: its audit id, how it ended
-    /// (`started` when no end was recorded), and its detail. The id is read
-    /// from the detail a call wrote of itself, so only a call that wrote one
-    /// is found.
+    /// The call a controller made of `operation` under `request_id` that
+    /// stands for the request, other than the call `not` itself: its audit
+    /// id, how it ended (`started` when no end was recorded), and its
+    /// detail. That is the call that wrote the id down as its own, never one
+    /// that was answered as a repeat (`repeat_of`): audit ids are given out
+    /// before a call takes its turn at the id, so a repeat can have the
+    /// lower id, and its row says nothing of what the request came to
+    /// (EYES-2 d36de8fb). The id is read from the detail a call wrote of
+    /// itself, so only a call that wrote one is found.
     pub async fn control_audit_first_under(&self, actor: &ControlActor, operation: &str, request_id: &str, not: i64) -> Result<Option<(i64, String, Option<String>)>> {
         Ok(sqlx::query_as("SELECT id, outcome, detail FROM application_control_audit \
             WHERE source_session = ? AND source_participant = ? AND operation = ? AND id <> ? \
-              AND CASE WHEN json_valid(detail) AND json_type(detail) = 'object' THEN json_extract(detail, '$.request_id') END = ? \
+              AND CASE WHEN json_valid(detail) AND json_type(detail) = 'object' AND json_extract(detail, '$.repeat_of') IS NULL \
+                       THEN json_extract(detail, '$.request_id') END = ? \
             ORDER BY id LIMIT 1")
             .bind(&actor.session_id).bind(actor.participant_id).bind(operation).bind(not).bind(request_id)
             .fetch_optional(&self.pool).await?)
@@ -141,5 +146,49 @@ impl Storage {
             WHERE (? IS NULL OR source_session = ? OR target_session = ?) AND (? IS NULL OR id < ?) \
             ORDER BY id DESC LIMIT 20")
             .bind(session).bind(session).bind(session).bind(before).bind(before).fetch_all(&self.pool).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The call that stands for a request is the one that wrote its id down
+    /// as its own, whatever its audit id: a call that was answered as a
+    /// repeat can have the lower id (ids are given out before a call takes
+    /// its turn), and is never taken for the request (EYES-2 d36de8fb). A
+    /// failure's words are added to a detail that is an object, and take the
+    /// place of any other.
+    #[tokio::test]
+    async fn the_call_that_stands_for_a_request_is_never_one_answered_as_a_repeat() {
+        let s = Storage::memory().await.unwrap();
+        let actor = ControlActor { session_id: "c".into(), participant_id: 7, slug: "driver".into() };
+        let lower = s.start_control_audit(&actor, None, "native_task_stop").await.unwrap();
+        let higher = s.start_control_audit(&actor, None, "native_task_stop").await.unwrap();
+        assert!(lower < higher);
+        let detail = |id: i64, detail: serde_json::Value| {
+            let pool = s.pool().clone();
+            async move { sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ?").bind(detail.to_string()).bind(id).execute(&pool).await.unwrap() }
+        };
+        // The higher id took its turn first; the lower one found it and was answered as its repeat.
+        detail(higher, serde_json::json!({"operation": "task_stop", "request_id": "s-1", "request_sha": "x"})).await;
+        detail(lower, serde_json::json!({"operation": "task_stop", "request_id": "s-1", "request_sha": "x", "repeat_of": higher})).await;
+        s.finish_control_audit(lower, None).await.unwrap();
+        s.finish_control_audit(higher, Some("the stop was refused")).await.unwrap();
+        let third = s.start_control_audit(&actor, None, "native_task_stop").await.unwrap();
+        let (first, outcome, kept) = s.control_audit_first_under(&actor, "native_task_stop", "s-1", third).await.unwrap().expect("the request's own call");
+        assert_eq!((first, outcome.as_str()), (higher, "failed"));
+        let kept: serde_json::Value = serde_json::from_str(&kept.unwrap()).unwrap();
+        assert_eq!((kept["request_id"].clone(), kept["error"].clone()), (serde_json::json!("s-1"), serde_json::json!("the stop was refused")));
+        // Another operation, another participant, another id, and the call itself: none is it.
+        let other = ControlActor { participant_id: 8, ..actor.clone() };
+        assert!(s.control_audit_first_under(&actor, "native_task_remove", "s-1", third).await.unwrap().is_none());
+        assert!(s.control_audit_first_under(&other, "native_task_stop", "s-1", third).await.unwrap().is_none());
+        assert!(s.control_audit_first_under(&actor, "native_task_stop", "s-2", third).await.unwrap().is_none());
+        assert!(s.control_audit_first_under(&actor, "native_task_stop", "s-1", higher).await.unwrap().is_none());
+        // A detail that is no object is replaced by the failure's words.
+        sqlx::query("UPDATE application_control_audit SET detail = 'plain' WHERE id = ?").bind(third).execute(s.pool()).await.unwrap();
+        s.finish_control_audit(third, Some("refused")).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT detail FROM application_control_audit WHERE id = ?").bind(third).fetch_one(s.pool()).await.unwrap(), "refused");
     }
 }
