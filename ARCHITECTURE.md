@@ -4130,8 +4130,9 @@ project, …}`; an operation that is not in that file's table is refused.
   output had come, `at`): a terminal that has taken that one's place under
   the run's key is refused, so a key meant for one prompt cannot answer
   another. What is typed reaches the session as typed at its terminal: the
-  session's record cannot name the controller, and the audit row keeps the
-  first 200 characters and the keys.
+  session's record cannot name the controller. The audit row keeps who,
+  which terminal, how many bytes of text and which keys, and never the text:
+  a prompt can hide what is typed at it.
   `setup_open` starts the checkout's setup terminal
   (`tauri_cmd::native::checkout_trust_open`, Claude Code itself in the
   project's native checkout, where it asks whether the folder is trusted),

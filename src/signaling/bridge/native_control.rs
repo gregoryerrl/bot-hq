@@ -122,7 +122,10 @@ fn screen(bytes: &[u8], lines: Option<i64>) -> String {
 }
 
 /// What a typing sends: `text` as it is (no line end is added), then each of
-/// `keys` by its name. With it, what the audit keeps of it.
+/// `keys` by its name. With it, what the audit and a repeat keep of it: how
+/// many bytes of text and which keys, never the text itself. A prompt can
+/// hide what is typed at it (a password, a token), and a record must not
+/// keep what the terminal would not show (EYES-2 6febc49d).
 fn keystrokes(args: &mut Map<String, Value>) -> Result<(Vec<u8>, String)> {
     let text = match args.remove("text") {
         None | Some(Value::Null) => String::new(),
@@ -157,7 +160,7 @@ fn keystrokes(args: &mut Map<String, Value>) -> Result<(Vec<u8>, String)> {
         });
         named.push(name);
     }
-    let kept = format!("{:?}{}", &text[..crate::text::floor_char_boundary(&text, 200)], if named.is_empty() { String::new() } else { format!(" + keys {}", named.join(" ")) });
+    let kept = format!("{} bytes of text{}", text.len(), if named.is_empty() { String::new() } else { format!(" + keys {}", named.join(" ")) });
     Ok((bytes, kept))
 }
 
@@ -1382,8 +1385,10 @@ mod chain {
         typing["keys"] = json!(["enter"]);
         let typed = w.ask(typing).await.unwrap();
         assert!(typed["screen"].as_str().unwrap().contains("got:hello there"), "{typed}");
+        // The audit keeps who, where, how much and which keys: never the text (a prompt may hide it).
         let (_, _, detail) = w.audited().await;
-        assert_eq!((detail["typed"].clone(), detail["run"].clone(), detail["terminal"].clone()), (json!("\"hello there\" + keys enter"), json!(1), json!(terminal)), "what was typed is not in the audit: {detail}");
+        assert_eq!((detail["typed"].clone(), detail["run"].clone(), detail["terminal"].clone()), (json!("11 bytes of text + keys enter"), json!(1), json!(terminal)), "{detail}");
+        assert!(!detail.to_string().contains("hello"), "the audit kept what was typed: {detail}");
         // Another run, another terminal than the one that is open, a read the terminal has printed
         // past, a key there is not, no terminal named and nothing to type: refused, and nothing
         // reaches the client.
