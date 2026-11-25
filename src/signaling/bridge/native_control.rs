@@ -320,11 +320,37 @@ impl SignalingBridge {
                 if let Some(other) = storage.project_by_repo_path(path).await?.filter(|other| *other != project) {
                     anyhow::bail!("`{repo}` is the repository of the project `{other}` already");
                 }
-                crate::tauri_cmd::cl::create_project(storage, self, &project, Some(&repo), description.as_deref()).await.map_err(|refused| anyhow::anyhow!("{refused}"))?;
+                let same = |there: &str| std::fs::canonicalize(there).ok().is_some_and(|there| std::fs::canonicalize(path).ok() == Some(there));
+                let next = "project_enable makes its native checkout (from the repository's remote) and puts it on the planner.";
+                // The name is claimed in one statement: of two registrations of it one makes the
+                // project, and the other is answered from the row the winner made.
+                let registered = match crate::tauri_cmd::cl::create_project(storage, self, &project, Some(&repo), description.as_deref()).await {
+                    Ok(()) => true,
+                    Err(refused) => match storage.get_project(&project).await?.map(|row| row.working_repo_path.filter(|there| !there.trim().is_empty())) {
+                        // Not this name's doing (a name that is not allowed, a failure of the library's).
+                        None => anyhow::bail!("{refused}"),
+                        // A project of this name with this very checkout: a registration that broke
+                        // off after its row, or one asked twice. Its library folder is finished.
+                        Some(Some(there)) if same(&there) => {
+                            crate::tauri_cmd::cl::seed_project(self, &project).await.map_err(|failed| anyhow::anyhow!("{failed}"))?;
+                            false
+                        }
+                        Some(Some(there)) => anyhow::bail!("the project `{project}` is registered with another repository (`{there}`): nothing was changed"),
+                        // A project that is only a library folder so far gets its repository, if it
+                        // still has none when this lands.
+                        Some(None) => {
+                            storage.set_project_working_repo_path_if_unset(&project, &repo).await?;
+                            let now = storage.get_project(&project).await?.and_then(|row| row.working_repo_path).unwrap_or_default();
+                            anyhow::ensure!(same(&now), "the project `{project}` was given another repository meanwhile (`{now}`): nothing was changed");
+                            crate::tauri_cmd::cl::seed_project(self, &project).await.map_err(|failed| anyhow::anyhow!("{failed}"))?;
+                            true
+                        }
+                    },
+                };
                 if let Some(app) = self.app_handle.get() {
                     crate::tauri_cmd::cl::emit_project_and_cl_changed(app, &project);
                 }
-                Ok(json!({"registered": true, "project": project, "repo_path": repo, "next": "project_enable makes its native checkout (from the repository's remote) and puts it on the planner."}))
+                Ok(json!({"registered": registered, "already_registered": !registered, "project": project, "repo_path": repo, "next": next}))
             }
             "project_enable" => {
                 nothing_left(&args, operation)?;
@@ -577,7 +603,7 @@ mod chain {
         git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
         git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
         git(&root.join("seed"), &["push", "-q", "origin", "main"]);
-        for clone in ["user", "second"] {
+        for clone in ["user", "second", "third"] {
             git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), clone]);
         }
         storage.upsert_project("pilot", "pilot", Some(root.join("user").to_str().unwrap()), None, None).await.unwrap();
@@ -844,6 +870,34 @@ mod chain {
         assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT COUNT(*) FROM follow_ups), (SELECT COUNT(*) FROM ops WHERE kind <> 'start')").fetch_one(&planner).await.unwrap(), (1, 0), "a change of a paused controller took effect");
         let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM application_control_audit ORDER BY id DESC LIMIT 2").fetch_all(w.storage.pool()).await.unwrap();
         assert_eq!(outcomes, ["failed", "failed"]);
+    }
+
+    /// Two registrations of one name with two checkouts, at once: one makes
+    /// the project and its checkout stands; the other changes nothing. The
+    /// winner's own call again finishes what a broken registration left,
+    /// and is no second project (EYES-2 cb696892).
+    #[tokio::test]
+    async fn of_two_registrations_of_one_name_one_wins_and_keeps_its_checkout() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let root = w.dir.path();
+        let register = |clone: &str| json!({"operation": "project_register", "project": "planner", "repo_path": root.join(clone).to_str().unwrap()});
+        let (second, third) = tokio::join!(w.ask(register("second")), w.ask(register("third")));
+        let (won, lost) = match (second, third) {
+            (Ok(_), Err(lost)) => ("second", lost),
+            (Err(lost), Ok(_)) => ("third", lost),
+            (a, b) => panic!("not exactly one registration won: {a:?} / {b:?}"),
+        };
+        assert!(format!("{lost:#}").contains("another repository"), "{lost:#}");
+        let bound = |storage: Storage| async move { storage.get_project("planner").await.unwrap().unwrap().working_repo_path };
+        assert_eq!(bound(w.storage.clone()).await.as_deref(), root.join(won).to_str());
+        // Its library folder lost a file, as after a registration that broke off: the same call puts it back.
+        let starter = root.join("library/projects/planner/conventions.md");
+        fs::remove_file(&starter).unwrap();
+        let again = w.ask(register(won)).await.unwrap();
+        assert_eq!((again["registered"].clone(), again["already_registered"].clone(), starter.exists()), (json!(false), json!(true), true), "{again}");
+        assert_eq!(bound(w.storage.clone()).await.as_deref(), root.join(won).to_str());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE name = 'planner'").fetch_one(w.storage.pool()).await.unwrap(), 1);
     }
 
     /// A checkout that is no project of bot-hq's yet is registered, enabled

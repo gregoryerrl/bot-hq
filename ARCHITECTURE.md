@@ -4064,7 +4064,13 @@ project, …}`; an operation that is not in that file's table is refused.
   message again or drop it; pause and resume a project or all of them; set a
   project's limit and its rule for git, look at its task files again;
   register an existing git checkout as a bot-hq project
-  (`tauri_cmd::cl::create_project`) and enable a registered one.
+  (`tauri_cmd::cl::create_project`) and enable a registered one. A project's
+  name is claimed in one statement (`Storage::claim_project`), in the
+  window's "add a project" too: of two registrations of one name one makes
+  the project, and the other changes nothing of it. The same registration
+  asked again finishes the library folder of one that broke off after its
+  row, and a project that is only a library folder so far gets its
+  repository if it still has none.
 - **How it is written down.** The area is asked as `Actor::Controller`: it
   has the user's own powers (`Actor::users_powers`), and its word in the
   planner's records, in a task's log and to a task's session is `driver`,

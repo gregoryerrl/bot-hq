@@ -57,6 +57,25 @@ impl Storage {
         Ok(())
     }
 
+    /// Make a project's row only if no project has that name: one statement,
+    /// so of two registrations of one name exactly one makes the row, and
+    /// the other changes nothing of it. `false`: the name was taken.
+    pub async fn claim_project(&self, name: &str, working_repo_path: Option<&str>, description: Option<&str>) -> Result<bool> {
+        let made = sqlx::query(
+            "INSERT INTO projects (name, display_name, working_repo_path, description, created_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(name)
+        .bind(working_repo_path)
+        .bind(description)
+        .bind(now_utc())
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("registering project {name}"))?;
+        Ok(made.rows_affected() == 1)
+    }
+
     /// Soft-unregister: clear `cl_path` + `working_repo_path` but KEEP the
     /// projects row and all child rows (cl_index, cl_folders, cl_reads). The
     /// folder reverts to "just a folder" in the tree but its descriptions
@@ -270,6 +289,17 @@ mod tests {
             .await
             .unwrap();
         s
+    }
+
+    /// A project's name is claimed by whoever asks first, and a later claim
+    /// changes nothing of the row: not its repository, not its description.
+    #[tokio::test]
+    async fn a_claimed_project_name_is_not_claimed_or_changed_again() {
+        let s = Storage::memory().await.unwrap();
+        assert!(s.claim_project("alpha", Some("/repos/one"), Some("first")).await.unwrap());
+        assert!(!s.claim_project("alpha", Some("/repos/two"), Some("second")).await.unwrap());
+        let row = s.get_project("alpha").await.unwrap().unwrap();
+        assert_eq!((row.working_repo_path.as_deref(), row.description.as_deref()), (Some("/repos/one"), Some("first")));
     }
 
     #[tokio::test]

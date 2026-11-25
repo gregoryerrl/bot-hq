@@ -667,19 +667,26 @@ pub(crate) async fn create_project(
 ) -> Result<(), AppError> {
     let name = name.to_string();
     validate_project_name(&name)?;
-    if storage.get_project(&name).await?.is_some() {
+    // Row first so the cl_index FK (project_id -> projects.name) holds when the
+    // rescan inserts the seeded files. cl_path stays NULL => convention root.
+    // The row is CLAIMED, never upserted: of two registrations of one name
+    // exactly one makes it, and the other leaves its repository as it is
+    // (a check for absence followed by an upsert let the later one overwrite
+    // the earlier one's binding — EYES-2 cb696892).
+    let working = working_repo_path.filter(|s| !s.trim().is_empty());
+    if !storage.claim_project(&name, working, description).await? {
         return Err(AppError::Validation(format!(
             "a project named '{name}' already exists"
         )));
     }
+    seed_project(bridge, &name).await
+}
 
-    // Row first so the cl_index FK (project_id -> projects.name) holds when the
-    // rescan inserts the seeded files. cl_path stays NULL => convention root.
-    let working = working_repo_path.filter(|s| !s.trim().is_empty());
-    storage
-        .upsert_project(&name, &name, working, description, None)
-        .await?;
-
+/// The library folder of a project that has its row: made, seeded with the
+/// starter files that are not there yet, and scanned. Safe to run again: it
+/// is how a registration that broke off after its row is finished.
+pub(crate) async fn seed_project(bridge: &SignalingBridge, name: &str) -> Result<(), AppError> {
+    let name = name.to_string();
     let root = bridge
         .cl_project_root(&name)
         .await
