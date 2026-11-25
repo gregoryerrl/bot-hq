@@ -1801,3 +1801,87 @@ async fn live_typed_question_with_silent_voice() -> Result<()> {
     let _ = live.handle.shut_down(Duration::from_secs(60)).await;
     result
 }
+
+/// What a controller's `setup_read` and `setup_type` have to work on: the
+/// real Claude Code at its trust prompt, in a terminal started as the
+/// checkout's setup terminal is (`tauri_cmd::native::checkout_trust_open`:
+/// `claude`, the task environment, the checkout as its folder), read as a
+/// controller reads it (`core::term_text::render_screen`).
+///
+/// `BOT_HQ_LIVE=trust-prompt`, with `BOT_HQ_LIVE_DIR` a new folder: a git
+/// checkout is made in it and Claude Code is started there under a HOME of
+/// its own inside that folder (`BOT_HQ_LIVE_HOME=real` uses the user's own
+/// home instead: then nothing must be accepted, for an acceptance is written
+/// into the user's `~/.claude.json`). `BOT_HQ_LIVE_KEYS` are the keys to
+/// type, in order, a second apart (`enter`, `esc`, `down`, `ctrl-c`, or text
+/// as it is). The screen is printed before the keys and after each. Nothing
+/// is asserted but that Claude Code printed something: this is a look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: starts the real Claude Code in a throwaway checkout; run by hand with BOT_HQ_LIVE=trust-prompt"]
+async fn live_trust_prompt() {
+    use bot_hq::core::term_text::render_screen;
+    use bot_hq::core::terminal::SessionTerminal;
+    let Some(dir) = std::env::var("BOT_HQ_LIVE_DIR").ok().filter(|dir| !dir.is_empty()).map(PathBuf::from) else { return };
+    if std::env::var("BOT_HQ_LIVE").as_deref() != Ok("trust-prompt") {
+        return;
+    }
+    let checkout = dir.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    assert!(std::process::Command::new("git").arg("init").arg("-q").current_dir(&checkout).status().unwrap().success());
+    fs::write(checkout.join("README.md"), "one\n").unwrap();
+    let real_home = std::env::var("BOT_HQ_LIVE_HOME").as_deref() == Ok("real");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = portable_pty::CommandBuilder::new("claude");
+    command.env_clear();
+    for (name, value) in bot_hq::native::claude_cli::task_env(std::env::vars_os()) {
+        if name == "HOME" && !real_home {
+            command.env(name, &home);
+        } else {
+            command.env(name, value);
+        }
+    }
+    let term = SessionTerminal::spawn_command("native:checkout-trust:live", command, Some(checkout.clone()), None).unwrap();
+    // Each look is also kept as the bytes the terminal printed (`<label>.bin`, with its size in
+    // `<label>.size`): what a renderer's tests are made from.
+    let shown = |label: &str| {
+        let (bytes, cols, rows) = term.open_view();
+        let text = render_screen(&bytes, cols, rows);
+        let name = label.replace(' ', "-");
+        fs::write(dir.join(format!("{name}.bin")), &bytes).unwrap();
+        fs::write(dir.join(format!("{name}.size")), format!("{cols} {rows}\n")).unwrap();
+        println!("===== {label} ({} bytes printed so far, {cols}x{rows}) =====\n{text}\n=====", term.current_offset());
+        text
+    };
+    // Until it has been quiet for a second and a half, and at most twenty seconds.
+    let quiet = || async {
+        let (began, mut seen, mut since) = (std::time::Instant::now(), term.current_offset(), std::time::Instant::now());
+        while began.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = term.current_offset();
+            if now != seen {
+                (seen, since) = (now, std::time::Instant::now());
+            } else if now > 0 && since.elapsed() >= Duration::from_millis(1500) {
+                break;
+            }
+        }
+    };
+    quiet().await;
+    let first = shown("as started");
+    assert!(!first.trim().is_empty(), "Claude Code printed nothing");
+    for key in std::env::var("BOT_HQ_LIVE_KEYS").unwrap_or_default().split(',').filter(|key| !key.is_empty()) {
+        let bytes: &[u8] = match key {
+            "enter" => b"\r",
+            "esc" => b"\x1b",
+            "down" => b"\x1b[B",
+            "up" => b"\x1b[A",
+            "ctrl-c" => b"\x03",
+            text => text.as_bytes(),
+        };
+        term.write_input(bytes).unwrap();
+        quiet().await;
+        shown(&format!("after {key}"));
+    }
+    println!("ended: {}", term.is_dead());
+    term.kill();
+}

@@ -4121,8 +4121,11 @@ project, …}`; an operation that is not in that file's table is refused.
 - **Terminals.** `terminal_open` opens a task's view (`Native::view_open`,
   the same terminal the planner's window shows under `native:run:<run>`)
   and waits for what the client draws first; `terminal_read` renders the
-  end of its output as plain lines (`core::term_text::render_plain`, which
-  emulates no full screen); `terminal_type` writes text and named keys into
+  end of its output as the screen shows it (`core::term_text::render_screen`:
+  a grid as wide as the terminal on which the cursor's moves are followed,
+  so a prompt that redraws in place reads as it stands, with its mark on
+  the choice it is on; the classic `terminal_read` keeps the line-by-line
+  `render_plain`); `terminal_type` writes text and named keys into
   it, after asking once more whether the controller may, and answers what
   it shows once it has been quiet for half a second (four seconds at most);
   `terminal_close` closes the view. A typing names the terminal it is for by

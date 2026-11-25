@@ -107,11 +107,13 @@ const SETUP_KEPT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// The most a typing may hold.
 const TYPED_BYTES: usize = 4_000;
 
-/// The end of what a terminal shows, as plain lines (`term_text`: escapes
-/// dropped, overwriting followed; a full-screen program is not emulated, so
-/// its screen reads as the lines it last drew).
-fn screen(bytes: &[u8], lines: Option<i64>) -> String {
-    let text = crate::core::term_text::render_plain(bytes);
+/// The end of what a terminal shows, as its screen shows it
+/// (`term_text::render_screen`: the cursor's moves are followed, so a prompt
+/// that redraws in place reads as it stands, with its mark on the choice it
+/// is on).
+fn screen(term: &crate::core::terminal::SessionTerminal, lines: Option<i64>) -> String {
+    let (bytes, cols, rows) = term.open_view();
+    let text = crate::core::term_text::render_screen(&bytes, cols, rows);
     let many = lines.map_or(SCREEN_LINES, |lines| usize::try_from(lines).unwrap_or(1).clamp(1, SCREEN_MOST_LINES));
     let all: Vec<&str> = text.lines().collect();
     let tail = all[all.len().saturating_sub(many)..].join("\n");
@@ -216,7 +218,7 @@ async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes
     }
     term.write_input(bytes)?;
     settled(term, from).await;
-    Ok(screen(&term.open_view().0, None))
+    Ok(screen(&term, None))
 }
 
 /// The audit row's name for a request that names no operation there is.
@@ -675,11 +677,11 @@ impl SignalingBridge {
                             Some(registry) => match registry.get_any(&crate::native::view::key(opened.run)).await {
                                 Some(term) => {
                                     settled(&term, 0).await;
-                                    screen(&term.open_view().0, None)
+                                    screen(&term, None)
                                 }
-                                None => screen(&opened.snapshot, None),
+                                None => String::new(),
                             },
-                            None => screen(&opened.snapshot, None),
+                            None => String::new(),
                         };
                         Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "terminal": opened.terminal, "opened": true, "woke_the_session": opened.wakes, "screen": shows,
                         "means": "The task's session is open in a terminal: Claude Code's own client, attached to it. terminal_read shows it, terminal_type {terminal, …} types into the terminal of that number and no other, terminal_close {view} closes it. While it is open none of the task's waiting messages is delivered, and a session that had no process was woken by the opening: close it as soon as you are done. What is typed there reaches the session as typed at its terminal, with no sender named: say who you are in any words you type, and use task_follow_up for instructions."}))
@@ -700,8 +702,8 @@ impl SignalingBridge {
                 match typing {
                     None => {
                         // The screen and where it ends are of one look.
-                        let (snapshot, end) = (term.open_view().0, term.current_offset());
-                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": screen(&snapshot, lines)}))
+                        let (shows, end) = (screen(&term, lines), term.current_offset());
+                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": shows}))
                     }
                     Some((read, (bytes, kept))) => {
                         let shows = typed(&term, &read, &bytes).await?;
@@ -758,7 +760,7 @@ impl SignalingBridge {
             let shows = match registry.get_any(&key).await {
                 Some(term) => {
                     settled(&term, 0).await;
-                    screen(&term.open_view().0, None)
+                    screen(&term, None)
                 }
                 None => String::new(),
             };
@@ -776,8 +778,8 @@ impl SignalingBridge {
                 let lines = whole(&mut args, "lines")?;
                 nothing_left(&args, operation)?;
                 anyhow::ensure!(its_own || term.is_dead(), "that setup terminal is not `{project}`'s");
-                let (snapshot, end) = (term.open_view().0, term.current_offset());
-                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": screen(&snapshot, lines)}))
+                let (shows, end) = (screen(&term, lines), term.current_offset());
+                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": shows}))
             }
             "setup_type" => {
                 let (read, (bytes, kept)) = (Read::of(&mut args)?, keystrokes(&mut args)?);
