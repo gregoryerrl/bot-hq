@@ -4157,6 +4157,9 @@ project, …}`; an operation that is not in that file's table is refused.
   the row is saved `automated`. With a conversation there it is taken only
   by a Driver at rest; with none it begins one, as the user's first message
   does (`Keeper::bind`), and the row that began it is bot-hq's.
+  `driver_history` says of a turn's `from` what it is: the way the turn
+  came in, not who wrote it (an agent's relays typed into the panel are
+  stored as `user`), and that a saved turn is never a fresh authorization.
 - **Not offered:** answering a request card of Codex's in a Driver's
   conversation: `driver_requests.state` can say only `answered_by_user`, so
   a controller's answer would be recorded as the user's.
