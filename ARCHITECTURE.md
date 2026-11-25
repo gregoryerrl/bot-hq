@@ -4132,7 +4132,9 @@ project, …}`; an operation that is not in that file's table is refused.
   the number its open or read gave (`terminal`, and optionally how far its
   output had come, `at`): a terminal that has taken that one's place under
   the run's key is refused, so a key meant for one prompt cannot answer
-  another. What is typed reaches the session as typed at its terminal: the
+  another. A screen and the end it names are of one look at the terminal
+  (`SessionTerminal::shown`), so a typing that names that end answers the
+  screen that was shown. What is typed reaches the session as typed at its terminal: the
   session's record cannot name the controller. The audit row keeps who,
   which terminal, how many bytes of text and which keys, and never the text:
   a prompt can hide what is typed at it.

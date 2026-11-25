@@ -110,10 +110,21 @@ const TYPED_BYTES: usize = 4_000;
 /// The end of what a terminal shows, as its screen shows it
 /// (`term_text::render_screen`: the cursor's moves are followed, so a prompt
 /// that redraws in place reads as it stands, with its mark on the choice it
-/// is on).
-fn screen(term: &crate::core::terminal::SessionTerminal, lines: Option<i64>) -> String {
-    let (bytes, cols, rows) = term.open_view();
-    let text = crate::core::term_text::render_screen(&bytes, cols, rows);
+/// is on), and where the output that screen is made of ends.
+///
+/// Both are of ONE look at the terminal (`SessionTerminal::shown`, under
+/// one lock): a typing that names this end is refused when the terminal has
+/// printed anything since, so the screen a caller answers is the screen
+/// that was shown. Read one after the other, a redraw between the two would
+/// pair an old screen with a newer end, and a key could then answer a
+/// choice its sender never saw (EYES-2 a24bae1b).
+fn screen(term: &crate::core::terminal::SessionTerminal, lines: Option<i64>) -> (String, u64) {
+    let shown = term.shown();
+    (screen_of(&shown.snapshot, shown.cols, shown.rows, lines), shown.end)
+}
+
+fn screen_of(bytes: &[u8], cols: u16, rows: u16, lines: Option<i64>) -> String {
+    let text = crate::core::term_text::render_screen(bytes, cols, rows);
     let many = lines.map_or(SCREEN_LINES, |lines| usize::try_from(lines).unwrap_or(1).clamp(1, SCREEN_MOST_LINES));
     let all: Vec<&str> = text.lines().collect();
     let tail = all[all.len().saturating_sub(many)..].join("\n");
@@ -208,7 +219,7 @@ impl Read {
 /// number, and is not typed into: a key meant for one prompt must not answer
 /// another (EYES-2 f1fcaa88). Asked again whether the controller may,
 /// immediately before the bytes go.
-async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes: &[u8]) -> Result<String> {
+async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes: &[u8]) -> Result<(String, u64)> {
     anyhow::ensure!(term.id() == read.terminal, "terminal {} is no longer the one that is open (it is {} now): nothing was typed. Read it, then type for the terminal that read names", read.terminal, term.id());
     anyhow::ensure!(!term.is_dead(), "the terminal has ended: nothing was typed");
     crate::native::asked::still().await?;
@@ -218,7 +229,7 @@ async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes
     }
     term.write_input(bytes)?;
     settled(term, from).await;
-    Ok(screen(&term, None))
+    Ok(screen(term, None))
 }
 
 /// The audit row's name for a request that names no operation there is.
@@ -679,11 +690,11 @@ impl SignalingBridge {
                                     settled(&term, 0).await;
                                     screen(&term, None)
                                 }
-                                None => String::new(),
+                                None => (String::new(), opened.end),
                             },
-                            None => String::new(),
+                            None => (String::new(), opened.end),
                         };
-                        Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "terminal": opened.terminal, "opened": true, "woke_the_session": opened.wakes, "screen": shows,
+                        Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "terminal": opened.terminal, "end": shows.1, "opened": true, "woke_the_session": opened.wakes, "screen": shows.0,
                         "means": "The task's session is open in a terminal: Claude Code's own client, attached to it. terminal_read shows it, terminal_type {terminal, …} types into the terminal of that number and no other, terminal_close {view} closes it. While it is open none of the task's waiting messages is delivered, and a session that had no process was woken by the opening: close it as soon as you are done. What is typed there reaches the session as typed at its terminal, with no sender named: say who you are in any words you type, and use task_follow_up for instructions."}))
                     }
                     Err(report) => Ok(json!({"project": project, "task": task, "opened": false, "report": ReportView::from(report)})),
@@ -701,13 +712,12 @@ impl SignalingBridge {
                 let term = registry.get_any(&crate::native::view::key(run)).await.with_context(|| format!("the terminal of task {task}'s run {run} is not open: terminal_open opens it"))?;
                 match typing {
                     None => {
-                        // The screen and where it ends are of one look.
-                        let (shows, end) = (screen(&term, lines), term.current_offset());
+                        let (shows, end) = screen(&term, lines);
                         Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": shows}))
                     }
                     Some((read, (bytes, kept))) => {
-                        let shows = typed(&term, &read, &bytes).await?;
-                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": term.current_offset(), "typed": kept, "screen": shows}))
+                        let (shows, end) = typed(&term, &read, &bytes).await?;
+                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": end, "typed": kept, "screen": shows}))
                     }
                 }
             }
@@ -757,14 +767,14 @@ impl SignalingBridge {
                 }
             });
             let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
-            let shows = match registry.get_any(&key).await {
+            let (shows, end) = match registry.get_any(&key).await {
                 Some(term) => {
                     settled(&term, 0).await;
                     screen(&term, None)
                 }
-                None => String::new(),
+                None => (String::new(), opened.end),
             };
-            return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "opened": true, "screen": shows,
+            return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "end": end, "opened": true, "screen": shows,
                 "means": "This is Claude Code itself, started in the project's native checkout: where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
         }
         let attempt = text(&mut args, "attempt")?;
@@ -778,15 +788,15 @@ impl SignalingBridge {
                 let lines = whole(&mut args, "lines")?;
                 nothing_left(&args, operation)?;
                 anyhow::ensure!(its_own || term.is_dead(), "that setup terminal is not `{project}`'s");
-                let (shows, end) = (screen(&term, lines), term.current_offset());
+                let (shows, end) = screen(&term, lines);
                 Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": shows}))
             }
             "setup_type" => {
                 let (read, (bytes, kept)) = (Read::of(&mut args)?, keystrokes(&mut args)?);
                 nothing_left(&args, operation)?;
                 anyhow::ensure!(its_own, "that setup terminal is not `{project}`'s, or has ended: nothing was typed");
-                let shows = typed(&term, &read, &bytes).await?;
-                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": term.current_offset(), "typed": kept, "screen": shows}))
+                let (shows, end) = typed(&term, &read, &bytes).await?;
+                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": end, "typed": kept, "screen": shows}))
             }
             _ => {
                 nothing_left(&args, operation)?;
@@ -1412,6 +1422,35 @@ mod chain {
         assert!(!w.ask(at("terminal_read")).await.unwrap()["screen"].as_str().unwrap().contains("got:x"));
         let closed = w.ask(json!({"operation": "terminal_close", "project": "pilot", "task": task, "view": view})).await.unwrap();
         assert_eq!(closed["closed"], true, "{closed}");
+    }
+
+    /// The screen a read shows and the end it names are of one look at the
+    /// terminal. The stand-in prints numbered lines of twelve bytes as fast as
+    /// it can, without end; in every read the last whole line on the screen is the line
+    /// the end falls in or just after. Read one after the other, the end
+    /// would run ahead of the screen (EYES-2 a24bae1b).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_shows_the_screen_and_its_end_from_one_look() {
+        let w = world_with(Some("i=0; while :; do i=$((i+1)); printf 'L%09d\\n' $i; done")).await;
+        w.bridge.bind_native(&w.owner);
+        let (task, starting, gate) = w.a_start_held_at_its_launch("One").await;
+        gate.add_permits(1);
+        starting.await.unwrap();
+        let at = |operation: &str| json!({"operation": operation, "project": "pilot", "task": task, "run": 1});
+        assert_eq!(w.ask(at("terminal_open")).await.unwrap()["opened"], true);
+        let (mut reads, mut moving) = (0, 0);
+        let mut before = 0;
+        while reads < 150 {
+            let read = w.ask(at("terminal_read")).await.unwrap();
+            let (end, screen) = (read["end"].as_u64().unwrap(), read["screen"].as_str().unwrap().to_string());
+            let Some(last) = screen.lines().rev().find_map(|line| line.strip_prefix('L').filter(|digits| digits.len() == 9).and_then(|digits| digits.parse::<u64>().ok())) else { continue };
+            reads += 1;
+            // Line n ends at byte 12n: the end is in the line after the last whole one, or at its start.
+            assert!((12 * last..12 * (last + 1)).contains(&end), "the screen ends with line {last}, and its end is said to be {end}");
+            moving += usize::from(end != before);
+            before = end;
+        }
+        assert!(moving > 20, "the terminal stood still in {reads} reads: nothing was shown by this");
     }
 
     /// A controller opens the checkout's setup terminal of a project, reads
