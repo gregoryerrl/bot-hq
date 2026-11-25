@@ -178,12 +178,39 @@ async fn settled(term: &crate::core::terminal::SessionTerminal, from: u64) {
     }
 }
 
-/// Type into a terminal that is alive, and show what it shows afterwards.
-/// Asked again whether the controller may, immediately before the bytes go.
-async fn typed(term: &crate::core::terminal::SessionTerminal, bytes: &[u8]) -> Result<String> {
+/// Which terminal a typing is for, as the caller read it: the terminal's own
+/// number (`terminal`, from the open or the read it follows), and, when the
+/// caller wants that too, how much the terminal had printed then (`at`).
+struct Read {
+    terminal: u64,
+    at: Option<u64>,
+}
+
+impl Read {
+    fn of(args: &mut Map<String, Value>) -> Result<Self> {
+        let terminal = whole(args, "terminal")?.context("`terminal` is needed: the terminal's number, as the open or the read you are answering gave it. What is typed goes to that terminal and to no other")?;
+        let at = match args.remove("at") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().context("`at` is the `end` a read gave")?),
+        };
+        Ok(Self { terminal: u64::try_from(terminal).unwrap_or(0), at })
+    }
+}
+
+/// Type into the terminal the caller read, and show what it shows
+/// afterwards. A terminal that has taken another's place under the same key
+/// (the window closed the task's terminal and opened it again) has another
+/// number, and is not typed into: a key meant for one prompt must not answer
+/// another (EYES-2 f1fcaa88). Asked again whether the controller may,
+/// immediately before the bytes go.
+async fn typed(term: &crate::core::terminal::SessionTerminal, read: &Read, bytes: &[u8]) -> Result<String> {
+    anyhow::ensure!(term.id() == read.terminal, "terminal {} is no longer the one that is open (it is {} now): nothing was typed. Read it, then type for the terminal that read names", read.terminal, term.id());
     anyhow::ensure!(!term.is_dead(), "the terminal has ended: nothing was typed");
     crate::native::asked::still().await?;
     let from = term.current_offset();
+    if let Some(at) = read.at {
+        anyhow::ensure!(from == at, "the terminal has printed more since that read (it is at {from}, the read ended at {at}): nothing was typed. Read it again");
+    }
     term.write_input(bytes)?;
     settled(term, from).await;
     Ok(screen(&term.open_view().0, None))
@@ -651,8 +678,8 @@ impl SignalingBridge {
                             },
                             None => screen(&opened.snapshot, None),
                         };
-                        Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "opened": true, "woke_the_session": opened.wakes, "screen": shows,
-                        "means": "The task's session is open in a terminal: Claude Code's own client, attached to it. terminal_read shows it, terminal_type types into it, terminal_close {view} closes it. While it is open none of the task's waiting messages is delivered, and a session that had no process was woken by the opening: close it as soon as you are done. What is typed there reaches the session as typed at its terminal, with no sender named: say who you are in any words you type, and use task_follow_up for instructions."}))
+                        Ok(json!({"project": project, "task": task, "run": opened.run, "view": opened.view, "terminal": opened.terminal, "opened": true, "woke_the_session": opened.wakes, "screen": shows,
+                        "means": "The task's session is open in a terminal: Claude Code's own client, attached to it. terminal_read shows it, terminal_type {terminal, …} types into the terminal of that number and no other, terminal_close {view} closes it. While it is open none of the task's waiting messages is delivered, and a session that had no process was woken by the opening: close it as soon as you are done. What is typed there reaches the session as typed at its terminal, with no sender named: say who you are in any words you type, and use task_follow_up for instructions."}))
                     }
                     Err(report) => Ok(json!({"project": project, "task": task, "opened": false, "report": ReportView::from(report)})),
                 }
@@ -660,7 +687,7 @@ impl SignalingBridge {
             "terminal_read" | "terminal_type" => {
                 let run = needed(&mut args, "run")?;
                 let lines = if operation == "terminal_read" { whole(&mut args, "lines")? } else { None };
-                let typing = if operation == "terminal_type" { Some(keystrokes(&mut args)?) } else { None };
+                let typing = if operation == "terminal_type" { Some((Read::of(&mut args)?, keystrokes(&mut args)?)) } else { None };
                 nothing_left(&args, operation)?;
                 // The run is one of this task's: its terminal is kept under the run.
                 let page = owner.admit()?.page(task).await?.with_context(|| format!("there is no task {task} in `{project}`"))?;
@@ -668,10 +695,14 @@ impl SignalingBridge {
                 let registry = self.terminal_registry().context("the app's terminals are not there yet")?;
                 let term = registry.get_any(&crate::native::view::key(run)).await.with_context(|| format!("the terminal of task {task}'s run {run} is not open: terminal_open opens it"))?;
                 match typing {
-                    None => Ok(json!({"project": project, "task": task, "run": run, "ended": term.is_dead(), "screen": screen(&term.open_view().0, lines)})),
-                    Some((bytes, kept)) => {
-                        let shows = typed(&term, &bytes).await?;
-                        Ok(json!({"project": project, "task": task, "run": run, "typed": kept, "screen": shows}))
+                    None => {
+                        // The screen and where it ends are of one look.
+                        let (snapshot, end) = (term.open_view().0, term.current_offset());
+                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": screen(&snapshot, lines)}))
+                    }
+                    Some((read, (bytes, kept))) => {
+                        let shows = typed(&term, &read, &bytes).await?;
+                        Ok(json!({"project": project, "task": task, "run": run, "terminal": term.id(), "end": term.current_offset(), "typed": kept, "screen": shows}))
                     }
                 }
             }
@@ -729,7 +760,7 @@ impl SignalingBridge {
                 None => String::new(),
             };
             return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "opened": true, "screen": shows,
-                "means": "This is Claude Code itself, started in the project's native checkout: where it asks whether the folder is trusted, setup_type {attempt, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
+                "means": "This is Claude Code itself, started in the project's native checkout: where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
         }
         let attempt = text(&mut args, "attempt")?;
         let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
@@ -742,14 +773,15 @@ impl SignalingBridge {
                 let lines = whole(&mut args, "lines")?;
                 nothing_left(&args, operation)?;
                 anyhow::ensure!(its_own || term.is_dead(), "that setup terminal is not `{project}`'s");
-                Ok(json!({"project": project, "attempt": attempt, "ended": term.is_dead(), "screen": screen(&term.open_view().0, lines)}))
+                let (snapshot, end) = (term.open_view().0, term.current_offset());
+                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": end, "ended": term.is_dead(), "screen": screen(&snapshot, lines)}))
             }
             "setup_type" => {
-                let (bytes, kept) = keystrokes(&mut args)?;
+                let (read, (bytes, kept)) = (Read::of(&mut args)?, keystrokes(&mut args)?);
                 nothing_left(&args, operation)?;
                 anyhow::ensure!(its_own, "that setup terminal is not `{project}`'s, or has ended: nothing was typed");
-                let shows = typed(&term, &bytes).await?;
-                Ok(json!({"project": project, "attempt": attempt, "typed": kept, "screen": shows}))
+                let shows = typed(&term, &read, &bytes).await?;
+                Ok(json!({"project": project, "attempt": attempt, "terminal": term.id(), "end": term.current_offset(), "typed": kept, "screen": shows}))
             }
             _ => {
                 nothing_left(&args, operation)?;
@@ -1341,15 +1373,28 @@ mod chain {
         let view = opened["view"].as_i64().expect("the view's number");
         let read = w.ask(at("terminal_read")).await.unwrap();
         assert!(read["screen"].as_str().unwrap().contains("ready") && read["ended"] == false, "{read}");
+        let terminal = read["terminal"].as_u64().expect("the terminal's number");
+        assert_eq!(opened["terminal"], json!(terminal));
         let mut typing = at("terminal_type");
+        typing["terminal"] = json!(terminal);
+        typing["at"] = read["end"].clone();
         typing["text"] = json!("hello there");
         typing["keys"] = json!(["enter"]);
         let typed = w.ask(typing).await.unwrap();
         assert!(typed["screen"].as_str().unwrap().contains("got:hello there"), "{typed}");
         let (_, _, detail) = w.audited().await;
-        assert_eq!((detail["typed"].clone(), detail["run"].clone()), (json!("\"hello there\" + keys enter"), json!(1)), "what was typed is not in the audit: {detail}");
-        // Another run, a key there is not, and nothing to type: refused, and nothing reaches the client.
-        for (wrong, why) in [(json!({"run": 9, "text": "x"}), "has no run 9"), (json!({"run": 1, "keys": ["f13"]}), "no key"), (json!({"run": 1}), "are needed")] {
+        assert_eq!((detail["typed"].clone(), detail["run"].clone(), detail["terminal"].clone()), (json!("\"hello there\" + keys enter"), json!(1), json!(terminal)), "what was typed is not in the audit: {detail}");
+        // Another run, another terminal than the one that is open, a read the terminal has printed
+        // past, a key there is not, no terminal named and nothing to type: refused, and nothing
+        // reaches the client.
+        for (wrong, why) in [
+            (json!({"run": 9, "terminal": terminal, "text": "x"}), "has no run 9"),
+            (json!({"run": 1, "terminal": terminal + 1, "text": "x", "keys": ["enter"]}), "is no longer the one that is open"),
+            (json!({"run": 1, "terminal": terminal, "at": read["end"], "text": "x", "keys": ["enter"]}), "has printed more since that read"),
+            (json!({"run": 1, "terminal": terminal, "keys": ["f13"]}), "no key"),
+            (json!({"run": 1, "text": "x"}), "`terminal` is needed"),
+            (json!({"run": 1, "terminal": terminal}), "are needed"),
+        ] {
             let mut asked = at("terminal_type");
             for (key, value) in wrong.as_object().unwrap() {
                 asked[key] = value.clone();
@@ -1385,8 +1430,10 @@ mod chain {
         assert!(refused(w.ask(json!({"operation": "setup_open", "project": "pilot"})).await).contains("already open"));
         // Of another project it is not reached.
         w.storage.upsert_project("other", "other", None, None, None).await.unwrap();
-        assert!(refused(w.ask(json!({"operation": "setup_type", "project": "other", "attempt": attempt, "keys": ["enter"]})).await).contains("is not `other`'s"));
-        let typed = w.ask(json!({"operation": "setup_type", "project": "pilot", "attempt": attempt, "text": "1", "keys": ["enter"]})).await.unwrap();
+        assert!(refused(w.ask(json!({"operation": "setup_type", "project": "other", "attempt": attempt, "terminal": opened["terminal"], "keys": ["enter"]})).await).contains("is not `other`'s"));
+        let terminal = opened["terminal"].clone();
+        assert!(refused(w.ask(json!({"operation": "setup_type", "project": "pilot", "attempt": attempt, "terminal": 999_999, "keys": ["enter"]})).await).contains("is no longer the one that is open"));
+        let typed = w.ask(json!({"operation": "setup_type", "project": "pilot", "attempt": attempt, "terminal": terminal, "text": "1", "keys": ["enter"]})).await.unwrap();
         assert!(typed["screen"].as_str().unwrap().contains("answered:[1]"), "{typed}");
         let read = w.ask(json!({"operation": "setup_read", "project": "pilot", "attempt": attempt, "lines": 5})).await.unwrap();
         assert!(read["screen"].as_str().unwrap().contains("answered:[1]") && read["ended"] == false, "{read}");
