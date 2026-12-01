@@ -86,8 +86,7 @@ pub const GH_WRITE_VERBS: &[(&str, &[&str])] = &[
 /// hook also sees as `Edit`/`Write` per the Codex hooks doc).
 pub const DENIED_TOOL_NAMES: &[&str] = &["Edit", "Write", "NotebookEdit", "Agent", "Workflow", "Task", "apply_patch"];
 
-/// Native delegation is unavailable to every participant. The role capability
-/// grants only host-managed helpers, with separate authority and cleanup.
+/// Native delegation is unavailable to every participant.
 pub const NATIVE_DELEGATION_TOOL_NAMES: &[&str] = &["Agent", "Workflow", "Task"];
 
 /// Space-joined `Bash(<tool> <verb>:*)` deny patterns for a deny-by-write-verb

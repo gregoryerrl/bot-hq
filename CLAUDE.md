@@ -96,12 +96,8 @@ done; work is now incremental.
 
 - **Take work in small testable chunks.** Compile + test after each
   change.
-- **For independent investigation tasks,** use `delegate_tasks` when the
-  role has **Sub-agent development**. Give each managed helper a goal,
-  files and expected evidence; collect and verify its findings before ending
-  the turn. The parent owns edits, tests and integration. Native
-  `Agent`/`Workflow`/`Task` delegation is disabled for every classic
-  participant.
+- **Native `Agent`/`Workflow`/`Task` delegation is disabled** for every
+  classic participant.
 - **Don't litigate decisions already shipped** in `ARCHITECTURE.md`
   (e.g., HTTP MCP not stdio+UDS, hand-rolled JSON-RPC, role prose as
   user-editable roles rows seeded from `agents/prompts.rs` (rc3 D8/D10),
@@ -110,7 +106,7 @@ done; work is now incremental.
   bot-hq `ask_user_choice` MCP tool (don't write prose questions —
   they don't surface cleanly in the UI).
 - **A native task is not a classic participant.** It has no role and none
-  of bot-hq's MCP tools (`delegate_tasks`, `ask_user_choice`,
+  of bot-hq's MCP tools (`ask_user_choice`,
   `check_commit_message`, …): it works with its own Claude Code tools under
   the user's settings, its independent review included, and its questions
   and blockers reach whoever drives it (the user, or a classic session's

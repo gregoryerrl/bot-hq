@@ -252,8 +252,8 @@ pub fn debug_codex_command(cfg: &SpawnConfig, codex: &CodexSpawn) -> Vec<String>
 /// and `gpt-6.1-sol` (measured, s-de77e2f0; an unadvertised value fails
 /// every `turn/start`) — and `ultra` (automatic task delegation) is never
 /// sent. `xhigh` joined on 2026-10-27 (eyes-2, 6608e42e): it is what an
-/// ultracode parent records, and a managed helper inheriting it was sent no
-/// effort at all while its result still reported `xhigh`.
+/// ultracode parent records, and a managed helper of earlier builds that
+/// inherited it was sent no effort at all while its result reported `xhigh`.
 pub fn codex_effort(effort: Option<&str>) -> Option<&'static str> {
     match effort?.trim().to_ascii_lowercase().as_str() {
         "low" => Some("low"),

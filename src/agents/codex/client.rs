@@ -51,8 +51,9 @@ pub enum ServerAnswer {
     Error { code: i64, message: String },
 }
 
-/// A connector-owned handler, never supplied by the model. Managed helpers
-/// use it for their bounded repository reads; ordinary participants use None.
+/// A connector-owned handler, never supplied by the model: the session
+/// meeting's researcher answers its tools with one
+/// (`start_with_concurrent_handler`); ordinary participants use none.
 pub type ServerRequestHandler = Arc<dyn Fn(&str, &Value) -> Option<ServerAnswer> + Send + Sync>;
 
 /// Everything the server sends that the driver reads, in order.
@@ -509,7 +510,7 @@ mod tests {
     /// The three older constructors answer as they always have when no
     /// handler takes a request: approvals declined, no permission granted, a
     /// question to the user answered with the redirect. (Their callers, the
-    /// participants' connector, the helpers and the meeting, rely on it.)
+    /// participants' connector and the meeting, rely on it.)
     #[tokio::test]
     async fn the_older_constructors_still_fall_back_as_they_did() {
         fn wired(which: usize) -> (CodexClient, mpsc::UnboundedReceiver<Incoming>, FakeServer) {

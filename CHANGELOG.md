@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **Removed: the planner's own Driver.** The project Driver (one Codex conversation per project, in text and voice, beside a project's tasks) is gone, with its panel and voice in the window, its Codex request cards, its tools, instructions and daily notes, the hand-over of a task's turn end to it, and its five operations for a controller (`driver_status`, `driver_history`, `driver_say`, `driver_interrupt`, `driver_end`). The planner works from its window as before, and a classic session's controller works it through `app_control`'s action `native` with the task tools the Driver had (`tasks_list`, `task_read`, `task_report`, `task_write`, `task_mark`, `task_archive`, `task_restore`, `task_start`, `task_start_withdraw`, `task_follow_up`, `tasks_pause`, `tasks_resume`), whose answers are as before (two pause notes no longer mention the Driver's voice link or connection). A task's turn end is still counted, held back while the session's own work is in flight, and journaled as `native_turn_end` for a watching controller; the hook's question is now answered at once. The planner's database keeps its schema (7) and its `driver_turns` and `driver_requests` tables, unread, so the build that runs today still opens it; nothing in a project's `driver/` library folder is touched. The menu bar's line no longer counts Driver conversations or requests. Where an entry below names the project's Driver, that part went with it.
 
+**Removed: managed helper sub-agents.** The `delegate_tasks` and `helper_result` tools and the Roles tab's **Sub-agent development** capability are gone, with the helpers' own Claude and Codex startup. A role that held the capability keeps its other grants (the stored grant is no longer read, and is dropped when the role is next saved); batches already recorded stay in the database, unread, and a session's `helpers` document stays as it is. Native Agent/Workflow/Task delegation stays disabled for every newly started participant.
+
 **A classic controller (the Driver role) can run the project planner of every project.** A participant whose role holds full application control (`control_bot_hq`) had no way into the planner: native tasks could be started and steered only from the window or by the project's own Driver. `app_control` has a new action, `native`, with what the window offers for any project: list the projects and a project's tasks, read a task and its run's report, make and revise a task, mark, archive and restore it, start it (with a model and an effort) or withdraw a start that waits, send its session a message, deliver now, stop, hold, release and remove, send a message again or drop it, pause and resume a project or all of them, set a project's limit and git rule, register an existing git checkout as a project and put it on the planner. Nothing of the role was changed; a session that is open gets the action when the app is restarted. The planner writes down what a controller does as a Driver's, never as yours, and does not tell it from the project's own Driver: which controller it was is in the application-control audit, beside the ids of what each change made. Not offered: a task's terminal, Claude Code's own trust prompt for a new checkout (yours to answer in the planner), the project Drivers' conversations. Nothing wakes a controller when a task's turn ends in the first build of this; see the next entry.
 
 **A controller can use a task's terminal, and answer Claude Code's trust prompt for a new checkout.** Through `app_control`'s action `native`: `terminal_open`, `terminal_read`, `terminal_type` and `terminal_close` for a task's session (the same terminal the planner shows), and `setup_open`, `setup_read`, `setup_type` and `setup_close` for the terminal in which Claude Code asks whether a project's new checkout is trusted, so that a controller can bring a newly enabled project to its first task without you. What a controller types into a session's terminal reaches the session as if typed there: its record does not name the controller (the application-control audit does), which is why instructions belong in a message and the terminal is for a prompt's keys.
@@ -321,7 +323,8 @@ A second connector is on its way in: OpenAI's Codex CLI beside claude-code,
 chosen per saved model, so one session can run a Claude model and a GPT
 model side by side. Migration 0102 applies on first launch.
 
-Managed sub-agent development is in verification. Roles now offers an opt-in
+Managed sub-agent development is in verification. (The helpers were removed
+before release, above; native delegation stays disabled.) Roles now offers an opt-in
 **Sub-agent development** capability: up to two read-only helpers, selected by
 saved model/account, usable by either parent runtime. Claude-connector models
 include configured gateways; Codex helpers are supported on Unix. Starts return
@@ -584,10 +587,11 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   On this installation, live effort changes under `afcf738` always failed
   because shared settings forced max; earlier spawn records held requests,
   not observations. Migration 0116 preserves those values but marks old Claude
-  records unconfirmed. An unconfirmed parent requires explicit helper effort.
+  records unconfirmed. An unconfirmed parent requires explicit helper effort
+  (the helpers were removed before release, above).
   Before the first turn, current effort remains visible and live changes say
   when support can become available. Pin errors name the conflicting source.
-- First-party Claude agents and helpers default to a 64,000-token output
+- First-party Claude agents (and helpers, removed before release) default to a 64,000-token output
   ceiling so high effort has more room for thinking and text. Explicit model
   limits win, and gateway limits stay inherited or explicitly configured.
   Interactive settings stay unchanged. The managed empty effort override and
@@ -597,7 +601,8 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   typed cursors, filters and wake flag. Native clients can request a waking
   watch, acknowledge it and page events with the expected argument types,
   rather than sending undeclared fields as strings and failing to deserialize.
-- A managed helper now reasons at its parent's recorded effort unless the task
+- (Removed before release with the helpers, above.) A managed helper now
+  reasons at its parent's recorded effort unless the task
   names one (`effort`: low, medium, high, xhigh or max); until now every helper
   ran at the Claude CLI's built-in default while its parent ran at `max`, the
   one way delegation could quietly lower the quality behind the parent's
@@ -707,7 +712,8 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   and Windows descendant cleanup are not covered by this change.
 
 - Codex models that require code mode can discover and call application tools,
-  including managed helpers. Startup no longer excludes MCP tools from that
+  including managed helpers (removed before release, above). Startup no
+  longer excludes MCP tools from that
   route, and runtime instructions explain how to find and call them.
 
 - A failed close no longer leaves a stale close-out claim that interferes with

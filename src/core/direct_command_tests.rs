@@ -1,4 +1,4 @@
-use super::helper_native_tests::{gate_fixture, gate_pids, observe_gate_cancellation};
+use super::gate_native_tests::{gate_fixture, gate_pids, observe_gate_cancellation};
 use super::*;
 use serde_json::{json, Value};
 

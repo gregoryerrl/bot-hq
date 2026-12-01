@@ -8,8 +8,9 @@ use crate::storage::{Model, Participant, Storage};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
-#[path = "helper_native_tests.rs"]
-mod helper_native_tests;
+#[cfg(unix)]
+#[path = "gate_native_tests.rs"]
+mod gate_native_tests;
 #[cfg(unix)]
 #[path = "direct_command_tests.rs"]
 mod direct_command_tests;
@@ -274,54 +275,15 @@ async fn driver_rpc(state: &Arc<AppState>, args: serde_json::Value) -> anyhow::R
     Ok(serde_json::from_str(text)?)
 }
 
-async fn helper_rpc(state: &Arc<AppState>, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let body=reqwest::Client::new().post(format!("http://{}/sessions/s1/hands/mcp",state.signaling_addr))
-        .header("x-bot-hq-mcp-token","token-hands").header("content-type","application/json")
-        .body(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_tasks","arguments":args}}).to_string())
-        .send().await?.text().await?;
-    let reply: serde_json::Value=serde_json::from_str(&body)?;
-    anyhow::ensure!(reply.get("error").is_none(),"{reply}");
-    let text=reply["result"]["content"][0]["text"].as_str().context("missing helper reply")?;
-    anyhow::ensure!(reply["result"]["isError"]!=true,"{text}");
-    Ok(serde_json::from_str(text)?)
-}
-
-async fn helper_fixture() -> (Fixture,mpsc::UnboundedReceiver<(String,Seat)>) {
-    helper_fixture_with_database(false).await
-}
-async fn helper_fixture_with_database(disk: bool) -> (Fixture,mpsc::UnboundedReceiver<(String,Seat)>) {
-    let mut f=Fixture::with_database(false,disk).await;
-    sqlx::query("UPDATE roles SET capabilities=json_insert(capabilities,'$[#]','delegate_tasks') WHERE id=?").bind(f.rows[0].role_id).execute(f.state.storage.pool()).await.unwrap();
-    sqlx::query("UPDATE session_participants SET capabilities=json_insert(capabilities,'$[#]','delegate_tasks') WHERE id=?").bind(f.rows[0].id).execute(f.state.storage.pool()).await.unwrap();
-    let (tx,rx)=mpsc::unbounded_channel();
-    f.state.helpers.set_spawner(Arc::new(move |cfg,brief| {
-        let tx=tx.clone(); Box::pin(async move {
-            let (handle,seat)=fake_agent(&cfg.session_id,&cfg.agent_name);
-            tx.send((brief,seat)).unwrap(); Ok(handle)
-        })
-    }));
-    f.state.storage.post_to_channel("s1","user",None,"text","Investigate using helpers.",None).await.unwrap();
+/// A fixture whose first participant holds a live turn: the user's message
+/// was handed to it, so a direct command it asks for runs inside that turn.
+#[cfg(unix)]
+async fn turn_fixture() -> Fixture {
+    let mut f=Fixture::with_database(false,false).await;
+    f.state.storage.post_to_channel("s1","user",None,"text","Run the fixture command.",None).await.unwrap();
     f.ring.send(SequencerCommand::UserMessage {mentions:vec![],restarts_rotation:true,answers_for:vec![]}).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3),f.seats[0].input.recv()).await.unwrap().unwrap();
-    (f,rx)
-}
-
-fn helper_start(id: &str) -> serde_json::Value {
-    serde_json::json!({"action":"start","request_id":id,"tasks":[{"goal":"Inspect fixture","files":["source.rs"],"expected_evidence":"path:line","model_id":"old"}],"timeout_secs":30})
-}
-
-#[tokio::test]
-async fn helpers_require_an_explicit_effort_when_the_parent_is_unconfirmed() {
-    let (f, mut spawned) = helper_fixture().await;
-    f.state.storage.set_observed_spawn_knobs(f.rows[0].id, None).await.unwrap();
-    let request = helper_start("unconfirmed-parent");
-    assert!(helper_rpc(&f.state, request.clone()).await.unwrap_err().to_string().contains("Parent effort is unconfirmed"));
-    assert!(spawned.try_recv().is_err());
-    assert!(f.state.storage.helper_batch("s1", f.rows[0].id, "unconfirmed-parent").await.unwrap().is_none());
-    let mut explicit = request; explicit["tasks"][0]["effort"] = "high".into();
-    helper_rpc(&f.state, explicit).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), spawned.recv()).await.unwrap().unwrap();
-    f.end().await;
+    f
 }
 
 #[tokio::test]
@@ -348,329 +310,6 @@ async fn candidate_effort_metadata_comes_from_observation_and_unknown_is_not_con
         assert!(row.effort.is_none(), "do not change the user's inherited choice");
         spawned.recv().await.unwrap();
         f.end().await;
-    }
-}
-
-#[tokio::test]
-async fn helpers_start_once_collect_transcripts_and_do_not_join_the_roster() {
-    let (f,mut spawned)=helper_fixture().await;
-    let request=helper_start("one");
-    let first=helper_rpc(&f.state,request.clone()).await.unwrap();
-    let (brief,seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-    assert!(brief.contains("Inspect fixture"));
-    let retry=helper_rpc(&f.state,request.clone()).await.unwrap(); assert_eq!(first["batch_id"],retry["batch_id"]);
-    assert!(spawned.try_recv().is_err());
-    assert!(helper_rpc(&f.state,helper_start("second")).await.unwrap_err().to_string().contains("active helper"));
-    let mut conflict=request.clone();conflict["tasks"][0]["goal"]="Changed".into();
-    assert!(helper_rpc(&f.state,conflict).await.unwrap_err().to_string().contains("different batch"));
-    seat.events.send(AgentEvent::Text("source.rs:1 evidence".into())).await.unwrap();
-    seat.events.send(AgentEvent::TurnComplete {stop_reason:None,subtype:Some("success".into()),is_error:false,api_error_status:None,context:crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoUsage)}).await.unwrap();
-    let result=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"one","wait_secs":5})).await.unwrap();
-    assert_eq!(result["status"],"completed"); assert_eq!(result["result"]["helpers"][0]["cleanup_confirmed"],true);
-    assert!(result["result"]["helpers"][0].get("transcript").is_none());
-    let doc=f.state.storage.session_document_by_slug("s1","helpers").await.unwrap().unwrap();
-    assert!(doc.body.contains("source.rs:1 evidence") && doc.body.contains("Inspect fixture"));
-    assert_eq!(f.state.storage.participants_for_session("s1").await.unwrap().len(),2);
-    assert_eq!(helper_rpc(&f.state,request).await.unwrap()["batch_id"],first["batch_id"]);
-    assert!(spawned.try_recv().is_err());
-    f.end().await;
-}
-
-/// EYES advisories ac2c2f31 / 1bea6602 (2026-10-27): a helper reasons at its
-/// PARENT's recorded effort unless the task picks one, so delegation never
-/// quietly lowers the effort behind the parent's output; and its brief demands
-/// the exact search behind every claim of absence, because citations catch
-/// wrong claims, not misses.
-#[tokio::test]
-async fn helpers_inherit_the_parents_effort_and_are_told_to_show_their_searches() {
-    let mut f=Fixture::with_database(false,false).await;
-    sqlx::query("UPDATE roles SET capabilities=json_insert(capabilities,'$[#]','delegate_tasks') WHERE id=?").bind(f.rows[0].role_id).execute(f.state.storage.pool()).await.unwrap();
-    sqlx::query("UPDATE session_participants SET capabilities=json_insert(capabilities,'$[#]','delegate_tasks'), effort_at_spawn='max' WHERE id=?").bind(f.rows[0].id).execute(f.state.storage.pool()).await.unwrap();
-    let (tx,mut spawned)=mpsc::unbounded_channel();
-    f.state.helpers.set_spawner(Arc::new(move |cfg,brief| {
-        let tx=tx.clone(); Box::pin(async move {
-            let (handle,seat)=fake_agent(&cfg.session_id,&cfg.agent_name);
-            let instructions=std::fs::read_to_string(&cfg.system_prompt_path).unwrap();
-            tx.send((cfg.overrides.effort.clone(),instructions,brief,seat)).unwrap(); Ok(handle)
-        })
-    }));
-    f.state.storage.post_to_channel("s1","user",None,"text","Investigate using helpers.",None).await.unwrap();
-    f.ring.send(SequencerCommand::UserMessage {mentions:vec![],restarts_rotation:true,answers_for:vec![]}).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3),f.seats[0].input.recv()).await.unwrap().unwrap();
-    // An effort outside the CLI's set is the caller's error, before any spawn.
-    let bad=serde_json::json!({"action":"start","request_id":"bad","tasks":[{"goal":"g","files":[],"expected_evidence":"e","model_id":"old","effort":"ultra"}],"timeout_secs":30});
-    assert!(helper_rpc(&f.state,bad).await.unwrap_err().to_string().contains("effort must be one of"));
-    // Two helpers in one batch: the first inherits `max`, the second picked `low`.
-    let request=serde_json::json!({"action":"start","request_id":"effort","tasks":[
-        {"goal":"inherit","files":["source.rs"],"expected_evidence":"path:line","model_id":"old"},
-        {"goal":"picked","files":["source.rs"],"expected_evidence":"path:line","model_id":"old","effort":"low"}],"timeout_secs":30});
-    helper_rpc(&f.state,request).await.unwrap();
-    let mut seen=std::collections::BTreeMap::new(); let mut seats=vec![];
-    for _ in 0..2 {
-        let (effort,instructions,brief,seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-        assert!(instructions.contains("state the exact search behind it") && instructions.contains("a claim without its search is an opinion"), "{instructions}");
-        let goal=serde_json::from_str::<serde_json::Value>(&brief).unwrap()["goal"].as_str().unwrap().to_string();
-        seen.insert(goal,effort); seats.push(seat);
-    }
-    assert_eq!(seen.get("inherit").cloned().flatten().as_deref(),Some("max"),"the parent's recorded effort is the default: {seen:?}");
-    assert_eq!(seen.get("picked").cloned().flatten().as_deref(),Some("low"),"a task's own pick wins: {seen:?}");
-    for seat in &seats {
-        seat.events.send(AgentEvent::Text("source.rs:1 evidence".into())).await.unwrap();
-        seat.events.send(AgentEvent::TurnComplete {stop_reason:None,subtype:Some("success".into()),is_error:false,api_error_status:None,context:crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoUsage)}).await.unwrap();
-    }
-    let result=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"effort","wait_secs":5})).await.unwrap();
-    assert_eq!(result["status"],"completed");
-    let efforts: Vec<_>=result["result"]["helpers"].as_array().unwrap().iter().map(|h|h["effort"].as_str().map(str::to_string)).collect();
-    assert!(efforts.contains(&Some("max".into())) && efforts.contains(&Some("low".into())), "the helpers document records each helper's effort: {efforts:?}");
-    f.end().await;
-}
-
-/// eyes-2 blocker 813b097d: a batch recorded before `HelperTask.effort`
-/// existed hashed `[[{goal,files,expected_evidence,model_id}],timeout]`; a
-/// retry of the identical request must still find it (and spawn nothing),
-/// while a request that now names an effort is different work.
-#[tokio::test]
-async fn a_retry_of_a_batch_recorded_before_the_effort_field_still_finds_it() {
-    use sha2::{Digest, Sha256};
-    let (f,mut spawned)=helper_fixture().await;
-    let legacy=r#"[[{"goal":"Inspect fixture","files":["source.rs"],"expected_evidence":"path:line","model_id":"old"}],30]"#;
-    let fingerprint=format!("{:x}",Sha256::digest(legacy.as_bytes()));
-    sqlx::query("INSERT INTO session_helper_batches(id,session_id,participant_id,request_id,fingerprint,owner_incarnation,owner_epoch,request_json,status,result_json,created_at,finished_at) VALUES('legacy-batch','s1',?,'legacy',?,'old-incarnation',1,?,'completed',?,'2026-10-26T15:00:00.000Z','2026-10-26T15:04:00.000Z')")
-        .bind(f.rows[0].id).bind(&fingerprint).bind(legacy).bind(r#"{"parent":"hands","helpers":[{"status":"completed","output":"legacy finding"}]}"#)
-        .execute(f.state.storage.pool()).await.unwrap();
-    let replay=helper_rpc(&f.state,helper_start("legacy")).await.unwrap();
-    assert_eq!((replay["batch_id"].as_str(),replay["status"].as_str()),(Some("legacy-batch"),Some("completed")),"{replay}");
-    assert_eq!(replay["result"]["helpers"][0]["output"],"legacy finding");
-    assert!(spawned.try_recv().is_err(),"a retry never spawns");
-    let mut with_effort=helper_start("legacy"); with_effort["tasks"][0]["effort"]="low".into();
-    assert!(helper_rpc(&f.state,with_effort).await.unwrap_err().to_string().contains("different batch"));
-    f.end().await;
-}
-
-#[tokio::test]
-async fn helpers_preserve_final_findings_after_long_commentary_and_file_results() {
-    let (f,mut spawned)=helper_fixture().await;
-    helper_rpc(&f.state,helper_start("long-answer")).await.unwrap();
-    let (_,seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-    seat.events.send(AgentEvent::Text("EARLY_COMMENTARY ".repeat(2000))).await.unwrap();
-    seat.events.send(AgentEvent::ToolUse {id:"read".into(),name:"Read".into(),input:serde_json::json!({"file_path":"src/source.rs"})}).await.unwrap();
-    seat.events.send(AgentEvent::ToolResult {tool_use_id:"read".into(),content:"BULKY_FILE_CONTENT ".repeat(20_000),is_error:false}).await.unwrap();
-    seat.events.send(AgentEvent::Text("Checking the call site. ".repeat(700))).await.unwrap();
-    seat.events.send(AgentEvent::ToolUse {id:"grep".into(),name:"Grep".into(),input:serde_json::json!({"pattern":"call_site"})}).await.unwrap();
-    seat.events.send(AgentEvent::ToolResult {tool_use_id:"grep".into(),content:"source.rs:42".into(),is_error:false}).await.unwrap();
-    let finding="src/source.rs:42 — final finding with the actionable correction.";
-    seat.events.send(AgentEvent::Text(finding.into())).await.unwrap();
-    seat.events.send(AgentEvent::TurnComplete {stop_reason:None,subtype:Some("success".into()),is_error:false,api_error_status:None,context:crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoUsage)}).await.unwrap();
-    let result=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"long-answer","wait_secs":5})).await.unwrap();
-    assert_eq!(result["result"]["helpers"][0]["output"],finding);
-    let doc=f.state.storage.session_document_by_slug("s1","helpers").await.unwrap().unwrap();
-    assert!(doc.body.contains(finding));
-    assert!(!doc.body.contains(&"BULKY_FILE_CONTENT ".repeat(100)));
-    f.end().await;
-}
-
-#[tokio::test]
-async fn helper_result_is_paged_and_readable_by_a_reviewer_without_launch_permission() {
-    let (f,mut spawned)=helper_fixture().await;
-    let started=helper_rpc(&f.state,helper_start("readable")).await.unwrap();
-    let (_,seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-    let answer=format!("FINAL_START {} FINAL_END","evidence ".repeat(3000));
-    seat.events.send(AgentEvent::Text(answer.clone())).await.unwrap();
-    seat.events.send(AgentEvent::TurnComplete {stop_reason:None,subtype:Some("success".into()),is_error:false,api_error_status:None,context:crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoUsage)}).await.unwrap();
-    let status=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"readable","wait_secs":5})).await.unwrap();
-    assert_eq!(status["result"]["helpers"][0]["output_preview_truncated"],true);
-    let batch=started["batch_id"].as_str().unwrap();let mut offset=0;let mut hash=None;let mut text=String::new();
-    loop {
-        let raw=reqwest::Client::new().post(format!("http://{}/sessions/s1/eyes/mcp",f.state.signaling_addr))
-            .header("x-bot-hq-mcp-token","token-eyes").header("content-type","application/json")
-            .body(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"helper_result","arguments":{"batch_id":batch,"offset_bytes":offset}}}).to_string())
-            .send().await.unwrap().text().await.unwrap();
-        let reply: serde_json::Value=serde_json::from_str(&raw).unwrap();assert!(reply.get("error").is_none(),"{reply}");
-        assert_ne!(reply["result"]["isError"],true,"{reply}");
-        let page: serde_json::Value=serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        if let Some(hash)=&hash {assert_eq!(&page["sha256"],hash);} else {hash=Some(page["sha256"].clone());}
-        assert!(page["content"].as_str().unwrap().len()<=16*1024);text.push_str(page["content"].as_str().unwrap());
-        let Some(next)=page["next_offset_bytes"].as_u64() else {break};assert!(next>offset);offset=next;
-    }
-    let saved: serde_json::Value=serde_json::from_str(&text).unwrap();assert_eq!(saved["helpers"][0]["output"],answer);
-    assert!(f.state.storage.helper_result("another-session",Some(batch),None,0).await.is_err());
-    let index=f.state.storage.helper_result("s1",None,None,0).await.unwrap();assert_eq!(index["batches"][0]["batch_id"],batch);
-    assert!(f.state.storage.helper_actor("s1","eyes").await.is_err(),"reviewer still cannot launch helpers");
-    f.end().await;
-}
-
-#[tokio::test]
-async fn helpers_stop_on_parent_interrupt_retirement_and_turn_end() {
-    for mode in ["interrupt","retire","complete"] {
-        let (f,mut spawned)=helper_fixture().await;
-        helper_rpc(&f.state,helper_start("cancelled")).await.unwrap();
-        let (_,mut seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-        let owner={let sessions=f.state.sessions.lock().await;let agent=&sessions["s1"].participants[0];
-            let epoch=agent.turn_epoch.as_ref().unwrap().load(Ordering::Acquire);
-            if mode=="interrupt" {agent.handle.interrupt_at("test-pause",epoch);}
-            if mode=="complete" {agent.handle.incarnation().end_helper_epoch(epoch);}
-            agent.handle.incarnation()};
-        if mode=="retire" {owner.retire().await;}
-        let result=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"cancelled","wait_secs":5})).await.unwrap();
-        assert_eq!(result["status"],"cancelled","{mode}: {result}");
-        if !*seat.stopped.borrow() {tokio::time::timeout(Duration::from_secs(2),seat.stopped.changed()).await.unwrap().unwrap();}
-        assert!(*seat.stopped.borrow());
-        f.end().await;
-    }
-}
-
-#[tokio::test]
-async fn codex_helper_eligibility_and_configuration_follow_the_selected_row() {
-    let (f,_) = helper_fixture().await;
-    sqlx::query("UPDATE models SET runtime='codex',provider='openai' WHERE id='old'").execute(f.state.storage.pool()).await.unwrap();
-    let models=helper_rpc(&f.state,serde_json::json!({"action":"models"})).await.unwrap();
-    let eligible=models["models"].as_array().unwrap().iter().any(|m|m["id"]=="old");
-    assert_eq!(eligible,cfg!(unix));
-    let (tx,mut seen)=mpsc::unbounded_channel();
-    f.state.helpers.set_spawner(Arc::new(move |cfg, _| {
-        let tx=tx.clone();Box::pin(async move {
-            let (handle,seat)=fake_agent(&cfg.session_id,&cfg.agent_name);
-            tx.send((cfg,seat)).unwrap();Ok(handle)
-        })
-    }));
-    let mut start=helper_start("codex-config");start["tasks"][0].as_object_mut().unwrap().remove("model_id");
-    if cfg!(unix) {
-        helper_rpc(&f.state,start).await.unwrap();
-        let (cfg,seat)=tokio::time::timeout(Duration::from_secs(3),seen.recv()).await.unwrap().unwrap();
-        assert_eq!(cfg.config.runtime,"codex");assert_eq!(cfg.config.model_name,"old");
-        assert_eq!(cfg.account_dir.as_deref(),Some(f._temp.path().join("old").to_str().unwrap()));
-        let codex=cfg.codex.expect("selected Codex connector must be configured before spawn");
-        assert!(codex.mcp_token.is_empty() && codex.mcp_url.is_empty() && codex.hook_trust.is_empty());
-        assert!(cfg.mcp_config_path.is_none() && cfg.resume_session_id.is_none());
-        drop(seat);
-        helper_rpc(&f.state,serde_json::json!({"action":"cancel","request_id":"codex-config"})).await.unwrap();
-        assert_eq!(helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"codex-config","wait_secs":5})).await.unwrap()["status"],"cancelled");
-    } else {
-        assert!(helper_rpc(&f.state,start).await.is_err());
-        assert!(seen.try_recv().is_err());
-    }
-    f.end().await;
-}
-
-#[tokio::test]
-#[cfg(unix)]
-#[ignore = "spends one native Codex helper turn through real HTTP/manager; select CODEX_HOME/MODEL probe vars"]
-async fn native_codex_child_runs_through_the_real_helper_manager() {
-    let (f,_) = helper_fixture().await;
-    f.state.helpers.clear_spawner();
-    let model=std::env::var("BOT_HQ_HELPER_CODEX_MODEL").unwrap();
-    let home=std::env::var("BOT_HQ_HELPER_CODEX_HOME").unwrap();
-    sqlx::query("UPDATE models SET runtime='codex',provider='openai',model_name=?,claude_config_dir=?,context_window=NULL WHERE id='old'")
-        .bind(&model).bind(&home).execute(f.state.storage.pool()).await.unwrap();
-    std::fs::write(f._temp.path().join("source.rs"),"// CODEX_MANAGER_PELICAN\n").unwrap();
-    let mut request=helper_start("native-codex-manager");
-    request["tasks"][0]["goal"]="Read source.rs and quote line 1 with its path.".into();
-    request["timeout_secs"]=120.into();
-    let outcome=tokio::time::timeout(Duration::from_secs(140),async {
-        let first=helper_rpc(&f.state,request.clone()).await?;
-        let retry=helper_rpc(&f.state,request).await?;
-        anyhow::ensure!(first["batch_id"]==retry["batch_id"],"retry changed the native batch");
-        loop {
-            let status=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"native-codex-manager","wait_secs":45})).await?;
-            if !matches!(status["status"].as_str(),Some("starting"|"running"|"cancelling")) {break;}
-        }
-        let row=f.state.storage.helper_batch("s1",f.rows[0].id,"native-codex-manager").await?.context("native batch missing")?;
-        let result: serde_json::Value=serde_json::from_str(row.result_json.as_deref().context("native result missing")?)?;
-        if let Ok(path)=std::env::var("BOT_HQ_HELPER_PROBE_LOG") {std::fs::write(path,serde_json::to_vec_pretty(&result)?)?;}
-        anyhow::ensure!(row.status=="completed","native helper failed: {result}");
-        anyhow::ensure!(result["helpers"][0]["runtime"]=="codex","wrong helper connector");
-        anyhow::ensure!(result["helpers"][0]["cleanup_confirmed"]==true,"native cleanup unconfirmed");
-        anyhow::ensure!(result["helpers"][0]["output"].as_str().is_some_and(|s|s.contains("CODEX_MANAGER_PELICAN")),"native finding missing: {result}");
-        anyhow::ensure!(result["helpers"][0]["transcript"].as_str().is_some_and(|s|s.contains("repo_read")),"real repository tool was not used");
-        let count: i64=sqlx::query_scalar("SELECT COUNT(*) FROM session_helper_batches WHERE session_id='s1'").fetch_one(f.state.storage.pool()).await?;
-        anyhow::ensure!(count==1,"native retry created another batch");
-        let doc=f.state.storage.session_document_by_slug("s1","helpers").await?.context("helper document missing")?;
-        anyhow::ensure!(doc.body.contains("CODEX_MANAGER_PELICAN"),"native finding not retained for review");
-        Ok::<_,anyhow::Error>(())
-    }).await;
-    f.end().await;
-    outcome.expect("native manager probe timed out").expect("native manager probe failed");
-    eprintln!("native Codex child: actual HTTP claim/manager/connector/result/document; one batch, real repo_read, cleanup confirmed");
-}
-
-#[tokio::test]
-async fn helpers_enforce_grants_model_selection_and_wait_bounds() {
-    let (f,mut spawned)=helper_fixture().await;
-    assert!(!helper_rpc(&f.state,serde_json::json!({"action":"models"})).await.unwrap()["models"].as_array().unwrap().is_empty());
-    let mut bad=helper_start("bad");bad["tasks"][0]["model_id"]="missing".into();assert!(helper_rpc(&f.state,bad).await.is_err());
-    assert!(helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"missing","wait_secs":46})).await.unwrap_err().to_string().contains("45"));
-    sqlx::query("UPDATE roles SET capabilities='[]' WHERE id=?").bind(f.rows[0].role_id).execute(f.state.storage.pool()).await.unwrap();
-    assert!(helper_rpc(&f.state,helper_start("revoked")).await.unwrap_err().to_string().contains("revoked"));
-    assert!(spawned.try_recv().is_err());
-    f.end().await;
-}
-
-#[tokio::test]
-async fn helpers_queued_start_loses_to_pause_or_revocation() {
-    for revoke in [false,true] {
-        let (f,mut spawned)=helper_fixture_with_database(true).await;
-        let reached=Arc::new(tokio::sync::Notify::new());f.state.helpers.observe_claim(reached.clone());
-        let mut held=f.state.storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let state=f.state.clone();let start=tokio::spawn(async move{helper_rpc(&state,helper_start("queued")).await});
-        tokio::time::timeout(Duration::from_secs(3),reached.notified()).await.unwrap();
-        if revoke {sqlx::query("UPDATE roles SET capabilities='[]' WHERE id=?").bind(f.rows[0].role_id).execute(&mut *held).await.unwrap();}
-        else {let activity=f.state.sessions.lock().await["s1"].activity.clone();activity.set_paused(true);activity.set_paused(false);}
-        held.commit().await.unwrap();
-        assert!(start.await.unwrap().is_err());assert!(spawned.try_recv().is_err());
-        assert!(f.state.storage.helper_batch("s1",f.rows[0].id,"queued").await.unwrap().is_none());
-        f.end().await;
-    }
-}
-
-#[tokio::test]
-async fn helper_start_survives_lost_http_reply_and_retry_then_stops_with_parent() {
-    let (f, mut spawned) = helper_fixture_with_database(true).await;
-    let reached = Arc::new(tokio::sync::Notify::new());
-    f.state.helpers.observe_claim(reached.clone());
-    let held = f.state.storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let request = helper_start("lost-reply");
-    let url = format!("http://{}/sessions/s1/hands/mcp", f.state.signaling_addr);
-    let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"delegate_tasks","arguments":request}});
-    let client = tokio::spawn(async move {
-        reqwest::Client::new().post(url)
-            .header("x-bot-hq-mcp-token", "token-hands")
-            .header("content-type", "application/json").body(body.to_string())
-            .timeout(Duration::from_millis(500)).send().await
-    });
-    tokio::time::timeout(Duration::from_secs(3), reached.notified()).await.unwrap();
-    assert!(client.await.unwrap().unwrap_err().is_timeout(), "the start reply must actually be lost");
-    held.rollback().await.unwrap();
-    let (_, mut seat) = tokio::time::timeout(Duration::from_secs(3), spawned.recv()).await.unwrap().unwrap();
-    let row = f.state.storage.helper_batch("s1", f.rows[0].id, "lost-reply").await.unwrap().unwrap();
-    let retried = helper_rpc(&f.state, request).await.unwrap();
-    assert_eq!(retried["batch_id"], row.id);
-    assert!(tokio::time::timeout(Duration::from_millis(50), spawned.recv()).await.is_err(), "retry launched a second helper");
-    {
-        let sessions = f.state.sessions.lock().await;
-        let parent = &sessions["s1"].participants[0];
-        parent.handle.incarnation().end_helper_epoch(parent.turn_epoch.as_ref().unwrap().load(Ordering::Acquire));
-    }
-    let status = helper_rpc(&f.state, serde_json::json!({"action":"status","request_id":"lost-reply","wait_secs":5})).await.unwrap();
-    assert_eq!(status["status"], "cancelled");
-    assert_eq!(status["result"]["helpers"][0]["cleanup_confirmed"], true);
-    if !*seat.stopped.borrow() {tokio::time::timeout(Duration::from_secs(2), seat.stopped.changed()).await.unwrap().unwrap();}
-    assert!(*seat.stopped.borrow(), "lost HTTP reply must not orphan the child");
-    f.end().await;
-}
-
-#[tokio::test]
-async fn helpers_cancel_and_expire_without_replaying_the_request() {
-    for timeout in [false,true] {
-        let (f,mut spawned)=helper_fixture().await;
-        let mut request=helper_start("ending");if timeout {request["timeout_secs"]=1.into();}
-        let started=helper_rpc(&f.state,request.clone()).await.unwrap();
-        let (_,seat)=tokio::time::timeout(Duration::from_secs(3),spawned.recv()).await.unwrap().unwrap();
-        if !timeout {helper_rpc(&f.state,serde_json::json!({"action":"cancel","request_id":"ending"})).await.unwrap();}
-        let row=helper_rpc(&f.state,serde_json::json!({"action":"status","request_id":"ending","wait_secs":5})).await.unwrap();
-        assert_eq!(row["status"],"cancelled");assert!(*seat.stopped.borrow());
-        assert_eq!(helper_rpc(&f.state,request).await.unwrap()["batch_id"],started["batch_id"]);
-        assert!(spawned.try_recv().is_err());f.end().await;
     }
 }
 
@@ -1034,6 +673,29 @@ async fn driver_admin_partial_role_save_preserves_prose_and_default_model() {
     let cleared = f.state.storage.role_by_id(role.id).await.unwrap().unwrap();
     assert!(cleared.description_prompt.is_none()); assert!(cleared.default_model_id.is_none());
     assert_eq!(cleared.display_name, role.display_name);
+    f.end().await;
+}
+
+/// A role saved before a capability was removed (the managed helpers'
+/// `delegate_tasks`, 2026-12-02) still holds its slug. A controller's save
+/// that leaves the capabilities alone drops it, as the Roles tab does, and
+/// keeps every other grant; an unknown slug the controller names itself is
+/// refused.
+#[tokio::test]
+async fn driver_admin_role_save_drops_a_stored_grant_no_capability_answers_to() {
+    let f = driver_fixture(false).await;
+    let role = f.state.storage.create_role(&crate::storage::RoleDraft {
+        display_name: "Old grants".into(), capabilities: "[\"read_channel\",\"delegate_tasks\",\"post_channel\"]".into(),
+        participation_mode: "active".into(), ..Default::default()
+    }).await.unwrap();
+    admin_rpc(&f.state, serde_json::json!({"operation":"save_role","id":role.id,"draft":{"display_name":"Old grants, renamed"}})).await.unwrap();
+    let after = f.state.storage.role_by_id(role.id).await.unwrap().unwrap();
+    assert_eq!(after.display_name, "Old grants, renamed");
+    let mut kept: Vec<String> = serde_json::from_str(&after.capabilities).unwrap();
+    kept.sort();
+    assert_eq!(kept, ["post_channel", "read_channel"]);
+    let named = admin_rpc(&f.state, serde_json::json!({"operation":"save_role","id":role.id,"draft":{"capabilities":["read_channel","delegate_tasks"]}})).await;
+    assert!(named.unwrap_err().to_string().contains("unknown capability"));
     f.end().await;
 }
 

@@ -104,35 +104,14 @@ multi-thread runtime. Tauri owns the OS main thread.
 
 Every agent is a subprocess.
 
-**Managed helpers (in verification):**
-`spawn_claude_helper` uses the existing process cleanup and event path with a
-separate restricted command. It starts fresh with only Read/Grep/Glob, confines
-file reads to the working directory, refuses inbound peer messages, and excludes
-MCP, inherited instructions, plugins and parent bot-hq identity. Model routing
-and account authentication remain explicit; only the selected model's catalog
-mapping is copied from its arbitrary CLI-settings fragment. Helpers receive a
-separate brief outside the participant channel. The opt-in `delegate_tasks`
-capability (no preset grant) exposes models/start/status/cancel. Starts record a
-stable request ID before model work; repeats with identical content reuse it.
-One batch per parent contains at most two helpers. Status waits are at most 45 s,
-and the host bounds every response to 50 s. Parent interrupts, turn completion,
-retirement and process teardown cancel attached helpers, including starts still
-waiting to attach. Results and recent `helpers` document excerpts commit together;
-unchanged generated excerpts rotate at four batches / 128 KiB while user annotations survive.
-The read-channel tool `helper_result` pages retained batch findings and compact traces,
-so reviewers do not need the launch grant. Final findings are separated from tool
-commentary; bounded traces preserve the end and summarize file results. Restart
-marks unfinished batches interrupted without replay. The parent verifies
-evidence and owns integration. Either parent runtime can select an eligible saved
-model/account: Claude-connector models (including configured gateways), or Codex
-models on Unix. Codex helpers use a private text-only catalog and host-mediated
-bounded repository reads; every MCP server must be disabled with empty tool,
-resource and template inventories. Only the two empty built-in inventory listings
-are allowed; resource reads and external MCP calls remain blocked. Windows Codex
-helpers are unavailable until an equivalent file boundary exists. Every newly started
-Claude participant loses native Agent/Workflow/Task tools, whether it can edit or
-has the helper capability. Codex native delegation remains disabled. The capability
-grants managed helpers only; already-running processes keep their startup inventory.
+**No native delegation.** Every newly started Claude participant loses the
+native Agent/Workflow/Task tools, whether or not it can edit; Codex native
+delegation stays disabled. Already-running processes keep their startup
+inventory. bot-hq's own managed helpers (`delegate_tasks`, `helper_result`, the
+**Sub-agent development** capability) were removed on 2026-12-02; their table
+`session_helper_batches` (0111) stays, unread. A stored grant of theirs is
+ignored wherever a role's capabilities are applied, and dropped when the role
+is saved (the Roles tab, a controller's `save_role`).
 
 ### One agent backend
 
@@ -442,8 +421,7 @@ subagent's assistant messages and tool results on the parent's stdout, tagged
 `parent_tool_use_id` (the parent's own carry `null`). `agents::events::translate`
 drops them: they are neither chat rows under the parent's name, nor a turn the
 parent opened, nor its context reading. The helper's work reaches the parent
-through the Agent call's own result and its completion turn. Managed helpers use
-their separate owned event stream and retained results instead.
+through the Agent call's own result and its completion turn.
 
 **A participant still orienting when boot times out is not dealt.** Boot ends for
 the session at its timeout, but a shared orienting set — seeded on a first spawn
@@ -863,10 +841,9 @@ Managed Claude launches clear settings-file effort pins in their flag settings
 and pass their selected level through `--effort`. Shared interactive settings
 remain unchanged. Startup, candidate publication and automatic retry read the
 process's applied pair before recording it; retry metadata is fenced and
-acknowledged before continuation, without opening a turn. Unknown parent effort
-requires an explicit helper level. Live mutation additionally needs that
+acknowledged before continuation, without opening a turn. Live mutation additionally needs that
 process's per-message capability, reported with its first turn. First-party
-Claude participants/helpers default to a 64,000-token output ceiling; explicit
+Claude participants default to a 64,000-token output ceiling; explicit
 model limits win and gateways keep their inherited/configured limits. Managed
 env values also reach tool subprocesses.
 
@@ -957,7 +934,7 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (55)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (53)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
@@ -966,7 +943,7 @@ since D37 — see "The phase-advance vote"),
 `disposition_finding`, `check_open_findings`, `get_finding`, `override_reviewer_block`,
 `approve_finding`, `close_session`, `list_my_pending_questions`, `withdraw_question`,
 `supersede_question`, `session_doc_write`, `session_doc_edit`, `session_doc_search`,
-`session_doc_read`, `session_history`, `helper_result`, `delegate_tasks`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
+`session_doc_read`, `session_history`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
 `cl_write_file`, `cl_edit_file`, `cl_register_read`, `cl_rescan`,
 `cl_folder_search`, `cl_register_folder_description`,
 `terminal_exec`, `terminal_read`,
@@ -2170,7 +2147,7 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   Only effort/Ultracode keys are merged into launch settings, preserving hooks.
   Gateways remain unavailable until verified. Codex reads the next-turn pair
   without interrupting a command. Readback publishes chosen and effective knobs
-  atomically; helper inheritance, retry and relaunch use confirmed settings.
+  atomically; retry and relaunch use confirmed settings.
   A failed sent update restores and reads back the old pair; an unconfirmed
   restore stops the affected runtime and holds the session. Shared process
   status exposes available/current/requested states to the UI and Driver.

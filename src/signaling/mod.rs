@@ -29,7 +29,6 @@ pub(crate) const MCP_TOOL_TIMEOUT_SECS: u64 = 660;
 pub(crate) use bridge::control_claim::ControlClaim;
 #[cfg(test)]
 pub(crate) use bridge::ApprovalContext;
-pub(crate) use bridge::McpTokenProof;
 pub(crate) use bridge::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};
 mod jsonrpc;
 pub(crate) use jsonrpc::requests_temporary_halt;

@@ -126,11 +126,6 @@ pub fn phrasing(cap: Capability) -> Phrasing {
             deny: "control bot-hq or other sessions as the user — `app_control` is refused for you",
             peer: "holds delegated user-level control of bot-hq",
         },
-        DelegateTasks => Phrasing {
-            grant: "use `delegate_tasks` for up to two managed read-only helpers. Start returns immediately; collect results with bounded status waits before ending your turn. You own integration, must verify cited evidence, and keep the same IPAV/reviewer checks. Helpers cannot edit, run builds, use bot-hq tools or speak for you. Select their model/account explicitly when your own connector is unavailable; usage is charged there. Helpers stop on parent interruption or turn end. Native Agent/Workflow/Task delegation is disabled; use managed helpers only",
-            deny: "delegate work to sub-agents — `delegate_tasks` is refused for you and native Agent/Workflow/Task delegation is disabled",
-            peer: "delegates bounded read-only work to managed helpers",
-        },
         MessageSessions => Phrasing {
             grant: "send attributed peer text into another open session with `send_session_message(session_id, request_id, text)` and read its receipts with `session_message_status` — it lands as a host-origin notice naming you and your session, never as the user's words or a direction; it queues behind the target's turns, gates, Pause and halts, never starts a dormant session, and a session holding a controller takes it only after opting in; one message per target per minute, and three per target between two things your own user says in your session",
             deny: "message another session — `send_session_message` is refused for you; a session document or the user relays instead",

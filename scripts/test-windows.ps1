@@ -68,8 +68,6 @@ try {
     cargo test `
         --test codebase_map_test `
         --test codex_live_test `
-        --test helper_claude_live_test `
-        --test helper_codex_live_test `
         --test native_border_test `
         --test native_hook_test `
         --test native_library_test `

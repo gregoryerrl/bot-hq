@@ -14,7 +14,6 @@ pub struct Incarnation {
     id: String,
     active: AtomicBool,
     writers: Arc<RwLock<()>>,
-    helpers: std::sync::Mutex<HelperChildren>,
     commands: std::sync::Mutex<CommandChildren>,
 }
 
@@ -47,44 +46,12 @@ impl Drop for CommandRegistration {
     fn drop(&mut self) { self.owner.commands.lock().unwrap_or_else(|e|e.into_inner()).children.remove(&self.id); }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HelperTicket { epoch: u64, generation: u64 }
-type StopHelper = Box<dyn Fn(&str) + Send + Sync>;
-#[derive(Default)]
-struct HelperChildren {
-    generation: u64,
-    closed: bool,
-    ended_epoch: u64,
-    children: std::collections::HashMap<String, (u64, StopHelper)>,
-}
-impl std::fmt::Debug for HelperChildren {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HelperChildren").field("closed",&self.closed).field("count",&self.children.len()).finish()
-    }
-}
-
-/// Held by the host job until helper cleanup is acknowledged. Dropping a job
-/// cannot silently detach a child from its parent.
-pub(crate) struct HelperRegistration { owner: Arc<Incarnation>, id: String }
-impl HelperRegistration {
-    pub(crate) fn release(self) {
-        self.owner.helpers.lock().unwrap_or_else(|e|e.into_inner()).children.remove(&self.id);
-    }
-}
-impl Drop for HelperRegistration {
-    fn drop(&mut self) {
-        let child=self.owner.helpers.lock().unwrap_or_else(|e|e.into_inner()).children.remove(&self.id);
-        if let Some((_,stop))=child { stop("helper owner released"); }
-    }
-}
-
 impl Incarnation {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             active: AtomicBool::new(true),
             writers: Arc::new(RwLock::new(())),
-            helpers: std::sync::Mutex::new(HelperChildren::default()),
             commands: std::sync::Mutex::new(CommandChildren::default()),
         })
     }
@@ -145,46 +112,6 @@ impl Incarnation {
         }
     }
 
-    pub(crate) fn helper_ticket(&self, epoch: u64) -> Option<HelperTicket> {
-        let state=self.helpers.lock().unwrap_or_else(|e|e.into_inner());
-        (self.is_active() && !state.closed && epoch>state.ended_epoch)
-            .then_some(HelperTicket {epoch,generation:state.generation})
-    }
-
-    pub(crate) fn helper_ticket_valid(&self, ticket: HelperTicket) -> bool {
-        let state=self.helpers.lock().unwrap_or_else(|e|e.into_inner());
-        self.is_active() && !state.closed && ticket.epoch>state.ended_epoch && ticket.generation==state.generation
-    }
-
-    pub(crate) fn attach_helper(self: &Arc<Self>, id: String, ticket: HelperTicket, stop: StopHelper) -> Option<HelperRegistration> {
-        let mut state=self.helpers.lock().unwrap_or_else(|e|e.into_inner());
-        if !self.is_active() || state.closed || ticket.epoch<=state.ended_epoch || ticket.generation!=state.generation || state.children.contains_key(&id) {
-            drop(state); stop("parent stopped before helper registration"); return None;
-        }
-        state.children.insert(id.clone(),(ticket.epoch,stop));
-        Some(HelperRegistration {owner:Arc::clone(self),id})
-    }
-
-    pub(crate) fn stop_helpers(&self, reason: &str, close: bool) {
-        let children={
-            let mut state=self.helpers.lock().unwrap_or_else(|e|e.into_inner());
-            state.generation=state.generation.wrapping_add(1);
-            state.closed |= close;
-            std::mem::take(&mut state.children)
-        };
-        for (_,(_,stop)) in children {stop(reason);}
-    }
-
-    pub(crate) fn end_helper_epoch(&self, epoch: u64) {
-        let children={
-            let mut state=self.helpers.lock().unwrap_or_else(|e|e.into_inner());
-            state.ended_epoch=state.ended_epoch.max(epoch);
-            let ids: Vec<_>=state.children.iter().filter(|(_, (owned,_))|*owned==epoch).map(|(id,_)|id.clone()).collect();
-            ids.into_iter().filter_map(|id|state.children.remove(&id)).collect::<Vec<_>>()
-        };
-        for (_,stop) in children {stop("parent turn ended");}
-    }
-
     /// Keep the lease through every await that can mutate host state. A check
     /// followed by an unguarded async write would still race retirement.
     pub async fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
@@ -210,7 +137,6 @@ impl Incarnation {
     pub async fn retire(&self) {
         self.active.store(false, Ordering::Release);
         self.stop_commands("parent runtime retired",None,true);
-        self.stop_helpers("parent runtime retired",true);
         let _drained = self.writers.write().await;
     }
 }
@@ -220,9 +146,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn command_tickets_cover_interrupts_without_sharing_helper_failure() {
+    async fn command_tickets_cover_interrupts_and_retirement() {
         let owner=Incarnation::new();
-        owner.stop_helpers("helper cleanup failed",true);
         let ticket=owner.command_ticket(1).unwrap();
         let (registration,stopped)=owner.attach_command(ticket).unwrap();
         assert_eq!(registration.start(||Ok(7)).unwrap(),7);
@@ -255,28 +180,6 @@ mod tests {
         assert_eq!(signal.borrow().as_ref().unwrap().at,at);
         owner.stop_commands("parent process stopped",None,true);
         assert_eq!(signal.borrow().as_ref().unwrap().at,at,"later teardown must not restart a grace");
-    }
-
-    #[tokio::test]
-    async fn helper_tickets_lose_to_interrupt_completion_and_retirement() {
-        use std::sync::atomic::AtomicUsize;
-        let owner=Incarnation::new(); let count=Arc::new(AtomicUsize::new(0));
-        let stop=|| {let c=count.clone(); Box::new(move |_: &str|{c.fetch_add(1,Ordering::SeqCst);}) as StopHelper};
-        let ticket=owner.helper_ticket(1).unwrap();
-        let _child=owner.attach_helper("child".into(),ticket,stop()).unwrap();
-        owner.stop_helpers("paused",false);
-        assert_eq!(count.load(Ordering::SeqCst),1);
-        assert!(owner.attach_helper("late".into(),ticket,stop()).is_none());
-        let second=owner.helper_ticket(2).unwrap();
-        let _new=owner.attach_helper("next".into(),second,stop()).unwrap();
-        owner.end_helper_epoch(1);
-        assert_eq!(count.load(Ordering::SeqCst),2,"old completion must not kill newer helper");
-        owner.end_helper_epoch(2);
-        assert!(owner.helper_ticket(2).is_none());
-        assert_eq!(count.load(Ordering::SeqCst),3);
-        let waiting=owner.helper_ticket(3).unwrap(); owner.retire().await;
-        assert!(owner.attach_helper("retired".into(),waiting,stop()).is_none());
-        assert!(owner.helper_ticket(4).is_none());
     }
 
     #[tokio::test]

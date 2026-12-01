@@ -454,8 +454,7 @@ pub struct SpawnConfig {
     /// are denied unless `mcp__<name>` is allowed, so the config file alone
     /// would hand a role a server it cannot call (an editing role runs in
     /// bypass mode, which allows every forwarded tool already). Empty for a
-    /// Codex participant (no claude mcp-config) and a managed helper (strict
-    /// empty config).
+    /// Codex participant (no claude mcp-config).
     pub forwarded_mcp: Vec<String>,
     /// The Claude config dir this participant is spawned into — the child's
     /// `CLAUDE_CONFIG_DIR` — or `None` for the CLI's default `~/.claude`.
@@ -810,8 +809,8 @@ impl ParticipantInput {
     /// Hand a message to the CURRENT incarnation. Private to this module
     /// because it is supervisor plumbing, not a send.
     ///
-    /// Only the supervisor's forwarding call is re-pointing. The other two
-    /// callers author input; their recording contracts differ:
+    /// Only the supervisor's forwarding call is re-pointing. The other caller
+    /// authors input, under a recording contract of its own:
     ///
     /// - the bridge in [`supervise`]'s select, which forwards whatever came off
     ///   `out_input_rx`. That message WAS authored one channel upstream, and if
@@ -822,9 +821,6 @@ impl ParticipantInput {
     ///   sets it, and nothing in this file writes it to storage — `supervise`
     ///   holds no `Storage` at all. So the resumed child reads a `[bot-hq]`
     ///   instruction that appears in no channel and no transcript.
-    /// - [`spawn_claude_helper`] delivers the helper's initial brief outside
-    ///   the participant channel. Its future batch owner must persist that
-    ///   brief in the helper ledger first; the connector alone does not.
     ///
     /// That makes the nudge the one ungated, unrecorded write to a
     /// participant's stdin (`send_unrouted`, once the other, went with the
@@ -889,7 +885,6 @@ pub(crate) struct StopControl {
 impl StopControl {
     pub fn kill(&self) {
         self.incarnation.stop_commands("parent process stopped",None,true);
-        self.incarnation.stop_helpers("parent process stopped",true);
         if let Some(tx) = self.kill.lock().unwrap_or_else(|p| p.into_inner()).take() { let _ = tx.send(()); }
     }
     pub async fn retire_and_wait(&self, timeout: Duration) -> std::result::Result<(), String> {
@@ -1024,7 +1019,6 @@ impl AgentHandle {
     pub fn interrupt_at(&self, request_id: impl Into<String>, epoch: u64) -> bool {
         let request_id = request_id.into();
         self.incarnation.stop_commands(&request_id,Some(epoch),false);
-        self.incarnation.stop_helpers("parent turn interrupted",false);
         self.interrupted_epoch
             .store(epoch, std::sync::atomic::Ordering::Release);
         self.interrupt(request_id)
@@ -1047,21 +1041,6 @@ pub async fn spawn_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     ensure_claude_runnable(cfg.claude_bin.as_deref().unwrap_or("claude"))?;
     let cmd = build_command(&cfg);
     spawn_with_command(cfg, cmd).await
-}
-
-/// Helpers use the same subprocess ownership and cleanup as participants,
-/// but never inherit their MCP, permissions or resumed conversation.
-pub async fn spawn_claude_helper(cfg: SpawnConfig, brief: String) -> Result<AgentHandle> {
-    ensure_claude_runnable(cfg.claude_bin.as_deref().unwrap_or("claude"))?;
-    let cmd = super::helpers::claude_command(&cfg)?;
-    let mut handle = spawn_with_command(cfg, cmd).await?;
-    // This input belongs to a helper, outside the participant channel/ring.
-    // Its owner persists the brief in the helper ledger before calling us.
-    if handle.input_tx.relay(OutgoingUserMessage::text(brief)).await.is_err() {
-        let _ = handle.stop_and_wait(Duration::from_secs(5)).await;
-        anyhow::bail!("helper closed before receiving its brief");
-    }
-    Ok(handle)
 }
 
 async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentHandle> {
@@ -3819,25 +3798,21 @@ mod tests {
     }
 
     #[test]
-    fn native_delegation_is_removed_for_every_role_and_helper_grant() {
+    fn native_delegation_is_removed_for_every_role() {
         for edits in [false, true] {
-            for helpers in [false, true] {
-                let mut c = cfg();
-                let mut grants = vec!["read_channel"];
-                if edits { grants.push("edit_files"); }
-                if helpers { grants.push("delegate_tasks"); }
-                c.capabilities = crate::agents::ResolvedCapabilities::Known(crate::agents::CapabilitySet::from_slugs(&grants));
-                let argv = debug_command(&c);
-                let denied = argv.windows(2).find(|w|w[0]=="--disallowedTools")
-                    .map(|w|w[1].split_whitespace().collect::<Vec<_>>()).unwrap_or_default();
-                for name in ["Agent", "Workflow", "Task"] {
-                    assert!(denied.contains(&name), "edits={edits} helpers={helpers}: {name} remains available");
-                }
-                assert_eq!(denied.contains(&"Write"), !edits, "ordinary editing posture must not change");
+            let mut c = cfg();
+            let mut grants = vec!["read_channel"];
+            if edits { grants.push("edit_files"); }
+            c.capabilities = crate::agents::ResolvedCapabilities::Known(crate::agents::CapabilitySet::from_slugs(&grants));
+            let argv = debug_command(&c);
+            let denied = argv.windows(2).find(|w|w[0]=="--disallowedTools")
+                .map(|w|w[1].split_whitespace().collect::<Vec<_>>()).unwrap_or_default();
+            for name in ["Agent", "Workflow", "Task"] {
+                assert!(denied.contains(&name), "edits={edits}: {name} remains available");
             }
+            assert_eq!(denied.contains(&"Write"), !edits, "ordinary editing posture must not change");
         }
         let instructions = include_str!("../../CLAUDE.md");
-        assert!(instructions.contains("`delegate_tasks`"));
         assert!(!instructions.contains("spawn the `Agent` tool"));
     }
 
@@ -3862,7 +3837,7 @@ mod tests {
             c.mcp_config_path = Some(mcp.clone());
             c.data_dir = temp.path().into();
             c.project = None;
-            let grants = if edits {vec!["read_channel","edit_files","delegate_tasks"]} else {vec!["read_channel","delegate_tasks"]};
+            let grants = if edits {vec!["read_channel","edit_files"]} else {vec!["read_channel"]};
             c.capabilities = crate::agents::ResolvedCapabilities::Known(crate::agents::CapabilitySet::from_slugs(&grants));
             // Use the real participant command; safe-mode or --tools would hide
             // the same tools and make this an invalid test of our denial.
@@ -3893,14 +3868,14 @@ mod tests {
             assert!(tools.iter().any(|t|t=="Read"));
             assert_eq!(tools.iter().any(|t|t=="Write"),edits);
             assert!(init["mcp_servers"].as_array().unwrap().is_empty());
-            eprintln!("native participant edits={edits}, helpers=true: tools={tools:?}; native delegation absent");
+            eprintln!("native participant edits={edits}: tools={tools:?}; native delegation absent");
         }
     }
 
     #[test]
     fn hands_still_gets_bypass() {
         // Editing keeps bypass mode and its shell policy hook. Native
-        // delegation is removed even when managed helpers are granted.
+        // delegation is removed.
         let argv = debug_command(&cfg()); // cfg() is brian
         assert!(argv.iter().any(|a| a == "--dangerously-skip-permissions"));
         assert!(!argv.iter().any(|a| a == "--permission-mode"));

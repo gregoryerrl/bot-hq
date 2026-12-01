@@ -176,7 +176,7 @@ impl AppState {
                 if quarantine {
                     actor.2.kill();
                 }
-                // No fresh model/helper work may consume an unconfirmed pair.
+                // No fresh model work may consume an unconfirmed pair.
                 let mut tx = self.storage.pool().begin_with("BEGIN IMMEDIATE").await?;
                 let reason = crate::policy::secret_scan::redact_string(error.to_string());
                 Storage::fail_participant_effort_on(

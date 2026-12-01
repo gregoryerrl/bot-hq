@@ -1,4 +1,5 @@
-//! Bounded, shell-free repository tools for managed helpers. Unix walks use
+//! Bounded, shell-free repository tools: the session meeting's research
+//! reads and the native library's pinned reads. Unix walks use
 //! pinned directory handles and openat(O_NOFOLLOW), not check-then-open paths.
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ const MAX_ENTRIES: usize = 2000;
 
 /// A path a reader must not open, list or search (repo-relative). The
 /// meeting's research reads refuse credential-class components and CL files
-/// the user hid from agents; managed helpers use none.
+/// the user hid from agents.
 pub type ExcludeFn = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 pub struct RepoReads { root: PathBuf, directory: File, exclude: Option<ExcludeFn> }

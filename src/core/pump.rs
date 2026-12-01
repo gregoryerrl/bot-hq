@@ -1879,7 +1879,6 @@ pub async fn pump_agent(
                 });
                 if current_completion {
                     if let Some(epoch)=completed_epoch {
-                        cfg.incarnation.end_helper_epoch(epoch);
                         cfg.incarnation.end_command_epoch(epoch);
                     }
                 }
@@ -2559,7 +2558,6 @@ pub async fn pump_agent(
         }
     }
 
-    cfg.incarnation.stop_helpers("parent event stream ended",true);
     cfg.incarnation.stop_commands("parent event stream ended",None,true);
     let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
     // Pump terminated (channel closed — the supervisor suppresses per-incarnation
@@ -2712,13 +2710,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_real_parent_completion_stops_helpers_before_the_ring_advances() {
+    async fn a_real_parent_completion_ends_its_commands_before_the_ring_advances() {
         let (storage,state)=setup().await;
         let (mut cfg,mut ring)=cfg_with_ring("hands");
         cfg.turn_epoch=Some(Arc::new(std::sync::atomic::AtomicU64::new(7)));
-        let stopped=Arc::new(std::sync::atomic::AtomicBool::new(false));let mark=stopped.clone();
         let owner=cfg.incarnation.clone();
-        let _registration=owner.attach_helper("fixture-child".into(),owner.helper_ticket(7).unwrap(),Box::new(move |_|{mark.store(true,Ordering::Release);})).unwrap();
+        let (_registration,stopped)=owner.attach_command(owner.command_ticket(7).unwrap()).unwrap();
         let (events,rx)=mpsc::channel(8);
         let pump=tokio::spawn(pump_agent(cfg,rx,storage,state));
         events.send(AgentEvent::Text("parent work complete".into())).await.unwrap();
@@ -2729,8 +2726,8 @@ mod tests {
                 if matches!(command,crate::core::sequencer::SequencerCommand::TurnComplete{..}) {break;}
             }
         }).await.unwrap();
-        assert!(stopped.load(Ordering::Acquire),"helper must stop on completion, not only when the pump closes");
-        assert!(owner.helper_ticket(7).is_none());
+        assert!(stopped.borrow().as_ref().is_some_and(|stop| stop.reason=="parent turn ended"),"a command must stop on its turn's completion, not only when the pump closes");
+        assert!(owner.command_ticket(7).is_none());
         drop(events);pump.await.unwrap();
     }
 
