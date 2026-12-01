@@ -300,18 +300,25 @@ impl FollowUps {
     /// ([`Self::release_hold`]) or [`TURN_ENDS_HELD`] has passed.
     ///
     /// **The first deadline stands.** A hold begins only when everything
-    /// before this turn end is on record as told (`told_turn_ends`, or named
-    /// in a message whose outcome is not known: the counts the project
-    /// Driver of earlier builds kept; nothing advances them now, so a hold
-    /// begins at a run's first turn end, or over counts a Driver was told).
-    /// While earlier turn ends of the run are untold, held or past their
-    /// hold, nothing is changed: a turn end that comes just as the hold runs
-    /// out does not push it out (EYES-2, 2026-11-24).
+    /// before this turn end is on record as said, and this one is not:
+    /// `told_turn_ends`, which saying a counted turn end advances to the
+    /// count it says (`area::counted_by`), or `told_unsure`, a count named in
+    /// a message to the project Driver of earlier builds whose outcome was
+    /// not known. While earlier turn ends of the run are untold and a hold is
+    /// on record for it (running, or run out and given to the watcher to
+    /// say), nothing is changed: a turn end that comes just as the hold runs
+    /// out does not push it out (EYES-2, 2026-11-24). Once what was held is
+    /// said, the run's next turn end that leaves work in flight begins a hold
+    /// of its own. So does one of a run whose earlier turn ends are untold
+    /// with no hold on record (a restart lost it, or a say failed): nothing
+    /// else would say them.
     pub async fn hold_turn_end(&self, run: i64, count: i64) -> Result<()> {
         let told: Option<i64> = sqlx::query_scalar("SELECT MAX(told_turn_ends, COALESCE(told_unsure, 0)) FROM runs WHERE id = ?").bind(run).fetch_optional(self.db.pool()).await?;
-        if told.is_some_and(|told| count - 1 <= told) {
+        let Some(told) = told.filter(|told| *told < count) else { return Ok(()) };
+        let mut holds = self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if count - 1 <= told || !holds.contains_key(&run) {
             let until = std::time::Instant::now() + self.held_for;
-            self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(run, Hold { until, said: false });
+            holds.insert(run, Hold { until, said: false });
         }
         Ok(())
     }
@@ -1707,7 +1714,8 @@ mod tests {
     }
 
     /// The hold on a run's turn ends, in its three rules. It begins only
-    /// when everything before was told. Its first deadline stands: a turn
+    /// when everything before was told, and its own turn end was not. Its
+    /// first deadline stands: a turn
     /// end that comes later, or just as it runs out, neither pushes it out
     /// nor begins a new one while earlier ones are untold, so what was held
     /// stays to be told. Its running out is given once, and a release ends
@@ -1738,8 +1746,8 @@ mod tests {
         // Just as it has run out, turn end 4: the earlier ones are still untold, so nothing is held anew.
         f.hold_turn_end(run, 4).await.unwrap();
         assert_eq!((f.held_runs(), f.holds_run_out()), (vec![], vec![]));
-        // The Driver was told of all four. Turn end 5 begins a hold of its own; told only through
-        // a message whose outcome is not known counts as told for this.
+        // All four were said. Turn end 5 begins a hold of its own; told only through a message (to
+        // the project Driver of earlier builds) whose outcome was not known counts as told for this.
         told(4).await;
         f.hold_turn_end(run, 5).await.unwrap();
         assert_eq!(f.held_runs(), [run]);
@@ -1750,6 +1758,16 @@ mod tests {
         assert_eq!(f.held_runs(), [run]);
         // A run that is not there holds nothing.
         f.hold_turn_end(run + 50, 1).await.unwrap();
+        assert_eq!(f.held_runs(), [run]);
+        // A turn end that was said already (the watcher said the run's newest count before this
+        // turn end's own question was answered) is not held.
+        f.release_hold(run);
+        told(8).await;
+        f.hold_turn_end(run, 8).await.unwrap();
+        assert!(f.held_runs().is_empty(), "a turn end that was said was held");
+        // Earlier turn ends untold and no hold on record (a restart lost it): nothing else would
+        // say them, so this one begins a hold.
+        f.hold_turn_end(run, 11).await.unwrap();
         assert_eq!(f.held_runs(), [run]);
     }
 

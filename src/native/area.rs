@@ -968,25 +968,41 @@ impl Ends for Native {
 }
 
 /// Who is told that a turn's end was counted on a run: whoever the app named
-/// ([`Config::turn_ends`]), which is told the run's task and its count as
-/// the area's records have them at that moment. The same count can be said
-/// more than once: whoever is told keeps what it has by the run and the
-/// count. `None` when there is nobody to tell.
+/// ([`Config::turn_ends`]), which is told the run's task and its newest
+/// count as the area's records have them at that moment. The statement
+/// that reads that count also puts it on record as said
+/// (`runs.told_turn_ends`): the boundary a hold begins over
+/// (`FollowUps::hold_turn_end`) moves with what is said, and a turn end
+/// counted after that statement is never taken as said. The same count can
+/// be said more than once: whoever is told keeps what it has by the run and
+/// the count. `None` when there is nobody to tell.
 #[cfg(unix)]
 fn counted_by(db: NativeDb, also: Option<TurnEnds>) -> Option<Counted> {
     let also = also?;
     Some(Arc::new(move |run: i64| {
         let (db, also) = (db.clone(), also.clone());
         Box::pin(async move {
-            let seen: Result<Option<(String, i64, i64, i64, Option<String>)>, _> = sqlx::query_as(
-                "SELECT t.project, t.id, t.number, r.turn_ends, CASE WHEN r.failed_turn_at IS NOT NULL THEN COALESCE(r.failed_turn_error, 'unknown') END
-                   FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ? AND r.turn_ends > 0",
+            let said: Result<Option<(i64, i64, Option<String>)>, _> = sqlx::query_as(
+                "UPDATE runs SET told_turn_ends = MAX(told_turn_ends, turn_ends) WHERE id = ? AND turn_ends > 0
+                 RETURNING task_id, turn_ends, CASE WHEN failed_turn_at IS NOT NULL THEN COALESCE(failed_turn_error, 'unknown') END",
             )
             .bind(run)
             .fetch_optional(db.pool())
             .await;
-            if let Ok(Some((project, task, number, count, failed))) = seen {
-                also(TurnEndSeen { project, task, number, run, count, failed });
+            let (task, count, failed) = match said {
+                Ok(Some(said)) => said,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(run, "a counted turn end could not be put on record as said, and is not said: {error:#}");
+                    return;
+                }
+            };
+            let named: Result<Option<(String, i64)>, _> =
+                sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await;
+            match named {
+                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, failed }),
+                Ok(None) => tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said"),
+                Err(error) => tracing::warn!(run, task, "a counted turn end's task could not be read, and it is not said: {error:#}"),
             }
         })
     }))
@@ -1353,7 +1369,9 @@ mod tests {
     /// counted and answered at once too, and is not said: the run is held
     /// back. When the hold has run out the run is said once, by its newest
     /// count; and the turn end that names nothing in flight is said at once,
-    /// as any.
+    /// as any. A later turn end that leaves work in flight again, after one
+    /// that was said, is held again, and said once its own hold has run out:
+    /// a watching controller is not left without word of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn turn_ends_that_leave_work_in_flight_are_held_back_and_said_once_the_hold_runs_out() {
         let w = World::new();
@@ -1403,6 +1421,62 @@ mod tests {
         let mut said = heard.lock().unwrap().clone();
         said.dedup();
         assert_eq!(said, [seen(3), seen(4)]);
+
+        // A new command runs in the background, and nothing more happens in the session: the
+        // turn end that leaves it in flight is held, and said once its own hold has run out.
+        let began = std::time::Instant::now();
+        let (printed, took) = hook(1).await.unwrap();
+        assert_eq!(printed, "");
+        assert!(took < Duration::from_secs(3), "a turn end that left work in flight was held open: {took:?}");
+        assert_eq!(counts().await, 5);
+        if began.elapsed() < held / 2 {
+            assert!(!heard.lock().unwrap().contains(&seen(5)), "a held turn end was said outside the area");
+        }
+        eventually("the fifth is said once its own hold has run out", || heard.lock().unwrap().contains(&seen(5))).await;
+        assert!(began.elapsed() >= held, "it was said after {:?}, before its hold of {held:?} had run out", began.elapsed());
+        let mut said = heard.lock().unwrap().clone();
+        said.dedup();
+        assert_eq!(said, [seen(3), seen(4), seen(5)]);
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// A hold lives in memory: an app that ends while a run's turn end is
+    /// held has nothing left that would say it. When the app is back, the
+    /// run's next turn end that leaves work in flight begins a hold all the
+    /// same, and is said once that hold has run out: a watching controller is
+    /// not left without word of a session whose work then hangs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hold_lost_to_a_restart_leaves_the_next_turn_end_held_and_said() {
+        let w = World::new();
+        let (heard, sink) = listening();
+        let config = |held: Duration| Config { watch_pace: watch::Pace { turn_ends_held: held, ..w.config().watch_pace }, turn_ends: Some(sink.clone()), ..w.config() };
+        let hook = |in_flight: usize| {
+            let socket = w.socket();
+            tokio::task::spawn_blocking(move || {
+                let args: Vec<String> = ["turn-end", "--socket", &socket.display().to_string(), "--run", "1"].into_iter().map(str::to_string).collect();
+                let work: Vec<Value> = (0..in_flight).map(|n| json!({"id": format!("bg-{n}")})).collect();
+                let input = json!({"session_id": SESSION, "stop_hook_active": false, "last_assistant_message": "Waiting for the build.", "background_tasks": work, "session_crons": []}).to_string();
+                let mut out = Vec::new();
+                assert_eq!(crate::native::hook::run(&args, input.as_bytes(), &mut out), 0);
+                String::from_utf8(out).unwrap()
+            })
+        };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None };
+
+        // Turn end 1 leaves a build in flight: held, for longer than this app lives.
+        let area = Native::bring_up(config(Duration::from_secs(60)), Wanted::told(false)).await.expect("the area starts");
+        w.a_running_task(&area).await;
+        assert_eq!(hook(1).await.unwrap(), "");
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+        assert_eq!(*heard.lock().unwrap(), [], "a held turn end was said");
+
+        // The app is back. The session ends another turn with work in flight, and nothing more.
+        let held = Duration::from_millis(900);
+        let area = Native::bring_up(config(held), Wanted::told(false)).await.expect("the area starts again");
+        let began = std::time::Instant::now();
+        assert_eq!(hook(1).await.unwrap(), "");
+        eventually("the run is said once its new hold has run out", || heard.lock().unwrap().contains(&seen(2))).await;
+        assert!(began.elapsed() >= held, "it was said after {:?}, before its hold of {held:?} had run out", began.elapsed());
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

@@ -3928,8 +3928,9 @@ copies: number;
  */
 turn_ends: number; 
 /**
- * Up to which of them the project Driver of earlier builds was told
- * for sure. Nothing advances it now.
+ * Up to which of them were said to whoever is told of counted turn
+ * ends: the app's journal for controllers. (In earlier builds it was
+ * the project Driver's count.) A hold begins over said ones.
  */
 told_turn_ends: number; 
 /**

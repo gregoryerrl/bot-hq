@@ -223,8 +223,9 @@ pub struct RunView {
     /// How many turns of its session have ended with no message handed
     /// over: counted when each turn's end asked.
     pub turn_ends: i64,
-    /// Up to which of them the project Driver of earlier builds was told
-    /// for sure. Nothing advances it now.
+    /// Up to which of them were said to whoever is told of counted turn
+    /// ends: the app's journal for controllers. (In earlier builds it was
+    /// the project Driver's count.) A hold begins over said ones.
     pub told_turn_ends: i64,
     /// Up to which of them a message to that Driver named them, when what
     /// became of that message is not known. `null`: no such message.

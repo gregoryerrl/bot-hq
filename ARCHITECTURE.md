@@ -3178,23 +3178,23 @@ folder; its runs are in the Context Library's notes, not here.
     by its question like at any turn's end; but it is not said at once. The
     hold is in memory (`FollowUps::hold_turn_end`), and is made only where
     somebody is told of counted turn ends: it begins only when every earlier
-    turn end of the run is on record as told (`told_turn_ends`,
-    `told_unsure`: the counts the project Driver of earlier builds kept;
-    nothing advances them now, so a hold begins at a run's first turn end,
-    or over counts a Driver was told), and its first deadline stands
+    turn end of the run is on record as said, and this one is not
+    (`told_turn_ends`: saying a turn end puts the run's newest count there,
+    in the one statement that reads it; `told_unsure`: a count the project
+    Driver of earlier builds kept), or when earlier ones are untold and no
+    hold is on record for the run (a restart lost it, or a say failed:
+    nothing else would say them); and its first deadline stands
     (`TURN_ENDS_HELD`, ten minutes: a later such turn end neither pushes it
     out nor begins a new one). It ends when the run ends a turn that names
     nothing in flight, or does not say (said at once, as any); when a turn
     of the run is ended by an API error, or a turn end of it is found that
-    no hook reported (released, and said); or when it runs out, which the
+    no hook reported (released, and said; an API error no newer than the
+    counted turn ends is released only); or when it runs out, which the
     watcher says once, by the run's newest count. After a restart nothing
     is held. The cost: a watching controller hears of such a session's
     progress when its hold runs out (ten minutes), or with the run's next
-    turn end that is said at once (above). Only a run's first turn end, or
-    one over counts a Driver of earlier builds was told, can begin a hold
-    now: a later turn end that leaves work in flight is said only with the
-    run's next turn end that is said, and not at all while the session
-    waits on work that never reports.
+    turn end that is said at once (above). Once what was held is said, the
+    run's next turn end that leaves work in flight begins a hold of its own.
   - **A turn end no hook reported is counted from the session's own
     record.** A hook reaches nobody while the app is not running (a restart)
     or its socket is not there. Claude Code writes a turn's own row
