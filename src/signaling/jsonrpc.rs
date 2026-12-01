@@ -714,9 +714,9 @@ fn parse_expect_occurrences(args: &Value) -> Result<usize, JsonRpcError> {
 }
 
 /// The reply's note on a `kind: "user_action"` write (feedback #89).
-const USER_ACTION_NOTE: &str = "marked as one of the user's action items: it shows in their Action items list \
-    (on the dashboard, across sessions, after this one closes too) until they dismiss it; the doc's own tab says so. \
-    Tell the user in chat what it is and where it is.";
+const USER_ACTION_NOTE: &str = "marked as one of the user's action items: its tab says FOR YOU. It archives with \
+    the session like any other document, so the close card lists it with the custom documents not in the Context \
+    Library. Tell the user in chat what it is and where it is.";
 
 fn doc_write_reply(id: i64, slug: &str, redacted: usize, extra: Option<&str>) -> String {
     let mut notes: Vec<String> = Vec::new();
@@ -3756,9 +3756,10 @@ mod tests {
         let storage = crate::storage::Storage::memory().await.unwrap();
         storage.create_session("s1", "close", None).await.unwrap();
         bridge.set_storage(storage.clone()).await;
-        // Feedback #73: custom docs never promoted are named on the card;
-        // phase docs, archives, a reviewer co-doc, a handoff doc and a
-        // promoted doc are not.
+        // Feedback #73: custom docs never promoted are named on the card, a
+        // FOR YOU doc among them (it archives with the session too); phase
+        // docs, archives, a reviewer co-doc, a handoff doc and a promoted doc
+        // are not.
         for (slug, body, phase) in [
             ("key-questions", "the approved questions", None),
             ("eyes-handoff", "the reviewer's hand-over", None),
@@ -3787,9 +3788,9 @@ mod tests {
         let second = close_text(&bridge, 2).await;
         assert!(second.contains("close PARKED"), "got: {second}");
         assert!(second.contains("CL learnings delta: NOT written"), "got: {second}");
-        assert!(second.contains("1 user action item(s) remain on the dashboard after closing: `restart-game`"), "{second}");
+        assert!(!second.contains("remain on the dashboard"), "{second}");
         assert!(
-            second.contains("3 custom document(s) not in the Context Library — never promoted, or changed since — will archive with the session: `key-questions`, `eyes-handoff`, `stale-copy` (changed since its copy to bot-hq/stale.md)."),
+            second.contains("4 custom document(s) not in the Context Library — never promoted, or changed since — will archive with the session: `key-questions`, `eyes-handoff`, `stale-copy` (changed since its copy to bot-hq/stale.md), `restart-game`."),
             "got: {second}"
         );
         assert!(second.contains("cl_write_file(project, file_path, session_doc: \"<slug>\")"), "the detail names the call: {second}");
@@ -3834,10 +3835,8 @@ mod tests {
         assert!(saw_close, "Approve on the close card must request the close");
         storage.close_session("s1", false).await.unwrap();
         assert_eq!(close_result(&bridge, 4).await["structuredContent"]["status"], "closed");
-        let items = storage.user_action_items().await.unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].slug, "restart-game");
-        assert!(items[0].session_closed_at.is_some(), "the action item survives closure");
+        let kept = storage.session_document_by_slug("s1", "restart-game").await.unwrap().expect("the doc archives with the session");
+        assert_eq!(kept.kind.as_deref(), Some(crate::storage::DOC_KIND_USER_ACTION));
     }
 
     #[tokio::test]
@@ -6350,11 +6349,11 @@ mod tests {
     }
 
     /// Feedback #89 (the user's first slice): `kind: "user_action"` marks the
-    /// doc as one of the user's action items — listed across sessions, open
-    /// or closed, until dismissed; a dismiss leaves the doc; a rewrite lists it
-    /// again. Untagged only; the one other kind value is refused.
+    /// doc as one of the user's action items (its tab says FOR YOU); a plain
+    /// write leaves a doc unmarked. Untagged only; the one other kind value is
+    /// refused.
     #[tokio::test]
-    async fn session_doc_write_kind_user_action_lists_the_doc_until_dismissed() {
+    async fn session_doc_write_kind_user_action_marks_the_doc() {
         let bridge = SignalingBridge::new();
         let storage = crate::storage::Storage::memory().await.unwrap();
         bridge.set_storage(storage.clone()).await;
@@ -6368,43 +6367,17 @@ mod tests {
             .unwrap();
         let text = serde_json::to_value(ok.unwrap()).unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("marked as one of the user's action items"), "{text}");
-        let items = storage.user_action_items().await.unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!((items[0].session_id.as_str(), items[0].slug.as_str(), items[0].preview.as_str()), ("s1", "eod-draft", "EOD"));
-        assert_eq!(items[0].session_title, "project EOD");
-        assert!(items[0].session_closed_at.is_none());
+        assert!(text.contains("archives with the session"), "{text}");
         let doc = storage.session_document_by_slug("s1", "eod-draft").await.unwrap().unwrap();
         assert_eq!(doc.kind.as_deref(), Some("user_action"));
-        // Dismissed: off the list, the doc stays; a second dismiss changes nothing.
-        assert!(storage.dismiss_user_action_item("s1", "eod-draft").await.unwrap());
-        assert!(!storage.dismiss_user_action_item("s1", "eod-draft").await.unwrap());
-        assert!(storage.user_action_items().await.unwrap().is_empty());
-        assert!(storage.session_document_by_slug("s1", "eod-draft").await.unwrap().unwrap().dismissed_at.is_some());
-        // Undo from the document's own header: listed again; a second undo,
-        // and an undo on a doc that is no action item, change nothing.
-        assert!(storage.undismiss_user_action_item("s1", "eod-draft").await.unwrap());
-        assert!(!storage.undismiss_user_action_item("s1", "eod-draft").await.unwrap());
-        assert_eq!(storage.user_action_items().await.unwrap().len(), 1);
-        assert!(storage.session_document_by_slug("s1", "eod-draft").await.unwrap().unwrap().dismissed_at.is_none());
-        assert!(storage.dismiss_user_action_item("s1", "eod-draft").await.unwrap());
-        // Rewritten as an action item again: listed again (the agent changed
-        // what the user had put away). A plain doc is never listed.
-        write(json!({"slug": "eod-draft", "body": "# EOD v2", "kind": "user_action"})).await.unwrap();
-        assert_eq!(storage.user_action_items().await.unwrap().len(), 1);
         write(json!({"slug": "notes", "body": "scratch"})).await.unwrap();
-        assert_eq!(storage.user_action_items().await.unwrap().len(), 1);
-        assert!(!storage.undismiss_user_action_item("s1", "notes").await.unwrap(), "a plain doc has nothing to undo");
+        assert_eq!(storage.session_document_by_slug("s1", "notes").await.unwrap().unwrap().kind, None);
         // Refusals: a phase, and an unknown kind.
         let err = write(json!({"slug": "plan", "body": "x", "phase": "plan", "kind": "user_action"})).await.unwrap_err();
         assert_eq!(err.code, JsonRpcError::INVALID_PARAMS);
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
-        // Closed sessions keep their items on the list.
-        storage.close_session("s1", false).await.unwrap();
-        let items = storage.user_action_items().await.unwrap();
-        assert_eq!(items.len(), 1);
-        assert!(items[0].session_closed_at.is_some());
     }
 
     /// **The phase-doc router keys on the CAPABILITY, never on a slug.**

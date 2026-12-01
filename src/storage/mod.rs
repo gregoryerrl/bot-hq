@@ -89,7 +89,7 @@ pub use row_types::{
     AgentConfig, AgentFeedback, CancelEvent, ClFolder, ClIndexEntry, ClRead,
     Finding, FindingSeverity, FindingStatus, Message, MessageKind, Model, Plugin, Project,
     QuestionKind, RetrievalStats, Session, SessionDocument, SessionDocumentChange, SessionTrayEntry,
-    SessionWithPreview, UserActionItem,
+    SessionWithPreview,
 };
 pub(crate) use time::{cutoff_days_ago, now_utc};
 pub use messages::{messages_tail_sql, participant_text_since_sql};

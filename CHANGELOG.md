@@ -426,6 +426,14 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   rather than as success. The screenshot reply names the route and session the
   window showed just before the capture.
 
+### Removed
+
+- **The dashboard's "Your action items" panel.** A document an agent writes
+  for you to act on still opens under its FOR YOU tab in the session, but it
+  is no longer listed on the dashboard and has no Mark done / Undo. It is
+  archived with its session like any other document, so the close card now
+  names it among the custom documents not in the Context Library.
+
 ### Fixed
 
 - **Native tasks: a start, a message or another change no longer fails now and

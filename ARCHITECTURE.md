@@ -788,12 +788,9 @@ phase=<x>)`, followed by one tab per **custom document** — an untagged
 write-up; round 11, the user's ideas.md), named by its slug; the phase docs'
 archived versions (`<slug>@<n>`) are not tabs. A custom doc written with
 `kind: "user_action"` (feedback #89, the user's first slice — no review step)
-is one of the user's action items: its pill carries a FOR YOU badge (DONE once
-dismissed), and the dashboard's **Your action items** panel
-(`ActionItemsPanel`, `list_user_action_items`) lists every such doc across
-sessions, open or closed, with Open (lands on the session with `?doc=<slug>`,
-which the pane selects) and Dismiss (`dismiss_user_action_item` →
-`dismissed_at`; the doc stays). A re-mark un-dismisses. Each IPAV tab renders matching
+is one of the user's action items: its pill carries a FOR YOU badge. It
+archives with the session like any other document, and the close card names it
+with the custom documents not in the Context Library. Each IPAV tab renders matching
 `session_documents` rows; counts surface on the chips. The A tab also renders
 the live color-coded `git diff` for the session's working repo via the
 `compute_apply_diff` Tauri command (`src/tauri_cmd/docs.rs`, parser
@@ -1946,8 +1943,8 @@ next instruction. The card persists `close_archive` before review/approval
 (0105); its prompt states that intent, and a retry cannot change it. Approval
 passes that stored flag to the ordinary close path once, even after restart.
 Advisory details never ask for another close request. `user_action` documents
-are excluded from the unpromoted-scratch warning and named separately as
-remaining on the dashboard until dismissed. The default role already uses
+are named in the unpromoted-documents warning like any other custom document:
+they archive with the session. The default role already uses
 this one-card flow (0082/0105). Migration 0105 also repairs one unchanged,
 standalone 0067 close paragraph inside a custom HANDS role, preserving all
 surrounding text and other role fields. Edited or duplicated paragraphs stay
@@ -2227,7 +2224,8 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   reviewer's co-located `<phase>-eyes` doc, archived versions (`<slug>@<n>`,
   untagged: what a replace or an in-place edit superseded) and custom
   documents (untagged, own tab). `kind` (0099) is `user_action` for one of
-  the user's action items and `dismissed_at` when they put it away. The MCP tools keep a long doc readable: a
+  the user's action items (`dismissed_at`, of the dashboard list removed
+  2026-12, is no longer read or written). The MCP tools keep a long doc readable: a
   reply carries at most 48 KB of body (`DOC_REPLY_BUDGET_BYTES`), a doc past
   it is listed by its size and headings, and `session_doc_read` returns one
   section (`heading`), a line range (`lines`) or the matching lines (`grep`).

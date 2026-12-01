@@ -599,9 +599,8 @@ impl SignalingBridge {
         Ok(id)
     }
 
-    /// Tell the UI a session's documents changed — the doc pane and the
-    /// dashboard's Action items list refetch (feedback #89: a dismiss changes
-    /// a doc's row without a write).
+    /// Tell the UI a session's documents changed — the doc pane refetches —
+    /// when the change did not come through the bridge's own document write.
     pub fn notify_doc_changed(&self, session_id: &str) {
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
@@ -739,8 +738,9 @@ impl SignalingBridge {
     }
 
     /// The session's CUSTOM documents whose content is not in the Context
-    /// Library (feedback #73): untagged, not an archive (`@n`), not a reviewer
-    /// co-doc, not a persistent user action item, not a handoff doc
+    /// Library (feedback #73): untagged (a user action item included: it
+    /// archives with the session too), not an archive (`@n`), not a reviewer
+    /// co-doc, not a handoff doc
     /// (per-session by design — the user declined
     /// carrying handoffs over, #74 step 4), not empty, and either never
     /// promoted or CHANGED since they were (`updated_at` past `promoted_at` —
@@ -754,7 +754,6 @@ impl SignalingBridge {
             .into_iter()
             .filter(|d| {
                 d.phase.is_none()
-                    && d.kind.as_deref() != Some(crate::storage::DOC_KIND_USER_ACTION)
                     && !is_archive_slug(&d.slug)
                     && crate::storage::reviewer_codoc_phase(&d.slug).is_none()
                     && crate::agents::handoff::participant_of(&d.slug).is_none()

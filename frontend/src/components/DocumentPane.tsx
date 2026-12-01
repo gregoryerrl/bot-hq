@@ -51,12 +51,6 @@ interface DocumentPaneProps {
    * back to a phase as before.
    */
   openTraySignal?: number;
-  /**
-   * A custom document's slug to open on arrival (feedback #89): the
-   * dashboard's Action items "Open" lands on the session with `?doc=<slug>`.
-   * Any change selects that doc's tab when the session has it.
-   */
-  openDocSlug?: string | null;
 }
 
 interface ComputeApplyDiffResult {
@@ -68,7 +62,6 @@ export const DocumentPane = memo(function DocumentPane({
   sessionId,
   sessionPhase,
   openTraySignal,
-  openDocSlug = null,
 }: DocumentPaneProps) {
   const [activePhase, setActivePhase] = useState<Phase>(
     sessionPhase ?? "investigate",
@@ -124,16 +117,6 @@ export const DocumentPane = memo(function DocumentPane({
       customSlug ? (customDocs.find((d) => d.slug === customSlug) ?? null) : null,
     [customDocs, customSlug],
   );
-  // The parent's "open this document" (the dashboard's Action items Open):
-  // once the docs have loaded and the slug is one of them, its tab shows.
-  const hasOpenDoc = openDocSlug != null && customDocs.some((d) => d.slug === openDocSlug);
-  useEffect(() => {
-    if (openDocSlug && hasOpenDoc) {
-      setShowTray(false);
-      setCustomSlug(openDocSlug);
-    }
-  }, [openDocSlug, hasOpenDoc]);
-
   // Apply tab gets a live git diff above the phase=apply session docs.
   // Refetches on session change; Apply tab visibility doesn't matter for the
   // query — TanStack Query caches it for instant switch-back.
@@ -284,7 +267,6 @@ export const DocumentPane = memo(function DocumentPane({
               key={d.id}
               slug={d.slug}
               actionItem={d.kind === "user_action"}
-              dismissed={d.dismissed_at != null}
               selected={!showTray && customDoc?.slug === d.slug}
               onSelect={() => {
                 setShowTray(false);
@@ -476,32 +458,6 @@ function DocArticle({
   const [draft, setDraft] = useState(doc.body);
   const [saving, setSaving] = useState(false);
   const editable = !!onSave;
-  // A document the user must act on (FOR YOU) is marked done from its own
-  // header — it used to take a trip to the dashboard's action-items list —
-  // and the mark can be undone here too.
-  const queryClient = useQueryClient();
-  const actionItem = doc.kind === "user_action";
-  const done = doc.dismissed_at != null;
-  const [marking, setMarking] = useState(false);
-  const [markError, setMarkError] = useState<string | null>(null);
-  const setDone = async (next: boolean) => {
-    setMarking(true);
-    setMarkError(null);
-    try {
-      await invoke<boolean>(next ? "dismiss_user_action_item" : "undismiss_user_action_item", {
-        sessionId: doc.session_id,
-        slug: doc.slug,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["list_user_action_items"] }),
-        queryClient.invalidateQueries({ queryKey: ["session_doc_search"] }),
-      ]);
-    } catch (e) {
-      setMarkError(errorMessage(e));
-    } finally {
-      setMarking(false);
-    }
-  };
   return (
     <article className="mb-6">
       <header className="mb-2 flex items-center justify-between gap-2">
@@ -509,37 +465,6 @@ function DocArticle({
           {doc.slug}
         </h4>
         <div className="flex shrink-0 items-center gap-2">
-          {actionItem &&
-            (done ? (
-              <>
-                <span
-                  className="font-label-caps text-label-caps text-on-surface-variant"
-                  title={doc.dismissed_at ?? undefined}
-                >
-                  Done · {formatTimestamp(doc.dismissed_at ?? "")}
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setDone(false)}
-                  disabled={marking}
-                  title="Put this back on your action items"
-                >
-                  Undo
-                </Button>
-              </>
-            ) : (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setDone(true)}
-                disabled={marking}
-                title="Done with it — takes it off your action items"
-                tone="tertiary"
-              >
-                Mark done
-              </Button>
-            ))}
           <Button
             variant="secondary"
             size="sm"
@@ -582,11 +507,6 @@ function DocArticle({
           </span>
         </div>
       </header>
-      {markError && (
-        <p role="alert" className="mb-2 font-code-sm text-code-sm text-error">
-          Couldn&rsquo;t update the action item: {markError}
-        </p>
-      )}
       {editing && onSave ? (
         <div className="flex flex-col gap-2">
           <textarea
@@ -643,20 +563,15 @@ function CustomDocPill({
   selected,
   onSelect,
   actionItem = false,
-  dismissed = false,
 }: {
   slug: string;
   selected: boolean;
   onSelect: () => void;
   /** One of the user's action items (feedback #89): the tab says so. */
   actionItem?: boolean;
-  /** …already dismissed from the dashboard list. */
-  dismissed?: boolean;
 }) {
   const title = actionItem
-    ? dismissed
-      ? `${slug} — an action item for you, dismissed from the dashboard list`
-      : `${slug} — an action item for you: a draft to post or a step only you can take; listed on the dashboard until you dismiss it`
+    ? `${slug} — an action item for you: a draft to post or a step only you can take`
     : `${slug} — a custom document this session wrote`;
   return (
     <button
@@ -675,12 +590,9 @@ function CustomDocPill({
       {actionItem && (
         <span
           data-testid="action-item-badge"
-          className={cn(
-            "shrink-0 rounded px-1 font-label-caps text-label-caps",
-            dismissed ? "bg-surface-container-high text-on-surface-variant" : "bg-tertiary/20 text-tertiary",
-          )}
+          className="shrink-0 rounded bg-tertiary/20 px-1 font-label-caps text-label-caps text-tertiary"
         >
-          {dismissed ? "DONE" : "FOR YOU"}
+          FOR YOU
         </span>
       )}
       <span className="truncate">{slug}</span>

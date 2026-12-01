@@ -592,7 +592,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "close_session",
-            description: gated_by("close_session", "Request a CLOSE CARD when the work is settled; do not ask a separate Close session? question first. The FIRST call may answer with one learnings reminder (no card yet): save a real delta if any, then retry once. Otherwise the recap queues for reviewer read, then parks for the user's Approve/Reject; without a reviewer it parks directly. Approve closes automatically; Reject keeps the session open and its text is the next instruction. Queued/pending: end your turn, no further close_session call. Retries return the same card. Text and structuredContent report status, choice_id, archive and next_action; closed means persisted. Past answers never authorize another close. The existing card owns archive intent. Advisory sweep/findings ride the recap and never require a retry. User action items remain on the dashboard after close."),
+            description: gated_by("close_session", "Request a CLOSE CARD when the work is settled; do not ask a separate Close session? question first. The FIRST call may answer with one learnings reminder (no card yet): save a real delta if any, then retry once. Otherwise the recap queues for reviewer read, then parks for the user's Approve/Reject; without a reviewer it parks directly. Approve closes automatically; Reject keeps the session open and its text is the next instruction. Queued/pending: end your turn, no further close_session call. Retries return the same card. Text and structuredContent report status, choice_id, archive and next_action; closed means persisted. Past answers never authorize another close. The existing card owns archive intent. Advisory sweep/findings ride the recap and never require a retry."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -683,7 +683,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "kind": {
                         "type": "string",
                         "enum": ["user_action"],
-                        "description": "`user_action`: a draft the user posts or a step only they can do (an EOD to send, a command to run) — untagged docs only. It stays in the user's Action items list after the session closes, until they dismiss it."
+                        "description": "`user_action`: a draft the user posts or a step only they can do (an EOD to send, a command to run) — untagged docs only. Its tab says FOR YOU; it archives with the session like any other document."
                     }
                 },
                 "required": ["slug"]

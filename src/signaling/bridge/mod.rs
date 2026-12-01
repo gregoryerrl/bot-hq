@@ -2115,20 +2115,6 @@ impl SignalingBridge {
                     .join("\n")
             ));
         }
-        // User-action documents already have durable dashboard placement;
-        // copying them to the CL is not needed to preserve that placement.
-        if let Some(storage) = self.storage.lock().await.clone() {
-            let items: Vec<_> = storage.user_action_items().await.unwrap_or_default()
-                .into_iter().filter(|item| item.session_id == session_id).collect();
-            if !items.is_empty() {
-                let names = items.iter().map(|item| format!("`{}`", item.slug)).collect::<Vec<_>>().join(", ");
-                card.push(format!(
-                    "{} user action item(s) remain on the dashboard after closing: {names}. \
-                     They stay in Your action items until dismissed; no CL promotion is needed for that.",
-                    items.len(),
-                ));
-            }
-        }
         // Scheduled runs (feedback #66a; EYES 2f046a6f): a close CANCELS them —
         // nobody would be left to read their output — so the card says which
         // approved commands stop with it, before the user approves.

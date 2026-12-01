@@ -35,7 +35,6 @@ import { cn } from "../lib/cn";
 import { PARTICIPANT_COLORS } from "../components/authorColor";
 import { CheckIcon, CloseIcon, RescanIcon, WarnIcon } from "../components/icons";
 import { PresetOfferBanner } from "./PresetOfferCard";
-import { ActionItemsPanel } from "../components/ActionItemsPanel";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { pickFolder } from "./contextLibraryShared";
 import { Skeleton } from "../components/ui/Skeleton";
@@ -652,9 +651,6 @@ export function Dashboard() {
         </Button>
       </div>
       <PresetOfferBanner />
-      {/* Feedback #89: the documents agents left for the user to act on, from
-          every session, until dismissed. */}
-      <ActionItemsPanel />
       {/* The `lg` Dialog: the FIXED frame (user 2026-08-25), shared with the
           model dialog — adding participants scrolls the roster list instead of
           growing the dialog; the full rationale sits on `ui/Dialog`'s `lg`. Its
