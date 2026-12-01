@@ -1947,23 +1947,6 @@ async sessionDocDelete(sessionId: string, slug: string) : Promise<Result<boolean
 }
 },
 /**
- * Run `git diff --no-color <session_start_sha>` (falling back to
- * `git diff HEAD` if the anchor was never captured) inside the session's
- * `working_repo_path`, then classify each line via [`parse_diff_lines`].
- * 
- * Returns an empty `lines` Vec with a note if the diff is empty, the
- * session isn't running, or the session has no working repo. Errors only
- * when the git invocation itself can't be spawned.
- */
-async computeApplyDiff(sessionId: string) : Promise<Result<ComputeApplyDiffResult, AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("compute_apply_diff", { sessionId }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
  * Pre-flight check a saved model before a session uses it (B5): a one-shot,
  * headless `claude -p` ping through the model's resolved env (token + gateway,
  * via the same normalizing proxy live agents use). Surfaces a bad token, wrong
@@ -2452,12 +2435,6 @@ export type ClaudeOverrides = { _all?: AgentOverride;
  */
 per_role?: Partial<{ [key in string]: AgentOverride }> }
 /**
- * Result of `compute_apply_diff`: the classified diff lines plus an
- * optional human-readable note (e.g., the session-start anchor was lost
- * and we fell back to `git diff HEAD`).
- */
-export type ComputeApplyDiffResult = { lines: DiffLine[]; note: string | null }
-/**
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.
  */
@@ -2529,12 +2506,6 @@ at_ms: number }
  * window.
  */
 export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
-/**
- * One classified line of a unified `git diff`. `kind` is one of
- * `"add" | "remove" | "hunk" | "file" | "context"` — order-sensitive
- * classification per [`parse_diff_lines`].
- */
-export type DiffLine = { kind: string; text: string }
 export type EffortPair = { effort: string; ultracode: boolean }
 export type EffortStatus = { available: boolean; reason: string | null; current: EffortPair | null; ultracode_available: boolean }
 /**

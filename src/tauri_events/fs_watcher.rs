@@ -1,7 +1,7 @@
-//! Filesystem watcher: live CL freshness AND live Apply-tab working-tree diffs.
+//! Filesystem watcher: live CL freshness and live plugin assets.
 //!
-//! One `notify` debouncer watches the Context Library dir plus every live
-//! session's working repo (registered/unregistered via [`WatcherHandle`]). For
+//! One `notify` debouncer watches the Context Library dir plus every enabled
+//! plugin's served dir (registered/unregistered via [`WatcherHandle`]). For
 //! each debounced batch of changed paths:
 //!
 //! - paths under the CL dir → derive the CL *scope* (`projects/<name>/…` → that
@@ -9,20 +9,22 @@
 //!   [`SignalingBridge::cl_rescan`] (disk↔index reconcile), THEN emit `cl:changed`
 //!   so the frontend refetches the now-current index. Re-indexing BEFORE the emit
 //!   is load-bearing: `cl_index_search` reads the SQLite index, not disk.
-//! - paths under a watched session repo → map back to the session and emit
-//!   `session:worktree_changed`, so the Apply-tab `git diff` re-runs live. Build /
-//!   VCS churn (`target/`, `node_modules/`, `.git/`, …) is filtered out so a
-//!   `cargo build` / `npm ci` doesn't spam recomputes.
+//! - paths under a watched plugin dir → emit `plugin:assets_changed` for the
+//!   owning plugin. Build / VCS churn (`target/`, `node_modules/`, `.git/`, …)
+//!   is filtered out so a `cargo build` / `npm ci` doesn't spam reloads.
+//!
+//! Session working repos are no longer watched: they fed the Apply tab's live
+//! `git diff`, removed 2026-12.
 //!
 //! `notify`'s callback is synchronous (its own thread); it just forwards changed
 //! paths over an mpsc channel to a tokio task. That task owns the debouncer (so
 //! the watch lives for the process lifetime) and also mutates its watch-set as
-//! sessions come and go, driven by a second `WatchCmd` channel.
+//! plugins come and go, driven by a second `WatchCmd` channel.
 
 use crate::paths::IGNORED_BUILD_DIRS;
 use crate::signaling::SignalingBridge;
 use crate::storage::Project;
-use crate::tauri_events::types::{ClChangedEvent, PluginAssetsChangedEvent, WorktreeChangedEvent};
+use crate::tauri_events::types::{ClChangedEvent, PluginAssetsChangedEvent};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult};
 use serde_json::Value;
@@ -34,21 +36,18 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Debounce window for filesystem changes. One debouncer covers both the CL dir
-/// and every watched session repo, so this is a single compromise window — long
+/// and every watched plugin dir, so this is a single compromise window — long
 /// enough to coalesce an editor's / a git op's burst, short enough to feel live.
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
-// Build / VCS directories whose churn must never trigger an A-tab recompute are
+// Build / VCS directories whose churn must never trigger a plugin reload are
 // shared with the CL walker via `crate::paths::IGNORED_BUILD_DIRS`. (Dot-prefixed
 // names — `.git`, `.vite`, `.next`, … — are caught by the `.`-prefix rule in
 // [`is_ignored_component`], so they're not in that list.)
 
-/// Command into the watcher task. Lets the session spawn/close paths register
-/// and unregister working repos for live A-tab diffs, and the plugin
-/// lifecycle register served dirs for `plugin:assets_changed`.
+/// Command into the watcher task. Lets the plugin lifecycle register served
+/// dirs for `plugin:assets_changed`.
 enum WatchCmd {
-    AddRepo { session_id: String, path: PathBuf },
-    RemoveRepo { session_id: String },
     AddPluginDir { plugin_id: String, path: PathBuf },
     RemovePluginDir { plugin_id: String },
 }
@@ -60,21 +59,6 @@ pub struct WatcherHandle {
 }
 
 impl WatcherHandle {
-    /// Start live-watching a session's working repo for A-tab diffs.
-    pub fn add_repo(&self, session_id: &str, path: PathBuf) {
-        let _ = self.cmd_tx.send(WatchCmd::AddRepo {
-            session_id: session_id.to_string(),
-            path,
-        });
-    }
-
-    /// Stop watching a session's working repo (on session close).
-    pub fn remove_repo(&self, session_id: &str) {
-        let _ = self.cmd_tx.send(WatchCmd::RemoveRepo {
-            session_id: session_id.to_string(),
-        });
-    }
-
     /// Start live-watching an enabled plugin's served dir (install/enable).
     pub fn add_plugin_dir(&self, plugin_id: &str, path: PathBuf) {
         let _ = self.cmd_tx.send(WatchCmd::AddPluginDir {
@@ -92,7 +76,7 @@ impl WatcherHandle {
 }
 
 /// Start watching the Context Library dir. Returns a [`WatcherHandle`] for
-/// registering session repos later, or the `notify` error if the watcher can't
+/// registering plugin dirs later, or the `notify` error if the watcher can't
 /// be created (the caller logs it; views fall back to their existing poll).
 /// `emit` is the same `app.emit`-backed closure the bridge subscriber uses.
 pub fn spawn_fs_watcher<EB>(
@@ -131,32 +115,14 @@ where
     let cl_dir = paths.cl_dir.clone();
     tokio::spawn(async move {
         // Own the debouncer so the watch lives as long as this task (the whole
-        // app); we also mutate its watch-set as sessions register/unregister.
+        // app); we also mutate its watch-set as plugins register/unregister.
         let mut debouncer = debouncer;
-        // Watched session repos, keyed by session with the notify watch shared
-        // per root; watched plugin served dirs, keyed by plugin, same shape.
-        let mut repos = WatchSet::default();
+        // Watched plugin served dirs, keyed by plugin, with the notify watch
+        // shared per root.
         let mut plugin_dirs = WatchSet::default();
         loop {
             tokio::select! {
                 Some(cmd) = cmd_rx.recv() => match cmd {
-                    WatchCmd::AddRepo { session_id, path } => {
-                        if let Some(stale) = repos.remove(&session_id) {
-                            let _ = debouncer.watcher().unwatch(&stale);
-                        }
-                        if repos.is_watched(&path)
-                            || debouncer.watcher().watch(&path, RecursiveMode::Recursive).is_ok()
-                        {
-                            repos.add(session_id, path);
-                        } else {
-                            tracing::warn!(?path, "fs watcher: failed to watch session repo");
-                        }
-                    }
-                    WatchCmd::RemoveRepo { session_id } => {
-                        if let Some(p) = repos.remove(&session_id) {
-                            let _ = debouncer.watcher().unwatch(&p);
-                        }
-                    }
                     WatchCmd::AddPluginDir { plugin_id, path } => {
                         if let Some(stale) = plugin_dirs.remove(&plugin_id) {
                             let _ = debouncer.watcher().unwatch(&stale);
@@ -196,20 +162,9 @@ where
                             serde_json::to_value(ClChangedEvent { project }).unwrap_or(Value::Null),
                         );
                     }
-                    // Working-repo files → EVERY session on that repo has a
-                    // stale A-tab diff.
-                    let sessions: BTreeSet<String> =
-                        batch.iter().flat_map(|p| repos.owners_for_path(p)).collect();
-                    for session_id in sessions {
-                        emit(
-                            WorktreeChangedEvent::EVENT_NAME,
-                            serde_json::to_value(WorktreeChangedEvent { session_id })
-                                .unwrap_or(Value::Null),
-                        );
-                    }
                     // Plugin served dirs → tell the mounted panel its own
-                    // content changed (same churn filter as session repos —
-                    // linked repos see cargo/npm build noise).
+                    // content changed (churn filtered — linked repos see
+                    // cargo/npm build noise).
                     for ev in plugin_events_for_batch(&batch, &plugin_dirs) {
                         emit(
                             PluginAssetsChangedEvent::EVENT_NAME,
@@ -249,10 +204,11 @@ fn scope_for_path(path: &Path, cl_dir: &Path) -> Option<String> {
     }
 }
 
-/// Watched roots keyed by OWNER (a session id, a plugin id), the notify watch
-/// shared per PATH and reference-counted.
+/// Watched roots keyed by OWNER (a plugin id), the notify watch shared per
+/// PATH and reference-counted.
 ///
-/// Round 11: both registries were `HashMap<PathBuf, owner>`, so two owners on
+/// Round 11 (when session repos were watched too, for the Apply tab's removed
+/// diff): both registries were `HashMap<PathBuf, owner>`, so two owners on
 /// one root — two sessions on the same working repo (worktrees off, or the
 /// direct fallback), two linked plugins on one dir — overwrote each other: only
 /// the last registrant was ever notified, and closing either one UNWATCHED the
@@ -567,27 +523,27 @@ mod tests {
     }
 
     #[test]
-    fn session_for_source_file_maps_to_session() {
-        let repos = watch_set(&[("/repo", "s1")]);
-        assert_eq!(owners(&repos, "/repo/src/main.rs"), vec!["s1"]);
+    fn a_source_file_maps_to_its_roots_owner() {
+        let dirs = watch_set(&[("/repo", "p1")]);
+        assert_eq!(owners(&dirs, "/repo/src/main.rs"), vec!["p1"]);
     }
 
     #[test]
-    fn session_ignores_build_and_vcs_churn() {
-        let repos = watch_set(&[("/repo", "s1")]);
-        assert!(owners(&repos, "/repo/target/debug/x").is_empty());
-        assert!(owners(&repos, "/repo/.git/index").is_empty());
-        assert!(owners(&repos, "/repo/node_modules/a/b.js").is_empty());
-        assert!(owners(&repos, "/repo/.vite/dep.js").is_empty());
+    fn owners_ignore_build_and_vcs_churn() {
+        let dirs = watch_set(&[("/repo", "p1")]);
+        assert!(owners(&dirs, "/repo/target/debug/x").is_empty());
+        assert!(owners(&dirs, "/repo/.git/index").is_empty());
+        assert!(owners(&dirs, "/repo/node_modules/a/b.js").is_empty());
+        assert!(owners(&dirs, "/repo/.vite/dep.js").is_empty());
         // Shared IGNORED_BUILD_DIRS adds vendor/ + coverage/ (previously only the
         // CL walker filtered these — the watcher copy had drifted).
-        assert!(owners(&repos, "/repo/vendor/x/y.php").is_empty());
-        assert!(owners(&repos, "/repo/coverage/lcov.info").is_empty());
+        assert!(owners(&dirs, "/repo/vendor/x/y.php").is_empty());
+        assert!(owners(&dirs, "/repo/coverage/lcov.info").is_empty());
     }
 
     #[test]
-    fn session_for_path_outside_all_repos_is_none() {
-        let repos = watch_set(&[("/repo", "s1")]);
-        assert!(owners(&repos, "/elsewhere/file").is_empty());
+    fn a_path_outside_every_root_has_no_owner() {
+        let dirs = watch_set(&[("/repo", "p1")]);
+        assert!(owners(&dirs, "/elsewhere/file").is_empty());
     }
 }

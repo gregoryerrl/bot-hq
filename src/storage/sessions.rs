@@ -601,7 +601,7 @@ impl Storage {
 
     /// Persist the diff anchor, WRITE-ONCE (1.0.0 Batch 1, T7): the predicate
     /// keeps the FIRST spawn's capture — a reopen or restart re-running the
-    /// spawn path cannot rebaseline the Apply-tab diff to a later HEAD. The
+    /// spawn path cannot rebaseline the plugin diff to a later HEAD. The
     /// bool says whether this call was the one that wrote it.
     pub async fn set_session_start_sha_if_absent(&self, id: &str, sha: &str) -> Result<bool> {
         let res = sqlx::query(

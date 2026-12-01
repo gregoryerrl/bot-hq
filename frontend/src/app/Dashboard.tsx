@@ -734,7 +734,7 @@ export function Dashboard() {
                 ))}
               </select>
               <span className="mt-1 block font-body-md text-body-md text-muted">
-                Drives git diff in the Apply tab + project-specific
+                Sets the session's working repo + project-specific
                 policy. Leave blank for ad-hoc scopes.
               </span>
             </label>

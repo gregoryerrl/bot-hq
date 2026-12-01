@@ -105,9 +105,10 @@ pub struct SessionHandle {
     pub id: String,
     pub title: String,
     pub working_repo_path: Option<PathBuf>,
-    /// HEAD of `working_repo_path` captured at session spawn. The session
-    /// view's Apply tab diffs the current working tree against this anchor
-    /// (`git diff <session_start_sha>`) so the user sees everything the executor
+    /// HEAD of `working_repo_path` captured at session spawn. The plugin
+    /// capability `compute_apply_diff` (the Apply tab's own diff was removed
+    /// 2026-12) diffs the current working tree against this anchor
+    /// (`git diff <session_start_sha>`) so it sees everything the executor
     /// applied this session — committed, staged, and unstaged — even right
     /// after a commit lands (`git diff HEAD` would show empty in that case).
     /// None when no working repo, no `.git/`, or the spawn-time `git rev-parse`
@@ -613,11 +614,10 @@ async fn spawn_session_handle(
         }
     }
 
-    // The working repo's HEAD SHA so the session view's Apply tab can diff
-    // against it (covers committed + staged + unstaged in one `git diff`).
-    // None when no repo / no `.git/` / git invocation failed — the view then
-    // falls back to `git diff HEAD` with an anchor-lost note, then to the
-    // latest phase='apply' session doc, then to an empty state.
+    // The working repo's HEAD SHA so the plugin capability `compute_apply_diff`
+    // can diff against it (covers committed + staged + unstaged in one `git
+    // diff`). None when no repo / no `.git/` / git invocation failed — the
+    // capability then falls back to `git diff HEAD` with an anchor-lost note.
     //
     // PERSISTED WRITE-ONCE since migration 0070 (1.0.0 Batch 1, T7): every
     // respawn runs this path — reopen, restart, config change — and each used

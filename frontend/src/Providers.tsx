@@ -55,9 +55,8 @@ export function Providers({ children }: { children: ReactNode }) {
 // (useInvoke.ts), and `invalidateQueries({ queryKey: [command] })` prefix-
 // matches every args variant — so naming the command alone covers all sessions.
 // A bare `invalidateQueries()` (no key) refetches EVERY mounted query, which on
-// a single choice-resolve during a live multi-participant session meant 10-20+ Tauri round-trips
-// (incl. `compute_apply_diff` spawning a `git` subprocess). Scope each event to
-// only what it can actually change.
+// a single choice-resolve during a live multi-participant session meant 10-20+ Tauri round-trips.
+// Scope each event to only what it can actually change.
 const TRAY_KEYS = [
   "list_pending_tray",
   "list_session_tray",
@@ -89,10 +88,6 @@ const CL_KEYS = [
   "cl_folder_search",
   "cl_read_file",
 ] as const;
-// Working-tree freshness: the fs watcher fires `session:worktree_changed` when a
-// file changes inside a live session's repo, so the Apply-tab diff re-runs live
-// (not just on a phase/doc write).
-const WORKTREE_KEYS = ["compute_apply_diff"] as const;
 // Project registry (register/unregister) and session creation (the dialog and
 // plugin-created sessions alike, `session:created`) are DB-only changes nothing
 // else refetches, so explicit `app.emit` events drive them.
@@ -145,7 +140,6 @@ export const RESYNC_KEYS = [
   ...DOC_KEYS,
   ...CLOSE_KEYS,
   ...CL_KEYS,
-  ...WORKTREE_KEYS,
   ...PROJECT_KEYS,
   ...MODEL_KEYS,
   ...FINDINGS_KEYS,
@@ -178,7 +172,6 @@ function GlobalEventSync() {
   const onPhase = useCallback(() => invalidate(PHASE_KEYS), [invalidate]);
   const onDoc = useCallback(() => invalidate(DOC_KEYS), [invalidate]);
   const onCl = useCallback(() => invalidate(CL_KEYS), [invalidate]);
-  const onWorktree = useCallback(() => invalidate(WORKTREE_KEYS), [invalidate]);
   const onProject = useCallback(() => invalidate(PROJECT_KEYS), [invalidate]);
   // `session:created` also fires for a REOPENED row (`AppState::reopen_session`),
   // whose SessionView is usually already mounted — so the row itself refetches
@@ -338,7 +331,6 @@ function GlobalEventSync() {
   useTauriEvent("session:doc_changed", onDoc, [onDoc]);
   useTauriEvent("session:findings_changed", onFindings, [onFindings]);
   useTauriEvent("cl:changed", onCl, [onCl]);
-  useTauriEvent("session:worktree_changed", onWorktree, [onWorktree]);
   useTauriEvent("project:changed", onProject, [onProject]);
   useTauriEvent("session:created", onSessionCreated, [onSessionCreated]);
   useTauriEvent("model:changed", onModel, [onModel]);

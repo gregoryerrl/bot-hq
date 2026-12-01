@@ -155,8 +155,6 @@ vi.mock("@tauri-apps/api/core", () => ({
         return Promise.resolve(roster.rows);
       case "list_session_tray":
         return Promise.resolve(tray.rows);
-      case "compute_apply_diff":
-        return Promise.resolve({ files: [], truncated: false });
       default:
         return Promise.resolve([]);
     }

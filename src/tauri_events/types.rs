@@ -263,18 +263,6 @@ impl ClChangedEvent {
     pub const EVENT_NAME: &'static str = "cl:changed";
 }
 
-/// Emitted by the filesystem watcher when a file changed inside a live session's
-/// working repo (build/VCS churn filtered out), so the Apply tab re-runs its
-/// `git diff` live instead of only on a phase/doc write.
-#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
-pub struct WorktreeChangedEvent {
-    pub session_id: String,
-}
-
-impl WorktreeChangedEvent {
-    pub const EVENT_NAME: &'static str = "session:worktree_changed";
-}
-
 /// Emitted by the filesystem watcher when a file changed inside an ENABLED
 /// plugin's served directory (normal: the installed copy; linked: the user's
 /// source repo, with build/VCS churn filtered). PluginHost forwards it into

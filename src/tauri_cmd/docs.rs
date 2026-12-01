@@ -1,4 +1,5 @@
-//! Session document (IPAV tabs) commands + Apply-tab git diff.
+//! Session document (IPAV tabs) commands, the git diff a plugin may read
+//! (`compute_apply_diff` in the plugin catalog) and the model probe.
 
 use crate::core::AppState as CoreAppState;
 use crate::signaling::SignalingBridge;
@@ -81,13 +82,13 @@ pub async fn session_doc_delete(
 /// One classified line of a unified `git diff`. `kind` is one of
 /// `"add" | "remove" | "hunk" | "file" | "context"` — order-sensitive
 /// classification per [`parse_diff_lines`].
-#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiffLine {
     pub kind: String,
     pub text: String,
 }
 
-/// Classify each line of a unified `git diff` for color-coded rendering.
+/// Classify each line of a unified `git diff` (the plugin capability's lines).
 /// Order-sensitive: `--- ` / `+++ ` (file headers, trailing space) must be
 /// checked BEFORE the single-char `+` / `-` to avoid misclassifying file
 /// markers as add/remove lines.
@@ -123,11 +124,11 @@ pub fn parse_diff_lines(diff: &str) -> Vec<DiffLine> {
 }
 
 /// Add-only diff for each untracked, non-ignored file in `repo`, so brand-new
-/// files — invisible to plain `git diff`, which is tracked-only — still render
-/// in the Apply tab. Side-effect free: the diff is synthesized in-process from
-/// the file bytes (no `git add -N`, no index mutation). One `git ls-files`
+/// files — invisible to plain `git diff`, which is tracked-only — are still in
+/// the diff a plugin reads. Side-effect free: the diff is synthesized in-process
+/// from the file bytes (no `git add -N`, no index mutation). One `git ls-files`
 /// subprocess total — the old shape spawned a `git diff --no-index` PER FILE,
-/// on the worktree-change hot path.
+/// on what was the Apply tab's worktree-change hot path.
 fn untracked_diff(repo: &std::path::Path) -> String {
     // NUL-separated list of untracked paths, honoring .gitignore via
     // --exclude-standard (so target/, node_modules/, etc. stay out).
@@ -209,33 +210,24 @@ fn new_file_mode(_path: &std::path::Path) -> &'static str {
     "100644"
 }
 
-/// Result of `compute_apply_diff`: the classified diff lines plus an
-/// optional human-readable note (e.g., the session-start anchor was lost
-/// and we fell back to `git diff HEAD`).
-#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+/// What the plugin capability `compute_apply_diff` returns: the classified
+/// diff lines plus an optional human-readable note (e.g., the session-start
+/// anchor was lost and we fell back to `git diff HEAD`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ComputeApplyDiffResult {
     pub lines: Vec<DiffLine>,
     pub note: Option<String>,
 }
 
-/// Run `git diff --no-color <session_start_sha>` (falling back to
+/// The plugin capability `compute_apply_diff` (the plugin proxy's catalog
+/// arm, tauri_cmd/plugin_api.rs; the Apply tab's own diff was removed
+/// 2026-12): run `git diff --no-color <session_start_sha>` (falling back to
 /// `git diff HEAD` if the anchor was never captured) inside the session's
 /// `working_repo_path`, then classify each line via [`parse_diff_lines`].
 ///
 /// Returns an empty `lines` Vec with a note if the diff is empty, the
 /// session isn't running, or the session has no working repo. Errors only
 /// when the git invocation itself can't be spawned.
-#[tauri::command]
-#[specta::specta]
-pub async fn compute_apply_diff(
-    core: tauri::State<'_, Arc<CoreAppState>>,
-    session_id: String,
-) -> Result<ComputeApplyDiffResult, AppError> {
-    compute_apply_diff_inner(&core, session_id).await
-}
-
-/// Shared logic behind the `compute_apply_diff` command and the plugin
-/// proxy's catalog arm (tauri_cmd/plugin_api.rs).
 pub(crate) async fn compute_apply_diff_inner(
     core: &CoreAppState,
     session_id: String,
@@ -269,7 +261,7 @@ pub(crate) async fn compute_apply_diff_inner(
             let mut diff = String::from_utf8_lossy(&out.stdout).into_owned();
             // Append add-only diffs for untracked/new files — the `git diff`
             // above is tracked-only, so without this a brand-new file (`??` in
-            // `git status`) is invisible in the Apply tab.
+            // `git status`) is missing from the diff the plugin reads.
             diff.push_str(&untracked_diff(&repo));
             Ok((diff, note))
         },

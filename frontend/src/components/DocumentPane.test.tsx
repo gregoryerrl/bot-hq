@@ -46,8 +46,6 @@ function renderTray(rows: SessionTrayView[], participants: unknown[] = []) {
   mockInvoke.mockImplementation((cmd: string) => {
     if (cmd === "list_session_tray") return Promise.resolve(rows);
     if (cmd === "discard_choice") return Promise.resolve(true);
-    if (cmd === "compute_apply_diff")
-      return Promise.resolve({ lines: [], note: null });
     if (cmd === "list_session_participants") return Promise.resolve(participants);
     // session_doc_search and friends are list-shaped; the pane filters them.
     return Promise.resolve([]);
@@ -368,8 +366,6 @@ describe("custom document tabs", () => {
           phase ? docs.filter((d) => d.phase === phase) : docs,
         );
       }
-      if (cmd === "compute_apply_diff")
-        return Promise.resolve({ lines: [], note: null });
       return Promise.resolve([]);
     });
     const qc = new QueryClient({
@@ -418,7 +414,6 @@ describe("custom document tabs", () => {
     };
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "session_doc_search") return Promise.resolve([...docs, eod]);
-      if (cmd === "compute_apply_diff") return Promise.resolve({ lines: [], note: null });
       return Promise.resolve([]);
     });
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -494,7 +489,6 @@ describe("custom document tabs", () => {
       if (cmd === "session_doc_save")
         return Promise.reject(new Error("`plan` is a phase name — the I/P/A/V documents are the participants'"));
       if (cmd === "session_doc_search") return Promise.resolve(docs);
-      if (cmd === "compute_apply_diff") return Promise.resolve({ lines: [], note: null });
       return Promise.resolve([]);
     });
     fireEvent.click(await screen.findByRole("button", { name: "New custom document" }));

@@ -111,8 +111,7 @@ below.
 - Substantive work walks four phases — **Investigate → Plan → Apply →
   Verify** — shown as a chip on the session. Each phase leaves a document
   in the matching **I/P/A/V tab**: the investigation record, the plan, the
-  deliverable (the **A** tab also renders the session's live `git diff`,
-  color-coded), and the verification evidence. Participants vote to
+  deliverable, and the verification evidence. Participants vote to
   advance; the chip moves on consensus.
 - The **Workspace / Context / Terminal** subtabs show the working tree,
   what the agents retrieved from your Context Library, and a real

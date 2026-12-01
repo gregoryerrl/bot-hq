@@ -87,8 +87,7 @@ Verify** — and you can watch it happen.
 Each phase leaves behind a **session document** — a short write-up of what was
 found, planned, done, or verified. The session view has an **I / P / A / V tab** for
 each phase, so you can open any one and read the agents' own account instead of
-scrolling back through chat. The Apply tab also renders a live, color-coded `git
-diff` of the session's work, so you can eyeball the real changes at a glance.
+scrolling back through chat.
 
 IPAV isn't bureaucracy — it's there so an AI change can't ship on momentum. The plan
 gets reviewed before the code exists; the result gets verified before it's called

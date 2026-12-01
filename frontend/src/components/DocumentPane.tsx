@@ -11,11 +11,10 @@ import { Markdown } from "./Markdown";
 import { ErrorBanner } from "./ErrorBanner";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FileViewerDialog, fileArgsInCommand } from "./FileViewerDialog";
-import { CheckIcon, ChevronRightIcon, PlusIcon, TrashIcon, WarnIcon } from "./icons";
+import { CheckIcon, PlusIcon, TrashIcon, WarnIcon } from "./icons";
 import { Button } from "./ui/Button";
 import { cn } from "../lib/cn";
 import { formatRelative, formatTimestamp } from "../lib/time";
-import { groupDiffByFile, type DiffLine } from "../lib/diffGroups";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { Skeleton } from "./ui/Skeleton";
 import type {
@@ -50,11 +49,6 @@ interface DocumentPaneProps {
    * back to a phase as before.
    */
   openTraySignal?: number;
-}
-
-interface ComputeApplyDiffResult {
-  lines: DiffLine[];
-  note: string | null;
 }
 
 export const DocumentPane = memo(function DocumentPane({
@@ -116,16 +110,6 @@ export const DocumentPane = memo(function DocumentPane({
       customSlug ? (customDocs.find((d) => d.slug === customSlug) ?? null) : null,
     [customDocs, customSlug],
   );
-  // Apply tab gets a live git diff above the phase=apply session docs.
-  // Refetches on session change; Apply tab visibility doesn't matter for the
-  // query — TanStack Query caches it for instant switch-back.
-  const { data: applyDiff, error: diffError } =
-    useTauriQuery<ComputeApplyDiffResult>(
-      "compute_apply_diff",
-      { sessionId },
-      { enabled: !!sessionId && activePhase === "apply" },
-    );
-
   // Stable ref across unrelated re-renders (the Tray toggle) so the
   // memoized <Markdown> children below aren't needlessly reconciled (O7).
   const activeDocs = useMemo(
@@ -342,14 +326,6 @@ export const DocumentPane = memo(function DocumentPane({
           />
         ) : (
           <>
-            {activePhase === "apply" &&
-              (diffError ? (
-                <p className="mb-3 font-code-sm text-code-sm text-on-error-container">
-                  Couldn't compute the diff: {diffError.message}
-                </p>
-              ) : (
-                <ApplyDiffBlock diff={applyDiff ?? null} />
-              ))}
             {activeDocs.length === 0 ? (
               docsError ? (
                 <p className="font-code-sm text-code-sm text-on-error-container">
@@ -360,7 +336,7 @@ export const DocumentPane = memo(function DocumentPane({
                   className="space-y-2"
                   rowClassName="h-4 rounded bg-surface-container"
                 />
-              ) : activePhase === "apply" && applyDiff?.lines.length ? null : (
+              ) : (
                 <p className="font-code-sm text-code-sm text-muted">
                   No {activePhase} documents yet.
                 </p>
@@ -547,126 +523,6 @@ function CustomDocPill({
       )}
       <span className="truncate">{slug}</span>
     </button>
-  );
-}
-
-// GitHub dark-mode palette: green adds, red removes, blue hunk headers,
-// yellow file headers, muted context. Mirrors the Rust diff classifier
-// `parse_diff_lines` in `tauri_cmd/docs.rs`.
-const diffLineClass: Record<string, string> = {
-  add: "bg-success/10 text-success",
-  remove: "bg-error/10 text-error",
-  hunk: "bg-tertiary/10 text-tertiary",
-  file: "text-warning",
-  context: "text-on-surface-variant",
-};
-
-function ApplyDiffBlock({ diff }: { diff: ComputeApplyDiffResult | null }) {
-  // Per-file collapse state, keyed by group index. Reset whenever the diff
-  // changes (new session / fresh apply) so each visit starts fully expanded.
-  const [closed, setClosed] = useState<Set<number>>(() => new Set());
-  useEffect(() => {
-    setClosed(new Set());
-  }, [diff]);
-
-  // Grouping is O(diff lines) — derive it once per diff, not on every render
-  // (collapse toggles and parent re-renders would otherwise re-scan a
-  // potentially thousands-of-lines diff).
-  const groups = useMemo(
-    () => (diff ? groupDiffByFile(diff.lines) : []),
-    [diff],
-  );
-
-  if (!diff) {
-    return (
-      <p className="mb-6 font-code-sm text-code-sm text-muted">Loading diff…</p>
-    );
-  }
-  if (diff.lines.length === 0) {
-    return (
-      <p className="mb-6 font-code-sm text-code-sm text-muted">
-        {diff.note ?? "(no changes)"}
-      </p>
-    );
-  }
-  // "All closed" drives the toggle's label/action. A fresh `closed` set means
-  // everything is open → button reads "Collapse all".
-  const allClosed = groups.length > 0 && closed.size === groups.length;
-  const toggleAll = () =>
-    setClosed(allClosed ? new Set() : new Set(groups.map((_, i) => i)));
-  return (
-    <section className="mb-6 rounded border border-outline-variant bg-surface-container-lowest">
-      <header className="flex items-center justify-between gap-2 border-b border-outline-variant px-3 py-1.5 font-label-caps text-label-caps text-on-surface-variant">
-        <span>git diff{diff.note ? ` — ${diff.note}` : ""}</span>
-        {groups.length > 1 && (
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={toggleAll}
-            className="shrink-0"
-            title={allClosed ? "Expand all files" : "Collapse all files"}
-          >
-            {allClosed ? "Expand all" : "Collapse all"}
-          </Button>
-        )}
-      </header>
-      <div className="divide-y divide-outline-variant">
-        {groups.map((g, gi) => (
-          <details
-            key={gi}
-            open={!closed.has(gi)}
-            // Sync native toggle (user clicking a file header) back into state so
-            // the collapse-all label stays accurate when files are toggled by hand.
-            onToggle={(e) => {
-              const isOpen = e.currentTarget.open;
-              setClosed((prev) => {
-                const next = new Set(prev);
-                if (isOpen) next.delete(gi);
-                else next.add(gi);
-                return next;
-              });
-            }}
-            className="group"
-          >
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-code-sm text-code-sm hover:bg-surface-container-low">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span
-                  aria-hidden
-                  className="text-on-surface-variant transition-transform group-open:rotate-90"
-                >
-                  <ChevronRightIcon className="size-3" />
-                </span>
-                <span className="truncate font-code-sm text-warning">
-                  {g.file}
-                </span>
-              </span>
-              <span className="shrink-0 font-code-sm text-code-sm">
-                {g.adds > 0 && (
-                  <span className="text-success">+{g.adds}</span>
-                )}
-                {g.adds > 0 && g.removes > 0 && " "}
-                {g.removes > 0 && (
-                  <span className="text-error">−{g.removes}</span>
-                )}
-              </span>
-            </summary>
-            <pre className="whitespace-pre-wrap break-words px-3 py-2 font-code-sm text-code-sm leading-relaxed">
-              {g.lines.map((line, i) => (
-          <div
-            key={i}
-            className={cn(
-              "whitespace-pre-wrap",
-              diffLineClass[line.kind] ?? "text-on-surface-variant",
-            )}
-          >
-            {line.text || " "}
-          </div>
-              ))}
-            </pre>
-          </details>
-        ))}
-      </div>
-    </section>
   );
 }
 

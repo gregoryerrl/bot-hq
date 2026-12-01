@@ -207,7 +207,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         docs::session_doc_search,
         docs::session_doc_save,
         docs::session_doc_delete,
-        docs::compute_apply_diff,
         docs::validate_model,
         // Plugins
         plugins::preview_plugin_manifest,

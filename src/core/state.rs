@@ -309,9 +309,8 @@ pub struct AppState {
     /// at startup; no contention.
     pub app_handle: std::sync::OnceLock<tauri::AppHandle>,
     /// Populated from Tauri's `setup()` once the filesystem watcher is up. The
-    /// session spawn/close paths register + unregister working repos here so each
-    /// session's Apply-tab diff updates live. `OnceLock` — write-once at startup,
-    /// like `app_handle`.
+    /// plugin lifecycle registers + unregisters served dirs here. `OnceLock` —
+    /// write-once at startup, like `app_handle`.
     pub fs_watcher: std::sync::OnceLock<crate::tauri_events::WatcherHandle>,
     /// Sessions awaiting a post-cancel reconciliation nudge (interrupt redesign,
     /// Batch 3.1). `cancel_session_turn` inserts; the next `broadcast` consumes
@@ -719,7 +718,6 @@ impl AppState {
                 }
                 anyhow::bail!("session {session_id} closed while its agents were spawning");
             }
-            self.watch_session_repo(session_id, &handle);
             sessions.insert(session_id.to_string(), handle);
         }
         // The path a RELAUNCH takes: this is where a session that was mid-stage
@@ -1305,17 +1303,6 @@ impl AppState {
         }
     }
 
-    /// Register a session's working repo with the filesystem watcher so its
-    /// Apply-tab diff updates live on file changes. No-op if the watcher isn't up
-    /// yet or the session has no working repo.
-    fn watch_session_repo(&self, id: &str, handle: &SessionHandle) {
-        if let (Some(watcher), Some(repo)) =
-            (self.fs_watcher.get(), handle.working_repo_path.as_ref())
-        {
-            watcher.add_repo(id, repo.clone());
-        }
-    }
-
     /// Close a session — both the user's Close button (`tauri_cmd::sessions`)
     /// and the agent's own `close_session` MCP tool (via the control-event
     /// worker in `main.rs`) land here.
@@ -1751,10 +1738,6 @@ impl AppState {
         self.staged_responses.lock().await.remove(id);
         if let Err(e) = self.storage.set_staged_message(id, None).await {
             tracing::warn!(?e, session_id = %id, "clearing the closed session's staged message failed");
-        }
-        // Stop live-watching this session's working repo.
-        if let Some(watcher) = self.fs_watcher.get() {
-            watcher.remove_repo(id);
         }
         // Reap the session's PTY terminal alongside the agent subprocesses.
         self.terminals.kill_and_remove(id).await;
@@ -3027,8 +3010,9 @@ impl AppState {
         Some(phase)
     }
 
-    /// HEAD SHA captured when this session was spawned, used by the session
-    /// view's Apply tab to diff "everything applied this session". Returns
+    /// HEAD SHA captured when this session was spawned, used by the plugin
+    /// capability `compute_apply_diff` to diff "everything applied this
+    /// session". Returns
     /// None when no working repo, no `.git/`, the spawn-time capture failed,
     /// or the session has already closed.
     pub async fn session_start_sha(&self, session_id: &str) -> Option<String> {
@@ -3040,7 +3024,7 @@ impl AppState {
     }
 
     /// Working-repo path for a live session, or None if no repo / not running.
-    /// Pairs with `session_start_sha` for the Apply-tab `git diff` invocation.
+    /// Pairs with `session_start_sha` for the plugin capability's `git diff`.
     pub async fn working_repo_path(&self, session_id: &str) -> Option<std::path::PathBuf> {
         self.sessions
             .lock()

@@ -735,15 +735,16 @@ broadcast-subscriber bridge in `src/tauri_events/` translates
 
 **Live freshness (filesystem watcher + command emits):** beyond the bridge event
 stream, a filesystem watcher (`src/tauri_events/fs_watcher.rs` — one
-`notify-debouncer-mini` over the CL dir + per-session repos, re-indexing the affected
+`notify-debouncer-mini` over the CL dir + enabled plugins' served dirs, re-indexing the affected
 scope before it emits) and direct `app.emit` calls from mutating Tauri commands
 (`project:changed` / `model:changed`) drive UI updates that bypass the bridge. All three
 channels converge on `Providers.tsx` GlobalEventSync key-set invalidation, so the CL
-tree/editor, the Apply-tab `git diff`, and the project/session/model lists refresh on
+tree/editor and the project/session/model lists refresh on
 external change without polling — the 60s `refetchInterval`s were dropped; only the
-plugin heartbeat (10s) + a broadcast-`Lagged` `session:resync` backstop remain. Working-
-repo churn is filtered by an ignore-list (`target`/`node_modules`/`.git`/dotdirs) so
-builds don't thrash the A-tab diff. (Shipped 2026-06-15.)
+plugin heartbeat (10s) + a broadcast-`Lagged` `session:resync` backstop remain. Build
+churn under a watched dir is filtered by an ignore-list (`target`/`node_modules`/`.git`/
+dotdirs). (Shipped 2026-06-15. Session repos were watched too, for the Apply tab's
+live diff, until that diff was removed 2026-12.)
 
 **Topbar:** `Dashboard | Context Library | Plugins | Settings`.
 
@@ -771,7 +772,8 @@ composer's slot shows a **Reopen** bar — the one control that applies — whos
 slot, so the fresh roster is never nudged into re-closing), resets the IPAV
 phase, posts a REOPENED system row for the respawned roster's bearings, and
 respawns via `--resume` (1.0.0 Batch 1; an already-open row is a success
-no-op). The Apply-tab diff anchor `session_start_sha` persists write-once
+no-op). The diff anchor `session_start_sha` (read by the plugin capability
+`compute_apply_diff`) persists write-once
 (0070), so a reopen never rebaselines it. Chronological chat: all
 messages (user, each participant, phase_change)
 interleaved by `created_at`; each participant's colour is one of an 8-hue
@@ -791,10 +793,10 @@ archived versions (`<slug>@<n>`) are not tabs. A custom doc written with
 is one of the user's action items: its pill carries a FOR YOU badge. It
 archives with the session like any other document, and the close card names it
 with the custom documents not in the Context Library. Each IPAV tab renders matching
-`session_documents` rows; counts surface on the chips. The A tab also renders
-the live color-coded `git diff` for the session's working repo via the
-`compute_apply_diff` Tauri command (`src/tauri_cmd/docs.rs`, parser
-`parse_diff_lines`), consumed by `DocumentPane.tsx`.
+`session_documents` rows; counts surface on the chips. (The A tab's live
+colour-coded `git diff` was removed 2026-12; a plugin granted
+`compute_apply_diff` can still read a session's diff,
+`tauri_cmd/docs.rs::compute_apply_diff_inner`.)
 
 **Context Library tab:** two Settings-style subtabs — **Library Tree** |
 **Context Manager** — whose pill row is the page header (no panel repeats
@@ -1987,7 +1989,7 @@ session and instruct it.
   `working_repo_path.file_name()` — the worktree must map to the same
   project for policy + CL.
 - **Row model:** `sessions.working_repo_path` = the WORKTREE (the path
-  agents run in — action_gate, hook install, A-tab diff, and project
+  agents run in — action_gate, hook install, a plugin's diff read, and project
   derivation all read it unchanged); `sessions.base_repo_path` = the repo
   it was carved from (NULL = direct mode). Placement is decided at create
   (`tauri_cmd/sessions.rs::resolve_session_placement`); the worktree is

@@ -440,6 +440,10 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   feedback row can no longer be reopened from the app.
 - **The TL;DR button on a session document**, and the one-shot background
   summary it ran.
+- **The Apply tab's coloured `git diff`.** The Apply tab shows the Apply
+  documents only; read a session's changes in its commits or your own git
+  client. bot-hq no longer watches session repositories for file changes. A
+  plugin granted `compute_apply_diff` can still read a session's diff.
 
 ### Fixed
 

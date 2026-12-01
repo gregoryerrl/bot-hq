@@ -7,8 +7,8 @@
 //! runs on `worktree add`. None of that is cloned from a remote — but a
 //! repository delivered as a directory (an archive, a shared drive, a
 //! template) carries its `.git/config` and hooks with it, and bot-hq runs
-//! these commands the moment a session opens the Apply tab or a worktree is
-//! created, before the user has run anything from the repo themselves
+//! these commands the moment a session spawns, a plugin reads its diff or a
+//! worktree is created, before the user has run anything from the repo themselves
 //! (2026-09-06 sweep, S6).
 //!
 //! So every invocation bot-hq makes without the user asking for THAT command

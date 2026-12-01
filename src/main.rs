@@ -666,8 +666,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     }
                 },
             ) {
-                // Stash the handle so the session spawn/close paths can register
-                // working repos for live A-tab diffs (Phase 3).
+                // Stash the handle so the plugin lifecycle commands can register
+                // served dirs later.
                 Ok(handle) => {
                     // Seed watches for already-enabled plugins' served dirs so
                     // `plugin:assets_changed` fires from boot (install/enable
@@ -680,7 +680,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     let _ = core_for_setup.fs_watcher.set(handle);
                 }
                 Err(e) => {
-                    tracing::warn!(?e, "fs watcher failed to start; CL + A-tab fall back to polling");
+                    tracing::warn!(?e, "fs watcher failed to start; CL views fall back to polling");
                 }
             }
             // Control-event consumer for the agent-facing `close_session` /
