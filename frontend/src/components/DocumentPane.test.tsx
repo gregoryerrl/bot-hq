@@ -440,7 +440,7 @@ describe("custom document tabs", () => {
   // delete and create; the I/P/A/V documents stay the participants'.
   it("lets the user edit a custom document, and offers no editor on a phase doc", async () => {
     renderDocs();
-    // Phase doc: TL;DR only.
+    // Phase doc: no editor.
     expect(await screen.findByText("apply doc")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     // Custom doc: Edit → textarea → Save calls session_doc_save with the body.

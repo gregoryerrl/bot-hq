@@ -217,7 +217,7 @@ session-scoped state.
 
 **The child's account is explicit (migration 0090).** Before any env of its
 own, every spawn — the live participant (`agents/spawn.rs::build_command`) and
-the one-shot summarizer / Models "Test connection" probe
+the Models "Test connection" probe
 (`tauri_cmd/docs.rs::headless_claude_cmd`) — runs
 `agents::spawn::apply_account_env`: the inherited auth/billing variables
 (`AUTH_ENV_SCRUB`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,

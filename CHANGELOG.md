@@ -438,6 +438,8 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   harness feedback (`file_feedback`) and close it with a reason
   (`resolve_feedback`); neither has a page in the app any more, and a closed
   feedback row can no longer be reopened from the app.
+- **The TL;DR button on a session document**, and the one-shot background
+  summary it ran.
 
 ### Fixed
 

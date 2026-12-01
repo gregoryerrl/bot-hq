@@ -13,7 +13,6 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { FileViewerDialog, fileArgsInCommand } from "./FileViewerDialog";
 import { CheckIcon, ChevronRightIcon, PlusIcon, TrashIcon, WarnIcon } from "./icons";
 import { Button } from "./ui/Button";
-import { Dialog } from "./ui/Dialog";
 import { cn } from "../lib/cn";
 import { formatRelative, formatTimestamp } from "../lib/time";
 import { groupDiffByFile, type DiffLine } from "../lib/diffGroups";
@@ -127,7 +126,7 @@ export const DocumentPane = memo(function DocumentPane({
       { enabled: !!sessionId && activePhase === "apply" },
     );
 
-  // Stable ref across unrelated re-renders (Tray toggle, TL;DR state) so the
+  // Stable ref across unrelated re-renders (the Tray toggle) so the
   // memoized <Markdown> children below aren't needlessly reconciled (O7).
   const activeDocs = useMemo(
     () => allDocs.filter((d) => d.phase === activePhase),
@@ -201,27 +200,6 @@ export const DocumentPane = memo(function DocumentPane({
       trayEntries.filter((e) => e.status === "pending" && isTrayItem(e)).length,
     [trayEntries],
   );
-
-  // One-shot "TL;DR" summary of a doc, rendered in a dispose-on-close dialog.
-  // The backend `summarize_session_doc` runs a headless model in the
-  // background; we just hold the latest request's status here.
-  const [summary, setSummary] = useState<{
-    slug: string;
-    status: "loading" | "done" | "error";
-    text: string;
-  } | null>(null);
-  const runSummary = async (slug: string) => {
-    setSummary({ slug, status: "loading", text: "" });
-    try {
-      const text = await invoke<string>("summarize_session_doc", {
-        sessionId,
-        slug,
-      });
-      setSummary({ slug, status: "done", text });
-    } catch (e) {
-      setSummary({ slug, status: "error", text: errorMessage(e) });
-    }
-  };
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-surface-container-lowest/50">
@@ -359,8 +337,6 @@ export const DocumentPane = memo(function DocumentPane({
           <DocArticle
             key={customDoc.slug}
             doc={customDoc}
-            summary={summary}
-            onSummarize={runSummary}
             onSave={(body) => saveDoc(customDoc.slug, body)}
             onDelete={() => setDeleteTarget(customDoc.slug)}
           />
@@ -391,12 +367,7 @@ export const DocumentPane = memo(function DocumentPane({
               )
             ) : (
               activeDocs.map((doc) => (
-                <DocArticle
-                  key={doc.id}
-                  doc={doc}
-                  summary={summary}
-                  onSummarize={runSummary}
-                />
+                <DocArticle key={doc.id} doc={doc} />
               ))
             )}
           </>
@@ -418,13 +389,6 @@ export const DocumentPane = memo(function DocumentPane({
         }}
         onCancel={() => setDeleteTarget(null)}
       />
-      <SummaryDialog
-        open={summary !== null}
-        slug={summary?.slug ?? ""}
-        status={summary?.status ?? "loading"}
-        text={summary?.text ?? ""}
-        onClose={() => setSummary(null)}
-      />
     </div>
   );
 });
@@ -437,23 +401,18 @@ function isArchivedVersion(slug: string): boolean {
 }
 
 /** One document — a phase doc under its phase, or a custom doc under its own
- *  tab — with the TL;DR affordance and its last-write time. */
+ *  tab — with its last-write time. */
 function DocArticle({
   doc,
-  summary,
-  onSummarize,
   onSave,
   onDelete,
 }: {
   doc: SessionDocumentView;
-  summary: { slug: string; status: "loading" | "done" | "error" } | null;
-  onSummarize: (slug: string) => void;
   /** Present for a CUSTOM document only (round 12): the user may edit it. */
   onSave?: (body: string) => Promise<boolean>;
   /** Present for a CUSTOM document only (round 12): the user may delete it. */
   onDelete?: () => void;
 }) {
-  const loading = summary?.slug === doc.slug && summary.status === "loading";
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(doc.body);
   const [saving, setSaving] = useState(false);
@@ -465,15 +424,6 @@ function DocArticle({
           {doc.slug}
         </h4>
         <div className="flex shrink-0 items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => onSummarize(doc.slug)}
-            disabled={loading}
-            title="Summarize this document (TL;DR) with a background model"
-          >
-            {loading ? "…" : "TL;DR"}
-          </Button>
           {editable && !editing && (
             <Button
               variant="secondary"
@@ -597,56 +547,6 @@ function CustomDocPill({
       )}
       <span className="truncate">{slug}</span>
     </button>
-  );
-}
-
-// One-shot TL;DR modal on the one Dialog (S2f), display-only (a single
-// Close). The scrim, the close button and Escape all dismiss; the caller
-// clears its state on close, disposing the summary.
-function SummaryDialog({
-  open,
-  slug,
-  status,
-  text,
-  onClose,
-}: {
-  open: boolean;
-  slug: string;
-  status: "loading" | "done" | "error";
-  text: string;
-  onClose: () => void;
-}) {
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={
-        <>
-          TL;DR — {slug}{" "}
-          <span className="ml-1 font-label-caps text-label-caps text-on-surface-variant">
-            summary
-          </span>
-        </>
-      }
-      size="md"
-      footer={
-        <Button variant="secondary" size="md" onClick={onClose}>
-          Close
-        </Button>
-      }
-    >
-      <div className="min-h-[3rem] font-body-md text-body-md text-muted">
-        {status === "loading" ? (
-          <p className="animate-pulse">Summarizing…</p>
-        ) : status === "error" ? (
-          <p className="text-on-error-container">
-            Couldn't summarize: {text}
-          </p>
-        ) : (
-          <Markdown>{text}</Markdown>
-        )}
-      </div>
-    </Dialog>
   );
 }
 

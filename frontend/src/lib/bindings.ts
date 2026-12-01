@@ -1964,22 +1964,6 @@ async computeApplyDiff(sessionId: string) : Promise<Result<ComputeApplyDiffResul
 }
 },
 /**
- * Summarize a session document via a one-shot, headless `claude -p` call —
- * a TL;DR for users who don't want to read the full I/P/A/V doc. The model is
- * the session's slot-0 participant's, then that agent's config (same chain the
- * live agents use, via [`resolve_spawn_config`]). Bounded by a 60s timeout; the child is
- * killed on drop. Runs `--max-turns 1 --strict-mcp-config` so it cannot loop,
- * use tools, or touch MCP — a pure text response.
- */
-async summarizeSessionDoc(sessionId: string, slug: string) : Promise<Result<string, AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("summarize_session_doc", { sessionId, slug }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
  * Pre-flight check a saved model before a session uses it (B5): a one-shot,
  * headless `claude -p` ping through the model's resolved env (token + gateway,
  * via the same normalizing proxy live agents use). Surfaces a bad token, wrong

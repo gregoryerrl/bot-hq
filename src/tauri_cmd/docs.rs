@@ -291,85 +291,10 @@ pub(crate) async fn compute_apply_diff_inner(
     })
 }
 
-/// Summarize a session document via a one-shot, headless `claude -p` call —
-/// a TL;DR for users who don't want to read the full I/P/A/V doc. The model is
-/// the session's slot-0 participant's, then that agent's config (same chain the
-/// live agents use, via [`resolve_spawn_config`]). Bounded by a 60s timeout; the child is
-/// killed on drop. Runs `--max-turns 1 --strict-mcp-config` so it cannot loop,
-/// use tools, or touch MCP — a pure text response.
-#[tauri::command]
-#[specta::specta]
-pub async fn summarize_session_doc(
-    bridge: tauri::State<'_, Arc<SignalingBridge>>,
-    storage: tauri::State<'_, Arc<Storage>>,
-    session_id: String,
-    slug: String,
-) -> Result<String, AppError> {
-    let Some(doc) = bridge.session_doc_read(&session_id, &slug).await? else {
-        return Err(AppError::Internal(format!(
-            "no document '{slug}' in this session"
-        )));
-    };
-
-    // The model the session's FIRST participant runs on; else
-    // `resolve_spawn_config` falls through to the hardcoded default.
-    //
-    // rc3 D10: this read `sessions.slot0_model_id`, which the create paths no
-    // longer write — it would have silently degraded to the app default on every
-    // session. The roster is where a participant's model lives now, and slot 0
-    // is the same participant the old column named. Round 9: it also read the
-    // `default_model_id` app setting first — a key nothing has WRITTEN since
-    // rc3 D8 retired the Agents tab (a role owns its default model), so that
-    // branch was dead; dropped rather than kept as a promise.
-    // The summarizer is claude-code's (⛔ not the Codex connector's), so the
-    // participant it bills is the first one that runs through claude-code —
-    // a Codex participant's home is not a Claude account, and its GPT model
-    // id is not one `claude -p` can run. A roster with no claude-code
-    // participant summarises on the app default, in the default dir.
-    // The summarizer is a one-off subprocess, not a session participant; the
-    // name is only the label `resolve_spawn_config` puts on the config it
-    // returns and the `agent_configs` key it may fall back to. The model row
-    // (not the participant's spawn record, which a never-spawned row leaves
-    // at its default) says which connector a participant runs through.
-    let roster = storage.participants_for_session(&session_id).await.unwrap_or_default();
-    let mut slot0 = None;
-    let mut cfg = None;
-    for p in &roster {
-        let model_id = p.model_id.clone().filter(|m| !m.is_empty());
-        let candidate =
-            crate::core::session::resolve_spawn_config(&storage, "doc-summarizer", model_id.as_deref()).await;
-        if candidate.runtime() == crate::agents::runtime::Runtime::ClaudeCode {
-            slot0 = Some(p.clone());
-            cfg = Some(candidate);
-            break;
-        }
-    }
-    let mut cfg = match cfg {
-        Some(c) => c,
-        None => crate::core::session::resolve_spawn_config(&storage, "doc-summarizer", None).await,
-    };
-    // It bills the SESSION's account (0090): the config dir slot 0 was spawned
-    // into, when recorded, else the model row's. Without this a session on a
-    // second account would have its summaries billed to the default one.
-    if let Some(dir) = slot0.as_ref().and_then(|p| p.account_dir_at_spawn.clone()) {
-        cfg.claude_config_dir = (!dir.is_empty()).then_some(dir);
-    }
-
-    let prompt = format!(
-        "Summarize the document below in 3-5 concise, plain-English bullet points \
-         (a TL;DR). Output only the bullet points, nothing else.\n\n---\n{}\n---",
-        doc.body
-    );
-
-    tokio::time::timeout(Duration::from_secs(60), run_summarizer(cfg, prompt))
-        .await
-        .map_err(|_| AppError::Internal("summary timed out after 60s".into()))?
-}
-
 /// Build a one-shot, tool-free headless `claude -p` command carrying the
 /// resolved model's env (model id + token + gateway via the normalizing proxy,
 /// exactly as live-agent spawn does — see `agents::spawn::build_command`).
-/// Shared by the doc summarizer and the model pre-flight probe (B5).
+/// Used by the model pre-flight probe (B5).
 fn headless_claude_cmd(cfg: &AgentConfig, prompt: &str) -> tokio::process::Command {
     let mut cmd = crate::process::tokio_command("claude");
     // The same two scrubs live spawn runs FIRST (`agents::spawn::build_command`):
@@ -403,32 +328,6 @@ fn headless_claude_cmd(cfg: &AgentConfig, prompt: &str) -> tokio::process::Comma
         cmd.env("ANTHROPIC_BASE_URL", base);
     }
     cmd
-}
-
-/// Spawn the one-shot summarizer subprocess with the resolved model's env and
-/// return its trimmed stdout. Separated so the timeout wrapper above stays terse.
-async fn run_summarizer(cfg: AgentConfig, prompt: String) -> Result<String, AppError> {
-    crate::agents::spawn::ensure_claude_runnable("claude")
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let out = headless_claude_cmd(&cfg, &prompt)
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to spawn claude: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "summarizer exited with {}: {}",
-            out.status,
-            stderr.trim()
-        )));
-    }
-    let summary = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if summary.is_empty() {
-        return Err(AppError::Internal(
-            "summarizer returned no output".into(),
-        ));
-    }
-    Ok(summary)
 }
 
 /// Outcome of a pre-flight model probe (B5).
