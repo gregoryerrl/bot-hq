@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, files, findings, meeting, menu_bar, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
+    claude_config, cl, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -122,9 +122,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_checkout_trust_ping,
         native::native_task_view_open,
         native::native_task_view_close,
-        menu_bar::menu_bar_get,
-        menu_bar::menu_bar_set,
-        menu_bar::menu_bar_hide_ready,
         // Agent configs
         // Roles tab (rc3 D8: the Roles tab owns the default model)
         roles::list_roles,

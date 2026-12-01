@@ -472,28 +472,6 @@ fn log_exit(word: &ExitWord) {
     }
 }
 
-/// What the menu bar's line needs of the area at this moment: where it
-/// stands, and what `checked` reads of it when it is ready (the watcher's
-/// last look).
-///
-/// Nothing of the area is held once this has returned. Whoever shows the
-/// line may then wait for the app's main thread, and at the app's exit that
-/// thread waits for the area's end, which waits for every command that is
-/// still let in. So the reading is let in, reads, and is counted out again
-/// before anything is shown.
-pub fn tasks_now<A: Ends>(native: &Handle<A>, checked: impl FnOnce(&A) -> Health) -> crate::menu_bar::Tasks {
-    use crate::menu_bar::{Checked, Standing as Stands, Tasks};
-    let standing = match native.standing() {
-        Standing::Starting => Stands::Starting,
-        Standing::Ready => Stands::Ready,
-        Standing::Unavailable(why) => Stands::Unavailable(why),
-        Standing::Closing | Standing::Closed(_) => Stands::Closing,
-    };
-    // One letting in for the reading: it does not wait, and keeps nothing.
-    let health = native.admit().ok().map(|area| checked(&area));
-    Tasks { standing, checked: health.map(|health| Checked { at: health.looked_at, list_readable: health.list_readable, trouble: health.trouble }) }
-}
-
 /// Let a command in, or say why not.
 fn admitted(handle: &NativeHandle) -> Result<Admitted<Native>, AppError> {
     handle.admit().map_err(|not_now| AppError::Internal(not_now.to_string()))
@@ -1124,52 +1102,6 @@ mod tests {
         let on_signal = rt.block_on(see_out_on_signal(&native, Duration::from_secs(2)));
         assert_eq!((on_signal, ended.load(Ordering::SeqCst)), (word, 1), "a signal after the exit ended the area a second time, or said something else");
         assert_eq!(EXIT_BUDGET, Duration::from_secs(6));
-    }
-
-    /// What the menu bar's line is given of the area: where it stands, and
-    /// the watcher's last look once it is ready. And the reading keeps no
-    /// command let in: an end of the area right after it waits for nothing.
-    #[test]
-    fn the_menu_bars_line_reads_the_area_and_keeps_nothing_of_it() {
-        use crate::menu_bar::{Checked, Standing as Stands, Tasks};
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let looked = || Health { looked_at: Some("2026-11-12T05:00:00.000Z".into()), list_readable: Some(false), trouble: Some("the list could not be read".into()) };
-        let native = Handle::<Counted>::new();
-        assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Starting, checked: None }, "an area that is not there was read");
-        {
-            let _in_the_runtime = rt.enter();
-            native.begin(move |_| async move { Ok(Counted(Arc::default())) });
-        }
-        rt.block_on(async {
-            let began = std::time::Instant::now();
-            while native.standing() != Standing::Ready {
-                assert!(began.elapsed() < Duration::from_secs(5), "the area never came up");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let checked = Checked { at: Some("2026-11-12T05:00:00.000Z".into()), list_readable: Some(false), trouble: Some("the list could not be read".into()) };
-        for _ in 0..3 {
-            assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Ready, checked: Some(checked.clone()) });
-        }
-        // Nothing is still let in: the area's end has nothing to wait for.
-        let began = std::time::Instant::now();
-        let word = rt.block_on(native.see_out(Duration::from_secs(3)));
-        assert!(word.whole && began.elapsed() < Duration::from_secs(1), "the end waited for a reading that was over: {word:?} after {:?}", began.elapsed());
-        assert_eq!(tasks_now(&native, |_| looked()), Tasks { standing: Stands::Closing, checked: None });
-
-        let unavailable = Handle::<Counted>::new();
-        {
-            let _in_the_runtime = rt.enter();
-            unavailable.begin(move |_| async move { Err("this platform has no Unix sockets".to_string()) });
-        }
-        rt.block_on(async {
-            let began = std::time::Instant::now();
-            while unavailable.standing() == Standing::Starting {
-                assert!(began.elapsed() < Duration::from_secs(5), "the start never ended");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        assert_eq!(tasks_now(&unavailable, |_| looked()), Tasks { standing: Stands::Unavailable("this platform has no Unix sockets".into()), checked: None });
     }
 
     /// Each change of where the area stands is passed on to the window as a

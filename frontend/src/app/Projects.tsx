@@ -6,7 +6,6 @@ import { useState } from "react";
 import type { NativeProjectView, ProjectPauseView, ProjectResumeView, ProjectView } from "../lib/bindings";
 import { PAUSE_ALL_WORDS, describePause, describeResume, pauseNote, projectCounts, pushWords, type Outcome } from "../lib/nativeTasks";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { MenuBarPreference } from "../components/MenuBarPreference";
 import { NoteLines, OutcomeStrip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
@@ -226,9 +225,6 @@ export function Projects() {
           </span>
         </footer>
       )}
-
-      {/* The app's own preference, not the planner's: it is offered whatever the planner's standing. */}
-      <MenuBarPreference />
     </div>
   );
 }

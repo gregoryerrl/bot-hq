@@ -149,8 +149,7 @@ session last said and the task's brief: the session is kept from going idle
 for at most 20 seconds, and a message the Driver sends it in that time
 reaches it at once. A Driver that is busy is told of that turn end later
 (below). A conversation ends with the app, or when you end it; the next one
-is told of the last turns. With bot-hq kept in the menu bar, the icon's line says first
-when a Driver waits for your answer.
+is told of the last turns.
 
 **A message for a task that has ended its turn (native tasks).** A message for
 a session that had ended its turn and sat idle used to wait until you pressed
@@ -221,17 +220,8 @@ first opens it; nothing in it is removed. A build from before this one cannot
 open it afterwards: with such a build the planner says it is unavailable, and
 the rest of bot-hq works.
 
-**Keep bot-hq in the menu bar (macOS; off unless you tick it).** A checkbox
-at the foot of the Projects screen keeps bot-hq running, with an icon in the
-menu bar, when its window is closed, so that tasks go on being checked and
-their messages delivered. The icon's menu says when tasks were last checked,
-as a clock time, and has **Show bot-hq** and **Quit bot-hq**; a warning mark
-stands beside the icon when tasks are not being checked. The window is
-hidden only once its page has put away what must not go on behind a hidden
-window: a voice meeting is paused and its microphone let go of first, and no
-meeting can be started while the window is being hidden. Quit is never
-turned into a hiding. While the preference is off nothing changes: closing
-the window ends bot-hq.
+**Keep bot-hq in the menu bar** — added on Nov 12 and removed before release
+(2026-12): closing the window ends bot-hq, as it did before.
 
 **Session meeting (voice), slice 1.** A
 **Meeting** button on a session opens a dialog where you talk with a read-only

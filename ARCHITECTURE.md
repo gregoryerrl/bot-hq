@@ -3557,8 +3557,7 @@ folder; its runs are in the Context Library's notes, not here.
   finds a run's session in its own worktree writes that down, once, and
   says a change for it.
   Its health (`Watcher::health`: when the last look ended, whether it could
-  read the list, why it failed) is what `native_health` and the menu bar's
-  line show.
+  read the list, why it failed) is what `native_health` shows.
 - **A task's terminal** (`view.rs`) is `claude attach <short id>` in one of
   the app's terminals, under the key `native:run:<run>`
   (`TerminalRegistry::ensure_command`: no session's shell can have that key,
@@ -3704,58 +3703,12 @@ project, …}`; an operation that is not in that file's table is refused.
   `setup_close` read, answer and end it; each asks the project's own record
   whether that terminal is its setup.
 
-## The menu bar (an opt-in preference, macOS)
+## The menu bar — removed
 
-`src/menu_bar.rs`, `src/tauri_cmd/menu_bar.rs`, the checkbox
-`MenuBarPreference` at the foot of the Projects screen. Off unless the user
-switches it on (`keep_in_menu_bar` in `app_settings`). While it is off, no
-icon is made and closing the window ends the app, as it always has. While it
-is on, closing the main window hides it and the app goes on: native tasks go
-on being checked and their messages delivered, and the classic sessions go
-on as they do behind a hidden window. On other systems the app's slot for
-the owner stays empty: the preference is "not supported", and a switching is
-refused with nothing saved.
-
-- **The rule: the window is never hidden without a working way back.** One
-  `MenuBar` owns the preference, the icon and its updater; start-up, a
-  switching on and a switching off are one at a time. On: the icon first,
-  then the save, and only then does a close hide the window. Off: the hiding
-  stops first, then the window is shown, then the save, and only then does
-  the icon go. A failure leaves the state that worked; nothing is undone by a
-  write. Once the app is on its way out (Quit, ⌘Q, a signal, any exit),
-  nothing is hidden any more: a Quit is never turned into a hiding.
-- **A close hides nothing by itself.** The app holds the close back, gives
-  the asking a number (`MenuBar::hiding`) and says `menu-bar:hiding
-  {request}` to the page. The window is hidden only when the page answers
-  with that number (`menu_bar_hide_ready`): the outstanding asking only,
-  within `HIDE_WAIT` (5 s), while closing is still a hiding, asked once more
-  on the main thread at the moment of hiding. "Show bot-hq", a switching off
-  and every click on the Dock (`RunEvent::Reopen`) take an asking back.
-- **The page answers when nothing is left that must not go on behind a hidden
-  window** (`frontend/src/lib/hideGuards.ts`, `hooks/useHideToMenuBar.ts`).
-  `answerHiding` runs the registered guards (a meeting dialog pauses its
-  meeting, open or only just closed), waits for all work that keeps the
-  window (`holdWindowFor`: every microphone that is being asked for, whatever
-  became of the dialog that asked), and only then answers. From the asking
-  until the app's word on the answer nothing that needs the window is
-  started: `holdWindowFor` starts nothing, and a meeting's Start and Resume
-  say so. A guard that fails means no answer, and the window stays. A
-  microphone question that is left unanswered keeps the window for as long.
-- **The icon's menu** has a line, "Show bot-hq" and "Quit bot-hq". The line
-  says when native tasks were last CHECKED, as a clock time, or why they are
-  not being checked (`mark_of`); it is no proof that a task runs. A "⚠"
-  stands beside the icon when the planner is not available, the last check
-  failed or could not read Claude Code's list, or it is older than a minute.
-  Everything of the icon is made, changed and let go of on the app's main
-  thread; the line's updater never waits for that thread, and each icon has
-  a number no other icon has.
-- **What the checkbox shows is what the app says** (`menu_bar_get`: `supported`,
-  `wanted`, `effective`, `trouble`). The app says `menu-bar:changed` whenever
-  what stands differs from what was last noted; the checkbox listens before
-  it reads, and reads anew at every mount.
-- **Not shown by a real run yet:** the icon, hiding on close, "Show", the Dock
-  click, Quit from the icon and a live meeting's microphone going off before
-  the window goes are behind stand-ins in the tests.
+The opt-in menu-bar icon (`src/menu_bar.rs`, Nov 12) was removed in the
+2026-12 strip-down. Closing the main window ends the app again, as it did
+before that option existed, and no Dock reopen handler remains. The
+`keep_in_menu_bar` app setting is left in the database, unread.
 
 ## Future: bot-hq as a harness wrapper only (the author's direction; not built)
 
@@ -3785,7 +3738,7 @@ my own words for it". On 2026-11-24 the author asked that the documentation
 keep this vision, bot-hq as a harness wrapper only, explicit and apart from
 what is built.
 
-**What is built toward it** (§Native tasks, §The menu bar). The project
+**What is built toward it** (§Native tasks). The project
 planner over Claude Code's own background sessions: bot-hq runs no coding
 agent there, and a task works under the user's own Claude Code settings,
 with no role, ring, policy layer, Tool Gate or git hook of bot-hq's (the

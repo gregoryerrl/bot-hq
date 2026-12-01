@@ -24,12 +24,9 @@ import {
   type SessionRuntime,
 } from "./stores/runtime";
 import { useOsNotifications } from "./hooks/useOsNotifications";
-import { useHideToMenuBar } from "./hooks/useHideToMenuBar";
 
 export function Providers({ children }: { children: ReactNode }) {
   useOsNotifications();
-  // The page's answer to "may the window be hidden to the menu bar?": once, for the whole page.
-  useHideToMenuBar();
   const [queryClient] = useState(
     () =>
       new QueryClient({

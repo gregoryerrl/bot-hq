@@ -333,29 +333,6 @@ import { sendNotification } from "@tauri-apps/plugin-notification";
 
 const mockSend = vi.mocked(sendNotification);
 
-// The page's answer to "may the window be hidden to the menu bar?" (`hooks/useHideToMenuBar.ts`)
-// is mounted here, once for the whole page: without it the app would wait in vain, and a
-// window that was to be hidden would stay.
-describe("Providers — hiding the window to the menu bar", () => {
-  beforeEach(() => {
-    handlers.clear();
-    mockInvoke.mockReset();
-    mockListen.mockReset();
-    mockListen.mockImplementation(async (event: string, handler: EventCallback<unknown>) => {
-      handlers.set(event, (payload) => handler({ event, id: 0, payload } as Event<unknown>));
-      return () => {};
-    });
-    mockInvoke.mockResolvedValue([]);
-  });
-
-  it("answers the app's asking with the asking's own number", async () => {
-    renderProviders();
-    await waitFor(() => expect(handlers.has("menu-bar:hiding")).toBe(true));
-    emit("menu-bar:hiding", { request: 12 });
-    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("menu_bar_hide_ready", { request: 12 }));
-  });
-});
-
 describe("Providers — the OS-notification wire", () => {
   beforeEach(() => {
     handlers.clear();

@@ -6,7 +6,6 @@ pub mod appimage_env;
 pub mod claude_config;
 pub mod core;
 pub mod meeting;
-pub mod menu_bar;
 pub mod native;
 pub mod paths;
 pub mod plugins;

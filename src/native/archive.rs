@@ -6,8 +6,8 @@
 //! (`task_archive_events`), and nothing else: not the task's file, not its
 //! runs, not its operations or messages. A session of the task goes on as it
 //! was, its terminal stays open, its worktree stays where it is, and it
-//! counts against the project's limit exactly as before. The watcher, the
-//! runner and the menu bar never read the archive.
+//! counts against the project's limit exactly as before. The watcher and the
+//! runner never read the archive.
 //!
 //! **An explicit word, about a done task only.** Nothing archives a task by
 //! itself: not an upgrade, not a status. A task is archived when the user or
