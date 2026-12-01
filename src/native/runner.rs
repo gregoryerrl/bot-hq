@@ -179,9 +179,9 @@ pub enum Actor {
     /// grant (`app_control`, action `native`). It may ask what only the user
     /// may ask ([`Self::users_powers`]), and it is written down, and named
     /// to a task, as a Driver: never as the user. The area's own records
-    /// therefore do not tell it from the project's Driver; which controller
-    /// it was is in the classic application-control audit, beside the id of
-    /// what it asked for.
+    /// therefore do not tell it from the project Driver of earlier builds;
+    /// which controller it was is in the classic application-control audit,
+    /// beside the id of what it asked for.
     Controller,
 }
 
@@ -815,8 +815,8 @@ fn identity_doubt_of(listed: Option<&Registry>, run: &Run, session: &str, sight:
 /// look records: `runs.sight`; for `unknown` its reason
 /// (`runs.unknown_because`, `<code>: <words>`); and what puts in doubt the
 /// session a command taking the short id alone would reach
-/// (`runs.identity_doubt`, `<code>: <words>`). The planner and the Driver
-/// leave these out, so that nothing is offered that would be refused on the
+/// (`runs.identity_doubt`, `<code>: <words>`). The planner and the task
+/// tools leave these out, so that nothing is offered that would be refused on the
 /// same evidence. They are named as the planner names them: `deliver_now`,
 /// `stop`, `open` (a new terminal) and `remove`.
 ///
@@ -2200,8 +2200,6 @@ impl Runner {
         .execute(&mut *again)
         .await?;
         again.commit().await?;
-        // Queued in this change's own statements: told once the change is committed.
-        self.follow_ups.tell_queued(run);
         let report = self.pump_saved(task_id, run, &new_tag).await;
         Ok(SentAgain::Queued { tag: new_tag, report })
     }
@@ -3212,7 +3210,8 @@ impl Runner {
 
     /// The task was dropped: stop its session, if it has one that runs, or
     /// one Claude Code's service retired. A dropped task is to do nothing
-    /// more, and the Driver, who may drop a task, has no stop of its own.
+    /// more, and the task tools, which may drop a task, have no stop of
+    /// their own.
     /// `None` when there was nothing to stop, or nothing that could be told.
     ///
     /// Unlike the user's Stop it puts no hold on the task: a dropped task is
@@ -3292,8 +3291,9 @@ impl Runner {
 
     /// Pause a project: from now on nothing in it is started, woken, handed a
     /// message or settled, and every session of its tasks that is alive is
-    /// told to stop. The user's and the Driver's (for its own project). It
-    /// is undone by [`Self::resume`].
+    /// told to stop. The user's, and a controller's (the task tools'
+    /// `tasks_pause` for one project, `pause_all` for every one). It is
+    /// undone by [`Self::resume`].
     ///
     /// **The pause is written first** (`projects_native.paused_at`). Then
     /// this takes every live task of the project for its own, and the
@@ -3579,7 +3579,6 @@ impl Runner {
                 let tag = FollowUps::enqueue_own_within(&mut change, run.id, &own, &by).await?;
                 sqlx::query("UPDATE runs SET resume_owed = 0 WHERE id = ?").bind(run.id).execute(&mut *change).await?;
                 change.commit().await?;
-                self.follow_ups.tell_queued(run.id);
                 Ok(Owed::Queued(tag))
             }
         }
@@ -7787,7 +7786,7 @@ mod tests {
                 scheduled: None, prompt: None
             };
             let answered = w.queue.at_turn_end(&asked).await.unwrap();
-            assert!(matches!(answered, crate::native::followups::AtTurnEnd::Nothing { open: false, .. }), "{stop:?}: a dropped task's session was handed its message: {answered:?}");
+            assert!(matches!(answered, crate::native::followups::AtTurnEnd::Nothing { .. }), "{stop:?}: a dropped task's session was handed its message: {answered:?}");
             assert_eq!(w.states().await, ["queued 0"], "{stop:?}");
         }
 

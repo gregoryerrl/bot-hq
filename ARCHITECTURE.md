@@ -62,12 +62,11 @@ hooks). One MCP server runs in-process, for agent ↔ UI signaling.
 background sessions, one per task, and runs no participant: no ring, no roster,
 no policy layer and no hook of the sessions applies to it, and it changes
 nothing of them. "Native" here means Claude Code's own sessions; it is not the
-deleted native agent loop above. Each enabled project there also has a
-**Driver**: one Codex conversation, in text and in voice, under the user's own
-Codex login and settings, which plans the work with the user, writes and
-starts the project's tasks, and follows them and reads their reports through
-tools bot-hq answers. Both areas are in the current build, side by side; the
-sessions keep their roles, their ring and their policy layer.
+deleted native agent loop above. The user works it in its window, and a classic
+session's controller works it through `app_control`'s action `native`. (Each
+project there had a **Driver** of its own, one Codex conversation in text and
+voice; it was removed on 2026-12-02.) Both areas are in the current build, side
+by side; the sessions keep their roles, their ring and their policy layer.
 
 **Not built: bot-hq as a harness wrapper only.** That is the author's stated
 direction for bot-hq, recorded with its sources in §Future: bot-hq as a
@@ -2733,22 +2732,18 @@ agent of its own here. A task is a Claude Code background session, and
 everything done to one is a `claude` command a person could type. The area
 stands beside the sessions described above and changes nothing of them: it
 has no ring, no roster, no phases, no policy layer, no Tool Gate and no git
-hook of its own. Slice 2, the project Driver on Codex, is built in
-`src/native/driver/` (what becomes of Codex's requests, one start of its
-process, its tools, its fixed instructions, the digest of bot-hq's records
-it is told with a message, and the keepers of the projects' Drivers). A
-keeper starts a project's Driver on the first message for it, or when its
-voice is opened. The window's commands for a Driver
-(`src/tauri_cmd/native_driver.rs`) and its panel beside a project's
-planner (`DriverChat`) are described below. What the real Claude Code and
-the real Codex do is looked at by hand with
+hook of its own. Slice 2, the project Driver on Codex (one conversation
+per project, in text and voice, with tools bot-hq answered), was built and
+then removed (2026-12-02); its task tools stayed, as a classic session's
+controller's (`src/native/tools.rs`; §A classic session's controller in the
+planner). What the real Claude Code does is looked at by hand with
 `tests/native_live_test.rs`, on a throwaway project in an isolated data
 folder; its runs are in the Context Library's notes, not here.
 
 - **The border.** `src/native/` may name only the crate paths listed in
   `tests/native_border_test.rs` (the area itself, `process`, `paths`, `text`,
-  `core::terminal`, the Codex client, the meeting's readers, the command
-  error type). The ring, the policy layer, the roster and the participant
+  `core::terminal`, the meeting's text helpers, history and patch, the
+  command error type). The ring, the policy layer, the roster and the participant
   connectors are off limits. `library.rs` alone touches the signaling bridge,
   for the Context Library, and the classic pinned reader
   (`agents::helper_reads::RepoReads`), for reading its files with no symlink
@@ -2768,8 +2763,8 @@ folder; its runs are in the Context Library's notes, not here.
   its `last_seen_at` as its last sighting alive, which is exactly what they
   were. Schema 6: `runs.identity_doubt`, below under the watcher, given to no
   run by the step: the next look writes it. Schema 7: on a run
-  `failed_turn_at`, `failed_turn_error` and `recovered_to` (below, under the
-  Driver's turn ends), and `retries`, `retry_at`, `resume_owed`, which nothing
+  `failed_turn_at`, `failed_turn_error` and `recovered_to` (below, under a
+  task's turn ends), and `retries`, `retry_at`, `resume_owed`, which nothing
   reads yet; `follow_ups.by_bot_hq` and `projects_native.paused_at`,
   `paused_by`, which nothing reads yet either; and the table
   `turn_end_receipts`. The step to 7 gives each run that has not ended and has
@@ -2790,8 +2785,10 @@ folder; its runs are in the Context Library's notes, not here.
   only to read (a project's board, a task's page) and by the schema's own
   making; `tests/native_border_test.rs` holds that. Tables:
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`,
-  `task_archive_events`, `start_requests`, and for slice 2 `driver_turns` and
-  `driver_requests`. Beside it:
+  `task_archive_events`, `start_requests`, and `driver_turns` and
+  `driver_requests`: the project Driver's records, kept with their rows and
+  read by nothing since it was removed, so that the schema stays 7 and every
+  build that reads 7 still opens the file. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
   settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
   `claude` is run for what belongs to no project).
@@ -2803,12 +2800,9 @@ folder; its runs are in the Context Library's notes, not here.
   often; it runs as a task of its own. `Native::bring_up` builds in a fixed
   order: the database, the runner, the views, then what the last run of the
   app left is put right, then the hook's server listens, then the worker that
-  passes changes on, then the watcher looks. `Ends::end` ends the projects'
-  Drivers first (`Drivers::end`, `driver/keep.rs`: no new word is taken,
-  every conversation is ended, every keeper is waited for through its last
-  write, and the requests of the Drivers' hosts must be at rest), and then
-  in the reverse order (watcher, that worker, hook server, views, database),
-  each within the one deadline. A part that has not ended in time stops the ending there,
+  passes changes on, then the watcher looks. `Ends::end` ends them in the
+  reverse order (what tries the waiting starts, watcher, that worker, hook
+  server, views, database), each within the one deadline. A part that has not ended in time stops the ending there,
   before the database is closed, and the ending is `Ended::Incomplete`,
   never clean. `Incomplete` is no proof that the database is still open: the
   time can also run out while it is being closed. What an ending had to
@@ -2861,8 +2855,8 @@ folder; its runs are in the Context Library's notes, not here.
   (`Seen`); reads refuse what the meeting's reads refuse; `driver-boundaries.md`
   is never written.
 - **A done task can be archived: organization only** (`archive.rs`,
-  `native_task_archive` / `native_task_restore`, the Driver's `task_archive`
-  / `task_restore`). Archiving writes `tasks.archived_at`/`archived_by` and
+  `native_task_archive` / `native_task_restore`, the task tools'
+  `task_archive` / `task_restore`). Archiving writes `tasks.archived_at`/`archived_by` and
   one line of `task_archive_events` (`archived`, `restored` or `reopened`,
   with who and when), and nothing else: not the task's file, runs, ops or
   messages. Its session, its terminal view and its worktree go on as they
@@ -2885,16 +2879,14 @@ folder; its runs are in the Context Library's notes, not here.
   `archived` count; the planner's default list leaves archived tasks out
   and `?view=archived` lists them with Restore and a link to the task's page,
   which shows the archive history (`TaskDetail::archive`), and says when an
-  archived task's session is not over. The Driver's `tasks_list` leaves them
-  out unless `archived: true`, but names an archived task whose session is
+  archived task's session is not over. The task tools' `tasks_list` leaves
+  them out unless `archived: true`, but names an archived task whose session is
   not over beside its list (`archived_with_a_session_not_over`: six at
   most, then how many there are in all and that `archived: true` lists
   them); `task_read` reads one directly with its newest history lines (six
-  at most; past that `archive_history_in_all` and where the rest is); its
-  digest counts them and lists only those whose session is not over (marked
-  `archived`); blockers are told for every task, archived or not. A no-op
-  archive or restore answers the Driver with success and `changed: false`,
-  as an unchanged `task_mark` does.
+  at most; past that `archive_history_in_all` and where the rest is). A
+  no-op archive or restore answers with success and `changed: false`, as an
+  unchanged `task_mark` does.
 - **A task's read keeps room for the task's own file** (`task_read`,
   `FILE_FLOOR`, 7 KiB of JSON for the brief and the decisions together).
   The file gets what the rest of the 24 KiB answer leaves; when that would
@@ -2992,8 +2984,8 @@ folder; its runs are in the Context Library's notes, not here.
     given a moment to catch up (`Waits`).
   - **Only the user asks** for a session to be stopped or removed, for a
     message to be delivered now, for a hold or its end, or for an unsettled
-    operation to be given up. The Driver's requests for these are refused in
-    code. A stop that is asked for holds the task first. Three stops are asked
+    operation to be given up. A controller asks them with the user's
+    powers (`Actor::users_powers`); any other asker is refused in code. A stop that is asked for holds the task first. Three stops are asked
     for by nobody, and hold nothing: bot-hq's own, of a session that is idle
     and was said to be at rest, to wake it with the message that waits ("A
     message for a session at rest is delivered by waking it", below); of a
@@ -3013,7 +3005,7 @@ folder; its runs are in the Context Library's notes, not here.
     has then.
 - **A start can wait for room** (`deferred.rs`, `Runner::start_when`,
   `Runner::try_waiting`). The user's Start in the planner (and its Retry
-  after checkout trust) and the Driver's `task_start` are explicit starts
+  after checkout trust) and the task tools' `task_start` are explicit starts
   that wait for room (`Native::start_asked`, `WhenBusy::Wait`), with no
   further word asked of anybody. A start that is turned away for room
   (`at_capacity`, `checkout_in_use`, `checkout_setup_open`, or earlier
@@ -3053,7 +3045,7 @@ folder; its runs are in the Context Library's notes, not here.
     launch follows with the same steps as any start (`launch_from`), inside
     the same turns. A claim is spent once: whatever its launch comes to, the
     request is never launched again; an unknown outcome is never repeated,
-    and the planner and the Driver show it as not known. A launch that breaks
+    and the planner and the task tools show it as not known. A launch that breaks
     off in bot-hq (an error) settles its operation at once from what is on
     record (`cut_short`, as `reconcile` would). A claim the app went away
     under before its launch is settled by `reconcile` (the start "was written
@@ -3071,8 +3063,8 @@ folder; its runs are in the Context Library's notes, not here.
     alone settles that request. Projects are tried side by side (a round
     ends when each project's try has); a cancel names its project.
   - **Cancel.** One conditional statement: whichever of a cancel and a claim
-    lands first is the one. The user cancels any request, the Driver only
-    its own (`task_start_withdraw`). A claimed request is not cancelled, and
+    lands first is the one. The user, and a controller with the user's
+    powers (`task_start_withdraw`), cancel any request of the project. A claimed request is not cancelled, and
     nothing launched is undone; cancelling touches no run, worktree, view or
     conversation.
   - **What is not done.** No session is attached, woken, resumed or stopped
@@ -3080,8 +3072,8 @@ folder; its runs are in the Context Library's notes, not here.
     client left in the view of the task's last run is left as it is (a start
     made at once ends it first). The waiting start runs under its asker's
     own name and goes through every check a start of that asker's does;
-    there is no separate permission of the Driver's to start that could be
-    withdrawn in between.
+    there is no separate permission to start that could be withdrawn in
+    between.
   - **What makes room, and what does not.** A place is held by every run
     of the project that is not over whose session the list shows alive
     (working, idle or waiting), or whose state cannot be told, or that was
@@ -3162,65 +3154,47 @@ folder; its runs are in the Context Library's notes, not here.
   printed part or all of the answer. The exit code is always 0. It reports
   back `printed`, `not_printed` (only when it never began to write) or
   `unknown` (a write was tried and failed).
-  Limits: the app answers within `TURN_END_WAIT` (20 s), the hook waits
-  `ANSWER_WAIT` (25 s), Claude Code's own limit for it is 30 s.
-- **A turn's end that nothing waits for is told to the project's Driver.**
-  When the hook asks, no message is taken, and one that is queued now could
-  be (the task is not on hold, its session is not open in a terminal, the
-  run is not over and nothing begun for it is unsettled), the server keeps
-  the hook's question open and offers the turn's end to the project's
-  Driver (`area.rs::drivers_moment` → `Drivers::turn_ended`).
-  - **Only a Driver at rest takes it.** A conversation is there with its
-    Codex process up, no turn runs, no message of the user's is on its way,
-    no other turn end is being told, and it is known that no turn runs.
-    Otherwise it is refused at once and nothing is saved; a turn's end
-    begins no conversation. Of two tasks whose turns end in the same
-    seconds, the first gets the Driver at once; the other is told later
-    (next point).
-  - **A turn end the Driver was not told of when it came is told later.**
-    Every turn end whose question hands no message over at its first look is
-    counted on its run, before it is offered to anybody (`runs.turn_ends`,
-    `FollowUps::heard`); a task on hold, or with its terminal open, is
-    counted too, and what the question is answered with in the end changes
-    nothing of the count. A run has untold turn ends while that count is
-    above both `told_turn_ends` (told for sure) and `told_unsure` (named in
-    a message of which it is not known what became). Every message of
-    bot-hq's own records which runs' turn ends it names, each with its count
-    (`driver_turns.carries`). A live hook captures that count at its own
-    increment. Automatic notifications wait until the keeper reconciles
-    earlier handovers, while user chat remains available. Counts are settled by that message's own
-    outcome, in the write that records the outcome: handed over, told;
-    not sent, nothing, and they are named again; not known (also a message
-    that an earlier run of the app left as being handed over), marked as
-    not known and never named again by themselves. The keeper looks when
-    the Driver is at rest: after a turn of the Driver's has ended, and when
-    the hook's server says that a turn end was counted
-    (`area.rs::drivers_counted` → `Drivers::untold`). It then tells the
-    Driver in one message of its own (`prompts::turn_ends_untold`), twelve
-    runs at most, the oldest first, saved and handed over like any other,
-    with no hand-over record beside it. With no conversation the counts
-    wait on their runs: a turn's end begins none.
+  Limits: the app answers at once, the hook waits `ANSWER_WAIT` (25 s) at
+  most, Claude Code's own limit for it is 30 s.
+- **A turn's end is counted on its run, and said to whoever watches.**
+  When the hook asks and no message is taken, the turn's end is counted on
+  its run (`runs.turn_ends`, `FollowUps::heard`), the hook's question is
+  answered at once, and, once the answer is written, the count is said to
+  whoever the app named (`native::area::Config::turn_ends`, `counted_by`):
+  the control-event journal, for a watching controller (§A classic
+  session's controller in the planner). A task on hold, or with its
+  terminal open, is counted too, and what the question is answered with in
+  the end changes nothing of the count. (Until 2026-12-02 such a turn end
+  was offered to the project's Driver while the hook's question was held
+  open, up to 20 seconds; the Driver was removed, and no question is held
+  open now. The hook still carries the session's last message, which the
+  app no longer reads.)
   - **A turn end that leaves the session's own work in flight is held
     back.** Claude Code names what is in flight at a turn's end
     (`background_tasks`, `session_crons`): a session that waits for its own
     background commands ends a turn each time one reports (twenty in 46
-    minutes on 2026-11-24, each a Driver turn of nothing new). Such a turn
-    end is counted and receipted like any, and a message that waits is
-    handed over by its question like at any turn's end; but it is not
-    offered to the Driver, its question is not kept open, and its run is
-    left out of the look for turn ends that were not told, by that look's
-    own statement and before its limit of twelve (`keep::HeldBack`, asked
-    of `FollowUps::held_runs`). The hold is in memory
-    (`FollowUps::hold_turn_end`): it begins only when everything before was
-    told, and its first deadline stands (`TURN_ENDS_HELD`, ten minutes: a
-    later such turn end neither pushes it out nor begins a new one while
-    earlier ones are untold). It ends when the run ends a turn that names
-    nothing in flight, or does not say (told at once, as before); when a
-    turn of the run is ended by an API error, or a turn end of it is found
-    that no hook reported (released before the Drivers are told); or when
-    it runs out, which the watcher says to the Drivers once. After a
-    restart nothing is held. The cost: the Driver hears of such a session's
-    progress up to ten minutes later.
+    minutes on 2026-11-24, each a word of nothing new). Such a turn end is
+    counted and receipted like any, and a message that waits is handed over
+    by its question like at any turn's end; but it is not said at once. The
+    hold is in memory (`FollowUps::hold_turn_end`), and is made only where
+    somebody is told of counted turn ends: it begins only when every earlier
+    turn end of the run is on record as told (`told_turn_ends`,
+    `told_unsure`: the counts the project Driver of earlier builds kept;
+    nothing advances them now, so a hold begins at a run's first turn end,
+    or over counts a Driver was told), and its first deadline stands
+    (`TURN_ENDS_HELD`, ten minutes: a later such turn end neither pushes it
+    out nor begins a new one). It ends when the run ends a turn that names
+    nothing in flight, or does not say (said at once, as any); when a turn
+    of the run is ended by an API error, or a turn end of it is found that
+    no hook reported (released, and said); or when it runs out, which the
+    watcher says once, by the run's newest count. After a restart nothing
+    is held. The cost: a watching controller hears of such a session's
+    progress when its hold runs out (ten minutes), or with the run's next
+    turn end that is said at once (above). Only a run's first turn end, or
+    one over counts a Driver of earlier builds was told, can begin a hold
+    now: a later turn end that leaves work in flight is said only with the
+    run's next turn end that is said, and not at all while the session
+    waits on work that never reports.
   - **A turn end no hook reported is counted from the session's own
     record.** A hook reaches nobody while the app is not running (a restart)
     or its socket is not there. Claude Code writes a turn's own row
@@ -3238,8 +3212,8 @@ folder; its runs are in the Context Library's notes, not here.
     between the two that shows the turn went on after that hook (a row of a
     `Stop` hook's reason in the record, or a message claimed at a turn's
     end); any other row is **counted**, as a hook's is, said as a change
-    (`What::TurnEnds`) and said to the Drivers by the same word
-    (`drivers_counted`). Every receipt written up to a judged row is
+    (`What::TurnEnds`) and said to whoever is told of counted turn ends,
+    as a hook's is. Every receipt written up to a judged row is
     removed and the cursor moves in the one change, so nothing is counted
     again by a later reading or after a restart. A run is written down with
     its cursor at its first moment. Limits: a counted hook whose message,
@@ -3258,10 +3232,9 @@ folder; its runs are in the Context Library's notes, not here.
     the last of the conversation in a record read to its end, the watcher
     keeps it on the run (`failed_turn_at`, `failed_turn_error`;
     `What::FailedTurn`), counts it as a turn's end once (when it is later
-    than `turn_end_at`) and tells the Drivers as above; it is taken away
-    when anything follows it. The planner shows the session as "Stopped by
-    an API error", the Driver's digest and `task_read` show
-    `last_turn_failed`. **bot-hq does not stop such a session for a waiting
+    than `turn_end_at`) and says it as above; it is taken away when
+    anything follows it. The planner shows the session as "Stopped by an
+    API error", and `task_read` shows `last_turn_failed`. **bot-hq does not stop such a session for a waiting
     message**, also when an older turn end had said it was at rest: Claude
     Code names no background work for a failed turn, so nothing says a stop
     would end none. What was known of the session's rest from before that
@@ -3281,8 +3254,8 @@ folder; its runs are in the Context Library's notes, not here.
     actor its wake is journaled under), queued as a part of the change that
     is the reason for it (`FollowUps::enqueue_own_within`), in fixed words
     (`followups::Own`). Its session reads `[follow-up … from bot-hq itself,
-    not the user]` (a third `hook::Sender`); the planner and the Driver's
-    `task_read` show it as bot-hq's. Such a message only tells a session to
+    not the user]` (a third `hook::Sender`); the planner and `task_read`
+    show it as bot-hq's. Such a message only tells a session to
     go on, so it is for a session that nothing else sets going: it is taken
     only for a wake, never at a turn's end; it is taken back, where it still
     waits, when the session ends a turn and when somebody queues a message
@@ -3302,8 +3275,8 @@ folder; its runs are in the Context Library's notes, not here.
     or with the user's Deliver now. It is taken back when the session's
     record goes on.
   - **A project's pause** (`Runner::pause`, `Runner::resume`; the planner's
-    Pause and Resume, "Pause all" on the Projects screen, the Driver's
-    `tasks_pause` and `tasks_resume` for its own project). The pause is
+    Pause and Resume, "Pause all" on the Projects screen, the task tools'
+    `tasks_pause` and `tasks_resume` for one project). The pause is
     written first (`projects_native.paused_at`, `paused_by`). While it is
     set, in that project: no start (one that may wait waits as a request),
     no wake, no delivery at rest, no settling of a retired session, no
@@ -3337,41 +3310,11 @@ folder; its runs are in the Context Library's notes, not here.
     what "Pause all" paused and leaves a project paused by itself.
     A pause ends commands the sessions have running, an idle session's too;
     a resume does not bring them back and wakes no session that was idle.
-    Not part of it: the Driver's own conversation and voice link, classic
-    sessions, and a session somebody attaches to outside bot-hq.
-  - **What the Driver is told.** bot-hq's own message, saved and shown as
-    bot-hq's: fixed words that name the task by its number in the project
-    (what the planner shows, and what the user calls it), the task and the
-    run by the ids the tools take, said as ids, and the hand-over's own id
-    (`prompts::turn_end`; the message of turn ends that were not told names
-    each run the same way). What the session last said (the `Stop`
-    hook's own `last_assistant_message`, made safe whole by the hook before
-    its end is kept) and the task's brief come beside it in the sixth
-    record, which names the same hand-over (`memory.rs`). With every other
-    message that record says that no turn end comes with it. A task whose
-    file is not for an agent's eyes gives neither.
-  - **How long the hook waits.** Until the first of: a message is queued
-    for that run (the Driver's `task_follow_up`, or the user's), the
-    Driver's turn ends, 20 seconds pass from the hook's question, or the
-    app stops. Then the claim is asked once more, as ever: a message queued
-    in time is the hook's answer, and one that comes later stays queued.
-  - **One time limit governs the hand-over too.** The offer (`Offer`) is
-    made before anything is prepared and is withdrawn when the hook's wait
-    ends. The keeper asks whether it still stands at the dispatch itself,
-    after everything it waited for, and once more where the request is
-    queued for Codex, because a request can wait for room in that queue
-    (`CodexClient::request_if`): one that does not sends nothing, and
-    its saved row says that it was not sent, and why. Once the message has
-    left, the keeper owns what becomes of it as for any message, and the
-    Driver stays reserved until that turn is over.
-  - **What is not there.** Nothing caps how many turn ends in a row the
-    Driver answers: the user's brakes are the task's hold, a stop of the
-    Driver's turn and the conversation's end. A message of turn ends that
-    were not told says that turns ended, by task and run: not that a report
-    was read, or a task checked.
-- **A task's report is read for the Driver from its run's own worktree**
-  (`report.rs`; the Driver's tool `task_report`, and `report` beside the
-  run in `task_read`). The report is the one file `REPORT.md` in the root of
+    Not part of it: classic sessions, and a session somebody attaches to
+    outside bot-hq.
+- **A task's report is read from its run's own worktree** (`report.rs`;
+  the task tool `task_report`, and `report` beside the run in
+  `task_read`). The report is the one file `REPORT.md` in the root of
   one run's own worktree: the run is named, and nothing is taken to be "the
   run the task has now". The path is built anew from the project's checkout
   and the run's name; what is on record (`runs.own_worktree`) has to be
@@ -3422,8 +3365,8 @@ folder; its runs are in the Context Library's notes, not here.
   `row_unclear`: a removal too; `session_retired`: none, since each remedy
   settles that session first, unless the short id it goes by is in doubt,
   and then all four); the board passes it as `RunView.refused`,
-  the planner leaves those buttons out and says why, and the Driver is
-  shown them as refused now and told never to suggest them. **Whether a
+  the planner leaves those buttons out and says why, and the task tools
+  show them as refused now. **Whether a
   session is alive and what may be done to it by its short id are kept
   apart** (follow-up of 2026-11-24): `claude stop`, `claude rm` and
   `claude attach` take the short id alone, and a certain sighting is
@@ -3636,405 +3579,18 @@ folder; its runs are in the Context Library's notes, not here.
   its outcome in one word, and the answer's own words. View logic is pure in
   `frontend/src/lib/nativeTasks.ts`; a status ("In progress") and what the
   session was last seen doing are two things on every screen.
-- **The Driver's commands.** Eleven `native_driver_*` commands
-  (`src/tauri_cmd/native_driver.rs`; three of them for voice: open,
-  connect, stop), and the event `native:driver
-  {project}` for "read again" (it carries nothing of what changed). What
-  comes in through them is the user's: a message is saved as the user's,
-  and an answer goes to Codex as the user's answer.
-  - **No command stays let into the area while a keeper is waited for.**
-    Each takes hold of the Drivers through the area's owner
-    (`NativeHandle::drivers`), which counts it out again at once. A word
-    that was handed to a keeper is the keeper's work, and the area's end
-    waits for the keeper.
-  - **A word names what it is for.** A message carries the window's own id
-    for it and the conversation the user was looking at (or none, to begin
-    one); a stop names the conversation and the turn, an end the
-    conversation. The keeper checks each against what is there, and a
-    refusal comes back in its words.
-  - **Requests and records.** `native_driver_status` gives Codex's requests
-    that wait, from the live requests alone, and below them the newest rows
-    as records with what became of each (`Record::standing`: a row that says
-    it waits and that nothing holds is "not on record", never unanswered). A
-    request is answered by its row, only after the window has said that it
-    is before the user, and only with an answer the request allows.
-  - **What Codex last wrote to its error output** is in no view: it is
-    given by `native_driver_last_words`, for the conversation that is named.
-  - The app's own web search is handed in at the start
-    (`tauri_cmd::native::start`), for the Drivers' `web_search` tool.
-- **The Driver's panel.** `DriverChat` stands beside a project's tasks on
-  the planner's page (to their right in a wide window, below them in a
-  narrow one), so a request of Codex's is on screen whenever the planner is.
-  Its words and rules are pure, in `frontend/src/lib/nativeDriver.ts`.
-  - **A message is one attempt, whole.** Its own id, its text and the
-    conversation it was written for (or that it begins one) are fixed
-    before anything is asked, and kept outside the panel
-    (`frontend/src/stores/driverSend.ts`) until the backend has said what
-    became of it, also while the panel is away with its page. A refusal
-    says that nothing was saved: the text stays in the box, and sending it
-    again is a new message. Any other failure says nothing of that: the
-    same text sent again asks about the same message, for the same
-    conversation, whatever conversation is there by then. It is found
-    again if it was saved, and it is never quietly sent to a conversation
-    it was not written for. The box is never cleared before a message was
-    taken.
-  - **Only a refusal says that nothing was done.** A send, a stop, an end
-    or an answer that fails in any other way (its reply was lost, the
-    keeper went away before it answered) is told as not confirmed
-    (`failureOf`).
-  - **A request is said to be shown only when it is.** Each card says so
-    for itself, once its head is at least half in view and the window is to
-    be seen; a card that is drawn but scrolled out of its list is not
-    before anybody. The backend's own answer is what makes the card
-    answerable: nothing waits for an event. A word that did not arrive is
-    said again a few times, a refusal is passed on and the status read
-    again, and a word that was taken is never taken back when the card
-    goes away. Where the window cannot tell what is in view, nothing is
-    said and nothing can be answered.
-  - **An answer is sent exactly as the request offers it,** by the
-    request's row: the decision as it was listed, the permissions as they
-    were asked. Beside each button stands what the decision does, in
-    bot-hq's words for what Codex's own schema says of it (version
-    0.163.0). A request the panel cannot read offers nothing.
-  - **Stop turn and End conversation ask first,** name the conversation and
-    the turn that were on screen at the click, and are taken back when
-    those are no longer there.
-  - **Records have no buttons,** and say what became of a request in the
-    record's own words. What Codex last wrote to its error output is read
-    only on a click, and shown under no other conversation.
-  - **The panel reads when it is told to** (`native:driver`), one reading at
-    a time: a change that is said while a reading is under way is followed
-    by exactly one more. Text turns appear when completed. Live voice captions
-    use a separate transient event tagged with the project, conversation,
-    connection attempt and revision.
-  - **Opening voice** starts the project host without an invented user
-    message. The keeper negotiates a WebRTC connection on the existing
-    thread. The voice opens with bot-hq's fixed words alone (`voice.rs`,
-    `initial_items`): no record, file or earlier conversation is in it.
-    Realtime takes an opening item only as the user's, the assistant's or
-    the developer's, and none is a place for untrusted data: the voice hands
-    over what it takes for the user's words (a project record once given to
-    it as a user item, the task turn-end record, came back as a hand-over the
-    Driver answered by itself), takes the developer's as instructions, and
-    the assistant's as what it said. So the records stay with the Driver's
-    thread as untrusted records, and the voice is told to hand over only
-    what the user says now, exactly as they said it, and to ask the Driver
-    for anything about the project, saying that it is checking; it hears
-    the Driver's answers as Codex passes them on.
-    The browser owns microphone capture and remote audio playback. Mic,
-    Mute Driver and Volume are independent; hiding the window or leaving
-    the project releases the local audio link.
-    The voice and its tool-bearing Driver are instructed to read back an
-    ambiguous or consequential execution request and await a new confirmation.
-    This conversational check complements the user's native harness permissions.
-  - **Whose words a turn took** (`provenance.rs`). Codex 0.170 starts, or
-    steers, a turn of the Driver's thread by itself for every hand-over of
-    the voice's; no client can veto that. bot-hq tells the turns apart from
-    what Codex itself reports, and never takes authority from what a
-    message says. Every message a turn takes is reported as a
-    `userMessage` with the id its sender gave it, and bot-hq gives each
-    message it hands over (the user's typed words, its own messages) an id
-    that begins `bhq-turn-`; a message without one is a hand-over of the
-    voice's (`<realtime_delegation>`), and a message of neither kind is of
-    no known sender. (Codex also writes the voice's transcript into the
-    thread's history now and then, as a delegation with an empty input,
-    into the running turn when there is one, without reporting it: only the
-    Driver's instructions speak of those.) A hand-over is judged when the
-    voice makes it: Codex reports each one as it routes it
-    (`thread/realtime/itemAdded`, a `handoff_request`), in order with the
-    call's transcript, while the message that carries it into a running
-    turn is taken only when that turn next samples. The judgement goes to
-    the message that carries the same input as Codex renders it (escaped,
-    cut at 4 KiB, or the report's transcript when the voice gave no input;
-    a report with neither routes nothing and is ignored). A hand-over's
-    words are read to find its report and to compare them with the user's
-    own, never as authority. Until the judgement comes, the
-    message's turn changes nothing. That the user spoke is no evidence
-    that they asked for what the voice hands over, so a hand-over is the
-    user's only when its input is, word for word, what the user said last:
-    the words of the user's last finished turn as the transport reported
-    them (`thread/realtime/transcript/done`, role `user`: the transport's
-    label, taken as it is), compared without case, punctuation, or how a
-    number up to twenty is written. Those words bind one hand-over at most.
-    A hand-over made while the user is still speaking (saying something
-    else, or taking it back) waits for the end of those words and is judged
-    by them alone, and only the first that waited can be bound to them. Two
-    hand-overs of the same words whose messages cannot be told apart are
-    neither the user's, and the other's report is given to no message. A report is given only to a message of a turn that
-    was running when it came (Codex takes a steered hand-over in that turn,
-    at its next sampling or as the turn ends, and reports it before the
-    turn's end) or of the first turn that started after it (Codex can start
-    the turn of a hand-over before the end of the turn before is reported);
-    to a message of any later turn it is given never. A turn the user
-    stopped drops what was steered into it and not yet taken, so those
-    reports are given to no message. A hand-over Codex did not take at all
-    (it reports an `error`, "failed to submit turn input", just before the
-    report) judges nothing and binds none of the user's words. A judgement
-    whose message has not come holds only until the user says something
-    more: they may have taken it back, and a message that comes after that
-    cannot be told apart from the voice's replay of the same words. A
-    report of words that a turn still running took already, through an
-    earlier report, leaves that turn changing nothing more, as that message
-    may be this report's (Codex can report a hand-over after its message).
-    What is left is the one order Codex gives nothing to tell apart: a
-    replay of the voice's whose message comes before its own report, after
-    an earlier report of the same words whose message never came (a hook of
-    the user's blocked it, another error of Codex's while routing it, or
-    its turn ended before its report), with no finished words of the
-    user's reported, nothing stopped or reconnected and no second turn
-    started in between. Its message takes that report's judgement until its
-    own report comes, and then its turn changes nothing more. Codex reports
-    a hand-over right after routing it, so before the model can have
-    answered its turn, but nothing in Codex 0.170 ties a message to its
-    report. The same rule means that the user saying the same words again
-    while a turn that took them still runs leaves that turn changing
-    nothing more. A new voice connection, and a turn the
-    user stopped, end what the user said before. Everything else is not the user's: the voice's own words, a record, the
-    Driver's answer, a request of the voice's after something harmless the
-    user said, a second hand-over after the user's own, and a request the
-    voice rephrased, shortened, joined or split. The host reads this in
-    Codex's own order, before any request that came after it, and refuses
-    every call of one of bot-hq's tools that change something
-    (`tools::CHANGES`) in a turn that took a hand-over that is not the
-    user's or not judged yet, or a message of no known sender, whatever
-    else that turn took (a typed message, or the user's own hand-over,
-    added to it included, since which message a change is for cannot be
-    told), or that names no turn, in fixed words (`not_the_users`). An
-    approval Codex asks for in such a turn is not put to the user either:
-    Codex is told so as an error, which it takes as declined, and the
-    request's record says that it was not put to the user (a question of
-    Codex's to the user is put to them as ever). Reading and answering go
-    on, and the refused change is told to the live voice like any other.
-    What the user can do then: type the change, or say it
-    again for the voice to hand over as they said it. The voice is told to
-    hand over the user's words exactly, a reply to its readback included
-    (Codex puts the readback in the hand-over's transcript, for the
-    Driver), and the Driver is told what bot-hq refuses
-    (`realtimeStartInstructions`, in place of Codex's own words, while a
-    voice is connected). The keeper keeps a copy, fed the same
-    notifications in the same order, and notes in the panel each hand-over
-    that is not the user's, and each message of no known sender. Limits:
-    speech the transport puts on the user's side (an echo of the voice's
-    own audio, say) is taken as the user's; and a spoken request is refused
-    when the voice does not hand it over as said, when the user says more
-    before the voice hands it over, while it does, or before Codex takes it
-    in (a hand-over steered into a turn of a busy Driver), when the transport
-    reports none of the user's words before the hand-over and their end
-    only after it, or when it does not report the user's finished turn at
-    all (Codex 0.170 takes it from the server's `turn.done` of the user's
-    turn; its own test fixture has one, and no live session was checked
-    for it here).
-  - **What a turn of the Driver's can change, and who decides.** bot-hq's
-    own tools: the host's refusal above, in every turn. A turn of the
-    user's typed words, of a hand-over that is the user's last words, or
-    of bot-hq's own message can change things. bot-hq's own messages (a
-    task's turn end, turn ends not told, a lookup's report) are fixed
-    words that say they are not the user's, with what a session said and
-    the report as untrusted context (`additionalContext`, which Codex marks
-    as no authorization of the user's); their turns may change things
-    because the instructions let the Driver follow up a session's turn end,
-    which is bot-hq's automation and no authorization of the user's.
-    bot-hq sends those fixed words as a turn's input, which Codex records
-    as the user's (`user.text`), its guardian reviewer included; that is
-    bot-hq's choice, not Codex's (`turn/start` also takes a tool output in
-    place of input, which Codex does not record as the user's), and they
-    ask for no action. Codex's approvals: put to the user in the panel as
-    they are, never answered in the user's name, except in a turn whose
-    words are not the user's (above), where bot-hq refuses them. An
-    approval of a sub-agent's thread names that thread's turn, which bot-hq
-    does not judge: it is put to the user as it is, whichever turn started
-    the sub-agent. Codex's
-    own tools (its commands, file edits, the user's MCP tools) run under
-    the user's own Codex settings, which bot-hq leaves as they are, a
-    choice of bot-hq's and not a limit of Codex's (a client can set the
-    approval policy, the reviewer and the sandbox: `thread/start`,
-    `thread/settings/update`). What those settings allow without asking (a
-    sandbox that may write the checkout, an approval policy that never
-    asks, the guardian reviewer) runs in any turn, one the voice started by
-    itself included; bot-hq is told of such a call only as it runs, and
-    cannot refuse it. Codex 0.170 records each hand-over of the voice's as
-    the user's input, so its guardian reviewer counts one the voice made by
-    itself as the user's authorization: that is Codex's reading, not
-    bot-hq's. A user who talks to the voice and wants nothing changed
-    without being asked keeps the Driver's Codex sandbox read-only, or its
-    approvals asking with the user as the reviewer. bot-hq sets none of
-    those settings. The author kept their existing ones, with this limit
-    recorded (2026-11-24): bot-hq's checks cover changes through its own
-    tools and the approvals Codex asks for in the Driver's own turns (a
-    sub-agent thread's approval is put to the user unjudged, above), and
-    whatever those settings let Codex run without asking stays outside
-    them.
-  - **The startup record** (`memory.rs`, `STARTUP_KEY`). Before the first
-    reply of every conversation, bot-hq gives the thread one record of what
-    it read itself: the handoff, the board's unresolved blockers (a start
-    that needs checkout trust, a hold, a file problem, operations not
-    settled, messages never seen to arrive, a session that asks or waits)
-    and the controls (the Driver's tools by name, and what is the user's
-    alone), each part with its own state and the time it was read. The
-    handoff is `driver/handoff.md`, else `driver/classic-session-handoff.md`
-    when the first is not there; one that is withheld or cannot be read is
-    said to be so and nothing is read in its place, and with neither file
-    the record says that no handoff was read. It is at most 9,000 bytes,
-    made safe whole, with the handoff cut from its end when long (and
-    saying so): what a handoff only names (an archive, a file) is not read
-    for it. The host gives it with `thread/inject_items` right after
-    `thread/start`, in the wrapper `<external_bot_hq_startup>` that the
-    instructions name as a record's, and a thread that does not take it is
-    not begun. It goes as a message of the user's role, never the
-    developer's (no instruction is made of it), and its one part is marked
-    with the kind Codex gives its own untrusted context
-    (`additional_content.bot_hq_startup`), so that Codex 0.170 does not
-    count it as the user's authorization, its guardian reviewer included;
-    unmarked, as it went before, Codex did. A turn that the voice hands over is started by Codex itself
-    and carries none of the digest, so this record is what such a turn
-    knows of the project before it reads anything. After each compaction
-    the keeper reads it again and gives it to the thread again, and keeps
-    the newer one. The voice is given none of it: it asks the Driver.
-    An index description or an earlier turn is not evidence that its
-    source was freshly read.
-  - **What the voice may say was done** (`ground.rs`). The voice's audio
-    goes from OpenAI to the window; bot-hq hears its words only as a
-    transcript, after they were spoken, and cannot hold them back. So
-    bot-hq keeps, per conversation, what actually ran (`Ledger`: every turn
-    of the thread with how it ended, each tool call as bot-hq answered it,
-    Codex's own commands and file changes, and a lookup until its report
-    comes) and does two things with it while a voice is connected. A turn
-    that failed or was interrupted (Codex streams the Driver's messages to
-    the voice as they are made, but tells it nothing of how such a turn
-    ended) and a turn that ended with a change bot-hq refused or could not
-    confirm are told to the voice in fixed words (`[bot-hq status]`), each
-    change of the turn (by the task id the tools use; changes to different
-    files or new tasks told apart by their place in the turn, never as
-    attempts at one another) with what each attempt at it came to: done,
-    refused, outcome not known, or, for a second start
-    of a task that has a run (`already_started`), not started again (the
-    task has a run, so a claim that it was started stands). What Codex's own
-    file changes, MCP calls and commands (but for those it parsed as only
-    reading, listing or searching) did before such a turn broke off is named
-    too: a turn that did not finish never takes back what was done in it.
-    What a call came to is bot-hq's own word, read in the answer Codex
-    passes on in the call's item. A refusal in plain words was made before
-    anything was: the tools' own checks, a task's (a stale read), the
-    library's, the bridge's own before it writes (a shrink of more than
-    half, the size cap), a conflict. bot-hq's word `unknown` is not known:
-    the runner's, for a start it cannot settle from Claude Code's list, and
-    the tools', for a failure that carries the mark `library::NotKnown`,
-    which the change that failed puts on it where its failure does not show
-    that nothing was made: the library on a save whose write broke off (the
-    bridge renames its temporary file into place as its write's last step
-    that can fail, and nothing after it can fail but by its task breaking
-    off: `made`), a new task's row that failed after its file was saved, a
-    start that failed once the area let it in, a lookup whose keeper went
-    away without answering. A call whose work broke off in bot-hq is
-    answered with that word too, not with an error, which would reach the
-    thread as Codex's own words. A change's answer too long to give whole
-    keeps what it came to: done when it was made, not known when it was not.
-    And a call that Codex cut off at an interrupt (reported with no answer,
-    while bot-hq's work on it goes on) is not known either. The voice is told that
-    what is not known may have happened, not to call it failed and not to
-    try it again. A finished spoken reply that says,
-    in one of a few plain ways in the first person singular, that something
-    was read, checked, started, changed or done, when nothing of that kind
-    ran in the conversation, gets a row of bot-hq's own beside it in the
-    conversation and a fixed note (`[bot-hq check]`) that says whether the
-    work is pending, of an outcome not known, failed, or was never done, and
-    asks the voice to correct
-    itself if it meant work of its own now, or else to say where its words
-    come from. A clause that reports the past or a record ("the handoff
-    says", "last week") is left alone, and the startup record supports
-    reading or checking what it supplied: the very handoff file it held,
-    and the blockers it listed. The notes go by
-    `thread/realtime/appendText`, serialized with the voice's starts and
-    stops and only to the connection they were made for, while it is open
-    (`Voice::note`); a note that waited more than 20 seconds is not sent.
-    In realtime V3 such text is context the voice may speak about, so
-    whether it corrects itself is the model's, and the voice is told that a
-    note only ever says how something came out (done, pending, refused or
-    failed, not known, or not started again because the task has a run), or
-    asks it to correct a claim (a message of the Driver's could begin with
-    the same words). The look for claims is narrow on purpose and is no
-    filter: a claim worded otherwise is not caught, and any result of a kind
-    supports every claim of that kind; words that say a start as often as a
-    change ("queued", "set up", "scheduled", "submitted") are supported by a
-    result of either, so a start that was made is not called not done for
-    one of those words (a start told as "ran" is still a check's word). Pending is what bot-hq has seen
-    begin: a spoken reply whose transcript comes before Codex says that the
-    turn it handed over has started is held against what has run so far.
-    `delegationAckFiller` stays off, so the realtime service adds no
-    acknowledgement of its own to a hand-over, and Codex still passes the
-    Driver's messages to the voice by itself.
-  - **Checkout approval.** The latest start refusal for trust is visible
-    beside the agreed task in the planner and on its page. Trust checkout
-    opens Claude's actual interactive prompt with the registered checkout
-    as its working directory. Only the user answers it. The runner reserves
-    the project checkout while setup is open. Close and navigation release
-    the terminal; a lost renderer's setup lease expires. Retry compares
-    the failed operation ID before starting the existing task.
-  - **Task launch controls.** Optional model and effort parameters become
-    individual CLI arguments and are recorded as requested settings. A run
-    with selected effort also pins it in its own settings environment,
-    including on wake. Omitted settings follow the native defaults except
-    when a retry inherits a blocked start's explicit choices.
-  - **Project preparation.** An enabled project can open checkout setup
-    before creating any task. The project-only command accepts the project
-    and setup attempt, with no task ID or executable supplied by the page.
-    Only the task-specific entry can retry a previously failed task.
-  - **Linked GitHub PRs.** `github_pr` can accept a repository override for
-    an exact canonical `linked-pr https://github.com/OWNER/REPO/pull/N`
-    entry in the project's user-owned boundaries file. The returned URL and
-    number must match that entry. Other GitHub tools keep their original scope.
-  - **Quick research** uses `research_start`. The keeper accepts one
-    researcher at a time and returns its lookup ID immediately. A separate
-    native Claude print process gets a strict temporary MCP configuration,
-    no built-in tools and a five-minute bound. Local code research uses
-    a bounded snapshot of tracked working-tree text, with pinned reads,
-    credential and visibility exclusions, and redaction before clipping.
-    It requires no configured external MCP source. The project boundary file
-    supplies the allowed source tools and fixed arguments; the adapter
-    resolves the actual server from the user's own Claude configuration.
-    Discord message reads require a fixed channel and a bounded result.
-    For other stdio connectors the selected tool must advertise read-only
-    semantics. The completed report enters the originating thread's
-    untrusted context when the Driver is idle. Ending the conversation
-    discards a pending lookup and cancels the worker.
-  - **Final speech** is redacted and saved under its speaker on the voice
-    channel. Captions use a bounded assistant-only delta buffer; only safe
-    prefixes are emitted. Typed chat stays available after voice ends.
-  - **Explicit decisions** use a guarded append to `driver/decisions.md`.
-    The tool checks the active thread and matches a complete submitted user
-    turn in that project's conversation. Its row ID and timestamp identify
-    the entry. A correction cites an existing earlier entry. The recorded
-    interpretation and the original words are displayed separately.
-  - **A change to files is shown as Codex reported it.** The request to
-    approve one carries no patch; the item Codex reports for the change
-    does, and the keeper keeps it with the files' kinds and paths (made
-    safe whole, cut when long, and saying so). The card finds it by the
-    item's id. When nothing that names the change's files has come, the
-    card says so. Nothing is read from the folder to fill the gap.
 - **What the suite does not show.** Every test of the suite uses a stand-in
-  for `claude`, for Codex and for the window. What the real programs do is
-  looked at by hand (`tests/native_live_test.rs`: a task's start, a
-  follow-up at a turn's end, the Driver, a turn's end told to it; and, as a
-  step of its own, a session started in its own worktree). How long Claude
+  for `claude` and for the window. What the real programs do is looked at
+  by hand (`tests/native_live_test.rs`: a task's start, a follow-up at a
+  turn's end; and, as a step of its own, a session started in its own
+  worktree). How long Claude
   Code's list lags behind a start or a wake with "no process" is not
   measured; the wait for it (`Waits::settle`, 15 s) is a guess. Checks of an
   installed build are made by hand, by the user and, so far, by HANDS, the
   executing role of the classic session that has integrated and installed
   bot-hq, and are recorded with their dates and limits in the project's
   Context Library: they are what those checks reported, and the suite does
-  not repeat them. The voice provenance changes (`7483dfa`, `05a5cf0`,
-  `4915c36`) were checked by HANDS before they were installed, by hand, on
-  isolated fixtures with a synthetic WebRTC peer: a typed question while a
-  silent voice is connected, and a spoken decision and its correction
-  (recorded as fixtures on `4915c36`; `provenance.rs`, `voice.rs`,
-  `host.rs`, `keep.rs` and `ground.rs` are unchanged from there to
-  `7dbb888`). The live steps of `tests/native_live_test.rs` for those
-  checks are `BOT_HQ_LIVE=silent-voice` (added in `8d02b0e`, on the
-  integration line) and `BOT_HQ_LIVE=voice-decisions`. As of 2026-11-24 no
-  physical-audio check (real speakers and microphone, in the installed
-  window) is recorded since those changes, so whether the voice's own
-  audio stays out of what the transport reports as the user's speech (the
-  limit under "Whose words a turn took") is not checked.
+  not repeat them.
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 
@@ -4054,8 +3610,8 @@ project, …}`; an operation that is not in that file's table is refused.
   project's one activation, a pause that is still stopping sessions). So the
   user's Pause, a replaced runtime and a revoked grant win over a change
   that was already waiting; a pause of a project that has written its mark
-  runs whole. What the window, a project's Driver and bot-hq itself ask is
-  asked under no such question. Reads take no ticket.
+  runs whole. What the window and bot-hq itself ask is asked under no such
+  question. Reads take no ticket.
 - **What it may do** is what the user does in the planner's window, in any
   project: read (`health`, `projects`, `tasks_list`, `task_read`,
   `task_report`); make and revise a task, mark, archive and restore it;
@@ -4074,9 +3630,10 @@ project, …}`; an operation that is not in that file's table is refused.
 - **How it is written down.** The area is asked as `Actor::Controller`: it
   has the user's own powers (`Actor::users_powers`), and its word in the
   planner's records, in a task's log and to a task's session is `driver`,
-  never `user`. No schema changed for it. The planner's records therefore do
-  not tell a controller from the project's own Driver, or one controller
-  from another: that is in the classic `application_control_audit`, whose
+  never `user` (a session reads its messages as `[follow-up … from the
+  Driver]`). No schema changed for it. The planner's records therefore do
+  not tell a controller from the project Driver of earlier builds, or one
+  controller from another: that is in the classic `application_control_audit`, whose
   row for each call names the controller, `native_<operation>`, and in its
   detail the project, the task and what a change made in the planner (the
   operation's id, the run, a message's tag, a start request). A failure's
@@ -4099,18 +3656,18 @@ project, …}`; an operation that is not in that file's table is refused.
   first. The same id with another request is refused. No table was added:
   the id lives in the audit row's detail. Without an id a retry is a new
   call.
-- **What answers.** A task's files and sessions are read through the project
-  Driver's own tools (`DriverTools` over `tools::ForController`): answers
+- **What answers.** A task's files and sessions are read through the task
+  tools (`native::tools::TaskTools` over `ForController`, the project
+  Driver's tools until it was removed): answers
   bounded to 24 KiB, files that are not for an agent's eyes withheld,
   credentials taken out, a revision only from a read's receipt. One set of
   tools is kept for each controller participant and project. A refusal of
   theirs is an answer with `did: false`, not an error.
 - **A wake at a task's turn end.** The area says a counted turn end to a
-  sink beside the project's Driver (`native::area::Config::turn_ends`,
-  `counted_by`): the same moments at which a Driver is told, so a turn end
-  that leaves the session's own work in flight is held back here too, and
-  one that the watcher counts from a session's record after a restart is
-  said then. The app's sink is the bridge
+  sink (`native::area::Config::turn_ends`, `counted_by`; §Native tasks, "A
+  turn's end is counted on its run"): a turn end that leaves the session's
+  own work in flight is held back here, and one that the watcher counts
+  from a session's record after a restart is said then. The app's sink is the bridge
   (`SignalingBridge::native_turn_end`, a `SignalingEvent::NativeTurnEnd`),
   and the control-event journal keeps it as kind `native_turn_end` under
   the pseudo-session `native:<project>`, one row for each count of a run
@@ -4145,28 +3702,6 @@ project, …}`; an operation that is not in that file's table is refused.
   after its opener's last sign), and `setup_read`, `setup_type` and
   `setup_close` read, answer and end it; each asks the project's own record
   whether that terminal is its setup.
-- **A project's own Driver.** `driver_status` and `driver_history` are the
-  window's own readings (`tauri_cmd::native_driver::status`, `history`), a
-  page of turns cut to what an answer holds. `driver_interrupt` and
-  `driver_end` are the window's. `driver_say` is not: the keeper's one
-  entry for a message saves what comes in as the user's, so a controller's
-  words go in as a message of bot-hq's own (`Drivers::relay`, a fourth kind
-  of own message beside a turn end, untold turn ends and a lookup's
-  report): the fixed words of `prompts::relayed` name the controller and
-  say that the text is neither the user's nor a decision of the user's,
-  the row is saved `automated`. With a conversation there it is taken only
-  by a Driver at rest; with none it begins one, as the user's first message
-  does (`Keeper::bind`), and the row that began it is bot-hq's. The call is
-  answered by the write itself, once the row is in the database: "saved" is
-  never said of a row that is not, a write that fails is a refusal with
-  nothing handed over, and what became of the hand-over to Codex is the
-  row's `delivery`, read apart.
-  `driver_history` says of a turn's `from` what it is: the way the turn
-  came in, not who wrote it (an agent's relays typed into the panel are
-  stored as `user`), and that a saved turn is never a fresh authorization.
-- **Not offered:** answering a request card of Codex's in a Driver's
-  conversation: `driver_requests.state` can say only `answered_by_user`, so
-  a controller's answer would be recorded as the user's.
 
 ## The menu bar (an opt-in preference, macOS)
 
@@ -4210,12 +3745,6 @@ refused with nothing saved.
   not being checked (`mark_of`); it is no proof that a task runs. A "⚠"
   stands beside the icon when the planner is not available, the last check
   failed or could not read Claude Code's list, or it is older than a minute.
-  Before that the line says how many of Codex's requests wait for the
-  user's answer in a Driver's conversation, and the "⚠" stands for that
-  too: such a request is answered by nobody else, and its card is in a
-  window that may be hidden. When none waits, it says how many projects
-  have a conversation with their Driver, which is no word about whether a
-  Driver works.
   Everything of the icon is made, changed and let go of on the app's main
   thread; the line's updater never waits for that thread, and each icon has
   a number no other icon has.
@@ -4261,17 +3790,13 @@ agent there, and a task works under the user's own Claude Code settings,
 with no role, ring, policy layer, Tool Gate or git hook of bot-hq's (the
 one hook bot-hq adds is a Claude Code `Stop` hook at the turn's end, which
 hands the session its messages); a task's start can request a Claude model
-and effort. The project's Driver on Codex, in text and voice, under the
-user's own Codex login and settings: its text conversation gets no model,
-sandbox, approval policy or feature from bot-hq, and its voice runs on the
-realtime model bot-hq names (`gpt-live-1-codex`). Task files, and the
-Driver's notes and decisions, in the project's Context Library. What
-bot-hq checks there concerns its own tools and actions (for example, it
-starts only an agreed task and refuses the Driver the controls that are
-the user's) and, with the voice, whose words a Driver turn took, before a
-change through bot-hq's tools or an approval Codex asks for in the
-Driver's own turns. What the user's own harness settings allow without
-asking is outside those checks.
+and effort. Task files in the project's Context Library. What bot-hq
+checks there concerns its own tools and actions (for example, it starts
+only an agreed task). The project's Driver on Codex, in text and voice,
+was built too, and removed on 2026-12-02: the planner is now worked from
+its window and by a classic session's controller (`app_control`, action
+`native`). What the user's own harness settings allow without asking is
+outside those checks.
 
 **What is not built.** Nothing of the classic machinery is removed:
 sessions, roles and participants, the turn ring and the IPAV phases, the
@@ -4296,6 +3821,9 @@ machinery; what the removal covers, and how (delete the old machinery, or
 lift the new parts into a slim app); and when. No removal of the classic
 machinery is authorized: the Driver's record of 2026-11-23 says that what
 it covers remains to be planned and that deletion is not authorized now.
+On 2026-12-01 the author chose a list of parts that are not used to be
+removed one at a time; the planner's own Driver went first (2026-12-02),
+and the planner stays.
 
 ## Glossary
 

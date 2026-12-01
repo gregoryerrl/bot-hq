@@ -1,5 +1,6 @@
-//! Starts that wait for room: an explicit start of the user's or the
-//! Driver's (the planner's Start, the Driver's `task_start`: `WhenBusy::Wait`)
+//! Starts that wait for room: an explicit start of the user's or a
+//! controller's (the planner's Start, the task tools' `task_start`:
+//! `WhenBusy::Wait`)
 //! that found its project at its limit or its checkout taken. Its rows are
 //! `start_requests`, made by the one schema step `db.rs` names for them
 //! (`UPGRADE_3_TO_4`).
@@ -16,8 +17,9 @@
 //! `uncertain` → `settled`; `pending` → `cancelled`; `pending` → `settled`
 //! (no claim: the request went stale, or was superseded).
 //!
-//! - `pending`: nothing was launched for it. It can be cancelled, by the
-//!   user always, by the Driver only when the Driver asked for it. It waits
+//! - `pending`: nothing was launched for it. It can be cancelled by
+//!   whoever has the user's powers (the user, a controller), and by another
+//!   asker only when that asker asked for it. It waits
 //!   for as long as it takes, across any downtime of the app: neither its
 //!   age nor any number of looks that could not be made ends it.
 //! - `claimed`: taken, in the one change that also wrote its start
@@ -160,7 +162,7 @@ pub(crate) async fn with_room_stops(read: &mut sqlx::SqliteConnection, views: &m
     Ok(())
 }
 
-/// A start request, as the screens and the Driver are shown it.
+/// A start request, as the screens and the task tools show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct StartRequestView {
     pub id: i64,
@@ -346,7 +348,8 @@ pub enum Cancelled {
     NotWaiting(String),
     /// There is no such request in this project.
     NotFound,
-    /// The Driver asked to cancel a request it did not make.
+    /// An asker without the user's powers asked to cancel a request it did
+    /// not make.
     NotTheDrivers,
 }
 

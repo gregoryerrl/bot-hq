@@ -126,15 +126,6 @@ const CONFIGURATION_KEYS = [
 // when one is known; every planner read is refetched either way (only the
 // mounted ones are asked for, and a task's page is keyed by task, not project).
 const NATIVE_KEYS = ["native_health", "native_projects", "native_tasks", "native_task_detail"] as const;
-// A project's Driver. `native:driver` is said whenever something of a Driver
-// may have changed: where it stands, a turn, what it did, a request of
-// Codex's. It can be said many times a second while a turn runs, so the
-// Driver's reads are read one reading at a time: a change that is said while
-// a reading is under way is followed by exactly one more reading once that
-// one is back. (Asking again at every event would give up the reading that
-// is under way each time, and a panel that is told of changes faster than it
-// can read would never show any.)
-const DRIVER_KEYS = ["native_driver_status", "native_driver_history"] as const;
 // Plugin registry: install / enable / disable / uninstall / crash all change
 // `list_installed_plugins`, which the tab row (Shell) and the manager panel
 // share as one cache entry. Round 8: the two components each carried their own
@@ -199,26 +190,6 @@ function GlobalEventSync() {
   const onModel = useCallback(() => invalidate(MODEL_KEYS), [invalidate]);
   const onPlugin = useCallback(() => invalidate(PLUGIN_KEYS), [invalidate]);
   const onNative = useCallback(() => invalidate(NATIVE_KEYS), [invalidate]);
-  const driverRead = useRef({ reading: false, again: false });
-  const onDriver = useCallback(() => {
-    const state = driverRead.current;
-    if (state.reading) {
-      state.again = true;
-      return;
-    }
-    state.reading = true;
-    void (async () => {
-      try {
-        do {
-          state.again = false;
-          // Each resolves once the reads it asked for are back.
-          await Promise.all(DRIVER_KEYS.map((key) => queryClient.invalidateQueries({ queryKey: [key] })));
-        } while (state.again);
-      } finally {
-        state.reading = false;
-      }
-    })();
-  }, [queryClient]);
   const onFindings = useCallback(() => invalidate(FINDINGS_KEYS), [invalidate]);
   const setHealth = useHealthStore((s) => s.setHealth);
   const setAttention = useHealthStore((s) => s.setAttention);
@@ -383,7 +354,6 @@ function GlobalEventSync() {
   useTauriEvent("plugin:uninstalled", onPlugin, [onPlugin]);
   useTauriEvent("plugin:crashed", onPlugin, [onPlugin]);
   useTauriEvent("native:changed", onNative, [onNative]);
-  useTauriEvent("native:driver", onDriver, [onDriver]);
 
   // Bug C: backfill the event-driven stores once on mount. The activity/health
   // events fire on transitions and can be missed during the respawn window

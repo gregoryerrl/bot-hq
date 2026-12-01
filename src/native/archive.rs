@@ -11,7 +11,7 @@
 //!
 //! **An explicit word, about a done task only.** Nothing archives a task by
 //! itself: not an upgrade, not a status. A task is archived when the user or
-//! the project's Driver asks, and only while it is `done`. That is decided
+//! a controller asks, and only while it is `done`. That is decided
 //! where it is written, in one statement inside the writer's place
 //! (`BEGIN IMMEDIATE`), so a window that still shows an older status, or a
 //! mark that lands in the same instant, cannot archive a task that is not

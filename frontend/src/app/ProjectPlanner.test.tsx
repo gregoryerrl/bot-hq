@@ -6,7 +6,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ProjectPlanner } from "./ProjectPlanner";
 import { Providers } from "../Providers";
-import { useDriverSend } from "../stores/driverSend";
 import type { Board, NativeHealthView, RunView, TaskView } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -103,33 +102,9 @@ const board = (tasks: TaskView[]): Board => ({
   tasks,
 });
 
-/** The project's Driver as the panel beside the tasks reads it, when a test says nothing else:
- *  not started, and nothing said. */
-const noDriver: Record<string, unknown> = {
-  native_driver_status: {
-    conversation: null,
-    standing: { kind: "absent", why: null, held_up: null, exit: null, under_it: null, thread: null },
-    turn: null,
-    waiting: 0,
-    generation: 0,
-    broken_work: 0,
-    trouble: null,
-    requests_trouble: null,
-    activity: [],
-    activity_dropped: 0,
-    other_threads: 0,
-    has_last_words: false,
-    requests: [],
-    records: [],
-    records_problem: null,
-    message_chars: 100_000,
-  },
-  native_driver_history: { turns: [], more: false },
-};
-
 /** What each command answers with; a function is called with the command's arguments. */
 function answers(given: Record<string, unknown>) {
-  const table = { ...noDriver, ...given };
+  const table = given;
   mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "get_session_runtime") return [];
     if (!(cmd in table)) throw { kind: "Internal", message: `no answer for ${cmd}` };
@@ -173,8 +148,6 @@ beforeEach(() => {
   mockInvoke.mockReset();
   mockListen.mockReset();
   mockListen.mockImplementation(async () => () => {});
-  // A message for a project's Driver outlives its page: not its test.
-  useDriverSend.setState({ byProject: {} });
 });
 
 describe("ProjectPlanner", () => {
@@ -921,62 +894,7 @@ describe("ProjectPlanner — `native:changed`", () => {
   });
 });
 
-// The project's Driver stands beside its tasks, on the same page: a request of
-// Codex's to the user is drawn there, so it is before the user whenever the
-// planner is.
-describe("ProjectPlanner — the project's Driver", () => {
-  it("shows the Driver's panel beside the tasks, for this project", async () => {
-    answers({ native_health: ready, native_tasks: board([task()]) });
-    renderPlanner();
-    const panel = await screen.findByTestId("driver-chat");
-    await waitFor(() => expect(within(panel).getByTestId("driver-standing").textContent).toBe("Not started"));
-    expect(asked("native_driver_status")).toEqual([{ project: "pilot" }]);
-    expect(asked("native_driver_history")).toEqual([{ project: "pilot", before: null }]);
-    // The tasks are still there, beside it.
-    expect(screen.getByTestId("task-1")).toBeTruthy();
-  });
-
-  it("leaves a message that was being written, and the conversation it was for, with their project", async () => {
-    const other: Board = { ...board([task({ id: 9, number: 1, title: "The other's task" })]) };
-    other.project = { ...other.project, project: "other" };
-    const absent = noDriver.native_driver_status as Record<string, unknown>;
-    answers({
-      native_health: ready,
-      native_tasks: (args: unknown) => ((args as { project: string }).project === "other" ? other : board([task()])),
-      // The pilot's Driver has a conversation under way; the other project's was never started.
-      native_driver_status: (args: unknown) =>
-        (args as { project: string }).project === "other" ? absent : { ...absent, conversation: "c-pilot", standing: { kind: "starting", why: null, held_up: null, exit: null, under_it: null, thread: null } },
-      native_driver_send: { turn: 1, conversation: "c-other", delivery: "waiting", already: false },
-    });
-    renderPlanner();
-    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Starting"));
-    fireEvent.change(screen.getByLabelText("A message for the Driver"), { target: { value: "A draft for pilot." } });
-
-    fireEvent.click(screen.getByRole("link", { name: "to the other project" }));
-    expect(await screen.findByText("The other's task")).toBeTruthy();
-    await waitFor(() => expect(screen.getByTestId("driver-standing").textContent).toBe("Not started"));
-    const box = screen.getByLabelText("A message for the Driver") as HTMLTextAreaElement;
-    expect(box.value).toBe("");
-    // What is written now is for the other project, and names nothing of the pilot's conversation.
-    fireEvent.change(box, { target: { value: "Hello, other." } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(asked("native_driver_send")).toHaveLength(1));
-    expect(asked("native_driver_send")[0]).toMatchObject({ project: "other", conversation: null, text: "Hello, other." });
-  });
-
-  it("shows no panel for a project whose tasks cannot be read", async () => {
-    answers({
-      native_health: ready,
-      native_tasks: () => {
-        throw { kind: "NotFound", message: "the project `pilot` is not enabled for native tasks" };
-      },
-    });
-    renderPlanner();
-    await waitFor(() => expect(screen.getByText(/not enabled for native tasks/)).toBeTruthy());
-    expect(screen.queryByTestId("driver-chat")).toBeNull();
-    expect(asked("native_driver_status")).toHaveLength(0);
-  });
-
+describe("ProjectPlanner — the archive and the pause", () => {
   // The default list leaves archived tasks out; the Archived view lists them with Restore and the way to their page.
   it("hides archived tasks by default, and lists them under Archived with Restore and their page", async () => {
     let tasks = [

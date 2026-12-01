@@ -1,4 +1,5 @@
-//! A task's report, read for the project's Driver.
+//! A task's report, read for a classic session's controller (the task
+//! tools' `task_report`).
 //!
 //! A task that gathers information is briefed to write what it found to
 //! `REPORT.md` in the root of its worktree, and not to commit it. This is
@@ -105,7 +106,7 @@ pub enum Report {
 }
 
 impl Report {
-    /// The word for the case, as the Driver is told it.
+    /// The word for the case, as the task tools answer it.
     pub fn state(&self) -> &'static str {
         match self {
             Report::Unavailable(_) => "unavailable",

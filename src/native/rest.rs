@@ -27,7 +27,7 @@
 //!   effect: a start, a wake, the opening of a view, a stop, a removal.
 //! - **A question's word, when it is kept** ([`Rests::publish`]): only if
 //!   the generation is still the one the question came in under, so an
-//!   exchange that was held open across something newer says nothing.
+//!   exchange that something newer overtook says nothing.
 //! - **Activity that a look at Claude Code's list shows**
 //!   ([`Rests::observed`]): a session that is seen working or waiting after
 //!   it was said to be at rest may have been given something bot-hq does

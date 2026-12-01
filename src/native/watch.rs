@@ -160,9 +160,9 @@ pub struct Pace {
     /// From one look to the next while nothing is.
     pub quiet: Duration,
     /// How long the turn ends of a session that keeps work of its own in
-    /// flight are held back from its project's Driver at most
+    /// flight are held back at most
     /// ([`crate::native::followups::FollowUps::hold_turn_end`]); the watcher
-    /// says so to the Drivers when a hold has run out.
+    /// says the run's count when a hold has run out.
     pub turn_ends_held: Duration,
 }
 
@@ -702,7 +702,7 @@ impl Watcher {
         }
         let (out, records_read) = self.read_records(kept, &runs, &seen, &mut changes).await?;
         // Turn ends that were held back because their session had work of its own in flight, and
-        // whose hold has run out: the Drivers are told that something may be untold, once.
+        // whose hold has run out: the run's count is said, once.
         if let Some(counted) = &self.counted {
             for run in self.follow_ups.holds_run_out() {
                 counted(run).await;
@@ -4180,12 +4180,11 @@ mod tests {
         assert_eq!((own(&w).await, w.of_run(1, "failed_turn_error").await.as_deref()), (vec![], Some("authentication_failed")));
     }
 
-    /// Turn ends that were held back from the Driver (their session kept
-    /// work of its own in flight): when a hold has run out, the look says to
-    /// the Drivers that something may be untold, once. And a hold does not
-    /// outlive what is no routine progress: a turn that an API error ended,
-    /// or a turn end found in the record that no hook reported, releases it
-    /// before the Drivers are told (EYES-2, 2026-11-24).
+    /// Turn ends that were held back (their session kept work of its own in
+    /// flight): when a hold has run out, the look says the run once. And a
+    /// hold does not outlive what is no routine progress: a turn that an API
+    /// error ended, or a turn end found in the record that no hook reported,
+    /// releases it before the run is said (EYES-2, 2026-11-24).
     #[tokio::test]
     async fn a_hold_that_has_run_out_is_said_once_and_a_failure_releases_it_at_once() {
         use crate::native::transcript::recorded::api_error_row;
@@ -4201,7 +4200,7 @@ mod tests {
         watcher.tick().await.unwrap();
         assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![], vec![1]), "its running out was not said, or said twice");
 
-        // Held for long; then its turn fails. Released by the look that reads the failure, and the Drivers are told of that.
+        // Held for long; then its turn fails. Released by the look that reads the failure, which says the run.
         let w = World::new().await;
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         let (watcher, told) = telling(&w, AT_ONCE);

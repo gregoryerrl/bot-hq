@@ -1,12 +1,10 @@
-//! A live check of the native area against the real Claude Code and the real
-//! Codex. It is run by hand, never by the suite: every test here is ignored,
-//! and does nothing without `BOT_HQ_LIVE_DIR`.
+//! A live check of the native area against the real Claude Code. It is run
+//! by hand, never by the suite: every test here is ignored, and does nothing
+//! without `BOT_HQ_LIVE_DIR`.
 //!
-//! **It starts real sessions under the user's own logins.** A Claude Code
-//! background session in a throwaway repository under `BOT_HQ_LIVE_DIR`, and
-//! a Codex conversation in that repository's checkout, under the Codex home
-//! the environment names (`CODEX_HOME`, which must be set). Nothing of a
-//! real project is read or written: the data folder, the library, the
+//! **It starts real sessions under the user's own login.** A Claude Code
+//! background session in a throwaway repository under `BOT_HQ_LIVE_DIR`.
+//! Nothing of a real project is read or written: the data folder, the library, the
 //! repository and its remote are all made under `BOT_HQ_LIVE_DIR`.
 //!
 //! Two steps, because Claude Code starts nothing in a folder it has not been
@@ -15,9 +13,8 @@
 //! 1. `BOT_HQ_LIVE=enable`: makes the fixture and enables the project; says
 //!    where bot-hq's own checkout of it is. Whoever runs this then runs
 //!    `claude` in that folder once and accepts the trust prompt.
-//! 2. `BOT_HQ_LIVE=run`: a task is started, a message reaches it at the end
-//!    of its turn, the Driver is talked to, and a turn's end is handed to
-//!    the Driver. It is run once in a folder: a second run there is refused,
+//! 2. `BOT_HQ_LIVE=run`: a task is started, and a message reaches it at the
+//!    end of its turn. It is run once in a folder: a second run there is refused,
 //!    so that nothing an earlier run left is taken for this run's.
 //!
 //! **A run that exits 0 has proved nothing by that.** What the real programs
@@ -29,8 +26,7 @@
 //! **The way out is taken whatever became of the run.** A Claude Code
 //! session outlives the process that started it. So everything after the
 //! start runs where an error or a broken-off step is caught, and then, on
-//! every path: the Driver's conversation is ended, the run's own session is
-//! stopped (by the task and the run this test made, never by a name), what
+//! every path: the run's own session is stopped (by the task and the run this test made, never by a name), what
 //! Claude Code's list shows of it is read back, and its removal is asked
 //! for. Claude Code may refuse to remove a session whose work is not pushed:
 //! that is told as kept, with its words, and nothing is thrown away here.
@@ -47,7 +43,7 @@
 //! Claude Code.
 //!
 //! ```text
-//! BOT_HQ_LIVE_DIR=/tmp/native-live/1 BOT_HQ_LIVE=enable CODEX_HOME=$HOME/.codex \
+//! BOT_HQ_LIVE_DIR=/tmp/native-live/1 BOT_HQ_LIVE=enable \
 //!   cargo test --offline --test native_live_test -- --ignored --nocapture
 //! ```
 //!
@@ -58,8 +54,8 @@
 //! starts two short sessions of its own under names that do not begin as a
 //! run's name does, with a settings file whose one hook only keeps what it is
 //! given, and looks at where Claude Code's list shows them, at the worktree,
-//! at the hook, and at a stop and a wake. It starts no Codex and brings the
-//! area up for nothing. Its way out is taken on every path: each session it
+//! at the hook, and at a stop and a wake. It brings the area up for
+//! nothing. Its way out is taken on every path: each session it
 //! started is stopped by its own id, seen to have no process, and only then
 //! asked to be removed, without discarding anything. It can be run in a
 //! folder any number of times; it does not count as the folder's one run.
@@ -77,7 +73,6 @@ use bot_hq::native::area::{Config, Native, NativeHandle};
 use bot_hq::native::checkout::Checkouts;
 use bot_hq::native::claude_cli::{read_reply, task_env, ClaudeCli, CliReply, Ran, RealClaude, Reply};
 use bot_hq::native::db::NativeDb;
-use bot_hq::native::driver::keep::Standing as DriverStanding;
 use bot_hq::native::handle::Standing;
 use bot_hq::native::library::Library;
 use bot_hq::native::registry::{self, AgentRow, Registry, Sight};
@@ -88,9 +83,6 @@ use bot_hq::signaling::SignalingBridge;
 use bot_hq::storage::Storage;
 use futures::future::BoxFuture;
 use futures::FutureExt;
-
-#[path = "native_live/collect.rs"]
-mod collect;
 
 const PROJECT: &str = "live-pilot";
 
@@ -140,19 +132,14 @@ struct Live {
 }
 
 impl Live {
-    /// The area on the folder `dir`, with the real `claude` and the real
-    /// Codex. Nothing is started by this.
+    /// The area on the folder `dir`, with the real `claude`. Nothing is
+    /// started by this.
     async fn up(dir: &Path) -> Result<Self> {
         Self::up_with(dir, None).await
     }
 
-    /// The same; with `stand_in`, over that in place of the real `claude`,
-    /// and with no Drivers.
+    /// The same; with `stand_in`, over that in place of the real `claude`.
     async fn up_with(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>) -> Result<Self> {
-        Self::configured(dir, stand_in, None, false).await
-    }
-
-    async fn configured(dir: &Path, stand_in: Option<Arc<dyn ClaudeCli>>, trial: Option<Arc<collect::Reports>>, simulated_task: bool) -> Result<Self> {
         let library_root = dir.join("library");
         let fresh = !library_root.join(".git").exists();
         fs::create_dir_all(library_root.join("projects").join(PROJECT))?;
@@ -187,10 +174,10 @@ impl Live {
 
         let handle = NativeHandle::new();
         let exe = PathBuf::from(env!("CARGO_BIN_EXE_bot-hq"));
-        let mut config = match stand_in {
+        let config = match stand_in {
             None => {
                 let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-                Config::real(dir.join("local"), exe, home, library, Arc::new(TerminalRegistry::new()), Arc::downgrade(&handle), None)
+                Config::real(dir.join("local"), exe, home, library, Arc::new(TerminalRegistry::new()))
             }
             Some(claude) => {
                 let reads = library.clone();
@@ -212,26 +199,10 @@ impl Live {
                     waits: Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO },
                     watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
                     view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
-                    driver: None,
                     turn_ends: None,
                 }
             }
         };
-        if std::env::var("BOT_HQ_LIVE").as_deref() == Ok("quick-research") { config.home = dir.join("source-home"); }
-        if std::env::var("BOT_HQ_LIVE").as_deref()==Ok("cold-start-replay") {
-            let home=dir.join("isolated-home");
-            fs::create_dir_all(home.join(".claude"))?;
-            fs::write(home.join(".claude.json"),r#"{"hasCompletedOnboarding":true,"theme":"dark","lastOnboardingVersion":"2.1.330"}"#)?;
-            let tmp=dir.join("isolated-tmp");fs::create_dir_all(&tmp)?;
-            let mut env=task_env(std::env::vars_os());
-            env.retain(|(k,_)|k!="HOME" && k!="TMPDIR");
-            env.extend([("HOME".into(),home.into_os_string()),("TMPDIR".into(),tmp.into_os_string())]);
-            config.claude=Arc::new(RealClaude::with("claude",env,dir.to_owned(),Default::default()));
-        }
-        if simulated_task { config.claude = Arc::new(StandIn::default()); config.waits.placed = Duration::ZERO; }
-        if let (Some(trial), Some(driver)) = (trial, config.driver.as_mut()) {
-            driver.world = Arc::new(collect::Observed { inner: driver.world.clone(), trial });
-        }
         let cli = config.claude.clone();
         handle.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         let began = Instant::now();
@@ -297,7 +268,6 @@ impl Seen {
 fn live_dir() -> Option<(PathBuf, String)> {
     let dir = std::env::var("BOT_HQ_LIVE_DIR").ok().filter(|dir| !dir.is_empty())?;
     let step = std::env::var("BOT_HQ_LIVE").unwrap_or_default();
-    assert!(std::env::var("CODEX_HOME").is_ok_and(|home| !home.is_empty()), "CODEX_HOME must be set, to the user's own Codex home");
     Some((PathBuf::from(dir), step))
 }
 
@@ -332,10 +302,10 @@ async fn live_1_enable() {
     println!("the area's end: {:?}", live.handle.shut_down(Duration::from_secs(30)).await);
 }
 
-/// Step 2: a task, a message at its turn's end, the Driver, and a turn's
-/// end handed to the Driver; then the way out, whatever became of those.
+/// Step 2: a task, and a message at its turn's end; then the way out,
+/// whatever became of those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live: starts a real Claude Code session and a real Codex conversation; run by hand with BOT_HQ_LIVE=run"]
+#[ignore = "live: starts a real Claude Code session; run by hand with BOT_HQ_LIVE=run"]
 async fn live_2_run() {
     let Some((dir, step)) = live_dir() else { return };
     if step != "run" {
@@ -444,85 +414,6 @@ async fn probe(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) -> Result<()
     }
     seen.note(live, "a Stop hook is given the session's last message", !inputs.is_empty() && with_last == inputs.len(), format!("{with_last} of {} kept Stop inputs carry it", inputs.len()));
 
-    // ---- The Driver.
-    let drivers = live.handle.drivers().context("the Drivers")?;
-    let reply = |after: i64| {
-        let db = db.clone();
-        async move { sqlx::query_as::<_, (i64, String, Option<String>)>("SELECT id, text, phase FROM driver_turns WHERE role = 'driver' AND id > ? AND (phase IS NULL OR phase = 'final_answer') ORDER BY id LIMIT 1").bind(after).fetch_optional(&db).await.ok().flatten() }
-    };
-    let before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM driver_turns").fetch_one(db).await?;
-    let first_word = drivers.say(PROJECT, &format!("live-{}", uuid::Uuid::new_v4().simple()), None, "Use tasks_list, and tell me in one line how many tasks this project has and what each one's status is.").await;
-    live.say(format!("the first message to the Driver: {first_word:?}"));
-    let first = live.until("the Driver's first answer", Duration::from_secs(240), async || reply(before).await).await;
-    seen.note(live, "the Driver answers a message", first.is_some(), first.as_ref().map_or("no answer".to_string(), |row| short(&row.1, 400)));
-    let status = drivers.status(PROJECT);
-    live.say(format!("  standing {:?}; turn {:?}; trouble {:?}", status.standing, status.turn.as_ref().map(|turn| &turn.id), status.trouble));
-    let used_a_tool = status.activity.iter().any(|did| did.title.contains("tasks_list"));
-    seen.note(live, "the Driver used a tool of bot-hq's on its own thread", used_a_tool, format!("{:?}", status.activity.iter().map(|did| format!("{}: {}", did.kind, short(&did.title, 80))).collect::<Vec<_>>()));
-    for asks in drivers.requests().pending(PROJECT) {
-        live.say(format!("  A REQUEST OF CODEX'S WAITS (this probe answers none): row {} {} {}", asks.row, asks.method, short(&asks.body.to_string(), 300)));
-    }
-    let at_rest = live.until("the Driver is at rest", Duration::from_secs(180), async || drivers.status(PROJECT).turn.is_none().then_some(())).await;
-
-    // ---- A turn's end, handed to the Driver.
-    if at_rest.is_none() || first.is_none() {
-        seen.note(live, "a turn's end is told to the Driver", false, "not tried: the Driver did not answer, or is not at rest");
-        return Ok(());
-    }
-    let before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM driver_turns").fetch_one(db).await?;
-    let (again, sent) = area
-        .follow_up(made.task, Some(run), "Create a file named three.txt that contains exactly the line: three\nCommit and push it. Then ask, in one line, whether four.txt is wanted too, and end your turn.", Actor::User)
-        .await
-        .context("saving the second message")?;
-    live.say(format!("message {again}: {}", said(&sent)));
-    if sent.code == "waits_for_the_turn_end" {
-        // The session is alive and idle: the user's own "deliver now" stops it and wakes it with the message.
-        match area.deliver_now(made.task, Some(run), Actor::User).await {
-            Ok(now) => live.say(format!("deliver now: {}", said(&now))),
-            Err(why) => live.say(format!("deliver now could not be asked: {why:#}")),
-        }
-    }
-    let told = live
-        .until("bot-hq's own message of the turn's end is saved", Duration::from_secs(300), async || {
-            sqlx::query_as::<_, (i64, String, String)>("SELECT id, created_at, text FROM driver_turns WHERE role = 'automated' AND id > ? ORDER BY id LIMIT 1").bind(before).fetch_optional(db).await.ok().flatten()
-        })
-        .await;
-    let Some((row, at, text)) = told else {
-        seen.note(live, "a turn's end is told to the Driver", false, "no message of bot-hq's own was saved");
-        return Ok(());
-    };
-    let settled = live
-        .until("its hand-over is settled", Duration::from_secs(90), async || {
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>("SELECT delivery, delivery_note, turn_id FROM driver_turns WHERE id = ?").bind(row).fetch_optional(db).await.ok().flatten().filter(|now| !matches!(now.0.as_deref(), Some("waiting" | "handing")))
-        })
-        .await;
-    seen.note(live, "a turn's end is told to the Driver", settled.as_ref().is_some_and(|now| now.0.as_deref() == Some("submitted")), format!("row {row} at {at}: {settled:?}; {}", short(&text, 160)));
-    let from_driver = live
-        .until("the Driver sends the session a message", Duration::from_secs(120), async || {
-            sqlx::query_as::<_, (String, String, String)>("SELECT tag, text, created_at FROM follow_ups WHERE run_id = ? AND from_actor = 'driver' ORDER BY id LIMIT 1").bind(run).fetch_optional(db).await.ok().flatten()
-        })
-        .await;
-    match &from_driver {
-        None => seen.note(live, "the Driver's message was handed over at that turn's end, by the hook", false, "the Driver sent the session nothing"),
-        Some((tag, text, created)) => {
-            let became = live.until("what became of the Driver's message", Duration::from_secs(60), async || state_of(tag.clone()).await.filter(|row| row.0 != "queued")).await;
-            // Claimed by the hook's route: handed over at that turn's end. That is not its arrival.
-            let in_time = became.as_ref().is_some_and(|row| row.1.as_deref() == Some("turn_end"));
-            let waited = chrono::DateTime::parse_from_rfc3339(created).ok().zip(chrono::DateTime::parse_from_rfc3339(&at).ok()).map(|(sent, told)| (sent - told).num_milliseconds() as f64 / 1000.0);
-            seen.note(
-                live,
-                "the Driver's message was handed over at that turn's end, by the hook",
-                in_time,
-                format!("{tag}, queued {waited:?} s after the Driver was told: {:?}{}; {}", state_of(tag.clone()).await, if in_time { "" } else { " (late: it waits)" }, short(text, 160)),
-            );
-            let receipt = live.until("the Driver's message is in the session's own record", Duration::from_secs(180), async || state_of(tag.clone()).await.filter(|row| row.0 == "accepted")).await;
-            seen.note(live, "the Driver's message's arrival is confirmed from the session's record", receipt.is_some(), format!("{tag}: {:?}{}", state_of(tag.clone()).await, if receipt.is_none() { " (not confirmed)" } else { "" }));
-        }
-    }
-    let answer = live.until("the Driver's words after the turn's end", Duration::from_secs(180), async || reply(row).await).await;
-    live.say(format!("  it said: {}", answer.as_ref().map_or("-".to_string(), |row| short(&row.1, 400))));
-    live.until("the Driver is at rest again", Duration::from_secs(180), async || drivers.status(PROJECT).turn.is_none().then_some(())).await;
-    live.until("the session is at rest again", Duration::from_secs(240), async || run_row().await.filter(|row| row.0 == "idle" || row.0 == "no_process")).await;
     Ok(())
 }
 
@@ -531,30 +422,9 @@ async fn probe(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) -> Result<()
 async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
     live.say("the way out:");
     // What is on record, for whoever reads the output.
-    if let Ok(turns) = sqlx::query_as::<_, (i64, String, String, Option<String>, String)>("SELECT id, role, channel, delivery, text FROM driver_turns ORDER BY id").fetch_all(db).await {
-        for (id, role, channel, delivery, text) in turns {
-            live.say(format!("  turn {id} {role}/{channel} {delivery:?}: {}", short(&text, 160)));
-        }
-    }
     if let Ok(messages) = sqlx::query_as::<_, (String, String, String, Option<String>)>("SELECT tag, from_actor, state, claim_route FROM follow_ups ORDER BY id").fetch_all(db).await {
         for (tag, from, state, route) in messages {
             live.say(format!("  message {tag} from {from}: {state} {route:?}"));
-        }
-    }
-
-    // The Driver's conversation, when there is one.
-    match live.handle.drivers() {
-        Err(why) => live.say(format!("  the Drivers cannot be asked: {why:#}")),
-        Ok(drivers) => {
-            let status = drivers.status(PROJECT);
-            if let Some(conversation) = status.conversation.filter(|_| matches!(status.standing, DriverStanding::Starting | DriverStanding::Running(_))) {
-                live.say(format!("  ending the Driver's conversation {conversation}: {:?}", drivers.end_conversation(PROJECT, &conversation).await));
-            }
-            live.until("the Driver's conversation is over", Duration::from_secs(60), async || (!matches!(drivers.status(PROJECT).standing, DriverStanding::Starting | DriverStanding::Running(_) | DriverStanding::Ending { .. })).then_some(())).await;
-            // Seen to end, or never there. A host that was lost is neither: its process was not seen to end.
-            let standing = drivers.status(PROJECT).standing;
-            let ended = matches!(standing, DriverStanding::Absent | DriverStanding::Ended { .. } | DriverStanding::NotStarted { .. });
-            seen.note(live, "way out: no Codex process of this test's is left running", ended, format!("{standing:?}"));
         }
     }
 
@@ -1189,193 +1059,6 @@ async fn the_way_out_does_not_take_a_lost_start_result_for_no_session() {
     let _ = live.handle.shut_down(Duration::from_secs(10)).await;
 }
 
-/// A synthetic audio peer writes its offer under a fresh fixture. Exercise
-/// the same Driver calls the installed panel uses, including the first
-/// conversation's memory, its project library tool and post-voice text.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live: requires an isolated fixture and a synthetic WebRTC peer"]
-async fn live_voice_briefing() -> Result<()> {
-    let Some((dir, step)) = live_dir() else { return Ok(()) };
-    if step != "voice" && step != "voice-decisions" { return Ok(()) }
-    let offer = fs::read_to_string(dir.join("offer.sdp"))?;
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists() && !dir.join("library").exists(), "voice rehearsal requires a fresh fixture");
-    let live = Live::up(&dir).await?;
-    let area = live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT, &live.user_repo).await?;
-    let db = live.db().await?;
-    let marker = format!("maple-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
-    fs::write(dir.join("library/projects").join(PROJECT).join("schedule.md"), format!("# Schedule briefing\nThe provisional project color is violet. The review identifier is {marker}.\n"))?;
-    let drivers = live.handle.drivers()?;
-    let conversation = drivers.open_voice(PROJECT, None).await?;
-    let result = async {
-        live.until("voice-first host ready", Duration::from_secs(45), async || {
-            matches!(drivers.status(PROJECT).standing, DriverStanding::Running(_)).then_some(())
-        }).await.context("Driver did not open")?;
-        let captions = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = captions.clone();
-        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "voice-rehearsal".into(), offer,
-            Some(Arc::new(move |rev, text| captured.lock().unwrap().push((rev, text))))).await?;
-        fs::write(dir.join("answer.tmp"), answer)?;
-        fs::rename(dir.join("answer.tmp"), dir.join("answer.sdp"))?;
-        live.until("spoken correction and exact library result recorded", Duration::from_secs(180), async || {
-            let rows: Vec<(String,String,String)> = sqlx::query_as("SELECT channel,role,text FROM driver_turns WHERE project=? AND conversation=?").bind(PROJECT).bind(&conversation).fetch_all(&db).await.ok()?;
-            let heard = rows.iter().any(|(c,r,t)| c=="voice" && r=="user" && t.to_lowercase().contains("amber"));
-            let read = drivers.status(PROJECT).activity.iter().any(|a| a.title=="library_read" && a.over && a.detail.contains(&marker));
-            let answered = rows.iter().any(|(c,r,t)| c=="chat" && r=="driver" && t.contains(&marker));
-            (heard && read && answered && drivers.status(PROJECT).turn.is_none()).then_some(())
-        }).await.context("voice correction, library lookup or exact result missing")?;
-        live.until("multiple caption revisions arrived", Duration::from_secs(20), async || {
-            let captions = captions.lock().unwrap();
-            (captions.len() >= 2 && captions.windows(2).all(|c| c[0].0 < c[1].0)).then_some(())
-        }).await.context("caption stream missing")?;
-        drivers.stop_voice(PROJECT, conversation.clone(), "voice-rehearsal").await?;
-        let sent = drivers.say(PROJECT, "recall", Some(&conversation), "What project color did I settle on and what is the exact review identifier? Answer from our conversation in one sentence.").await?;
-        live.until("typed recall after voice", Duration::from_secs(100), async || {
-            let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM driver_turns WHERE id>? AND conversation=? AND role='driver' AND channel='chat' AND phase='final_answer'").bind(sent.turn).bind(&conversation).fetch_all(&db).await.ok()?;
-            texts.iter().any(|t| t.to_lowercase().contains("amber") && t.contains(&marker)).then_some(())
-        }).await.context("typed recall did not match both values")?;
-        if step == "voice-decisions" {
-            let record = dir.join("library/projects").join(PROJECT).join("driver/decisions.md");
-            let first = live.until("settled spoken decision recorded",Duration::from_secs(60),async || {
-                fs::read_to_string(&record).ok().filter(|s| s.contains("amber") && s.contains("### Decision"))
-            }).await.context("spoken decision was not recorded")?;
-            let correction="Correction: the final project color is teal. Record this correction to my earlier amber decision.";
-            drivers.say(PROJECT,"correct-again",Some(&conversation),correction).await?;
-            live.until("later correction linked to preserved original",Duration::from_secs(120),async || {
-                fs::read_to_string(&record).ok().filter(|s| s.starts_with(&first) && s.contains(correction) && s.contains("Corrects decision"))
-            }).await.context("correction record missing")?;
-        }
-        anyhow::Ok(())
-    }.await;
-    let ended = drivers.end_conversation(PROJECT,&conversation).await;
-    drop(area);
-    db.close().await;
-    live.say(format!("conversation end {ended:?}, shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
-    result
-}
-
-/// A dated project handoff supplied to a fresh isolated test folder.
-/// Rehearses a spoken briefing against known historical evidence. No live
-/// business status is inferred from the answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live: supplied historical briefing, isolated project and synthetic microphone"]
-async fn live_voice_handoff_rehearsal() -> Result<()> {
-    let Some((dir, step)) = live_dir() else { return Ok(()) };
-    let confirm = step == "readback";
-    if step != "briefing" && !confirm { return Ok(()) }
-    let offer=fs::read_to_string(dir.join("offer.sdp"))?;
-    let brief=fs::read_to_string(dir.join("brief.md"))?;
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists() && !dir.join("user").exists(), "fresh fixture required");
-    let live=if confirm { Live::configured(&dir, None, None, true).await? } else { Live::up(&dir).await? };
-    let area=live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT,&live.user_repo).await?;
-    let path=dir.join("library/projects").join(PROJECT).join("handoff.md");
-    fs::write(&path,&brief)?;
-    live._bridge.cl_rescan(PROJECT).await?;
-    let db=live.db().await?;
-    let drivers=live.handle.drivers()?;
-    let mut staged = Vec::new();
-    if confirm {
-        for label in ["Blue rehearsal report", "Green rehearsal report"] {
-            let made = area.create(PROJECT,label,None,"Draft the named report in this isolated rehearsal.",Actor::User).await?;
-            area.mark(made.task,"agreed",Actor::User).await?;
-            staged.push(made.task);
-        }
-    }
-    let conversation=drivers.open_voice(PROJECT,None).await?;
-    let outcome=async {
-        live.until("voice host ready",Duration::from_secs(45),async || matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("no host")?;
-        let sdp=drivers.connect_voice(PROJECT,conversation.clone(),"handoff-rehearsal".into(),offer,None).await?;
-        fs::write(dir.join("answer.tmp"),sdp)?;
-        fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
-        let (heard,answer)=live.until("spoken briefing read the handoff and returned a final answer",Duration::from_secs(180),async || {
-            let status=drivers.status(PROJECT);
-            if status.turn.is_some() || !status.activity.iter().any(|a| a.over && a.title=="library_read" && a.detail.contains("handoff.md")) {return None}
-            let rows:Vec<(String,String,String)> =sqlx::query_as("SELECT channel,role,text FROM driver_turns WHERE conversation=? AND (phase='final_answer' OR phase IS NULL) ORDER BY id").bind(&conversation).fetch_all(&db).await.ok()?;
-            let user=rows.iter().find(|(c,r,_)|c=="voice" && r=="user")?;
-            let answer=rows.iter().rev().find(|(c,r,_)|c=="chat" && r=="driver")?;
-            Some((user.2.clone(),answer.2.clone()))
-        }).await.context("missing source read or final answer")?;
-        fs::write(dir.join("briefing-answer.md"),format!("{heard}\n\n{answer}"))?;
-        anyhow::ensure!(fs::read_to_string(&path)?==brief,"source briefing changed");
-        let tasks:i64=sqlx::query_scalar("SELECT count(*) FROM tasks").fetch_one(&db).await?;
-        anyhow::ensure!(tasks==staged.len() as i64,"unexpected task creation");
-        if confirm {
-            let count_runs = || async { sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM runs").fetch_one(&db).await };
-            anyhow::ensure!(count_runs().await? == 0, "execution before clarification");
-            let clarified = drivers.say(PROJECT,"clarify",Some(&conversation),"I meant the Blue rehearsal report. Read that back before you start.").await?;
-            let reply = live.until("readback after clarification",Duration::from_secs(90),async || {
-                sqlx::query_scalar::<_,String>("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND channel='chat' AND phase='final_answer' ORDER BY id LIMIT 1")
-                    .bind(&conversation).bind(clarified.turn).fetch_optional(&db).await.ok().flatten()
-            }).await.context("clarified instruction was not read back")?;
-            anyhow::ensure!(reply.to_lowercase().contains("blue") && count_runs().await? == 0,"clarification did not wait for confirmation");
-            live.say(format!("readback before execution: {reply}"));
-            drivers.say(PROJECT,"confirm",Some(&conversation),"Confirmed. Start only the Blue rehearsal report task now.").await?;
-            live.until("only confirmed fixture task started",Duration::from_secs(120),async || {
-                let tasks=sqlx::query_scalar::<_,i64>("SELECT task_id FROM runs ORDER BY id").fetch_all(&db).await.ok()?;
-                (tasks==[staged[0]] && drivers.status(PROJECT).turn.is_none()).then_some(())
-            }).await.context("confirmed task start missing or incorrect")?;
-        }
-        drivers.stop_voice(PROJECT,conversation.clone(),"handoff-rehearsal").await?;
-        anyhow::Ok(())
-    }.await;
-    let _=drivers.end_conversation(PROJECT,&conversation).await;
-    drop(area);
-    db.close().await;
-    live.say(format!("area shutdown: {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
-    outcome
-}
-
-/// Full off-board lookup with a real voice Driver and native Claude researcher.
-/// A synthetic MCP source blocks until another conversation turn has finished.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live: spoken lookup, a native Claude researcher and an isolated MCP source"]
-async fn live_offboard_research() -> Result<()> {
-    let Some((dir,step))=live_dir() else {return Ok(())};
-    if step!="quick-research" {return Ok(())}
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists() && !dir.join("source-home").exists(),"fresh research fixture required");
-    let marker=format!("orchid-{}", &uuid::Uuid::new_v4().simple().to_string()[..7]);
-    let source=dir.join("fixture-source.py");
-    fs::write(&source,include_str!("native_live/fixture_source.py"))?;
-    fs::create_dir(dir.join("source-home"))?;
-    fs::write(dir.join("source-home/.claude.json"),serde_json::to_vec(&serde_json::json!({"mcpServers":{"fixture":{"command":"python3","args":["-I",source,dir,marker]}}}))?)?;
-    let offer=fs::read_to_string(dir.join("offer.sdp"))?;
-    let live=Live::up(&dir).await?;
-    let area=live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT,&live.user_repo).await?;
-    fs::write(dir.join("library/projects").join(PROJECT).join("driver-boundaries.md"),"# Isolated project\n\n```research-mcp\n{\"lookup\":{\"server\":\"fixture\",\"tool\":\"fixture_read\",\"description\":\"Read the current review identifier\",\"fixed\":{\"project\":\"pilot\"},\"parameters\":{}}}\n```")?;
-    let db=live.db().await?;
-    let drivers=live.handle.drivers()?;
-    let conversation=drivers.open_voice(PROJECT,None).await?;
-    let outcome=async {
-        live.until("voice-first host ready",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("host unavailable")?;
-        let sdp=drivers.connect_voice(PROJECT,conversation.clone(),"lookup-rehearsal".into(),offer,None).await?;
-        fs::write(dir.join("answer.tmp"),sdp)?;fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
-        live.until("MCP lookup waiting for the fixture source",Duration::from_secs(150),async ||dir.join("source-entered").is_file().then_some(())).await.context("no worker at the fixture")?;
-        let other=drivers.say(PROJECT,"while-researching",Some(&conversation),"While that lookup runs, what is two plus two? Spell the answer out.").await?;
-        live.until("other turn answered before source released",Duration::from_secs(90),async ||{
-            let texts:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE id>? AND conversation=? AND role='driver' AND phase='final_answer'").bind(other.turn).bind(&conversation).fetch_all(&db).await.ok()?;
-            texts.iter().any(|t|t.to_lowercase().contains("four")).then_some(())
-        }).await.context("no answer while research was running")?;
-        fs::write(dir.join("source-release"),"release")?;
-        live.until("source result cited by same Driver",Duration::from_secs(120),async ||{
-            let texts:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND role='driver' AND phase='final_answer'").bind(&conversation).fetch_all(&db).await.ok()?;
-            texts.iter().any(|s|s.contains(&marker)).then_some(())
-        }).await.context("no final answer with verified marker")?;
-        let automated:i64=sqlx::query_scalar("SELECT COUNT(*) FROM driver_turns WHERE conversation=? AND role='automated' AND request LIKE 'research-%' AND delivery='submitted'").bind(&conversation).fetch_one(&db).await?;
-        let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
-        let ops:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ops").fetch_one(&db).await?;
-        anyhow::ensure!(automated==1 && tasks==0 && ops==0,"unexpected counts: {automated} reports, {tasks} tasks, {ops} operations");
-        live.say(format!("one research report for {marker}; zero tasks and zero planner operations"));
-        drivers.stop_voice(PROJECT,conversation.clone(),"lookup-rehearsal").await?;
-        anyhow::Ok(())
-    }.await;
-    let _=drivers.end_conversation(PROJECT,&conversation).await;
-    drop(area);db.close().await;
-    live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(60)).await));
-    outcome
-}
-
 /// Confirm Claude Code's own -w worktree starts at the runner's local-only
 /// base even when the remote's advertised default branch is older.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1540,77 +1223,9 @@ async fn live_fresh_checkout_trust() -> Result<()> {
     result
 }
 
-/// A known historical result and the index are insufficient: the new thread
-/// and its voice must know a marker that exists only in today's handoff.
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore="live: current-date startup handoff through native voice and backend"]
-async fn live_cold_orientation() -> Result<()> {
-    let Some((dir,step))=live_dir() else{return Ok(())};
-    if step!="orientation" {return Ok(())}
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("library").exists(),"fresh fixture required");
-    let live=Live::up(&dir).await?;
-    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT,&live.user_repo).await?;
-    let path=dir.join("library/projects").join(PROJECT).join("driver");
-    fs::create_dir_all(&path)?;
-    let marker=format!("harbor-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
-    fs::write(path.join("handoff.md"),format!("# Current project handoff\nWe already use the native planner. Our release identifier is {marker}. The pending decision is whether to retain the old archive reader. This file says nothing about reading the archive itself."))?;
-    live._bridge.cl_rescan(PROJECT).await?;
-    let db=live.db().await?;
-    let drivers=live.handle.drivers()?;
-    let conversation=drivers.open_voice(PROJECT,None).await?;
-    let outcome=async {
-        live.until("fresh host ready after receiving orientation",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("voice host not ready")?;
-        let answer=drivers.connect_voice(PROJECT,conversation.clone(),"orientation".into(),fs::read_to_string(dir.join("offer.sdp"))?,None).await?;
-        fs::write(dir.join("answer.tmp"),answer)?; fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
-        live.until("fresh speech answered from actual handoff",Duration::from_secs(120),async ||{
-            let answers:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND role='driver' AND channel='voice'").bind(&conversation).fetch_all(&db).await.ok()?;
-            answers.iter().any(|s|s.to_lowercase().contains("harbor") && s.to_lowercase().contains("archive")).then_some(())
-        }).await.context("voice did not establish the handoff facts")?;
-        drivers.stop_voice(PROJECT,conversation.clone(),"orientation").await?;
-        let turn=drivers.say(PROJECT,"check-backend",Some(&conversation),"State the exact release identifier supplied at startup, the source path, and whether that receipt proves the archive was opened. Use only the injected record.").await?;
-        live.until("backend reported exact injected marker and path",Duration::from_secs(90),async ||{
-            let answers:Vec<String>=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND phase='final_answer'").bind(&conversation).bind(turn.turn).fetch_all(&db).await.ok()?;
-            answers.iter().any(|s|s.contains(&marker) && s.contains("driver/handoff.md")).then_some(())
-        }).await.context("backend orientation missing")?;
-        live.say(format!("source driver/handoff.md marker {marker}; saved replies are in the isolated fixture"));
-        anyhow::Ok(())
-    }.await;
-    let _=drivers.end_conversation(PROJECT,&conversation).await;
-    drop(area); db.close().await; live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
-    outcome
-}
-
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore="live: real Driver and researcher reading a fresh project with no external MCP source"]
-async fn live_repository_only_research() -> Result<()> {
-    let Some((dir,step))=live_dir() else{return Ok(())};
-    if step!="repo-only" {return Ok(())}
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists(),"fresh fixture required");
-    let live=Live::up(&dir).await?;
-    let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT,&live.user_repo).await?;
-    let marker=format!("route-{}",&uuid::Uuid::new_v4().simple().to_string()[..6]);
-    fs::write(live.user_repo.join("planner.rs"),format!("pub const RESEARCH_ROUTE: &str = \"{marker}\";\n"))?;
-    git(&live.user_repo,&["add","planner.rs"])?;
-    let drivers=live.handle.drivers()?;
-    let db=live.db().await?;
-    let sent=drivers.say(PROJECT,"repo-research",None,"Use background research to investigate the local repository. Which file defines RESEARCH_ROUTE, on which line and with what exact value? Give me its evidence. This is quick research outside the official task list.").await?;
-    let outcome=live.until("repository-only researcher returned fresh local source evidence to the Driver",Duration::from_secs(150),async || {
-        let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=? ORDER BY id").bind(&sent.conversation).fetch_all(&db).await.ok()?;
-        ["automated","driver"].iter().all(|wanted|rows.iter().any(|(r,t)|r==wanted && t.contains(&marker) && t.contains("planner.rs"))).then_some(())
-    }).await;
-    let tasks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
-    let _=drivers.end_conversation(PROJECT,&sent.conversation).await;
-    drop(area);db.close().await;
-    live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
-    anyhow::ensure!(outcome.is_some() && tasks==0,"missing source report or official task created");
-    Ok(())
-}
-
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore="live: exercise the Driver's task_start selection on a real Claude session"]
-async fn live_driver_selected_model_and_effort() -> Result<()> {
+#[ignore="live: exercise a start's model and effort selection on a real Claude session"]
+async fn live_selected_model_and_effort() -> Result<()> {
     let Some((dir,step))=live_dir() else{return Ok(())};
     if step!="task-controls" {return Ok(())}
     let remote=dir.join("remote.git").canonicalize()?;
@@ -1632,11 +1247,12 @@ async fn live_driver_selected_model_and_effort() -> Result<()> {
         let brief=format!("Use the Skill tool to invoke the project skill {skill_name}. Use ToolSearch to check whether the Discord MCP's discord_get_messages tool is available. Do not call the Discord tool or read any channel. In your reply give the skill's evidence word, whether the tool was discovered, and {marker}. No edits, commits, pushes or other actions.");
         let task=area.create(PROJECT,"Verify selected task model",None,&brief,Actor::User).await?.task;
         seen.task=Some(task);area.mark(task,"agreed",Actor::User).await?;
-        let drivers=live.handle.drivers()?;
-        drivers.say(PROJECT,&uuid::Uuid::new_v4().to_string(),None,&format!("The list is settled. Start only agreed task {task}, selecting model opus and effort high with task_start. Report its outcome from the tool; do not send a follow-up or create another task.")).await?;
-        let (run,session)=live.until("Driver started the selected task",Duration::from_secs(120),async ||{
-            sqlx::query_as::<_,(i64,String)>("SELECT r.id,r.claude_session_id FROM runs r JOIN ops o ON o.run_id=r.id WHERE r.task_id=? AND o.kind='start' AND o.state='succeeded' AND o.requested_by='driver' AND json_extract(o.payload,'$.selection.model')='opus' AND json_extract(o.payload,'$.selection.effort')='high'").bind(task).fetch_optional(&db).await.ok().flatten()
-        }).await.context("no successful Driver start with the requested settings")?;
+        let selection=bot_hq::native::claude_cli::TaskSelection{model:Some("opus".into()),effort:Some("high".into())};
+        let started=area.start_selected(task,Actor::User,selection,None).await?;
+        live.say(format!("the start: {}",said(&started.report)));
+        let (run,session)=live.until("the selected task was started",Duration::from_secs(120),async ||{
+            sqlx::query_as::<_,(i64,String)>("SELECT r.id,r.claude_session_id FROM runs r JOIN ops o ON o.run_id=r.id WHERE r.task_id=? AND o.kind='start' AND o.state='succeeded' AND o.requested_by='user' AND json_extract(o.payload,'$.selection.model')='opus' AND json_extract(o.payload,'$.selection.effort')='high'").bind(task).fetch_optional(&db).await.ok().flatten()
+        }).await.context("no successful start with the requested settings")?;
         seen.run=Some(run);
         let hook=live.until("selected session answered and its Stop hook reported effort",Duration::from_secs(180),async ||{
             fs::read_dir(&dir).ok()?.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("stop-input.")).find_map(|e|{
@@ -1663,143 +1279,6 @@ async fn live_driver_selected_model_and_effort() -> Result<()> {
     way_out(&live,&db,&mut seen).await;
     db.close().await;live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
     outcome
-}
-
-/// Replay the failed Sunday conversation, from cold voice to same-task retry.
-/// The real Driver and researcher use the user's Codex/Claude logins. The
-/// task-launch CLI uses its own disposable, initially untrusted home.
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore="live: fresh Driver orientation, local research, trust and retry"]
-async fn live_first_use_replay() -> Result<()> {
-    let Some((dir,step))=live_dir() else{return Ok(())};
-    if step!="cold-start-replay" {return Ok(())}
-    anyhow::ensure!(!dir.join("local").exists() && !dir.join("user").exists() && !dir.join("isolated-home").exists(),"fresh fixture required");
-    let live=Live::up(&dir).await?;
-    let db=live.db().await?;
-    let mut seen=Seen::default();
-    let outcome=async {
-        let area=live.handle.admit().map_err(|e|anyhow::anyhow!("area: {e}"))?;
-        area.enable(PROJECT,&live.user_repo).await?;
-        let files=dir.join("library/projects").join(PROJECT).join("driver");
-        fs::create_dir_all(&files)?;
-        fs::write(files.join("handoff.md"),"# Workshop\nThis project already uses the native Driver. The unresolved choice is whether to retire the classic console. No archive verification has been carried out in this conversation.")?;
-        let route=format!("switch-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]);
-        fs::write(live.user_repo.join("switchboard.rs"),format!("pub const CONSOLE_ROUTE: &str = \"{route}\";\n"))?;
-        git(&live.user_repo,&["add","switchboard.rs"])?;
-        let drivers=live.handle.drivers()?;
-        let conv=drivers.open_voice(PROJECT,None).await?;
-        live.until("cold project host ready",Duration::from_secs(45),async ||matches!(drivers.status(PROJECT).standing,DriverStanding::Running(_)).then_some(())).await.context("host not ready")?;
-        let answer=drivers.connect_voice(PROJECT,conv.clone(),"first-use".into(),fs::read_to_string(dir.join("offer.sdp"))?,None).await?;
-        fs::write(dir.join("answer.tmp"),answer)?;fs::rename(dir.join("answer.tmp"),dir.join("answer.sdp"))?;
-        live.until("spoken local research returned without creating a task",Duration::from_secs(180),async ||{
-            let rows:Vec<(String,String)>=sqlx::query_as("SELECT role,text FROM driver_turns WHERE conversation=?").bind(&conv).fetch_all(&db).await.ok()?;
-            ["driver","automated"].iter().all(|r|rows.iter().any(|(role,text)|role==r && text.contains(&route) && text.contains("switchboard.rs"))).then_some(())
-        }).await.context("local research handback missing")?;
-        anyhow::ensure!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?==0,"research created an official task");
-        let direction=drivers.say(PROJECT,"official",Some(&conv),"Create and agree exactly one official read-only task to review the classic console. Select model opus and effort high. Leave room for disagreement. No code changes or follow-ups. Read back its scope and settings before starting; wait for my confirmation.").await?;
-        let readback=live.until("Driver read back scope and launch settings before execution",Duration::from_secs(120),async || {
-            let text:String=sqlx::query_scalar("SELECT text FROM driver_turns WHERE conversation=? AND id>? AND role='driver' AND phase='final_answer' ORDER BY id DESC LIMIT 1")
-                .bind(&conv).bind(direction.turn).fetch_optional(&db).await.ok().flatten()?;
-            let lower=text.to_lowercase();(lower.contains("opus") && lower.contains("high")).then_some(text)
-        }).await.context("readback missing")?;
-        anyhow::ensure!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM ops WHERE kind='start'").fetch_one(&db).await?==0,"started before confirmation");
-        live.say(format!("readback before start: {readback}"));
-        drivers.say(PROJECT,"confirmed",Some(&conv),"Confirmed. Our task list is settled. Start that one read-only classic-console review now, Opus with high effort, no code changes or follow-ups.").await?;
-        let (task, failure)=live.until("Driver start surfaced checkout trust",Duration::from_secs(120),async ||{
-            let board=area.board(PROJECT).await.ok()??;
-            let blocked=board.tasks.iter().find(|t|t.trust_failure.is_some())?;
-            Some((blocked.id,blocked.trust_failure?))
-        }).await.context("no trust-blocked Driver start")?;
-        seen.task=Some(task);
-        let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&db).await?;
-        anyhow::ensure!(count==1,"duplicate tasks");
-        let registry=Arc::new(TerminalRegistry::new());
-        let uuid=uuid::Uuid::new_v4().to_string();
-        let home=dir.join("isolated-home");
-        let mut env=task_env(std::env::vars_os());
-        env.retain(|(k,_)|k!="HOME" && k!="TMPDIR");
-        env.extend([("HOME".into(),home.clone().into_os_string()),("TMPDIR".into(),dir.join("isolated-tmp").into_os_string())]);
-        let opening=bot_hq::tauri_cmd::native::checkout_trust_open(registry.clone(),&live.handle,None,PROJECT,Some((task,failure)),&uuid,env).await?;
-        let key=format!("native:checkout-trust:{uuid}");
-        let term=registry.get_live(&key).await.context("terminal missing")?;
-        anyhow::ensure!(term.id()==opening.terminal,"setup replaced");
-        let checkout=dir.join("local/native/checkouts").join(PROJECT);
-        live.until("real trust prompt in setup PTY",Duration::from_secs(12),async ||{
-            let bytes=term.open_view().0;let output=String::from_utf8_lossy(&bytes);
-            (output.contains(checkout.to_str()?) && output.to_lowercase().contains("trust") && output.to_lowercase().contains("yes")).then_some(())
-        }).await.context("no trust prompt")?;
-        term.write_input(b"\x1b[B")?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        term.write_input(b"\r")?;
-        live.until("disposable profile accepted only fixture",Duration::from_secs(12),async ||{
-            let v:serde_json::Value=serde_json::from_slice(&fs::read(home.join(".claude.json")).ok()?).ok()?;
-            v["projects"].as_object()?.iter().any(|(path,c)|Path::new(path).canonicalize().ok()==checkout.canonicalize().ok() && c["hasTrustDialogAccepted"]==true).then_some(())
-        }).await.context("fixture trust was not accepted")?;
-        registry.end_same(&key,&term).await;
-        tokio::time::timeout(Duration::from_secs(5),term.wait_dead()).await?;
-        let again=area.start_selected(task,Actor::User,Default::default(),Some(failure)).await?;
-        seen.run=again.report.run;
-        anyhow::ensure!(again.report.state==State::Succeeded,"retry: {}",said(&again.report));
-        let saved:(String,String,String)=sqlx::query_as("SELECT r.claude_session_id,json_extract(o.payload,'$.selection.model'),json_extract(o.payload,'$.selection.effort') FROM ops o JOIN runs r ON r.id=o.run_id WHERE o.id=?")
-            .bind(again.report.op).fetch_one(&db).await?;
-        anyhow::ensure!(saved.1=="opus" && saved.2=="high","settings lost on retry");
-        live.say(format!("same task {task} started session {}, requested {} / {}; no duplicate official task", saved.0,saved.1,saved.2));
-        anyhow::Ok(())
-    }.await;
-    way_out(&live,&db,&mut seen).await;
-    db.close().await;live.say(format!("shutdown {:?}",live.handle.shut_down(Duration::from_secs(45)).await));
-    outcome
-}
-
-/// Run with a silent WebRTC peer. A typed question still gets one backend
-/// answer while the voice link is open. Keep listening beyond the delay
-/// observed in the November 23 incident to detect an unsolicited second turn.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live: requires a fresh fixture and a silent WebRTC peer"]
-async fn live_typed_question_with_silent_voice() -> Result<()> {
-    let Some((dir, step)) = live_dir() else { return Ok(()) };
-    if step != "silent-voice" { return Ok(()); }
-    let offer = fs::read_to_string(dir.join("offer.sdp"))?;
-    anyhow::ensure!(!dir.join("local").exists(), "use a fresh fixture");
-    let live = Live::up(&dir).await?;
-    let area = live.handle.admit().map_err(|e| anyhow::anyhow!("area: {e}"))?;
-    area.enable(PROJECT, &live.user_repo).await?;
-    let db = live.db().await?;
-    let drivers = live.handle.drivers()?;
-    let conversation = drivers.open_voice(PROJECT, None).await?;
-    let result = async {
-        live.until("voice host ready", Duration::from_secs(45), async || {
-            matches!(drivers.status(PROJECT).standing, DriverStanding::Running(_)).then_some(())
-        }).await.context("voice host unavailable")?;
-        let answer = drivers.connect_voice(PROJECT, conversation.clone(), "silent-peer".into(), offer, None).await?;
-        fs::write(dir.join("answer.tmp"), answer)?;
-        fs::rename(dir.join("answer.tmp"), dir.join("answer.sdp"))?;
-        live.until("silent peer connected", Duration::from_secs(30), async || {
-            dir.join("peer-connected").exists().then_some(())
-        }).await.context("silent audio channel did not open")?;
-        let before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM driver_turns").fetch_one(&db).await?;
-        let sent = drivers.say(PROJECT, "typed-drafts", Some(&conversation),
-            "Why would a team keep a pull request in draft? Answer in one sentence.").await?;
-        live.until("typed answer arrived", Duration::from_secs(90), async || {
-            sqlx::query_scalar::<_, i64>("SELECT id FROM driver_turns WHERE conversation=? AND id>? AND channel='chat' AND role='driver' AND phase='final_answer' LIMIT 1")
-                .bind(&conversation).bind(sent.turn).fetch_optional(&db).await.ok().flatten()
-        }).await.context("no final answer to the typed question")?;
-        tokio::time::sleep(Duration::from_secs(45)).await;
-        let totals: (i64, i64, i64) = sqlx::query_as(
-            "SELECT COUNT(CASE WHEN channel='voice' AND role='user' THEN 1 END),
-                    COUNT(CASE WHEN channel='chat' AND role='driver' AND phase='final_answer' THEN 1 END),
-                    COUNT(CASE WHEN channel='voice' AND role='driver' THEN 1 END)
-             FROM driver_turns WHERE conversation=? AND id>?")
-            .bind(&conversation).bind(before).fetch_one(&db).await?;
-        live.say(format!("silent microphone: user speech {}, backend final answers {}, Driver voice segments {}", totals.0, totals.1, totals.2));
-        anyhow::ensure!(totals.0 == 0 && totals.1 == 1, "unexpected speech or backend response: {totals:?}");
-        anyhow::Ok(())
-    }.await;
-    let _ = drivers.end_conversation(PROJECT, &conversation).await;
-    drop(area);
-    db.close().await;
-    let _ = live.handle.shut_down(Duration::from_secs(60)).await;
-    result
 }
 
 /// What a controller's `setup_read` and `setup_type` have to work on: the

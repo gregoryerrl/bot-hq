@@ -934,6 +934,25 @@ export const SEND_AGAIN_WORDS =
 // What a command answered with.
 // ---------------------------------------------------------------------------
 
+/** What a call that failed came to. */
+export interface Failure {
+  /** The backend refused it: nothing was done. `false`: whether anything was done is not known. */
+  sure: boolean;
+  words: string;
+}
+
+/**
+ * A failed call, read for what it proves. Only the backend's own refusals
+ * (a conflict, or a request it does not allow) say that nothing was done.
+ * Everything else, a lost answer, an area that could not be reached, proves
+ * nothing: the word may have been taken.
+ */
+export function failureOf(error: unknown): Failure {
+  const kind = error && typeof error === "object" && "kind" in error ? (error as { kind: unknown }).kind : null;
+  const words = error && typeof error === "object" && "message" in error ? String((error as { message: unknown }).message) : String(error);
+  return { sure: kind === "Conflict" || kind === "Validation", words };
+}
+
 const STATE_WORDS: Record<string, { word: string; tone: Tone }> = {
   succeeded: { word: "done", tone: "success" },
   // It did not do what was asked. The word promises nothing more: what was
@@ -1162,7 +1181,7 @@ export function projectCounts(project: NativeProjectView): string {
 export const PAUSE_WORDS =
   "Every session of this project's tasks that is alive is told to stop, an idle one too. That interrupts turns and ends commands the sessions have running; each session's conversation and worktree are kept. " +
   "Until you resume the project nothing in it is started, woken or sent anything. Resume continues the conversations that were interrupted; it cannot bring back a command that was ended, and it sets nothing going in a session that was idle. " +
-  "This is about this project's native tasks only: not the Driver's own conversation or voice link, and not classic sessions.";
+  "This is about this project's native tasks only: not classic sessions.";
 
 /** The same, for every enabled project. */
 export const PAUSE_ALL_WORDS =
@@ -1190,7 +1209,7 @@ export function pauseNote(project: Pick<NativeProjectView, "paused_at" | "paused
       ? `${plural(project.alive, "session of its tasks is", "sessions of its tasks are")} still seen alive: it is not quiet. Pause it again to stop what is left.`
       : project.untold > 0
         ? `No session of its tasks is seen alive, but of ${plural(project.untold, "session", "sessions")} Claude Code's list does not tell: it is not confirmed quiet.`
-        : "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not the Driver's voice link, not classic sessions).";
+        : "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not classic sessions).";
   const owed = project.to_continue > 0 ? ` ${plural(project.to_continue, "interrupted session is", "interrupted sessions are")} continued when it is resumed.` : "";
   return {
     tone: project.alive > 0 || project.untold > 0 ? "warning" : "neutral",
@@ -1207,7 +1226,7 @@ export function describePause(view: ProjectPauseView): Outcome {
       tone: "success",
       headline: `${view.project} is paused: every session of its tasks was seen stopped`,
       code: null,
-      lines: [...lines, "That is of this project's native tasks only. The Driver's own conversation and voice link, and classic sessions, are not part of it."],
+      lines: [...lines, "That is of this project's native tasks only. Classic sessions are not part of it."],
     };
   }
   return {

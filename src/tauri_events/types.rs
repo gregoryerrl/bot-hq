@@ -86,21 +86,6 @@ impl NativeChanged {
     pub const EVENT_NAME: &'static str = "native:changed";
 }
 
-/// Emitted when something of a project's Driver may have changed: where it
-/// stands, a turn of its conversation, what it did, or one of Codex's
-/// requests to the user. Whoever shows the Driver reads again. It carries
-/// nothing of what changed: no text of a turn, no request, no answer.
-/// `project` is `null` when it is not known which project it was in (more
-/// changes came than were kept).
-#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
-pub struct NativeDriverChanged {
-    pub project: Option<String>,
-}
-
-impl NativeDriverChanged {
-    pub const EVENT_NAME: &'static str = "native:driver";
-}
-
 /// Emitted when a parked choice resolves (user picked, or agent withdrew).
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
 pub struct ChoiceResolvedEvent {

@@ -52,13 +52,13 @@ import {
   tasksByStatus,
   tasksOn,
   unsettledNotes,
+  failureOf,
+  type Failure,
   type Outcome,
   type Shelf,
   type TaskAction,
 } from "../lib/nativeTasks";
-import { failureOf, type Failure } from "../lib/nativeDriver";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { DriverChat } from "../components/DriverChat";
 import { NoteLines, OutcomeStrip, SightChip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
@@ -81,11 +81,6 @@ import { Textarea } from "../components/ui/Textarea";
 // Archived view (`?view=archived`) lists them, each with Restore and a link to
 // its page and history. Archiving is organization only: a session, terminal
 // or worktree of the task is as it was, and still counts.
-//
-// Beside the tasks stands the project's Driver (`DriverChat`): to their right
-// in a wide window, below them in a narrow one, always on screen with them.
-// A request of Codex's to the user is drawn there, so it is before the user
-// whenever this page is.
 // ============================================================================
 
 /** What is asked for before it is done. */
@@ -371,18 +366,7 @@ function ProjectPlannerOf() {
     </div>
   );
 
-  // The tasks, and the project's Driver beside them: to their right in a wide window, below
-  // them in a narrow one. Both are on screen whenever this page is.
-  return (
-    <div className="flex h-full min-h-0 flex-col lg:flex-row">
-      <div className="min-h-0 min-w-0 flex-1">{tasks}</div>
-      {board.data && (
-        <div className="h-[45%] min-h-0 shrink-0 border-t border-outline-variant lg:h-full lg:w-[28rem] lg:border-l lg:border-t-0">
-          <DriverChat project={project} ready={ready} />
-        </div>
-      )}
-    </div>
-  );
+  return tasks;
 }
 
 const ACTION_LABEL: Record<RowAction, string> = {

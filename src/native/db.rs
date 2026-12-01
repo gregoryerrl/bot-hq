@@ -115,19 +115,19 @@ END;
 /// then, looked for on 2026-11-12). From then on a change is a new version,
 /// with its own step from the one before.
 ///
-/// A `driver_requests` row is named by its id from the window, so its id is
+/// `driver_turns` and `driver_requests` are the records of the project
+/// Driver (slice 2), which was removed on 2026-12-02. They stay in the
+/// schema with whatever rows they hold, and nothing reads or writes them:
+/// the schema stays 7, so every build that reads 7 still opens the file. A
+/// `driver_requests` row was named by its id from the window, so its id is
 /// never an earlier row's (`AUTOINCREMENT`): not after a deletion either.
-/// The same holds for a `driver_turns` row, which the window pages by and
-/// the Driver's digest names.
-///
-/// A `driver_turns` row is one turn of a conversation with a project's
-/// Driver. A message of the user's is known by the id the window gave it
-/// (`request`), once in a project: the same id again is the same message,
-/// never a second one. A message of the Driver's is known by Codex's own id
-/// for it (`item_id`), once in a conversation. `conversation` is the
-/// keeper's own id of one conversation, `opened` marks the message that
-/// began it, and `delivery` says what became of handing a message of the
-/// user's to Codex (`NULL` for every other row): see `driver/keep.rs`.
+/// The same holds for a `driver_turns` row. A `driver_turns` row was one
+/// turn of a conversation with a project's Driver: a message of the user's
+/// known by the id the window gave it (`request`), once in a project; a
+/// message of the Driver's known by Codex's own id for it (`item_id`), once
+/// in a conversation; `conversation` the keeper's own id of one
+/// conversation, `opened` the message that began it, and `delivery` what
+/// became of handing a message of the user's to Codex.
 ///
 /// Stored task status is the user's (or the Driver's) word about a task:
 /// `idea`, `agreed`, `running`, `done`, `dropped`. What a session is doing

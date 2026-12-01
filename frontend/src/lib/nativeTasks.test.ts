@@ -14,6 +14,7 @@ import type {
 } from "./bindings";
 import {
   actionsFor,
+  failureOf,
   archiveEventWords,
   archivedBy,
   canArchive,
@@ -823,6 +824,24 @@ describe("a message, in its place in line", () => {
   });
 });
 
+describe("failureOf — a refusal, or not known", () => {
+  it("takes only the backend's own refusals as proof that nothing was done", () => {
+    expect(failureOf({ kind: "Conflict", message: "the rule changed since it was read: nothing was saved." })).toEqual({
+      sure: true,
+      words: "the rule changed since it was read: nothing was saved.",
+    });
+    expect(failureOf({ kind: "Validation", message: "a limit is a whole number from 1 to 12" })).toMatchObject({ sure: true });
+  });
+
+  it("calls everything else not known: a lost answer is no proof that nothing was done", () => {
+    for (const lost of [{ kind: "Internal", message: "the area went away before it answered" }, { kind: "DbError", message: "the database is busy" }, new Error("IPC channel closed"), "a string", undefined]) {
+      expect(failureOf(lost).sure, String(lost)).toBe(false);
+    }
+    expect(failureOf(new Error("IPC channel closed")).words).toBe("IPC channel closed");
+    expect(failureOf({ kind: "Internal", message: "it broke" }).words).toBe("it broke");
+  });
+});
+
 describe("what a command answered with", () => {
   it("shows a report's state, its code and its words as they are", () => {
     expect(describeReport("Stop", report("succeeded", "stopped", "session 2db186c2 was stopped."))).toEqual({
@@ -1136,7 +1155,7 @@ describe("where the planner stands", () => {
       tone: "neutral",
       text:
         "Paused since 2026-11-24T13:40:00.000Z by you: nothing in it is started, woken or sent anything. " +
-        "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not the Driver's voice link, not classic sessions).",
+        "Every session of its tasks was seen with no process at bot-hq's last look (its native tasks only: not classic sessions).",
     });
     // Never called quiet while a session is seen alive, or cannot be told of.
     const alive = pauseNote({ ...paused, paused_by: "driver", alive: 1, untold: 2, to_continue: 2 })!;
@@ -1146,7 +1165,7 @@ describe("where the planner stands", () => {
     expect(untold.tone).toBe("warning");
     expect(untold.text).toMatch(/by you, with every project: .* of 1 session Claude Code's list does not tell: it is not confirmed quiet\. 1 interrupted session is continued when it is resumed\.$/);
     expect(PAUSE_WORDS).toMatch(/ends commands the sessions have running/);
-    expect(PAUSE_WORDS).toMatch(/not the Driver's own conversation or voice link, and not classic sessions\.$/);
+    expect(PAUSE_WORDS).toMatch(/native tasks only: not classic sessions\.$/);
     expect(PAUSE_ALL_WORDS).toMatch(/^Every enabled project is paused \(one that is paused already keeps its own pause, and is looked at again\): Every session of their tasks/);
 
     const session = (number: number, outcome: string, resumes: boolean, text: string) => ({ task: number, number, outcome, resumes, text });
@@ -1158,7 +1177,7 @@ describe("where the planner stands", () => {
       lines: [
         "Task 1: stopped (it was working); it is continued when the project is resumed.",
         "Task 2: it has no process",
-        "That is of this project's native tasks only. The Driver's own conversation and voice link, and classic sessions, are not part of it.",
+        "That is of this project's native tasks only. Classic sessions are not part of it.",
       ],
     });
     const unsure = describePause({ ...view, quiet: false, sessions: [session(3, "not_confirmed", true, "session 2db186c2 was told to stop for the project's pause; its stopped state could not be confirmed.")] });

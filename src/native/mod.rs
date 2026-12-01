@@ -1,7 +1,8 @@
 //! Native tasks: the per-project planner that starts, follows and steers
-//! Claude Code's own background sessions, and (slice 2) the project Driver.
+//! Claude Code's own background sessions.
 //!
-//! Plan: `docs/plans/2026-11-10-native-tasks-and-driver.md`.
+//! Plan: `docs/plans/2026-11-10-native-tasks-and-driver.md` (its slice 2,
+//! the project Driver on Codex, was built and later removed).
 //!
 //! **The border.** This area runs no coding agent of its own and leans on
 //! almost nothing else in the crate. What it may import is the short list in
@@ -19,7 +20,6 @@ pub mod checkout;
 pub mod claude_cli;
 pub mod db;
 pub mod deferred;
-pub mod driver;
 pub mod followups;
 pub mod handle;
 pub mod hook;
@@ -31,6 +31,7 @@ pub mod rest;
 pub mod runner;
 pub mod taskfile;
 pub mod tasks;
+pub mod tools;
 pub mod transcript;
 pub mod view;
 pub mod watch;

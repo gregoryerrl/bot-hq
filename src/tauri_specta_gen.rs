@@ -21,8 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, feedback, files, findings, meeting, menu_bar, messages, models, native, native_driver,
-    notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
+    claude_config, cl, docs, feedback, files, findings, meeting, menu_bar, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -123,20 +122,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         native::native_checkout_trust_ping,
         native::native_task_view_open,
         native::native_task_view_close,
-        // A project's Driver: a message for it, what was said, where it
-        // stands, Codex's own requests to the user, and the two words that
-        // stop it.
-        native_driver::native_driver_open_voice,
-        native_driver::native_driver_connect_voice,
-        native_driver::native_driver_stop_voice,
-        native_driver::native_driver_send,
-        native_driver::native_driver_history,
-        native_driver::native_driver_status,
-        native_driver::native_driver_request_shown,
-        native_driver::native_driver_request_answer,
-        native_driver::native_driver_interrupt,
-        native_driver::native_driver_end,
-        native_driver::native_driver_last_words,
         menu_bar::menu_bar_get,
         menu_bar::menu_bar_set,
         menu_bar::menu_bar_hide_ready,
@@ -282,23 +267,9 @@ mod tests {
         for name in ["nativeHealth", "nativeTasks", "nativeTaskStart", "nativeFollowUpSendAgain", "nativeTaskViewOpen", "NativeHealthView", "SentAgainView", "TaskPageView", "Board"] {
             assert!(body.contains(name), "the bindings do not hold {name}");
         }
-        // The Driver's eight commands, and the shapes they answer with.
-        for name in [
-            "nativeDriverSend",
-            "nativeDriverHistory",
-            "nativeDriverStatus",
-            "nativeDriverRequestShown",
-            "nativeDriverRequestAnswer",
-            "nativeDriverInterrupt",
-            "nativeDriverEnd",
-            "nativeDriverLastWords",
-            "DriverSaidView",
-            "DriverHistoryView",
-            "DriverStatusView",
-            "DriverRequestView",
-            "DriverRequestRecordView",
-        ] {
-            assert!(body.contains(name), "the bindings do not hold {name}");
+        // The project Driver was removed: none of its commands or shapes is left in them.
+        for gone in ["nativeDriver", "DriverStatusView", "DriverRequestView"] {
+            assert!(!body.contains(gone), "the bindings still hold {gone}");
         }
     }
 

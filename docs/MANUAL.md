@@ -180,11 +180,9 @@ commands park for your approval. The same goes for destructive git
 operations beyond the toggles above: gate the forms you care about.
 
 **This safety model is the sessions'.** The project planner of development
-builds (README, "Project planner and Driver") runs each task as one of
-Claude Code's own background sessions under your own Claude Code settings:
-no capability, Tool Gate keyword, git hook or session toggle above applies
-to it. Its Driver's own commands and file edits follow your own Codex
-settings.
+builds (README, "Project planner") runs each task as one of Claude Code's
+own background sessions under your own Claude Code settings: no capability,
+Tool Gate keyword, git hook or session toggle above applies to it.
 
 ---
 

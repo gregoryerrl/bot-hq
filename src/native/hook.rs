@@ -39,11 +39,9 @@ use crate::meeting::external::clip_chars;
 /// The version of the words exchanged below.
 pub const PROTOCOL: u32 = 1;
 
-/// The longest the app keeps a turn-end question open before it answers.
-pub const TURN_END_WAIT: Duration = Duration::from_secs(20);
-
-/// How long this program waits for the app's answer: the app's own bound,
-/// and a margin.
+/// How long this program waits for the app's answer. The app answers at
+/// once; this is the bound for an app that is slow or stuck, within Claude
+/// Code's own limit for the hook ([`HOOK_TIMEOUT_SECS`]).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(25);
 
 /// The time limit Claude Code is given for the hook, in seconds.

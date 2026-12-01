@@ -70,8 +70,7 @@ pub struct ProjectPauseView {
     pub newly: bool,
     /// Whether every session of the project's tasks was seen with no
     /// process when this pause was made: of the native tasks of this
-    /// project only. Not the Driver's own conversation or voice link, and
-    /// not classic sessions.
+    /// project only, not classic sessions.
     pub quiet: bool,
     pub sessions: Vec<PausedSessionView>,
 }
@@ -197,8 +196,8 @@ pub struct RunView {
     /// What the runner refuses, whoever asks, on the evidence the last look
     /// recorded (`sight`, `unknown_because`, `identity_doubt`):
     /// `deliver_now`, `stop`, `open` (a new terminal), `remove`
-    /// ([`crate::native::runner::refused_on`]). The planner and the Driver
-    /// leave these out.
+    /// ([`crate::native::runner::refused_on`]). The planner and the task
+    /// tools leave these out.
     pub refused: Vec<String>,
     /// Whether the session is open in a task view.
     pub attached: bool,
@@ -222,12 +221,12 @@ pub struct RunView {
     /// Sessions that were found beside the run's own.
     pub copies: i64,
     /// How many turns of its session have ended with no message handed
-    /// over: counted when each turn's end asked, before it was offered to
-    /// anybody.
+    /// over: counted when each turn's end asked.
     pub turn_ends: i64,
-    /// Up to which of them the project's Driver was told for sure.
+    /// Up to which of them the project Driver of earlier builds was told
+    /// for sure. Nothing advances it now.
     pub told_turn_ends: i64,
-    /// Up to which of them a message to the Driver named them, when what
+    /// Up to which of them a message to that Driver named them, when what
     /// became of that message is not known. `null`: no such message.
     pub told_unsure: Option<i64>,
     /// The session's last turn was ended by an API error, and its record

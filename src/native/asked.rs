@@ -11,9 +11,9 @@
 //! take effect: on its way in, and each time it has waited for a lock.
 //!
 //! The question is kept for the asking task alone (a task-local): nothing
-//! is added to any signature, and what the window, a project's Driver and
-//! bot-hq itself ask is asked under none, and is never refused here. What a
-//! change hands on to another task is no longer under it.
+//! is added to any signature, and what the window and bot-hq itself ask,
+//! and a controller's reads, are asked under none, and are never refused
+//! here. What a change hands on to another task is no longer under it.
 use std::future::Future;
 use std::sync::Arc;
 

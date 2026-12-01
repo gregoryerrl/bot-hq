@@ -32,11 +32,7 @@ const ALLOWED: &[&str] = &[
     "crate::paths",
     "crate::text",
     "crate::core::terminal",
-    "crate::agents::codex::client",
-    "crate::meeting::github",
-    "crate::meeting::web",
     "crate::meeting::external",
-    "crate::meeting::caption::safe_caption",
     "crate::meeting::history",
     "crate::meeting::patch",
     "crate::tauri_cmd::error",
@@ -251,6 +247,8 @@ fn the_detector_catches_what_it_must() {
         "use crate::policy::hooks;",
         "fn f() { let x = crate::agents::spawn::build_command(cfg); }",
         "use crate::agents::codex::spawn::CodexSpawn;",
+        "use crate::agents::codex::client::{CodexClient, ServerAnswer};",
+        "use crate::meeting::web::WebTools;",
         "use crate::storage::Storage;",
         "use crate::signaling::SignalingBridge;",
         "use crate::signaling::LibraryPushSeen;",
@@ -295,8 +293,6 @@ fn the_detector_catches_what_it_must() {
         "use crate::native::*;",
         "use crate::process::command;",
         "use crate::core::terminal::TerminalRegistry;",
-        "use crate::agents::codex::client::{CodexClient, ServerAnswer};",
-        "use crate::meeting::web::WebTools;",
         "pub(crate) fn f() {}",
         "use super::db::NativeDb;",
         "mod tests { use super::*; }",
@@ -315,9 +311,9 @@ fn the_detector_catches_what_it_must() {
 
     // `super` is measured against where the file sits.
     assert!(!violations("src/native/mod.rs", "use super::policy::hooks;").is_empty());
-    assert!(violations("src/native/driver/tools.rs", "use super::super::db::NativeDb;").is_empty());
-    assert!(!violations("src/native/driver/tools.rs", "use super::super::super::policy::hooks;").is_empty());
-    assert!(!violations("src/native/driver/mod.rs", "use super::super::policy::hooks;").is_empty());
+    assert!(violations("src/native/inner/tools.rs", "use super::super::db::NativeDb;").is_empty());
+    assert!(!violations("src/native/inner/tools.rs", "use super::super::super::policy::hooks;").is_empty());
+    assert!(!violations("src/native/inner/mod.rs", "use super::super::policy::hooks;").is_empty());
 
     // The bridge, its record of the library's last push, the meeting's read
     // rule and the pinned reader are `library.rs`'s alone: those items, and
@@ -381,28 +377,6 @@ async fn the_native_checkout_finds_the_hooks_the_policy_layer_installs() {
     let mut found: Vec<String> = found.iter().map(|hook| hook.file_name().unwrap().to_string_lossy().into_owned()).collect();
     found.sort();
     assert_eq!(found, installed, "the native checkout does not find the hooks the policy layer installs: the marker is written down in both, and has changed in one");
-}
-
-/// The other fact the area shares with the classic connectors without
-/// naming them: what marks a Codex home as one bot-hq manages for its
-/// participants. The area may not name `crate::agents::codex::home`, so
-/// `src/native/driver/host.rs` writes that mark down a second time. The
-/// hooks file the participant connector itself writes has to be one the
-/// Driver's home check refuses: under such a home every tool call of the
-/// Driver would be put to bot-hq's gate.
-#[test]
-fn the_drivers_home_check_refuses_the_home_the_participant_connector_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let (managed, own) = (dir.path().join("codex-bot-hq"), dir.path().join("codex"));
-    fs::create_dir_all(&own).unwrap();
-    bot_hq::native::driver::host::check_home(&own).expect("a home the connector has written nothing into");
-
-    let written = bot_hq::agents::codex::home::write_hooks_json(&managed, Path::new("/Applications/bot-hq"), Path::new("/Users/someone/.bot-hq")).unwrap();
-    assert_eq!(written, managed.join("hooks.json"));
-    let refused = bot_hq::native::driver::host::check_home(&managed).expect_err(
-        "the Driver's home check passes the home the participant connector writes: the mark is written down in both, and has changed in one",
-    );
-    assert!(format!("{refused:#}").contains("manages"), "{refused:#}");
 }
 
 /// A change of the area's own database begins by taking the writer's place

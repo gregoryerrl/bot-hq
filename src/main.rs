@@ -839,9 +839,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             #[cfg(target_os = "macos")]
             {
                 let os = Arc::new(bot_hq::menu_bar::os::TauriOs::new(app.handle().clone()));
-                let tasks = Arc::new(move || {
-                    bot_hq::tauri_cmd::native::tasks_now(&native_for_menu_bar, |area| area.health(), |area| area.drivers_now().map(|(talking, asking)| bot_hq::menu_bar::DriversNow { talking, asking }))
-                });
+                let tasks = Arc::new(move || bot_hq::tauri_cmd::native::tasks_now(&native_for_menu_bar, |area| area.health()));
                 let owner = bot_hq::menu_bar::MenuBar::new(os, storage_for_menu_bar, tasks);
                 menu_bar_for_setup.fill(owner.clone());
                 app.on_menu_event(|app, event| bot_hq::menu_bar::os::on_menu_event(app, event.id().as_ref()));
@@ -854,30 +852,11 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             // Native tasks: the area starts by itself on the runtime, and what
             // it says has changed is passed on to the window.
             let app_handle_for_native = app.handle().clone();
-            let app_handle_for_driver = app.handle().clone();
-            // The app's own search, for the Drivers' `web_search` tool.
-            let search: bot_hq::meeting::web::SearchFn = {
-                let app = app.handle().clone();
-                Arc::new(move |query, limit| {
-                    let app = app.clone();
-                    Box::pin(async move { bot_hq::signaling::web_search::run_search(app, &query, Some(limit), None).await })
-                })
-            };
-            bot_hq::tauri_cmd::native::start(
-                &native_for_setup,
-                &core_for_setup,
-                Some(search),
-                move |change| {
-                    if let Err(e) = app_handle_for_native.emit(tauri_events::NativeChanged::EVENT_NAME, &change) {
-                        tracing::warn!(?e, "emit native:changed failed");
-                    }
-                },
-                move |change| {
-                    if let Err(e) = app_handle_for_driver.emit(tauri_events::NativeDriverChanged::EVENT_NAME, &change) {
-                        tracing::warn!(?e, "emit native:driver failed");
-                    }
-                },
-            );
+            bot_hq::tauri_cmd::native::start(&native_for_setup, &core_for_setup, move |change| {
+                if let Err(e) = app_handle_for_native.emit(tauri_events::NativeChanged::EVENT_NAME, &change) {
+                    tracing::warn!(?e, "emit native:changed failed");
+                }
+            });
             tracing::info!("Tauri setup complete; webview launching");
             Ok(())
         })

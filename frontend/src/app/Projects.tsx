@@ -54,7 +54,7 @@ export function Projects() {
           headline: all.length === 0 ? "No project is enabled" : quiet ? "Every project is paused, and every session of their tasks was seen stopped" : "The projects are paused, but not every session is confirmed stopped",
           code: null,
           lines: each.flatMap((one) => [one.headline, ...one.lines.slice(0, -1)]).concat(
-            all.length === 0 ? [] : ["That is of these projects' native tasks only: not the Drivers' own conversations or voice links, and not classic sessions."],
+            all.length === 0 ? [] : ["That is of these projects' native tasks only: not classic sessions."],
           ),
         };
       },

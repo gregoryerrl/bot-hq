@@ -154,7 +154,7 @@ back is your call, through the normal push flow.
 
 ---
 
-## Project planner and Driver (development builds)
+## Project planner (development builds)
 
 The current development build (the `[Unreleased]` part of
 [`CHANGELOG.md`](CHANGELOG.md); not in a release yet) adds a second area beside the
@@ -167,38 +167,24 @@ differently from a session:
   above and their git hooks do not apply: the task runs under *your* Claude Code
   settings (permissions, plugins, skills, MCP servers), as any Claude Code session
   would.
-- **Each enabled project has a Driver:** one Codex conversation under your own
-  Codex login and settings, in text and in voice (not the Driver control a
-  session's role can have, above). You plan with it. It writes a task's brief into
-  the project's Context Library, starts the task once you have agreed it (a start
-  waits while the project is at its limit), is told when the task's turn ends,
-  reads the task's `REPORT.md`, follows up, and is instructed to mark the task
-  done only after checking the report against the brief, and to read an ambiguous
-  or consequential spoken instruction back to you and wait for your confirmation.
-  Asking for a stop, a removal or a hold, Deliver now and opening a task's
-  terminal stay yours: the Driver has no tool for them, and bot-hq refuses them
-  from it. (bot-hq itself stops a session only by its own rules: to deliver a
-  waiting message to a session at rest, to settle a session Claude Code retired
-  before it is woken, to stop the session of a task that was dropped, or to
-  stop an unexpected copy that one of its own wakes started. A project's limit
-  counts tasks in progress: a task marked done or dropped holds no place while
-  its session is idle or asleep, and nothing is stopped to make room.)
-- **What bot-hq checks, and what it does not.** In a Driver turn that took a voice
-  hand-over that is not, word for word, what you said last, bot-hq refuses every
-  change through its own tools and declines the approvals Codex asks for in that
-  turn (an approval for a sub-agent Codex started is put to you as it is). What
-  Codex itself runs (its commands, its file edits, MCP tools you configured)
-  follows your Codex settings, which bot-hq leaves as they are: whatever they allow
-  without asking runs in any turn, outside those checks.
+- **Who works the tasks:** you, in the planner's window, and a session's
+  controller (a role with Driver control, above) through the planner's own
+  operations, with your powers: it writes a task's brief into the project's
+  Context Library, starts the task once it is agreed (a start waits while the
+  project is at its limit), can be woken when the task's turn ends, reads the
+  task's `REPORT.md` and follows up. (bot-hq itself stops a session only by its
+  own rules: to deliver a waiting message to a session at rest, to settle a
+  session Claude Code retired before it is woken, to stop the session of a task
+  that was dropped, or to stop an unexpected copy that one of its own wakes
+  started. A project's limit counts tasks in progress: a task marked done or
+  dropped holds no place while its session is idle or asleep, and nothing is
+  stopped to make room.) The planner's own Driver, a Codex conversation per
+  project in text and voice, was removed on 2026-12-02.
 
 Known limits, among others: a session whose row in Claude Code's list is unclear in
 any shape but the one a retirement leaves is shown as not known, and bot-hq does not
 recover it by itself (the retired one, `blocked` with no process id and no status,
-is settled with Claude Code's own stop when something needs it); one order in which Codex reports a voice hand-over cannot be told apart,
-so the voice repeating a request Codex dropped can count as yours until Codex
-reports the repeat; speech the voice service reports as yours is taken as yours, an
-echo of the Driver's own audio included, and as of 2026-11-24 no physical-audio
-check of that has been reported since the voice's provenance changes. Details:
+is settled with Claude Code's own stop when something needs it). Details:
 [`ARCHITECTURE.md`](ARCHITECTURE.md) §Native tasks and the `[Unreleased]` block of
 `CHANGELOG.md`.
 
@@ -206,11 +192,12 @@ check of that has been reported since the voice's provenance changes. Details:
 bot-hq as a harness wrapper only: the Context Library at the centre, a simple task
 planner, one Driver per project, and the work done by the harness's own sessions,
 without bot-hq's own rules, policy layer or agents ("It doesn't work with agents
-anymore. It's just the wrapper for the harness"). The planner and the Driver are the
-part built toward it. Stripping the old machinery after a pilot on real work is
-the author's decided direction, but what it covers and when are not planned, and
-nothing has been removed: the sessions, roles and guardrails described above are
-what bot-hq is today ([`ARCHITECTURE.md`](ARCHITECTURE.md) §Future).
+anymore. It's just the wrapper for the harness"). The planner is the part built
+toward it; the project Driver built beside it was removed on 2026-12-02.
+Stripping the old machinery after a pilot on real work is the author's decided
+direction, but what it covers and when are not planned, and nothing of it has
+been removed: the sessions, roles and guardrails described above are what bot-hq
+is today ([`ARCHITECTURE.md`](ARCHITECTURE.md) §Future).
 
 ---
 

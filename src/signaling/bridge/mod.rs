@@ -609,10 +609,10 @@ pub struct SignalingBridge {
     /// with, in a test: the app's own otherwise.
     #[cfg(test)]
     native_setup_env: std::sync::Mutex<Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>>,
-    /// The project Driver's tools as a controller holds them: one set for
-    /// each controller participant (its session, its id) and project
+    /// The task tools as a controller holds them: one set for each
+    /// controller participant (its session, its id) and project
     /// (`native_control`). A session's are dropped when it is unregistered.
-    native_tools: std::sync::Mutex<HashMap<(String, i64, String), Arc<crate::native::driver::tools::DriverTools>>>,
+    native_tools: std::sync::Mutex<HashMap<(String, i64, String), Arc<crate::native::tools::TaskTools>>>,
     #[cfg(test)]
     control_ticket_observer: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Plan Batch 6 B: the webview lease — who may mutate the bot-hq window

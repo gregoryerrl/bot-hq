@@ -44,10 +44,7 @@
 //!
 //! **The line in the icon's menu** says when the tasks were last checked,
 //! and why they are not, when they are not ([`mark_of`]). It is no proof
-//! that anything runs. Before that it says when a project's Driver waits
-//! for the user's answer, with the warning mark: what Codex asks is answered
-//! only by the user, in a window that may be hidden. And it says how many
-//! projects have a conversation with their Driver, when none of them asks. Each icon has its own updater, which posts a new line
+//! that anything runs. Each icon has its own updater, which posts a new line
 //! every few seconds and never waits for the icon ([`Os::post_mark`]); an
 //! icon is named by a number no other icon has, so nothing that was posted
 //! for an icon that is gone can touch a later one.
@@ -113,19 +110,6 @@ pub enum Standing {
 pub struct Tasks {
     pub standing: Standing,
     pub checked: Option<Checked>,
-    /// The projects' Drivers. `None`: not known (the planner is not ready),
-    /// or this run of the app keeps none.
-    pub drivers: Option<DriversNow>,
-}
-
-/// What is known of the projects' Drivers at one moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DriversNow {
-    /// How many projects have a conversation with their Driver that is not
-    /// over.
-    pub talking: usize,
-    /// How many of Codex's requests wait for the user's answer.
-    pub asking: usize,
 }
 
 /// The watcher's last look.
@@ -147,27 +131,12 @@ const LINE_MAX: usize = 200;
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
 /// The line for `tasks` at `now`, with clock times in `zone`: what is said
-/// of the projects' Drivers, when something is, and then of the tasks
-/// ([`checked_mark`]).
-///
-/// A request of Codex's that waits for the user comes first and warns: it
-/// is answered by nobody else, and the window it is shown in may be hidden.
-/// That a Driver has a conversation is no word about whether it works.
+/// of the tasks ([`checked_mark`]).
 pub fn mark_of<Z: TimeZone>(tasks: &Tasks, now: DateTime<Utc>, zone: &Z) -> Mark
 where
     Z::Offset: std::fmt::Display,
 {
-    let checked = checked_mark(tasks, now, zone);
-    let many = |count: usize, one: &str, more: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {more}") };
-    match tasks.drivers {
-        Some(DriversNow { asking, .. }) if asking > 0 => {
-            Mark { line: bounded(&format!("{} for your answer in a Driver's conversation. {}", many(asking, "request waits", "requests wait"), checked.line)), warn: true }
-        }
-        Some(DriversNow { talking, .. }) if talking > 0 => {
-            Mark { line: bounded(&format!("{}. {}", many(talking, "project has a conversation with its Driver", "projects have a conversation with their Driver"), checked.line)), warn: checked.warn }
-        }
-        _ => checked,
-    }
+    checked_mark(tasks, now, zone)
 }
 
 /// The part of the line that is about the tasks.
@@ -1072,7 +1041,7 @@ mod tests {
         fn saved(saved: Option<&str>) -> Self {
             let (os, prefs) = (Arc::new(FakeOs::default()), Arc::new(FakePrefs::default()));
             *prefs.saved.lock().unwrap() = saved.map(str::to_string);
-            let tasks = Arc::new(|| Tasks { standing: Standing::Ready, checked: Some(Checked::default()), drivers: None });
+            let tasks = Arc::new(|| Tasks { standing: Standing::Ready, checked: Some(Checked::default()) });
             let bar = MenuBar::new(os.clone(), prefs.clone(), tasks);
             Self { os, prefs, bar }
         }
@@ -1645,7 +1614,7 @@ mod tests {
     async fn the_preference_is_kept_in_the_apps_own_settings() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(crate::storage::Storage::open(&dir.path().join("bot-hq.db")).await.unwrap());
-        let tasks = || -> Arc<dyn Fn() -> Tasks + Send + Sync> { Arc::new(|| Tasks { standing: Standing::Starting, checked: None, drivers: None }) };
+        let tasks = || -> Arc<dyn Fn() -> Tasks + Send + Sync> { Arc::new(|| Tasks { standing: Standing::Starting, checked: None }) };
         let first = MenuBar::new(Arc::new(FakeOs::default()), storage.clone(), tasks());
         assert_eq!(first.start().await, view("off", false));
         assert_eq!(storage.get_setting(PREF_KEY).await.unwrap(), None, "the start wrote the preference");
@@ -1717,35 +1686,7 @@ mod tests {
     }
 
     fn ready(at: Option<&str>, list_readable: Option<bool>, trouble: Option<&str>) -> Tasks {
-        Tasks { standing: Standing::Ready, checked: Some(Checked { at: at.map(str::to_string), list_readable, trouble: trouble.map(str::to_string) }), drivers: None }
-    }
-
-    /// A request of Codex's that waits for the user is said first, and
-    /// warns, whatever is said of the tasks; a conversation that asks
-    /// nothing is said without a warning of its own; and of Drivers that
-    /// are not there, or not known, nothing is said.
-    #[test]
-    fn the_line_says_first_when_a_driver_waits_for_the_users_answer() {
-        let now = Utc.with_ymd_and_hms(2026, 11, 12, 5, 30, 0).unwrap();
-        let manila = FixedOffset::east_opt(8 * 3600).unwrap();
-        let with = |drivers: Option<DriversNow>, trouble: Option<&str>| mark_of(&Tasks { drivers, ..ready(Some("2026-11-12T05:29:50.250Z"), Some(true), trouble) }, now, &manila);
-        let checked = "Tasks last checked at 13:29:50";
-
-        assert_eq!(with(None, None), Mark { line: checked.into(), warn: false });
-        assert_eq!(with(Some(DriversNow::default()), None), Mark { line: checked.into(), warn: false });
-        assert_eq!(with(Some(DriversNow { talking: 1, asking: 0 }), None), Mark { line: format!("1 project has a conversation with its Driver. {checked}"), warn: false });
-        assert_eq!(with(Some(DriversNow { talking: 3, asking: 0 }), None), Mark { line: format!("3 projects have a conversation with their Driver. {checked}"), warn: false });
-        // What asks comes first, and warns by itself.
-        assert_eq!(with(Some(DriversNow { talking: 2, asking: 1 }), None), Mark { line: format!("1 request waits for your answer in a Driver's conversation. {checked}"), warn: true });
-        assert_eq!(with(Some(DriversNow { talking: 1, asking: 4 }), None), Mark { line: format!("4 requests wait for your answer in a Driver's conversation. {checked}"), warn: true });
-        // The tasks' own warning stays one, with a conversation that asks nothing.
-        let troubled = with(Some(DriversNow { talking: 1, asking: 0 }), Some("the area's database could not be read"));
-        assert_eq!(troubled, Mark { line: "1 project has a conversation with its Driver. Tasks could not be checked at 13:29:50: the area's database could not be read".into(), warn: true });
-        // A long word about the tasks never pushes what asks off the line: it is said first, and the line stays bounded.
-        let long = with(Some(DriversNow { talking: 1, asking: 2 }), Some(&"x".repeat(400)));
-        assert!(long.line.starts_with("2 requests wait for your answer in a Driver's conversation. ") && long.line.chars().count() <= LINE_MAX && long.warn, "{long:?}");
-        // Not ready: nothing is known of the Drivers, and nothing is said of them.
-        assert_eq!(mark_of(&Tasks { standing: Standing::Closing, checked: None, drivers: None }, now, &manila).line, "Tasks are not checked: the app is closing");
+        Tasks { standing: Standing::Ready, checked: Some(Checked { at: at.map(str::to_string), list_readable, trouble: trouble.map(str::to_string) }) }
     }
 
     /// The line says when the tasks were last checked, in the clock time of
@@ -1793,7 +1734,7 @@ mod tests {
         // Two seconds ahead is the clocks' own slack.
         assert!(!line(&ready(Some("2026-11-12T05:30:02Z"), Some(true), None)).warn);
         // The planner is not there to check anything.
-        let stands = |standing| line(&Tasks { standing, checked: None, drivers: None });
+        let stands = |standing| line(&Tasks { standing, checked: None });
         assert_eq!(stands(Standing::Starting), Mark { line: "The planner is starting: tasks are not checked yet".into(), warn: false });
         assert_eq!(
             stands(Standing::Unavailable("this platform has no Unix sockets".into())),

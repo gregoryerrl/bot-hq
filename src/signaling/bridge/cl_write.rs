@@ -518,7 +518,7 @@ impl SignalingBridge {
             atomic_write(&target, &final_content)?;
             // The last step of this write that may fail: past it, nothing may, but by this task breaking
             // off. The native library takes every other failure of a write for one made before anything
-            // was saved (`native::library::made`), and tells the Driver so.
+            // was saved (`native::library::made`), and tells its writer so.
             // The snapshot names the session and the kind of write (feedback
             // #65, #86): `git log` answers "who wrote this line, from which
             // session", and the replace guard reads the kind back to find
