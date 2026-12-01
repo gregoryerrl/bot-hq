@@ -57,7 +57,6 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ArrowLeftIcon, BranchIcon, EditIcon, GearIcon, MicIcon, WarnIcon } from "../components/icons";
 import { SubTabButton } from "../components/SubTabButton";
 import { Skeleton } from "../components/ui/Skeleton";
-import { SessionContextTab } from "./SessionContextTab";
 import { SessionTerminalTab } from "./SessionTerminalTab";
 import { invoke } from "@tauri-apps/api/core";
 import { shortSessionId } from "../lib/sessionId";
@@ -67,8 +66,8 @@ import { authorColorClass } from "../components/authorColor";
 
 
 /** Session-container subtabs. Workspace = chat + IPAV documents (the
- * original session view); Context and Terminal land with this arc. */
-type SessionTab = "workspace" | "context" | "terminal";
+ * original session view); Terminal = the session's PTY. */
+type SessionTab = "workspace" | "terminal";
 
 /** Hand mirror of the Rust `ParticipantSystemPrompt` (rc3 P1) — the raw-invoke
  * convention `WorkspaceFile` follows, so `bindings.ts` (which is `@ts-nocheck`
@@ -308,13 +307,12 @@ export function SessionView() {
   // Start meeting does. Closing it ends the meeting and keeps any hold.
   const [meetingOpen, setMeetingOpen] = useState(false);
 
-  // Active subtab. All three panels stay MOUNTED — inactive ones are `hidden`
-  // (display:none) — so chat scroll position, CL editor state, and the xterm
-  // buffer survive tab switches (same keep-mounted convention as Settings).
-  // Context/Terminal content additionally mounts only on FIRST activation, so
-  // opening a session doesn't fire their queries (or spawn a PTY) unseen.
+  // Active subtab. Both panels stay MOUNTED — the inactive one is `hidden`
+  // (display:none) — so chat scroll position and the xterm buffer survive
+  // tab switches (same keep-mounted convention as Settings). Terminal content
+  // additionally mounts only on FIRST activation, so opening a session
+  // doesn't spawn a PTY unseen.
   const [tab, setTab] = useState<SessionTab>("workspace");
-  const [contextMounted, setContextMounted] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
 
   // Resizable chat/document split. `leftPct` is the chat pane's width as a % of
@@ -938,16 +936,6 @@ export function SessionView() {
           Workspace
         </SubTabButton>
         <SubTabButton
-          active={tab === "context"}
-          controls="session-tab-context"
-          onClick={() => {
-            setTab("context");
-            setContextMounted(true);
-          }}
-        >
-          Context
-        </SubTabButton>
-        <SubTabButton
           active={tab === "terminal"}
           controls="session-tab-terminal"
           onClick={() => {
@@ -1170,15 +1158,6 @@ export function SessionView() {
             openTraySignal={openTraySignal}
           />
         </div>
-      </div>
-
-      <div
-        id="session-tab-context"
-        role="tabpanel"
-        aria-label="Context"
-        className={cn("min-h-0 flex-1", tab !== "context" && "hidden")}
-      >
-        {contextMounted && <SessionContextTab sessionId={sessionId} />}
       </div>
 
       <div

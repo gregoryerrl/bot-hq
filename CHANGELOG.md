@@ -434,6 +434,8 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   documents only; read a session's changes in its commits or your own git
   client. bot-hq no longer watches session repositories for file changes. A
   plugin granted `compute_apply_diff` can still read a session's diff.
+- **A session's Context subtab** (the session's project library tree and
+  editor). The Context Library page is where its files are read and edited.
 
 ### Fixed
 

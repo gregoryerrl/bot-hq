@@ -758,10 +758,12 @@ answer surface is the session's Tray tab. Click tile → opens session view.
 `+ New session` opens a modal dialog (roster editor) that creates the row +
 registers the session with the bridge.
 
-**Session view:** three subtabs — **Workspace** (chat + DocumentPane, a
-drag-resizable split defaulting to 60/40, clamped 25–75), **Context** (the
-Context Library scoped to this session's project — tree + a lean editor —
-without leaving the session), **Terminal** (the session PTY). Header: title + back link, the
+**Session view:** two subtabs — **Workspace** (chat + DocumentPane, a
+drag-resizable split defaulting to 60/40, clamped 25–75) and **Terminal**
+(the session PTY); the **Context** subtab (a session-scoped Context Library
+tree + editor) was removed 2026-12; the Context Library page reads and edits
+the library.
+Header: title + back link, the
 live roster rendered `ROLE · Model`, the phase picker, and the gear button
 that opens the Session Settings panel (the per-session policy snapshot).
 A CLOSED session's view is read-only history (round 10): its mount respawns
@@ -2441,7 +2443,7 @@ the writers from the commit subjects, and lists the lines; `confirm_overwrite`
 lets the drop through. Edits made outside the CL tools count like any writer's,
 except the library's first commit (what was on disk before it was a
 repository). No repository, a git failure or no base means no guard. The app's own saves
-(Library tab, a session's Context subtab) take the same lock and commit as
+(the Library tab) take the same lock and commit as
 `cl: <path> (user)`.
 
 **First-run init:** `templates/cl/` is baked into the binary. On first

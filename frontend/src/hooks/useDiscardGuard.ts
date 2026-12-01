@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
  * "Discard changes?" before an action that would drop unsaved edits — the CL
  * editor's close-tab pattern (`ContextLibraryEditor`), shared by the surfaces
  * that used to drop a half-written edit without a word: the Roles rail, the
- * session settings drawer, the Context tab's file list.
+ * session settings drawer.
  *
  * `guard(go)` runs `go` at once when nothing is dirty, else holds it until the
  * user answers the dialog: `confirm` runs the held action, `cancel` drops it.

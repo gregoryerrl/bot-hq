@@ -515,12 +515,12 @@ describe("SessionView header roster (rc3 D10)", () => {
 });
 
 describe("SessionView subtabs", () => {
-  it("renders the Workspace | Context | Terminal pill row", async () => {
+  it("renders the Workspace | Terminal pill row", async () => {
     renderSessionView();
     expect(
       await screen.findByRole("tab", { name: "Workspace" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Context" })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Context" })).toBeNull();
     expect(
       screen.getByRole("tab", { name: "Terminal" }),
     ).toBeInTheDocument();
@@ -530,7 +530,6 @@ describe("SessionView subtabs", () => {
     renderSessionView();
     await screen.findByRole("tab", { name: "Workspace" });
     expect(panel("Workspace").className).not.toContain("hidden");
-    expect(panel("Context").className).toContain("hidden");
     expect(panel("Terminal").className).toContain("hidden");
     // Workspace content is intact: chat input + pane splitter.
     expect(
@@ -539,19 +538,15 @@ describe("SessionView subtabs", () => {
     expect(screen.getByRole("separator")).toBeInTheDocument();
   });
 
-  it("switches panels on pill click without unmounting the others", async () => {
+  it("switches panels on pill click without unmounting the other", async () => {
     renderSessionView();
-    fireEvent.click(await screen.findByRole("tab", { name: "Context" }));
-    expect(panel("Context").className).not.toContain("hidden");
+    fireEvent.click(await screen.findByRole("tab", { name: "Terminal" }));
+    expect(panel("Terminal").className).not.toContain("hidden");
     expect(panel("Workspace").className).toContain("hidden");
     // Keep-mounted: the workspace chat input is still in the DOM while hidden.
     expect(
       screen.getByPlaceholderText("Broadcast to every participant…"),
     ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
-    expect(panel("Terminal").className).not.toContain("hidden");
-    expect(panel("Context").className).toContain("hidden");
 
     fireEvent.click(screen.getByRole("tab", { name: "Workspace" }));
     expect(panel("Workspace").className).not.toContain("hidden");

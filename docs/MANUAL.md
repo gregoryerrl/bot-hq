@@ -113,10 +113,9 @@ below.
   in the matching **I/P/A/V tab**: the investigation record, the plan, the
   deliverable, and the verification evidence. Participants vote to
   advance; the chip moves on consensus.
-- The **Workspace / Context / Terminal** subtabs show the working tree,
-  what the agents retrieved from your Context Library, and a real
-  terminal in the session's repo that agents can type into — visible to
-  you live.
+- The **Workspace / Terminal** subtabs show the session's chat and
+  documents, and a real terminal in the session's repo that agents can
+  type into — visible to you live.
 
 ### When it needs you (the stopping surfaces)
 
