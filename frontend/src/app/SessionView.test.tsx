@@ -9,43 +9,6 @@ import { useContextStore } from "../stores/context";
 import { slotKey } from "../lib/participants";
 import { draftKeyFor } from "../components/ChatInput";
 
-// The Terminal panel mounts the real SessionTerminalTab on pill click — mock
-// xterm out (jsdom has no matchMedia/canvas); panel-switching is what's under
-// test here, not the terminal (SessionTerminalTab.test.tsx covers that).
-// `function`, not arrow, implementations: SessionTerminalTab `new`s all three,
-// and since Vitest 4 a mock called with `new` needs a constructible
-// implementation (an arrow throws "is not a constructor").
-vi.mock("@xterm/xterm", () => ({
-  Terminal: vi.fn().mockImplementation(function () {
-    return {
-      loadAddon: vi.fn(),
-      open: vi.fn(),
-      write: vi.fn((_d: unknown, cb?: () => void) => cb?.()),
-      writeln: vi.fn(),
-      onData: vi.fn((_cb: (data: string) => void) => ({ dispose: vi.fn() })),
-      onKey: vi.fn((_cb: (e: { key: string }) => void) => ({ dispose: vi.fn() })),
-      dispose: vi.fn(),
-      cols: 80,
-      rows: 24,
-    };
-  }),
-}));
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: vi.fn().mockImplementation(function () {
-    return { fit: vi.fn() };
-  }),
-}));
-// jsdom has no WebGL2 — stub the WebGL addon (no-op) so clicking the Terminal
-// pill doesn't run the real renderer and log a context-creation error.
-vi.mock("@xterm/addon-webgl", () => ({
-  WebglAddon: vi.fn().mockImplementation(function () {
-    return {
-      onContextLoss: vi.fn(),
-      dispose: vi.fn(),
-    };
-  }),
-}));
-
 class ResizeObserverStub {
   observe() {}
   unobserve() {}
@@ -130,8 +93,6 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "list_participant_context_readings":
         readingsCall.lastArgs = args ?? null;
         return Promise.resolve(readingsCall.rows);
-      case "terminal_open":
-        return Promise.resolve({ snapshot_b64: "", cols: 80, rows: 24 });
       case "get_session":
         return Promise.resolve({
           id: "s1",
@@ -203,12 +164,6 @@ function renderSessionView() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-}
-
-// jsdom loads no Tailwind CSS, so the `hidden` utility has no computed
-// effect — panel visibility is asserted via the class list instead.
-function panel(name: string): HTMLElement {
-  return screen.getByRole("tabpanel", { name });
 }
 
 // The zustand runtime stores are module-global — reset between tests so a
@@ -392,7 +347,7 @@ describe("SessionView turn-status line (rc3 D10)", () => {
       busyBySession: { s1: { [slotKey(0)]: true } },
     });
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     expect(workerLine()).toBe("EYES · Claude Opus 5is working");
   });
@@ -406,7 +361,7 @@ describe("SessionView turn-status line (rc3 D10)", () => {
       busyBySession: { s1: { brian: true } },
     });
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     expect(workerLine()).toBe("Unknown participantis working");
     expect(workerLine()).not.toMatch(/brian/i);
@@ -438,7 +393,7 @@ describe("SessionView health dots + context meters (rc3 D10)", () => {
       },
     });
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     expect(
       screen.getByLabelText(
@@ -460,7 +415,7 @@ describe("SessionView health dots + context meters (rc3 D10)", () => {
     // Slot 1 has no entry in either space; it must not inherit slot 0's.
     useHealthStore.setState({ bySession: { s1: { [slotKey(0)]: "dead" } } });
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     expect(
       screen.getByLabelText("EYES · Claude Opus 5 stopped — gave up after errors"),
@@ -483,7 +438,7 @@ describe("SessionView health dots + context meters (rc3 D10)", () => {
     ];
     useHealthStore.setState({ bySession: { s1: { [slotKey(0)]: "dead" } } });
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     expect(
       screen.getByLabelText("EYES-2 · DeepSeek R2 stopped — gave up after errors"),
@@ -501,7 +456,7 @@ describe("SessionView header roster (rc3 D10)", () => {
     // the session, so I forced closed the session." The composition has to be
     // legible from the header, not inferred from what the agents say.
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
 
     const header = screen.getByRole("banner");
     expect(header).toHaveTextContent("EYES · Claude Opus 5");
@@ -514,43 +469,17 @@ describe("SessionView header roster (rc3 D10)", () => {
   });
 });
 
-describe("SessionView subtabs", () => {
-  it("renders the Workspace | Terminal pill row", async () => {
+describe("SessionView without subtabs", () => {
+  // The Context and Terminal subtabs were removed (2026-12): the workspace is
+  // the whole view, with no subtab row above it.
+  it("shows the workspace with no subtab row", async () => {
     renderSessionView();
-    expect(
-      await screen.findByRole("tab", { name: "Workspace" }),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "Context" })).toBeNull();
-    expect(
-      screen.getByRole("tab", { name: "Terminal" }),
-    ).toBeInTheDocument();
-  });
-
-  it("shows Workspace by default and hides the other panels", async () => {
-    renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
-    expect(panel("Workspace").className).not.toContain("hidden");
-    expect(panel("Terminal").className).toContain("hidden");
-    // Workspace content is intact: chat input + pane splitter.
-    expect(
-      screen.getByPlaceholderText("Broadcast to every participant…"),
-    ).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText("Broadcast to every participant…")).toBeInTheDocument();
     expect(screen.getByRole("separator")).toBeInTheDocument();
-  });
-
-  it("switches panels on pill click without unmounting the other", async () => {
-    renderSessionView();
-    fireEvent.click(await screen.findByRole("tab", { name: "Terminal" }));
-    expect(panel("Terminal").className).not.toContain("hidden");
-    expect(panel("Workspace").className).toContain("hidden");
-    // Keep-mounted: the workspace chat input is still in the DOM while hidden.
-    expect(
-      screen.getByPlaceholderText("Broadcast to every participant…"),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: "Workspace" }));
-    expect(panel("Workspace").className).not.toContain("hidden");
-    expect(panel("Terminal").className).toContain("hidden");
+    expect(screen.queryByRole("tablist", { name: "Session tabs" })).toBeNull();
+    for (const gone of ["Workspace", "Context", "Terminal"]) {
+      expect(screen.queryByRole("tab", { name: gone })).toBeNull();
+    }
   });
 });
 
@@ -684,7 +613,7 @@ describe("SessionView context readings (rc3 P7)", () => {
     tray.rows = [APPROVAL_ROW];
     localStorage.setItem(draftKeyFor("s1"), "queued while they work");
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
     // The gate has the slot, so there is no COMPOSER to hear the tick. The
     // property is the composer's absence, not a textbox-free page — the gate
     // legitimately carries its own small <input> now (the Batch-8
@@ -713,7 +642,7 @@ describe("SessionView context readings (rc3 P7)", () => {
     tray.rows = [APPROVAL_ROW];
     localStorage.setItem(draftKeyFor("s2"), "someone else's draft");
     renderSessionView();
-    await screen.findByRole("tab", { name: "Workspace" });
+    await screen.findByLabelText("Workspace");
     const events = (await import("@tauri-apps/api/event")) as unknown as {
       __listeners: Map<string, (e: { payload: unknown }) => void>;
     };

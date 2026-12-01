@@ -736,11 +736,12 @@ answer surface is the session's Tray tab. Click tile → opens session view.
 `+ New session` opens a modal dialog (roster editor) that creates the row +
 registers the session with the bridge.
 
-**Session view:** two subtabs — **Workspace** (chat + DocumentPane, a
-drag-resizable split defaulting to 60/40, clamped 25–75) and **Terminal**
-(the session PTY); the **Context** subtab (a session-scoped Context Library
-tree + editor) was removed 2026-12; the Context Library page reads and edits
-the library.
+**Session view:** the workspace (chat + DocumentPane, a drag-resizable split
+defaulting to 60/40, clamped 25–75), with no subtab row: the **Context**
+subtab (a session-scoped Context Library tree + editor) and the **Terminal**
+subtab (the session's PTY, driven by the removed `terminal_exec` /
+`terminal_read`) were removed 2026-12; the Context Library page reads and
+edits the library.
 Header: title + back link, the
 live roster rendered `ROLE · Model`, the phase picker, and the gear button
 that opens the Session Settings panel (the per-session policy snapshot).
@@ -934,7 +935,7 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (53)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (51)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
@@ -946,7 +947,6 @@ since D37 — see "The phase-advance vote"),
 `session_doc_read`, `session_history`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
 `cl_write_file`, `cl_edit_file`, `cl_register_read`, `cl_rescan`,
 `cl_folder_search`, `cl_register_folder_description`,
-`terminal_exec`, `terminal_read`,
 `webview_screenshot`, `webview_lease`, `webview_release`, `webview_click`, `webview_type`, `webview_scroll`,
 `webview_press_key`.
 
@@ -1238,28 +1238,15 @@ This list is checked against the live registry by
 worth of drift before that test existed, and a list nothing compares to the code
 is a list that is wrong and does not know it.
 
-**Session terminal (Terminal subtab).** Each session lazily spawns one PTY
-shell (`core/terminal.rs`) in its working repo — rendered by the session
-view's Terminal subtab (xterm.js) and shared with the agents through
-`terminal_exec` (needs `run_terminal`; BLOCKING by default — writes the command, awaits
-the shell's return to its prompt: 0.7 s with no output and no job in the
-terminal's foreground, the foreground sampled through the window (unix
-`tcgetpgrp` on the PTY master; Windows falls back to the quiet window alone,
-feedback #48), and returns the captured tail — a job still holding the terminal
-at `wait_ms` is named in the note; a just-spawned shell is first given its
-first prompt; `block:false` for long-running processes; while a job holds the
-terminal it refuses and names it — what is typed would go to that job — unless
-`to_job` says so, and never into a credential prompt such as `sudo`, feedback #98)
-and `terminal_read` (every participant;
-scrollback tail as evidence text). Both return the text as the screen shows it
-(`core::term_text::render_plain`: escapes dropped, `\r`/`\b`/erase-in-line
-applied; `terminal_read`'s `raw` keeps the bytes). `terminal_exec` re-classifies the command
-against the same two-tier Tool-Gate keyword list the PreToolUse hook uses
-(session snapshot → global fallback, `tool_gate::resolve_keywords`) and
-refuses gate-matched commands with a route to `action_gate` — the terminal is
-not a gate bypass. The PTY is killed on `close_session`; scrollback is
-in-memory only (200 KB ring). The window shows a terminal through one pane
-(`TerminalPane`), a session's shell and a native task's `claude attach` alike.
+**Terminals.** The app keeps PTY terminals by key (`core/terminal.rs`): a
+native task's own terminal (`claude attach`, `native:run:<run>`) and the
+checkout's setup terminal. The window shows each through one pane
+(`TerminalPane`); scrollback is in-memory only (200 KB ring). The session's
+own Terminal subtab and the agents' `terminal_exec` / `terminal_read` (and the
+`run_terminal` capability that granted them) were removed on 2026-12-02;
+migration 0118 reseeds the stock HANDS and EYES prose that taught them. A
+stored `run_terminal` grant answers to no capability: it is ignored when read
+and dropped on the next save of the role.
 A snapshot says where it ends in the terminal's output (`end`), a
 `terminal:output` event where it begins (`start`), and both name the terminal
 (`terminal`, a number per terminal made in this run of the app): the pane
@@ -1648,8 +1635,8 @@ project's `policy.yaml` may list `production_reads` and `staging_reads`.
   a host matches in `--host=`, a URL or `PGHOST=`.
 
 A match parks for the user's approval whatever the keyword list says: the
-executor's Tool Gate hook auto-parks it, `action_gate` parks it, and
-`terminal_exec` refuses it. It is reviewed first: `data_read_review` queues it
+executor's Tool Gate hook auto-parks it and `action_gate` parks it. It is
+reviewed first: `data_read_review` queues it
 for the reviewer every time, with no coverage shortcut, under the outward
 publish's roster rules (no other reviewer → park directly; reviewer down → held
 unless overridden). The card names the matched entry and the executor's
@@ -1725,8 +1712,7 @@ runs in four places:
   runs the lint alone, never the keywords, and on a pass exits 0 printing
   nothing, so the permission layer that enforces a reviewer's deny list still
   decides;
-- `action_gate`, before it parks or runs, under `gate_shell`;
-- `terminal_exec`, under the terminal's `$SHELL`.
+- `action_gate`, before it parks or runs, under `gate_shell`.
 
 **Review authority (0104, hook/MCP activation in progress).**
 `session_tray.approval_required` defaults true for existing and new user gates.
@@ -3660,8 +3646,7 @@ project, …}`; an operation that is not in that file's table is refused.
   end of its output as the screen shows it (`core::term_text::render_screen`:
   a grid as wide as the terminal on which the cursor's moves are followed,
   so a prompt that redraws in place reads as it stands, with its mark on
-  the choice it is on; the classic `terminal_read` keeps the line-by-line
-  `render_plain`); `terminal_type` writes text and named keys into
+  the choice it is on); `terminal_type` writes text and named keys into
   it, after asking once more whether the controller may, and answers what
   it shows once it has been quiet for half a second (four seconds at most);
   `terminal_close` closes the view. A typing names the terminal it is for by

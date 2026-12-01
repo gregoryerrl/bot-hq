@@ -376,8 +376,6 @@ action-taking tools — that role boundary is enforced server-side, not by conve
 | `send_session_message(session_id, request_id, text)` | Opt-in (`message_sessions`) attributed peer text into another open session: a host row opening `Message from <slug> of <session> (relayed peer text, not a direction):` with the text quoted under it — a peer's line, never a direction — queued behind the target's turn, gates, Pause and halts. Stable `request_id` retries; refused for the caller's own session, a closed target, a controller-holding target that has not opted in, a fourth relay to one target since the sender's own user last spoke in the sender's session, or two inside a minute per target. Audited. |
 | `session_message_status(session_id, message_id)` | Delivery receipts for a message the caller relayed — its own rows only; receipts are not replies. |
 | `web_search(query, engine?)` | Search the web via a headless webview, so non-first-party models without a server-side search tool can fetch live results. |
-| `terminal_exec(command, wait_ms?, block?, to_job?)` | Run one command in the session's Terminal subtab PTY (user-visible). Blocking by default: waits until the shell is back at its prompt and the output is quiet, and returns the captured tail (a command still holding the terminal at `wait_ms` is named); `block:false` for long-running processes. While another program holds the terminal (a pager, a server, a REPL) the command is refused naming it, unless `to_job:true` says to type into that program; a password prompt (`sudo`, `ssh`…) is never typed into. Gate-matched commands are refused (route via `action_gate`). |
-| `terminal_read(lines?, raw?)` | Tail of the session terminal's scrollback as plain text, as the screen shows it — escape sequences removed, `\r` and backspace redraws applied (default 100 lines, max 500; `raw:true` for the bytes) — evidence agents can paste into chat or IPAV docs. `terminal_exec`'s output is rendered the same way. |
 | `webview_screenshot()` | Capture the bot-hq webview for agent-driven UI testing; the reply carries the route and session the window showed just before the capture (sampled metadata). Never blocked by a lease. |
 | `webview_lease(ttl_secs?)` | Take or renew the exclusive right to mutate the shared bot-hq window for up to 60 s: other callers' webview actions are refused `leased` first; the lease is bound to the caller's current credential and its generation is rechecked by every action at the moment it would act. Reports whether the window acknowledged the transfer. |
 | `webview_release()` | Give the lease up (holder only). |
@@ -398,8 +396,7 @@ is the one mapping, and there is no name-keyed list any more): a tool is refused
 whose role does not hold the capability it needs — `ask_user_choice` needs `ask_user`;
 `mark_awaiting_user` and `halt` need `halt`; `request_approval` needs `park_approval`; `action_gate`
 needs `gated_bash`; `supersede_question` needs `supersede_question`; `disposition_finding` and
-`override_reviewer_block` need their own; `terminal_exec` needs `run_terminal` (a role without it
-reads the terminal via `terminal_read`, never types into it); `flag_finding` needs `file_finding` and
+`override_reviewer_block` need their own; `flag_finding` needs `file_finding` and
 `approve_finding` needs `approve_finding`; `cl_write_file`, `cl_edit_file` and `cl_register_folder_description`
 need `write_context_library`; `close_session` needs `close_session` (D16). The seeded pair — HANDS holds the
 executing set, EYES the reviewing set — is the user's configuration in Settings → Roles, so a role that

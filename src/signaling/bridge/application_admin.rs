@@ -187,7 +187,8 @@ impl SignalingBridge {
                         let old = Storage::role_by_id_on(&mut tx, id).await?.context("role does not exist")?;
                         if let Some(expected) = &expected_sha256 { anyhow::ensure!(*expected == role_hash(&old)?, "role changed since it was read; read it again before saving"); }
                         // A stored grant that no capability answers to any more (the managed helpers'
-                        // `delegate_tasks`, removed 2026-12-02) is dropped, as the Roles tab drops it on save:
+                        // `delegate_tasks`, the session terminal's `run_terminal`, both removed 2026-12-02)
+                        // is dropped, as the Roles tab drops it on save:
                         // a save that leaves the capabilities alone is not refused for it.
                         let capabilities: Vec<String> = serde_json::from_str::<Vec<String>>(&old.capabilities)?
                             .into_iter().filter(|slug| crate::agents::Capability::parse(slug).is_some()).collect();

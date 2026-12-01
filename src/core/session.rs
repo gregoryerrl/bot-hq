@@ -6565,7 +6565,7 @@ mod tests {
         assert!(section.contains("never your claude session id"), "got: {section}");
     }
 
-    /// The `under_denials` slicing matters: `terminal_read` and the mutating-Bash
+    /// The `under_denials` slicing matters: tool names and the mutating-Bash
     /// enumeration legitimately appear elsewhere in the prompt, so a whole-prompt
     /// `contains` would pass on prose that says the opposite of a refusal.
     #[tokio::test]
@@ -6594,12 +6594,9 @@ mod tests {
 
         // (what left `PRESET_EYES_ROLE` in 0048, the capability that regenerates it,
         //  the tool names that refusal has to keep naming)
-        let moved: [(&str, Capability, &[&str]); 4] = [
-            (
-                "- **`terminal_exec`** — types commands into the session's visible PTY",
-                Capability::RunTerminal,
-                &["`terminal_exec`", "`terminal_read`"],
-            ),
+        // (The 0048 `terminal_exec` line went further in 2026-12: the session
+        // terminal, its tools and `run_terminal` were removed altogether.)
+        let moved: [(&str, Capability, &[&str]); 3] = [
             (
                 "User-facing tools (`ask_user_choice`, …) are reserved for Brian [ask]",
                 Capability::AskUser,
@@ -6661,8 +6658,8 @@ mod tests {
         // And the mirror, which is what keeps the restored bullet from becoming
         // the duplication 0048 removed: the constant names the file-write tools,
         // so layer 2 must not. Scoped to `EditFiles` on purpose — a denial that
-        // names a tool is fine in general and `RunTerminal`'s does, which is why
-        // it is still in the table above. What is not fine is BOTH sources
+        // names a tool is fine in general and `AskUser`'s does, which is why
+        // it is in the table above. What is not fine is BOTH sources
         // naming the same three, because then they drift.
         //
         // rc3 D9 removed the ORIGINAL reason for this direction (layer 2 must

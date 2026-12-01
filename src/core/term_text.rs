@@ -1,6 +1,6 @@
 //! Terminal output as the screen shows it, for the text agents quote.
 //!
-//! `terminal_read` and `terminal_exec` returned the PTY's bytes as they came:
+//! The session terminal's tools (removed 2026-12) returned the PTY's bytes as they came:
 //! colour and mode escapes (`[1m[7m%[27m…`), zsh's prompt redraw (a `%`, a
 //! row of spaces, `\r`, the prompt again) and its echo of a typed line
 //! (`p\bpython3`) — and that text is what agents paste into chat and IPAV

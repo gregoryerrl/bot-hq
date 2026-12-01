@@ -113,9 +113,8 @@ below.
   in the matching **I/P/A/V tab**: the investigation record, the plan, the
   deliverable, and the verification evidence. Participants vote to
   advance; the chip moves on consensus.
-- The **Workspace / Terminal** subtabs show the session's chat and
-  documents, and a real terminal in the session's repo that agents can
-  type into — visible to you live.
+- The session view is the workspace: the chat beside the documents (its
+  Context and Terminal subtabs were removed in 2026-12).
 
 ### When it needs you (the stopping surfaces)
 

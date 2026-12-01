@@ -64,7 +64,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         messages::get_session_messages,
         messages::broadcast_message,
         // Terminal subtab (per-session PTY)
-        terminal::terminal_open,
         // The session meeting (voice meeting slice 1): the work hold.
         meeting::meeting_hold_get,
         meeting::meeting_hold_set,

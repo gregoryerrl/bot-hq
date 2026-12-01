@@ -2,9 +2,10 @@ import { render, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { EARLY_OUTPUT_MAX, RESYNCS_IN_A_ROW_MAX, TerminalPane, type TerminalOpening } from "./TerminalPane";
 
-// xterm needs a real canvas: mock the module and observe the calls (the same
-// stand-ins as `SessionTerminalTab.test.tsx`, which covers the pane through
-// its session wrapper: replay muting, keys typed during the replay).
+// xterm needs a real canvas: mock the module and observe the calls. (Replay
+// muting and keys typed during the replay were covered through the session's
+// own terminal wrapper until that subtab was removed, 2026-12; they are
+// covered here, on the pane itself.)
 const termInstance = {
   loadAddon: vi.fn(),
   open: vi.fn(),
@@ -366,9 +367,44 @@ describe("TerminalPane", () => {
     expect(commands("terminal_input")).toEqual([{ sessionId: KEY, data: "y\r" }]);
   });
 
+  // xterm answers the terminal queries it parses through onData. The
+  // snapshot's queries were answered when they ran; answering them again on
+  // replay typed `ESC[?1;2c` onto the shell's line on every remount.
+  it("does not send what xterm answers while replaying the snapshot", async () => {
+    termInstance.write.mockImplementationOnce((_d: unknown, cb?: () => void) => {
+      const onData = termInstance.onData.mock.calls[0][0] as (d: string) => void;
+      onData("\x1b[?1;2c"); // xterm's answer to an `ESC[c` in the history
+      cb?.();
+    });
+    render(<TerminalPane open={async () => opening("history")} active label="Task terminal" />);
+    await waitFor(() => expect(termInstance.write).toHaveBeenCalled());
+    await waitFor(() => expect(commands("terminal_resize")).toHaveLength(1));
+    const onData = termInstance.onData.mock.calls[0][0] as (d: string) => void;
+    onData("\x1b[?1;2c"); // a live query, after the replay, is answered
+    expect(commands("terminal_input")).toEqual([{ sessionId: KEY, data: "\x1b[?1;2c" }]);
+  });
+
+  // A key typed during the replay still reaches the program (through onKey,
+  // which xterm fires only for the keyboard), while the answers stay muted.
+  it("sends keys typed during the replay, not xterm's answers", async () => {
+    termInstance.write.mockImplementationOnce((_d: unknown, cb?: () => void) => {
+      const onData = termInstance.onData.mock.calls[0][0] as (d: string) => void;
+      const onKey = termInstance.onKey.mock.calls[0][0] as (e: { key: string }) => void;
+      onKey({ key: "l" });
+      onData("l"); // xterm's onData for the same key — muted, not doubled
+      onData("\x1b[?1;2c");
+      cb?.();
+    });
+    render(<TerminalPane open={async () => opening("history")} active label="Task terminal" />);
+    await waitFor(() => expect(commands("terminal_input")).toEqual([{ sessionId: KEY, data: "l" }]));
+    const onKey = termInstance.onKey.mock.calls[0][0] as (e: { key: string }) => void;
+    onKey({ key: "x" }); // after the replay onData carries keys; onKey sends nothing
+    expect(commands("terminal_input")).toEqual([{ sessionId: KEY, data: "l" }]);
+  });
+
   it("is under a key that is known beforehand from the start", async () => {
     const held = heldOpening();
-    render(<TerminalPane open={held.open} knownKey="s1" active label="Session terminal" />);
+    render(<TerminalPane open={held.open} knownKey="s1" active label="Setup terminal" />);
     await waitFor(() => expect(termInstance.onData).toHaveBeenCalled());
     const onData = termInstance.onData.mock.calls[0][0] as (d: string) => void;
     onData("ls\r");

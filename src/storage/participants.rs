@@ -726,7 +726,7 @@ impl Storage {
                 "hands",
                 "HANDS",
                 PRESET_HANDS_ROLE,
-                r#"["read_channel","post_channel","ask_user","park_approval","supersede_question","disposition_finding","override_reviewer_block","halt","run_terminal","write_context_library","edit_files","run_bash","gated_bash","close_session"]"#,
+                r#"["read_channel","post_channel","ask_user","park_approval","supersede_question","disposition_finding","override_reviewer_block","halt","write_context_library","edit_files","run_bash","gated_bash","close_session"]"#,
             ),
             (
                 "eyes",
@@ -4248,6 +4248,13 @@ mod tests {
                  migration 0057 scrubs it"
             );
             for slug in &slugs {
+                // `run_terminal` was retired on 2026-12-02 without a data
+                // migration (0118 reseeds prose only): a seeded row (0072's
+                // neutral `agent`) may still carry it, reading ignores it and a
+                // save drops it. Every other slug must parse.
+                if slug == "run_terminal" {
+                    continue;
+                }
                 assert!(
                     crate::agents::Capability::parse(slug).is_some(),
                     "role {role} grants `{slug}`, which Capability::parse drops on the floor"
@@ -4492,7 +4499,10 @@ mod tests {
     #[tokio::test]
     async fn the_close_card_reseed_preserves_custom_and_empty_roles() {
         let s = Storage::memory().await.unwrap();
-        let new = crate::agents::prompts::PRESET_HANDS_ROLE;
+        // 0105's own SET text, not today's constant: a later reseed (0118)
+        // moves the constant on, and this test is about what 0105 does.
+        let new_0105 = sql_literal_after(include_str!("../../migrations/0105_close_card_intent.sql"), "-- 1. HANDS", "SET description_prompt = '");
+        let new = new_0105.as_str();
         let old = new.replacen("It parks a CLOSE CARD the user answers",
             "It does not close on its own: unless the user already approved a close since the session was last (re)opened, it parks a CLOSE CARD the user answers", 1);
         assert_ne!(old, new);
@@ -4533,6 +4543,136 @@ mod tests {
             assert_eq!(role.capabilities, capabilities);
             sqlx::raw_sql(update).execute(s.pool()).await.unwrap();
             assert_eq!(s.role_by_slug("hands").await.unwrap().unwrap().description_prompt.as_deref(), Some(after.as_str()), "the repair is idempotent");
+        }
+    }
+
+    /// The text of the guard literal (`… char(13), '') IN ('<old seed>')`) in
+    /// `section` of a reseed migration, `''` unescaped: the shipped seed the
+    /// UPDATE moves from, read out of the migration itself so the test cannot
+    /// drift from it.
+    fn reseed_guard_seed(sql: &str, section: &str) -> String {
+        sql_literal_after(sql, section, "char(13), '') IN ('")
+    }
+
+    /// The SQL string literal that opens right after `marker` (which ends with
+    /// its opening `'`), the first `marker` after `section`; `''` unescaped.
+    fn sql_literal_after(sql: &str, section: &str, marker: &str) -> String {
+        let sql = lf(sql);
+        let from = sql.find(section).unwrap_or_else(|| panic!("no {section:?} marker"));
+        let at = sql[from..].find(marker).unwrap_or_else(|| panic!("no {marker:?} after {section:?}")) + from;
+        let mut out = String::new();
+        let mut chars = sql[at + marker.len()..].chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\'' {
+                out.push(c);
+            } else if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return out;
+            }
+        }
+        panic!("the literal after {marker:?} in {section:?} is unterminated");
+    }
+
+    const MIGRATION_0118: &str = include_str!("../../migrations/0118_role_prose_drops_the_session_terminal.sql");
+
+    /// **0118 moves a database at 0117** (the strip-down, 2026-12-02): the
+    /// stock HANDS and EYES prose stop teaching the removed session terminal,
+    /// and a role the user edited is left alone. A real database is migrated
+    /// through 0117 only, given the two roles as they stood there (one stock,
+    /// one edited — the edit is the live HANDS row's: one extra empty line),
+    /// and then migrated on, so that 0118 alone runs; then the other way round.
+    #[tokio::test]
+    async fn a_database_at_0117_moves_to_0118_reseeding_stock_prose_and_leaving_an_edit_alone() {
+        use sqlx::migrate::Migrator;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let old_hands = reseed_guard_seed(MIGRATION_0118, "-- 1. HANDS");
+        let old_eyes = reseed_guard_seed(MIGRATION_0118, "-- 2. EYES");
+        let (new_hands, new_eyes) = (crate::agents::prompts::PRESET_HANDS_ROLE, crate::agents::prompts::PRESET_EYES_ROLE);
+        assert!(old_hands.contains("terminal_exec") && old_eyes.contains("terminal_read"), "the guards are not the seeds that taught the terminal");
+        assert!(!new_hands.contains("terminal_") && !new_eyes.contains("terminal_"), "the new prose still names a terminal tool");
+        let edited = |seed: &str| seed.replacen("\n\n## Filing findings", "\n\n\n## Filing findings", 1).replacen("Tools you may use:", "Tools you may use:\n", 1);
+        for stock_slug in ["hands", "eyes"] {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap().foreign_keys(true))
+                .await
+                .unwrap();
+            let through_0117 = Migrator {
+                migrations: std::borrow::Cow::Owned(super::super::MIGRATOR.iter().filter(|m| m.version <= 117).cloned().collect()),
+                ignore_missing: super::super::MIGRATOR.ignore_missing,
+                locking: super::super::MIGRATOR.locking,
+                no_tx: super::super::MIGRATOR.no_tx,
+            };
+            through_0117.run(&pool).await.unwrap();
+            let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
+            assert_eq!(version, 117);
+            let before: Vec<(&str, String)> = [("hands", old_hands.as_str()), ("eyes", old_eyes.as_str())]
+                .into_iter()
+                .map(|(slug, seed)| (slug, if slug == stock_slug { seed.to_string() } else { edited(seed) }))
+                .collect();
+            for (slug, prose) in &before {
+                if *slug != stock_slug {
+                    let seed = if *slug == "hands" { old_hands.as_str() } else { old_eyes.as_str() };
+                    assert_ne!(prose.as_str(), seed, "the edit of {slug} changed nothing");
+                }
+                sqlx::query(
+                    "INSERT INTO roles (slug, display_name, description_prompt, capabilities, participation_mode, builtin, archived, created_at, updated_at) \
+                     VALUES (?, ?, ?, '[\"read_channel\",\"run_terminal\"]', 'active', 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                )
+                .bind(slug)
+                .bind(slug.to_uppercase())
+                .bind(prose)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            super::super::MIGRATOR.run(&pool).await.unwrap();
+            let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
+            assert_eq!(version, 118, "the database did not reach 0118");
+            for (slug, prose_before) in &before {
+                let (prose, caps): (String, String) =
+                    sqlx::query_as("SELECT description_prompt, capabilities FROM roles WHERE slug = ?").bind(slug).fetch_one(&pool).await.unwrap();
+                let expected = if *slug == stock_slug {
+                    if *slug == "hands" { new_hands } else { new_eyes }
+                } else {
+                    prose_before.as_str()
+                };
+                assert_eq!(prose, expected, "{slug} (stock: {stock_slug}) after 0118");
+                assert_eq!(caps, "[\"read_channel\",\"run_terminal\"]", "0118 touched {slug}'s grants");
+            }
+        }
+    }
+
+    /// Each 0118 statement, replayed over a stock, a stock-in-CRLF, an edited,
+    /// an empty and a NULL row: only the stock rows move, and no grant changes.
+    #[tokio::test]
+    async fn the_0118_reseed_preserves_custom_empty_and_null_prose() {
+        let s = Storage::memory().await.unwrap();
+        for (slug, section, new) in [
+            ("hands", "-- 1. HANDS", crate::agents::prompts::PRESET_HANDS_ROLE),
+            ("eyes", "-- 2. EYES", crate::agents::prompts::PRESET_EYES_ROLE),
+        ] {
+            let old = reseed_guard_seed(MIGRATION_0118, section);
+            let custom = format!("{old}\nCustom role instruction.");
+            let crlf = old.replace('\n', "\r\n");
+            let statement = reseed_statement(MIGRATION_0118, "0118", section);
+            let capabilities = s.role_by_slug(slug).await.unwrap().unwrap().capabilities;
+            for (before, expected) in [
+                (Some(old.as_str()), Some(new)),
+                (Some(crlf.as_str()), Some(new)),
+                (Some(custom.as_str()), Some(custom.as_str())),
+                (Some(""), Some("")),
+                (None, None),
+            ] {
+                sqlx::query("UPDATE roles SET description_prompt = ? WHERE slug = ?").bind(before).bind(slug).execute(s.pool()).await.unwrap();
+                sqlx::query(&statement).execute(s.pool()).await.unwrap();
+                let role = s.role_by_slug(slug).await.unwrap().unwrap();
+                assert_eq!(role.description_prompt.as_deref(), expected, "{slug}");
+                assert_eq!(role.capabilities, capabilities, "a prose fix must not change {slug}'s grants");
+            }
         }
     }
 

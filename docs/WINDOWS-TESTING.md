@@ -118,10 +118,10 @@ Tick these off and tell us where it breaks:
   not supported on Windows yet.
 - Git hooks are less travelled on Windows — if commits behave oddly or you see
   a startup warning, that's useful to report.
-- **Terminal tab:** a shell that has exited can still look alive (ConPTY
-  delivers no end-of-file), and an agent's `terminal_exec` may not get the
-  screen-size reply some programs wait for unless the Terminal tab has been
-  opened once.
+- **Terminals** (a native task's terminal, the checkout's setup terminal): a
+  program that has exited can still look alive (ConPTY delivers no
+  end-of-file). (The session's Terminal tab and the agents' `terminal_exec`
+  were removed in 2026-12.)
 - **Child processes:** if bot-hq itself crashes, an agent it started can keep
   running until you end it in Task Manager (process trees are not yet tied to
   a Windows Job Object).

@@ -1,15 +1,18 @@
-//! Per-session PTY terminal backing the session view's Terminal subtab.
+//! The app's PTY terminals, by key: a native task's own terminal
+//! (`native:run:<run>`, `claude attach`) and the checkout's setup terminal,
+//! read and typed into by the window and by a controller's `app_control`.
 //!
-//! One shell per session, spawned lazily in the session's working repo (the
-//! worktree for isolated sessions — the same tree the agents mutate). Raw PTY
+//! Until 2026-12 it also backed the session view's Terminal subtab: one shell
+//! per session, spawned lazily in the session's working repo (`spawn`,
+//! `ensure`), which the agents drove with the removed `terminal_exec` /
+//! `terminal_read`. That shell path is still here but nothing calls it. Raw PTY
 //! output lands in a bounded scrollback ring buffer with a monotonic byte
-//! offset + a `Notify` on every append: the offset/notify pair is what lets
+//! offset + a `Notify` on every append: the offset/notify pair is what let
 //! the (batch 5) blocking `terminal_exec` await output-settle instead of
 //! racing a fire-and-forget write. Output is also coalesced (≤40 ms) into
 //! `terminal:output` Tauri events for the xterm.js frontend.
 //!
-//! Terminals are in-memory only — no persistence, fresh per app run, killed
-//! on `close_session` (mirrors the agent subprocess lifecycle).
+//! Terminals are in-memory only — no persistence, fresh per app run.
 
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};

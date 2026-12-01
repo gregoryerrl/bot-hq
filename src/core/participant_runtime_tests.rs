@@ -677,25 +677,30 @@ async fn driver_admin_partial_role_save_preserves_prose_and_default_model() {
 }
 
 /// A role saved before a capability was removed (the managed helpers'
-/// `delegate_tasks`, 2026-12-02) still holds its slug. A controller's save
-/// that leaves the capabilities alone drops it, as the Roles tab does, and
-/// keeps every other grant; an unknown slug the controller names itself is
-/// refused.
+/// `delegate_tasks`, and the session terminal's `run_terminal`, both
+/// 2026-12-02) still holds its slug. Reading it keeps every other grant; a
+/// controller's save that leaves the capabilities alone drops it, as the
+/// Roles tab does; an unknown slug the controller names itself is refused.
 #[tokio::test]
 async fn driver_admin_role_save_drops_a_stored_grant_no_capability_answers_to() {
     let f = driver_fixture(false).await;
     let role = f.state.storage.create_role(&crate::storage::RoleDraft {
-        display_name: "Old grants".into(), capabilities: "[\"read_channel\",\"delegate_tasks\",\"post_channel\"]".into(),
+        display_name: "Old grants".into(), capabilities: "[\"read_channel\",\"delegate_tasks\",\"run_terminal\",\"post_channel\"]".into(),
         participation_mode: "active".into(), ..Default::default()
     }).await.unwrap();
+    let read = crate::agents::CapabilitySet::from_json(&role.capabilities).expect("a stored retired slug still decodes");
+    assert!(read.contains(crate::agents::Capability::ReadChannel) && read.contains(crate::agents::Capability::PostChannel));
+    assert_eq!(crate::agents::Capability::parse("run_terminal"), None, "run_terminal answers to no capability");
     admin_rpc(&f.state, serde_json::json!({"operation":"save_role","id":role.id,"draft":{"display_name":"Old grants, renamed"}})).await.unwrap();
     let after = f.state.storage.role_by_id(role.id).await.unwrap().unwrap();
     assert_eq!(after.display_name, "Old grants, renamed");
     let mut kept: Vec<String> = serde_json::from_str(&after.capabilities).unwrap();
     kept.sort();
     assert_eq!(kept, ["post_channel", "read_channel"]);
-    let named = admin_rpc(&f.state, serde_json::json!({"operation":"save_role","id":role.id,"draft":{"capabilities":["read_channel","delegate_tasks"]}})).await;
-    assert!(named.unwrap_err().to_string().contains("unknown capability"));
+    for retired in ["delegate_tasks", "run_terminal"] {
+        let named = admin_rpc(&f.state, serde_json::json!({"operation":"save_role","id":role.id,"draft":{"capabilities":["read_channel",retired]}})).await;
+        assert!(named.unwrap_err().to_string().contains("unknown capability"), "{retired}");
+    }
     f.end().await;
 }
 

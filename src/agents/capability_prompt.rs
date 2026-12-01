@@ -204,12 +204,6 @@ pub fn phrasing(cap: Capability) -> Phrasing {
                    gate",
             peer: "routes gated commands for approval",
         },
-        RunTerminal => Phrasing {
-            grant: "type into the session's visible terminal with `terminal_exec(command)`",
-            deny: "type into the session's visible terminal — `terminal_exec` is refused for \
-                   you; read what ran there with `terminal_read`",
-            peer: "drives the session terminal",
-        },
         WriteContextLibrary => Phrasing {
             grant: "write to the Context Library with `cl_write_file`, `cl_edit_file` \
                     and `cl_register_folder_description`",
@@ -462,7 +456,7 @@ mod tests {
     ///
     /// **Grants only.** A refusal that names a tool is not the same defect —
     /// `prompts.rs` puts it exactly: *"a PROMISE of a tool that does not exist,
-    /// not a refusal of one"* — and `RunTerminal`'s denial does name its tools.
+    /// not a refusal of one"* — and `AskUser`'s denial does name its tool.
     /// The asymmetry is the point of the test.
     #[test]
     fn no_permission_line_names_a_claude_code_tool() {
@@ -539,7 +533,6 @@ mod tests {
             "supersede_question",
             "disposition_finding",
             "override_reviewer_block",
-            "terminal_exec",
             "eyes_flag",
             "approve_finding",
             "cl_write_file",

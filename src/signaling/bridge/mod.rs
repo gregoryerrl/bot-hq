@@ -65,7 +65,6 @@ mod session_docs;
 pub(crate) use session_docs::{
     doc_excerpt, doc_headings, doc_outline, doc_section, is_archive_slug, DOC_REPLY_BUDGET_BYTES,
 };
-mod terminal_tools;
 mod tray;
 mod turn_digest;
 pub use tray::{gate_age_secs, is_scheduled, Withdrawal, STALE_GATE_MAX_AGE_SECS};
@@ -625,10 +624,10 @@ pub struct SignalingBridge {
     /// The `gh` an approved publish is read back with (`readback`, feedback
     /// #57 #60 #97): unset, the gate shell's own `gh`; a test sets a fake.
     gh_program: std::sync::OnceLock<PathBuf>,
-    /// Per-session PTY registry shared with `AppState.terminals` — the
-    /// `terminal_exec` / `terminal_read` MCP handlers reach the same PTYs the
-    /// Terminal subtab renders. Set once at setup, like `app_handle`; `None`
-    /// in tests and the pre-setup window.
+    /// The app's terminal registry, shared with `AppState.terminals` — a
+    /// controller's `app_control` native terminal and setup operations reach
+    /// the same terminals the window renders. Set once at setup, like
+    /// `app_handle`; `None` in tests and the pre-setup window.
     terminals: std::sync::OnceLock<Arc<crate::core::TerminalRegistry>>,
     /// A3b: per-session close-gate state — whether the agent touched the CL
     /// (`cl_rescan`, a proxy for the write-then-prune learnings delta) and

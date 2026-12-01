@@ -34,7 +34,6 @@ import { type Phase } from "../components/PhasePill";
 import { PHASE_NAMES } from "../lib/phase";
 import { SessionFindingsBanner } from "../components/SessionFindingsBanner";
 import { SessionPolicyPanel } from "./SessionPolicyPanel";
-import { cn } from "../lib/cn";
 import { GateChipsContext, gateChipsOf } from "../lib/gateChips";
 import {
   ATTENTION_IDLE_LABEL,
@@ -55,19 +54,13 @@ import type { AppError, ResolveResult, SessionInfo } from "../lib/bindings";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ArrowLeftIcon, BranchIcon, EditIcon, GearIcon, MicIcon, WarnIcon } from "../components/icons";
-import { SubTabButton } from "../components/SubTabButton";
 import { Skeleton } from "../components/ui/Skeleton";
-import { SessionTerminalTab } from "./SessionTerminalTab";
 import { invoke } from "@tauri-apps/api/core";
 import { shortSessionId } from "../lib/sessionId";
 import { Chip } from "../components/ui/Chip";
 import { ParticipantChip, accountTagOf } from "../components/ParticipantChip";
 import { authorColorClass } from "../components/authorColor";
 
-
-/** Session-container subtabs. Workspace = chat + IPAV documents (the
- * original session view); Terminal = the session's PTY. */
-type SessionTab = "workspace" | "terminal";
 
 /** Hand mirror of the Rust `ParticipantSystemPrompt` (rc3 P1) — the raw-invoke
  * convention `WorkspaceFile` follows, so `bindings.ts` (which is `@ts-nocheck`
@@ -307,13 +300,6 @@ export function SessionView() {
   // Start meeting does. Closing it ends the meeting and keeps any hold.
   const [meetingOpen, setMeetingOpen] = useState(false);
 
-  // Active subtab. Both panels stay MOUNTED — the inactive one is `hidden`
-  // (display:none) — so chat scroll position and the xterm buffer survive
-  // tab switches (same keep-mounted convention as Settings). Terminal content
-  // additionally mounts only on FIRST activation, so opening a session
-  // doesn't spawn a PTY unseen.
-  const [tab, setTab] = useState<SessionTab>("workspace");
-  const [terminalMounted, setTerminalMounted] = useState(false);
 
   // Resizable chat/document split. `leftPct` is the chat pane's width as a % of
   // the container; the rest goes to the DocumentPane. Seeded from localStorage
@@ -923,39 +909,13 @@ export function SessionView() {
         />
       )}
 
-      <nav
-        role="tablist"
-        aria-label="Session tabs"
-        className="flex shrink-0 items-center gap-1 border-b border-outline-variant px-4"
-      >
-        <SubTabButton
-          active={tab === "workspace"}
-          controls="session-tab-workspace"
-          onClick={() => setTab("workspace")}
-        >
-          Workspace
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "terminal"}
-          controls="session-tab-terminal"
-          onClick={() => {
-            setTab("terminal");
-            setTerminalMounted(true);
-          }}
-        >
-          Terminal
-        </SubTabButton>
-      </nav>
-
+      {/* The session's workspace: chat beside the documents. Its two subtabs
+          (Context, Terminal) were removed 2026-12, and with them the subtab row. */}
       <div
         ref={splitContainerRef}
-        id="session-tab-workspace"
-        role="tabpanel"
+        id="session-workspace"
         aria-label="Workspace"
-        className={cn(
-          "flex min-h-0 flex-1",
-          tab !== "workspace" && "hidden",
-        )}
+        className="flex min-h-0 flex-1"
       >
         <section
           style={{ flexBasis: `${leftPct}%` }}
@@ -1158,20 +1118,6 @@ export function SessionView() {
             openTraySignal={openTraySignal}
           />
         </div>
-      </div>
-
-      <div
-        id="session-tab-terminal"
-        role="tabpanel"
-        aria-label="Terminal"
-        className={cn("min-h-0 flex-1", tab !== "terminal" && "hidden")}
-      >
-        {terminalMounted && (
-          <SessionTerminalTab
-            sessionId={sessionId}
-            active={tab === "terminal"}
-          />
-        )}
       </div>
 
       <SessionPolicyPanel

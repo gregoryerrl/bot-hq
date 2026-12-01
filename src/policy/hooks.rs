@@ -1364,8 +1364,8 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
         return Ok(2);
     }
     // Session-snapshot-first, global-fallback — the shared two-tier resolve
-    // (`tool_gate::resolve_keywords`), same list `action_gate` and
-    // `terminal_exec` enforce. Fail-open on snapshot read errors, mirroring
+    // (`tool_gate::resolve_keywords`), same list `action_gate` enforces.
+    // Fail-open on snapshot read errors, mirroring
     // the rest of this hook's posture.
     let sid = session_id.map(str::to_string);
     let keywords = crate::policy::tool_gate::resolve_keywords(data_dir, sid.as_deref());

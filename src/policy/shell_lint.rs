@@ -97,7 +97,7 @@ pub fn refusal(command: &str, trap: &Trap) -> String {
     let mut out = String::from(
         "Not a Tool Gate stop: zsh would change this command before it runs, so \
          bot-hq did not run it. Rewriting the command IS the fix here (action_gate \
-         and terminal_exec apply the same check).\n\
+         applies the same check).\n\
          Under zsh, `$name:` followed by a modifier letter is not \"the parameter, \
          then a colon\": zsh applies the modifier.\n",
     );
@@ -210,8 +210,7 @@ pub fn agent_shell_is_zsh_here() -> bool {
 
 /// The refusal for `command` when it will run under `shell` and carries the
 /// trap — `None` under any shell but zsh, where the same text is literal.
-/// What `action_gate` (its gate shell) and `terminal_exec` (the terminal's
-/// `$SHELL`) ask before they park or run anything.
+/// What `action_gate` (its gate shell) asks before it parks or runs anything.
 pub fn zsh_trap(shell: &str, command: &str) -> Option<String> {
     if !is_zsh(shell) {
         return None;

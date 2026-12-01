@@ -3,7 +3,7 @@
 //!
 //! Two round-9 finds motivated this module: `agents::events::short_line`
 //! sliced an unparseable claude-code stdout line at byte 160, and
-//! `terminal_tools` kept the last 16 KiB of lossy-decoded PTY output by byte
+//! the removed `terminal_tools` kept the last 16 KiB of lossy-decoded PTY output by byte
 //! offset — both PANIC when the offset falls inside a UTF-8 sequence (a
 //! progress bar's `━`, a box-drawing `─`, an emoji), and a panic in a spawned
 //! task surfaces as an agent that simply stops answering. `str::floor_char_boundary`

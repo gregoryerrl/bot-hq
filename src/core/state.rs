@@ -330,9 +330,10 @@ pub struct AppState {
     /// lives here so a reloaded frontend can rehydrate its toggle and an
     /// unstage is a plain remove.
     staged_responses: Mutex<std::collections::HashMap<String, StagedResponse>>,
-    /// Per-session PTY terminals (Terminal subtab). Lazily spawned on first
-    /// `terminal_open`, killed on `close_session`. Shared as an `Arc` so the
-    /// signaling bridge's MCP handlers can reach the same PTYs.
+    /// The app's PTY terminals, by key: native task terminals and the
+    /// checkout's setup terminal (the session's own Terminal subtab was
+    /// removed 2026-12). Shared as an `Arc` so the signaling bridge's
+    /// `app_control` native operations reach the same terminals.
     pub terminals: Arc<crate::core::TerminalRegistry>,
     /// Per-session meeting owners (the voice meeting, plan of s-fcf14763):
     /// every meeting mutation is serialized per session and written to disk
@@ -1732,9 +1733,7 @@ impl AppState {
         if let Err(e) = self.storage.set_staged_message(id, None).await {
             tracing::warn!(?e, session_id = %id, "clearing the closed session's staged message failed");
         }
-        // Reap the session's PTY terminal alongside the agent subprocesses.
-        self.terminals.kill_and_remove(id).await;
-        // …and its meeting's Codex process, if a meeting is running. The
+        // End its meeting's Codex process, if a meeting is running. The
         // work hold and the transcript stay on disk with the session.
         self.meetings.end_session(id).await;
         // The session's pending tray items are moot now the agents are gone —
@@ -3605,13 +3604,15 @@ mod tests {
         let lock = body
             .find(nested)
             .expect("the sessions guard must be the first statement of its own nested block");
-        // …and that block closes (a body-level `}`) before the terminal reap —
-        // the first await after the kills — but AFTER the row close, which
-        // must happen under the guard so "out of the map" and "closed in
-        // storage" are one step (a broadcast in the gap would respawn).
+        // …and that block closes (a body-level `}`) before the first await
+        // after the kills — the handle's quiescing (the session terminal's
+        // reap stood here until that terminal was removed, 2026-12) — but
+        // AFTER the row close, which must happen under the guard so "out of
+        // the map" and "closed in storage" are one step (a broadcast in the
+        // gap would respawn).
         let reap = body
-            .find("kill_and_remove(")
-            .expect("teardown reaps the terminal");
+            .find("quiesce_session_handle(")
+            .expect("teardown quiesces the handle after the guard");
         let row_close = body
             .find("close_session(id, archive)")
             .expect("teardown closes the row");
@@ -3625,7 +3626,7 @@ mod tests {
         );
         assert!(
             close < reap,
-            "the sessions guard's block must close before the terminal reap"
+            "the sessions guard's block must close before the handle is quiesced"
         );
     }
 

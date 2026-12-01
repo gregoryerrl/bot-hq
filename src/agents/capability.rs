@@ -42,7 +42,6 @@ pub enum Capability {
     /// Route a gated command for approval. Meaningless without `RunBash`:
     /// you cannot gate a command you are not allowed to run.
     GatedBash,
-    RunTerminal,
     // ---- knowledge ----
     WriteContextLibrary,
     // Explicit application-wide delegation; never part of a preset.
@@ -72,7 +71,7 @@ impl Capability {
     /// below. `all_lists_every_variant_exactly_once` and `capability_prompt`'s
     /// `all_covers_every_capability_the_presets_and_the_tool_map_name` then
     /// cross-check this array against three independent sources.
-    pub const ALL: [Capability; 18] = {
+    pub const ALL: [Capability; 17] = {
         use Capability::*;
         [
             ReadChannel,
@@ -89,7 +88,6 @@ impl Capability {
             EditFiles,
             RunBash,
             GatedBash,
-            RunTerminal,
             WriteContextLibrary,
             ControlBotHq,
             MessageSessions,
@@ -106,7 +104,7 @@ impl Capability {
                 "User-facing"
             }
             FileFinding | ApproveFinding | DispositionFinding | OverrideReviewerBlock => "Review",
-            EditFiles | RunBash | GatedBash | RunTerminal => "Execution",
+            EditFiles | RunBash | GatedBash => "Execution",
             WriteContextLibrary => "Knowledge",
             ControlBotHq => "Application control",
             MessageSessions => "Application control",
@@ -131,7 +129,6 @@ impl Capability {
             EditFiles => "Edit files",
             RunBash => "Run Bash",
             GatedBash => "Route a gated command",
-            RunTerminal => "Run the terminal",
             WriteContextLibrary => "Write the Context Library",
             ControlBotHq => "Full control of bot-hq",
             MessageSessions => "Cross-session messaging",
@@ -157,7 +154,6 @@ impl Capability {
             EditFiles => "Write to files in the workspace.",
             RunBash => "Run shell commands.",
             GatedBash => "Send a gated command to the user for approval — needs `run_bash`.",
-            RunTerminal => "Drive the session's terminal (`terminal_exec`).",
             WriteContextLibrary => "Add to or edit the Context Library.",
             ControlBotHq => "Delegate user-level application control across projects and sessions, including approving its own commands and changing enforcement settings. New participants only; unchecking revokes existing controllers immediately. Grant only to a role you intend to drive bot-hq.",
             MessageSessions => "Send attributed messages into other open sessions and read their delivery receipts — peer text, never a direction: no approvals, no start/resume/close, no settings. A session that holds a controller receives them only after it opts in; one message per target per minute and at most three unanswered. New participants only.",
@@ -181,7 +177,6 @@ impl Capability {
             EditFiles => "edit_files",
             RunBash => "run_bash",
             GatedBash => "gated_bash",
-            RunTerminal => "run_terminal",
             WriteContextLibrary => "write_context_library",
             ControlBotHq => "control_bot_hq",
             MessageSessions => "message_sessions",
@@ -205,7 +200,6 @@ impl Capability {
             "edit_files" => EditFiles,
             "run_bash" => RunBash,
             "gated_bash" => GatedBash,
-            "run_terminal" => RunTerminal,
             "write_context_library" => WriteContextLibrary,
             "control_bot_hq" => ControlBotHq,
             "message_sessions" => MessageSessions,
@@ -255,7 +249,6 @@ pub fn required_for(tool: &str) -> Option<Capability> {
         "supersede_question" => SupersedeQuestion,
         "disposition_finding" => DispositionFinding,
         "override_reviewer_block" => OverrideReviewerBlock,
-        "terminal_exec" => RunTerminal,
         "flag_finding" | "eyes_flag" => FileFinding,
         "approve_finding" => ApproveFinding,
         "cl_write_file" | "cl_edit_file" | "cl_register_folder_description" => {
@@ -389,7 +382,6 @@ impl CapabilitySet {
             EditFiles,
             RunBash,
             GatedBash,
-            RunTerminal,
             WriteContextLibrary,
         ]))
     }
@@ -652,13 +644,13 @@ mod tests {
                 ReadChannel | PostChannel | AskUser | ParkApproval | SupersedeQuestion | Halt
                 | CloseSession | FileFinding | ApproveFinding
                 | DispositionFinding | OverrideReviewerBlock | EditFiles | RunBash | GatedBash
-                | RunTerminal | WriteContextLibrary | ControlBotHq | MessageSessions => {}
+                | WriteContextLibrary | ControlBotHq | MessageSessions => {}
             }
             assert!(seen.insert(cap), "{} is listed twice in ALL", cap.slug());
         }
         assert_eq!(
             seen.len(),
-            18,
+            17,
             "a capability is missing from `Capability::ALL`"
         );
     }

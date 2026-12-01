@@ -26,7 +26,7 @@
  * Not seen by this sweep (measured 2026-10-19, so "0 violations" is not read as
  * "0 possible"): `.css` files; inline
  * `style={{ fontSize }}`; a class assembled by string concatenation; xterm's own
- * `fontSize` option (`SessionTerminalTab.tsx`, a renderer setting, not a class).
+ * `fontSize` option (`TerminalPane.tsx`, a renderer setting, not a class).
  */
 import { describe, expect, it } from "vitest";
 import { findTypeScaleViolations, RULES, type Rule } from "./typeScale";

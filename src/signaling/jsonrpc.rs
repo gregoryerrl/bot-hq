@@ -1537,26 +1537,6 @@ async fn call_tool(
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(parked))
         }
-        "terminal_exec" => {
-            let command = arg_required_str(&args, "command")?;
-            let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
-            let block = args.get("block").and_then(Value::as_bool);
-            let to_job = args.get("to_job").and_then(Value::as_bool);
-            let output = bridge
-                .terminal_exec(caller.session_id.clone(), command, wait_ms, block, to_job)
-                .await
-                .map_err(internal_err_no_prefix)?;
-            Ok(ToolCallResult::text(output))
-        }
-        "terminal_read" => {
-            let lines = args.get("lines").and_then(Value::as_u64);
-            let raw = args.get("raw").and_then(Value::as_bool);
-            let output = bridge
-                .terminal_read(caller.session_id.clone(), lines, raw)
-                .await
-                .map_err(internal_err_no_prefix)?;
-            Ok(ToolCallResult::text(output))
-        }
         "session_doc_write" => {
             let slug = arg_required_str(&args, "slug")?;
             // `body` inline, or `content_path`: a body that already exists on
@@ -3319,8 +3299,7 @@ mod tests {
         assert!(names.contains(&"list_my_pending_questions"));
         assert!(names.contains(&"withdraw_question"));
         assert!(names.contains(&"cl_write_file"));
-        assert!(names.contains(&"terminal_exec"));
-        assert!(names.contains(&"terminal_read"));
+        assert!(!names.contains(&"terminal_exec") && !names.contains(&"terminal_read"), "the session terminal's tools were removed (2026-12)");
         assert_eq!(
             tools.len(),
             names.iter().collect::<std::collections::HashSet<_>>().len(),
@@ -3968,7 +3947,6 @@ mod tests {
             "request_approval",
             "action_gate",
             "halt",
-            "terminal_exec",
         ] {
             let res = dispatch(
                 req(

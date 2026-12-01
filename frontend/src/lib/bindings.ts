@@ -417,18 +417,6 @@ async broadcastMessage(sessionId: string, text: string) : Promise<Result<null, A
 }
 },
 /**
- * Ensure the session's shell is running (spawning it in the session's
- * working repo on first open) and return the replay snapshot + geometry.
- */
-async terminalOpen(sessionId: string) : Promise<Result<TerminalOpenView, AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("terminal_open", { sessionId }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
  * The session's work hold, with what is still in flight.
  */
 async meetingHoldGet(sessionId: string) : Promise<Result<MeetingHoldView, AppError>> {
@@ -680,9 +668,9 @@ async terminalResize(sessionId: string, cols: number, rows: number) : Promise<Re
 }
 },
 /**
- * The terminal that is kept under `session_id` (a session's id, or the key
- * of a task's own terminal), as it is now: what `terminal_open` answers
- * with, for a terminal that is there already. Nothing is made, started or
+ * The terminal that is kept under `session_id` (the key of a task's own
+ * terminal or of a setup terminal), as it is now: what the command that
+ * opened it answered with, for a terminal that is there already. Nothing is made, started or
  * written to; a terminal whose program has ended is still read. A window
  * asks for this when a piece of the terminal's output did not reach it, and
  * shows the terminal anew from the answer.

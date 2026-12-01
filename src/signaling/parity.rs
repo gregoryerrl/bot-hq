@@ -35,7 +35,8 @@ const HANDS_ONLY: &[&str] = &[
     "disposition_finding",
     "override_reviewer_block",
     "halt",
-    "terminal_exec",
+    // `terminal_exec` stood here until the session terminal and its tools
+    // were removed (2026-12): a tool that no longer exists has no gate to compare.
 ];
 
 /// Every tool EYES may call and HANDS may not (`EYES_ONLY_TOOLS`).

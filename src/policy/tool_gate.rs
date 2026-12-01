@@ -288,8 +288,8 @@ pub fn load(data_dir: &Path) -> Vec<GatedKeyword> {
 /// spawn, gear-tab-editable), the global `tool-gate.json` only as fallback
 /// (no session id / no snapshot / read error — fail-open like `load`). This
 /// is the same resolution order the PreToolUse hook (`run_tool_gate`) uses;
-/// keeping it here once means `action_gate`, `terminal_exec`, and the hook
-/// can't drift apart on which list they enforce.
+/// keeping it here once means `action_gate` and the hook can't drift apart on
+/// which list they enforce.
 pub fn resolve_keywords(data_dir: &Path, session_id: Option<&str>) -> Vec<GatedKeyword> {
     match session_id.and_then(|sid| {
         crate::policy::session_policy::read_session_policy(data_dir, sid)

@@ -1,9 +1,12 @@
-//! Terminal subtab commands: per-session PTY open / input / resize.
+//! Terminal commands: snapshot / input / resize of a terminal the app keeps
+//! (a native task's own terminal, the checkout's setup terminal; the
+//! session's own Terminal subtab and its `terminal_open` were removed 2026-12).
 //!
 //! Thin wrappers over `core::TerminalRegistry` (`src/core/terminal.rs`).
 //! Output does NOT flow through commands — the PTY reader emits coalesced
-//! `terminal:output` events (base64 chunks) the frontend subscribes to;
-//! `terminal_open` returns the scrollback snapshot for replay-on-mount.
+//! `terminal:output` events (base64 chunks) the frontend subscribes to; the
+//! command that opens a terminal returns the scrollback snapshot for
+//! replay-on-mount.
 //!
 //! The snapshot and the events are places in one stream: a snapshot says
 //! where it ends (`end`), an event where it begins (`start`), and both say
@@ -47,32 +50,9 @@ impl From<crate::core::terminal::Shown> for TerminalOpenView {
     }
 }
 
-/// Ensure the session's shell is running (spawning it in the session's
-/// working repo on first open) and return the replay snapshot + geometry.
-#[tauri::command]
-#[specta::specta]
-pub async fn terminal_open(
-    app: tauri::AppHandle,
-    core: tauri::State<'_, Arc<CoreAppState>>,
-    session_id: String,
-) -> Result<TerminalOpenView, AppError> {
-    let cwd = core
-        .storage
-        .get_session(&session_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("session {session_id}")))?
-        .working_repo_path
-        .map(std::path::PathBuf::from);
-    let term = core
-        .terminals
-        .ensure(&session_id, cwd, Some(app))
-        .await?;
-    Ok(term.shown().into())
-}
-
-/// The terminal that is kept under `session_id` (a session's id, or the key
-/// of a task's own terminal), as it is now: what `terminal_open` answers
-/// with, for a terminal that is there already. Nothing is made, started or
+/// The terminal that is kept under `session_id` (the key of a task's own
+/// terminal or of a setup terminal), as it is now: what the command that
+/// opened it answered with, for a terminal that is there already. Nothing is made, started or
 /// written to; a terminal whose program has ended is still read. A window
 /// asks for this when a piece of the terminal's output did not reach it, and
 /// shows the terminal anew from the answer.

@@ -439,6 +439,14 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   plugin granted `compute_apply_diff` can still read a session's diff.
 - **A session's Context subtab** (the session's project library tree and
   editor). The Context Library page is where its files are read and edited.
+- **A session's Terminal subtab, and the agents' `terminal_exec` and
+  `terminal_read`.** The session view is the workspace alone. A native task's
+  terminal and the checkout's setup terminal are unchanged. Roles lose the
+  **Run the terminal** capability: a role that held it keeps its other grants,
+  and the stale grant is dropped the next time the role is saved. Migration
+  0118 updates the stock HANDS and EYES instructions that taught the terminal;
+  a role whose instructions you edited yourself is left as it is, so remove
+  its terminal lines by hand if you want them gone.
 
 ### Fixed
 
