@@ -4,9 +4,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { Settings } from "./Settings";
 import { invoke } from "@tauri-apps/api/core";
+import { sendNotification } from "@tauri-apps/plugin-notification";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const mockInvoke = vi.mocked(invoke);
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+const mockSend = vi.mocked(sendNotification);
 
 /**
  * `get_app_setting` is keyed, so the stub answers per key — otherwise the two
@@ -49,6 +56,20 @@ async function openPolicy() {
 
 describe("Settings", () => {
   beforeEach(() => mockInvoke.mockReset());
+
+  // macOS drops bot-hq's notifications while its permission there is off,
+  // and the plugin cannot see that, so a test reads as sent (2026-12). What
+  // the panel says after a test names where to allow it.
+  it("after a test notification, says where macOS may be blocking it", async () => {
+    mockBackend();
+    renderSettings();
+    fireEvent.click(await screen.findByRole("tab", { name: /^notifications$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /send test notification/i }));
+    expect(
+      await screen.findByText(/Test notification requested.*cannot see whether it was shown.*System Settings → Notifications → bot-hq/),
+    ).toBeInTheDocument();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
 
   it("has no Agents subtab", async () => {
     mockBackend();

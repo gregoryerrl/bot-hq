@@ -439,6 +439,11 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **Settings → Notifications no longer reads a test as shown.** bot-hq can
+  request a notification but cannot see whether it was displayed:
+  macOS drops it while bot-hq's permission there is off, and the permission
+  check cannot see that. After **Send test notification** the panel now says
+  so, and where to allow bot-hq (System Settings → Notifications → bot-hq).
 - **Native tasks: a start, a message or another change no longer fails now and
   then with "database is locked".** The planner's own database is used through
   several connections, and a change that read before it wrote was turned away

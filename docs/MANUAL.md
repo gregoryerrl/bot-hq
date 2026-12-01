@@ -134,8 +134,10 @@ below.
   to you).
 - **OS notifications** (§5, Notifications — new in 1.0.0): questions,
   approvals, gates and halts escalate to your machine's notifications
-  while the window is unfocused. Use **Send test notification** to
-  confirm delivery works on your machine — on Windows, delivery is
+  while the window is unfocused. **Send test notification** requests one,
+  but bot-hq cannot see whether it was shown: if nothing
+  appears, allow bot-hq in your system's notification settings (macOS:
+  System Settings → Notifications → bot-hq). On Windows, delivery is
   unconfirmed as of 1.0.0 (it's the top 1.0.1 item; note Windows shows
   no permission prompt by design, so the absence of one is normal).
 

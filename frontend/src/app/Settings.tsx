@@ -802,15 +802,21 @@ function NotificationsPanel() {
         <Button variant="secondary" size="md" onClick={() => void sendTest()}>
           Send test notification
         </Button>
+        {/* What "sent" can mean: the request was made. The plugin returns
+            before the OS acknowledges it, and bot-hq cannot see a macOS
+            denial, so a notification macOS drops reads as sent here (2026-12). */}
         {testState === "sent" && (
           <span className="font-code-sm text-code-sm text-on-surface-variant">
-            Sent — if nothing appeared, check this app&rsquo;s permission in
-            your OS notification settings.
+            Test notification requested — bot-hq cannot see whether it was shown. If
+            nothing appeared, macOS may be blocking it: allow notifications in
+            System Settings → Notifications → bot-hq (on other systems, in
+            your OS notification settings).
           </span>
         )}
         {testState === "denied" && (
           <span className="font-code-sm text-code-sm text-warning">
-            Permission denied — grant it in your OS notification settings.
+            Permission denied — allow it in System Settings → Notifications →
+            bot-hq on macOS, or in your OS notification settings.
           </span>
         )}
         {testState === "failed" && (
