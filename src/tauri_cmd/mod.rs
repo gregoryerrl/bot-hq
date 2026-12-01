@@ -20,7 +20,6 @@
 //! - [`plugins`] — plugin install/enable/disable
 //! - [`updates`] — GitHub-release update check (check-and-notify)
 //! - [`terminal`] — the session terminal (PTY) commands
-//! - [`feedback`] — agent feedback rows
 //! - [`findings`] — the reviewer's findings (EYES sign-off gate)
 //! - [`plugin_api`] — the plugin runtime's single enforcement point
 //! - [`screenshot`] — webview capture helpers (no commands of its own)
@@ -33,7 +32,6 @@ pub mod claude_config;
 pub mod cl;
 pub mod docs;
 pub mod error;
-pub mod feedback;
 pub mod files;
 pub mod findings;
 pub mod meeting;

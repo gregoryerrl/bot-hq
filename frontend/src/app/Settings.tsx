@@ -13,8 +13,6 @@ import { SaveIcon, WarnIcon } from "../components/icons";
 import { ClaudeConfigPanel } from "./ClaudeConfig";
 import { ModelsPanel } from "./ModelsPanel";
 import { RolesPanel } from "./RolesPanel";
-import { ViolationsPanel } from "./ViolationsPanel";
-import { FeedbackPanel } from "./FeedbackPanel";
 import { PromptcodesPanel } from "./PromptcodesPanel";
 import { PresetOfferCard } from "./PresetOfferCard";
 import { PolicyForm } from "../components/PolicyForm";
@@ -46,8 +44,6 @@ type SettingsSubTab =
   | "claude"
   | "toolgate"
   | "policy"
-  | "violations"
-  | "feedback"
   | "promptcodes"
   | "archive"
   | "updates"
@@ -70,8 +66,6 @@ const SUBTABS: readonly SettingsSubTab[] = [
   "claude",
   "toolgate",
   "policy",
-  "violations",
-  "feedback",
   "promptcodes",
   "archive",
   "updates",
@@ -141,20 +135,6 @@ export function Settings() {
           onClick={() => select("policy")}
         >
           Policy
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "violations"}
-          controls="settings-tab-violations"
-          onClick={() => select("violations")}
-        >
-          Violations
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "feedback"}
-          controls="settings-tab-feedback"
-          onClick={() => select("feedback")}
-        >
-          Feedback
         </SubTabButton>
         <SubTabButton
           active={tab === "promptcodes"}
@@ -227,20 +207,6 @@ export function Settings() {
           className={cn("h-full", tab !== "policy" && "hidden")}
         >
           {visited.has("policy") && <GlobalPolicyPanel />}
-        </div>
-        <div
-          id="settings-tab-violations"
-          role="tabpanel"
-          className={cn("h-full", tab !== "violations" && "hidden")}
-        >
-          {visited.has("violations") && <ViolationsPanel />}
-        </div>
-        <div
-          id="settings-tab-feedback"
-          role="tabpanel"
-          className={cn("h-full", tab !== "feedback" && "hidden")}
-        >
-          {visited.has("feedback") && <FeedbackPanel />}
         </div>
         <div
           id="settings-tab-promptcodes"

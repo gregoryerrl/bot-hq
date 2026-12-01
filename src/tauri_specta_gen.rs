@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, feedback, files, findings, meeting, menu_bar, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
+    claude_config, cl, docs, files, findings, meeting, menu_bar, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -179,7 +179,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         policy::get_session_tool_gate,
         policy::set_session_tool_gate,
         policy::resolve_policy_preset_offer,
-        policy::read_violations,
         // Claude Config (surface + override the config agents inherit)
         claude_config::claude_config_read,
         claude_config::get_claude_overrides,
@@ -202,9 +201,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Workspace file preview (full-screen viewer)
         files::read_workspace_file,
         files::save_pasted_file,
-        // Agent feedback about bot-hq itself
-        feedback::list_agent_feedback,
-        feedback::set_agent_feedback_status,
         // Findings (EYES-sign-off gate)
         findings::list_session_findings,
         // Session documents

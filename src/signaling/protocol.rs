@@ -370,7 +370,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "resolve_feedback",
-            description: "Close one row of bot-hq's own feedback queue (the rows `file_feedback` writes) with the reason in words: `done` naming the commit that shipped it, or `dismissed` naming whose decision declined it and when. The Feedback panel shows the reason under the row, with your name and this session; the user can reopen it there. Works only in a session on the bot-hq project. Read the row first: when it asks for more than one thing, say which parts shipped and which did not, rather than calling the whole row done.",
+            description: "Close one row of bot-hq's own feedback queue (the rows `file_feedback` writes) with the reason in words: `done` naming the commit that shipped it, or `dismissed` naming whose decision declined it and when. The row records the reason, your name and this session. Works only in a session on the bot-hq project. Read the row first: when it asks for more than one thing, say which parts shipped and which did not, rather than calling the whole row done.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

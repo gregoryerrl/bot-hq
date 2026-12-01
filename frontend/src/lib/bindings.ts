@@ -1672,19 +1672,6 @@ async resolvePolicyPresetOffer(install: boolean) : Promise<Result<null, AppError
     else return { status: "error", error: e  as any };
 }
 },
-/**
- * Read the full enforcement audit trail (`<data_dir>/.local/violations.jsonl`)
- * for the Settings → Violations viewer. Parse-tolerant (the reader skips
- * malformed lines); empty when the log doesn't exist yet.
- */
-async readViolations() : Promise<Result<ViolationRecord[], AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("read_violations") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async claudeConfigRead() : Promise<Result<ClaudeConfigView, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("claude_config_read") };
@@ -1909,28 +1896,6 @@ async readWorkspaceFile(sessionId: string, path: string) : Promise<Result<Worksp
 async savePastedFile(sessionId: string, bytes: number[], ext: string) : Promise<Result<string, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("save_pasted_file", { sessionId, bytes, ext }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Feedback rows newest-first. `status = None` returns every row.
- */
-async listAgentFeedback(status: string | null) : Promise<Result<AgentFeedbackView[], AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("list_agent_feedback", { status }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Move one row through its lifecycle (`open` / `done` / `dismissed`).
- */
-async setAgentFeedbackStatus(id: number, status: string) : Promise<Result<boolean, AppError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("set_agent_feedback_status", { id, status }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2282,22 +2247,6 @@ setup: string;
  * Optional: link the default dir's user config into it.
  */
 share: string }
-/**
- * One feedback row, projected for the UI.
- */
-export type AgentFeedbackView = { id: number; session_id: string; 
-/**
- * The project the FILING session was on — provenance, not subject.
- */
-project: string | null; agent: string; kind: string; title: string; body: string; status: string; created_at: string; updated_at: string; 
-/**
- * How it was closed, in words (0101) — `None` while open.
- */
-resolution: string | null; 
-/**
- * Who closed it with that reason: `<participant slug> · <session id>`.
- */
-resolved_by: string | null }
 /**
  * One chat message in the chronological stream. Mirrors `storage::Message`
  * with `created_at` left as a string (ISO) so the frontend can parse with
@@ -4460,56 +4409,6 @@ export type ViewOpenView = { outcome: "opened"; key: string; run: number; view: 
  * be made.
  */
 { outcome: "refused"; report: ReportView }
-export type ViolationKind = 
-/**
- * `git push` intercepted by push_gate policy.
- */
-"push_gate" | 
-/**
- * `git commit` proposed message contained a forbidden word.
- */
-"commit_grep" | 
-/**
- * `git push --force` / `--force-with-lease`.
- */
-"force_push" | 
-/**
- * Tool Gate / `action_gate` approval (legacy wire name `tool_blocklist`,
- * kept for back-compat; the per-project `tool_blocklist` it was named for
- * is retired — see the Tool Gate).
- */
-"tool_blocklist" | 
-/**
- * Bash command matched `per_action_approval`.
- */
-"per_action" | 
-/**
- * Generic agent-initiated approval request (free-form).
- */
-"generic_approval" | 
-/**
- * A policy.yaml file was modified outside the Settings UI flow.
- * Audit-only in v1 — we log but don't block (yet). Catches the
- * "agent edits policy.yaml to remove forbidden words" attack.
- */
-"policy_mutation" | 
-/**
- * A `git commit` / `git push` blocked by the EYES-sign-off gate — HANDS
- * tried to ship with unresolved EYES `blocking` findings. Logged Denied by
- * the pre-commit / pre-push hook on a block.
- */
-"findings"
-export type ViolationOutcome = "approved" | "denied" | 
-/**
- * User dismissed/canceled before deciding (e.g., closed dialog).
- */
-"abandoned" | 
-/**
- * Audit-only — we observed an event but didn't ask for approval.
- * Used for PolicyMutation entries (no user prompt; just logged).
- */
-"detected"
-export type ViolationRecord = { ts: string; session_id: string; agent: string; kind: ViolationKind; action: string; outcome: ViolationOutcome; detail?: string | null }
 /**
  * How the watcher is doing.
  */

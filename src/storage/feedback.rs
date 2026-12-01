@@ -11,8 +11,6 @@ use anyhow::{Context, Result};
 /// The kinds a caller may file. Anything else is rejected at the tool layer
 /// rather than silently stored, so the reader's filters stay meaningful.
 pub const FEEDBACK_KINDS: &[&str] = &["issue", "idea"];
-/// Lifecycle states a reader may move a row through.
-pub const FEEDBACK_STATUSES: &[&str] = &["open", "done", "dismissed"];
 
 impl Storage {
     /// File one piece of feedback. Returns the new row id.
@@ -48,7 +46,9 @@ impl Storage {
         Ok(res.last_insert_rowid())
     }
 
-    /// Feedback rows, newest first. `status = None` returns every row.
+    /// Feedback rows, newest first. `status = None` returns every row. No
+    /// window reads it since the Settings Feedback tab was removed (2026-12);
+    /// the tests read the queue through it.
     pub async fn list_feedback(&self, status: Option<&str>) -> Result<Vec<AgentFeedback>> {
         let rows = match status {
             Some(s) => {
@@ -73,25 +73,6 @@ impl Storage {
         }
         .context("listing agent feedback")?;
         Ok(rows)
-    }
-
-    /// Move a row through its lifecycle — the Feedback panel's buttons.
-    /// Returns rows affected (0 = unknown id). Any move clears the row's
-    /// resolution: a reason written for one closure would otherwise describe
-    /// another ("Dismissed: shipped in abc1234"), or a row that is open again.
-    pub async fn set_feedback_status(&self, id: i64, status: &str) -> Result<u64> {
-        let res = sqlx::query(
-            "UPDATE agent_feedback SET status = ?, updated_at = ?, \
-                 resolution = NULL, resolved_by = NULL \
-             WHERE id = ?",
-        )
-        .bind(status)
-        .bind(now_utc())
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .with_context(|| format!("setting feedback {id} to {status}"))?;
-        Ok(res.rows_affected())
     }
 
     /// Close a row with the reason in words — the commit that fixed it, or the
@@ -192,7 +173,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.open_feedback_count().await.unwrap(), 1);
 
-        assert_eq!(s.set_feedback_status(id, "done").await.unwrap(), 1);
+        assert_eq!(s.resolve_feedback(id, "done", "shipped in abc1234", "hands · s1").await.unwrap(), 1);
         assert_eq!(s.open_feedback_count().await.unwrap(), 0);
         assert!(s.list_feedback(Some("open")).await.unwrap().is_empty());
         assert_eq!(s.list_feedback(Some("done")).await.unwrap().len(), 1);
@@ -201,7 +182,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_id_reports_zero_rather_than_erroring() {
         let s = db().await;
-        assert_eq!(s.set_feedback_status(9999, "done").await.unwrap(), 0);
+        assert_eq!(s.resolve_feedback(9999, "done", "shipped", "hands · s1").await.unwrap(), 0);
     }
 
     #[tokio::test]

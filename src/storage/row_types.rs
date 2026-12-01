@@ -568,7 +568,8 @@ pub struct AgentFeedback {
     pub created_at: String,
     pub updated_at: String,
     /// How the row was closed, in words (0101): the commit or the decision.
-    /// `None` while open, and for a row the panel's buttons closed.
+    /// `None` while open, and for a row closed from the Settings Feedback tab
+    /// (removed 2026-12).
     pub resolution: Option<String>,
     /// Who closed it with a reason: `<participant slug> · <session id>`.
     pub resolved_by: Option<String>,

@@ -16,8 +16,8 @@ use anyhow::Result;
 /// queue, worked by the sessions that develop bot-hq.
 pub const FEEDBACK_PROJECT: &str = "bot-hq";
 
-/// The two closing states `resolve_feedback` takes. Reopening is the user's,
-/// from the Feedback panel.
+/// The two closing states `resolve_feedback` takes. A closed row is not
+/// reopened.
 pub const FEEDBACK_RESOLUTIONS: &[&str] = &["done", "dismissed"];
 
 impl SignalingBridge {
@@ -62,8 +62,7 @@ impl SignalingBridge {
     /// it — recorded with who closed it. Refused outside a session on the
     /// bot-hq project, for an unknown id, a status other than done/dismissed,
     /// or an empty reason. Not capability-gated, like `file_feedback`: the
-    /// project scope is the boundary, `resolved_by` says who, and the user can
-    /// reopen the row from the panel.
+    /// project scope is the boundary, and `resolved_by` says who.
     pub async fn resolve_feedback(
         &self,
         session_id: &str,
@@ -76,7 +75,7 @@ impl SignalingBridge {
         if !FEEDBACK_RESOLUTIONS.contains(&status.as_str()) {
             return Err(anyhow::anyhow!(
                 "unknown status '{status}' — expected one of {FEEDBACK_RESOLUTIONS:?} \
-                 (reopening a row is the user's, from the Feedback panel)"
+                 (a closed row is not reopened)"
             ));
         }
         let reason = reason.trim();
@@ -123,8 +122,7 @@ mod tests {
     }
 
     /// `resolve_feedback` closes a row with its reason and who closed it — in a
-    /// bot-hq session only, for done or dismissed with a reason, on a real id;
-    /// any move from the panel clears the reason.
+    /// bot-hq session only, for done or dismissed with a reason, on a real id.
     #[tokio::test]
     async fn a_bot_hq_session_resolves_a_row_with_its_reason() {
         let (bridge, storage) = bridge_with_storage().await;
@@ -156,18 +154,6 @@ mod tests {
         assert_eq!(row.status, "dismissed");
         assert_eq!(row.resolution.as_deref(), Some("declined by the user, 2026-10-12"));
         assert_eq!(row.resolved_by.as_deref(), Some("hands \u{b7} s1"));
-
-        // Any move from the panel clears the reason (EYES a226929f): closed by
-        // the tool as done, then dismissed by the user, must not read
-        // "Dismissed: shipped in …".
-        bridge.resolve_feedback("s1", "hands", id, "done", "shipped in abc1234").await.unwrap();
-        storage.set_feedback_status(id, "dismissed").await.unwrap();
-        let row = &storage.list_feedback(None).await.unwrap()[0];
-        assert_eq!((row.status.as_str(), row.resolution.as_deref(), row.resolved_by.as_deref()), ("dismissed", None, None));
-        bridge.resolve_feedback("s1", "hands", id, "done", "shipped in abc1234").await.unwrap();
-        storage.set_feedback_status(id, "open").await.unwrap();
-        let row = &storage.list_feedback(None).await.unwrap()[0];
-        assert_eq!((row.status.as_str(), row.resolution.as_deref(), row.resolved_by.as_deref()), ("open", None, None));
     }
 
     #[tokio::test]

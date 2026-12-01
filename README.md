@@ -141,7 +141,8 @@ them ship something you'll regret:
 
 Enforcement runs at two layers — the agents are told to check, *and* git hooks in
 the repo enforce it independently — so a guardrail holds even if an agent's
-attention drifts. Every enforcement event is logged for you to review.
+attention drifts. Every enforcement event is logged (`violations.jsonl` in the
+data directory).
 
 ---
 
@@ -389,7 +390,7 @@ action-taking tools — that role boundary is enforced server-side, not by conve
 | `webview_press_key(key, selector?, expected_route?, expected_session_id?)` | Dispatch a keypress on the selected element (never falling back to the focused one when the selector misses), or on the active element when no selector is given; same guards and reply. |
 | `pass_turn()` | Decline this turn — recorded in the chat so the user sees you were asked and chose to stay quiet. Not the same as being finished: a pass counts toward nothing and cannot settle the session on its own. |
 | `file_feedback(kind, title, body)` | File an issue or idea about BOT-HQ ITSELF into a queue a later session works through. Never interrupts the user, never surfaces mid-session. |
-| `resolve_feedback(id, status, reason)` | Close a row of that queue as `done` (naming the commit) or `dismissed` (naming whose decision), from a session on the bot-hq project only. The Feedback panel shows the reason and who closed it; the user can reopen the row there. |
+| `resolve_feedback(id, status, reason)` | Close a row of that queue as `done` (naming the commit) or `dismissed` (naming whose decision), from a session on the bot-hq project only. The row records the reason and who closed it. |
 | `prod_read(sql \| sql_path, statement_timeout_ms?, approve_after?)` | Read-only SQL on the project's production Postgres (configured in its policy.yaml), parked for the user with the SQL on the card. SELECT/WITH/EXPLAIN/SHOW/TABLE/VALUES only, and SQL that could be read two ways (a nested comment, an escape string, a backslash) or calls a function acting outside the transaction (`pg_terminate_backend`, `dblink`) is refused; one transaction that bot-hq's own first statements make read-only, with a statement timeout; the password is passed in psql's environment at approval, never in the command. Configure a read-only database user: that is the real boundary. |
 | `read_gate(command, approve_after?)` | Park ONE read the project's policy lists (`production_reads` / `staging_reads`) for the user's approval — the reviewer's own path. One command, piped at most into head/tail/jq/grep/wc/cut, no write verb, no database client (`psql` and the like: use `prod_read`), and a `bq query` only as one plain SELECT/WITH; from the reviewer it parks straight for the user, marked as the reviewer's read. |
 | `gate_status(gate_id)` | Current state of a parked `action_gate` command: pending, approved (with output), or rejected. Read this instead of guessing whether a gated command ran. |
@@ -451,7 +452,7 @@ logs a `Denied` violation. (2) Git hooks (`commit-msg`, `pre-commit`, `post-comm
 policy and decide the exit code — a deterministic backstop for when an agent's
 context drifts. Hooks are idempotent and respect foreign hooks (write a `.bot-hq`
 sidecar instead of clobbering). The audit trail lives at
-`<data_dir>/.local/violations.jsonl` (viewer in Settings → Violations).
+`<data_dir>/.local/violations.jsonl`.
 
 ## Driving bot-hq from another MCP client — REMOVED
 

@@ -162,7 +162,7 @@ history (Settings → Archive).
   words (Settings → Policy / per-project `policy.yaml`), the findings
   gate blocks commits under unresolved blocking findings, and the
   pre-push hook implements the push policy. Hook refusals are logged to
-  the **Violations** tab.
+  `violations.jsonl` in the data directory.
 - **Session Settings (the gear on a session)** carry the per-session
   policy toggles, inherited from global → project → session: `push_gate`
   (`auto` = pushes go through; `ask` = every push parks an
@@ -195,8 +195,6 @@ Tool Gate keyword, git hook or session toggle above applies to it.
 | **Claude Config** | The claude-code configuration lens: what the spawned CLI inherits, with per-role overrides. |
 | **Tool Gate** | The global `gate` / `auto_allow` keyword lists (§4). |
 | **Policy** | The general policy (commit-message forbidden words, push defaults) that projects and sessions inherit. |
-| **Violations** | The audit log of policy denials and gate refusals (`violations.jsonl`). |
-| **Feedback** | Harness-friction items agents filed for a future maintenance session. |
 | **Promptcodes** | Reusable prompt snippets. |
 | **Archive** | Closed sessions and their documents. |
 | **Updates** | Installed vs latest release, with **Check now**. A banner also appears app-wide when a newer release exists — **Download** opens the release page; installs are manual by design. |

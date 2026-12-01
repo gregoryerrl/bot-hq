@@ -593,10 +593,10 @@ fs watcher (`cl:changed`, `session:worktree_changed`, `plugin:assets_changed`).
 | `src/tauri_cmd/messages.rs` | `get_session_messages` / `broadcast_message` | S |
 | `src/tauri_cmd/tray.rs` | choices/approvals/halts/staged responses (`stage_user_response`, `send_user_response`, `resolve_choice`, `discard_choice`) | M |
 | `src/tauri_cmd/docs.rs` | session docs search, `compute_apply_diff` (git in `spawn_blocking`), `summarize_session_doc` (headless `claude -p`), `validate_model` | L |
-| `src/tauri_cmd/findings.rs`, `src/tauri_cmd/feedback.rs`, `src/tauri_cmd/models.rs`, `src/tauri_cmd/updates.rs`, `src/tauri_cmd/telemetry.rs`, `src/tauri_cmd/terminal.rs`, `src/tauri_cmd/tool_gate.rs`, `src/tauri_cmd/notifications.rs` | thin wrappers (notifications = Windows ToastEnabled registry read; uncfg'd parser; terminal = open / input / resize, and `terminal_snapshot`: any terminal that is there, by its key, read anew without making or starting anything) | S |
+| `src/tauri_cmd/findings.rs`, `src/tauri_cmd/models.rs`, `src/tauri_cmd/updates.rs`, `src/tauri_cmd/telemetry.rs`, `src/tauri_cmd/terminal.rs`, `src/tauri_cmd/tool_gate.rs`, `src/tauri_cmd/notifications.rs` | thin wrappers (notifications = Windows ToastEnabled registry read; uncfg'd parser; terminal = open / input / resize, and `terminal_snapshot`: any terminal that is there, by its key, read anew without making or starting anything) | S |
 | `src/tauri_cmd/files.rs` | `read_workspace_file` (path-guarded, size-capped): `allowed_roots` = repo (`Hidden::SecretClass` — `.git`, `.env*`, key/credentials files refused, `.github`/`.gitignore` viewable) + temp dirs + library + the session's claude-code `tool-results` dirs (`claude_tool_results_dirs`, all `Hidden::AllDotted`); deepest containing root wins | M |
 | `src/tauri_cmd/roles.rs` | roles CRUD + capabilities | L |
-| `src/tauri_cmd/policy.rs` | 3-tier policy get/set + `read_violations` (no limit) | M |
+| `src/tauri_cmd/policy.rs` | 3-tier policy get/set | M |
 | `src/tauri_cmd/screenshot.rs` | NOT a command: `capture_main_window` helper for the `webview_screenshot` MCP tool | S |
 | `src/tauri_cmd/cl.rs` | 20 CL commands (index/folder search, file/project CRUD, `cl_write_file` UI twin) — duplicates bridge helpers (tracked CL v2 consolidation) | L |
 | `src/tauri_events/mod.rs`, `src/tauri_events/types.rs` | event-name consts + payload structs (every emitted name has a const, incl. the subscriber's `SESSION_RESYNC` / `SESSION_HALT_CLEARED` / `SESSION_STAGE_DELIVERED`) | S / M |
@@ -768,7 +768,7 @@ wiring + runtime backfill + `clearX` on `onClose`. · New command consumer →
 
 **What it does.** App shell/nav/footer health, the Dashboard (session list +
 tiles + New Session dialog with the roster editor), all of Settings (Roles /
-Models / Policy / Tool Gate / Violations / Feedback / Archive / Updates / Claude Config
+Models / Policy / Tool Gate / Archive / Updates / Claude Config
 tabs — Plugins is its own `/plugins` route), and the shared presentational atoms + roster/colour/time libs
 every other FE area imports.
 
@@ -783,7 +783,7 @@ every other FE area imports.
 | `frontend/src/app/ModelsPanel.tsx` | saved-model registry + connection test | M |
 | `frontend/src/app/SessionPolicyPanel.tsx`, `frontend/src/components/PolicyForm.tsx`, `frontend/src/components/GatedKeywordList.tsx` | session gear drawer; shared policy editor; gated keyword rows | M / S / S |
 | `frontend/src/app/SessionRosterEditor.tsx`, `frontend/src/lib/participantChanges.ts`, `src/tauri_cmd/participant_changes.rs` | live add/remove/model/effort controls, checked request/status types, thin host worker commands; pending cancellation and durable status | M / S / S |
-| `frontend/src/app/ViolationsPanel.tsx`, `frontend/src/app/FeedbackPanel.tsx`, `frontend/src/app/MeasurementView.tsx` | violations viewer; feedback triage; CL retrieval stats | M / S / S |
+| `frontend/src/app/MeasurementView.tsx` | CL retrieval stats | S |
 | `frontend/src/app/PromptcodesPanel.tsx` | Settings → Promptcodes: `{code, prompt}` pairs the composer's `/` picker expands (`app_settings` key `promptcodes`) | M |
 | `frontend/src/components/UpdateBanner.tsx` | dismissible update banner | S |
 | `frontend/src/components/DiagnosticsAskCard.tsx` | one-time diagnostics opt-in card (Shell chrome; both answers mark asked) | S |

@@ -433,6 +433,11 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   is no longer listed on the dashboard and has no Mark done / Undo. It is
   archived with its session like any other document, so the close card now
   names it among the custom documents not in the Context Library.
+- **Settings: the Violations and Feedback tabs.** Enforcement events are still
+  logged to `violations.jsonl` in the data directory, and agents still file
+  harness feedback (`file_feedback`) and close it with a reason
+  (`resolve_feedback`); neither has a page in the app any more, and a closed
+  feedback row can no longer be reopened from the app.
 
 ### Fixed
 

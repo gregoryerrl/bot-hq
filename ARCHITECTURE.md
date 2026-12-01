@@ -844,8 +844,8 @@ and [`docs/PLUGINS.md`](docs/PLUGINS.md) for the author contract.
 **Settings tab:** subtabs led by **Roles** (create/edit roles, their capability
 ticks, instruction prose, participation mode and default model), then the
 saved-model registry (Models), the global Tool Gate keyword list, the global
-Claude Config surface (one block per role), Policy, Violations, Feedback, a
-closed-session Archive, and Updates. The **Agents** subtab was retired by rc3 D8 — a role owns
+Claude Config surface (one block per role), Policy, a closed-session
+Archive, and Updates. The **Agents** subtab was retired by rc3 D8 — a role owns
 its default model and the New Session dialog overrides it per participant.
 
 **Per-participant model selection:** the user maintains a registry of saved
@@ -2189,7 +2189,8 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
 - `activity_events` (session, recorded_at, state, slot0/slot1_busy; purged
   at 90 days), `cancel_events` (write-only telemetry), `context_readings`
   (per-turn context-window readings behind the meter, 0051),
-  `agent_feedback` (the Feedback panel's rows).
+  `agent_feedback` (the queue `file_feedback` writes and `resolve_feedback`
+  closes; no window reads it since the Feedback tab was removed, 2026-12).
 - `agent_configs` (agent_name PK, provider, model_name, base_url,
   auth_token, `native` — unread, `context_window` — unread). **Seeds nothing,
   and any key is legal.** Until migration 0060 it carried

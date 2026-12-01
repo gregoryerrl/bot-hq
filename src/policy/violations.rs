@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, specta::Type)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ViolationKind {
     /// `git push` intercepted by push_gate policy.
@@ -64,7 +64,7 @@ impl ViolationKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, specta::Type)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ViolationOutcome {
     Approved,
@@ -76,7 +76,7 @@ pub enum ViolationOutcome {
     Detected,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViolationRecord {
     pub ts: String,
     pub session_id: String,
@@ -93,7 +93,8 @@ pub struct ViolationRecord {
 ///
 /// 4 MB is ~20k records at the shape these have — years of a normal install,
 /// days of a pathological one — and is the point past which `read_all`'s
-/// parse-the-whole-file cost is noticeable on a panel open.
+/// parse-the-whole-file cost became noticeable on a Violations-panel open
+/// (that Settings tab was removed 2026-12; the log stays bounded).
 const ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -185,9 +186,9 @@ impl ViolationsLog {
 
     /// One rollover, kept next to the live file (E4).
     ///
-    /// The log had no rotation at all and `read_all` parses ALL of it on every
-    /// Violations-panel open — an audit trail that only grows, read whole, on a
-    /// UI click. Rolling at [`ROTATE_BYTES`] keeps one generation of history:
+    /// The log had no rotation at all and `read_all` parsed ALL of it on every
+    /// Violations-panel open (that tab was removed 2026-12) — an audit trail
+    /// that only grows, read whole, on a UI click. Rolling at [`ROTATE_BYTES`] keeps one generation of history:
     /// enough that a rotation mid-incident does not lose the incident, bounded
     /// enough that the panel cannot be made slow by age alone.
     ///
@@ -272,8 +273,8 @@ impl ViolationsLog {
     }
 
     /// Read back the entire log — **both generations**. Lines that fail to parse
-    /// are skipped (logged at warn level); intended for the UI's "Recent
-    /// enforcement events" panel.
+    /// are skipped (logged at warn level). No window reads it since the
+    /// Settings Violations tab was removed (2026-12); the tests read through it.
     ///
     /// Round-2 audit G1: this used to read `self.path` alone, so the rollover
     /// that shipped to *preserve* one generation of history made that history
@@ -282,17 +283,17 @@ impl ViolationsLog {
     /// (`tauri_cmd/policy.rs`) and the external driver (`external_jsonrpc.rs`, deleted 2026-08-17)
     /// — went through here, so a rotation emptied the audit
     /// trail from every surface a user or driver had. That was strictly worse
-    /// than the no-rotation state it replaced. The panel is the only consumer
-    /// now, and the argument holds for it alone.
+    /// than the no-rotation state it replaced. Both consumers are gone now (the
+    /// panel since 2026-12); the argument holds for any reader of the log.
     ///
     /// **Rolled generation first.** Rotation renames the live file aside *after*
     /// the append, so `.jsonl.1` holds the OLDER records and chronological order
-    /// needs them ahead of the fresh file. Both consumers reverse before capping
-    /// (`ViolationsPanel.tsx` reverses the whole list; the deleted `external_jsonrpc.rs`
-    /// reversed then truncated to `limit`), so older records land
-    /// where a truncate drops them rather than at the head of the panel.
+    /// needs them ahead of the fresh file. Both consumers reversed before capping
+    /// (the removed `ViolationsPanel.tsx` reversed the whole list;
+    /// the deleted `external_jsonrpc.rs` reversed then truncated to `limit`), so
+    /// older records landed where a truncate drops them rather than at the head.
     ///
-    /// Cost: a panel open now parses up to `2 * ROTATE_BYTES` instead of
+    /// Cost: a read parses up to `2 * ROTATE_BYTES` instead of
     /// `ROTATE_BYTES`. That is the price of the history being readable at all,
     /// and it is bounded by rotation — which is what `ROTATE_BYTES` is for.
     pub fn read_all(&self) -> Result<Vec<ViolationRecord>> {
@@ -385,8 +386,8 @@ mod tests {
         // whole of round-2 audit G1. The first version of this assertion opened
         // the rolled file directly, which proves the bytes survived on disk
         // while saying nothing about whether any consumer can still see them.
-        // They could not: `read_all` is the only path the Violations panel and
-        // the external driver have, and it read the live file alone.
+        // They could not: `read_all` was the only path the Violations panel and
+        // the external driver had, and it read the live file alone.
         let rolled = log.read_all().unwrap();
         assert!(
             rolled.iter().any(|r| r.action == "git push origin main"),

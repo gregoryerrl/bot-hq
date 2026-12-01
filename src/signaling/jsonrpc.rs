@@ -1052,8 +1052,7 @@ async fn call_tool(
                 .await
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(format!(
-                "feedback #{id} is {} — the Feedback panel shows your reason under the row, \
-                 with your name and this session. The user can reopen it there.",
+                "feedback #{id} is {} — the row records your reason, your name and this session.",
                 status.trim().to_ascii_lowercase()
             )))
         }
