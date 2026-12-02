@@ -150,6 +150,17 @@ impl Owner {
             exclusive(&file, false)?,
             "another restart owns the installation"
         );
+        // Legacy installers claim their directory before probing this flock.
+        // Checking their claim after taking ours closes the preview-to-claim
+        // race in either direction, including for manual recovery.
+        match fs::symlink_metadata(local_dir.join("restart38.owner")) {
+            Ok(_) => {
+                unlock(&file)?;
+                anyhow::bail!("the legacy restart owner is present");
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
         Ok(Self { root, file })
     }
 
@@ -396,6 +407,21 @@ pub(super) mod tests {
             max_wait_secs: 3600,
             alarm_env: None,
         }
+    }
+
+    #[test]
+    fn a_legacy_claim_after_preview_refuses_the_product_and_releases_its_flock() {
+        let local = tempfile::tempdir().unwrap();
+        assert!(!Owner::is_held(local.path()).unwrap());
+        let marker = local.path().join("restart38.owner");
+        fs::create_dir(&marker).unwrap();
+        assert!(Owner::take(local.path())
+            .unwrap_err()
+            .to_string()
+            .contains("legacy restart owner"));
+        assert!(!Owner::is_held(local.path()).unwrap());
+        fs::remove_dir(marker).unwrap();
+        Owner::take(local.path()).unwrap().release().unwrap();
     }
 
     #[test]
