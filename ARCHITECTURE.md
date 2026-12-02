@@ -3876,7 +3876,11 @@ project, …}`; an operation that is not in that file's table is refused.
   none: its start named none, or the run began before schema 8 gave runs
   these fields, though its start may have named some; the window's task
   page reads that start's own record). An alias asked, such as `opus`, is not the API's id, so
-  nothing compares the two for the reader: both are shown.
+  nothing compares the two for the reader: both are shown. The planner's
+  window shows them too: a board row's "Requested: … · Reported: …" line
+  (the requested part only when the run holds one), and on a task's page
+  each session's "Requested at start", from its start's own record, with
+  "Reported by its session" beside it.
   Trust belongs to the checkout under one account. For project setup,
   `setup_open {project, model_id?}` uses the chosen row. For a refused
   start, `setup_open {project, task, failure}` and the window use that

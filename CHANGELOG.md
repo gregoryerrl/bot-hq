@@ -89,7 +89,7 @@ Typed questions and requests in turns of their own, your own speech and the voic
 
 (Removed before release with the planner's own Driver, above.) Quick research could search and read tracked local text files with line citations, including on projects without an external MCP configuration.
 
-**Requested model and effort on a task's page.** Each session of a task shows the Claude model and effort its start requested, as that start saved them: the live session in its card, earlier ones under **Earlier sessions**. They are labelled as requested — bot-hq does not read back what a session actually runs with. A value the start left out reads "none requested"; a session started before selections were saved reads "not recorded", with nothing filled in.
+**Requested model and effort on a task's page.** Each session of a task shows the Claude model and effort its start requested, as that start saved them: the live session in its card, earlier ones under **Earlier sessions**. They are labelled as requested, and beside each stands what that session reported running on (see **what a run actually runs on**, under Added). A value the start left out reads "none requested"; a session started before selections were saved reads "not recorded", with nothing filled in.
 
 
 The native task runner can use committed local `main` for a project with
@@ -372,9 +372,12 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   would change. `task_read` and `tasks_list` show it as `run.model.runs_on`
   (`model`, `effort`, `seen_at`) beside what the start asked for (a run
   begun before schema 8 holds no asked fields, whatever its start named),
-  and `machine_state` shows the same `model` on each run it lists. Nothing
-  compares the two for you: an alias asked, such as `opus`, is not the
-  API's id.
+  and `machine_state` shows the same `model` on each run it lists. In the
+  planner, each task on the board shows "Requested: … · Reported: …" with
+  the reply's time (the requested part only when the run holds one), and a
+  task's page shows "Reported by its session" beside each session's
+  "Requested at start". Nothing compares the two for you: an alias asked,
+  such as `opus`, is not the API's id.
 
 - Session Settings can change an agent's effort after its current turn while
   keeping the conversation. The Driver has the same control. Changes remain

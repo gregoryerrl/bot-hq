@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { cn } from "../lib/cn";
 import type { RunView } from "../lib/bindings";
-import { sightWords, type Note, type Outcome, type Tone } from "../lib/nativeTasks";
+import { modelWords, sightWords, type Note, type Outcome, type Tone } from "../lib/nativeTasks";
+import { RelativeTime } from "./RelativeTime";
 import { Button } from "./ui/Button";
 import { Chip, chipTone } from "./ui/Chip";
 
@@ -75,6 +76,32 @@ export function NoteLines({ notes, className }: { notes: Note[]; className?: str
         </li>
       ))}
     </ul>
+  );
+}
+
+/** What a run holds of its start's request beside what its session reported running on, in one
+ *  muted line with the time of the reply that said so; nothing when the run holds neither. */
+export function RunModel({
+  run,
+  className,
+}: {
+  run: Pick<RunView, "id" | "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at">;
+  className?: string;
+}) {
+  const words = modelWords(run);
+  if (words === null) return null;
+  return (
+    <p data-testid={`run-model-${run.id}`} className={cn("break-words font-code-sm text-code-sm text-muted", className)}>
+      {words.requested && `Requested: ${words.requested} · `}
+      Reported: {words.reported}
+      {words.at && (
+        <>
+          {" ("}
+          <RelativeTime iso={words.at} fallback="at a time that cannot be read" />
+          {")"}
+        </>
+      )}
+    </p>
   );
 }
 

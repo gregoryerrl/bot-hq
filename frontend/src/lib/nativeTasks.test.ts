@@ -51,6 +51,9 @@ import {
   projectCounts,
   pushWords,
   requestedWords,
+  reportedWords,
+  notReportedWords,
+  modelWords,
   sightWords,
   sightNotes,
   apiErrorWords,
@@ -800,6 +803,56 @@ describe("a message, in its place in line", () => {
     expect(requestedWords({ model: null, effort: "low" })).toEqual({ model: "none requested", effort: "low", recorded: true });
     expect(requestedWords({ model: null, effort: null })).toEqual({ model: "none requested", effort: "none requested", recorded: true });
     expect(requestedWords(null)).toEqual({ model: "not recorded", effort: "not recorded", recorded: false });
+  });
+
+  // What a run's session reported running on is its own record's word, with the time of the reply
+  // that said it. Until its record has shown one, nothing is reported; a reply that named no
+  // effort reports none.
+  it("says what a run's session reported running on, from its own record", () => {
+    expect(reportedWords({ model_seen: "claude-haiku-5-5", effort_seen: "max", model_seen_at: "2026-12-02T10:01:00.000Z" })).toEqual({
+      model: "claude-haiku-5-5",
+      effort: "max",
+      at: "2026-12-02T10:01:00.000Z",
+    });
+    expect(reportedWords({ model_seen: "claude-opus-5-5", effort_seen: null, model_seen_at: "2026-12-02T10:05:00.000Z" })).toEqual({
+      model: "claude-opus-5-5",
+      effort: "none reported",
+      at: "2026-12-02T10:05:00.000Z",
+    });
+    expect(reportedWords({})).toBeNull();
+    expect(reportedWords({ model_seen: null, effort_seen: "max", model_seen_at: null })).toBeNull();
+    // What is said while nothing was reported: not yet, or, of a run that is over, none.
+    expect(notReportedWords({ ended_at: null })).toBe("not yet: read from its record once it has answered");
+    expect(notReportedWords({ ended_at: "2026-12-02T11:00:00Z" })).toBe("none read from its record");
+  });
+
+  // The board's one line: what the run holds of what its start requested, beside what its session
+  // reported. A run that holds no request (its start named none, or it began before runs held
+  // them) shows only what was reported; a run with neither has no line. Nothing compares the two.
+  it("puts what a run holds of its start's request beside what its session reported", () => {
+    const seen = { model_seen: "claude-haiku-5-5", effort_seen: "max", model_seen_at: "2026-12-02T10:01:00.000Z" };
+    expect(modelWords({ model_label: "Builder", model_asked: "opus", effort_asked: "low", ...seen, ended_at: null })).toEqual({
+      requested: "row Builder · model opus · effort low",
+      reported: "model claude-haiku-5-5 · effort max",
+      at: "2026-12-02T10:01:00.000Z",
+    });
+    expect(modelWords({ model_asked: "opus", ended_at: null })).toEqual({
+      requested: "model opus · effort none requested",
+      reported: "not yet: read from its record once it has answered",
+      at: null,
+    });
+    expect(modelWords({ effort_asked: "high", ended_at: "2026-12-02T11:00:00Z" })).toEqual({
+      requested: "model none requested · effort high",
+      reported: "none read from its record",
+      at: null,
+    });
+    expect(modelWords({ ...seen, effort_seen: null, ended_at: null })).toEqual({
+      requested: null,
+      reported: "model claude-haiku-5-5 · effort none reported",
+      at: "2026-12-02T10:01:00.000Z",
+    });
+    expect(modelWords({ ended_at: null })).toBeNull();
+    expect(modelWords({ model_label: null, model_asked: null, effort_asked: null, model_seen: null, effort_seen: null, model_seen_at: null, ended_at: null })).toBeNull();
   });
 
   // Nobody sends a message on for a run that is over.

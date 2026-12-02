@@ -178,6 +178,37 @@ describe("ProjectPlanner", () => {
     expect(asked("native_tasks")).toEqual([{ project: "pilot" }]);
   });
 
+  // What a run's start requested stands beside what its session reported running on, with the time
+  // of the reply that said so: a difference shows on the board itself. A run that holds no request
+  // shows only what was reported, and a run with neither shows no such line.
+  it("shows what each run's start requested beside what its session reported", async () => {
+    answers({
+      native_health: ready,
+      native_tasks: board([
+        task({
+          id: 1,
+          number: 1,
+          status: "running",
+          run: run({ id: 1, model_label: "Builder", model_asked: "opus", effort_asked: "low", model_seen: "claude-haiku-5-5", effort_seen: "max", model_seen_at: "2026-12-02T10:01:00.000Z" }),
+        }),
+        task({ id: 2, number: 2, status: "running", run: run({ id: 2, model_seen: "claude-opus-5-5", model_seen_at: "2026-12-02T10:05:00.000Z" }) }),
+        task({ id: 3, number: 3, status: "running", run: run({ id: 3 }) }),
+      ]),
+    });
+    renderPlanner();
+    const first = within(await screen.findByTestId("task-1")).getByTestId("run-model-1");
+    expect(first.textContent).toContain("Requested: row Builder · model opus · effort low");
+    expect(first.textContent).toContain("Reported: model claude-haiku-5-5 · effort max");
+    expect(first.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-02T10:01:00.000Z");
+    const second = within(screen.getByTestId("task-2")).getByTestId("run-model-2");
+    expect(second.textContent).toContain("Reported: model claude-opus-5-5 · effort none reported");
+    expect(second.textContent).not.toContain("Requested");
+    expect(second.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-02T10:05:00.000Z");
+    expect(within(screen.getByTestId("task-3")).queryByTestId("run-model-3")).toBeNull();
+    // Nothing is said to be in effect, and nothing compares the two.
+    expect(screen.queryByText(/running with|in effect|effective|mismatch/i)).toBeNull();
+  });
+
   it("offers checkout preparation on an empty enabled project without creating a task", async () => {
     answers({ native_health:ready, native_tasks:board([]) });
     renderPlanner();

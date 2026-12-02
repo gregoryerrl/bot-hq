@@ -912,9 +912,10 @@ export function roomStopWords(stop: RoomStopView): { what: string; state: Worded
   return { what, state, detail: stop.outcome };
 }
 
-/** Said beside a run's requested model and effort: they are what was asked, not what runs. */
+/** Said beside a run's requested and reported model and effort: what each of the two is. Neither is
+ *  said to be in effect, and nothing compares them. */
 export const REQUESTED_NOTE =
-  "What its start asked Claude Code for. bot-hq does not read back which model or effort the session actually runs with.";
+  "Requested at start: what its start asked Claude Code for. Reported by its session: what the session's own record says its newest answered reply ran on, and when. A requested alias is not the id the record shows, so the two can differ in words alone.";
 
 /**
  * The Claude model and effort a run's start requested, in words, each as it was saved. A field
@@ -924,6 +925,48 @@ export const REQUESTED_NOTE =
 export function requestedWords(requested: RequestedView | null): { model: string; effort: string; recorded: boolean } {
   if (requested === null) return { model: "not recorded", effort: "not recorded", recorded: false };
   return { model: requested.model ?? "none requested", effort: requested.effort ?? "none requested", recorded: true };
+}
+
+/**
+ * What a run's session reported running on: the model and effort of the newest reply its own
+ * record shows the API answered, and that reply's time, as the watcher wrote them down. `null`
+ * while its record has shown none. A reply that named no effort reports "none reported".
+ */
+export function reportedWords(
+  run: Pick<RunView, "model_seen" | "effort_seen" | "model_seen_at">,
+): { model: string; effort: string; at: string | null } | null {
+  if (!run.model_seen) return null;
+  return { model: run.model_seen, effort: run.effort_seen ?? "none reported", at: run.model_seen_at ?? null };
+}
+
+/** What is said of a run whose session has reported nothing: not yet while it goes on, none once it is over. */
+export function notReportedWords(run: Pick<RunView, "ended_at">): string {
+  return run.ended_at ? "none read from its record" : "not yet: read from its record once it has answered";
+}
+
+/**
+ * The board's words on a run's model: what the run holds of its start's request (its saved row's
+ * label, the model, the effort) beside what its session reported (`reportedWords`). A run that
+ * holds no request, because its start named none or because it began before runs held one (the
+ * task's page reads the start's own record), has only what was reported; `null` when there is
+ * neither. Nothing here compares the two: a requested alias is not the reported id.
+ */
+export function modelWords(
+  run: Pick<RunView, "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at">,
+): { requested: string | null; reported: string; at: string | null } | null {
+  const holds = Boolean(run.model_label || run.model_asked || run.effort_asked);
+  const reported = reportedWords(run);
+  if (!holds && reported === null) return null;
+  const requested = holds
+    ? [run.model_label ? `row ${run.model_label}` : null, `model ${run.model_asked ?? "none requested"}`, `effort ${run.effort_asked ?? "none requested"}`]
+        .filter((part): part is string => part !== null)
+        .join(" · ")
+    : null;
+  return {
+    requested,
+    reported: reported ? `model ${reported.model} · effort ${reported.effort}` : notReportedWords(run),
+    at: reported?.at ?? null,
+  };
 }
 
 /** What sending again can do, for whoever is about to. */

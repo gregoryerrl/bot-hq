@@ -13,6 +13,7 @@ import type {
   ReportView,
   RequestedView,
   RunDetail,
+  RunView,
   SentAgainView,
   ShelvedView,
   StartCancelView,
@@ -52,6 +53,8 @@ import {
   opWords,
   marksFor,
   requestedWords,
+  reportedWords,
+  notReportedWords,
   lastSeenAlive,
   messageNotes,
   shortIdInDoubt,
@@ -584,6 +587,7 @@ function TaskPageOf() {
                   </p>
                 )}
                 {liveDetail && <RequestedLine run={liveDetail.run.id} requested={liveDetail.requested} className="mt-1" />}
+                {liveDetail && <ReportedLine run={liveDetail.run} />}
                 <NoteLines notes={[...sightNotes(live), ...messageNotes(row), ...unsettled.notes]} className="mt-1" />
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {actions.includes("deliver_now") && (
@@ -635,6 +639,7 @@ function TaskPageOf() {
                         </>
                       )}
                       <RequestedLine run={one.run.id} requested={one.requested} />
+                      <ReportedLine run={one.run} />
                     </li>
                   ))}
                 </ul>
@@ -940,13 +945,38 @@ function RunMessages({
 }
 
 /** The Claude model and effort a run's start requested, as that start saved them. Only what
- *  was asked: bot-hq does not read back what the session runs with, and says so beside it. */
+ *  was asked: what the session reported running on is `ReportedLine`, beside it. */
 function RequestedLine({ run, requested, className = "" }: { run: number; requested: RequestedView | null; className?: string }) {
   const words = requestedWords(requested);
   return (
     <span data-testid={`requested-${run}`} className={`block break-words font-code-sm text-code-sm text-on-surface-variant ${className}`}>
       Requested at start: model {words.model} · effort {words.effort}
       {!words.recorded && <span className="text-muted"> (its start saved no selection that can be read)</span>}
+    </span>
+  );
+}
+
+/** What a run's session reported running on, from its own record, with the time of the reply that
+ *  said so: beside what its start requested, and never said to be in effect. */
+function ReportedLine({ run, className = "" }: { run: RunView; className?: string }) {
+  const words = reportedWords(run);
+  return (
+    <span data-testid={`reported-${run.id}`} className={`block break-words font-code-sm text-code-sm text-on-surface-variant ${className}`}>
+      Reported by its session:{" "}
+      {words ? (
+        <>
+          model {words.model} · effort {words.effort}
+          {words.at && (
+            <>
+              {" ("}
+              <RelativeTime iso={words.at} fallback="at a time that cannot be read" />
+              {")"}
+            </>
+          )}
+        </>
+      ) : (
+        notReportedWords(run)
+      )}
     </span>
   );
 }

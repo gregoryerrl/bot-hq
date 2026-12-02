@@ -190,7 +190,9 @@ differently from a session:
   `task_start {project, task, model_id, effort?}`. The row supplies the model
   and signed-in config folder. The run keeps that folder for its commands,
   terminal and session record, even if the row is later edited. `task_read`
-  and `tasks_list` show the account folder and requested settings.
+  and `tasks_list` show the account folder and requested settings and, once
+  the session has answered, what its own record says it runs on
+  (`run.model.runs_on`); the planner shows the two side by side.
   Use `setup_open {project, model_id}` to prepare a checkout under that
   account, or give `setup_open` the task and failed operation after a trust
   refusal. Claude Code may show first-run setup before asking about trust.

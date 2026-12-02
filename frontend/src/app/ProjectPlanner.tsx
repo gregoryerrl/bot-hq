@@ -59,7 +59,7 @@ import {
   type TaskAction,
 } from "../lib/nativeTasks";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { NoteLines, OutcomeStrip, SightChip } from "../components/PlannerParts";
+import { NoteLines, OutcomeStrip, RunModel, SightChip } from "../components/PlannerParts";
 import { RelativeTime } from "../components/RelativeTime";
 import { Button } from "../components/ui/Button";
 import { Chip } from "../components/ui/Chip";
@@ -486,6 +486,8 @@ function TaskRow({
           )}
         </p>
       )}
+
+      {run && <RunModel run={run} className="mt-1" />}
 
       {asked.map((one, i) => (
         <p key={i} className="mt-1 break-words font-body-md text-body-md text-warning">

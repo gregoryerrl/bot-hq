@@ -864,7 +864,8 @@ describe("TaskPage — messages", () => {
 
   // What each run's start asked Claude Code for is shown as requested, never as what the session
   // runs with: the live one in its card, and every earlier one in its own line. A partial
-  // selection stays partial, and a start that saved none says so.
+  // selection stays partial, and a start that saved none says so. The note says what requested
+  // and reported each are.
   it("shows the model and effort each run's start requested, labelled as requested", async () => {
     const t = task();
     const partial = run({ id: 7, name: "bothq-pilot-1-0007", ended_at: "2026-11-11T20:00:00Z" });
@@ -882,12 +883,44 @@ describe("TaskPage — messages", () => {
     const session = within(await screen.findByRole("region", { name: "The task's session" }));
     const live = session.getByTestId("requested-1");
     expect(live.textContent).toContain("Requested at start: model opus · effort high");
-    expect(session.getByText(/does not read back which model or effort the session actually runs with/)).toBeTruthy();
+    expect(session.getByText(/Requested at start: what its start asked Claude Code for\. Reported by its session: what the session's own record says its newest answered reply ran on, and when\./)).toBeTruthy();
     expect(session.getByTestId("requested-7").textContent).toContain("Requested at start: model none requested · effort low");
     expect(session.getByTestId("requested-6").textContent).toContain("Requested at start: model not recorded · effort not recorded");
     expect(session.getByTestId("earlier-6").textContent).toContain("bothq-pilot-1-0006");
     // Nothing is said to be in effect.
     expect(screen.queryByText(/running with|in effect|effective/i)).toBeNull();
+  });
+
+  // What each run's session reported running on stands beside what that run's start requested:
+  // the live one in its card, every earlier one in its own line, each from its own run and with the
+  // time of the reply that said so. A run whose record showed none says so.
+  it("shows beside each run what its own session reported running on", async () => {
+    const t = task({ run: run({ model_seen: "claude-haiku-5-5", effort_seen: "max", model_seen_at: "2026-12-02T10:01:00.000Z" }) });
+    const earlier = run({ id: 7, name: "bothq-pilot-1-0007", ended_at: "2026-11-11T20:00:00Z", model_seen: "claude-sonnet-5-5", effort_seen: null, model_seen_at: "2026-11-11T19:00:00.000Z" });
+    const silent = run({ id: 6, name: "bothq-pilot-1-0006", ended_at: "2026-11-10T20:00:00Z" });
+    answers({
+      native_task_detail: page(t, {
+        runs: [
+          { run: t.run as RunView, messages: [], copies: [], requested: { model: "opus", effort: "low" } },
+          { run: earlier, messages: [], copies: [], requested: { model: "opus", effort: "high" } },
+          { run: silent, messages: [], copies: [], requested: null },
+        ],
+      }),
+    });
+    renderPage();
+    const session = within(await screen.findByRole("region", { name: "The task's session" }));
+    const live = session.getByTestId("reported-1");
+    expect(live.textContent).toContain("Reported by its session: model claude-haiku-5-5 · effort max");
+    expect(live.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-02T10:01:00.000Z");
+    // Beside its own run's request.
+    expect(live.parentElement).toBe(session.getByTestId("requested-1").parentElement);
+    const seven = within(session.getByTestId("earlier-7")).getByTestId("reported-7");
+    expect(seven.textContent).toContain("Reported by its session: model claude-sonnet-5-5 · effort none reported");
+    expect(seven.querySelector("time")?.getAttribute("datetime")).toBe("2026-11-11T19:00:00.000Z");
+    expect(within(session.getByTestId("earlier-7")).queryByText(/claude-haiku-5-5/)).toBeNull();
+    expect(within(session.getByTestId("earlier-6")).getByTestId("reported-6").textContent).toContain("Reported by its session: none read from its record");
+    // Nothing is said to be in effect, and nothing compares the two.
+    expect(screen.queryByText(/running with|in effect|effective|mismatch/i)).toBeNull();
   });
 
   // A task whose only run was started before selections were saved is shown with nothing made up.
@@ -897,6 +930,7 @@ describe("TaskPage — messages", () => {
     renderPage();
     const session = within(await screen.findByRole("region", { name: "The task's session" }));
     expect(session.getByTestId("requested-1").textContent).toContain("Requested at start: model not recorded · effort not recorded");
+    expect(session.getByTestId("reported-1").textContent).toContain("Reported by its session: not yet: read from its record once it has answered");
     expect(session.queryByText(/opus|sonnet|haiku|fable|xhigh|medium|max\b/i)).toBeNull();
     expect(session.queryByTestId(/^earlier-/)).toBeNull();
   });
