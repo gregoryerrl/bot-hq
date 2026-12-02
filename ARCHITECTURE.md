@@ -2760,6 +2760,8 @@ The product takes its file lock before checking the legacy installer’s owner d
 
 `restart_status` reports milestones, the running and source revisions, the alarm and each wake receipt. Its `fast_forward` field distinguishes a confirmed target, a claimed move whose result remains unconfirmed, and a move never claimed. `main_now` gives the current observation when available. `restart_cancel` works before the stop barrier closes. The caller and optional `also_wake` sessions receive a system notice. A recipient can give its halt tools `restart_id` to associate that particular halt with completion. Another halt remains the user’s to release. An optional independent watch reads Pushover credentials from the local file configured in `restart_alarm_env`. Its recovery command uses the kept executable and checks the live databases before launch.
 
+The app keeps the five newest settled restart records. It also keeps records needed for recovery or delivery, live helpers, retained checkout or cache evidence, and unrecognized contents. `restart_status` shows a retained checkout and the Cargo cache path and return state. Cleanup leaves Git registrations and compiler caches alone. A private retirement ticket lets the app finish an interrupted removal on a later pass.
+
 ## Native tasks — the project planner (slice 1)
 
 A planner per project, over Claude Code's own background sessions

@@ -106,6 +106,14 @@ impl Owner {
     pub fn release(self) -> Result<()> {
         Ok(unlock(&self.file)?)
     }
+    pub(super) fn named_record(&self) -> Result<String> {
+        let len = self.file.metadata()?.len();
+        ensure!(len <= 96, "invalid installation lock label");
+        let mut bytes = vec![0; len as usize];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
     pub(super) fn verify_record(&self, record: &Record) -> Result<()> {
         let actual = self.file.metadata()?;
         let probe = private_file(&self.root.join("owner.lock"), false)?;

@@ -18,6 +18,8 @@ pub mod procs;
 pub mod record;
 pub mod repository;
 #[cfg(unix)]
+pub(crate) mod retention;
+#[cfg(unix)]
 pub(crate) mod status;
 #[cfg(unix)]
 mod supervisor;

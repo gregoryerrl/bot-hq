@@ -74,9 +74,28 @@ impl SignalingBridge {
         let bridge = self.clone();
         rt.spawn(async move {
             let mut done = std::collections::HashSet::new();
+            let mut maintain_at = Instant::now();
             loop {
                 if let Err(e) = bridge.reconcile_restarts(&mut done).await {
                     tracing::warn!(error=%e,"restart reconciliation will retry");
+                }
+                if Instant::now() >= maintain_at {
+                    if let Some(data) = bridge.data_dir() {
+                        let local = data.join(".local");
+                        match tokio::task::spawn_blocking(move || {
+                            crate::restart::retention::sweep(&local)
+                        })
+                        .await
+                        {
+                            Ok(Ok(removed)) => {
+                                for id in removed {
+                                    done.remove(&id);
+                                }
+                            }
+                            result => tracing::warn!(?result, "restart retention will retry"),
+                        }
+                    }
+                    maintain_at = Instant::now() + Duration::from_secs(60);
                 }
                 sleep(Duration::from_secs(3)).await;
             }

@@ -482,9 +482,12 @@ where
         .is_err()
     {
         record.mark("build-tree-kept", "git did not remove the build checkout")?;
+    } else {
+        record.mark("checkout-removed", "")?;
     }
     ensure!(!*cancel.borrow(), "build cancelled");
     cache.return_ready()?;
+    record.mark("cache-returned", &cache.name)?;
     Ok(built)
 }
 

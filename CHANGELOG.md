@@ -15,7 +15,7 @@ and when the user last wrote in a classic session. Sources carry timestamps
 and failures have explicit reasons. The read omits private conversation and
 credential fields.
 
-**Controller restarts on macOS and Linux.** A controller can preview or schedule installation of a reviewed commit from the local release checkout with `app_control restart`. The app builds while sessions continue working. At a quiet boundary it transfers startup and rollback to a detached supervisor. `restart_status` reports the observed outcome and recipient receipts. `restart_cancel` requests cancellation until the final stop barrier closes. A named recipient can associate its halt with `restart_id` to resume on completion.
+**Controller restarts on macOS and Linux.** A controller can preview or schedule installation of a reviewed commit from the local release checkout with `app_control restart`. The app builds while sessions continue working. At a quiet boundary it transfers startup and rollback to a detached supervisor. `restart_status` reports the observed outcome and recipient receipts. `restart_cancel` requests cancellation until the final stop barrier closes. A named recipient can associate its halt with `restart_id` to resume on completion. The app retains the five newest settled restarts and preserves outstanding recovery, delivery and build artifacts.
 
 **Release builds.** Set `CARGO_TARGET_DIR` to an isolated directory to build with `scripts/build-release.sh` while the app is running. The executable reports its compiled commit, profile and database schema versions with `bot-hq build-info --json`. `bot-hq export-bindings [output-file]` can write the generated bindings to a temporary file for comparison.
 
