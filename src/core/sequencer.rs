@@ -926,7 +926,7 @@ pub struct SequencerDeps {
     ///
     /// A participant missing from this map still gets turns; its completions
     /// arrive with epoch 0 and are discarded by the guard once the ring has
-    /// stepped once, so the cycle stalls on it rather than mis-stepping. Empty
+    /// stepped once. Runtime-confirmed idle can release that holder. Empty
     /// is therefore the safe default, and it is what the unit tests use — they
     /// are their own sender and mint epochs directly.
     pub epochs: HashMap<i64, Arc<std::sync::atomic::AtomicU64>>,
@@ -1006,6 +1006,9 @@ pub struct SequencerDeps {
 /// capability to write to a process, not a message, and it carries no text.
 #[derive(Debug)]
 pub enum SequencerCommand {
+    /// Ordered behind the connector's ordinary completions through its pump.
+    RuntimeIdle { participant_id: i64, report: crate::agents::turn_status::RuntimeIdle },
+    CheckStalled { slug: String, epoch: u64 },
     /// Host lifecycle shutdown, acknowledged after the ring stops dealing.
     SessionEnded(tokio::sync::oneshot::Sender<()>),
     /// Process-origin control. Keep this envelope through deferred/paused/
@@ -1480,6 +1483,9 @@ struct RingState {
     /// before the step cannot be mistaken for one minted after it — including
     /// when the step lands on the same participant. See `TurnComplete`.
     epoch: u64,
+    /// (waiting epoch, discarded epoch). A later deal supersedes the suspicion.
+    discarded: Option<(u64, u64)>,
+    stalled: Option<u64>,
     /// Commands a drain took off `rx` without acting on them. Drained BEFORE
     /// `recv`, so arrival order is preserved end to end.
     deferred: VecDeque<SequencerCommand>,
@@ -1663,6 +1669,128 @@ impl RingState {
         self.holder.as_ref().is_some_and(|p| self.completed_turn != Some((p.id, self.epoch)))
     }
 
+    async fn observe_runtime_idle(
+        &mut self,
+        deps: &SequencerDeps,
+        id: i64,
+        report: crate::agents::turn_status::RuntimeIdle,
+        owner: Option<&Arc<crate::agents::incarnation::Incarnation>>,
+    ) -> bool {
+        report.confirm();
+        let epoch = report.epoch;
+        if !deps
+            .inputs
+            .get(&id)
+            .is_some_and(|input| input.confirmed_idle(epoch))
+        {
+            return false;
+        }
+        if let Some(owner) = owner {
+            owner.end_command_epoch(epoch);
+        }
+        let why = match self.discarded {
+            Some((waiting, carried)) if waiting == epoch => {
+                format!("receiving a completion for turn {carried}")
+            }
+            _ if self.stalled == Some(epoch) => {
+                "the stall watchdog found the turn still open".into()
+            }
+            // This report followed all results on the same provider stream.
+            // The holder check below also covers a missing result without
+            // waiting for the UI health to cross the stall threshold.
+            _ => "the runtime ended without a matching completion".into(),
+        };
+        self.recover_idle_holder(deps, id, epoch, why).await
+    }
+
+    async fn check_stalled(&mut self, deps: &SequencerDeps, slug: &str, epoch: u64) -> bool {
+        let Some(holder) = self
+            .holder
+            .as_ref()
+            .filter(|p| p.slug == slug && self.epoch == epoch)
+        else {
+            return false;
+        };
+        let id = holder.id;
+        self.stalled = Some(epoch);
+        if self
+            .recover_idle_holder(
+                deps,
+                id,
+                epoch,
+                "the stall watchdog found the turn still open".into(),
+            )
+            .await
+        {
+            return true;
+        }
+        if let Some(input) = deps.inputs.get(&id) {
+            input.request_idle(epoch);
+        }
+        false
+    }
+
+    async fn recover_idle_holder(
+        &mut self,
+        deps: &SequencerDeps,
+        id: i64,
+        epoch: u64,
+        why: String,
+    ) -> bool {
+        let Some(holder) = self.holder.as_ref().filter(|p| p.id == id) else {
+            return false;
+        };
+        if self.epoch != epoch
+            || !self.has_live_turn()
+            || !deps
+                .inputs
+                .get(&id)
+                .is_some_and(|input| input.confirmed_idle(epoch))
+        {
+            return false;
+        }
+
+        let slug = holder.slug.clone();
+        self.completed_turn = Some((id, epoch));
+        self.discarded = None;
+        self.stalled = None;
+        if let Some(activity) = &deps.activity {
+            activity.clear_busy_for_epoch(&slug, Some(epoch));
+        }
+        halt(deps, &mut self.holder, &mut self.epoch).await;
+        warn!(session = %deps.session_id, %slug, epoch, %why, "sequencer: released a confirmed idle holder");
+        let reason =
+            format!("{slug}'s runtime reported idle. The ring released turn {epoch} after {why}.");
+        let notice = crate::core::post_system_notice(
+            &deps.storage,
+            deps.bridge.as_deref(),
+            &deps.session_id,
+            MessageKind::SystemNotice,
+            &reason,
+            None,
+        )
+        .await;
+        if let Some(bridge) = &deps.bridge {
+            bridge.notify_ring_recovered(
+                &deps.session_id,
+                &slug,
+                notice.map(|m| m.message_id()),
+                reason,
+            );
+        }
+        // The staged response was waiting for exactly this boundary. A roster
+        // reservation or Pause retains it until its usual release.
+        if self.boundary.is_none()
+            && !self.paused
+            && self.pending_answer.is_none()
+            && self.pause_releases_pending == 0
+            && !deps.activity.as_ref().is_some_and(|a| a.is_paused())
+        {
+            deliver_staged_if_pending(deps, &mut self.staged_pending).await;
+        }
+        true
+    }
+
     /// Hold a release back for the halted holder's completion (round 10, B1).
     /// A second release in the window merges its mentions into the first — one
     /// restart drains every row.
@@ -1764,6 +1892,11 @@ impl RingState {
             // the only way to diagnose a ring that stopped is to infer it
             // from delivery rows after the fact.
             if !live {
+                if self.has_live_turn() && self.holder.as_ref().is_some_and(|h| h.id == participant_id) {
+                    self.discarded = Some((self.epoch, completed));
+                    if self.recover_idle_holder(deps, participant_id, self.epoch,
+                        format!("receiving a completion for turn {completed}")).await { return; }
+                }
                 // `carried_epoch = 0` is "no epoch at all" (the field's unset
                 // default), not merely a very stale one — a self-woken
                 // background continuation is the usual source. Named in the
@@ -2226,7 +2359,8 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     release_held(&mut state.held, &mut state.deferred);
                     continue;
                 }
-                SequencerCommand::TurnComplete { .. } | SequencerCommand::BootEnded => {
+                SequencerCommand::TurnComplete { .. } | SequencerCommand::RuntimeIdle { .. }
+                | SequencerCommand::CheckStalled { .. } | SequencerCommand::BootEnded => {
                     boundary_completion = true;
                 }
                 SequencerCommand::HaltDeclared { participant_id } => {
@@ -2270,23 +2404,18 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             SequencerCommand::StageDeliveryFinished(_) | SequencerCommand::SessionEnded(_) => unreachable!("handled before holds"),
             SequencerCommand::FromIncarnation { .. } => unreachable!("nested incarnation envelope"),
             SequencerCommand::RosterBoundary(_) => unreachable!("handled above the pause gate"),
-            SequencerCommand::TurnComplete {
-                participant_id,
-                epoch: completed,
-                ending,
-            } => {
-                state
-                    .on_turn_complete(&deps, &mut rx, participant_id, completed, ending)
-                    .await;
-                // A release held back for this participant's completion is dealt
-                // now that its process is idle (round 10, B1) — the same path a
-                // fresh `UserMessage` takes, so nothing about the restart differs.
-                if let Some(held) = state.take_stashed_release() {
-                    debug!(
-                        session = %deps.session_id,
-                        "sequencer: replaying the release held for the halted holder's completion"
-                    );
-                    replay_held_release(&deps, &mut rx, &mut state, held).await;
+            SequencerCommand::TurnComplete { participant_id, epoch, ending } => {
+                state.on_turn_complete(&deps, &mut rx, participant_id, epoch, ending).await;
+                replay_ready_release(&deps, &mut rx, &mut state).await;
+            }
+            SequencerCommand::RuntimeIdle { participant_id, report } => {
+                if state.observe_runtime_idle(&deps, participant_id, report, incarnation.as_ref()).await {
+                    replay_ready_release(&deps, &mut rx, &mut state).await;
+                }
+            }
+            SequencerCommand::CheckStalled { slug, epoch } => {
+                if state.check_stalled(&deps, &slug, epoch).await {
+                    replay_ready_release(&deps, &mut rx, &mut state).await;
                 }
             }
             SequencerCommand::UserMessage {
@@ -2814,6 +2943,17 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         }
     }
     debug!(session = %deps.session_id, "sequencer: control channel closed; exiting");
+}
+
+async fn replay_ready_release(
+    deps: &SequencerDeps,
+    rx: &mut mpsc::Receiver<SequencerCommand>,
+    state: &mut RingState,
+) {
+    if let Some(held) = state.take_stashed_release() {
+        debug!(session = %deps.session_id, "sequencer: replaying a release at the completed boundary");
+        replay_held_release(deps, rx, state, held).await;
+    }
 }
 
 /// Replay retained controls under the reservation, then lift it at one fence.
@@ -5079,7 +5219,7 @@ async fn deliver_backlog(
                 },
                 landed_ok = input.deliver_turn_page(
                     digest.as_ref().map(|d| d.text.as_str()), &receipts,
-                    deps.epochs.get(&to.id).map(|cell| (cell.as_ref(), epoch)),
+                    Some(crate::agents::spawn::PageEpoch { number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref) }),
                 ) => {
                     if !landed_ok {
                         stop = Some(Stop::Unreachable);
@@ -14038,6 +14178,248 @@ mod tests {
         }
         drop(events);
         pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_discarded_completion_releases_a_confirmed_idle_holder() {
+        let (mut deps, storage, seats, activity) =
+            ring_with_activity(&[("worker", "active")]).await;
+        let session = deps.session_id.clone();
+        let id = seats[0].id;
+        let (input, mut runtime) = crate::agents::codex::spawn::ScriptedTurn::new(&session);
+        deps.inputs.insert(id, input);
+        deps.epochs
+            .insert(id, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(bridge);
+        let (_tx, mut rx) = mpsc::channel(8);
+        let mut state = RingState {
+            epoch: 7,
+            ..Default::default()
+        };
+        post(&storage, "user", None, "task").await;
+        release_ring(&deps, &mut rx, &mut state, vec![], true, vec![]).await;
+        tokio::time::timeout(DEADLINE, runtime.start())
+            .await
+            .unwrap();
+
+        // A superseded result arriving during the new turn is harmless.
+        state.on_turn_complete(&deps, &mut rx, id, 7, DONE).await;
+        assert!(state.has_live_turn());
+        assert!(activity.any_busy());
+        assert!(notices(&storage).await.is_empty());
+
+        // The actual runtime has now ended its current turn. Independently
+        // inject the bad epoch at the pump-to-ring seam.
+        runtime.finish().await;
+        state.on_turn_complete(&deps, &mut rx, id, 7, DONE).await;
+        assert!(
+            !activity.any_busy(),
+            "the holder stayed busy after its runtime finished"
+        );
+        assert!(!state.has_live_turn());
+        assert!(
+            !storage
+                .participant_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .done_vote
+        );
+        assert!(notices(&storage)
+            .await
+            .iter()
+            .any(|row| row.contains("worker")));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_turn_with_no_completion_recovers_only_on_a_current_idle_read() {
+        use crate::agents::codex::spawn::ScriptedTurn;
+        use crate::agents::incarnation::Incarnation;
+        use crate::core::pump::{pump_agent, PumpConfig};
+        use crate::core::watchdog::{check_agent_stall, STALL_THRESHOLD};
+        use std::sync::atomic::AtomicU64;
+
+        let (mut deps, storage, seats, activity) =
+            ring_with_activity(&[("worker", "active")]).await;
+        let session = deps.session_id.clone();
+        let id = seats[0].id;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let mut events = bridge.subscribe();
+        let journal = bridge.control_event_journal_for_tests();
+        storage
+            .create_session("observer", "observer", None)
+            .await
+            .unwrap();
+        storage.ensure_session_roster("observer", 2).await.unwrap();
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'observer' AND slug = 'hands'")
+        .execute(storage.pool()).await.unwrap();
+        let observer = storage.controller_actor("observer", "hands").await.unwrap();
+        let watch = bridge
+            .control_watch_upsert(
+                &storage,
+                &observer,
+                "recovery",
+                Some(vec![session.to_string()]),
+                Some(vec!["ring_recovered".into()]),
+                false,
+            )
+            .await
+            .unwrap();
+        deps.bridge = Some(bridge.clone());
+        let (input, mut runtime) = ScriptedTurn::new(&session);
+        deps.inputs.insert(id, input);
+        let epoch = Arc::new(AtomicU64::new(0));
+        deps.epochs.insert(id, epoch.clone());
+        let (tx, rx) = mpsc::channel(32);
+        bridge
+            .register_session_sequencer(session.to_string(), tx.clone())
+            .await;
+        let owner = Incarnation::new();
+        let mut cfg = PumpConfig::new(
+            session.clone(),
+            "worker",
+            Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH)),
+            owner.clone(),
+        );
+        cfg.participant_id = Some(id);
+        cfg.turn_epoch = Some(epoch);
+        cfg.sequencer_tx = Some(tx.clone());
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        post(&storage, "user", None, "first task").await;
+        send(&tx, user_message()).await;
+        tokio::time::timeout(DEADLINE, runtime.heard_start())
+            .await
+            .unwrap();
+        let pump = tokio::spawn(pump_agent(
+            cfg,
+            runtime.take_events(),
+            storage.clone(),
+            Default::default(),
+        ));
+
+        runtime.say("first turn is working").await;
+        wait_for_text(&storage, &session, "first turn is working").await;
+
+        // No turn/completed notification. The watchdog still has its own
+        // evidence path. Repeated polls must leave a silent active turn alone.
+        for status in ["active", "systemError", "idle"] {
+            let read = runtime.answer_state_read(status);
+            tokio::pin!(read);
+            tokio::time::timeout(DEADLINE, async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tokio::select! {
+                        _ = &mut read => break,
+                        _ = poll.tick() => check_agent_stall(&bridge, &session, "worker", &activity,
+                            &owner, 0, STALL_THRESHOLD + Duration::from_secs(1)).await,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if status != "idle" {
+                assert!(activity.any_busy());
+            }
+        }
+        let recovered = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if matches!(ev, crate::signaling::SignalingEvent::RingRecovered { .. }) {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("an idle provider read through the real pump releases the stalled holder");
+        assert!(!activity.any_busy());
+        assert!(notices(&storage)
+            .await
+            .iter()
+            .any(|m| m.contains("stall watchdog")));
+        journal.record(&recovered).await;
+        assert!(crate::storage::WATCHABLE_KINDS.contains(&"ring_recovered"));
+        let rows = storage
+            .control_events_page(0, None, Some(&["ring_recovered".into()]), 100)
+            .await
+            .unwrap();
+        assert_eq!(rows.events.len(), 1);
+        assert_eq!(rows.events[0].agent.as_deref(), Some("worker"));
+        assert!(rows.events[0].ref_id.is_some());
+        assert_eq!(
+            storage
+                .control_watch_by_id(watch.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_since,
+            Some(rows.events[0].id)
+        );
+
+        assert!(
+            !storage
+                .participant_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .done_vote
+        );
+        post(&storage, "user", None, "next task").await;
+        send(&tx, user_message()).await;
+        tokio::time::timeout(DEADLINE, runtime.start())
+            .await
+            .expect("the next message starts a fresh turn");
+        send(&tx, SequencerCommand::MessageStaged).await;
+        ring_barrier(&tx).await;
+        runtime.end(1).await;
+        runtime.say("second turn is working").await;
+        wait_for_text(&storage, &session, "second turn is working").await;
+        assert!(
+            activity.any_busy(),
+            "a late provider result cannot finish the second turn"
+        );
+        runtime.end(2).await;
+        assert_eq!(
+            next_due(&mut events).await.as_deref(),
+            Some(session.as_ref())
+        );
+        assert_eq!(
+            notices(&storage)
+                .await
+                .iter()
+                .filter(|m| m.contains("runtime reported idle"))
+                .count(),
+            1,
+            "the next turn completed normally with its own epoch"
+        );
+        bridge.stop_session_ring(&session).await;
+        assert!(exited(task).await);
+        pump.abort();
+    }
+
+    async fn wait_for_text(storage: &Storage, session: &str, text: &str) {
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                if storage
+                    .messages_for_session(session, None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.content == text)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pump persisted the turn's text");
     }
 
     /// The epoch publish itself, which nothing pinned — the round-1 review of

@@ -455,6 +455,13 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- A session can accept messages and watch wakes again when its runtime confirms
+  the holder's turn has already ended. Recovery posts a system notice and a
+  `ring_recovered` event for controller watches. A silent participant keeps its
+  turn while its runtime is active or its state is unknown. A staged response
+  and a watch wake at the same boundary now share a delivery, and an empty
+  deal can no longer leave the next completion carrying its turn number.
+
 - **Settings → Notifications no longer reads a test as shown.** bot-hq can
   request a notification but cannot see whether it was displayed:
   macOS drops it while bot-hq's permission there is off, and the permission

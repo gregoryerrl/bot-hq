@@ -35,7 +35,7 @@ pub fn default_kind_matches(kind: &str, detail: Option<&str>) -> bool {
 pub const WATCHABLE_KINDS: &[&str] = &[
     "message", "decision_pending", "decision_resolved", "halt_declared", "halt_cleared", "session_closed", "health",
     "activity", "gate_urgent", "participant_changed", "doc_changed", "findings_changed", "phase_vote",
-    "journal_restart", "journal_gap", "watch_dropped", "native_turn_end",
+    "journal_restart", "journal_gap", "watch_dropped", "native_turn_end", "ring_recovered",
 ];
 
 /// The prefix of the pseudo-session a native project's events are journaled

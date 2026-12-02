@@ -285,6 +285,39 @@ pub(crate) fn empty_roster() -> LiveWatchdogRoster {
     Arc::new(std::sync::Mutex::new(WatchdogRoster { scope: crate::agents::incarnation::Incarnation::new(), agents: vec![], hands_slug: None, idle_watch: None, changing: false }))
 }
 
+pub(super) async fn check_agent_stall(
+    bridge: &Arc<SignalingBridge>,
+    session_id: &str,
+    slug: &str,
+    activity: &ActivityTracker,
+    scope: &Arc<crate::agents::incarnation::Incarnation>,
+    tools_in_flight: u32,
+    silent: Duration,
+) {
+    let current = bridge.current_agent_health(session_id, slug);
+    let decision = stall_decision(
+        activity.is_busy_slug(slug),
+        tools_in_flight,
+        silent,
+        current.as_deref(),
+        STALL_THRESHOLD,
+    );
+    if let Some(next) = decision {
+        bridge.notify_agent_health(session_id.to_string(), slug, next);
+    }
+    if decision.or(current.as_deref()) == Some("stalled") {
+        if let Some(epoch) = activity.busy_epoch(slug) {
+            if let Some(tx) = bridge.session_ring(session_id).await {
+                // Best effort on this tick. A full queue is retried on
+                // the next stalled tick. Silence itself proves nothing.
+                let _ = tx.try_send(crate::core::sequencer::SequencerCommand::CheckStalled {
+                    slug: slug.to_string(), epoch,
+                }.from_incarnation(scope));
+            }
+        }
+    }
+}
+
 /// Per-session watchdog loop. Holds `Weak<AgentLiveness>` per agent so it
 /// self-terminates when its live roster registry is dropped — no leaked
 /// task. Emits health only on change via the bridge registry, and runs the
@@ -334,17 +367,8 @@ pub async fn run_stall_watchdog(
             let Some(liveness) = weak.upgrade() else {
                 continue; // this agent's pump has exited
             };
-            let current = bridge.current_agent_health(&session_id, slug);
-            let decision = stall_decision(
-                activity.is_busy_slug(slug),
-                liveness.tools_in_flight(),
-                liveness.idle_for(),
-                current.as_deref(),
-                STALL_THRESHOLD,
-            );
-            if let Some(next) = decision {
-                bridge.notify_agent_health(session_id.clone(), slug, next);
-            }
+            check_agent_stall(&bridge, &session_id, slug, &activity, &scope,
+                liveness.tools_in_flight(), liveness.idle_for()).await;
             // Feedback #44/#45: a turn this long reads, from the tray, like a
             // stopped session. Say so ONCE per turn — as a row, which lands in
             // the chat now and interrupts nothing.

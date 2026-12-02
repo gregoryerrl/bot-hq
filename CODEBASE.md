@@ -93,6 +93,7 @@ request body for non-Anthropic gateways when a model has a `base_url`.
 | `src/agents/helper_reads.rs` | bounded host read/list/search tools; pinned directory descriptors reject traversal and symlink substitution; files are streamed line by line (8 MiB read per call, 24 KiB reply), so text past any prefix is reachable by `start_line` and search; `snapshot(path, most)` is the whole of one regular file from one pinned read, as its bytes are (`None` only when no such file is there; a file over `most` is refused, never read in part), for a caller that shows a file and later compares against it (the native library); currently Unix-only. `look` is `snapshot` with what it found told apart (`Looked`: missing, not opened, not regular, over the bound, whole), for a caller that answers differently for each (a run's report, through the native library) | M |
 | `src/agents/codex/helpers.rs` | the Codex startup checks the session meeting's researcher runs: a private text-only model catalog, inherited MCP servers disabled for the thread, strict feature and MCP inventory checks | S |
 | `src/agents/events.rs` | stdout/stderr pumps; `translate` stream-json → `AgentEvent`; context-window arithmetic (`parse_context_usage`) | L |
+| `src/agents/turn_status.rs` | Confirms provider idle for the last admitted ring page. A Claude replay UUID or the Codex turn id ties the report to input. The ring observes it after preceding completions. | S |
 | `src/agents/effort.rs` | process-scoped startup observation and live effort controls; Claude response correlation, pin diagnostics and separate mutation capability; Codex next-turn pair; confirmed picks for supervisor retries | M |
 | `src/agents/protocol.rs` | stream-json wire types both directions | M |
 | `src/agents/input.rs` | `pump_inputs` stdin writer (messages + control/interrupt) | S |
@@ -195,7 +196,8 @@ round cap from policy, spin fills the halt slot, gate latch seeding, Stage
 boundary, busy-mark ⇔ input lock (`sequencer.rs`); TurnComplete carries the bound
 epoch, boot readiness, provider-limit row+halt (`pump.rs`); pure decision tables +
 source-grep pins (`state.rs`); derive priority (`activity.rs`). Not pinned: a
-closed-stdin deal, an empty-page deal, pump+ring end to end.
+a complete spawned-session slot pairing. The regression tests also exercise an empty deal through
+the pump and a stalled real Codex driver against a scripted server, through the watchdog and ring.
 
 **Where to add X.** New yield reason → decide in `run_sequencer`/`advance_turn` →
 `halt()` → visible `system_notice` row → `bridge.mark_awaiting_user(sid,"system",…)`

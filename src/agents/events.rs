@@ -10,10 +10,10 @@ use tracing::{debug, warn};
 /// Pump stdout-like stream until EOF; send translated events to `tx`.
 /// Generic over the reader type so this is testable with `tokio::io::duplex`.
 pub async fn pump_events<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<AgentEvent>) {
-    pump_events_with_controls(reader, tx, None).await;
+    pump_events_with_controls(reader, tx, None, None).await;
 }
 
-pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<AgentEvent>, replies: Option<super::effort::ClaudeReplies>) {
+pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<AgentEvent>, replies: Option<super::effort::ClaudeReplies>, turns: Option<std::sync::Arc<std::sync::Mutex<super::turn_status::RuntimeTurns>>>) {
     struct Close(Option<super::effort::ClaudeReplies>);
     impl Drop for Close { fn drop(&mut self) { if let Some(replies) = &self.0 { replies.close(); } } }
     let _close = Close(replies.clone());
@@ -30,9 +30,16 @@ pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, t
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(replies) = &replies {
+                if replies.is_some() || turns.is_some() {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                        replies.observe(&value);
+                        if let Some(replies) = &replies { replies.observe(&value); }
+                        let idle = turns.as_ref().and_then(|turns| {
+                            turns.lock().unwrap_or_else(|p| p.into_inner()).claude_event(&value)
+                        });
+                        if let Some(report) = idle {
+                            if tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() { return; }
+                        }
+                        if value["type"] == "user" && value["isReplay"] == true { continue; }
                     }
                 }
                 match serde_json::from_str::<StreamEvent>(trimmed) {

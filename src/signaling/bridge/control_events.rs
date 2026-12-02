@@ -166,6 +166,11 @@ impl ControlEventJournal {
     pub async fn record(&self, event: &SignalingEvent) {
         let Some(storage) = self.storage().await else { return };
         let row = match event {
+            SignalingEvent::RingRecovered { session_id, slug, notice_id, reason } => NewControlEvent {
+                session_id: session_id.clone(), kind: "ring_recovered".into(),
+                agent: Some(slug.clone()), ref_id: notice_id.map(|id| id.to_string()),
+                detail: Some(cut(reason)), ..Default::default()
+            },
             SignalingEvent::MessagePersisted { session_id, message_id } => {
                 if !self.controller_present(&storage).await {
                     return;

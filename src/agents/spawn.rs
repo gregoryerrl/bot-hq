@@ -128,6 +128,7 @@ impl AgentHealth {
 /// High-level events a session-orchestrator consumes from an agent.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    RuntimeIdle(super::turn_status::RuntimeIdle),
     /// Retry startup observation. The pump publishes it before acknowledging;
     /// no model work resumes against an old effort record.
     EffortObserved {
@@ -628,6 +629,14 @@ pub struct ParticipantInput {
     /// and the turn sequencer each hold one) is a refcount bump.
     session_id: Arc<str>,
     tx: mpsc::Sender<OutgoingUserMessage>,
+    latest: Arc<std::sync::Mutex<Option<super::turn_status::TurnPage>>>,
+}
+
+/// The ring always knows the deal number, even when a missing pump cell is
+/// the reason the completion came back unbound.
+pub(crate) struct PageEpoch<'a> {
+    pub number: u64,
+    pub cell: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl ParticipantInput {
@@ -638,6 +647,7 @@ impl ParticipantInput {
         Self {
             session_id: session_id.into(),
             tx,
+            latest: Default::default(),
         }
     }
 
@@ -719,10 +729,7 @@ impl ParticipantInput {
             );
             return false;
         }
-        self.tx
-            .send(OutgoingUserMessage::text(msg.wire()))
-            .await
-            .is_ok()
+        self.send_page(msg.wire(), None).await
     }
 
     /// Write a whole BATCH of persisted rows to this participant's stdin as ONE
@@ -782,7 +789,7 @@ impl ParticipantInput {
         &self,
         preface: Option<&str>,
         msgs: &[PersistedMessage],
-        epoch: Option<(&std::sync::atomic::AtomicU64, u64)>,
+        epoch: Option<PageEpoch<'_>>,
     ) -> bool {
         // Checked BEFORE anything is sent, across the whole batch, so a bad row
         // in the middle cannot leave a prefix on the wire.
@@ -806,13 +813,48 @@ impl ParticipantInput {
             Some(p) if !p.is_empty() => format!("{p}{}{page}", crate::storage::WIRE_JOIN),
             _ => page,
         };
-        let Ok(permit) = self.tx.reserve().await else { return false };
+        self.send_page(text, epoch).await
+    }
+
+    pub(crate) fn request_idle(&self, epoch: u64) {
+        if let Some(page) = self
+            .latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            page.request_idle(epoch);
+        }
+    }
+
+    pub(crate) fn confirmed_idle(&self, epoch: u64) -> bool {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|page| page.confirmed_idle(epoch))
+    }
+
+    async fn send_page(
+        &self,
+        text: String,
+        epoch: Option<PageEpoch<'_>>,
+    ) -> bool {
+        let Ok(permit) = self.tx.reserve().await else {
+            return false;
+        };
+        let mut msg = OutgoingUserMessage::text(text);
+        let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
         // Cancellation while waiting for capacity leaves the previous deal in
         // force. Once reserved, publishing and sending have no suspension point.
-        if let Some((cell, epoch)) = epoch {
-            cell.store(epoch, std::sync::atomic::Ordering::Release);
+        if let Some(epoch) = epoch {
+            msg.page = Some(super::turn_status::TurnPage::new(epoch.number));
+            if let Some(cell) = epoch.cell {
+                cell.store(epoch.number, std::sync::atomic::Ordering::Release);
+            }
         }
-        permit.send(OutgoingUserMessage::text(text));
+        *latest = msg.page.clone();
+        permit.send(msg);
         true
     }
 
@@ -1110,13 +1152,15 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
 
     let replies = super::effort::ClaudeReplies::new();
     let effort_control = super::effort::EffortControl::claude(replies.clone(), control_tx.clone(), cfg.config.base_url.is_some());
-    tokio::spawn(events::pump_events_with_controls(stdout, event_tx.clone(), Some(replies)));
+    let turns = Arc::new(std::sync::Mutex::new(super::turn_status::RuntimeTurns::default()));
+    tokio::spawn(events::pump_events_with_controls(stdout, event_tx.clone(), Some(replies), Some(turns.clone())));
     tokio::spawn(events::pump_stderr(stderr, cfg.agent_name.clone()));
-    tokio::spawn(input::pump_inputs(
+    tokio::spawn(input::pump_inputs_observed(
         stdin,
         input_rx,
         control_rx,
         cfg.agent_name.clone(),
+        Some(turns.clone()),
     ));
 
     let event_tx_for_lifecycle = event_tx.clone();
@@ -1151,6 +1195,9 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
         if let Some(pid) = child_pid {
             CHILD_PIDS.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
         }
+        // The stdout and stdin tasks can outlive child.wait(). Invalidate
+        // their idle evidence before the supervisor can install a retry.
+        turns.lock().unwrap_or_else(|p| p.into_inner()).retire();
         let _ = stopped_tx.send(Some(result));
         let _ = event_tx_for_lifecycle.send(AgentEvent::Exited(message)).await;
     });
@@ -1863,6 +1910,8 @@ fn build_command(cfg: &SpawnConfig) -> Command {
     cmd.arg("-p")
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
+        .arg("--replay-user-messages")
+        .env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")
         // `--verbose` is REQUIRED when combining `-p` + stream-json IO.
         // See docs/stream-json-events.md.
         .arg("--verbose")
@@ -2314,6 +2363,25 @@ mod tests {
         let input = ParticipantInput::new("s-a", tx);
         assert!(input.deliver_batch(&[]).await);
         assert!(rx.try_recv().is_err(), "an empty batch is not an empty line");
+    }
+
+    #[tokio::test]
+    async fn a_buffered_page_invalidates_the_previous_turns_idle_receipt() {
+        use crate::agents::turn_status::RuntimeTurns;
+        use std::sync::atomic::AtomicU64;
+        let (tx, mut rx) = mpsc::channel(2);
+        let input = ParticipantInput::new("test", tx);
+        let epoch = AtomicU64::new(0);
+        assert!(input.send_page("one".into(), Some(PageEpoch { number: 1, cell: None })).await);
+        let mut runtime = RuntimeTurns::default();
+        runtime.input(rx.recv().await.unwrap().page, true);
+        runtime.idle().unwrap().confirm();
+        assert!(input.confirmed_idle(1));
+        assert!(input.send_page("two".into(), Some(PageEpoch { number: 2, cell: Some(&epoch) })).await);
+        // Still waiting in the *outer* input queue; the child still reports
+        // the previous turn idle. Neither epoch can retire this delivery.
+        assert!(!input.confirmed_idle(2));
+        assert!(!input.confirmed_idle(1));
     }
 
     fn cfg() -> SpawnConfig {

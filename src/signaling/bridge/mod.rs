@@ -186,6 +186,7 @@ impl std::fmt::Debug for McpTokenProof {
 
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
+    RingRecovered { session_id: String, slug: String, notice_id: Option<i64>, reason: String },
     /// A native task's session ended a turn that the planner tells of
     /// (`native::area::TurnEndSeen`): journaled for controllers as
     /// `native_turn_end` under the session id `native:<project>`, and of no
@@ -2505,6 +2506,21 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::MessagePersisted {
             session_id,
             message_id,
+        });
+    }
+
+    pub(crate) fn notify_ring_recovered(
+        &self,
+        session_id: &str,
+        slug: &str,
+        notice_id: Option<i64>,
+        reason: String,
+    ) {
+        let _ = self.event_tx.send(SignalingEvent::RingRecovered {
+            session_id: session_id.into(),
+            slug: slug.into(),
+            notice_id,
+            reason,
         });
     }
 

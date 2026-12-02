@@ -371,6 +371,10 @@ impl ActivityTracker {
 
     /// Participant-keyed busy read. An unknown slug reads idle, which is the
     /// honest answer for a participant that has never taken a turn.
+    pub(crate) fn busy_epoch(&self, slug: &str) -> Option<u64> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).busy_epochs.get(slug).copied()
+    }
+
     pub fn is_busy_slug(&self, slug: &str) -> bool {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy_of(slug)

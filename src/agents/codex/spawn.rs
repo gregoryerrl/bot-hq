@@ -690,6 +690,10 @@ impl Driver {
         // nothing is queued: the sequencer committed those rows when the
         // handle took them, so a page is never dropped (EYES e264a387) and
         // the ring dealt ONE turn (plan-eyes P2).
+        let mut turns = crate::agents::turn_status::RuntimeTurns::default();
+        let (probe, mut probes) = mpsc::channel(1);
+        let mut reads = tokio::task::JoinSet::new();
+        let mut started = false;
         let mut active_turn: Option<String> = None;
         let mut queued: Vec<String> = Vec::new();
         let mut inputs_open = true;
@@ -722,14 +726,52 @@ impl Driver {
                     ))).await;
                     break;
                 }
+                Some(id) = probes.recv() => {
+                    if turns.accepts(id) && reads.is_empty() && queued.is_empty() && deadline.is_none()
+                        && running.is_empty() && (active_turn.is_none() || started) {
+                        // The read runs beside the driver: an unresponsive
+                        // status request cannot hold an interrupt or a send.
+                        let client = self.client.clone();
+                        let thread = self.thread_id.clone();
+                        let revision = turns.revision();
+                        reads.spawn(async move {
+                            let reply = client.request("thread/read", json!({
+                                "threadId": thread, "includeTurns": false,
+                            })).await;
+                            let idle = reply.is_ok_and(|v| v["thread"]["id"] == thread
+                                && v["thread"]["status"]["type"] == "idle");
+                            (id, revision, idle)
+                        });
+                    }
+                }
+                Some(read) = reads.join_next(), if !reads.is_empty() => {
+                    if let Ok((id, revision, true)) = read {
+                        if turns.accepts(id) && turns.revision() == revision && incoming.is_empty()
+                            && queued.is_empty() && running.is_empty() && deadline.is_none() {
+                            // Retire the provider id here. A delayed terminal
+                            // for it cannot be relabelled by a subsequent deal.
+                            active_turn = None;
+                            started = false;
+                            if let Some(report) = turns.idle() {
+                                if event_tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() { return; }
+                            }
+                        }
+                    }
+                }
                 msg = input_rx.recv(), if inputs_open => {
                     let Some(msg) = msg else { inputs_open = false; continue };
+                    if let Some(page) = &msg.page { page.set_probe(&probe); }
+                    turns.input(msg.page, false);
                     let text = msg.message.content;
                     match &active_turn {
                         None => {
                             queued.push(text);
                             match self.start_queued(&mut queued).await {
-                                Ok(turn_id) => active_turn = Some(turn_id),
+                                Ok(turn_id) => {
+                                    turns.accepted();
+                                    started = false;
+                                    active_turn = Some(turn_id);
+                                }
                                 Err(e) => {
                                     // The pages stay queued; the ring hears a failed
                                     // turn and deals again once the cause is fixed.
@@ -743,7 +785,7 @@ impl Driver {
                             }
                         }
                         Some(turn_id) => match self.steer(turn_id, &text).await {
-                            Ok(()) => {}
+                            Ok(()) => turns.accepted(),
                             // The server REFUSED the steer (the turn was ending):
                             // the page is this participant's to read next.
                             Err(RequestFailure::Rpc { error, .. }) => {
@@ -818,6 +860,22 @@ impl Driver {
                     let Some(inc) = inc else { break };
                     if inc == Incoming::Closed {
                         break;
+                    }
+                    if let Incoming::Notification(n) = &inc {
+                        if n.params["threadId"] == self.thread_id {
+                            if n.method == "turn/started" {
+                                turns.active();
+                                started = active_turn.is_some() && n.params["turn"]["id"].as_str() == active_turn.as_deref();
+                                if !started { turns.input(None, false); }
+                            } else if n.method == "thread/status/changed" && n.params["status"]["type"] != "idle" {
+                                turns.active();
+                            }
+                        }
+                        if n.method == "turn/completed" && (n.params["threadId"] != self.thread_id
+                            || active_turn.is_none() || n.params["turn"]["id"].as_str() != active_turn.as_deref()) {
+                            warn!(agent = %self.agent_name, "ignoring completion outside the active Codex turn");
+                            continue;
+                        }
                     }
                     // A gate hook that failed to RUN (not one that blocked) leaves
                     // the participant unguarded: Codex lets the call through. The
@@ -901,6 +959,8 @@ impl Driver {
                             if !queued.is_empty() {
                                 match self.start_queued(&mut queued).await {
                                     Ok(turn_id) => {
+                                        turns.accepted();
+                                        started = false;
                                         active_turn = Some(turn_id);
                                         // Not reported: the dealt turn goes on.
                                         continue;
@@ -911,8 +971,12 @@ impl Driver {
                                 }
                             }
                         }
-                        if event_tx.send(ev).await.is_err() {
-                            return;
+                        let ended = matches!(ev, AgentEvent::TurnComplete { .. }) && queued.is_empty();
+                        if event_tx.send(ev).await.is_err() { return; }
+                        if ended {
+                            if let Some(report) = turns.idle() {
+                                if event_tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() { return; }
+                            }
                         }
                     }
                 }
@@ -1152,6 +1216,9 @@ fn gate_hook_failed(inc: &Incoming) -> bool {
         && n.params["run"]["eventName"].as_str() == Some("preToolUse")
         && n.params["run"]["status"].as_str() == Some("failed")
 }
+
+#[cfg(test)]
+pub(crate) use tests::ScriptedTurn;
 
 #[cfg(test)]
 mod tests {
@@ -1394,6 +1461,10 @@ mod tests {
     }
 
     fn harness() -> Harness {
+        harness_with_timeout(std::time::Duration::from_millis(400))
+    }
+
+    fn harness_with_timeout(timeout: std::time::Duration) -> Harness {
         use tokio::io::AsyncBufReadExt as _;
         #[allow(unused_imports)]
         use tokio::io::AsyncWriteExt as _;
@@ -1401,7 +1472,7 @@ mod tests {
         let (c_read, c_write) = tokio::io::split(client_side);
         let (s_read, s_write) = tokio::io::split(server_side);
         let (mut client, incoming) = CodexClient::start(c_read, c_write);
-        client.timeout = std::time::Duration::from_millis(400);
+        client.timeout = timeout;
         let (event_tx, events) = mpsc::channel(64);
         let (input, input_rx) = mpsc::channel(8);
         let (control, control_rx) = mpsc::channel(8);
@@ -1424,6 +1495,61 @@ mod tests {
         };
         tokio::spawn(driver.run(incoming, event_tx, input_rx, control_rx));
         Harness { fake: Fake { lines: tokio::io::BufReader::new(s_read).lines(), writer: s_write }, events, input, control, effort }
+    }
+
+    /// A real connector behind a ring test's input. The test decides when the
+    /// scripted server ends its turn and whether the ring sees that completion.
+    pub(crate) struct ScriptedTurn {
+        h: Harness,
+        number: u32,
+    }
+
+    impl ScriptedTurn {
+        pub(crate) fn new(session: &str) -> (crate::agents::ParticipantInput, Self) {
+            let h = harness_with_timeout(std::time::Duration::from_secs(8));
+            (crate::agents::ParticipantInput::new(session, h.input.clone()), Self { h, number: 0 })
+        }
+
+        pub(crate) async fn start(&mut self) {
+            self.number += 1;
+            self.h.fake.hooks_armed().await;
+            let request = self.h.fake.read().await;
+            assert_eq!(request["method"], "turn/start");
+            self.h.fake.answer(&request, json!({"turn": {"id": self.number.to_string(), "status": "inProgress"}})).await;
+        }
+
+        pub(crate) async fn heard_start(&mut self) {
+            self.start().await;
+            self.h.fake.write(json!({"method":"turn/started","params":{"threadId":"thr","turn":{"id":self.number.to_string()}}})).await;
+            self.h.fake.write(json!({"method":"item/completed","params":{"item":{"type":"agentMessage","text":"started"}}})).await;
+            assert!(matches!(next_event(&mut self.h).await, AgentEvent::Text(text) if text == "started"));
+        }
+
+        pub(crate) fn take_events(&mut self) -> mpsc::Receiver<AgentEvent> {
+            std::mem::replace(&mut self.h.events, mpsc::channel(1).1)
+        }
+
+        pub(crate) async fn answer_state_read(&mut self, status: &str) {
+            let request = self.h.fake.read().await;
+            assert_eq!(request["method"], "thread/read");
+            assert_eq!(request["params"], json!({"threadId":"thr","includeTurns":false}));
+            self.h.fake.answer(&request, json!({"thread":{"id":"thr","status":{"type":status}}})).await;
+        }
+
+        pub(crate) async fn say(&mut self, text: &str) {
+            self.h.fake.write(json!({"method":"item/completed","params":{"item":{"type":"agentMessage","text":text}}})).await;
+        }
+
+        pub(crate) async fn end(&mut self, number: u32) {
+            self.h.fake.turn_completed(&number.to_string()).await;
+        }
+
+        pub(crate) async fn finish(&mut self) {
+            self.end(self.number).await;
+            assert!(matches!(next_event(&mut self.h).await, AgentEvent::TurnComplete { .. }));
+            let AgentEvent::RuntimeIdle(report) = next_event(&mut self.h).await else { panic!("expected provider idle") };
+            report.confirm();
+        }
     }
 
     thread_local! {

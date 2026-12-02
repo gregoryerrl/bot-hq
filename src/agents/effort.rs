@@ -629,6 +629,7 @@ mod tests {
             reader,
             events,
             Some(replies),
+            None,
         ));
         stdout
             .write_all(

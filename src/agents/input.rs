@@ -23,10 +23,20 @@ use tracing::warn;
 /// failure mode (one participant goes deaf while its peer keeps receiving).
 /// The old code `break`d with no log, so it was invisible. Now it's loud.
 pub async fn pump_inputs<W: AsyncWrite + Unpin>(
+    stdin: W,
+    rx: mpsc::Receiver<OutgoingUserMessage>,
+    control_rx: mpsc::Receiver<ControlRequest>,
+    agent: String,
+) {
+    pump_inputs_observed(stdin, rx, control_rx, agent, None).await;
+}
+
+pub(crate) async fn pump_inputs_observed<W: AsyncWrite + Unpin>(
     mut stdin: W,
     mut rx: mpsc::Receiver<OutgoingUserMessage>,
     mut control_rx: mpsc::Receiver<ControlRequest>,
     agent: String,
+    turns: Option<std::sync::Arc<std::sync::Mutex<super::turn_status::RuntimeTurns>>>,
 ) {
     let mut control_open = true;
     loop {
@@ -34,7 +44,12 @@ pub async fn pump_inputs<W: AsyncWrite + Unpin>(
             msg = rx.recv() => match msg {
                 // The user channel closing is the agent-teardown signal.
                 None => break,
-                Some(m) => serde_json::to_string(&m),
+                Some(m) => {
+                    if let Some(turns) = &turns {
+                        turns.lock().unwrap_or_else(|p| p.into_inner()).input(m.page.clone(), false);
+                    }
+                    serde_json::to_string(&m)
+                }
             },
             ctl = control_rx.recv(), if control_open => match ctl {
                 None => {

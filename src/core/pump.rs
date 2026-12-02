@@ -1327,6 +1327,38 @@ pub async fn pump_agent(
         let Some(event) = event_rx.recv().await else { break };
         let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
 
+        if let AgentEvent::RuntimeIdle(report) = event {
+            // The process itself reached a boundary, even when its result
+            // never reached this pump or carried an older epoch. Text and tool
+            // rows are already durable. Retire only the old turn's scratch;
+            // no pass, done vote, review settlement or successful result is
+            // inferred from idle. A newer bound turn keeps all its state.
+            if last_completed_epoch.is_none_or(|last| last < report.epoch)
+                && turn_epoch.is_none_or(|bound| bound <= report.epoch) {
+                last_completed_epoch = Some(report.epoch);
+                turn_epoch = None;
+                turn_started_at = None;
+                turn_opened_at = std::time::Instant::now();
+                buffer.clear();
+                peer_ack_pending = false;
+                peer_ack_final_pending = false;
+                pass_pending = false;
+                stray_stop_asked = false;
+                turn_had_notice = false;
+                limit_line = None;
+                limit_from_notice = false;
+                halt_tool = None;
+                if let Some(liveness) = &cfg.liveness { liveness.reset_tools(); }
+                if atomic_tool_id.take().is_some() {
+                    if let Some(flag) = &cfg.in_atomic_tool { flag.store(false, Ordering::Release); }
+                }
+            }
+            if let (Some(tx), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
+                let command = crate::core::sequencer::SequencerCommand::RuntimeIdle { participant_id, report };
+                if tx.send(command.from_incarnation(&cfg.incarnation)).await.is_err() { return; }
+            }
+            continue;
+        }
         if let AgentEvent::EffortObserved { current, acknowledged } = event {
             let result = match cfg.participant_id {
                 Some(id) => storage.set_observed_spawn_knobs(id, current.as_ref()).await
@@ -1619,7 +1651,8 @@ pub async fn pump_agent(
 
         match event {
             // Handled before the turn logic, which they must never reach.
-            AgentEvent::EffortObserved { .. }
+            AgentEvent::RuntimeIdle(_)
+            | AgentEvent::EffortObserved { .. }
             | AgentEvent::BackgroundTasks { .. }
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Compacted { .. }

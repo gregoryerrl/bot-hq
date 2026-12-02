@@ -252,6 +252,8 @@ pub struct OutgoingUserMessage {
     #[serde(rename = "type")]
     pub typ: &'static str,
     pub message: OutgoingMessage,
+    #[serde(rename = "uuid", skip_serializing_if = "Option::is_none")]
+    pub(crate) page: Option<super::turn_status::TurnPage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -264,6 +266,7 @@ impl OutgoingUserMessage {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             typ: "user",
+            page: None,
             message: OutgoingMessage {
                 role: "user",
                 content: content.into(),

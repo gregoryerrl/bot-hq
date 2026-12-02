@@ -395,6 +395,21 @@ just completed with means every later completion carries a retired number, is
 discarded, and the ring stops on a participant it is waiting on. There is no hold queue and no forward that can be lost:
 policies gate delivery, never persistence.
 
+When a holder returns an older epoch, or the stall watchdog finds its turn
+still open, the ring checks an independent report for the last page it actually
+sent. Codex associates that page with its accepted turn id. A stalled turn
+can also be checked by a metadata-only `thread/read` after its `turn/started`.
+Claude Code echoes the page's UUID and emits `session_state_changed: idle`.
+The pump orders those reports behind normal results. Subsequent input, active
+work and runtime replacement invalidate earlier evidence. Only confirmed idle
+can release the holder. The system notice and the watchable `ring_recovered`
+event name the participant and reason. A recovery earns no vote.
+
+At a staged boundary the ring reserves delivery until the stage worker's
+outcome reaches its command queue. A watch wake during that handoff is withheld
+under the watch's existing claim and receipt rules. Its notice can travel on
+the user's deal.
+
 An interrupted completion carries the host's interrupt epoch even when the
 model produced no earlier event. Both connectors preserve their explicit abort
 reason; a completion cannot claim a newer deal just because it arrived after
