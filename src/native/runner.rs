@@ -1336,13 +1336,15 @@ impl Runner {
     /// (`f560e60a`): each run under it holds its place in the project, and
     /// is taken to be in the checkout ([`Self::others_in`]); nothing is
     /// launched or woken under it, for what it would make could not be seen
-    /// there.
+    /// there. And what the others show is read again once it is given up on
+    /// ([`Lists::of_fresh`]): nothing is woken, or let into the project's
+    /// room, on what they showed before.
     async fn listed_for(&self, project: &str, also: &[Option<&str>]) -> Result<Lists> {
         let folders: Vec<Option<String>> = sqlx::query_scalar("SELECT DISTINCT r.account_dir FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.account_dir")
             .bind(project)
             .fetch_all(self.db.pool())
             .await?;
-        Ok(Lists::of(self.claude.as_ref(), folders.into_iter().chain(also.iter().map(|folder| folder.map(str::to_owned)))).await)
+        Ok(Lists::of_fresh(self.claude.as_ref(), folders.into_iter().chain(also.iter().map(|folder| folder.map(str::to_owned)))).await)
     }
 
     async fn task(&self, task_id: i64) -> Result<Task> {
@@ -5414,9 +5416,15 @@ mod tests {
         /// config folder `folder`, its session ([`ELSEWHERE`]) listed there at work, in a
         /// place the run did not record.
         async fn run_under(&self, project: &str, number: i64, folder: &str) -> i64 {
-            let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, 'tasks/x.md', 'Task', 'running', 'now', 'now')")
+            self.run_in(project, number, folder, ELSEWHERE).await
+        }
+
+        /// [`Self::run_under`], with the session `session`.
+        async fn run_in(&self, project: &str, number: i64, folder: &str, session: &str) -> i64 {
+            let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, ?, 'Task', 'running', 'now', 'now')")
                 .bind(project)
                 .bind(number)
+                .bind(format!("tasks/{number:03}-x.md"))
                 .execute(self.db.pool())
                 .await
                 .unwrap()
@@ -5425,14 +5433,24 @@ mod tests {
             sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at, recovered_to, account_dir) VALUES (?, ?, ?, ?, 'then', 'then', ?)")
                 .bind(task)
                 .bind(&name)
-                .bind(ELSEWHERE)
-                .bind(short(ELSEWHERE))
+                .bind(session)
+                .bind(short(session))
                 .bind(folder)
                 .execute(self.db.pool())
                 .await
                 .unwrap();
-            self.fake.show_in(Some(folder), ELSEWHERE, Some(&name), Shown::Working, &self.path("other"));
+            self.fake.show_in(Some(folder), session, Some(&name), Shown::Working, &self.path("other"));
             task
+        }
+
+        /// Wait until `claude` was asked for the list of `folder` (`None`: the default folder).
+        async fn asked_for_the_list_of(&self, folder: Option<&str>) {
+            let call = under("agents".to_string(), folder);
+            let limit = Instant::now() + Duration::from_secs(20);
+            while !self.fake.calls().contains(&call) {
+                assert!(Instant::now() < limit, "never asked: {call}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
 
         /// Whether `claude` was asked anything under `folder`.
@@ -5973,6 +5991,60 @@ mod tests {
         w.fake.default_unreadable.store(false, Ordering::SeqCst);
         let started = runner.start_selected(second, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
         assert_eq!(word(&started), (State::Succeeded, "started"), "{started:?}");
+    }
+
+    /// A session its list showed with no process while another folder of its project was held
+    /// up to `claude`'s time limit is not woken on that showing: it may have been set going in
+    /// the meantime, and a wake would start a copy of it (EYES `6d6aa4f4`). Once the folder that
+    /// did not answer is given up on, the folders that answered are read again, and the session
+    /// is seen at work: its message waits for the turn's end.
+    #[tokio::test]
+    async fn a_session_is_not_woken_on_what_its_list_showed_before_another_folder_was_given_up_on() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let folder = w.path("second").display().to_string();
+        w.run_under("pilot", 2, &folder).await;
+        w.fake.stalls_in.lock().unwrap().push((folder.clone(), Duration::from_secs(1)));
+        w.fake.timed_out_in.lock().unwrap().push(folder.clone());
+        w.fake.calls.lock().unwrap().clear();
+        let (runner, task) = (w.runner.clone(), w.task);
+        let sending = tokio::spawn(async move { runner.follow_up(task, "Also update the README.", Actor::User).await.unwrap() });
+        // The session's own folder has answered "no process", and the other folder's list is held.
+        w.asked_for_the_list_of(Some(&folder)).await;
+        assert!(w.fake.calls().contains(&"agents".to_string()), "{:?}", w.fake.calls());
+        // Meanwhile the session is set going by somebody else.
+        w.show(SESSIONS[0], Shown::Working);
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0], "a session set going meanwhile was woken: a copy of it");
+    }
+
+    /// The same for the room a wake is held to: a session of the project under a third folder,
+    /// with no process as its list first showed it, is set going while the folder that does not
+    /// answer is held; read again, it takes the last place, and nothing is woken.
+    #[tokio::test]
+    async fn the_room_a_wake_is_held_to_is_read_again_once_a_folder_that_did_not_answer_was_given_up_on() {
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        sqlx::query("UPDATE projects_native SET max_running = 2").execute(w.db.pool()).await.unwrap();
+        let (held, third) = (w.path("second").display().to_string(), w.path("third").display().to_string());
+        w.run_under("pilot", 2, &held).await;
+        w.run_in("pilot", 3, &third, SESSIONS[1]).await;
+        w.fake.show_in(Some(&third), SESSIONS[1], None, Shown::NoProcess, &w.path("other"));
+        w.fake.stalls_in.lock().unwrap().push((held.clone(), Duration::from_secs(1)));
+        w.fake.timed_out_in.lock().unwrap().push(held.clone());
+        w.fake.calls.lock().unwrap().clear();
+        let (runner, task) = (w.runner.clone(), w.task);
+        let sending = tokio::spawn(async move { runner.follow_up(task, "Also update the README.", Actor::User).await.unwrap() });
+        w.asked_for_the_list_of(Some(&held)).await;
+        w.asked_for_the_list_of(Some(&third)).await;
+        w.fake.show_in(Some(&third), SESSIONS[1], None, Shown::Working, &w.path("other"));
+        let (_, report) = sending.await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "at_capacity"), "{report:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        // The held folder is asked once a look, and the folders that answered twice.
+        assert_eq!(w.asked_under(&held).len(), 1, "{:?}", w.fake.calls());
+        assert_eq!(w.asked_under(&third).len(), 2, "{:?}", w.fake.calls());
     }
 
     #[tokio::test]

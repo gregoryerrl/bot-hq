@@ -151,6 +151,34 @@ impl Lists {
         Self { lists: futures::future::join_all(reads).await }
     }
 
+    /// The lists of `folders` as [`Self::of`] reads them, where what each
+    /// list that was read shows is what its folder held once every folder
+    /// that did not answer had been given up on. A folder that does not
+    /// answer holds the reading up to `claude`'s time limit, and what the
+    /// others showed at its beginning may be that old by its end: a session
+    /// may have been set going meanwhile, and a wake on the old showing would
+    /// start a copy of it (EYES `6d6aa4f4`). So the folders that answered are
+    /// read again, until a reading has every folder it asked answer; a folder
+    /// that did not answer stays unread.
+    pub(crate) async fn of_fresh(cli: &dyn crate::native::claude_cli::ClaudeCli, folders: impl IntoIterator<Item = Option<String>>) -> Self {
+        let mut lists = Self::of(cli, folders).await;
+        let mut given_up = !lists.complete();
+        while given_up {
+            let answered: Vec<Option<String>> = lists.lists.iter().filter(|(_, list)| list.is_some()).map(|(folder, _)| folder.clone()).collect();
+            if answered.is_empty() {
+                break;
+            }
+            let again = Self::of(cli, answered).await;
+            given_up = !again.complete();
+            for (folder, list) in again.lists {
+                if let Some((_, kept)) = lists.lists.iter_mut().find(|(there, _)| *there == folder) {
+                    *kept = list;
+                }
+            }
+        }
+        lists
+    }
+
     /// What the watcher looks at: the default folder's list, each folder a run
     /// that has not ended uses, and each folder whose last run ended after
     /// `include_ended_since` (a worker can still come late there; what is seen

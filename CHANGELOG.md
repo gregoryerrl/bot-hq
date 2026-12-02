@@ -483,10 +483,12 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   be read holds its place: it is counted as running and as in the shared
   checkout, and only its own operations answer that its session is not
   known. The project's other tasks are stopped, paused, resumed, woken and
-  removed as before, and the watcher goes on seeing them. A start under a
-  folder whose list cannot be read is refused before anything is launched (a
-  waiting start waits), where it could be launched before and then said to
-  be not known.
+  removed as before, and the watcher goes on seeing them. Once a folder that
+  does not answer is given up on, the folders that did answer are read
+  again, so a session set going meanwhile is not woken a second time. A
+  start under a folder whose list cannot be read is refused before anything
+  is launched (a waiting start waits), where it could be launched before and
+  then said to be not known.
 
 - A session can accept messages and watch wakes again when its runtime confirms
   the holder's turn has already ended. Recovery posts a system notice and a

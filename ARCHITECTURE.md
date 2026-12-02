@@ -3238,7 +3238,11 @@ folder; its runs are in the Context Library's notes, not here.
   project's room and is taken to be in the checkout, and every operation on
   such a run answers that its session is not known; a start under such a
   folder is refused before anything is reserved (a waiting start waits),
-  for the session it would make could not be seen there. Session identities
+  for the session it would make could not be seen there. A folder that does
+  not answer can hold such a look up to the command's time limit (20
+  seconds), so the folders that did answer are read again once it is given
+  up on, and nothing is woken, or let into the room, on what they showed
+  before (`Lists::of_fresh`). Session identities
   and copies are checked only in the run's own list. The watcher reads the
   default list, each folder in use and, during the late-worker observation
   window, accounts whose last run recently ended, all at once at each look:
