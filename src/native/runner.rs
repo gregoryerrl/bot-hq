@@ -168,6 +168,7 @@ use crate::native::followups::{Again, Claimed, FollowUps, Route};
 use crate::native::hook::{block_reason, Sender};
 use crate::native::launch;
 use crate::native::registry::{self, IdentityDoubt, Registry, Sight, Unclear};
+use crate::native::report as run_report;
 use crate::native::rest::{self, Standing, Word};
 
 /// Who asked for an operation.
@@ -935,6 +936,9 @@ pub struct Runner {
     pauses: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// See [`Self::set_detach`].
     detach: std::sync::OnceLock<std::sync::Weak<dyn Detach>>,
+    /// The copies bot-hq keeps of the runs' reports, and the one way a
+    /// report is read to be shown ([`run_report::Store`]).
+    reports: Arc<run_report::Store>,
     /// For the tests: when set, a delivery at rest says so on the first once
     /// its try is written down, and waits at the second before it asks its
     /// last question and stops anything.
@@ -949,6 +953,7 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, checkouts: Checkouts, follow_ups: FollowUps, places: Places) -> Self {
+        let reports = Arc::new(run_report::Store::new(checkout::checkouts_under(&places.native_dir), places.runs_dir()));
         Self {
             db,
             claude,
@@ -961,6 +966,7 @@ impl Runner {
             pauses: Default::default(),
             setups: Default::default(),
             detach: Default::default(),
+            reports,
             #[cfg(test)]
             after_the_journal: Default::default(),
             #[cfg(test)]
@@ -988,6 +994,88 @@ impl Runner {
     /// it, a stop and a removal take no view to be there.
     pub fn set_detach(&self, views: std::sync::Weak<dyn Detach>) {
         let _ = self.detach.set(views);
+    }
+
+    /// The copies bot-hq keeps of the runs' reports: what a report is read
+    /// through to be shown ([`run_report::Store::read`]).
+    pub fn reports(&self) -> &Arc<run_report::Store> {
+        &self.reports
+    }
+
+    /// Keep the report of `run` as it stands in the run's worktree now
+    /// ([`run_report::Store::keep`]). Asked at a turn's end of the run, when
+    /// its task is marked done or dropped, before its session is removed,
+    /// and of every run once the app has come up.
+    ///
+    /// The place looked at is the one the run's worktree has under its
+    /// project's checkout, whatever is on record of that worktree: what a
+    /// removal takes away does not depend on what was written down. Never an
+    /// error: what could not be done is the answer, and whoever asked
+    /// decides what follows from it.
+    pub async fn keep_report(&self, run: i64) -> run_report::Keep {
+        use run_report::Keep;
+        let not_read = |failed: sqlx::Error| Keep::Failed(format!("what is on record of run {run} could not be read ({failed})"));
+        let row = sqlx::query("SELECT r.name_tag, p.checkout_path FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project WHERE r.id = ?")
+            .bind(run)
+            .fetch_optional(self.db.pool())
+            .await;
+        let (name, checkout) = match row {
+            Err(failed) => return not_read(failed),
+            Ok(None) => return Keep::Failed(format!("there is no run {run}")),
+            Ok(Some(row)) => match (row.try_get::<String, _>("name_tag"), row.try_get::<Option<String>, _>("checkout_path")) {
+                (Err(failed), _) | (_, Err(failed)) => return not_read(failed),
+                (Ok(_), Ok(None)) => return Keep::Failed("the task's project has no native checkout on record, so there is no place to look at for this run's report".into()),
+                (Ok(name), Ok(Some(checkout))) => (name, PathBuf::from(checkout)),
+            },
+        };
+        let store = self.reports.clone();
+        match tokio::task::spawn_blocking(move || store.keep(run, &checkout, &name)).await {
+            Ok(keep) => keep,
+            Err(broke) => Keep::Failed(format!("the keeping broke off ({broke})")),
+        }
+    }
+
+    /// Keep the report of every run of the task, the ones that are over too:
+    /// a worktree stands until its session is removed, whatever became of
+    /// the run. Asked when a task is marked done or dropped. Each run with
+    /// what its keeping came to; none when the task's runs could not be read
+    /// (that is in the log).
+    pub async fn keep_reports_of(&self, task_id: i64) -> Vec<(i64, run_report::Keep)> {
+        let runs: Vec<i64> = match sqlx::query_scalar("SELECT id FROM runs WHERE task_id = ? ORDER BY id").bind(task_id).fetch_all(self.db.pool()).await {
+            Ok(runs) => runs,
+            Err(failed) => {
+                tracing::warn!(target: "native", task = task_id, error = %failed, "the task's runs could not be read to keep their reports");
+                return Vec::new();
+            }
+        };
+        let mut kept = Vec::with_capacity(runs.len());
+        for run in runs {
+            kept.push((run, self.keep_report(run).await));
+        }
+        kept
+    }
+
+    /// What a removal's answer says of the run's report, which its worktree
+    /// takes with it: what the keeping just before came to, and the copy of
+    /// an earlier reading where this one left none. It opens with a space,
+    /// as a sentence that follows another.
+    async fn kept_note(&self, run: i64, keep: &run_report::Keep) -> String {
+        use run_report::{Keep, FILE};
+        let not_kept = match keep {
+            Keep::Kept(text) => return format!(" bot-hq holds a copy of its {FILE} ({} bytes, read just now): task_report reads it once the worktree is gone.", text.bytes),
+            Keep::NoReport => format!("bot-hq found no {FILE} in the root of its worktree to keep."),
+            Keep::NotRead(report) => format!("bot-hq did not keep its {FILE}: {}.", report.why().unwrap_or_else(|| "it was not read".into())),
+            Keep::Failed(why) => format!("bot-hq could not keep its {FILE}: {why}."),
+        };
+        let store = self.reports.clone();
+        let earlier = tokio::task::spawn_blocking(move || match store.read(run, None) {
+            run_report::Report::Read(text) => text.source.kept_at().map(str::to_string),
+            _ => None,
+        });
+        match earlier.await.ok().flatten() {
+            Some(at) => format!(" {not_kept} The copy it kept at {at} stays, and task_report reads it once the worktree is gone."),
+            None => format!(" {not_kept}"),
+        }
     }
 
     /// The run's session was set going just now, or may have been. Written
@@ -3719,6 +3807,16 @@ impl Runner {
     /// session is read again once the view has ended, and only that reading
     /// decides what is done. (A session whose short id is not the run's own
     /// beyond doubt is refused before, and its view is left as it is.)
+    ///
+    /// The worktree goes with the session, and the report in it was never
+    /// committed. So the last thing before Claude Code is asked is to keep
+    /// the run's report ([`Self::keep_report`]): a keeping that failed
+    /// refuses the removal (`report_not_kept`), with nothing removed, and
+    /// the removal can be asked again. What is no report (none there, too
+    /// large, no text) holds nothing back. Every answer says what became of
+    /// the report; where Claude Code refused, after its own words, on a line
+    /// of its own. A session that is already gone has its report kept all
+    /// the same, as far as its worktree is still there.
     pub async fn remove(&self, task_id: i64, by: Actor, discard: Option<&str>) -> Result<Report> {
         self.remove_of(task_id, None, by, discard).await
     }
@@ -3765,30 +3863,49 @@ impl Runner {
         // written off as gone.
         let listed = self.listed().await;
         if registry::sight(listed.as_ref(), &session) == Sight::Gone {
+            // Its worktree may stand all the same, and nothing here takes it away: what is in it
+            // is kept, and a keeping that fails holds nothing back.
+            let keep = self.keep_report(run.id).await;
+            if let run_report::Keep::Failed(why) = &keep {
+                tracing::warn!(target: "native", run = run.id, why = %why, "the report of a run whose session is gone could not be kept");
+            }
+            let kept = self.kept_note(run.id, &keep).await;
             self.end_run(run.id).await?;
-            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", format!("Claude Code no longer lists the session.{note}")).await;
+            return self.finish(op, Some(run.id), State::Succeeded, "already_gone", format!("Claude Code no longer lists the session.{kept}{note}")).await;
         }
         let short = match own_short(listed.as_ref(), &run) {
             Ok(short) => short,
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {}.{note}", again(&listed))).await,
         };
+        // The worktree goes with the session, and the report in it was never committed: it is
+        // kept first, as the last thing before Claude Code is asked. A keeping that failed is no
+        // "there is no report", and nothing is removed on it.
+        let keep = self.keep_report(run.id).await;
+        if let run_report::Keep::Failed(why) = &keep {
+            let text = format!(
+                "the run's {} could not be kept, and its worktree would go with the session: {why}. Nothing was removed. A removal can be asked for again once that is put right.{note}",
+                run_report::FILE
+            );
+            return self.finish(op, Some(run.id), State::Failed, "report_not_kept", text).await;
+        }
+        let kept = self.kept_note(run.id, &keep).await;
         self.follow_ups.rests().moved(run.id);
         let reply = self.claude.remove(&short, discard).await;
         match read_removal(&reply, &short) {
             Told::Done => {
                 self.end_run(run.id).await?;
-                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed.{note}")).await
+                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("session {short} was removed.{kept}{note}")).await
             }
-            // Claude Code's own refusal, passed on word for word.
-            Told::Refused => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", format!("{}{note}", said(&reply))).await,
-            Told::NotRun => self.finish(op, Some(run.id), State::Failed, "not_run", format!("the removal could not be run: {}.{note}", said(&reply))).await,
+            // Claude Code's own refusal, passed on word for word; what became of the report after it, on a line of its own.
+            Told::Refused => self.finish(op, Some(run.id), State::Failed, "refused_by_claude", format!("{}\n{}{note}", said(&reply), kept.trim_start())).await,
+            Told::NotRun => self.finish(op, Some(run.id), State::Failed, "not_run", format!("the removal could not be run: {}.{kept}{note}", said(&reply))).await,
             Told::Unknown => {
                 let how = match reply.ran {
                     Ran::TimedOut => "it did not answer in time".to_string(),
                     Ran::Finished { code: None } => "its end was not seen".to_string(),
                     _ => format!("it ended with an error that is no refusal known here ({})", said(&reply).lines().next().unwrap_or("it said nothing")),
                 };
-                let text = format!("whether session {short} was removed is not known: {how}. The removal may still happen. Nothing is sent to the session until this is settled, or until you give it up.{note}");
+                let text = format!("whether session {short} was removed is not known: {how}. The removal may still happen. Nothing is sent to the session until this is settled, or until you give it up.{kept}{note}");
                 self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await
             }
         }
@@ -4899,6 +5016,11 @@ mod tests {
                 let how = self.removes.lock().unwrap().pop_front().unwrap_or(Remove::Removes);
                 match how {
                     Remove::Removes => {
+                        // As `claude rm` does: a session's worktree goes with it, and what was never committed in it.
+                        let at = self.rows.lock().unwrap().iter().find(|row| row["id"] == short_id).and_then(|row| row["cwd"].as_str().map(PathBuf::from));
+                        if let Some(worktree) = at.filter(|at| at.parent().and_then(Path::file_name).is_some_and(|folder| folder == "worktrees")) {
+                            let _ = std::fs::remove_dir_all(worktree);
+                        }
                         self.rows.lock().unwrap().retain(|row| row["id"] != short_id);
                         ok(format!("removed {short_id}\n"))
                     }
@@ -8292,6 +8414,130 @@ mod tests {
         assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "already_gone"));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
         assert!(w.one::<Option<String>>("SELECT ended_at FROM runs").await.is_some());
+    }
+
+    /// The first run's own worktree, made where it would be in the checkout, with `report` as its
+    /// `REPORT.md`, and the run's session listed there with no process. What is on record of the
+    /// run, for a reading, comes back with it.
+    async fn with_a_report(w: &World, report: &[u8]) -> (PathBuf, run_report::Of) {
+        let name: String = w.one("SELECT name_tag FROM runs ORDER BY id LIMIT 1").await;
+        let own = own_worktree(&w.checkout(), &name);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join(run_report::FILE), report).unwrap();
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &own);
+        (own.clone(), run_report::Of { checkout: w.checkout(), name, own_worktree: Some(own.display().to_string()) })
+    }
+
+    /// The first run's report as it is shown now.
+    fn shown(w: &World, of: &run_report::Of) -> run_report::Text {
+        match w.runner.reports().read(1, Some(of)) {
+            run_report::Report::Read(text) => text,
+            other => panic!("no report is shown: {other:?}"),
+        }
+    }
+
+    /// Where the copy of the first run's report is kept.
+    fn copy_of_the_report(w: &World) -> PathBuf {
+        w.path("data/native/runs/1").join(run_report::KEPT_FILE)
+    }
+
+    #[tokio::test]
+    async fn a_removal_keeps_the_runs_report_before_claude_code_takes_its_worktree() {
+        const REPORT: &str = "# Found\n\nAll of it.\n";
+        let said = format!("bot-hq holds a copy of its {} ({} bytes, read just now)", run_report::FILE, REPORT.len());
+        // Claude Code refuses first, as it does for a worktree with work that was not committed (a
+        // report never is): the report is kept by then, and the answer says so beside Claude Code's
+        // own words, so that whoever gives the word to discard knows what that loses.
+        let w = started().await;
+        let (own, of) = with_a_report(&w, REPORT.as_bytes()).await;
+        let refusal = "kept 2db186c2 — its worktree is still at “/x/a-task”\n  The worktree has uncommitted changes. Deleting it would lose them.\n  commit or stash them and run 'claude rm 2db186c2' again, or discard the worktree: claude rm 2db186c2 --discard-unpushed abc1234@a-task\n";
+        w.fake.removes.lock().unwrap().push_back(Remove::Refuses(refusal));
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "refused_by_claude"), "{report:?}");
+        assert!(report.text.contains(refusal.trim()) && report.text.contains(&said), "{}", report.text);
+        assert!(copy_of_the_report(&w).is_file(), "no copy was written before Claude Code was asked to remove the worktree");
+        // While the worktree stands, its own file is what is shown.
+        assert_eq!(shown(&w, &of).source, run_report::Source::Worktree);
+
+        // The removal that goes through takes the worktree with it. The copy is what is read from then on.
+        let report = w.runner.remove(w.task, Actor::User, Some("abc1234@a-task")).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "removed"), "{report:?}");
+        assert!(report.text.contains(&said), "{}", report.text);
+        assert!(!own.exists(), "the stand-in left the worktree where it was");
+        let kept = shown(&w, &of);
+        assert_eq!((kept.text.as_str(), kept.source.word()), (REPORT, "kept"));
+
+        // A session Claude Code no longer lists: its worktree may stand all the same, and what is
+        // in it is kept before the run is written off.
+        let w = started().await;
+        let (own, _) = with_a_report(&w, REPORT.as_bytes()).await;
+        w.fake.show(SESSIONS[0], None, Shown::Absent, &own);
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "already_gone"), "{report:?}");
+        assert!(report.text.contains(&said), "{}", report.text);
+        assert!(copy_of_the_report(&w).is_file());
+    }
+
+    #[tokio::test]
+    async fn a_removal_whose_report_cannot_be_kept_removes_nothing() {
+        let w = started().await;
+        let (own, of) = with_a_report(&w, b"# Found\n").await;
+        // Something stands where the copy belongs, and does not give way.
+        std::fs::create_dir_all(copy_of_the_report(&w).join("in the way")).unwrap();
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "report_not_kept"), "{report:?}");
+        assert!(report.text.contains("Nothing was removed"), "{}", report.text);
+        assert_eq!(w.fake.commands(), [] as [String; 0], "Claude Code was asked to remove a worktree whose report bot-hq holds no copy of");
+        assert_eq!(w.one::<Option<String>>("SELECT ended_at FROM runs").await, None);
+        assert!(own.join(run_report::FILE).is_file());
+        assert_eq!(w.ops().await.last().unwrap(), "remove user failed report_not_kept");
+
+        // Asked again once that is put right, the removal goes through, and the report is kept.
+        std::fs::remove_dir_all(copy_of_the_report(&w)).unwrap();
+        assert_eq!(word(&w.runner.remove(w.task, Actor::User, None).await.unwrap()), (State::Succeeded, "removed"));
+        assert_eq!((shown(&w, &of).text.as_str(), shown(&w, &of).source.word()), ("# Found\n", "kept"));
+    }
+
+    #[tokio::test]
+    async fn what_is_no_report_holds_no_removal_back_and_the_answer_says_what_became_of_it() {
+        // Nothing stands at the report's place.
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "removed"), "{report:?}");
+        assert!(report.text.contains("bot-hq found no REPORT.md in the root of its worktree to keep."), "{}", report.text);
+        assert!(!copy_of_the_report(&w).exists());
+
+        // A file larger than a report is read: it is not kept, the answer says why, and the removal
+        // goes on. The copy of an earlier reading stays, and the answer names it.
+        let w = started().await;
+        let (own, of) = with_a_report(&w, b"# Early\n").await;
+        let early = match w.runner.keep_report(1).await {
+            run_report::Keep::Kept(text) => text,
+            other => panic!("the report was not kept: {other:?}"),
+        };
+        std::fs::write(own.join(run_report::FILE), vec![b'a'; run_report::MOST_BYTES + 1]).unwrap();
+        let report = w.runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "removed"), "{report:?}");
+        assert!(report.text.contains("bot-hq did not keep its REPORT.md: the report is larger than is read"), "{}", report.text);
+        assert!(report.text.contains(&format!("The copy it kept at {} stays", early.source.kept_at().unwrap())), "{}", report.text);
+        assert_eq!(shown(&w, &of), early);
+    }
+
+    #[tokio::test]
+    async fn a_keep_that_finds_no_run_or_no_checkout_on_record_says_so_and_breaks_nothing() {
+        let w = started().await;
+        let keep = w.runner.keep_report(99).await;
+        assert!(matches!(&keep, run_report::Keep::Failed(why) if why.contains("no run 99")), "{keep:?}");
+        sqlx::query("DELETE FROM projects_native").execute(w.db.pool()).await.unwrap();
+        let keep = w.runner.keep_report(1).await;
+        assert!(matches!(&keep, run_report::Keep::Failed(why) if why.contains("no native checkout on record")), "{keep:?}");
+        // Every run of a task is kept in one asking: here the one it has.
+        let w = started().await;
+        with_a_report(&w, b"# Found\n").await;
+        let kept = w.runner.keep_reports_of(w.task).await;
+        assert!(matches!(kept.as_slice(), [(1, run_report::Keep::Kept(_))]), "{kept:?}");
+        assert!(copy_of_the_report(&w).is_file());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

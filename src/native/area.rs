@@ -227,9 +227,6 @@ pub struct Native {
     watcher: Arc<Watcher>,
     /// Who is told of a counted turn end ([`Config::turn_ends`]).
     turn_ends: Option<TurnEnds>,
-    /// The one folder that holds every project's native checkout: where a
-    /// run's report is reached from ([`Self::report`]).
-    checkouts_dir: PathBuf,
     /// `None` when the start stopped before the watcher was set to look.
     watching: Option<Watching>,
     /// `None` when the start stopped before the server listened.
@@ -273,9 +270,8 @@ impl Native {
         let tasks = Arc::new(Tasks::new(db.clone(), config.files));
         let waiting_tick = config.watch_pace.look;
         let (last_push, library_pace) = (config.last_push, config.library_pace);
-        let checkouts_dir = crate::native::checkout::checkouts_under(&dir);
         let turn_ends = config.turn_ends;
-        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, turn_ends, checkouts_dir, watching: None,
+        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, turn_ends, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -458,10 +454,13 @@ impl Native {
         Ok(Some((TaskPage { detail, file, file_problem }, text)))
     }
 
-    /// The report of one run of a task: `REPORT.md` in the root of that
-    /// run's own worktree, as [`report::read`] reads it. `None`: the task has
-    /// no such run. The run is named, and never taken to be "the one the
-    /// task has now": an older run's report is read by naming that run.
+    /// The report of one run of a task, as [`report::Store::read`] reads
+    /// it: `REPORT.md` in the root of that run's own worktree while anything
+    /// is at its place, and the copy bot-hq keeps with the run once the
+    /// worktree, or the file in it, is gone. What was read says which
+    /// ([`report::Text::source`]). `None`: the task has no such run. The run
+    /// is named, and never taken to be "the one the task has now": an older
+    /// run's report is read by naming that run.
     ///
     /// Whether the task may be shown to an agent is not asked here: whoever
     /// reads for one asks that first.
@@ -479,11 +478,10 @@ impl Native {
         let Some((name, own_worktree, checkout)) = row else {
             return Ok(None);
         };
-        let Some(checkout) = checkout else {
-            return Ok(Some(RunReport::Unavailable("the task's project has no native checkout on record".into())));
-        };
-        let (checkouts, of) = (self.checkouts_dir.clone(), report::Of { checkout: PathBuf::from(checkout), name, own_worktree });
-        Ok(Some(tokio::task::spawn_blocking(move || report::read(&checkouts, &of)).await.context("the read of the report did not finish")?))
+        // A project with no checkout on record has no worktree to name: a copy kept before is read all the same.
+        let of = checkout.map(|checkout| report::Of { checkout: PathBuf::from(checkout), name, own_worktree });
+        let store = Arc::clone(self.runner.reports());
+        Ok(Some(tokio::task::spawn_blocking(move || store.read(run, of.as_ref())).await.context("the read of the report did not finish")?))
     }
 
     /// The project a task is of. `None`: there is no such task. Nothing of
@@ -677,6 +675,12 @@ impl Native {
     /// A task that this change drops has its session told to stop
     /// ([`Runner::stop_dropped`]): what became of that is said beside the
     /// mark, and a stop that failed takes nothing back of it.
+    ///
+    /// A task that this change marks done or dropped is finished with, and
+    /// its worktrees are what somebody tidies up next: the report of each
+    /// of its runs is kept as it stands now ([`Runner::keep_reports_of`]).
+    /// A keeping that fails takes nothing back of the mark; it is in the
+    /// log, and a removal through bot-hq asks again and waits for it.
     pub async fn mark(&self, task: i64, status: &str, by: Actor) -> anyhow::Result<Marked> {
         crate::native::asked::still().await?;
         let mut marked = self.tasks.set_status(task, status, by).await;
@@ -688,9 +692,16 @@ impl Native {
                     Err(failed) => Some(format!("its session could not be told to stop: {failed:#}")),
                 };
             }
-            // A task that is finished with holds no place while its session is idle or asleep
-            // (`Runner::others_in`): a start that waits for room is looked at now, not at its pace.
             if changed && matches!(done.status.as_str(), "done" | "dropped") {
+                for (run, kept) in self.runner.keep_reports_of(task).await {
+                    match kept {
+                        report::Keep::Kept(_) | report::Keep::NoReport => {}
+                        report::Keep::NotRead(not_one) => tracing::info!(target: "native", task, run, state = not_one.state(), "a run's report was not kept when its task was marked: it is not read as one"),
+                        report::Keep::Failed(why) => tracing::warn!(target: "native", task, run, why = %why, "a run's report could not be kept when its task was marked"),
+                    }
+                }
+                // A task that is finished with holds no place while its session is idle or asleep
+                // (`Runner::others_in`): a start that waits for room is looked at now, not at its pace.
                 self.nudge_task(task).await;
             }
         }
@@ -2353,6 +2364,48 @@ mod tests {
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(pid > 1);
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    /// A run's report is a file in its worktree that was never committed:
+    /// it goes when the worktree goes. Marking the task done or dropped
+    /// keeps a copy of it with the run; and a report is read through the
+    /// copies' store: the worktree's own file while it stands, the copy once
+    /// it is gone, and the answer says which.
+    #[tokio::test]
+    async fn a_task_marked_done_or_dropped_has_its_report_kept_and_read_from_the_copy_once_the_worktree_is_gone() {
+        for status in ["done", "dropped"] {
+            let w = World::new();
+            let (area, task) = w.with_a_task().await;
+            area.mark(task, "agreed", Actor::User).await.unwrap();
+            assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+            // With the watcher stopped, what is kept here is kept by the mark.
+            area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+            let (run, name): (i64, String) = sqlx::query_as("SELECT id, name_tag FROM runs").fetch_one(area.db.pool()).await.unwrap();
+            // The run's own worktree, as Claude Code makes it and as the list showed its session there.
+            let own = native_dir(&w.local()).join("checkouts/pilot/.claude/worktrees").join(&name);
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join(report::FILE), "# Found\n").unwrap();
+            sqlx::query("UPDATE runs SET own_worktree = ?").bind(own.to_string_lossy().as_ref()).execute(area.db.pool()).await.unwrap();
+            let copy = native_dir(&w.local()).join("runs").join(run.to_string()).join(report::KEPT_FILE);
+            let shown = || async {
+                match area.report(task, run).await.unwrap() {
+                    Some(RunReport::Read(text)) => (text.text, text.source.word()),
+                    other => panic!("no report was read: {other:?}"),
+                }
+            };
+            assert_eq!(shown().await, ("# Found\n".to_string(), "worktree"));
+            assert!(!copy.exists(), "the fixture: nothing has kept the report yet");
+
+            area.mark(task, status, Actor::User).await.unwrap();
+            assert!(copy.is_file(), "marking the task {status} kept no copy of its run's report");
+            assert_eq!(shown().await, ("# Found\n".to_string(), "worktree"), "the worktree's own file is shown while it stands");
+            // The worktree goes, by whoever's hand: the copy is what there is, and is said to be that.
+            std::fs::remove_dir_all(&own).unwrap();
+            assert_eq!(shown().await, ("# Found\n".to_string(), "kept"));
+            // A run the task does not have is none of its reports, kept or not.
+            assert!(area.report(task + 1, run).await.unwrap().is_none());
+            let _ = area.end(soon()).await;
+        }
     }
 
     /// Archiving is organization only. A done task whose session goes on,

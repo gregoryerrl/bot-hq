@@ -71,6 +71,17 @@
 //!   copy, or the session of a start its user gave up. It goes into
 //!   `copies`, once, and is said. It is never taken as the run's, nothing
 //!   is sent to it, and it is not stopped: the list is everyone's.
+//! - **A run's report is kept when a turn of it has ended, and once for
+//!   every run when the watching begins.** A look that finds a turn of a
+//!   run ended (judged from its record, whether the hook had reported it or
+//!   it is counted here, or a turn that an API error ended) hands the run
+//!   on, and its report is kept beside the looking, like everything else a
+//!   look finds to do ([`Runner::keep_report`]; `report.rs` says what a
+//!   copy is). When the watching begins, the report of every run there is,
+//!   ended ones too, is kept once (`keep_all`): the newest first,
+//!   [`Pace::keep_batch`] at a go, beside the looks, and no further once a
+//!   stop is asked for. What a keeping came to is logged; it changes
+//!   nothing a look writes down.
 //! - **The looking stops when it is told to, and says when it has.**
 //!   [`Watching::stop`] is `Ok` only when no look and nothing a look set to
 //!   work is left; until then the area's database has to stay open.
@@ -164,6 +175,10 @@ pub struct Pace {
     /// ([`crate::native::followups::FollowUps::hold_turn_end`]); the watcher
     /// says the run's count when a hold has run out.
     pub turn_ends_held: Duration,
+    /// How many runs' reports are kept in one go once the watching has begun
+    /// ([`Watcher::keep_all`]), and how long it rests between two such goes.
+    pub keep_batch: usize,
+    pub keep_pause: Duration,
 }
 
 impl Default for Pace {
@@ -176,6 +191,8 @@ impl Default for Pace {
             look: Duration::from_secs(3),
             quiet: Duration::from_secs(15),
             turn_ends_held: crate::native::followups::TURN_ENDS_HELD,
+            keep_batch: 16,
+            keep_pause: Duration::from_millis(50),
         }
     }
 }
@@ -253,11 +270,14 @@ impl Watching {
 #[derive(Debug, Default)]
 pub struct ToDo {
     asks: Vec<Ask>,
+    /// The runs a turn of which the look found ended: the report of each is
+    /// kept as it stands now ([`Watcher::keep`]).
+    keeps: Vec<i64>,
 }
 
 impl ToDo {
     pub fn is_empty(&self) -> bool {
-        self.asks.is_empty()
+        self.asks.is_empty() && self.keeps.is_empty()
     }
 }
 
@@ -532,6 +552,9 @@ pub struct Watcher {
     /// Who is told that a turn's end was counted on a run from its record,
     /// as the hook's server tells them of one a hook reported.
     counted: Option<Counted>,
+    /// The runs a turn of which a look found ended, until a look hands them
+    /// on to be done ([`ToDo::keeps`]): a look that failed half-way loses none.
+    turn_ended: std::sync::Mutex<std::collections::BTreeSet<i64>>,
 }
 
 /// The runs whose turn ends were heard since the last look.
@@ -561,7 +584,7 @@ impl Watcher {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
-        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default(), counted: None }
+        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default(), counted: None, turn_ended: Default::default() }
     }
 
     /// Who is told when a turn's end that no hook reported was counted on a
@@ -600,6 +623,15 @@ impl Watcher {
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let working = Arc::new(tokio::sync::RwLock::new(()));
         let shared = working.clone();
+        // Once, beside the looking and not before it: the report of every run is kept
+        // ([`Self::keep_all`]). Whoever waits for the watching to stop waits for it too.
+        if let Ok(at_work) = working.clone().try_read_owned() {
+            let (watcher, told) = (self.clone(), stopped.clone());
+            tokio::spawn(async move {
+                watcher.keep_all(told).await;
+                drop(at_work);
+            });
+        }
         tokio::spawn(async move {
             let _looking = shared.clone().read_owned().await;
             while !*stopped.borrow() {
@@ -717,6 +749,8 @@ impl Watcher {
             self.by_name(listed, &mut changes, &mut to_do).await?;
         }
         let soon = self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
+        // The runs a turn of which ended: their reports are kept beside the looking, like everything a look finds to do.
+        to_do.keeps = std::mem::take(&mut *self.turn_ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner())).into_iter().collect();
         // A session that does not sleep, and a start whose session is not
         // known yet, are things a look would see change.
         let awake = runs.iter().any(|run| run.session.is_none() || !run.sleeps(&seen));
@@ -732,7 +766,74 @@ impl Watcher {
     /// and said when it comes: see [`Self::ask`].
     pub async fn act(&self, to_do: ToDo) -> Vec<Change> {
         let asked = to_do.asks.into_iter().map(|ask| self.ask(ask));
-        futures::future::join_all(asked).await.into_iter().flatten().collect()
+        let kept = to_do.keeps.into_iter().map(|run| self.keep(run));
+        let (changes, _) = futures::future::join(futures::future::join_all(asked), futures::future::join_all(kept)).await;
+        changes.into_iter().flatten().collect()
+    }
+
+    /// Keep the report of a run a turn of which has ended, as it stands in
+    /// the run's worktree now ([`Runner::keep_report`]). The report is not
+    /// committed and goes with the worktree; a turn's end is when a session
+    /// has written what it found. Nothing waits for this, and nothing fails
+    /// by it: what it could not do is in the log, and the next turn's end,
+    /// the task's mark, the session's removal and the next start of the app
+    /// each keep it again.
+    async fn keep(&self, run: i64) {
+        use crate::native::report::Keep;
+        match self.runner.keep_report(run).await {
+            Keep::Kept(_) | Keep::NoReport => {}
+            Keep::NotRead(report) => tracing::info!(target: "native", run, state = report.state(), "a run's report was not kept at its turn's end: it is not read as one"),
+            Keep::Failed(why) => tracing::warn!(target: "native", run, why = %why, "a run's report could not be kept at its turn's end"),
+        }
+    }
+
+    /// Keep the report of every run there is, once the watching has begun
+    /// ([`Self::run`]): the runs that are over too, because a worktree
+    /// stands until its session is removed, whatever became of the run. It
+    /// covers what no turn's end kept: the reports an earlier build never
+    /// copied, and those written while the app was not running.
+    ///
+    /// Beside the looking, [`Pace::keep_batch`] runs at a go with
+    /// [`Pace::keep_pause`] between two goes, the newest runs first; a run
+    /// with nothing at its report's place costs one look at a folder and no
+    /// write. It ends when it is told to stop, between two goes.
+    async fn keep_all(&self, mut stopped: tokio::sync::watch::Receiver<bool>) {
+        use crate::native::report::Keep;
+        let runs: Vec<i64> = match sqlx::query_scalar("SELECT id FROM runs ORDER BY id DESC").fetch_all(self.db.pool()).await {
+            Ok(runs) => runs,
+            Err(failed) => {
+                tracing::warn!(target: "native", error = %failed, "the runs could not be read to keep their reports");
+                return;
+            }
+        };
+        let (mut kept, mut failed) = (0usize, 0usize);
+        let mut goes = runs.chunks(self.pace.keep_batch.max(1)).peekable();
+        while let Some(go) = goes.next() {
+            if *stopped.borrow() {
+                return;
+            }
+            for run in go {
+                match self.runner.keep_report(*run).await {
+                    Keep::Kept(_) => kept += 1,
+                    Keep::NoReport | Keep::NotRead(_) => {}
+                    Keep::Failed(why) => {
+                        failed += 1;
+                        tracing::warn!(target: "native", run = *run, why = %why, "a run's report could not be kept after the app came up");
+                    }
+                }
+            }
+            if goes.peek().is_some() {
+                tokio::select! {
+                    _ = tokio::time::sleep(self.pace.keep_pause) => {}
+                    told = stopped.changed() => {
+                        if told.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        tracing::info!(target: "native", runs = runs.len(), kept, failed, "the runs' reports were kept after the app came up");
     }
 
     /// Ask the runner one thing. When its answer comes, that answer is
@@ -1266,6 +1367,10 @@ impl Watcher {
             // counted here. A row that can be read is one whose hooks are through, so nothing is
             // judged too early; and each is judged once, whatever is read again.
             let judged = self.follow_ups.judge_turn_ends(at.run.id, at.record.follow.facts()).await?;
+            if judged.heard + judged.counted > 0 {
+                // A turn of the run has ended, reported by its hook or not: its report is kept as it stands now.
+                self.turn_ended(at.run.id);
+            }
             if judged.counted > 0 {
                 tracing::info!(run = at.run.id, counted = judged.counted, "turn ends that no hook reported were counted from the session's record");
                 // Nothing says what such a turn left in flight: it is told like any, and what was held of the run with it.
@@ -1281,6 +1386,12 @@ impl Watcher {
             anew |= self.settle(doubts, at, message, under_way.contains(&message.tag), changes).await?;
         }
         Ok(anew)
+    }
+
+    /// A turn of the run has ended: its report is to be kept, by what this
+    /// look hands on to be done ([`ToDo::keeps`]).
+    fn turn_ended(&self, run: i64) {
+        self.turn_ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(run);
     }
 
     /// Write down what the session last said and what it asks, where that
@@ -1350,6 +1461,8 @@ impl Watcher {
                     .await?;
                 change.commit().await?;
                 tracing::info!(run = run.id, error, counted = counts, "a session's turn was ended by an API error");
+                // A turn's end like any: the report is kept as the session left it.
+                self.turn_ended(run.id);
                 // A failure is no routine progress: what was held back of the run is told with it.
                 self.follow_ups.release_hold(run.id);
                 self.say(changes, run.change(What::FailedTurn(true)));
@@ -1521,7 +1634,7 @@ mod tests {
     const TEXT: &str = "Also add a test for the empty file.";
     /// No wait at all: what was seen decides alone. And the runner is asked
     /// again only when something changed.
-    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600), look: Duration::from_millis(5), quiet: Duration::from_millis(5), turn_ends_held: Duration::from_secs(600) };
+    const AT_ONCE: Pace = Pace { doubt: Duration::ZERO, look_bytes: LOOK_BYTES, retry: HOUR, after_end: Duration::from_secs(600), look: Duration::from_millis(5), quiet: Duration::from_millis(5), turn_ends_held: Duration::from_secs(600), keep_batch: 16, keep_pause: Duration::from_millis(1) };
 
     /// A stand-in for `claude` that has only a list: the rows the test set,
     /// or nothing that can be read.
@@ -4253,5 +4366,115 @@ mod tests {
         assert_eq!(w.list.woken().len(), 1);
         let own: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE by_bot_hq = 'resume_after_pause'").fetch_one(w.db.pool()).await.unwrap();
         assert_eq!(own, 1);
+    }
+
+    /// Run `run` of a project as a registered one is, its checkout a folder
+    /// of the area's own checkouts folder: the run's worktree stands there,
+    /// with `report` in its root. Returns where that file is, and where the
+    /// copy of it is kept.
+    async fn a_run_with_a_report(w: &World, run: i64, session: Option<&str>, report: &str) -> (PathBuf, PathBuf) {
+        let native = w.projects.path().join("native");
+        let checkout = native.join("checkouts/kept");
+        let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects_native WHERE project = 'kept'").fetch_one(w.db.pool()).await.unwrap();
+        if known == 0 {
+            w.a_project("kept", checkout.to_str().unwrap()).await;
+        }
+        w.a_run_in("kept", run, session).await;
+        let file = checkout.join(".claude/worktrees").join(name_of(run)).join(crate::native::report::FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, report).unwrap();
+        (file, native.join("runs").join(run.to_string()).join(crate::native::report::KEPT_FILE))
+    }
+
+    /// The text of a kept copy.
+    fn kept_text(copy: &Path) -> String {
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(copy).expect("a copy is kept")).unwrap();
+        kept["text"].as_str().unwrap().to_string()
+    }
+
+    /// A run's report is in its worktree, uncommitted, and goes with it. The
+    /// look that finds a turn of the run ended keeps it as it stands then:
+    /// a turn's end the hook reported, one counted from the record, and a
+    /// turn an API error ended. A look that finds no turn ended keeps nothing.
+    #[tokio::test]
+    async fn a_runs_report_is_kept_by_the_look_that_finds_a_turn_of_it_ended() {
+        use crate::native::transcript::recorded::api_error_row;
+        let w = World::new().await;
+        let (report, copy) = a_run_with_a_report(&w, 2, Some(SESSIONS[1]), "# Found\n").await;
+        w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT), alive(SESSIONS[1], "idle", CHECKOUT)]);
+        w.run(&format!("UPDATE runs SET recovered_to = '{}'", from_now(-3600))).await;
+        // A turn is under way: nothing has ended, and nothing is kept.
+        w.writes(SESSIONS[1], &[prompt_row(SESSIONS[1], &from_now(-1200), FIRST_PROMPT)]);
+        w.tick().await;
+        assert!(!copy.exists(), "a look that found no turn ended kept a report");
+
+        // The hook reports the turn's end; the turn's own row follows, and the look that reads it keeps the report.
+        let ended = TurnEnd { run: 2, session_id: SESSIONS[1].into(), ..turn_end() };
+        assert!(matches!(w.follow_ups.at_turn_end(&ended).await.unwrap(), AtTurnEnd::Nothing { count: 1, .. }));
+        w.writes(SESSIONS[1], &[turn_end_row(SESSIONS[1], &from_now(1))]);
+        let changes = w.tick().await;
+        assert!(!changes.iter().any(|change| matches!(change, Change::Run { what: What::TurnEnds(_), .. })), "the hook's turn end was counted again from its row: {changes:?}");
+        assert_eq!(kept_text(&copy), "# Found\n");
+
+        // A turn's end no hook reported, counted from the record: kept as the report stands by then.
+        std::fs::write(&report, "# Found\n\nMore.\n").unwrap();
+        w.writes(SESSIONS[1], &[prompt_row(SESSIONS[1], &from_now(2), "Go on."), turn_end_row(SESSIONS[1], &from_now(3))]);
+        assert!(w.tick().await.contains(&Change::Run { project: "kept".into(), task: 2, run: 2, what: What::TurnEnds(1) }));
+        assert_eq!(kept_text(&copy), "# Found\n\nMore.\n");
+
+        // Between two turn ends a look keeps nothing: the copy is of a turn's end.
+        std::fs::write(&report, "# Half written\n").unwrap();
+        w.writes(SESSIONS[1], &[prompt_row(SESSIONS[1], &from_now(4), "And on.")]);
+        w.tick().await;
+        assert_eq!(kept_text(&copy), "# Found\n\nMore.\n");
+
+        // A turn an API error ended: no hook runs for it, and it is a turn's end all the same.
+        std::fs::write(&report, "# Found\n\nMore.\n\nThen the API failed.\n").unwrap();
+        w.writes(SESSIONS[1], &[api_error_row(SESSIONS[1], &from_now(5), json!("server_error"))]);
+        assert!(w.tick().await.contains(&Change::Run { project: "kept".into(), task: 2, run: 2, what: What::FailedTurn(true) }));
+        assert_eq!(kept_text(&copy), "# Found\n\nMore.\n\nThen the API failed.\n");
+
+        // A run whose project has no place bot-hq reads (run 1 here) ended turns meanwhile, or not: nothing breaks.
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(1), FIRST_PROMPT), turn_end_row(SESSIONS[0], &from_now(2))]);
+        assert!(w.tick().await.contains(&of(1, What::TurnEnds(1))));
+    }
+
+    /// Once the watching has begun, the report of every run is kept, the
+    /// ended runs' too (a worktree stands until its session is removed):
+    /// what earlier builds never copied, and what was written while the app
+    /// was not running. Beside the looking, a few runs at a time.
+    #[tokio::test]
+    async fn every_runs_report_is_kept_once_the_watching_begins_a_few_at_a_time() {
+        let w = World::pacing(Pace { keep_batch: 2, ..AT_ONCE }).await;
+        w.list.shows(vec![]);
+        let mut copies = Vec::new();
+        for run in 2..=6 {
+            copies.push(a_run_with_a_report(&w, run, None, &format!("# Run {run}\n")).await.1);
+        }
+        w.run("UPDATE runs SET ended_at = 'then' WHERE id IN (3, 4)").await;
+        let watching = w.watcher.clone().run();
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !copies.iter().all(|copy| copy.is_file()) {
+            assert!(Instant::now() < limit, "not every run's report was kept: {:?}", copies.iter().map(|copy| copy.is_file()).collect::<Vec<_>>());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(copies.iter().map(|copy| kept_text(copy)).collect::<Vec<_>>(), ["# Run 2\n", "# Run 3\n", "# Run 4\n", "# Run 5\n", "# Run 6\n"]);
+        assert_eq!(watching.stop(Duration::from_secs(5)).await, Ok(()));
+
+        // Told to stop while it rests between two goes, it keeps no more and holds nobody up.
+        let w = World::pacing(Pace { keep_batch: 1, keep_pause: HOUR, ..AT_ONCE }).await;
+        w.list.shows(vec![]);
+        let (_, older) = a_run_with_a_report(&w, 2, None, "# Older\n").await;
+        let (_, newer) = a_run_with_a_report(&w, 3, None, "# Newer\n").await;
+        let watching = w.watcher.clone().run();
+        let limit = Instant::now() + Duration::from_secs(20);
+        // The newest run first.
+        while !newer.is_file() {
+            assert!(Instant::now() < limit, "no report was kept");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(watching.stop(Duration::from_secs(5)).await, Ok(()), "the keeping held the stop up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!older.exists(), "a report was kept after the word to stop");
     }
 }

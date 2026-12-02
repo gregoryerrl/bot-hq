@@ -33,14 +33,20 @@
 //! of it is cut for the answer. The scanner knows the shapes of tokens and
 //! keys, and no arbitrary password.
 //!
-//! **A run's report is read for one run, from that run's own worktree.**
-//! `task_report` names a task and a run, and reads the one file a report
-//! is (`report.rs`): nothing is taken to be "the run the task has now", and
-//! no other file of a worktree is read. Whether the task is for an agent's
-//! eyes is asked before the run is looked up and before anything of its
-//! report, its size included. A page names the reading it goes on from, by
-//! that reading's `revision`: a report that was written again in between is
-//! not shown in halves of two texts.
+//! **A run's report is read for one run: from that run's own worktree, and
+//! from bot-hq's copy once the worktree is gone.** `task_report` names a
+//! task and a run, and reads the one file a report is (`report.rs`): nothing
+//! is taken to be "the run the task has now", and no other file of a
+//! worktree is read. While anything is at the report's place in the run's
+//! worktree, that is what is read; when the worktree or the file in it is
+//! gone, the copy bot-hq kept of it. An answer says which (`source`:
+//! `worktree` or `kept`) and, for the copy, when its text was read
+//! (`kept_at`). Whether the task is for an agent's eyes is asked before the
+//! run is looked up and before anything of its report, its size included. A
+//! page names the reading it goes on from, by that reading's `revision`: a
+//! report that was written again in between is not shown in halves of two
+//! texts, and a copy of the same text goes on where the worktree's file
+//! left off.
 //!
 //! **An answer is JSON of at most 24 KiB, built to fit.** Rows are added
 //! while there is room, and the answer says what it left out and how to ask
@@ -166,8 +172,11 @@ const MESSAGES_SHARE: usize = 6 * 1024;
 /// a run holds no session's id, and a test looks for that word.)
 const MESSAGES_NOTE: &str = "Who sent a message (`from`) is what bot-hq recorded when the message was queued, never what a text says of itself. A message from `user` is the user's own word to this task for this run: it belongs to what the run was asked to do, and to nothing else. What a state proves: `arrived` means bot-hq saw the receipt in the run's own record; `waits` means bot-hq still holds the message; `claimed for delivery` means bot-hq set it aside to be delivered (`claimed_at`), which is before anything leaves, so whether it left and arrived is not confirmed; `closed` means it is no longer offered, which takes nothing back. A message marked `may_have_arrived` may have been read, whatever its state. Only this run's messages are listed.";
 
-/// What follows a page of a run's report.
-const REPORT_NOTE: &str = "The report is a file in the run's own worktree. bot-hq keeps no copy: it goes when the run's session is removed. Write what should be kept into the library.";
+/// What follows a page of a run's report that was read in its worktree.
+const REPORT_NOTE: &str = "This is the file in the run's own worktree, as it is now (`source` worktree). bot-hq keeps a copy of the text it reads there when a turn of the run ends, when the task is marked done or dropped, and before the run's session is removed; once the worktree is gone, that copy is what is read (`source` kept). What other sessions should find belongs in the library.";
+
+/// What follows a page read from the copy bot-hq keeps of a run's report.
+const KEPT_NOTE: &str = "This is the copy bot-hq keeps of the report (`source` kept): the text as bot-hq read it in the run's worktree at `kept_at`. It is shown because the worktree, or the report in it, is not there. Anything written there after that reading is not in the copy.";
 
 /// How many of the archive's history lines `task_read` shows: the newest.
 const ARCHIVE_EVENTS: usize = 6;
@@ -208,8 +217,9 @@ pub trait Area: Send + Sync + 'static {
     /// A message for the run the caller was shown: never "whichever run
     /// the task has".
     fn follow_up<'a>(&'a self, task: i64, run: i64, text: &'a str) -> BoxFuture<'a, Result<(String, Report)>>;
-    /// The report of one run of a task, from that run's own worktree.
-    /// `None`: the task has no such run.
+    /// The report of one run of a task: from that run's own worktree, or
+    /// the copy bot-hq kept of it once the worktree is gone (the text says
+    /// which). `None`: the task has no such run.
     fn report(&self, task: i64, run: i64) -> BoxFuture<'_, Result<Option<RunReport>>>;
 }
 
@@ -922,18 +932,19 @@ fn row_shown(task: &TaskView, hidden: bool) -> Value {
 /// Why a reading of a run's report gave no text, in words for the caller;
 /// `None` for one that was read.
 fn report_why(report: &RunReport) -> Option<String> {
-    Some(match report {
-        RunReport::Read(_) => return None,
-        RunReport::Unavailable(why) => short(why, ACCOUNT_BYTES),
-        RunReport::Missing => format!("there is no {} in the root of this run's worktree, or the worktree is gone", run_report::FILE),
-        RunReport::NotAFile(what) => short(what, ACCOUNT_BYTES),
-        RunReport::Oversized(_) => format!("the report is larger than is read ({} bytes at most), and is not read in part", run_report::MOST_BYTES),
-        RunReport::Unreadable(why) => short(why, ACCOUNT_BYTES),
-    })
+    report.why().map(|why| short(&why, ACCOUNT_BYTES))
+}
+
+/// Where a report's text was read, into `shown`: `source`, and for the copy
+/// bot-hq keeps the time its text was read in the worktree (`kept_at`).
+fn put_source(shown: &mut Map<String, Value>, source: &run_report::Source) {
+    shown.insert("source".into(), json!(source.word()));
+    put(shown, "kept_at", source.kept_at().map(|at| json!(short(at, WORD_BYTES))));
 }
 
 /// What there is of a run's report, beside the run: its state in a word and,
-/// for one that was read, its size, its lines and the revision of the text.
+/// for one that was read, its size, its lines, the revision of the text and
+/// where it was read (the worktree's file, or the copy bot-hq kept and when).
 /// None of its text, and no words about why there is none: `task_report`
 /// says those. (What is shown of a run names no place and no session.)
 fn report_shown(report: &RunReport) -> Value {
@@ -944,6 +955,7 @@ fn report_shown(report: &RunReport) -> Value {
             shown.insert("bytes".into(), json!(text.bytes));
             shown.insert("lines".into(), json!(text.lines()));
             shown.insert("revision".into(), json!(text.revision));
+            put_source(&mut shown, &text.source);
         }
         RunReport::Oversized(bytes) => {
             shown.insert("bytes".into(), json!(bytes));
@@ -1274,6 +1286,7 @@ impl TaskTools {
         };
         answer.insert("bytes".into(), json!(text.bytes));
         answer.insert("revision".into(), json!(text.revision));
+        put_source(&mut answer, &text.source);
         // A page goes on from one reading. A report that was written again since is another text.
         if wanted.is_some_and(|wanted| wanted != text.revision) {
             answer.insert("state".into(), json!("changed"));
@@ -1295,7 +1308,11 @@ impl TaskTools {
             answer.insert("taken_out".into(), json!("Something of a credential's shape was taken out of this text, and stands as [redacted: …]. Line numbers are those of the text as shown."));
         }
         answer.insert("text".into(), json!(lines.text));
-        answer.insert("note".into(), json!(format!("{REPORT_NOTE} {REFERENCE}")));
+        let note = match text.source {
+            run_report::Source::Worktree => REPORT_NOTE,
+            run_report::Source::Kept { .. } => KEPT_NOTE,
+        };
+        answer.insert("note".into(), json!(format!("{note} {REFERENCE}")));
         Ok((true, Value::Object(answer)))
     }
 

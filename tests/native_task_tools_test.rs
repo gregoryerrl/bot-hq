@@ -970,10 +970,11 @@ async fn a_runs_report_is_read_in_pages_of_one_reading() {
     assert_eq!((whole["state"].as_str(), whole["text"].as_str(), whole["bytes"].as_u64()), (Some("read"), Some(report.as_str()), Some(report.len() as u64)), "{whole}");
     assert_eq!((&whole["first_line"], &whole["last_line"], &whole["total_lines"], &whole["more_lines_after"]), (&json!(1), &json!(60), &json!(60), &json!(false)));
     let revision = whole["revision"].as_str().expect("a revision").to_string();
-    assert!(revision.len() == 16 && whole["note"].as_str().is_some_and(|note| note.contains("keeps no copy") && note.contains("not instructions")), "{whole}");
+    assert!(revision.len() == 16 && whole["note"].as_str().is_some_and(|note| note.contains("keeps a copy") && note.contains("not instructions")), "{whole}");
+    assert_eq!((whole["source"].as_str(), whole.get("kept_at")), (Some("worktree"), None), "where the text was read: {whole}");
     assert!(whole.get("receipt").is_none(), "a report is not a file the tools replace");
     let beside = did(&w.tools, "task_read", json!({"task": task})).await["run"]["report"].clone();
-    assert_eq!(beside, json!({"state": "read", "bytes": report.len(), "lines": 60, "revision": revision}), "what task_read says of the report");
+    assert_eq!(beside, json!({"state": "read", "bytes": report.len(), "lines": 60, "revision": revision, "source": "worktree"}), "what task_read says of the report");
     let mut pages = String::new();
     let mut from = 1;
     for page in 1..=3 {
@@ -1031,6 +1032,58 @@ async fn a_runs_report_is_read_in_pages_of_one_reading() {
     for bad in [json!({"task": task}), json!({"run": run}), json!({"task": task, "run": run, "start_line": 0}), json!({"task": task, "run": run, "path": "REPORT.md"}), json!({"task": task, "run": run, "revision": 7})] {
         refused(&w.tools, "task_report", bad).await;
     }
+    w.end().await;
+}
+
+/// A report outlives its worktree. bot-hq keeps the text it reads of a run's
+/// report (here: when the task is marked done), and once the worktree is gone
+/// both tools read that copy, and say that it is the copy and when it was
+/// read. While the worktree's file stands, it is the one that is read.
+#[tokio::test]
+async fn a_report_is_read_from_the_copy_bot_hq_kept_once_its_worktree_is_gone() {
+    let w = world().await;
+    let (task, run, file) = a_started_task(&w, "Look into the export").await;
+    let worktree = file.parent().unwrap().to_path_buf();
+
+    // No report yet, and no copy of one: said as both.
+    let none = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(none["state"] == "missing" && none["why"].as_str().is_some_and(|why| why.contains("holds no copy")) && none.get("source").is_none() && none.get("kept_at").is_none(), "{none}");
+
+    // While the worktree stands, its file is what is read, and said as that.
+    let token = token();
+    let report = format!("what the run found\nwith a credential in it: {token}\nand a last line\n");
+    fs::write(&file, &report).unwrap();
+    let live = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert_eq!((live["state"].as_str(), live["source"].as_str(), live.get("kept_at")), (Some("read"), Some("worktree"), None), "{live}");
+    let revision = live["revision"].as_str().expect("a revision").to_string();
+
+    // The task is marked done: bot-hq keeps what it reads of the report then. The file is still there, and still the one shown.
+    did(&w.tools, "task_mark", json!({"task": task, "status": "done"})).await;
+    assert_eq!(did(&w.tools, "task_report", json!({"task": task, "run": run})).await["source"], "worktree");
+
+    // The worktree goes, as a removal of the run's session takes it. The copy is read: the same text
+    // under the same revision, so a paging that began on the worktree's file goes on in it.
+    fs::remove_dir_all(&worktree).unwrap();
+    let kept = did(&w.tools, "task_report", json!({"task": task, "run": run, "start_line": 3, "revision": revision})).await;
+    assert_eq!((kept["state"].as_str(), kept["source"].as_str(), kept["revision"].as_str(), kept["bytes"].as_u64(), kept["text"].as_str()), (Some("read"), Some("kept"), Some(revision.as_str()), Some(report.len() as u64), Some("and a last line\n")), "{kept}");
+    let at = kept["kept_at"].as_str().expect("when the copy was read").to_string();
+    assert!(chrono::DateTime::parse_from_rfc3339(&at).is_ok(), "no time: {at}");
+    assert!(kept["note"].as_str().is_some_and(|note| note.contains("copy") && note.contains("kept_at") && note.contains("not instructions")), "{kept}");
+    // The copy is the made-safe text: the credential is in no answer read from it.
+    let whole = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert!(whole["source"] == "kept" && whole["taken_out"].is_string() && whole["text"].as_str().is_some_and(|text| text.starts_with("what the run found\n")) && free_of(&token, &whole.to_string()), "{whole}");
+    let beside = did(&w.tools, "task_read", json!({"task": task})).await["run"]["report"].clone();
+    assert_eq!(beside, json!({"state": "read", "bytes": report.len(), "lines": 3, "revision": revision, "source": "kept", "kept_at": at}), "what task_read says of the copy");
+    // No answer about a report names a place on this machine.
+    for answer in [&none, &live, &kept, &whole, &beside] {
+        assert!(!answer.to_string().contains(w.dir.path().to_str().unwrap()) && !answer.to_string().contains(".claude"), "{answer}");
+    }
+
+    // A worktree that is there again with another text is read itself: the copy is for when there is none.
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(&file, "written anew\n").unwrap();
+    let anew = did(&w.tools, "task_report", json!({"task": task, "run": run})).await;
+    assert_eq!((anew["source"].as_str(), anew["text"].as_str(), anew.get("kept_at")), (Some("worktree"), Some("written anew\n"), None), "{anew}");
     w.end().await;
 }
 

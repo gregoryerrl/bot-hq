@@ -176,7 +176,9 @@ differently from a session:
   operations, with your powers: it writes a task's brief into the project's
   Context Library, starts the task once it is agreed (a start waits while the
   project is at its limit), can be woken when the task's turn ends, reads the
-  task's `REPORT.md` and follows up. (bot-hq itself stops a session only by its
+  task's `REPORT.md` and follows up. bot-hq keeps a copy of a report's text
+  with the run, so it is still read once the task's worktree is gone.
+  (bot-hq itself stops a session only by its
   own rules: to deliver a waiting message to a session at rest, to settle a
   session Claude Code retired before it is woken, to stop the session of a task
   that was dropped, or to stop an unexpected copy that one of its own wakes

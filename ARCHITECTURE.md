@@ -2437,7 +2437,8 @@ Defaults (env-overridable via `BOT_HQ_DATA_DIR`):
 - **Rendered handoff docs:** `<data_dir>/.local/handoffs/<sid>/<participant>.md`
 - **Native tasks (the planner's own state):** `<data_dir>/.local/native/` —
   `native.db` (its own SQLite file, no migration of the main database),
-  `checkouts/<project>/`, `runs/<run>/settings.json`, `hook.sock`
+  `checkouts/<project>/`, `runs/<run>/` (`settings.json`,
+  `report-kept.json`), `hook.sock`
 
 Top-level dirs are **sync boundaries**: `library/` = user content
 (cloud-syncable), `config/` = portable machine policy, `.local/` =
@@ -2755,9 +2756,10 @@ folder; its runs are in the Context Library's notes, not here.
   `driver_requests`: the project Driver's records, kept with their rows and
   read by nothing since it was removed, so that the schema stays 7 and every
   build that reads 7 still opens the file. Beside it:
-  `checkouts/<project>/` (below), `runs/<run>/settings.json` (a run's launch
-  settings), `hook.sock` (the turn-end hook's socket) and `neutral/` (where
-  `claude` is run for what belongs to no project).
+  `checkouts/<project>/` (below), `runs/<run>/` (`settings.json`, a run's
+  launch settings, and `report-kept.json`, the copy bot-hq keeps of the run's
+  report: "A task's report", below), `hook.sock` (the turn-end hook's socket)
+  and `neutral/` (where `claude` is run for what belongs to no project).
 - **One owner for the area's life** (`handle.rs`, `Handle<Native>`). The
   area's own start is counted like a command (`begin`). A command is let in
   only while the area is up (`admit`; otherwise `NotNow::{Starting,
@@ -2998,6 +3000,11 @@ folder; its runs are in the Context Library's notes, not here.
     Nothing is stopped to make room for a start. A removal that Claude Code refuses because work would be lost
     is shown in Claude Code's own words, and `--discard-unpushed` is passed
     only on a second, explicit asking, with the token those words name.
+    The last thing a removal does before `claude rm` is to keep the run's
+    report ("A task's report", below): a removal whose report could not be
+    kept removes nothing (`report_not_kept`), and every removal's answer
+    says what became of the report, after Claude Code's own words where
+    there are any.
   - **A request can be bound to the run it was asked of** (`of`). What the
     window asks about a session carries the run that was on the screen: the
     opening of a terminal always, and a message, a stop, a "deliver now", a
@@ -3314,8 +3321,9 @@ folder; its runs are in the Context Library's notes, not here.
     a resume does not bring them back and wakes no session that was idle.
     Not part of it: classic sessions, and a session somebody attaches to
     outside bot-hq.
-- **A task's report is read from its run's own worktree** (`report.rs`;
-  the task tool `task_report`, and `report` beside the run in
+- **A task's report is read from its run's own worktree, and from bot-hq's
+  copy once the worktree is gone** (`report.rs`; the task tool
+  `task_report`, and `report` beside the run in
   `task_read`). The report is the one file `REPORT.md` in the root of
   one run's own worktree: the run is named, and nothing is taken to be "the
   run the task has now". The path is built anew from the project's checkout
@@ -3333,7 +3341,48 @@ folder; its runs are in the Context Library's notes, not here.
   and a report that was written again in between is refused. Each case is
   said as its own word (`read`, `missing`, `unavailable`, `not_a_file`,
   `oversized`, `unreadable`, `withheld`), and no words name a place on the
-  machine. Nothing is copied: a report goes with its worktree.
+  machine.
+  - **A copy is kept with the run** (`report::Store`; the runner holds the
+    one there is). It is the made-safe text of one reading, with its
+    revision, the file's size and the time of the reading, in
+    `runs/<run>/report-kept.json`: for the user alone, written whole beside
+    the copy before it and then moved into its place. A keep's look and its
+    write are one step under one lock, so two keeps of a run never
+    interleave: the copy is always of the later look, and a turn-end keep
+    that was on its way while a removal took its last copy cannot write an
+    older text, with a newer time, over it. It is taken at four
+    moments: after the watcher's look that finds a turn of the run ended
+    (reported by the hook, counted from the record, or ended by an API
+    error); when the task is marked done or dropped; as the last thing a
+    removal does before `claude rm`; and once after the app has come up,
+    for every run there is, ended ones too, the newest first, a few at a
+    go (`watch::Pace::keep_batch`, `keep_pause`), beside the looks and
+    ending with the watching. A keep looks at the place the run's worktree
+    has under the checkout whether or not that worktree is on record: a
+    removal takes the folder away either way.
+  - **What a keep comes to is told apart** (`report::Keep`). What is not
+    read as a report (too large, no text, a link in the way) is not kept,
+    and leaves an earlier copy as it is. A look that failed, a checkout
+    that is no folder of `checkouts/` or is not on record, and a copy that
+    could not be written are a keep that failed, never "there is no
+    report". After a turn's end, at a mark and after the app has come up
+    that is logged and changes nothing else. A removal waits for it:
+    nothing is removed, `claude rm` is not run, and the removal can be
+    asked again.
+  - **What is shown** (`Store::read`, the one way a report is read for a
+    caller): the worktree's file while anything is at the report's place
+    (a look there that failed is said as `unreadable`, and not answered
+    from the copy); the kept copy when the worktree or the file in it is
+    gone, or the run has no worktree that can be named. An answer says
+    which (`source`: `worktree` or `kept`) and, for the copy, when its
+    text was read (`kept_at`). A copy is read as carefully as a report:
+    no link is followed on the way to it, it has to be the text its own
+    revision names and carry a time, and it is made safe again. A copy of
+    the same text has the same revision, so pages begun on the worktree's
+    file go on in the copy.
+  - **Not kept:** what a session writes after the last keep, when its
+    worktree is then taken away outside bot-hq; and the reports of
+    worktrees that were removed before this was built.
 - **A follow-up is never sent a second time on a guess** (`followups.rs`):
   `queued → claimed → accepted | uncertain`, or `cancelled` by the user. Two
   routes carry one: a turn's end through the hook, or a wake of a session
@@ -3556,7 +3605,10 @@ folder; its runs are in the Context Library's notes, not here.
   A row with no process leaves the place last seen (the list names the
   checkout then, whatever worktree the session worked in). A look that
   finds a run's session in its own worktree writes that down, once, and
-  says a change for it.
+  says a change for it. A look that finds a turn of a run ended hands the
+  run on to have its report kept once the look is over, and when the
+  watching begins every run's report is kept once, beside the looks ("A
+  task's report", above).
   Its health (`Watcher::health`: when the last look ended, whether it could
   read the list, why it failed) is what `native_health` shows.
 - **A task's terminal** (`view.rs`) is `claude attach <short id>` in one of

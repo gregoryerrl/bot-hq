@@ -694,7 +694,8 @@ mod tests {
 
         async fn pacing(script: &'static str, pace: Pace) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let checkout = dir.path().join("checkout");
+            // Where a project's checkout is: a folder of the area's own checkouts folder.
+            let checkout = dir.path().join("native/checkouts/pilot");
             std::fs::create_dir_all(&checkout).unwrap();
             std::fs::create_dir_all(dir.path().join("user")).unwrap();
             let db = NativeDb::open(&NativeDb::file_under(&dir.path().join("data"))).await.unwrap();
@@ -742,7 +743,12 @@ mod tests {
         }
 
         fn checkout(&self) -> PathBuf {
-            self.dir.path().join("checkout")
+            self.dir.path().join("native/checkouts/pilot")
+        }
+
+        /// What a stand-in client's script wrote beside the checkout it runs in (`../<name>`).
+        fn beside_the_checkout(&self, name: &str) -> PathBuf {
+            self.checkout().with_file_name(name)
         }
 
         /// The list shows the session: with a process, or with none.
@@ -768,7 +774,7 @@ mod tests {
 
         /// The short id each start of the stand-in client was given, when its script writes it to `../starts`.
         fn started_for(&self) -> Vec<String> {
-            std::fs::read_to_string(self.dir.path().join("starts")).map_or(Vec::new(), |said| said.lines().map(str::to_string).collect())
+            std::fs::read_to_string(self.beside_the_checkout("starts")).map_or(Vec::new(), |said| said.lines().map(str::to_string).collect())
         }
 
         async fn attached(&self) -> i64 {
@@ -782,7 +788,7 @@ mod tests {
 
         /// How often the stand-in client was started, when its script says so in `../starts`.
         fn starts(&self) -> usize {
-            std::fs::read_to_string(self.dir.path().join("starts")).map_or(0, |said| said.lines().count())
+            std::fs::read_to_string(self.beside_the_checkout("starts")).map_or(0, |said| said.lines().count())
         }
 
         async fn open(&self) -> Opened {
@@ -791,7 +797,7 @@ mod tests {
 
         /// End the stand-in client [`UNMOVED`] from outside, by the process id it wrote down itself.
         fn end_the_unmoved_client(&self) {
-            let pid: i32 = std::fs::read_to_string(self.dir.path().join("pid")).unwrap().trim().parse().unwrap();
+            let pid: i32 = std::fs::read_to_string(self.beside_the_checkout("pid")).unwrap().trim().parse().unwrap();
             assert!(pid > 1);
             assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         }
