@@ -9864,19 +9864,33 @@ mod tests {
             async move { runner.start(second, "brief", Actor::User).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // The end of a view of it, asked for meanwhile, waits its turn behind them.
+        // The end of a view of it, asked for meanwhile, waits its turn behind them. Its client is
+        // not found ended until the other task's start has been answered: the start and the end
+        // of the view are not ordered by the runner (a view that is closed first frees the
+        // session's place, rightly), and what is pinned here is the start answered while the
+        // view is still on record.
+        let ended = Arc::new(tokio::sync::Semaphore::new(0));
+        let asked = Arc::new(AtomicBool::new(false));
         let closing = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.close_view(1, || async { Some(true) }, || async {}).await.unwrap() }
+            let (runner, ended, asked) = (w.runner.clone(), ended.clone(), asked.clone());
+            async move {
+                let the_end = move || async move {
+                    asked.store(true, Ordering::SeqCst);
+                    ended.acquire().await.unwrap().forget();
+                    Some(true)
+                };
+                runner.close_view(1, the_end, || async {}).await.unwrap()
+            }
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!pumping.is_finished(), "a wake was decided while the session's client was being started");
         assert!(!starting.is_finished(), "another start was decided while the session's client was being started");
-        assert!(!closing.is_finished(), "a view was ended while the session's client was being started");
+        assert!(!asked.load(Ordering::SeqCst), "the end of a view was asked for while the session's client was being started");
         gate.add_permits(1);
         assert!(opening.await.unwrap().expect("refused").op.is_some());
         assert_eq!(word(&pumping.await.unwrap()), (State::Nothing, "open_in_a_view"));
         assert_eq!(word(&starting.await.unwrap()), (State::Failed, "checkout_in_use"));
+        ended.add_permits(1);
         assert!(closing.await.unwrap());
         assert_eq!(w.attached().await, 0);
         assert_eq!(w.fake.commands(), [] as [String; 0], "something was set going beside an opening");
