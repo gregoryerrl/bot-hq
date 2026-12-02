@@ -1256,7 +1256,7 @@ impl Runner {
     pub(crate) async fn check_setup_location(&self, project: &str) -> Result<()> {
         if self.live_runs_in(project).await?.is_empty() { return Ok(()); }
         let record = self.project(project).await?.context("project unavailable")?;
-        let listed = self.listed().await.context("cannot confirm whether the shared checkout is free")?;
+        let listed = self.listed_for(project, &[]).await.context("cannot confirm whether the shared checkout is free")?;
         if let Some(task) = self.others_in(project, &record, &listed, None).await?.in_checkout {
             anyhow::bail!("Task {task} may be using the shared checkout. Close its session there before opening setup.");
         }
@@ -1308,14 +1308,33 @@ impl Runner {
         }
     }
 
-    /// Claude Code's lists of sessions, one per config folder in use (the
-    /// default folder's, and each folder a run that has not ended runs
-    /// under), read at once; or `None` when any of them cannot be read: what
-    /// else runs is then not known, in any project (a project's room is
-    /// counted across folders, and a run is looked for in its own folder's
-    /// list, [`Lists::in_folder`]).
-    async fn listed(&self) -> Option<Lists> {
-        Lists::read(&self.db, self.claude.as_ref(), None).await
+    /// Claude Code's list of sessions under the one config folder `folder`
+    /// (`None`: the default folder), or `None` when it cannot be read: what a
+    /// run's own operations read. A run's session is listed under its own
+    /// folder and under no other ([`Lists::in_folder`]), so another folder's
+    /// list is no evidence about it; and one that is slow to answer takes
+    /// none of the time a stop, a start or a placing is given to show
+    /// ([`Waits`]).
+    async fn listed_in(&self, folder: Option<&str>) -> Option<Lists> {
+        let lists = Lists::of(self.claude.as_ref(), [folder.map(str::to_owned)]).await;
+        lists.complete().then_some(lists)
+    }
+
+    /// The lists a look at the room of `project` reads: the folder of every
+    /// run of the project that has not ended (its room is counted across
+    /// folders), and `also` (the folder a start would launch under, the
+    /// folder of the run that would be woken). A folder that no run of the
+    /// project uses tells nothing of its room, and is not read. `None` when
+    /// one of them cannot be read: what else runs in the project, or what a
+    /// start would launch beside, is then not known.
+    async fn listed_for(&self, project: &str, also: &[Option<&str>]) -> Option<Lists> {
+        let folders: Vec<Option<String>> = sqlx::query_scalar("SELECT DISTINCT r.account_dir FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.account_dir")
+            .bind(project)
+            .fetch_all(self.db.pool())
+            .await
+            .ok()?;
+        let lists = Lists::of(self.claude.as_ref(), folders.into_iter().chain(also.iter().map(|folder| folder.map(str::to_owned)))).await;
+        lists.complete().then_some(lists)
     }
 
     async fn task(&self, task_id: i64) -> Result<Task> {
@@ -1735,8 +1754,9 @@ impl Runner {
 
         // From the look at the checkout to the new session's listing, one activation in the project at a time.
 
-        let Some(listed) = self.listed().await else {
-            let text = "Claude Code's list of sessions cannot be read, so what else runs in the project is not known";
+        // The project's folders, and the one the start launches under: its session is to be seen there.
+        let Some(listed) = self.listed_for(&task.project, &[chosen.account_dir.as_deref()]).await else {
+            let text = "Claude Code's list of sessions cannot be read, so what else runs in the project, or under the config folder the start would run under, is not known";
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
         };
         if let Some((code, text)) = self.no_room(&task.project, &project, &listed).await? {
@@ -1893,8 +1913,11 @@ impl Runner {
         if self.setup_live(&asked.project) {
             return waits("checkout_setup_open", "Checkout setup is open in this project".into(), false).await;
         }
-        let Some(listed) = self.listed().await else {
-            return waits("registry_unreadable", "Claude Code's list of sessions cannot be read, so what else runs in the project is not known".into(), true).await;
+        // The folder the start was asked under (`None`: the default folder, as for every request
+        // before saved models), read with the project's: its session is to be seen there.
+        let own = asked.chosen.as_ref().and_then(|chosen| chosen.account_dir.clone());
+        let Some(listed) = self.listed_for(&asked.project, &[own.as_deref()]).await else {
+            return waits("registry_unreadable", "Claude Code's list of sessions cannot be read, so what else runs in the project, or under the config folder the start would run under, is not known".into(), true).await;
         };
         // No room, by the limit or by the checkout: the start waits, and is looked at again in time.
         // Nothing is stopped for it: a finished task's session that is not at work holds no place
@@ -1907,10 +1930,11 @@ impl Runner {
             Err(("model_catalog_unreadable", text)) => return waits("model_catalog_unreadable", text, true).await,
             Err((code, text)) => return self.settle_stale(request, code, &text).await,
         };
+        // Launched only under the folder whose list was read for it.
+        if chosen.account_dir != own {
+            return self.settle_stale(request, "account_changed", "The saved model row now uses another config folder. Ask for a new start to use it.").await;
+        }
         if let Some(original) = &asked.chosen {
-            if chosen.account_dir != original.account_dir {
-                return self.settle_stale(request, "account_changed", "The saved model row now uses another config folder. Ask for a new start to use it.").await;
-            }
             if chosen.model != original.model {
                 return self.settle_stale(request, "model_changed", "The saved model row now requests a different model. Ask for a new start to use it.").await;
             }
@@ -2210,7 +2234,7 @@ impl Runner {
                 return Ok(());
             }
             tokio::time::sleep(self.waits.poll).await;
-            let (Some(session), Some(listed)) = (session, self.listed().await) else {
+            let (Some(session), Some(listed)) = (session, self.listed_in(folder).await) else {
                 continue;
             };
             let cwd = listed.in_folder(folder).and_then(|local| registry::row_of(local, &session)).and_then(|row| row.cwd.as_deref());
@@ -2240,7 +2264,7 @@ impl Runner {
         let never_ran = matches!(reply.map(|reply| &reply.ran), Some(Ran::NotStarted));
         let deadline = Instant::now() + if never_ran || reply.is_none() { Duration::ZERO } else { self.waits.listed };
         let listed = loop {
-            let listed = self.listed().await;
+            let listed = self.listed_in(folder).await;
             let found = listed.as_ref().and_then(|lists| lists.in_folder(folder)).is_some_and(|local| !background_named(local, name).is_empty());
             if found || Instant::now() >= deadline {
                 break listed;
@@ -2499,7 +2523,7 @@ impl Runner {
             // The list is as old as the beginning of its reading: what it
             // shows is said for the run's generation as it stood then.
             let began = self.follow_ups.rests().generation(run.id);
-            let listed = self.listed().await;
+            let listed = self.listed_for(&task.project, &[run.folder()]).await;
             let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
             let doubt = identity_doubt_of(listed.as_ref(), &run, &session, &sight, unclear.as_ref());
             self.saw(run.id, began, &sight);
@@ -2520,7 +2544,7 @@ impl Runner {
                 match self.settle_retired(task_id, &run, &session, &by, json!({"message": true})).await? {
                     Settled::NoProcess => continue,
                     Settled::ServiceDown => {
-                        let fresh = self.listed().await;
+                        let fresh = self.listed_for(&task.project, &[run.folder()]).await;
                         let woke = self.wake(task_id, &task, &run, &session, &project, fresh.as_ref(), true).await?;
                         return self.came_to(at_rest, &run, woke).await;
                     }
@@ -2670,7 +2694,7 @@ impl Runner {
         let op = self.begin(task_id, Some(run.id), "stop", by, json!({"trigger": "settle_retired", "for": for_what})).await?;
         self.journaled().await;
         // Read anew, right before the stop: everything above took its time.
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         if !listed.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
             let shown = registry::sight_in(listed.as_ref(), run.folder(), session);
             let text = format!("the list no longer shows the session's row as the one a retirement leaves (what it shows of it now: {}). Nothing was told to the session", shown.as_str());
@@ -2703,7 +2727,7 @@ impl Runner {
         // and exits once no background session is running: when it is not running, and its roster
         // holds no worker, the stop reached nobody, none is on its way, and the session has no
         // process. Said only of the row as it still is, read once more.
-        if self.service_is_down(run.folder()).await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
+        if self.service_is_down(run.folder()).await && self.listed_in(run.folder()).await.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
             let text = format!("{} Its run, its worktree and its conversation are kept: it can be woken, and a wake starts the service again", Self::nobody_to_stop(&short, &stopped));
             self.finish(op, Some(run.id), State::Succeeded, "service_down", text).await?;
             return Ok(Settled::ServiceDown);
@@ -2885,7 +2909,7 @@ impl Runner {
         };
         let op = self.begin(task_id, Some(run.id), "deliver_now", &by, json!({"trigger": "at_rest", "message": tag})).await?;
         self.journaled().await;
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         let sight = registry::sight_in(listed.as_ref(), run.folder(), session);
         if sight != Sight::Idle {
             let text = format!("the session is not shown idle any more (what the list shows of it now: {}). Nothing was stopped; the message waits", sight.as_str());
@@ -3121,7 +3145,7 @@ impl Runner {
             .last_insert_rowid();
         recording.commit().await?;
 
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         let copy = listed
             .as_ref()
             .and_then(|lists| lists.in_folder(run.folder()))
@@ -3160,7 +3184,7 @@ impl Runner {
     async fn until_stopped(&self, run: &Run, session: &str) -> Result<(), Unseen> {
         let deadline = Instant::now() + self.waits.stopped;
         loop {
-            let listed = self.listed().await;
+            let listed = self.listed_in(run.folder()).await;
             let sight = registry::sight_in(listed.as_ref(), run.folder(), session);
             if sight == Sight::NoProcess {
                 return Ok(());
@@ -3279,7 +3303,7 @@ impl Runner {
             let text = "an earlier wake of this session was begun and is not settled: it may still be on its way";
             return self.finish(op, Some(run.id), State::Failed, "wake_unsettled", text).await;
         }
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
         match sight {
             Sight::NoProcess => {}
@@ -3358,7 +3382,7 @@ impl Runner {
         self.follow_ups.rests().moved(run.id);
         const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
         // What cannot be stopped anyway leaves the task's view as it is.
-        if let ToStop::Cannot(code, why) = Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+        if let ToStop::Cannot(code, why) = Self::to_stop(self.listed_in(run.folder()).await.as_ref(), &run, &session) {
             return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {HELD}")).await;
         }
         // The hold is on and the stop is on record: now the view.
@@ -3372,7 +3396,7 @@ impl Runner {
         // its time, and the session can be set going meanwhile: a line typed
         // into the view just before it ended wakes a session that sleeps.
         // What the list showed before the view was touched decides nothing.
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         // The row a retirement leaves: when its stop reaches nobody because Claude Code's service
         // is not running, the session has no process, and that is what the user asked for.
         let retired = listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session));
@@ -3390,7 +3414,7 @@ impl Runner {
                 if told != Told::Unknown && self.shows_no_process(&run, &session).await {
                     return self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("session {short} was stopped. {HELD}{note}")).await;
                 }
-                if retired && self.service_is_down(run.folder()).await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+                if retired && self.service_is_down(run.folder()).await && self.listed_in(run.folder()).await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
                     return self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("{} {HELD}{note}", Self::nobody_to_stop(&short, &stopped))).await;
                 }
                 if told == Told::Unknown {
@@ -3434,7 +3458,7 @@ impl Runner {
         if let Some(what) = self.lifecycle_unsettled(run.id, None).await? {
             return Ok(Some(Report::nothing("operation_unsettled", format!("{}. The dropped task's session was not told to stop", Self::not_settled(what)))));
         }
-        let short = match Self::to_stop(self.listed().await.as_ref(), &run, &session) {
+        let short = match Self::to_stop(self.listed_in(run.folder()).await.as_ref(), &run, &session) {
             ToStop::NoProcess => return Ok(None),
             ToStop::Cannot("session_gone", _) => return Ok(None),
             ToStop::Cannot(code, why) => return Ok(Some(Report::nothing(code, format!("{why}. The dropped task's session was not told to stop")))),
@@ -3449,7 +3473,7 @@ impl Runner {
         }
         let note = view.note();
         // Read again: seeing the view's client out takes its time.
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         let retired = listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session));
         let short = match Self::to_stop(listed.as_ref(), &run, &session) {
             ToStop::NoProcess => return Ok(Some(self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("the dropped task's session has no process.{note}")).await?)),
@@ -3474,7 +3498,7 @@ impl Runner {
             },
         };
         // A retired session whose stop reached nobody, Claude Code's service not running: it has no process.
-        if retired && self.service_is_down(run.folder()).await && self.listed().await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+        if retired && self.service_is_down(run.folder()).await && self.listed_in(run.folder()).await.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
             return Ok(Some(self.finish(op, Some(run.id), State::Succeeded, "no_process", format!("{}{note}", Self::nobody_to_stop(&short, &stopped))).await?));
         }
         Ok(Some(match unseen {
@@ -3604,7 +3628,7 @@ impl Runner {
             }
         };
         // The list, read once the terminal is out of the way: only this reading decides.
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
         // A session that was started or woken a moment ago may not show its process yet.
         if !sight.is_alive() && self.going(&run).await? != Going::No {
@@ -3735,7 +3759,7 @@ impl Runner {
         if task.hold {
             return Ok(Owed::Kept("the task is on hold: it is continued when the hold is taken off".into()));
         }
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         if listed.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
             return clear("Claude Code retired its worker at a prompt: it had gone on by itself").await;
         }
@@ -3936,7 +3960,7 @@ impl Runner {
         const AGAIN: &str = "A removal goes by the short id, and can be asked for again once the short id is beyond doubt";
         // A list that could not be read at all: what has to change first is that it can be.
         let again = |listed: &Option<Lists>| if listed.is_none() { "A removal can be asked for again once Claude Code's list can be read" } else { AGAIN };
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         if registry::sight_in(listed.as_ref(), run.folder(), &session) != Sight::Gone {
             if let Err((code, why)) = own_short(listed.as_ref(), &run) {
                 return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. {}", again(&listed))).await;
@@ -3953,7 +3977,7 @@ impl Runner {
         // its time, and what the list showed before decides nothing. A
         // session that was not listed may be listed now, and is then not
         // written off as gone.
-        let listed = self.listed().await;
+        let listed = self.listed_in(run.folder()).await;
         if registry::sight_in(listed.as_ref(), run.folder(), &session) == Sight::Gone {
             // Its worktree may stand all the same, and nothing here takes it away: what is in it
             // is kept, and a keeping that fails holds nothing back.
@@ -4040,7 +4064,7 @@ impl Runner {
         if run.session.is_some() {
             return self.release_unsettled(op, &run).await;
         }
-        let lists = self.listed().await;
+        let lists = self.listed_in(run.folder()).await;
         let Some(listed) = lists.as_ref().and_then(|lists| lists.in_folder(run.folder())).filter(|listed| listed.unreadable() == 0) else {
             let text = "Claude Code's list of sessions cannot be read whole, so whether the run's session is there cannot be told";
             return self.finish(op, Some(run.id), State::Failed, "registry_unreadable", text).await;
@@ -4224,7 +4248,7 @@ impl Runner {
         if let Some(since) = self.paused(&task.project).await? {
             return refused("project_paused", format!("the project is paused (since {since}): its sessions are stopped, and a terminal would wake this one. Resume the project first"));
         }
-        let mut listed = self.listed().await;
+        let mut listed = self.listed_for(&task.project, &[run.folder()]).await;
         // A session Claude Code's service retired is settled first: its terminal then wakes it,
         // as it wakes any session that has no process.
         let mut service_down = false;
@@ -4234,7 +4258,7 @@ impl Runner {
                 Settled::ServiceDown => service_down = true,
                 Settled::Not(kept) => return Ok(Err(Report { text: format!("{} Its terminal was not opened", kept.text), ..kept })),
             }
-            listed = self.listed().await;
+            listed = self.listed_for(&task.project, &[run.folder()]).await;
         }
         let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
         let wakes = match sight {
@@ -4589,6 +4613,8 @@ mod tests {
         "d71676b4-ebaf-429e-9f61-a718444ff370",
     ];
     const COPY: &str = "c93875f1-e91b-4476-a419-b57c595bd69a";
+    /// The session of a run of another project, under another config folder ([`World::elsewhere`]).
+    const ELSEWHERE: &str = "e5e1a3c0-6b1d-4c4e-9a52-3f0d2b7c8e11";
 
     fn short(session: &str) -> &str {
         &session[..8]
@@ -4769,6 +4795,8 @@ mod tests {
         service: Kept<Option<ServiceSays>>,
         /// Folders whose list cannot be read, beside `unreadable` for every folder.
         unreadable_in: Kept<Vec<String>>,
+        /// Folders whose list answers only after so long (and then as it would have).
+        stalls_in: Kept<Vec<(String, Duration)>>,
     }
 
     /// The stand-in's own mark of the folder a row is listed under: absent for
@@ -4839,6 +4867,7 @@ mod tests {
                 removals_on_their_way: Default::default(),
                 service: Default::default(),
                 unreadable_in: Default::default(),
+                stalls_in: Default::default(),
             }
         }
 
@@ -5070,6 +5099,10 @@ mod tests {
                 let gate = self.list_gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
+                }
+                let stall = account.and_then(|folder| self.stalls_in.lock().unwrap().iter().find(|(there, _)| there == folder).map(|(_, stall)| *stall));
+                if let Some(stall) = stall {
+                    tokio::time::sleep(stall).await;
                 }
                 if self.unreadable.load(Ordering::SeqCst) || account.is_some_and(|folder| self.unreadable_in.lock().unwrap().iter().any(|f| f == folder)) {
                     return ok("the list, in a form nobody recorded".to_string());
@@ -5346,6 +5379,34 @@ mod tests {
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO, settle_again: Duration::ZERO };
             Runner::new(self.db.clone(), self.fake.clone(), self.checkouts(), self.queue.clone(), places).with_waits(waits)
+        }
+
+        /// A run of another project's task that has not ended, under the config folder
+        /// `folder`, and listed there at work: what shares Claude Code with this world's project.
+        async fn elsewhere(&self, folder: &str) -> i64 {
+            let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('other', 1, 'tasks/001.md', 'Task 1', 'running', 'now', 'now')")
+                .execute(self.db.pool())
+                .await
+                .unwrap()
+                .last_insert_rowid();
+            let name = "bhq-other-t1-r1-0e0e";
+            sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at, recovered_to, account_dir) VALUES (?, ?, ?, ?, 'then', 'then', ?)")
+                .bind(task)
+                .bind(name)
+                .bind(ELSEWHERE)
+                .bind(short(ELSEWHERE))
+                .bind(folder)
+                .execute(self.db.pool())
+                .await
+                .unwrap();
+            self.fake.show_in(Some(folder), ELSEWHERE, Some(name), Shown::Working, &self.path("other"));
+            task
+        }
+
+        /// Whether `claude` was asked anything under `folder`.
+        fn asked_under(&self, folder: &str) -> Vec<String> {
+            let mark = format!("@{folder}");
+            self.fake.calls().into_iter().filter(|call| call.ends_with(&mark)).collect()
         }
     }
 
@@ -5691,6 +5752,93 @@ mod tests {
         assert_eq!((retry.code, retry.run), ("account_changed", None));
         assert_eq!(w.one::<i64>("SELECT count(*) FROM runs").await, 1);
         assert_eq!(w.launches(), 1);
+    }
+
+    /// One config folder whose list does not answer holds up only what depends on it
+    /// (`f560e60a`). A run's own operations read its own folder's list and no other; a look at a
+    /// project's room reads the folders of that project's runs, and the one a start would run
+    /// under. Here another project's folder does not answer: this project's checkout is looked
+    /// at, two tasks are started, the project is paused and resumed, and a session is stopped and
+    /// removed, and that folder is never asked.
+    #[tokio::test]
+    async fn a_folder_that_does_not_answer_holds_up_nothing_of_another_projects_runs() {
+        let w = World::new().await;
+        let folder = w.path("elsewhere").display().to_string();
+        w.elsewhere(&folder).await;
+        w.fake.stalls_in.lock().unwrap().push((folder.clone(), Duration::from_secs(60)));
+        let second = w.new_task(2, "agreed").await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+            w.runner.check_setup_location("pilot").await.unwrap();
+            assert_eq!(word(&w.runner.start(second, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+            let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+            assert_eq!(paused.sessions.iter().map(|one| one.outcome).collect::<Vec<_>>(), ["stopped", "stopped"], "{paused:?}");
+            let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+            assert_eq!(resumed.continued.iter().map(|one| one.number).collect::<Vec<_>>(), [1, 2], "{resumed:?}");
+            assert_eq!(word(&w.runner.stop(w.task, Actor::User).await.unwrap()), (State::Succeeded, "stopped"));
+            assert_eq!(w.runner.remove(w.task, Actor::User, None).await.unwrap().state, State::Succeeded);
+        })
+        .await
+        .expect("nothing waited for the folder that does not answer");
+        assert_eq!(w.asked_under(&folder), [] as [String; 0]);
+    }
+
+    /// A start is confirmed in its own folder's list, read again and again for the time a new
+    /// session is given to show there (`Waits::listed`). Another folder whose list answers only
+    /// after that time takes none of it (EYES, plan review of `f560e60a`).
+    #[tokio::test]
+    async fn a_start_is_seen_in_its_own_folder_while_another_folder_is_slow_to_answer() {
+        let w = World::new().await;
+        let folder = w.path("elsewhere").display().to_string();
+        w.elsewhere(&folder).await;
+        w.fake.stalls_in.lock().unwrap().push((folder.clone(), Duration::from_secs(1)));
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsAndIsListedAtTheThirdLook);
+        let report = w.runner.start(w.task, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert_eq!(w.asked_under(&folder), [] as [String; 0]);
+    }
+
+    /// A start under a config folder whose list cannot be read launches nothing: the session it
+    /// would make is to be seen in that list and in no other. (Before, such a start was launched
+    /// when no run of that folder was left, and was then said not to be known.)
+    #[tokio::test]
+    async fn a_start_under_a_folder_whose_list_cannot_be_read_launches_nothing() {
+        let w = World::new().await;
+        let folder = w.path("home");
+        let account = folder.to_str().unwrap();
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![saved_row(&folder)])));
+        w.fake.unreadable_in.lock().unwrap().push(account.into());
+        let refused = runner.start_selected(w.task, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((refused.state, refused.code, refused.run), (State::Failed, "registry_unreadable", None), "{refused:?}");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs").await, 0);
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        // Once it can be read, the same start goes, under that folder.
+        w.fake.unreadable_in.lock().unwrap().clear();
+        let started = runner.start_selected(w.task, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(word(&started), (State::Succeeded, "started"), "{started:?}");
+        assert_eq!(w.one::<String>("SELECT account_dir FROM runs").await, account);
+    }
+
+    /// The same for a start that waits for room: while its folder's list cannot be read it
+    /// waits, as on a fault, and it is launched once the list can be read.
+    #[tokio::test]
+    async fn a_waiting_start_under_a_folder_whose_list_cannot_be_read_waits() {
+        let w = World::full().await;
+        let task = w.new_task(2, "agreed").await;
+        let folder = w.path("home");
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![saved_row(&folder)])));
+        let wait = runner.start_when(task, "brief", Actor::Controller, saved_selection(), None, WhenBusy::Wait).await.unwrap();
+        assert_eq!(wait.code, "waiting_for_room");
+        let request: i64 = w.one("SELECT id FROM start_requests").await;
+        w.room();
+        w.fake.unreadable_in.lock().unwrap().push(folder.display().to_string());
+        let tried = runner.try_waiting(request, brief).await.unwrap();
+        assert!(matches!(&tried, Tried::Waits { code, faulted: true } if code == "registry_unreadable"), "{tried:?}");
+        assert_eq!(w.launches(), 1);
+        w.fake.unreadable_in.lock().unwrap().clear();
+        let tried = runner.try_waiting(request, brief).await.unwrap();
+        assert!(matches!(&tried, Tried::Launched(report) if report.code == "started"), "{tried:?}");
     }
 
     #[tokio::test]
@@ -6110,7 +6258,7 @@ mod tests {
                         Shown::JustSetGoing => place.is_some(),
                         _ => false,
                     };
-                    assert_eq!(in_a_place_of_its_own(&Lists::of(listed), &run, &sight, &checkout), expected, "{how:?} {place:?} {recorded}");
+                    assert_eq!(in_a_place_of_its_own(&Lists::of_the_default(listed), &run, &sight, &checkout), expected, "{how:?} {place:?} {recorded}");
                 }
             }
         }

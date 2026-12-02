@@ -123,61 +123,76 @@ pub fn read(reply: &CliReply) -> Option<Registry> {
     parse(&reply.stdout).ok()
 }
 
-/// Session lists by config folder. Every live account and the default must be readable
-/// before their state is used. A watcher also looks for late workers in accounts whose last
-/// run recently ended. Those observations cannot affect project capacity.
+/// Session lists by config folder (`None`: Claude Code's default folder),
+/// each read on its own and kept apart. A run's session is listed under its
+/// own folder and no other, so a folder's list is evidence about that
+/// folder's sessions alone: a reader reads the folders it needs and no more
+/// (`runner::Runner::listed_in`, `listed_for`), and one folder that cannot
+/// be read, or is slow to answer, leaves the others' lists as they were.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Lists {
-    /// The default folder's list.
-    default: Registry,
-    /// The other folders' lists, each under its folder as the run stores it.
-    // An unreadable account is retained here only when watched solely for a late worker.
-    others: Vec<(String, Option<Registry>)>,
+    /// Each folder asked for, once, with its list, or `None` when it could not be read.
+    lists: Vec<(Option<String>, Option<Registry>)>,
 }
 
 impl Lists {
+    /// The lists of `folders`, each folder once, read at once.
+    pub(crate) async fn of(cli: &dyn crate::native::claude_cli::ClaudeCli, folders: impl IntoIterator<Item = Option<String>>) -> Self {
+        let mut asked: Vec<Option<String>> = Vec::new();
+        for folder in folders {
+            if !asked.contains(&folder) {
+                asked.push(folder);
+            }
+        }
+        let reads = asked.into_iter().map(|folder| async move {
+            let list = read(&cli.agents(folder.as_deref()).await);
+            (folder, list)
+        });
+        Self { lists: futures::future::join_all(reads).await }
+    }
+
+    /// What the watcher looks at: the default folder's list, each folder a run
+    /// that has not ended uses, and each folder whose last run ended after
+    /// `include_ended_since` (a worker can still come late there; what is seen
+    /// there cannot affect a project's room). `None` when the runs cannot be
+    /// read, or when the default folder's list or the list of a folder with
+    /// a run that has not ended cannot be.
     pub(crate) async fn read(db: &crate::native::db::NativeDb, cli: &dyn crate::native::claude_cli::ClaudeCli, include_ended_since: Option<&str>) -> Option<Self> {
         let folders: Vec<(String, bool)> = sqlx::query_as(
             "SELECT account_dir, MAX(ended_at IS NULL) FROM runs
              WHERE account_dir IS NOT NULL AND (ended_at IS NULL OR ended_at > ?)
              GROUP BY account_dir ORDER BY account_dir",
         ).bind(include_ended_since).fetch_all(db.pool()).await.ok()?;
-        let reads = folders.into_iter().map(|(folder, active)| async move {
-            let local = read(&cli.agents(Some(&folder)).await);
-            if active && local.is_none() { return None; }
-            Some((folder, local))
-        });
-        let (default, others) = futures::join!(cli.agents(None), futures::future::join_all(reads));
-        Some(Self { default: read(&default)?, others: others.into_iter().collect::<Option<_>>()? })
+        let lists = Self::of(cli, std::iter::once(None).chain(folders.iter().map(|(folder, _)| Some(folder.clone())))).await;
+        let needed = |folder: &Option<String>| folder.as_ref().is_none_or(|folder| folders.iter().any(|(there, active)| *active && there == folder));
+        if lists.lists.iter().any(|(folder, list)| list.is_none() && needed(folder)) {
+            return None;
+        }
+        Some(lists)
     }
 
-    /// Whether the watcher also read every account observed solely for late workers.
+    /// Whether every folder asked for was read.
     pub(crate) fn complete(&self) -> bool {
-        self.others.iter().all(|(_, list)| list.is_some())
+        self.lists.iter().all(|(_, list)| list.is_some())
     }
 
     /// The default folder's list alone: what a build before folders read.
     #[cfg(test)]
-    pub(super) fn of(default: Registry) -> Self {
-        Self { default, others: Vec::new() }
+    pub(super) fn of_the_default(default: Registry) -> Self {
+        Self { lists: vec![(None, Some(default))] }
     }
 
     /// The list of `folder` (`None`: the default folder), or `None` when that
     /// folder's list was not read: what it shows is then not known, as a list
     /// that could not be read is, never "nothing there".
     pub fn in_folder(&self, folder: Option<&str>) -> Option<&Registry> {
-        match folder {
-            None => Some(&self.default),
-            Some(folder) => self.others.iter().find(|(there, _)| there == folder).and_then(|(_, list)| list.as_ref()),
-        }
+        self.lists.iter().find(|(there, _)| there.as_deref() == folder).and_then(|(_, list)| list.as_ref())
     }
 
     /// Every list that was read, with its folder.
     pub fn each(&self) -> impl Iterator<Item = (Option<&str>, &Registry)> {
-        std::iter::once((None, &self.default)).chain(self.others.iter().filter_map(|(folder, list)| Some((Some(folder.as_str()), list.as_ref()?))))
+        self.lists.iter().filter_map(|(folder, list)| Some((folder.as_deref(), list.as_ref()?)))
     }
-
-
 }
 
 /// What the run's own folder's list shows of its session: [`sight`] in the
@@ -701,7 +716,7 @@ mod tests {
             r#"[{{"cwd": "/private/tmp/repo", "id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "pid": 38296, "sessionId": "{OURS}", "state": "working", "status": "busy"}}, {{}}]"#
         ))
         .unwrap();
-        let lists = Lists { default: stopped, others: vec![("/accounts/second".into(), Some(second))] };
+        let lists = Lists { lists: vec![(None, Some(stopped)), (Some("/accounts/second".into()), Some(second))] };
         assert_eq!(sight_in(Some(&lists), None, OURS), Sight::NoProcess);
         assert_eq!(sight_in(Some(&lists), Some("/accounts/second"), OURS), Sight::Working);
         assert_eq!(sight_and_why_in(Some(&lists), Some("/accounts/third"), OURS), (Sight::Unknown, Some(Unclear::Unread)));

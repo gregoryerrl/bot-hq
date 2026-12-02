@@ -472,6 +472,17 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **Native tasks: a config folder whose list of sessions cannot be read no
+  longer stops the tasks of other folders.** A task's own operations (Stop,
+  drop, Pause, Resume's continue, removal, Deliver now's stop, and seeing a
+  start, a wake or a stop through) read its own folder's list alone. A start,
+  a wake and a terminal that wakes read the folders of the project's tasks
+  and the one the start would run under. A folder that only another project
+  uses is not read for them, so one that cannot be read, or answers slowly,
+  holds up nothing of the rest. A start under a folder whose list cannot be
+  read is refused before anything is launched (a waiting start waits), where
+  it could be launched before and then said to be not known.
+
 - A session can accept messages and watch wakes again when its runtime confirms
   the holder's turn has already ended. Recovery posts a system notice and a
   `ring_recovered` event for controller watches. A silent participant keeps its

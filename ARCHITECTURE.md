@@ -3222,14 +3222,27 @@ folder; its runs are in the Context Library's notes, not here.
   The start records the request and resolved choice in its operation.
   Every later command takes its folder from the run, including service
   status, stop, wake, attach and removal. The default uses Claude Code's
-  usual environment. `Lists::read` reads the default list and one list per
-  distinct active account folder in parallel. Capacity spans accounts. An
-  unreadable list keeps capacity unknown, and session identities and copies
-  are checked only in the run's own list. During the late-worker observation
-  window the watcher also reads accounts whose last run recently ended.
-  An unavailable ended account is reported as an incomplete look while
-  active accounts keep their own sightings. The watcher reads records and
-  hook hints under that account's `projects/` folder.
+  usual environment. Each folder's list is read on its own and kept apart
+  (`Lists`), and only where it is evidence: a run's session is listed under
+  its own folder alone. An operation on one run (stop, drop, Pause's stop,
+  Resume's continue, removal, release, Deliver now's stop, and seeing a
+  start, a placing, a wake or a stop through) reads that run's folder alone
+  (`Runner::listed_in`), so another folder that cannot be read, or is slow
+  to answer, takes none of the time the operation is given. A look at a
+  project's room (a start, a waiting start, a wake, a terminal that wakes,
+  the setup terminal's checkout check) reads the folders of the project's
+  runs that have not ended and the folder a start would launch under
+  (`Runner::listed_for`): capacity spans accounts within the project. An
+  unreadable list in that scope keeps capacity unknown, and a start under a
+  folder whose list cannot be read is refused before anything is reserved
+  (a waiting start waits). Session identities and copies are checked only in
+  the run's own list. The watcher reads the default list, each folder in use
+  and, during the late-worker observation window, accounts whose last run
+  recently ended, all at once at each look: a folder that does not answer
+  holds that look up to the command's time limit (20 seconds). An
+  unavailable ended account is reported as an incomplete look while active
+  accounts keep their own sightings. The watcher reads records and hook
+  hints under that account's `projects/` folder.
 - **Launch settings and the turn-end hook.** A task is started with a settings
   file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
   their checkout, whole, plus one `Stop` hook after any of their own. Nothing
