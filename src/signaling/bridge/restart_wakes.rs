@@ -215,9 +215,9 @@ impl SignalingBridge {
             let Some(outcome) = status::outcome(&steps) else {
                 let pending = r.clone();
                 let home = local.clone();
-                if let Err(error) =
-                    tokio::task::spawn_blocking(move || status::settle_orphan(&home, &pending))
-                        .await?
+                if let Some(Err(error)) = self
+                    .restart_housekeeping(move || status::settle_orphan(&home, &pending))
+                    .await?
                 {
                     tracing::warn!(restart=%r.id, %error, "cannot settle unfinished restart");
                 }

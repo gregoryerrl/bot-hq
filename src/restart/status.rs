@@ -59,7 +59,8 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
 
 pub(crate) fn settle_orphan(local: &Path, record: &Record) -> Result<()> {
     use super::record::Owner;
-    if Owner::is_held(local)? {
+    // A legacy installer owns the installation: nothing to settle yet.
+    if Owner::is_held(local)? || local.join("restart38.owner").try_exists()? {
         return Ok(());
     }
     let owner = match Owner::take(local) {
@@ -191,6 +192,19 @@ mod tests {
         record::{Owner, Request},
         repository::Revision,
     };
+    #[test]
+    fn an_orphan_is_left_alone_while_a_legacy_installer_owns_the_installation() {
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner
+            .schedule(&crate::restart::record::tests::request())
+            .unwrap();
+        owner.release().unwrap();
+        std::fs::create_dir(local.path().join("restart38.owner")).unwrap();
+        settle_orphan(local.path(), &record).unwrap();
+        assert!(outcome(&record.milestones().unwrap()).is_none());
+    }
+
     #[test]
     fn reads_bounded_history_and_preserves_the_terminal_outcome_after_alarm_activity() {
         let local = tempfile::tempdir().unwrap();

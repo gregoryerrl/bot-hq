@@ -89,12 +89,12 @@ impl SignalingBridge {
                 if Instant::now() >= maintain_at {
                     if let Some(data) = bridge.data_dir() {
                         let local = data.join(".local");
-                        match tokio::task::spawn_blocking(move || {
-                            crate::restart::retention::sweep(&local)
-                        })
-                        .await
+                        match bridge
+                            .restart_housekeeping(move || crate::restart::retention::sweep(&local))
+                            .await
                         {
-                            Ok(Ok(removed)) => {
+                            Ok(None) => (), // a request holds it; next round
+                            Ok(Some(Ok(removed))) => {
                                 for id in removed {
                                     done.remove(&id);
                                 }

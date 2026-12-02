@@ -349,6 +349,8 @@ fn waiting_helper(dir: &Path, ready_file: &str, finish_file: &str) -> Child {
 #[derive(Clone, Copy, PartialEq)]
 enum Finish {
     Go,
+    /// As Go, with retention holding the installation lock as it is asked.
+    Contended,
     StopReturns,
     StopStalls,
     StopMismatched,
@@ -412,8 +414,26 @@ async fn scheduled_handover(finish: Finish) {
     let mut queue = bridge.restart_receiver().unwrap();
     let args = serde_json::json!({"action":"restart","branch":revision.branch,"commit":revision.commit,
         "review":revision.review,"request_id":"handover-fixture","alarm":false});
-    let scheduled = driver_rpc(&f.state, args.clone()).await.unwrap();
-    assert_eq!(scheduled["result"]["status"], "scheduled");
+    let scheduled = if finish == Finish::Contended {
+        let home = local.clone();
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let housekeeping = bridge.restart_housekeeping(move || {
+            let owner = crate::restart::record::Owner::take(&home).unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            owner.release().unwrap();
+        });
+        let request = async {
+            holding.await.unwrap();
+            driver_rpc(&f.state, args.clone()).await.unwrap()
+        };
+        let (kept, scheduled) = tokio::join!(housekeeping, request);
+        assert!(kept.unwrap().is_some(), "housekeeping ran");
+        scheduled
+    } else {
+        driver_rpc(&f.state, args.clone()).await.unwrap()
+    };
+    assert_eq!(scheduled["result"]["status"], "scheduled", "{scheduled}");
     let repeated = driver_rpc(&f.state, args).await.unwrap();
     assert_eq!(
         repeated["result"]["restart_id"],
@@ -489,7 +509,7 @@ async fn scheduled_handover(finish: Finish) {
     }
     let steps = job.record.milestones().unwrap();
     let has = |name: &str| steps.iter().any(|s| s.step == name);
-    if finish == Finish::Go || stop_failure {
+    if matches!(finish, Finish::Go | Finish::Contended) || stop_failure {
         result.unwrap();
         assert_eq!(attempt.decision().unwrap(), Some(Verdict::Go));
         assert!(has("go") && bridge.restart_barrier.deals_parked());
@@ -596,6 +616,11 @@ async fn scheduled_handover(finish: Finish) {
 #[tokio::test]
 async fn a_scheduled_restart_fast_forwards_then_authorizes_only_its_attempt() {
     scheduled_handover(Finish::Go).await;
+}
+
+#[tokio::test]
+async fn a_request_waits_for_retention_holding_the_installation_lock() {
+    scheduled_handover(Finish::Contended).await;
 }
 
 #[tokio::test]

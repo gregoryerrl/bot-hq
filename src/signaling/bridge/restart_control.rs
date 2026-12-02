@@ -35,6 +35,9 @@ pub(super) struct Coordinator {
     sender: std::sync::OnceLock<tokio::sync::mpsc::Sender<Work>>,
     active: std::sync::Mutex<Option<Active>>,
     requests: tokio::sync::Mutex<()>,
+    /// Held by a restart request across its preview and claim. Housekeeping
+    /// that takes the installation lock skips a round while it is held.
+    housekeeping: std::sync::Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     checkout: std::sync::OnceLock<(std::path::PathBuf, crate::core::build_info::BuildManifest)>,
 }
@@ -68,6 +71,26 @@ impl SignalingBridge {
         manifest: crate::core::build_info::BuildManifest,
     ) {
         self.restarts.checkout.set((repo, manifest)).unwrap();
+    }
+
+    /// Run housekeeping that takes the installation lock (retention, an
+    /// orphan's settlement) on a blocking thread, unless a restart request is
+    /// being handled. `None`: skipped this round.
+    #[cfg(unix)]
+    pub(crate) async fn restart_housekeeping<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Option<T>> {
+        let Ok(held) = self.restarts.housekeeping.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            tokio::task::spawn_blocking(move || {
+                let _held = held;
+                work()
+            })
+            .await?,
+        ))
     }
 
     #[cfg(unix)]
@@ -383,6 +406,9 @@ impl SignalingBridge {
                     set_audit(storage, audit, &detail).await?;
                 }
             }
+            // Housekeeping does not take the installation lock while this
+            // request previews and claims it.
+            let _housekeeping = self.restarts.housekeeping.lock().await;
             let mut preview = preflight::check(
                 storage,
                 data,
