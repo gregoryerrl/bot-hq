@@ -232,17 +232,38 @@ impl BuildTree<'_> {
     ) -> Result<()> {
         ensure!(!*cancel.borrow(), "build cancelled");
         isolated_target(&self.target, &self.repo)?;
-        let child = cmd
+        // The group outlives an app that exits: announce it before it can
+        // exist, then name it, so a later cleanup never mistakes a group it
+        // cannot see for one that has ended.
+        let marker = self.record.dir.join("build-group.json");
+        write_json(&marker, &None::<super::procs::Process>, false)?;
+        let child = match cmd
             .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?)
             .spawn()
-            .context("start build command")?;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                fs::remove_file(&marker)?;
+                return Err(anyhow::Error::from(error).context("start build command"));
+            }
+        };
+        if let Some(Ok(Some((leader, _)))) = child.id().map(super::procs::observe) {
+            write_json(&marker, &Some(leader), false)?;
+        }
         let status =
             crate::policy::command_run::wait_for_build(child, cancel, Duration::from_secs(7200))
-                .await?;
+                .await;
+        // Only a confirmed drain unnames the group. After an error (a
+        // cancellation, a deadline, cleanup unconfirmed) it stays named, and
+        // a later cleanup reclaims nothing until a probe finds it gone.
+        if status.is_ok() {
+            fs::remove_file(&marker)?;
+        }
+        let status = status?;
         ensure!(
             status.success(),
             "build command failed ({status}); see build.log"
@@ -491,6 +512,114 @@ where
     Ok(built)
 }
 
+/// For a record whose app ended during its build: once the build command's
+/// process group (which outlives an app that exits) has ended by itself,
+/// remove the Cargo cache it borrowed and never returned. Nothing is
+/// signalled: the group's leader is no longer this app's child, so its id
+/// cannot be bound to it. False: the group still runs; try again later.
+pub(crate) fn reclaim_abandoned(record: &Record) -> Result<bool> {
+    let marker = record.dir.join("build-group.json");
+    let marked = match fs::symlink_metadata(&marker) {
+        Ok(_) => {
+            // None: a start was announced and its group never named.
+            let leader: Option<super::procs::Process> = read_json(&marker)?;
+            if !leader
+                .as_ref()
+                .map(group_gone)
+                .transpose()?
+                .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    reclaim_cache(record)?;
+    // Last: a failure above leaves the marker for the next pass.
+    if marked {
+        fs::remove_file(&marker)?;
+    }
+    Ok(true)
+}
+
+fn reclaim_cache(record: &Record) -> Result<()> {
+    let receipt = record.dir.join("cargo-cache.json");
+    if !receipt.try_exists()? {
+        return Ok(());
+    }
+    let name: String = read_json(&receipt)?;
+    ensure!(
+        name.starts_with("target-r")
+            && name.len() < 110
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+        "invalid build cache record"
+    );
+    let steps = record.milestones()?;
+    if steps.iter().any(|s| {
+        matches!(s.step.as_str(), "cache-returned" | "cache-reclaimed") && s.detail == name
+    }) {
+        return Ok(());
+    }
+    let root = record
+        .dir
+        .ancestors()
+        .nth(2)
+        .context("restart has no data home")?
+        .join("restart-build");
+    if read_json::<String>(&root.join("ready.json")).is_ok_and(|ready| ready == name) {
+        return Ok(()); // returned, though its milestone was not written
+    }
+    let cache = root.join(&name);
+    match fs::symlink_metadata(&cache) {
+        Ok(md) if md.is_dir() => {
+            fs::remove_dir_all(&cache)?;
+            record.mark("cache-reclaimed", &name)?;
+        }
+        Ok(_) => bail!("build cache is not a directory"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Reclaim the caches of ended records whose abandoned build group has
+/// since ended by itself. Returns the records reclaimed.
+pub(crate) fn reclaim_pending(local: &Path) -> Result<Vec<String>> {
+    let mut reclaimed = Vec::new();
+    for record in super::status::records(local)? {
+        if !record.dir.join("build-group.json").try_exists()? {
+            continue;
+        }
+        let ended = record
+            .milestones()
+            .is_ok_and(|steps| super::status::outcome(&steps).is_some());
+        if !ended {
+            continue; // its owner, or its settlement, handles it
+        }
+        match reclaim_abandoned(&record) {
+            Ok(true) => reclaimed.push(record.id.clone()),
+            Ok(false) => (),
+            Err(error) => {
+                tracing::warn!(restart=%record.id, %error, "build cache reclaim will retry")
+            }
+        }
+    }
+    Ok(reclaimed)
+}
+
+/// Whether no member of the recorded build command's group remains. A probe
+/// only: a group id taken over by an unrelated group reads as live.
+fn group_gone(leader: &super::procs::Process) -> Result<bool> {
+    let group = i32::try_from(leader.pid)?;
+    // SAFETY: signal 0 delivers nothing; it only probes for a member.
+    if unsafe { libc::killpg(group, 0) } == 0 {
+        return Ok(false);
+    }
+    Ok(io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,6 +809,8 @@ echo 'npm fixture'
         assert!(fs::read_to_string(f.record.dir.join("build.log"))
             .unwrap()
             .contains("npm fixture"));
+        // Every command's group drained: nothing is left for a cleanup.
+        assert!(!f.record.dir.join("build-group.json").exists());
         f.unchanged();
     }
 
@@ -823,6 +954,11 @@ echo 'npm fixture'
             .unwrap();
         assert!(crate::process::is_gone(pid));
         assert!(!f.record.dir.join("candidate").exists());
+        // A wait that ended in an error keeps the group named: only a
+        // confirmed drain removes it, and a later cleanup probes the group.
+        let named: Option<crate::restart::procs::Process> =
+            read_json(&f.record.dir.join("build-group.json")).unwrap();
+        assert!(named.is_some());
         f.unchanged();
     }
 
@@ -898,5 +1034,173 @@ echo 'npm fixture'
             CargoCache::borrow(cache_root, &third).unwrap().name,
             clean.name
         );
+    }
+
+    /// As the reconciler does every 3 s: its milestone lock does not wait,
+    /// and a fork elsewhere in the test process can hold it for a moment.
+    fn settle(local: &Path, record: &Record) {
+        for _ in 0..50 {
+            if crate::restart::status::settle_orphan(local, record).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        crate::restart::status::settle_orphan(local, record).unwrap();
+    }
+
+    #[test]
+    fn an_abandoned_build_cache_is_reclaimed_once_its_group_is_gone() {
+        use crate::restart::{procs, record::tests::request, status};
+        use std::os::unix::process::CommandExt;
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        record.mark("build-begun", "").unwrap();
+        let name = format!("target-{}", record.id);
+        write_json(&record.dir.join("cargo-cache.json"), &name, true).unwrap();
+        let cache = local.path().join("restart-build").join(&name);
+        fs::create_dir_all(cache.join("release")).unwrap();
+        fs::write(cache.join("release/partial"), "half a build").unwrap();
+        // The build command, in its own group, outlives the app.
+        let mut build = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // A failing run must not leave the process behind.
+        struct Stop(u32);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                // SAFETY: our own child, not yet reaped while this guard lives.
+                unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+            }
+        }
+        let stop = Stop(build.id());
+        let group = procs::observe(build.id()).unwrap().unwrap().0;
+        let marker = record.dir.join("build-group.json");
+        write_json(&marker, &group, false).unwrap();
+        owner.release().unwrap(); // the app exited
+
+        // Settlement neither signals the live group nor touches its cache.
+        settle(local.path(), &record);
+        assert!(build.try_wait().unwrap().is_none(), "nothing was signalled");
+        assert!(cache.is_dir() && marker.exists());
+        let steps = record.milestones().unwrap();
+        assert_eq!(status::outcome(&steps).unwrap().step, "ended-unfinished");
+        assert!(steps.iter().any(|s| s.step == "build-still-running"));
+        assert!(reclaim_pending(local.path()).unwrap().is_empty());
+        assert!(cache.is_dir());
+
+        // The build ends by itself; a later housekeeping pass reclaims.
+        build.kill().unwrap();
+        build.wait().unwrap();
+        std::mem::forget(stop); // reaped: nothing left to stop
+        assert_eq!(
+            reclaim_pending(local.path()).unwrap(),
+            vec![record.id.clone()]
+        );
+        assert!(!cache.exists() && !marker.exists());
+        let steps = record.milestones().unwrap();
+        let shown =
+            serde_json::to_value(crate::restart::retention::assets(&record, &steps).unwrap())
+                .unwrap();
+        assert_eq!(shown["cargo_cache"]["reclaimed"], true);
+        assert!(record
+            .milestones()
+            .unwrap()
+            .iter()
+            .any(|s| s.step == "cache-reclaimed" && s.detail == name));
+        assert!(reclaim_pending(local.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_build_whose_leader_was_never_recorded_keeps_its_cache() {
+        use crate::restart::{record::tests::request, status};
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        let name = format!("target-{}", record.id);
+        write_json(&record.dir.join("cargo-cache.json"), &name, true).unwrap();
+        let cache = local.path().join("restart-build").join(&name);
+        fs::create_dir_all(&cache).unwrap();
+        // The app ended after announcing a start and before naming its group.
+        write_json(
+            &record.dir.join("build-group.json"),
+            &None::<crate::restart::procs::Process>,
+            false,
+        )
+        .unwrap();
+        owner.release().unwrap();
+        settle(local.path(), &record);
+        assert!(reclaim_pending(local.path()).unwrap().is_empty());
+        assert!(cache.is_dir());
+        assert_eq!(
+            status::outcome(&record.milestones().unwrap()).unwrap().step,
+            "ended-unfinished"
+        );
+    }
+
+    #[test]
+    fn a_reclaim_that_fails_after_the_group_ended_is_retried() {
+        use crate::restart::{procs, record::tests::request};
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        let name = format!("target-{}", record.id);
+        write_json(&record.dir.join("cargo-cache.json"), &name, true).unwrap();
+        let root = local.path().join("restart-build");
+        fs::create_dir_all(&root).unwrap();
+        // Not a directory: the removal fails after the group is known gone.
+        fs::write(root.join(&name), "in the way").unwrap();
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let leader = procs::observe(ended.id()).unwrap().unwrap().0;
+        ended.wait().unwrap();
+        let marker = record.dir.join("build-group.json");
+        write_json(&marker, &Some(leader), false).unwrap();
+        owner.release().unwrap();
+        settle(local.path(), &record);
+        assert!(record
+            .milestones()
+            .unwrap()
+            .iter()
+            .any(|s| s.step == "reclaim-failed"));
+        assert!(marker.exists(), "kept for the next pass");
+        fs::remove_file(root.join(&name)).unwrap();
+        fs::create_dir(root.join(&name)).unwrap();
+        assert_eq!(
+            reclaim_pending(local.path()).unwrap(),
+            vec![record.id.clone()]
+        );
+        assert!(!root.join(&name).exists() && !marker.exists());
+    }
+
+    #[test]
+    fn a_failed_reclaim_still_settles_the_record() {
+        use crate::restart::{record::tests::request, status};
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        write_json(&record.dir.join("cargo-cache.json"), &"../elsewhere", true).unwrap();
+        owner.release().unwrap();
+        settle(local.path(), &record);
+        let steps = record.milestones().unwrap();
+        assert_eq!(status::outcome(&steps).unwrap().step, "ended-unfinished");
+        assert!(steps.iter().any(|s| s.step == "reclaim-failed"));
+    }
+
+    #[test]
+    fn a_returned_cache_is_not_reclaimed() {
+        use crate::restart::record::tests::request;
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        let name = format!("target-{}", record.id);
+        write_json(&record.dir.join("cargo-cache.json"), &name, true).unwrap();
+        let cache = local.path().join("restart-build").join(&name);
+        fs::create_dir_all(&cache).unwrap();
+        record.mark("cache-returned", &name).unwrap();
+        owner.release().unwrap();
+        reclaim_abandoned(&record).unwrap();
+        assert!(cache.is_dir());
     }
 }

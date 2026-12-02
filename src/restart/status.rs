@@ -70,6 +70,20 @@ pub(crate) fn settle_orphan(local: &Path, record: &Record) -> Result<()> {
     };
     let steps = record.milestones()?;
     if outcome(&steps).is_none() && !super::handover::helpers_running(record)? {
+        // Best effort: a cleanup that fails must not leave the record
+        // unfinished, which would refuse every later restart.
+        match super::build::reclaim_abandoned(record) {
+            Ok(true) => (),
+            Ok(false) => {
+                let _ = record.mark(
+                    "build-still-running",
+                    "the abandoned build is not confirmed ended; its cache is kept until it is",
+                );
+            }
+            Err(error) => {
+                let _ = record.mark("reclaim-failed", &format!("{error:#}"));
+            }
+        }
         record.try_mark(
             "ended-unfinished",
             steps.last().map_or("unknown", |step| &step.step),

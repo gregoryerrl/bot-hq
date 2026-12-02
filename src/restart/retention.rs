@@ -76,6 +76,8 @@ pub(crate) struct BuildAssets {
 struct Cache {
     path: std::path::PathBuf,
     returned: bool,
+    /// Removed after its build was abandoned: the path no longer exists.
+    reclaimed: bool,
 }
 
 pub(crate) fn assets(record: &Record, steps: &[super::record::Milestone]) -> Result<BuildAssets> {
@@ -98,6 +100,9 @@ pub(crate) fn assets(record: &Record, steps: &[super::record::Milestone]) -> Res
             || steps
                 .iter()
                 .any(|s| s.step == "cache-returned" && s.detail == name);
+        let reclaimed = steps
+            .iter()
+            .any(|s| s.step == "cache-reclaimed" && s.detail == name);
         let path = record
             .dir
             .ancestors()
@@ -105,7 +110,11 @@ pub(crate) fn assets(record: &Record, steps: &[super::record::Milestone]) -> Res
             .context("missing local root")?
             .join("restart-build")
             .join(name);
-        Some(Cache { path, returned })
+        Some(Cache {
+            path,
+            returned,
+            reclaimed,
+        })
     } else {
         None
     };
@@ -214,6 +223,7 @@ impl Inventory {
                             | "state.lock"
                             | "build.log"
                             | "cargo-cache.json"
+                            | "build-group.json"
                             | "candidate"
                             | "bot-hq"
                             | "planner-before.db"

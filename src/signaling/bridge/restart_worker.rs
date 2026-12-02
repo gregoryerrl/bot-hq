@@ -90,7 +90,12 @@ impl SignalingBridge {
                     if let Some(data) = bridge.data_dir() {
                         let local = data.join(".local");
                         match bridge
-                            .restart_housekeeping(move || crate::restart::retention::sweep(&local))
+                            .restart_housekeeping(move || {
+                                if let Err(error) = crate::restart::build::reclaim_pending(&local) {
+                                    tracing::warn!(%error, "build cache reclaim will retry");
+                                }
+                                crate::restart::retention::sweep(&local)
+                            })
                             .await
                         {
                             Ok(None) => (), // a request holds it; next round
