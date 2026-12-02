@@ -253,6 +253,7 @@ pub enum SignalingEvent {
     /// message last, one release. Internal plumbing: the UI never sees this.
     StagedDeliveryDue {
         session_id: String,
+        finished: Arc<AtomicBool>,
     },
     /// A staged user response was delivered (posted + released). The UI
     /// clears its Stage toggle, drops the draft, and un-stages tray picks.
@@ -1376,10 +1377,19 @@ impl SignalingBridge {
 
     /// The ring reached a boundary with a stage pending: hand delivery to the
     /// app layer (main.rs routes this to `AppState::deliver_staged`).
-    pub fn notify_staged_delivery_due(&self, session_id: &str) {
+    pub fn notify_staged_delivery_due(&self, session_id: &str) -> Weak<AtomicBool> {
+        let finished = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::downgrade(&finished);
         let _ = self.event_tx.send(SignalingEvent::StagedDeliveryDue {
-            session_id: session_id.to_string(),
+            session_id: session_id.to_string(), finished,
         });
+        delivery
+    }
+
+    pub async fn finish_staged_delivery(&self, session_id: &str, finished: Arc<AtomicBool>) {
+        if let Some(tx) = self.session_ring(session_id).await {
+            let _ = tx.send(crate::core::sequencer::SequencerCommand::StageDeliveryFinished(finished)).await;
+        }
     }
 
     /// A staged response was posted + released — the UI clears its toggle,

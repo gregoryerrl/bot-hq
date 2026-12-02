@@ -700,10 +700,11 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                                 core.stray_turn(&session_id, &agent, epoch, Some(incarnation)).await;
                             });
                         }
-                        SignalingEvent::StagedDeliveryDue { session_id } => {
+                        SignalingEvent::StagedDeliveryDue { session_id, finished } => {
                             // The ring reached a boundary with a stage
                             // pending: deliver it through the one send path.
                             core_for_worker.deliver_staged(&session_id).await;
+                            core_for_worker.bridge.finish_staged_delivery(&session_id, finished).await;
                         }
                         SignalingEvent::AgentAdvancePhase { session_id, target, .. } => {
                             match bot_hq::core::ipav::IpavPhase::parse(&target) {

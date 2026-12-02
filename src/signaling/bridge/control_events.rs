@@ -535,7 +535,7 @@ mod tests {
             SignalingEvent::AgentContext { session_id: "t".into(), agent: "hands".into(), used_tokens: 1, context_window: 2 },
             SignalingEvent::SessionAttention { session_id: "t".into(), state: None },
             SignalingEvent::StageDelivered { session_id: "t".into() },
-            SignalingEvent::StagedDeliveryDue { session_id: "t".into() },
+            SignalingEvent::StagedDeliveryDue { session_id: "t".into(), finished: Default::default() },
             SignalingEvent::HaltAcked { session_id: "t".into(), agent: "hands".into(), incarnation: None, temporary: false },
             SignalingEvent::SessionCloseRequest { session_id: "t".into(), agent: "hands".into(), archive: false },
         ] {

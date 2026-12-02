@@ -1187,6 +1187,8 @@ pub enum SequencerCommand {
     /// races this command finds nothing to deliver and simply yields — an
     /// idle ring under an open box, which is what an editing user wants.
     MessageUnstaged,
+    /// Queued by the stage worker after the release, cancellation or failure.
+    StageDeliveryFinished(Arc<std::sync::atomic::AtomicBool>),
     /// A participant's stdin, arriving after the task was spawned.
     ///
     /// The map in [`SequencerDeps`] is owned by [`run_sequencer`], so this is
@@ -1546,7 +1548,7 @@ struct RingState {
     /// then arrives as an ordinary `UserMessage` milliseconds later, so a
     /// staged send lands exactly like a typed one — never mid-turn, never
     /// superseding the holder.
-    staged_pending: bool,
+    staged_pending: StagedResponse,
     /// **The halted holder whose completion is still owed** (round 10, B1).
     ///
     /// A halt declared by the holder ends its turn ring-side at once (`holder`
@@ -1932,7 +1934,7 @@ impl RingState {
                         // the staged send is the user's message, which is
                         // also what breaks the spin.
                         deliver_staged_if_pending(deps, &mut self.staged_pending).await;
-                    } else if self.staged_pending {
+                    } else if self.staged_pending.queued {
                         // The boundary the Stage toggle was waiting for:
                         // PARK instead of dealing (the same yield a halt
                         // takes) and hand delivery to the app layer. The
@@ -2205,6 +2207,10 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         // lifecycle owner retires only AFTER that acknowledgement; no recursive
         // read lease here (advance may acquire a queued summons' lease).
         if incarnation.as_ref().is_some_and(|i| !i.is_active()) { continue; }
+        if let SequencerCommand::StageDeliveryFinished(done) = cmd {
+            done.store(true, std::sync::atomic::Ordering::Release);
+            continue;
+        }
         if let SequencerCommand::RosterBoundary(command) = cmd {
             handle_roster_boundary(&mut deps, &mut rx, &mut state, command).await;
             continue;
@@ -2261,7 +2267,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             state.pause_releases_pending = state.pause_releases_pending.saturating_sub(1);
         }
         match cmd {
-            SequencerCommand::SessionEnded(_) => unreachable!("handled before holds"),
+            SequencerCommand::StageDeliveryFinished(_) | SequencerCommand::SessionEnded(_) => unreachable!("handled before holds"),
             SequencerCommand::FromIncarnation { .. } => unreachable!("nested incarnation envelope"),
             SequencerCommand::RosterBoundary(_) => unreachable!("handled above the pause gate"),
             SequencerCommand::TurnComplete {
@@ -2420,6 +2426,8 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     Some("a turn is live")
                 } else if !state.open_gates.is_empty() {
                     Some("a gate is open")
+                } else if state.staged_pending.delivering() {
+                    Some("the staged response owns this boundary")
                 } else if state.pause_releases_pending != 0 || state.boundary.is_some() {
                     Some("a release is in progress")
                 } else if standing_halt {
@@ -2454,7 +2462,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 // No holder during boot, but no boundary either: every pump is
                 // still orienting and a turn dealt now could never complete.
                 // Held until `BootEnded` (feedback #10).
-                state.staged_pending = true;
+                state.staged_pending.queued = true;
                 debug!(
                     session = %deps.session_id,
                     "sequencer: message staged during boot; delivers when boot ends"
@@ -2521,7 +2529,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 if state.boundary.is_some() {
                     // Replay may also contain Unstaged. Let the fence observe
                     // the final intent before asking AppState to deliver it.
-                    state.staged_pending = true;
+                    state.staged_pending.queued = true;
                 } else if state.holder.is_none() && state.pause_releases_pending == 0 {
                     // No turn in flight — the ring is parked, yielded, or
                     // between deals. There is no boundary to wait for:
@@ -2530,11 +2538,10 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                         session = %deps.session_id,
                         "sequencer: message staged with no turn in flight; delivering now"
                     );
-                    if let Some(bridge) = deps.bridge.as_ref() {
-                        bridge.notify_staged_delivery_due(&deps.session_id);
-                    }
+                    state.staged_pending.queued = true;
+                    deliver_staged_if_pending(&deps, &mut state.staged_pending).await;
                 } else {
-                    state.staged_pending = true;
+                    state.staged_pending.queued = true;
                     debug!(
                         session = %deps.session_id,
                         "sequencer: message staged; delivers at the next turn boundary"
@@ -2542,7 +2549,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 }
             }
             SequencerCommand::MessageUnstaged => {
-                state.staged_pending = false;
+                state.staged_pending.queued = false;
             }
             SequencerCommand::ParticipantJoined {
                 participant_id,
@@ -2917,7 +2924,7 @@ async fn handle_roster_boundary(
             let boundary = state.boundary.take().unwrap();
             let open = matches!(deps.storage.get_session(&deps.session_id).await,
                 Ok(Some(session)) if session.closed_at.is_none());
-            if open && state.staged_pending && !state.paused && !state.has_live_turn() {
+            if open && state.staged_pending.queued && !state.paused && !state.has_live_turn() {
                 // Staging during the hold belongs to THIS completed boundary,
                 // not to the end of a newly dealt peer's turn.
                 halt(deps, &mut state.holder, &mut state.epoch).await;
@@ -2941,7 +2948,7 @@ async fn handle_roster_boundary(
                 state.held.push_back(SequencerCommand::RosterBoundary(
                     BoundaryCommand::Continue { user_spoke, restarts_rotation }));
             } else if !state.has_live_turn() {
-                if state.staged_pending {
+                if state.staged_pending.queued {
                     halt(deps, &mut state.holder, &mut state.epoch).await;
                     deliver_staged_if_pending(deps, &mut state.staged_pending).await;
                 } else {
@@ -4372,15 +4379,28 @@ async fn halted_on_consensus(
 /// after its own staged check; they carry the call anyway, because a stop
 /// that strands a staged send is the same defect whichever arm takes it.
 /// `a_spin_halt_with_a_stage_pending_delivers_the_stage` pins the spin arm.
-async fn deliver_staged_if_pending(deps: &SequencerDeps, staged_pending: &mut bool) -> bool {
-    if !*staged_pending {
+async fn deliver_staged_if_pending(deps: &SequencerDeps, staged: &mut StagedResponse) -> bool {
+    if !std::mem::take(&mut staged.queued) {
         return false;
     }
-    *staged_pending = false;
-    if let Some(bridge) = deps.bridge.as_ref() {
-        bridge.notify_staged_delivery_due(&deps.session_id);
+    if let Some(bridge) = &deps.bridge {
+        staged.delivery = bridge.notify_staged_delivery_due(&deps.session_id);
     }
     true
+}
+
+#[derive(Default)]
+struct StagedResponse {
+    queued: bool,
+    // The app owns this boundary until its release reaches the ring. A lost
+    // notification drops the last strong reference and cannot hold future wakes.
+    delivery: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+
+impl StagedResponse {
+    fn delivering(&self) -> bool {
+        self.delivery.upgrade().is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// Take the turn out of flight. **This is the whole of a halt** — no event, no
@@ -4621,7 +4641,7 @@ async fn hold_for_orienting(
     holder: &mut Option<Participant>,
     epoch: &mut u64,
     held: &mut bool,
-    staged_pending: &mut bool,
+    staged_pending: &mut StagedResponse,
     why: OrientingHold,
 ) {
     halt(deps, holder, epoch).await;
@@ -7283,6 +7303,69 @@ mod tests {
         assert_eq!(seats[1].expect(3).await, vec!["go", "a spoke", "c spoke"], "then the rotation resumes at B");
         drop(tx);
         assert!(exited(task).await);
+    }
+
+    #[tokio::test]
+    async fn a_watch_wake_at_a_staged_boundary_deals_the_combined_input_once() {
+        use crate::storage::NewControlEvent;
+        let (mut deps, storage, mut seats, activity) = ring_with_activity(&[("worker", "active")]).await;
+        let session = deps.session_id.clone();
+        let holder = seats[0].id;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(bridge.clone());
+        let mut events = bridge.subscribe();
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'eyes'")
+            .execute(storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]', role_id = (SELECT id FROM roles WHERE slug = 'eyes') WHERE id = ?")
+            .bind(holder).execute(storage.pool()).await.unwrap();
+        let watch = storage.upsert_control_watch(&session, holder, "worker", "watch", None, None, true, 0).await.unwrap();
+        post(&storage, "user", None, "first task").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        assert_eq!(seats[0].expect(1).await, ["first task"]);
+        send(&tx, SequencerCommand::MessageStaged).await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: holder, epoch: 1, ending: SPOKE }).await;
+        let delivery = loop {
+            if let crate::signaling::SignalingEvent::StagedDeliveryDue { session_id, finished } =
+                tokio::time::timeout(DEADLINE, events.recv()).await.unwrap().unwrap() {
+                assert_eq!(session_id, session.as_ref());
+                break finished;
+            }
+        };
+
+        // The stage worker has persisted the user's row, but its release is
+        // behind the watch in the ring's queue. Both rows are already readable.
+        let pending = storage.insert_control_event(&NewControlEvent {
+            session_id: "other".into(), kind: "decision_pending".into(), ..Default::default()
+        }).await.unwrap();
+        assert!(storage.arm_control_watch(watch.id, pending, "decision_pending").await.unwrap());
+        assert!(storage.claim_control_watch_wake(watch.id, pending).await.unwrap());
+        let attempt = storage.control_watch_by_id(watch.id).await.unwrap().unwrap().wake_attempt_at.unwrap();
+        let notice = storage.post_wake_notice(&session, holder, &format!("watch:{}:{pending}", watch.id), "watch woke").await.unwrap().unwrap();
+        post(&storage, "user", None, "staged task").await;
+        send(&tx, SequencerCommand::HostWake { participant_id: holder, watch_id: watch.id, pending, attempt }).await;
+        // Force the whole wake handler to finish before the app's release.
+        // A release for an unowned roster reservation is just a FIFO barrier.
+        ring_barrier(&tx).await;
+        send(&tx, user_message()).await;
+        send(&tx, SequencerCommand::StageDeliveryFinished(delivery)).await;
+        ring_barrier(&tx).await;
+        assert_eq!(seats[0].expect(2).await, ["watch woke", "staged task"]);
+        assert!(storage.wake_notice_delivered(holder, notice).await.unwrap());
+        assert!(activity.any_busy(), "the combined turn must still be running until its real completion");
+        assert!(storage.session_halt(&session).await.unwrap().is_none(), "no synthetic all-pass halt");
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    async fn ring_barrier(tx: &mpsc::Sender<SequencerCommand>) {
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        send(tx, SequencerCommand::RosterBoundary(BoundaryCommand::Release {
+            token: "unowned".into(), reply,
+        })).await;
+        assert!(tokio::time::timeout(DEADLINE, receipt).await.unwrap().unwrap().is_err());
     }
 
     /// Plan 5c-2: a watch's `HostWake` is never human input. Read while
@@ -12352,7 +12435,7 @@ mod tests {
                 return None;
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(crate::signaling::SignalingEvent::StagedDeliveryDue { session_id })) => {
+                Ok(Ok(crate::signaling::SignalingEvent::StagedDeliveryDue { session_id, .. })) => {
                     return Some(session_id)
                 }
                 Ok(Ok(_)) => continue,
@@ -12429,7 +12512,7 @@ mod tests {
                 return None;
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(crate::signaling::SignalingEvent::StagedDeliveryDue { session_id })) => {
+                Ok(Ok(crate::signaling::SignalingEvent::StagedDeliveryDue { session_id, .. })) => {
                     return Some(session_id)
                 }
                 Ok(Ok(_)) => continue,
