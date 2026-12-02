@@ -106,6 +106,9 @@ pub(crate) enum AppControlRequest {
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
     Native { request: Value },
+    Restart(crate::restart::Options),
+    RestartStatus {restart_id: Option<String>, before_step: Option<usize>},
+    RestartCancel {restart_id: String},
 }
 
 impl AppControlRequest {
@@ -137,6 +140,9 @@ impl AppControlRequest {
             Self::Watches => ("watches", None),
             Self::MachineState {} => ("machine_state", None),
             Self::Native { request } => (super::native_control::audit_name(request), None),
+            Self::Restart(_) => ("restart",None),
+            Self::RestartStatus {..} => ("restart_status",None),
+            Self::RestartCancel {..} => ("restart_cancel",None),
         }
     }
 }
@@ -204,6 +210,8 @@ impl SignalingBridge {
         // Capture the runtime/Pause ticket before even the audit INSERT can
         // queue behind another writer. A later Resume cannot renew this call.
         let claim = match &request {
+            AppControlRequest::Restart(o) if !o.dry_run => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
+            AppControlRequest::RestartCancel {..} => Some(self.control_message_ticket(actor.clone(), proof, source_session.to_owned()).await?),
             AppControlRequest::ChangeParticipant { session_id, .. } | AppControlRequest::CancelParticipantChange { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Admin { request } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
             AppControlRequest::Pause { session_id } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
@@ -240,6 +248,8 @@ impl SignalingBridge {
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
         let result = match request {
+            AppControlRequest::Restart(o) => self.control_restart(&storage,&actor,o,claim.as_ref(),audit).await,
+            AppControlRequest::RestartCancel {restart_id} => self.restart_cancel(&storage,&restart_id,claim.as_ref().unwrap(),audit).await,
             op @ (AppControlRequest::ChangeParticipant { .. } | AppControlRequest::CancelParticipantChange { .. }) => self.control_participants(op, claim.as_ref().unwrap()).await,
             AppControlRequest::Admin { request } => self.control_admin(&storage, request, claim.as_ref(), audit).await,
             op @ (AppControlRequest::Pause { .. } | AppControlRequest::Close { .. } | AppControlRequest::Reopen { .. }) => self.control_lifecycle(&storage, op, claim.as_ref().unwrap(), audit).await,
@@ -395,6 +405,8 @@ impl SignalingBridge {
                 anyhow::ensure!(&current == actor && proof.is_none_or(|p| self.token_proof_is_current(&actor.session_id, &actor.slug, p)), "caller changed during state read");
                 result
             }
+            RestartStatus {restart_id,before_step} => self.restart_report(restart_id,before_step).await?,
+            Restart(_) | RestartCancel {..} => anyhow::bail!("restart requests use the restart coordinator"),
             ChangeParticipant { .. } | CancelParticipantChange { .. } => anyhow::bail!("participant changes are write operations"),
             Admin { .. } => anyhow::bail!("admin requests use the configuration facade"),
             Create { .. } => anyhow::bail!("creation is a write operation"),

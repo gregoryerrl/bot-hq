@@ -42,6 +42,7 @@ pub(crate) mod control_events;
 pub(crate) mod control_watches;
 mod native_control;
 mod machine_state;
+mod restart_control;
 pub(crate) mod peer_relay;
 pub(crate) mod webview_lease;
 pub use action_gate::{
@@ -502,6 +503,8 @@ struct CloseGateState {
 
 /// Shared signaling state.
 pub struct SignalingBridge {
+    #[cfg(unix)]
+    restarts: restart_control::Coordinator,
     /// Serialize identical gate preparations, including hook/MCP retries.
     /// Weak entries keep an in-flight lock stable without retaining commands.
     gate_preparations: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
@@ -838,6 +841,8 @@ impl SignalingBridge {
         // recv loop on slow work (it hands off to a serial worker).
         let (event_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
+            #[cfg(unix)]
+            restarts: Default::default(),
             event_tx,
             pending: Mutex::new(HashMap::new()),
             violations,

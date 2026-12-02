@@ -133,6 +133,11 @@ pub struct MeetingRegistry {
 }
 
 impl MeetingRegistry {
+    pub(crate) fn starting_or_live(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e|e.into_inner()).values().filter(|slot|
+            slot.live_run.load(std::sync::atomic::Ordering::Acquire) != 0 || slot.claim.borrow().is_some()
+        ).count()
+    }
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             data_dir,

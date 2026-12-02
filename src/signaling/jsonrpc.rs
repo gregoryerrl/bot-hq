@@ -2546,6 +2546,9 @@ mod tests {
             json!({"action":"unwatch","request_id":"watch"}),
             json!({"action":"watches"}),
             json!({"action":"native","request":{"operation":"task_start","project":"bench","task":3,"model":"opus"}}),
+            json!({"action":"restart","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"candidate","review":"accepted commit","also_wake":["target"],"alarm":false,"max_wait_secs":60,"request_id":"once","dry_run":true}),
+            json!({"action":"restart_status","restart_id":"r-example","before_step":4}),
+            json!({"action":"restart_cancel","restart_id":"r-example"}),
         ];
         let bridge = SignalingBridge::new();
         let reply = dispatch(req("tools/list", json!({}), 1), &caller(), &bridge).await.unwrap().unwrap();

@@ -254,6 +254,45 @@ pub fn legacy_ancestors(repo: &Path, app: &Process) -> Result<Vec<Process>> {
     anyhow::bail!("could not identify the complete ancestor chain")
 }
 
+/// The legacy installer can spend its quiet wait before it creates an
+/// owner directory. Identify that shell invocation without logging argv.
+pub(super) fn legacy_install_active(local: &Path) -> Result<bool> {
+    let out = crate::process::command("/bin/ps")
+        .args(["-axww", "-o", "command="])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "could not check legacy restart processes"
+    );
+    let prefix = local.join("restart");
+    for row in out.stdout.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
+        let Some((shell, rest)) = row
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .map(|i| (&row[..i], row[i..].trim_ascii_start()))
+        else {
+            continue;
+        };
+        if shell.rsplit(|b| *b == b'/').next() != Some(&b"bash"[..]) {
+            continue;
+        }
+        let Some(tail) = rest.strip_prefix(prefix.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && tail.get(digits) == Some(&b'-')
+            && tail[digits + 1..]
+                .split(|b| b.is_ascii_whitespace())
+                .next()
+                .is_some_and(|s| s.ends_with(b".sh"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Only for the legacy wrappers recorded in the incumbent's ancestor chain.
 /// The caller has already observed the app's exit and waited its grace.
 pub(super) fn retire_legacy(repo: &Path, process: &Process) -> Result<()> {

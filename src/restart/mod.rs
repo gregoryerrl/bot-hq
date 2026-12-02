@@ -10,14 +10,35 @@ pub mod handover;
 #[cfg(unix)]
 mod install;
 #[cfg(unix)]
+pub(crate) mod preflight;
+#[cfg(unix)]
 pub mod procs;
 #[cfg(unix)]
 pub mod record;
 pub mod repository;
 #[cfg(unix)]
+pub(crate) mod status;
+#[cfg(unix)]
 mod supervisor;
 #[cfg(unix)]
 mod watch;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Options {
+    pub commit: String,
+    pub branch: String,
+    pub review: String,
+    #[serde(default)]
+    pub also_wake: Vec<String>,
+    pub alarm: Option<bool>,
+    pub max_wait_secs: Option<u64>,
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
 
 #[cfg(unix)]
 static LAUNCH_ENV: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =

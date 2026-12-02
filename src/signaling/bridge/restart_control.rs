@@ -1,0 +1,390 @@
+//! Controller entry points for the host's own installation.
+use super::*;
+use crate::restart::Options;
+use crate::signaling::ControlClaim;
+use crate::storage::ControlActor;
+use anyhow::{ensure, Context};
+use serde_json::{json, Value};
+
+#[cfg(unix)]
+use crate::restart::{
+    preflight,
+    record::{Owner, Record},
+    status,
+};
+
+#[cfg(unix)]
+pub(crate) struct Work {
+    pub record: Record,
+    pub owner: Owner,
+    pub claim: ControlClaim,
+    pub options: Options,
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(unix)]
+struct Active {
+    id: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+    closed: bool,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct Coordinator {
+    sender: std::sync::OnceLock<tokio::sync::mpsc::Sender<Work>>,
+    active: std::sync::Mutex<Option<Active>>,
+    requests: tokio::sync::Mutex<()>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Quiet {
+    held_turns: i64,
+    busy_sessions: usize,
+    running_gates: i64,
+    approved_unclaimed: i64,
+    stale_gate_claims: i64,
+    active_commands: usize,
+    meetings: usize,
+}
+impl Quiet {
+    pub(crate) fn ready(&self) -> bool {
+        self.held_turns == 0
+            && self.busy_sessions == 0
+            && self.running_gates == 0
+            && self.approved_unclaimed == 0
+            && self.active_commands == 0
+            && self.meetings == 0
+    }
+}
+
+impl SignalingBridge {
+    pub(crate) async fn restart_quiet(&self, storage: &Storage) -> Result<Quiet> {
+        let (held_turns,running_gates,stale_gate_claims,approved_unclaimed):(i64,i64,i64,i64)=sqlx::query_as(
+            "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
+               WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL)
+             SELECT (SELECT count(*) FROM sessions WHERE closed_at IS NULL AND current_turn_participant_id IS NOT NULL),
+                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND (age IS NULL OR age < 900)),
+                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND age >= 900),
+                    (SELECT count(*) FROM gates WHERE run_started_at IS NULL AND
+                      ((status='answered' AND picked_option='Approve' AND
+                        (run_not_before IS NULL OR julianday(run_not_before)<=julianday('now'))) OR
+                       (status='queued' AND approval_required=0 AND reviewed_at IS NOT NULL)))"
+        ).fetch_one(storage.pool()).await?;
+        let busy_sessions = self
+            .session_activity
+            .lock()
+            .await
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|a| a.any_busy())
+            .count();
+        let active_commands = self
+            .running_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let meetings = self
+            .app_state
+            .get()
+            .and_then(Weak::upgrade)
+            .context("meeting state unavailable")?
+            .meetings
+            .starting_or_live();
+        Ok(Quiet {
+            held_turns,
+            running_gates,
+            stale_gate_claims,
+            approved_unclaimed,
+            busy_sessions,
+            active_commands,
+            meetings,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn restart_receiver(&self) -> Result<tokio::sync::mpsc::Receiver<Work>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        ensure!(
+            self.restarts.sender.set(tx).is_ok(),
+            "restart coordinator already bound"
+        );
+        Ok(rx)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn close_restart_cancellation(&self, id: &str) -> Result<()> {
+        let mut active = self
+            .restarts
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let job = active
+            .as_mut()
+            .filter(|a| a.id == id)
+            .context("restart no longer active")?;
+        ensure!(!*job.cancel.borrow(), "restart cancelled");
+        job.closed = true;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn finish_restart_work(&self, id: &str) {
+        let mut active = self
+            .restarts
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|a| a.id == id) {
+            *active = None;
+        }
+    }
+
+    pub(super) async fn restart_report(
+        &self,
+        id: Option<String>,
+        before: Option<usize>,
+    ) -> Result<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (id, before);
+            anyhow::bail!("supervised restart is unavailable on this platform")
+        }
+        #[cfg(unix)]
+        {
+            let local = self
+                .data_dir()
+                .context("restart data home unavailable")?
+                .join(".local");
+            let mut report =
+                tokio::task::spawn_blocking(move || status::report(&local, id.as_deref(), before))
+                    .await??;
+            report["main_now"] = match preflight::installed_repo() {
+                Ok(repo) => crate::restart::repository::checkout_status(&repo)
+                    .await
+                    .unwrap_or_else(|_| json!({"observed":false})),
+                Err(_) => json!({"observed":false}),
+            };
+            Ok(report)
+        }
+    }
+
+    pub(super) async fn restart_cancel(
+        &self,
+        storage: &Storage,
+        id: &str,
+        claim: &ControlClaim,
+        audit: i64,
+    ) -> Result<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (storage, id, claim, audit);
+            anyhow::bail!("supervised restart is unavailable on this platform")
+        }
+        #[cfg(unix)]
+        {
+            self.authorize_control_effect(claim).await?;
+            let outcome = {
+                let active = self
+                    .restarts
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                claim.check(self)?;
+                match active.as_ref().filter(|j| j.id == id) {
+                    None => "not_active",
+                    Some(job) if job.closed => "too_late",
+                    Some(job) => {
+                        job.cancel.send_replace(true);
+                        "cancel_requested"
+                    }
+                }
+            };
+            let result = json!({"status":outcome,"restart_id":id});
+            set_audit(storage, audit, &result).await?;
+            Ok(result)
+        }
+    }
+
+    pub(super) async fn control_restart(
+        &self,
+        storage: &Storage,
+        actor: &ControlActor,
+        mut opts: Options,
+        claim: Option<&ControlClaim>,
+        audit: i64,
+    ) -> Result<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (storage, actor, opts, claim, audit);
+            anyhow::bail!("supervised restart is unavailable on this platform")
+        }
+        #[cfg(unix)]
+        {
+            opts.commit.make_ascii_lowercase();
+            ensure!(
+                opts.request_id.as_ref().is_none_or(|v| !v.is_empty()
+                    && v.len() <= 120
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))),
+                "invalid restart request_id"
+            );
+            let data = self.data_dir().context("restart data home unavailable")?;
+            let mut detail = json!({"commit":opts.commit});
+            if !opts.dry_run {
+                crate::restart::repository::Revision {
+                    commit: opts.commit.clone(),
+                    branch: opts.branch.clone(),
+                    review: opts.review.clone(),
+                }
+                .validate()?;
+                detail["review"] = json!(opts.review);
+                let claim = claim.context("restart needs its controller ticket")?;
+                self.authorize_control_effect(claim).await?;
+                if let Some(id) = &opts.request_id {
+                    let sha = crate::core::telemetry::sha256_hex(&serde_json::to_vec(&opts)?);
+                    let _one = self.restarts.requests.lock().await;
+                    if let Some((first, outcome, raw)) = storage
+                        .control_audit_first_under(actor, "restart", id, audit)
+                        .await?
+                    {
+                        let first_detail: Value = serde_json::from_str(
+                            raw.as_deref().context("original restart audit missing")?,
+                        )?;
+                        ensure!(
+                            first_detail["request_sha"] == sha,
+                            "request_id already names a different restart"
+                        );
+                        set_audit(storage, audit, &json!({"repeat_of":first})).await?;
+                        if let Some(answer) = first_detail.get("result") {
+                            return Ok(answer.clone());
+                        }
+                        // If the app died between publishing the request and
+                        // completing the audit, the verified request still names it.
+                        for r in status::records(&data.join(".local"))? {
+                            let req = r.request()?;
+                            if req.requested_by.participant == actor.participant_id
+                                && req.request_id.as_deref() == Some(id.as_str())
+                            {
+                                ensure!(
+                                    req.requested_by.session == actor.session_id
+                                        && req.revision.commit == opts.commit
+                                        && req.revision.branch == opts.branch
+                                        && req.revision.review == opts.review
+                                        && req.max_wait_secs == opts.max_wait_secs.unwrap_or(3600)
+                                        && opts
+                                            .alarm
+                                            .is_none_or(|on| on == req.alarm_env.is_some()),
+                                    "stored restart does not match the original request"
+                                );
+                                return Ok(
+                                    json!({"status":"scheduled","restart_id":r.id,"commit":req.revision.commit,"repeated":true}),
+                                );
+                            }
+                        }
+                        return Ok(
+                            json!({"status":outcome,"first_audit_id":first,"repeated":true,"error":first_detail["error"]}),
+                        );
+                    }
+                    detail["request_id"] = json!(id);
+                    detail["request_sha"] = json!(sha);
+                    set_audit(storage, audit, &detail).await?;
+                }
+            }
+            let mut preview = preflight::check(storage, data, actor, &opts, None).await;
+            let sender = self.restarts.sender.get().filter(|s| !s.is_closed());
+            preview.checks.push(preflight::Check {
+                name: "coordinator",
+                ok: sender.is_some(),
+                detail: if sender.is_some() {
+                    "ready"
+                } else {
+                    "restart worker unavailable"
+                }
+                .into(),
+            });
+            let quiet = self.restart_quiet(storage).await;
+            let quiet_view = match &quiet {
+                Ok(q) => json!({"ready":q.ready(),"counts":q}),
+                Err(_) => json!({"ready":false,"observable":false}),
+            };
+            let ok = preview.checks.iter().all(|c| c.ok) && quiet.is_ok();
+            if opts.dry_run {
+                set_audit(
+                    storage,
+                    audit,
+                    &json!({"dry_run":true,"status":if ok {"would_schedule"} else {"refused"}}),
+                )
+                .await?;
+                return Ok(
+                    json!({"status":if ok {"would_schedule"} else {"refused"},"checks":preview.checks,
+                    "quiet_now":quiet_view,"schema":preview.schemas}),
+                );
+            }
+            ensure!(
+                ok,
+                "restart refused: {}; quiet observable: {}",
+                preview
+                    .checks
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| format!("{} ({})", c.name, c.detail))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                quiet.is_ok()
+            );
+            let request = preview.request.context("restart preflight incomplete")?;
+            let claim = claim.context("restart needs its controller ticket")?;
+            let permit = sender
+                .context("restart worker unavailable")?
+                .clone()
+                .try_reserve_owned()
+                .map_err(|_| anyhow::anyhow!("restart worker is occupied"))?;
+            self.authorize_control_effect(claim).await?;
+            let owner = Owner::take(&data.join(".local"))?;
+            claim.check(self)?;
+            // No await between publishing the request and handing it to the
+            // reserved worker. A client disconnect cannot strand a schedule.
+            let record = owner.schedule(&request)?;
+            let answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
+                "running_build":request.running_build,"schema":preview.schemas,"wake":std::iter::once(&request.requested_by).chain(request.also_wake.iter()).collect::<Vec<_>>(),
+                "alarm":{"on":request.alarm_env.is_some()},"note":"End this turn. Restart waits for all turns, including yours. restart_status reports progress."});
+            let (stop, cancel) = tokio::sync::watch::channel(false);
+            *self
+                .restarts
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Active {
+                id: record.id.clone(),
+                cancel: stop,
+                closed: false,
+            });
+            permit.send(Work {
+                record,
+                owner,
+                claim: claim.clone(),
+                options: opts,
+                cancel,
+            });
+            detail["result"] = answer.clone();
+            set_audit(storage, audit, &detail).await?;
+            Ok(answer)
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn set_audit(storage: &Storage, id: i64, detail: &Value) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE application_control_audit SET detail=? WHERE id=? AND outcome='started'",
+    )
+    .bind(detail.to_string())
+    .bind(id)
+    .execute(storage.pool())
+    .await?;
+    ensure!(
+        result.rows_affected() == 1,
+        "restart audit could not be updated"
+    );
+    Ok(())
+}

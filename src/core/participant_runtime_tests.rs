@@ -275,6 +275,48 @@ async fn driver_rpc(state: &Arc<AppState>, args: serde_json::Value) -> anyhow::R
     Ok(serde_json::from_str(text)?)
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn driver_restart_preview_reports_independent_checks_without_scheduling() {
+    let f=driver_fixture(true).await;
+    let opts=serde_json::json!({"action":"restart","commit":"a".repeat(40),"branch":"candidate","review":"Accepted fixture",
+        "also_wake":["missing"],"alarm":true,"max_wait_secs":30,"dry_run":true,"request_id":"preview"});
+    f.state.storage.set_current_turn("s1",Some(f.rows[0].id)).await;
+    let seen=driver_rpc(&f.state, opts).await.unwrap();
+    let result=&seen["result"];
+    assert_eq!(result["status"],"refused");
+    let checks=result["checks"].as_array().unwrap();
+    for name in ["wake_recipients","wait_limit","alarm","serving_executable"] {
+        assert!(checks.iter().any(|c| c["name"]==name && c["ok"]==false),"{name}: {checks:?}");
+    }
+    assert_eq!(result["quiet_now"]["ready"],false);
+    assert_eq!(result["quiet_now"]["counts"]["held_turns"],1);
+    let status=driver_rpc(&f.state,serde_json::json!({"action":"restart_status"})).await.unwrap();
+    assert_eq!(status["result"]["status"],"no_restarts");
+    assert!(!f.state.paths.local_dir.join("restarts").exists());
+    let detail:String=sqlx::query_scalar("SELECT detail FROM application_control_audit WHERE id=?")
+        .bind(seen["audit_id"].as_i64().unwrap()).fetch_one(f.state.storage.pool()).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&detail).unwrap()["dry_run"],true);
+    f.end().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn driver_restart_retries_keep_the_first_result_and_reject_other_input() {
+    let f=driver_fixture(true).await;
+    let mut opts=serde_json::json!({"action":"restart","commit":"a".repeat(40),"branch":"candidate","review":"Accepted fixture","request_id":"retry"});
+    assert!(driver_rpc(&f.state,opts.clone()).await.unwrap_err().to_string().contains("restart refused"));
+    let repeat=driver_rpc(&f.state,opts.clone()).await.unwrap();
+    assert_eq!(repeat["result"]["repeated"],true);
+    assert_eq!(repeat["result"]["status"],"failed");
+    opts["branch"]="another".into();
+    assert!(driver_rpc(&f.state,opts).await.unwrap_err().to_string().contains("different restart"));
+    let cancel=driver_rpc(&f.state,serde_json::json!({"action":"restart_cancel","restart_id":"r-absent"})).await.unwrap();
+    assert_eq!(cancel["result"]["status"],"not_active");
+    assert!(!f.state.paths.local_dir.join("restarts").exists());
+    f.end().await;
+}
+
 /// A fixture whose first participant holds a live turn: the user's message
 /// was handed to it, so a direct command it asks for runs inside that turn.
 #[cfg(unix)]

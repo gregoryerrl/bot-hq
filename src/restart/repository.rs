@@ -17,7 +17,7 @@ pub struct Revision {
 }
 
 impl Revision {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.commit.len() == 40 && self.commit.bytes().all(|c| c.is_ascii_hexdigit()),
             "commit must be a full 40-hex object id"
@@ -191,6 +191,24 @@ pub(super) async fn clean_main_head(repo: &Path) -> Result<String> {
         "the main checkout has changes"
     );
     line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).await
+}
+
+pub(crate) async fn checkout_status(repo: &Path) -> Result<serde_json::Value> {
+    let head = line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    let branch = line(repo, &["symbolic-ref", "--short", "HEAD"]).await.ok();
+    let clean = read_git(
+        repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?
+    .is_empty();
+    Ok(serde_json::json!({"observed":true,"head":head,"branch":branch,"clean":clean}))
 }
 
 pub async fn inspect(
