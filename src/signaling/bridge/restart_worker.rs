@@ -377,6 +377,12 @@ impl SignalingBridge {
                 Some((&job.owner, &job.record, attempt)),
             )
             .await;
+            if preview.transient_refusal() {
+                // A hook or policy check of the installed executable was
+                // passing through: look again rather than fail the restart.
+                tracing::info!(restart=%job.record.id, "final look saw another application process; retrying");
+                return Ok(LastLook::Retry);
+            }
             let now = preview.request.with_context(|| {
                 let failures = preview
                     .checks

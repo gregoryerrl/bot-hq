@@ -167,6 +167,16 @@ pub struct Preview {
     pub schemas: Option<(i64, i64)>,
 }
 
+impl Preview {
+    /// A refusal that a later look may not repeat: only a second process of
+    /// the installed executable was seen, as a hook or a policy check that
+    /// ends on its own.
+    pub(crate) fn transient_refusal(&self) -> bool {
+        let mut failed = self.checks.iter().filter(|c| !c.ok).peekable();
+        failed.peek().is_some() && failed.all(|c| c.name == "application_count")
+    }
+}
+
 pub(crate) async fn check(
     storage: &Storage,
     data: &Path,
@@ -358,5 +368,36 @@ pub(crate) async fn check(
         checks,
         request,
         schemas,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(failing: &[&'static str]) -> Preview {
+        let mut checks = vec![Check {
+            name: "serving_executable",
+            ok: true,
+            detail: "passed".into(),
+        }];
+        checks.extend(failing.iter().map(|name| Check {
+            name,
+            ok: false,
+            detail: "refused".into(),
+        }));
+        Preview {
+            checks,
+            request: None,
+            schemas: None,
+        }
+    }
+
+    #[test]
+    fn only_a_second_application_process_is_a_transient_refusal() {
+        assert!(preview(&["application_count"]).transient_refusal());
+        assert!(!preview(&["application_count", "repository"]).transient_refusal());
+        assert!(!preview(&["repository"]).transient_refusal());
+        assert!(!preview(&[]).transient_refusal());
     }
 }

@@ -25,6 +25,9 @@ struct Timing {
     legacy: Duration,
     window: Duration,
     monitor: Duration,
+    /// How long a passing process of the installed executable may delay a
+    /// launch before it counts as a running application.
+    absent: Duration,
 }
 
 const TIMING: Timing = Timing {
@@ -35,6 +38,7 @@ const TIMING: Timing = Timing {
     legacy: Duration::from_secs(20),
     window: Duration::from_secs(60),
     monitor: Duration::from_secs(1800),
+    absent: Duration::from_secs(15),
 };
 
 struct Supervisor<'a> {
@@ -120,9 +124,9 @@ impl Supervisor<'_> {
         Ok(())
     }
 
-    fn reserve_startup(&self) -> Result<Replacement> {
+    async fn reserve_startup(&self) -> Result<Replacement> {
         let admission = Replacement::reserve(&self.request.main_repo)?;
-        self.require_absent()?;
+        self.require_absent().await?;
         // LockGuard at normal startup already replaces a dead PID. Clearing
         // its own stale PID also handles the case where that number was reused.
         let lock = self.local.join("lock");
@@ -137,16 +141,18 @@ impl Supervisor<'_> {
         Ok(admission)
     }
 
-    fn require_absent(&self) -> Result<()> {
-        ensure!(
-            installed_apps(&self.request.main_repo)?.is_empty(),
-            "an installed application is running"
-        );
-        Ok(())
+    async fn require_absent(&self) -> Result<()> {
+        let repo = &self.request.main_repo;
+        wait_absent(
+            || installed_apps(repo),
+            self.timing.absent,
+            self.timing.poll,
+        )
+        .await
     }
 
+    /// Called only after `require_absent` has waited out passing processes.
     fn launch(&self, sha: &str, admission: Replacement, ready: &Path) -> Result<Child> {
-        self.require_absent()?;
         ensure!(
             file_hash(&self.binary)? == sha,
             "installed executable changed before launch"
@@ -187,6 +193,7 @@ impl Supervisor<'_> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let receipt = self.attempt.dir.join(format!("ready-{kind}-{nonce}.json"));
+        self.require_absent().await?;
         let mut child = self.launch(sha, admission, &receipt)?;
         self.candidate_started |= candidate;
         self.record.mark(
@@ -273,7 +280,7 @@ impl Supervisor<'_> {
     async fn install(&mut self) -> Result<Child> {
         let new = self.attempt.handover.candidate_sha256.clone();
         let staged = StagedBinary::stage(&self.record.dir.join("candidate"), &self.binary, &new)?;
-        let admission = self.reserve_startup()?;
+        let admission = self.reserve_startup().await?;
         let head = super::repository::clean_main_head(&self.request.main_repo).await?;
         ensure!(
             head.eq_ignore_ascii_case(&self.request.revision.commit),
@@ -295,14 +302,14 @@ impl Supervisor<'_> {
             ensure!(!before.try_exists()?, "previous log was already retained");
             fs::rename(self.local.join("bot-hq.log"), before)?;
         }
-        self.require_absent()?;
+        self.require_absent().await?;
         staged.publish(&admission, &self.attempt.handover.kept_sha256)?;
         self.record.mark("swapped", &new)?;
         self.startup_window(&new, true, admission).await
     }
 
     async fn recover(&mut self, may_restore: bool) -> Result<Child> {
-        self.require_absent()?;
+        self.require_absent().await?;
         let old = self.attempt.handover.kept_sha256.clone();
         let there = match self.binary.symlink_metadata() {
             Ok(_) => Some(file_hash(&self.binary)?),
@@ -325,7 +332,7 @@ impl Supervisor<'_> {
         } else {
             None
         };
-        let admission = self.reserve_startup()?;
+        let admission = self.reserve_startup().await?;
         if let Some(staged) = staged {
             match there {
                 Some(hash) => staged.publish(&admission, &hash)?,
@@ -382,6 +389,34 @@ impl Supervisor<'_> {
             sleep(self.timing.poll).await;
         }
         Ok(())
+    }
+}
+
+/// Processes of the installed executable that only pass through (a hook, a
+/// policy check) end on their own: wait a bounded time before refusing.
+async fn wait_absent(
+    probe: impl Fn() -> Result<Vec<Process>>,
+    limit: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let end = Instant::now() + limit;
+    loop {
+        let running = probe()?;
+        if running.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            let pids = running
+                .iter()
+                .map(|p| format!("pid {}", p.pid))
+                .collect::<Vec<_>>();
+            bail!(
+                "an installed application is running ({}) after {} ms",
+                pids.join(", "),
+                limit.as_millis()
+            );
+        }
+        sleep(poll).await;
     }
 }
 
@@ -721,6 +756,7 @@ mod tests {
                 legacy: Duration::from_millis(50),
                 window: Duration::from_secs(5),
                 monitor: Duration::from_secs(4),
+                absent: Duration::from_millis(200),
             };
             let mut job = Supervisor {
                 record: &self.record,
@@ -761,6 +797,34 @@ mod tests {
                 (unsafe { libc::kill(pid, 0) }) != 0
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_passing_process_of_the_installed_image_is_waited_out() {
+        let me = Process::current().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let probe = || {
+            seen.set(seen.get() + 1);
+            Ok(if seen.get() < 3 {
+                vec![me.clone()]
+            } else {
+                vec![]
+            })
+        };
+        wait_absent(probe, Duration::from_secs(2), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(seen.get(), 3);
+        let stays = || Ok(vec![me.clone()]);
+        let began = std::time::Instant::now();
+        let error = wait_absent(stays, Duration::from_millis(100), Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert!(
+            format!("{error:#}").contains(&format!("pid {}", me.pid)),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
