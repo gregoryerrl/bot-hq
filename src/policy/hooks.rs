@@ -417,7 +417,7 @@ fn merge_heads(repo: &Path) -> Vec<String> {
 /// content, not position, so a line that happens to match one added against
 /// another parent elsewhere in the file is kept — over-screening, the safe
 /// direction.
-fn lines_new_to_every_side(diffs: &[String]) -> String {
+pub(crate) fn lines_new_to_every_side(diffs: &[String]) -> String {
     let Some((first, rest)) = diffs.split_first() else {
         return String::new();
     };
