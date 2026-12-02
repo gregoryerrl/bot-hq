@@ -3872,8 +3872,10 @@ project, …}`; an operation that is not in that file's table is refused.
   Once the run's session has answered, both also show
   `run.model.runs_on` (`model`, `effort`, `seen_at`): what the session's
   own record says its newest reply ran on, and that reply's time, beside
-  what was asked (`asked` and `effort_asked` are null for a start that
-  named none). An alias asked, such as `opus`, is not the API's id, so
+  what was asked (`asked` and `effort_asked` are null when the run holds
+  none: its start named none, or the run began before schema 8 gave runs
+  these fields, though its start may have named some; the window's task
+  page reads that start's own record). An alias asked, such as `opus`, is not the API's id, so
   nothing compares the two for the reader: both are shown.
   Trust belongs to the checkout under one account. For project setup,
   `setup_open {project, model_id?}` uses the chosen row. For a refused

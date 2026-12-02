@@ -582,8 +582,9 @@ fn remedy_words(remedy: &str) -> &str {
 /// file is hidden.
 fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
     shown.insert("account_folder".into(), json!(short(run.account_dir.as_deref().unwrap_or("default"), PATH_BYTES)));
-    // What the session's own record says it runs on, beside what its start asked for: also of a start
-    // that named nothing, whose asked fields are then null (the user's own Claude Code settings decided).
+    // What the session's own record says it runs on, beside what its start asked for: also of a run
+    // whose asked fields are null, because its start named nothing (the user's own Claude Code
+    // settings decided) or because it began before schema 8 gave runs these fields.
     let runs_on = run.model_seen.as_deref().map(|model| {
         json!({
             "model": short(model, 128),

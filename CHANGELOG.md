@@ -370,8 +370,9 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   moves to a newer reply. Nothing of the conversation is kept: a model id and
   an effort word in their plain shapes, never one the credential redactor
   would change. `task_read` and `tasks_list` show it as `run.model.runs_on`
-  (`model`, `effort`, `seen_at`) beside what the start asked for, and
-  `machine_state` shows the same `model` on each run it lists. Nothing
+  (`model`, `effort`, `seen_at`) beside what the start asked for (a run
+  begun before schema 8 holds no asked fields, whatever its start named),
+  and `machine_state` shows the same `model` on each run it lists. Nothing
   compares the two for you: an alias asked, such as `opus`, is not the
   API's id.
 
