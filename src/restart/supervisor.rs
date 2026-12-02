@@ -554,15 +554,18 @@ pub(super) async fn supervise(
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
     if let Err(error) = &result {
         record.mark("supervisor-failed", &format!("{error:#}"))?;
-        // Nothing restarts a watch that died: alarm in its place.
-        if let Err(alarm) = async {
-            let transport = super::alarm::Pushover::new()?;
-            super::watch::stand_in(record, attempt, &transport).await
-        }
-        .await
-        {
-            let _ = record.try_mark("alarm-failed", &format!("stand-in: {alarm:#}"));
-        }
+    }
+    // Nothing restarts a watch that died: through the half hour the watch
+    // would cover, alarm in its place when bot-hq is down.
+    if let Err(alarm) = super::watch::after_supervision(
+        record,
+        attempt,
+        result.is_err(),
+        super::alarm::Pushover::new,
+    )
+    .await
+    {
+        let _ = record.try_mark("alarm-failed", &format!("stand-in: {alarm:#}"));
     }
     result
 }

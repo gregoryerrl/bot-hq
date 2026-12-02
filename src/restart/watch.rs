@@ -188,6 +188,23 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
     }
 }
 
+/// After supervision ends: a failure, or a crash the supervisor's own
+/// monitor saw, leaves bot-hq down; its stand-in alarms if the watch is gone.
+pub(super) async fn after_supervision(
+    record: &Record,
+    attempt: &Attempt,
+    failed: bool,
+    transport: impl FnOnce() -> Result<Pushover>,
+) -> Result<()> {
+    let crashed = record.milestones().is_ok_and(|steps| {
+        super::status::outcome(&steps).is_some_and(|m| m.step == "crashed-after-window")
+    });
+    if failed || crashed {
+        stand_in(record, attempt, &transport()?).await?;
+    }
+    Ok(())
+}
+
 /// The supervisor's stand-in when its supervision failed and the watch of
 /// this attempt is gone: one emergency, under the same single-sender claim.
 pub(super) async fn stand_in(
@@ -326,6 +343,51 @@ mod tests {
         let steps = b.record.milestones().unwrap();
         assert!(steps.iter().any(|s| s.step == "watch-stand-in"));
         assert!(steps.iter().any(|s| s.step == "alarm-sent"));
+    }
+
+    #[tokio::test]
+    async fn a_crash_inside_the_supervisors_monitor_gets_the_stand_in_too() {
+        use crate::restart::alarm::tests::{receiver, Bench};
+        let alarms = |record: &Record| {
+            record
+                .milestones()
+                .unwrap()
+                .iter()
+                .filter(|s| s.step == "watch-stand-in" || s.step.starts_with("alarm-"))
+                .count()
+        };
+        let serving = Bench::new();
+        std::fs::create_dir_all(serving.record.request().unwrap().main_repo).unwrap();
+        serving.record.mark("window-passed", "").unwrap();
+        let (transport, unused) = receiver(vec![]).await;
+        after_supervision(&serving.record, &serving.attempt, false, || Ok(transport))
+            .await
+            .unwrap();
+        unused.abort();
+        assert_eq!(alarms(&serving.record), 0);
+
+        let crashed = Bench::new();
+        std::fs::create_dir_all(crashed.record.request().unwrap().main_repo).unwrap();
+        crashed.record.mark("window-passed", "").unwrap();
+        crashed
+            .record
+            .mark("crashed-after-window", "exit status: 1")
+            .unwrap();
+        let (transport, server) = receiver(vec![(200, r#"{"status":1}"#)]).await;
+        after_supervision(&crashed.record, &crashed.attempt, false, || Ok(transport))
+            .await
+            .unwrap();
+        let posts = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(crashed
+            .record
+            .milestones()
+            .unwrap()
+            .iter()
+            .any(|s| s.step == "alarm-sent"));
     }
 
     #[test]
