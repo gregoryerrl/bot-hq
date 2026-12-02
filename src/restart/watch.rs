@@ -188,6 +188,40 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
     }
 }
 
+/// The supervisor's stand-in when its supervision failed and the watch of
+/// this attempt is gone: one emergency, under the same single-sender claim.
+pub(super) async fn stand_in(
+    record: &Record,
+    attempt: &Attempt,
+    transport: &Pushover,
+) -> Result<()> {
+    let watch = read_json::<Process>(&attempt.dir.join("watch.ready")).ok();
+    if watch.is_some_and(|w| !matches!(w.has_exited(), Ok(true))) {
+        return Ok(()); // the watch alarms by itself
+    }
+    let request = record.request()?;
+    let Some(path) = &request.alarm_env else {
+        return Ok(());
+    };
+    record.mark("watch-stand-in", "the watch of this attempt is gone")?;
+    let eligible = || -> Result<bool> {
+        Ok(!disarmed(record, attempt).unwrap_or(true)
+            && installed_apps(&request.main_repo).is_ok_and(|apps| apps.is_empty()))
+    };
+    let steps = record.milestones().unwrap_or_default();
+    Sender::default()
+        .send(
+            record,
+            path,
+            transport,
+            &alarm::message(record, attempt, &steps),
+            Duration::from_secs(30),
+            eligible,
+        )
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +295,37 @@ mod tests {
             "ended-unfinished"
         );
         assert!(!disarmed(&record, &attempt).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_stands_in_for_a_watch_that_is_gone() {
+        use crate::restart::alarm::tests::{receiver, Bench};
+        let b = Bench::new();
+        std::fs::create_dir_all(b.record.request().unwrap().main_repo).unwrap();
+        b.record.mark("supervisor-failed", "fixture").unwrap();
+        // A live watch sends its own alarm.
+        let me = Process::current().unwrap();
+        let ready = b.attempt.dir.join("watch.ready");
+        write_json(&ready, &me, true).unwrap();
+        let (quiet, unused) = receiver(vec![(200, r#"{"status":1}"#)]).await;
+        stand_in(&b.record, &b.attempt, &quiet).await.unwrap();
+        unused.abort();
+        assert!(
+            unused.await.is_err(),
+            "nothing was posted beside a live watch"
+        );
+        // With the watch gone, the stand-in posts the one emergency.
+        std::fs::remove_file(&ready).unwrap();
+        let (transport, server) = receiver(vec![(200, r#"{"status":1}"#)]).await;
+        stand_in(&b.record, &b.attempt, &transport).await.unwrap();
+        let posts = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        let steps = b.record.milestones().unwrap();
+        assert!(steps.iter().any(|s| s.step == "watch-stand-in"));
+        assert!(steps.iter().any(|s| s.step == "alarm-sent"));
     }
 
     #[test]

@@ -1,10 +1,13 @@
-//! The detached watch is the sole sender. Credentials stay in memory and
-//! the production destination is fixed; neither is taken from a task brief.
-use super::record::{open_regular, Milestone, Record};
+//! One sender per restart: the detached watch, or the supervisor standing in
+//! for a watch that is gone. A locked claim file decides which; a claim
+//! nobody locks is taken over unless its sender may have posted. Credentials
+//! stay in memory and the production destination is fixed; neither is taken
+//! from a task brief.
+use super::record::{exclusive, open_regular, Milestone, Record};
 use anyhow::{bail, ensure, Context, Result};
 use futures::StreamExt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -211,9 +214,51 @@ impl Pushover {
 
 #[derive(Default)]
 pub(super) struct Sender {
-    claimed: bool,
+    /// The claim, locked for as long as this sender lives: a claim nobody
+    /// locks was left by a sender that died.
+    claim: Option<File>,
     tries: u8,
     done: bool,
+}
+
+/// Take the single-sender claim. `None`: another sender holds it, or a
+/// sender died after it may have posted, so nothing is sent again.
+fn claim(record: &Record) -> Result<Option<File>> {
+    let path = record.dir.join("alarm.claim");
+    let mut file = match OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            ensure!(file.metadata()?.is_file(), "invalid restart alarm claim");
+            file
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !exclusive(&file, false)? {
+        return Ok(None); // its sender is alive
+    }
+    let mut held = String::new();
+    file.read_to_string(&mut held)?;
+    if held.lines().any(|line| line.starts_with("try ")) {
+        return Ok(None); // the provider may already have it
+    }
+    file.set_len(0)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    writeln!(file, "{}", std::process::id())?;
+    file.sync_all()?;
+    File::open(&record.dir)?.sync_all()?;
+    Ok(Some(file))
 }
 
 // The durable claim prevents a second sender. Once it exists, loss of
@@ -242,24 +287,14 @@ impl Sender {
         if !eligible()? {
             return Ok(false);
         }
-        if !self.claimed {
-            let mut claim = match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(record.dir.join("alarm.claim"))
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+        if self.claim.is_none() {
+            match claim(record)? {
+                Some(file) => self.claim = Some(file),
+                None => {
                     self.done = true;
                     return Ok(true);
                 }
-                Err(e) => return Err(e.into()),
-            };
-            writeln!(claim, "{}", std::process::id())?;
-            claim.sync_all()?;
-            File::open(&record.dir)?.sync_all()?;
-            self.claimed = true;
+            }
         }
         let credentials = match keys(path) {
             Ok(keys) => keys,
@@ -277,6 +312,12 @@ impl Sender {
             if !eligible()? {
                 report(record, "alarm-deferred", "application state changed");
                 return Ok(false);
+            }
+            // Recorded in the claim before the post: a sender taking over a
+            // dead one's claim must not post what the provider may hold.
+            if let Some(file) = self.claim.as_mut() {
+                writeln!(file, "try {}", self.tries + 1)?;
+                file.sync_all()?;
             }
             self.tries += 1;
             match transport.post(&credentials, body).await {
@@ -302,7 +343,7 @@ impl Sender {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::restart::{
         handover::Attempt,
@@ -315,14 +356,14 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use std::sync::{Arc, Mutex};
 
-    struct Bench {
+    pub(in crate::restart) struct Bench {
         _home: tempfile::TempDir,
-        record: Record,
-        attempt: Attempt,
+        pub(in crate::restart) record: Record,
+        pub(in crate::restart) attempt: Attempt,
         path: PathBuf,
     }
     impl Bench {
-        fn new() -> Self {
+        pub(in crate::restart) fn new() -> Self {
             let home = tempfile::tempdir().unwrap();
             let path = home.path().join("fixture.env");
             std::fs::write(
@@ -370,7 +411,7 @@ mod tests {
         }
     }
 
-    async fn receiver(
+    pub(in crate::restart) async fn receiver(
         replies: Vec<(u16, &'static str)>,
     ) -> (Pushover, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -581,6 +622,56 @@ mod tests {
             )
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_claim_left_by_a_sender_that_died_before_posting_is_taken_over() {
+        let b = Bench::new();
+        // Its claimant is gone: the claim is on disk and nobody locks it.
+        std::fs::write(b.record.dir.join("alarm.claim"), "4194303\n").unwrap();
+        let (transport, server) = receiver(vec![(200, r#"{"status":1}"#)]).await;
+        assert!(Sender::default()
+            .send(
+                &b.record,
+                &b.path,
+                &transport,
+                "test",
+                Duration::ZERO,
+                || Ok(true)
+            )
+            .await
+            .unwrap());
+        let posts = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(b
+            .record
+            .milestones()
+            .unwrap()
+            .iter()
+            .any(|s| s.step == "alarm-sent"));
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_sender_died_while_posting_is_not_sent_again() {
+        let b = Bench::new();
+        std::fs::write(b.record.dir.join("alarm.claim"), "4194303\ntry 1\n").unwrap();
+        let (transport, server) = receiver(vec![(200, r#"{"status":1}"#)]).await;
+        assert!(Sender::default()
+            .send(
+                &b.record,
+                &b.path,
+                &transport,
+                "test",
+                Duration::ZERO,
+                || Ok(true)
+            )
+            .await
+            .unwrap());
+        server.abort();
+        assert!(server.await.is_err(), "nothing was posted");
     }
 
     #[tokio::test]

@@ -554,6 +554,15 @@ pub(super) async fn supervise(
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
     if let Err(error) = &result {
         record.mark("supervisor-failed", &format!("{error:#}"))?;
+        // Nothing restarts a watch that died: alarm in its place.
+        if let Err(alarm) = async {
+            let transport = super::alarm::Pushover::new()?;
+            super::watch::stand_in(record, attempt, &transport).await
+        }
+        .await
+        {
+            let _ = record.try_mark("alarm-failed", &format!("stand-in: {alarm:#}"));
+        }
     }
     result
 }
