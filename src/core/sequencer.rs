@@ -2346,9 +2346,12 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         #[cfg(unix)]
         if let SequencerCommand::RestartWake {participant_id,notice,halt} = cmd {
             // The persistent receipt worker retries. Never enqueue multiple
-            // summons behind Pause, boot, an occupied turn or a different halt.
+            // summons behind Pause, boot, an occupied turn or a different halt,
+            // nor ahead of a staged response that owns this boundary: its turn
+            // carries the notice, as a watch wake's does.
             if state.paused || state.boot_hold || state.has_live_turn() || state.winding_down.is_some()
                 || state.boundary.is_some() || state.pause_releases_pending!=0 || work_held(&deps,&state)
+                || state.staged_pending.delivering()
                 || deps.activity.as_ref().is_some_and(|a|a.holds_wakes())
                 || deps.bridge.as_ref().is_some_and(|b|b.restart_barrier.deals_parked()) {continue;}
             state.reseed_gates_if_needed(&deps).await;
@@ -2375,8 +2378,11 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             continue;
         }
         if let SequencerCommand::RestartDrain(ack) = cmd {
+            // A staged response handed to the app is in flight until its
+            // release returns, before its worker holds an admission.
             let busy=state.holder.is_some() || state.winding_down.is_some() || state.boundary.is_some() ||
-                state.boot_hold || state.restart_pending.is_some() || !state.deferred.is_empty();
+                state.boot_hold || state.restart_pending.is_some() || !state.deferred.is_empty() ||
+                state.staged_pending.delivering();
             let _=ack.send(busy);
             continue;
         }

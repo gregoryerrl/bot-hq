@@ -203,6 +203,119 @@ async fn a_replacement_with_a_later_cursor_gets_its_own_restart_notice() {
     f.end().await;
 }
 
+/// Stage the user's words on an idle ring and stop the app's stage worker
+/// where `main.rs` would call `deliver_staged`: the ring has handed its
+/// boundary to the app, and the release has not come back.
+async fn staged_delivery_in_flight(f: &Fixture, text: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    let mut events = f.state.bridge.subscribe();
+    f.state.stage_user_response("s1", text, vec![]).await.unwrap();
+    next_staged_delivery(&mut events).await
+}
+
+async fn next_staged_delivery(
+    events: &mut tokio::sync::broadcast::Receiver<crate::signaling::SignalingEvent>,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(crate::signaling::SignalingEvent::StagedDeliveryDue { session_id, finished }) =
+                events.recv().await
+            {
+                if session_id == "s1" {
+                    break finished;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// A staged response the ring handed to the app is work in flight until its
+/// release reaches the ring, though no turn is live (EYES `6d9bb8f1`). The
+/// barrier can close in that gap, before the stage worker takes its
+/// admission. The drain must not call the ring quiet, and the user's words
+/// must survive the abandoned attempt.
+#[tokio::test]
+async fn a_restart_drain_counts_a_staged_delivery_in_flight() {
+    let mut f = driver_fixture(true).await;
+    let finished = staged_delivery_in_flight(&f, "staged words").await;
+    let bridge = f.state.bridge.clone();
+    assert!(bridge.restart_barrier.try_close("r-stage").unwrap());
+    let error = bridge.drain_for_restart("r-stage").await.unwrap_err();
+    assert!(error.to_string().contains("work in flight"), "{error:#}");
+    // The worker resumes under the closed barrier: it is refused, keeps the
+    // words, and its release ends the delivery.
+    f.state.deliver_staged("s1").await;
+    assert!(f.state.staged_response("s1").await.is_some());
+    bridge.finish_staged_delivery("s1", finished).await;
+    bridge.drain_for_restart("r-stage").await.unwrap();
+    assert!(f.seats[0].input.try_recv().is_err());
+    // Reopening re-flags the kept stage; the worker then delivers it.
+    let mut events = bridge.subscribe();
+    bridge.reopen_restart("r-stage").await;
+    let finished = next_staged_delivery(&mut events).await;
+    f.state.deliver_staged("s1").await;
+    bridge.finish_staged_delivery("s1", finished).await;
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(turn.message.content.contains("staged words"));
+    assert!(f.state.staged_response("s1").await.is_none());
+    f.end().await;
+}
+
+/// A restart wake waits while a staged response owns the boundary, as a
+/// watch wake does since `86e7ef2` (EYES `6d9bb8f1`): it neither clears its
+/// halt nor deals its notice ahead of the user's words. The notice then
+/// rides the user's turn, once, and that receipt completes the wake.
+#[tokio::test]
+async fn a_restart_wake_waits_for_a_staged_delivery_in_flight() {
+    let mut f = driver_fixture(true).await;
+    let r = restart_wake_record(&f, f.rows[0].id).await;
+    f.state
+        .bridge
+        .halt_for_restart("s1", &f.rows[0].slug, "installing".into(), &r.id, None)
+        .await
+        .unwrap();
+    let finished = staged_delivery_in_flight(&f, "staged words").await;
+    r.mark("window-passed", "").unwrap();
+    let mut done = std::collections::HashSet::new();
+    f.state.bridge.reconcile_restarts(&mut done).await.unwrap();
+    // The ring answers a drain only after it has handled the wake before it.
+    let (ack, reply) = oneshot::channel();
+    f.ring.send(SequencerCommand::RestartDrain(ack)).await.unwrap();
+    assert!(reply.await.unwrap(), "the staged delivery is still in flight");
+    assert!(
+        f.seats[0].input.try_recv().is_err(),
+        "the wake must not deal ahead of the staged words"
+    );
+    assert!(
+        f.state.storage.session_halt("s1").await.unwrap().is_some(),
+        "the restart halt stands until the user's words land"
+    );
+    f.state.deliver_staged("s1").await;
+    f.state.bridge.finish_staged_delivery("s1", finished).await;
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(turn.message.content.contains("staged words") && turn.message.content.contains(&r.id));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !done.contains(&r.id) {
+            f.state.bridge.reconcile_restarts(&mut done).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.seats[0].input.try_recv().is_err(), "the receipt deals nothing more");
+    let status =
+        crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
+    assert_eq!(status["wake"][0]["state"], "delivered");
+    f.end().await;
+}
+
 use crate::restart::{
     handover::{Attempt, Helpers, Verdict},
     procs::Process,
