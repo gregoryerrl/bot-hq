@@ -561,26 +561,81 @@ pub(super) async fn supervise(
 /// Invoked by the user from the kept executable named in the alert. The
 /// recorded request must still be the latest owner and both databases must
 /// remain readable by this build. This entry point never restores a database.
+///
+/// A person runs this at a terminal while bot-hq is down, so every refusal
+/// says whether anything changed and what to do next.
 pub(super) async fn manual_recovery(
     record: &Record,
     attempt: &Attempt,
     local: &Path,
     env: &[(OsString, OsString)],
 ) -> Result<()> {
-    let owner = Owner::take(local)?;
-    owner.verify_record(record)?;
-    let kept = record.dir.join("bot-hq");
-    ensure!(
-        std::env::current_exe()?.canonicalize()? == kept.canonicalize()?
-            && file_hash(&kept)? == attempt.handover.kept_sha256,
-        "run recovery from the verified kept executable"
+    let help = format!(
+        "get help outside bot-hq (its Driver cannot answer while bot-hq is down): \
+         for example, run claude in a Terminal and give it this output and the restart record {}",
+        record.dir.display()
     );
-    let request = record.request()?;
+    let wait = format!(
+        "Wait 10 minutes and run this command again. If it still refuses after 30 minutes, \
+         leave everything as it is and {help}."
+    );
+    let leave = format!("Leave everything as it is and {help}.");
+    let refuse =
+        |cause: String, next: &str| anyhow::anyhow!("NOT DONE, nothing changed: {cause}\n{next}");
+    let owner = match Owner::take(local) {
+        Ok(owner) => owner,
+        Err(error) => {
+            let supervisor = read_json::<Process>(&attempt.dir.join("supervisor.ready"))
+                .ok()
+                .filter(|p| matches!(p.has_exited(), Ok(false)))
+                .map(|p| {
+                    format!(
+                        " The restart's supervisor (pid {}) still runs: it may still put the kept build back and start bot-hq by itself.",
+                        p.pid
+                    )
+                })
+                .unwrap_or_default();
+            return Err(refuse(format!("{error:#}.{supervisor}"), &wait));
+        }
+    };
+    if let Err(error) = owner.verify_record(record) {
+        return Err(refuse(format!("{error:#}"), &leave));
+    }
+    let kept = record.dir.join("bot-hq");
+    let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let from_kept = me.is_some()
+        && me == kept.canonicalize().ok()
+        && file_hash(&kept).ok().as_ref() == Some(&attempt.handover.kept_sha256);
+    if !from_kept {
+        return Err(refuse(
+            "this command must run from the verified kept executable of this restart".into(),
+            "Run it exactly as the alert gives it, in a Terminal.",
+        ));
+    }
+    let request = record
+        .request()
+        .map_err(|error| refuse(format!("{error:#}"), &leave))?;
     let build = crate::core::build_info::BuildManifest::current();
     let expected = (build.classic_migration, build.planner_schema);
-    ensure!(schemas(local).await.ok() == Some(expected),
-        "the live database schemas are unconfirmed or incompatible; the live files and verified backup are preserved");
+    if schemas(local).await.ok() != Some(expected) {
+        return Err(refuse(
+            "the live database schemas are unconfirmed or incompatible with the kept build; \
+             the live files and verified backup are preserved"
+                .into(),
+            &leave,
+        ));
+    }
     let binary = request.main_repo.join("target/release/bot-hq");
+    let repo = request.main_repo.clone();
+    if let Err(error) = wait_absent(|| installed_apps(&repo), TIMING.absent, TIMING.poll).await {
+        return Err(refuse(
+            format!("{error:#}: bot-hq may already be running"),
+            &format!(
+                "Look for its window. If there is none, wait 10 minutes and run this command \
+                 again; if it still refuses after 30 minutes, leave everything as it is and {help}."
+            ),
+        ));
+    }
     let mut job = Supervisor {
         record,
         attempt,
@@ -593,7 +648,12 @@ pub(super) async fn manual_recovery(
         owner: Some(owner),
         candidate_started: true,
     };
-    let child = job.recover(true).await?;
+    let child = job.recover(true).await.map_err(|error| {
+        anyhow::anyhow!(
+            "NOT DONE: {error:#}\nThe restart record {} lists each step taken (its state file). {leave}",
+            record.dir.display()
+        )
+    })?;
     println!("Kept build passed its startup window (pid {}).", child.id());
     Ok(())
 }
@@ -797,6 +857,45 @@ mod tests {
                 (unsafe { libc::kill(pid, 0) }) != 0
             })
         }
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_refusals_say_what_to_do_next() {
+        let mut f = Fixture::new().await;
+        let me = Process::current().unwrap();
+        write_json(&f.attempt.dir.join("supervisor.ready"), &me, true).unwrap();
+        // The restart still holds the installation lock.
+        let held = format!(
+            "{:#}",
+            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                .await
+                .unwrap_err()
+        );
+        assert!(held.starts_with("NOT DONE, nothing changed:"), "{held}");
+        assert!(held.contains(&format!("pid {}", me.pid)), "{held}");
+        assert!(
+            held.contains("Wait 10 minutes and run this command again"),
+            "{held}"
+        );
+        assert!(held.contains("Driver cannot answer"), "{held}");
+        assert!(held.contains(&f.record.dir.display().to_string()), "{held}");
+        f.owner.take().unwrap().release().unwrap();
+        // Run from anything but the kept executable.
+        let elsewhere = format!(
+            "{:#}",
+            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            elsewhere.starts_with("NOT DONE, nothing changed:"),
+            "{elsewhere}"
+        );
+        assert!(
+            elsewhere.contains("exactly as the alert gives it"),
+            "{elsewhere}"
+        );
+        assert!(!crate::restart::record::Owner::is_held(&f.local).unwrap());
     }
 
     #[tokio::test]
