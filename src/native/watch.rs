@@ -119,7 +119,8 @@ pub enum What {
     /// What the list shows of its session: the state (as `runs.sight` now
     /// has it), what it waits for, where it works, or why it is not known.
     Sight(&'static str),
-    /// What its session last said, or what it asks.
+    /// What its session last said, or what it asks, or what its record says
+    /// it runs on (`runs.model_seen`, `effort_seen`, `model_seen_at`).
     Said,
     /// A message that had left for its session: `accepted`, its record is
     /// there; or `uncertain`, it was not there in time. Or one of bot-hq's
@@ -392,6 +393,11 @@ struct Watched {
     /// When the turn that an API error ended was ended, while that is how
     /// the session's record ends.
     failed_turn_at: Option<String>,
+    /// What the session's record last said it runs on: the model, the
+    /// effort, and the time of the reply that said so.
+    model_seen: Option<String>,
+    effort_seen: Option<String>,
+    model_seen_at: Option<String>,
 }
 
 impl Watched {
@@ -1094,7 +1100,7 @@ impl Watcher {
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
             "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.identity_doubt, r.short_id, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking,
-                    r.account_dir, r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree, r.failed_turn_at
+                    r.account_dir, r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree, r.failed_turn_at, r.model_seen, r.effort_seen, r.model_seen_at
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -1122,6 +1128,9 @@ impl Watcher {
                 name: row.try_get("name_tag")?,
                 own_worktree: row.try_get("own_worktree")?,
                 failed_turn_at: row.try_get("failed_turn_at")?,
+                model_seen: row.try_get("model_seen")?,
+                effort_seen: row.try_get("effort_seen")?,
+                model_seen_at: row.try_get("model_seen_at")?,
             });
         }
         Ok(runs)
@@ -1371,7 +1380,7 @@ impl Watcher {
     /// read anew from its start: see [`Self::settle`].
     async fn read_one(&self, doubts: &mut HashMap<(String, i64), Doubt>, at: &Seen<'_>, mine: &[&Stored], under_way: &HashSet<String>, changes: &mut Vec<Change>) -> Result<bool> {
         if matches!(at.look, Look::Read { caught_up: true }) {
-            // Only a record read to its end says what was said LAST.
+            // Only a record read to its end says what was said LAST, and which reply is the newest.
             self.said(at.run, at.record.follow.facts(), changes).await?;
             self.failed_turn(at.run, at.record.follow.facts(), changes).await?;
         }
@@ -1408,14 +1417,48 @@ impl Watcher {
         self.turn_ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(run);
     }
 
-    /// Write down what the session last said and what it asks, where that
-    /// is not what its run has.
+    /// Write down what the session last said, what it asks and what it runs
+    /// on, where that is not what its run has.
+    ///
+    /// What it runs on is what its newest reply that the API answered says
+    /// ([`Facts::runs_on`]): the model and the effort, and that reply's time,
+    /// written together, and only over an older reading or none. A reading
+    /// begun anew from the start of a file that was replaced or cut back can
+    /// hold only older replies than the run has seen: the newer reading then
+    /// stands, whole, and what was said and asked is written all the same.
+    /// Nothing here takes a reading away.
     async fn said(&self, run: &Watched, facts: &Facts, changes: &mut Vec<Change>) -> Result<()> {
         let (last, asks) = (facts.last_said(), facts.pending_question().map(asking));
-        if last == run.last_line.as_deref() && asks == run.asking {
+        let runs_on = facts.runs_on().map(|seen| (seen, seen.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))).filter(|(seen, at)| {
+            // Times as this database stores them: their order is their text's.
+            let newer = run.model_seen_at.as_deref().is_none_or(|had| had <= at.as_str());
+            newer && (run.model_seen.as_deref(), run.effort_seen.as_deref(), run.model_seen_at.as_deref()) != (Some(seen.model.as_str()), seen.effort.as_deref(), Some(at.as_str()))
+        });
+        if last == run.last_line.as_deref() && asks == run.asking && runs_on.is_none() {
             return Ok(());
         }
-        let written = sqlx::query("UPDATE runs SET last_line = ?, asking = ? WHERE id = ? AND ended_at IS NULL").bind(last).bind(&asks).bind(run.id).execute(self.db.pool()).await?;
+        let (model, effort, at) = match &runs_on {
+            Some((seen, at)) => (Some(seen.model.as_str()), seen.effort.as_deref(), Some(at.as_str())),
+            None => (None, None, None),
+        };
+        // The reading is held to the run's as it stands when this is written, not as the look read it: a
+        // newer one written meanwhile stands. (Every expression reads the row as it was before this write.)
+        let written = sqlx::query(
+            "UPDATE runs
+                SET last_line = ?1, asking = ?2,
+                    model_seen = CASE WHEN ?5 IS NOT NULL AND (model_seen_at IS NULL OR model_seen_at <= ?5) THEN ?3 ELSE model_seen END,
+                    effort_seen = CASE WHEN ?5 IS NOT NULL AND (model_seen_at IS NULL OR model_seen_at <= ?5) THEN ?4 ELSE effort_seen END,
+                    model_seen_at = CASE WHEN ?5 IS NOT NULL AND (model_seen_at IS NULL OR model_seen_at <= ?5) THEN ?5 ELSE model_seen_at END
+              WHERE id = ?6 AND ended_at IS NULL",
+        )
+        .bind(last)
+        .bind(&asks)
+        .bind(model)
+        .bind(effort)
+        .bind(at)
+        .bind(run.id)
+        .execute(self.db.pool())
+        .await?;
         if written.rows_affected() == 1 {
             self.say(changes, run.change(What::Said));
         }
@@ -1633,7 +1676,7 @@ mod tests {
     use crate::native::followups::AtTurnEnd;
     use crate::native::hook::{block_reason, FollowUp, Sender, TurnEnd, PROTOCOL};
     use crate::native::runner::{Places, Waits};
-    use crate::native::transcript::recorded::{ask_row, feedback_row, prompt_row, result_row, said_row, turn_end_row};
+    use crate::native::transcript::recorded::{ask_row, feedback_row, prompt_row, reply_row, result_row, said_row, turn_end_row};
     use futures::future::BoxFuture;
     use serde_json::Value;
     use std::io::{Seek, SeekFrom, Write};
@@ -1897,6 +1940,15 @@ mod tests {
 
     fn said(run: i64) -> Change {
         Change::Run { project: "pilot".into(), task: run, run, what: What::Said }
+    }
+
+    /// What run 1 has of what its session runs on: the model, the effort, and the reply's time.
+    async fn runs_on(w: &World) -> (Option<String>, Option<String>, Option<String>) {
+        (w.of_run(1, "model_seen").await, w.of_run(1, "effort_seen").await, w.of_run(1, "model_seen_at").await)
+    }
+
+    fn on(model: &str, effort: Option<&str>, at: &str) -> (Option<String>, Option<String>, Option<String>) {
+        (Some(model.to_string()), effort.map(str::to_string), Some(at.to_string()))
     }
 
     fn message(run: i64, tag: &str, state: &'static str) -> Change {
@@ -2847,8 +2899,11 @@ mod tests {
         assert_eq!(w.of_run(1, "last_line").await, None);
         assert_eq!(w.tick().await, []);
         assert_eq!(w.of_run(1, "last_line").await, None);
+        // Nor what it runs on: that is the newest reply's of the whole record.
+        assert_eq!(runs_on(&w).await, (None, None, None));
         assert_eq!(w.tick().await, [said(1)]);
         assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("third"));
+        assert_eq!(runs_on(&w).await, on("claude-haiku-5-5", None, EARLIER));
 
         // A session without a process is read on, part by part, to its record's end.
         let w = World::pacing(Pace { look_bytes: 10, ..AT_ONCE }).await;
@@ -3324,6 +3379,52 @@ mod tests {
         // The next one does, and has the record read anew; the one after believes its silence.
         assert_eq!(w.tick().await, []);
         assert_eq!(w.tick().await, [message(1, &tag, "uncertain")]);
+    }
+
+    /// What the session runs on is written down with what it last said: the
+    /// model and effort of its newest reply that the API answered, and that
+    /// reply's time, all three together, only over an older reading or none,
+    /// and never taken away. What it said is written all the same.
+    #[tokio::test]
+    async fn what_a_session_runs_on_is_kept_from_its_newest_reply() {
+        let w = World::new().await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), reply_row(SESSIONS[0], "2026-12-02T10:00:05.000Z", "claude-haiku-5-5", Some("low"), "First words.")]);
+        assert_eq!(w.tick().await, [sight(1, "working"), said(1)]);
+        assert_eq!(runs_on(&w).await, on("claude-haiku-5-5", Some("low"), "2026-12-02T10:00:05.000Z"));
+        assert_eq!(w.tick().await, [], "written once");
+        // A newer reply in the same words, on another model and effort: the reading moves.
+        w.writes(SESSIONS[0], &[reply_row(SESSIONS[0], "2026-12-02T10:01:00.000Z", "claude-sonnet-5-5", Some("max"), "First words.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(runs_on(&w).await, on("claude-sonnet-5-5", Some("max"), "2026-12-02T10:01:00.000Z"));
+        // A reply placed later with an earlier time: its words are the last said, the reading stands.
+        w.writes(SESSIONS[0], &[reply_row(SESSIONS[0], "2026-12-02T10:00:30.000Z", "claude-opus-5-5", Some("high"), "Late row.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Late row."));
+        assert_eq!(runs_on(&w).await, on("claude-sonnet-5-5", Some("max"), "2026-12-02T10:01:00.000Z"));
+        // The record replaced by one that holds only an older reply, with no effort: read anew from its
+        // start, its words are written and the newer reading stands whole.
+        std::fs::remove_file(w.record_of(SESSIONS[0])).unwrap();
+        w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], EARLIER, FIRST_PROMPT), reply_row(SESSIONS[0], "2026-12-02T09:59:00.000Z", "claude-fable-5-1", None, "An older copy.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("An older copy."));
+        assert_eq!(runs_on(&w).await, on("claude-sonnet-5-5", Some("max"), "2026-12-02T10:01:00.000Z"));
+        // A newer reply that names no effort: all three are that reply's.
+        w.writes(SESSIONS[0], &[reply_row(SESSIONS[0], "2026-12-02T10:05:00.000Z", "claude-opus-5-5", None, "Newest.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(runs_on(&w).await, on("claude-opus-5-5", None, "2026-12-02T10:05:00.000Z"));
+        // A newer reading written while this look was under way (here: while the list was read) is not
+        // written over by the older one the look read; the words are written all the same.
+        *w.list.meanwhile.lock().unwrap() = Some((w.db.clone(), "UPDATE runs SET model_seen = 'claude-later', effort_seen = NULL, model_seen_at = '2099-01-01T00:00:00.000Z' WHERE id = 1"));
+        w.writes(SESSIONS[0], &[reply_row(SESSIONS[0], "2026-12-02T10:06:00.000Z", "claude-haiku-5-5", Some("low"), "After it.")]);
+        assert_eq!(w.tick().await, [said(1)]);
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("After it."));
+        assert_eq!(runs_on(&w).await, on("claude-later", None, "2099-01-01T00:00:00.000Z"));
+        // Its run ended: nothing more is written.
+        w.run("UPDATE runs SET ended_at = 'now' WHERE id = 1").await;
+        w.writes(SESSIONS[0], &[reply_row(SESSIONS[0], "2099-01-02T00:00:00.000Z", "claude-sonnet-5-5", Some("max"), "After the end.")]);
+        w.tick().await;
+        assert_eq!(runs_on(&w).await, on("claude-later", None, "2099-01-01T00:00:00.000Z"));
     }
 
     /// Finding 8209e335. Whether a record has something new is told by the

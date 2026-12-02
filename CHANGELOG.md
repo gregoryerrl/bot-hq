@@ -362,6 +362,15 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   upgrades its database from schema 7 to 8 in one transaction. Older runs use
   the default account folder.
 
+- **Native tasks: what a run actually runs on.** The watcher now writes down,
+  from a session's own record, the model and effort of its newest reply that
+  the API answered, with that reply's time (`runs.model_seen`, `effort_seen`,
+  `model_seen_at`, which schema 8 reserved). It reads nothing extra: the
+  reading rides the record's ordinary reading, and a run's reading only ever
+  moves to a newer reply. Nothing of the conversation is kept: a model id and
+  an effort word in their plain shapes, never one the credential redactor
+  would change.
+
 - Session Settings can change an agent's effort after its current turn while
   keeping the conversation. The Driver has the same control. Changes remain
   requested until confirmed; Claude requires per-message support reported by

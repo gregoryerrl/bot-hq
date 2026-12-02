@@ -2800,7 +2800,9 @@ folder; its runs are in the Context Library's notes, not here.
   that its record is judged from there). Schema 8 adds eight nullable columns
   on `runs`. `account_dir`, `model_row`, `model_label`, `model_asked` and
   `effort_asked` record the launch selection. `model_seen`, `effort_seen`
-  and `model_seen_at` are reserved for observations. Prior runs keep using
+  and `model_seen_at` are what the session's own record says it runs on,
+  written by the watcher (NULL until the record showed a reply that the API
+  answered). Prior runs keep using
   the default account folder. All intervening upgrades and the stamp commit
   together.
   A file with tables and no stamp is not one this code made (the stamp is
@@ -3674,7 +3676,17 @@ folder; its runs are in the Context Library's notes, not here.
   while something is going on and every 15 s when all is quiet (`Pace`), at
   the list and at each session's record. It writes down what changed
   (`runs.sight`, what the session waits for, where it works, what it last
-  said, what it asks). What a run shows as its session's state is the list
+  said, what it asks, and what it runs on). What it runs on is what the
+  newest reply that the API answered says (newest by the reply's own time):
+  `runs.model_seen` (its `message.model`), `effort_seen` (the row's
+  `effort`, none where it names none) and `model_seen_at` (the reply's
+  time), the three always one reply's, written with what the session last
+  said, only over an older reading or none, and never taken away; a model
+  or effort is taken only in its plain shape and as the transcript's
+  credential redactor leaves it, and nothing else of the row is kept. API
+  errors' rows and Claude Code's own `<synthetic>` rows say nothing of it.
+  It costs no read of its own: it rides the reading of the record that is
+  made anyway. What a run shows as its session's state is the list
   at the last look and never an older look's: a list that cannot be read,
   or a row that does not say, makes `runs.sight` `unknown`, with what is
   missing (`runs.unknown_because`, `<code>: <words>`). What was seen before
