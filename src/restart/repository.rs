@@ -17,7 +17,7 @@ pub struct Revision {
 }
 
 impl Revision {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.commit.len() == 40 && self.commit.bytes().all(|c| c.is_ascii_hexdigit()),
             "commit must be a full 40-hex object id"

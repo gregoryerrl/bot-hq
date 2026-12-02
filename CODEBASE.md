@@ -575,6 +575,7 @@ reaches the column by a path 0078 did not see.)
 `scripts/build-release.sh` builds the frontend and stamped release executable.
 `tests/restart_test.rs` exercises the headless executable metadata and bindings export.
 `src/restart/mod.rs` groups release qualification. `src/restart/repository.rs` validates the accepted revision, checks its local branch and fast-forward range, and screens each commit with the project's message and content policies.
+`src/restart/record.rs` owns the installation lock, the immutable restart request and its durable milestone history on Unix.
 
 **What it does.** `src/main.rs` is the boot sequence: CLI arms (`policy-check`,
 `install-hooks`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data
