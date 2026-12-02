@@ -2564,7 +2564,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                         && state.has_live_turn()
                 }) {
                     Some(to) => {
-                        deliver_backlog(&deps, to, &mut rx, MAX_TURN_BATCHES, &mut state.deferred).await
+                        deliver_backlog(&deps, to, state.epoch, &mut rx, MAX_TURN_BATCHES, &mut state.deferred).await
                     }
                     None => Dealt::Live,
                 };
@@ -2783,7 +2783,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 let dealt = match state.holder.as_ref().filter(|_| state.pause_releases_pending == 0
                     && state.has_live_turn() && state.boundary.is_none()) {
                     Some(to) => {
-                        deliver_backlog(&deps, to, &mut rx, MAX_TURN_BATCHES, &mut state.deferred).await
+                        deliver_backlog(&deps, to, state.epoch, &mut rx, MAX_TURN_BATCHES, &mut state.deferred).await
                     }
                     None => Dealt::Live,
                 };
@@ -4023,35 +4023,11 @@ async fn start_turn(
     if let Some(bridge) = deps.bridge.as_ref() {
         bridge.clear_passes(&deps.session_id, &to.slug);
     }
-    // Publish BEFORE the rows go out. The pump snapshots on its turn's first
-    // event, and that event cannot happen until the agent has read something —
-    // so writing first is what makes the snapshot see this turn's epoch rather
-    // than the previous one. Release-ordered against the pump's Acquire load.
-    //
-    // **A holder with stdin but no epoch cell freezes the cycle**, and silently,
-    // so it is worth a loud line. The pump reads its cell with `unwrap_or(0)`,
-    // so such a participant completes at epoch 0, fails the `live` guard against
-    // any epoch past the first, and is discarded — for ever. The ring stops on
-    // it with nothing in the log to say why.
-    //
-    // This is a build-time obligation on whoever assembles [`SequencerDeps`],
-    // exactly like the "file A's stdin under B's id" hazard `inputs` already
-    // documents: the two maps must be keyed identically and nothing in the type
-    // system says so. `session.rs` populates them in one pass, so this is
-    // unreachable today — the warning exists because the next assembler is the
-    // one that will not.
-    match deps.epochs.get(&to.id) {
-        Some(cell) => cell.store(*epoch, std::sync::atomic::Ordering::Release),
-        None => warn!(
-            session = %deps.session_id,
-            participant_id = to.id,
-            slug = %to.slug,
-            epoch = *epoch,
-            "sequencer: the participant taking the turn has no epoch cell; its \
-             completions will carry 0, fail the guard, and the cycle will stop here"
-        ),
+    if !deps.epochs.contains_key(&to.id) {
+        warn!(session = %deps.session_id, participant_id = to.id, epoch,
+            "sequencer: participant has no epoch cell for its delivery");
     }
-    deliver_backlog(deps, to, rx, MAX_TURN_BATCHES, deferred).await
+    deliver_backlog(deps, to, *epoch, rx, MAX_TURN_BATCHES, deferred).await
 }
 
 /// A turn was dealt and can never complete — unwind it, and DECLARE.
@@ -4918,6 +4894,7 @@ enum Stop {
 async fn deliver_backlog(
     deps: &SequencerDeps,
     to: &Participant,
+    epoch: u64,
     rx: &mut mpsc::Receiver<SequencerCommand>,
     max_batches: usize,
     deferred: &mut VecDeque<SequencerCommand>,
@@ -5080,7 +5057,10 @@ async fn deliver_backlog(
                         break;
                     }
                 },
-                landed_ok = input.deliver_batch_prefaced(digest.as_ref().map(|d| d.text.as_str()), &receipts) => {
+                landed_ok = input.deliver_turn_page(
+                    digest.as_ref().map(|d| d.text.as_str()), &receipts,
+                    deps.epochs.get(&to.id).map(|cell| (cell.as_ref(), epoch)),
+                ) => {
                     if !landed_ok {
                         stop = Some(Stop::Unreachable);
                         break;
@@ -10041,7 +10021,7 @@ mod tests {
         let (cmd_tx, mut rx) = mpsc::channel(8);
         send(&cmd_tx, halt_by(a)).await;
         let mut deferred = VecDeque::new();
-        deliver_backlog(&deps, &holder, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
+        deliver_backlog(&deps, &holder, 1, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
 
         seats[0].quiet().await;
         assert!(
@@ -10086,7 +10066,7 @@ mod tests {
         let (cmd_tx, mut rx) = mpsc::channel(8);
         send(&cmd_tx, halt_by(b)).await;
         let mut deferred = VecDeque::new();
-        deliver_backlog(&deps, &holder, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
+        deliver_backlog(&deps, &holder, 1, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
 
         assert_eq!(
             seats[0].drain(),
@@ -10456,7 +10436,7 @@ mod tests {
         // inside the drain, which would end it before the cap ever bit.
         let (_cmd_tx, mut rx) = mpsc::channel(8);
         let mut deferred = VecDeque::new();
-        deliver_backlog(&deps, &holder, &mut rx, cap, &mut deferred).await;
+        deliver_backlog(&deps, &holder, 1, &mut rx, cap, &mut deferred).await;
 
         // Exactly `cap` batches went out — `expect` times out below that and
         // fails its quiescence window above it.
@@ -10847,7 +10827,7 @@ mod tests {
         .await;
         send(&cmd_tx, SequencerCommand::Pause).await;
         let mut deferred = VecDeque::new();
-        deliver_backlog(&deps, &holder, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
+        deliver_backlog(&deps, &holder, 1, &mut rx, MAX_TURN_BATCHES, &mut deferred).await;
 
         seats[0].quiet().await;
         assert!(
@@ -13921,6 +13901,60 @@ mod tests {
 
         drop(tx);
         assert!(exited(task).await, "the loop shuts down cleanly");
+    }
+
+    #[tokio::test]
+    async fn an_empty_deal_cannot_bind_a_later_natural_completion() {
+        use crate::agents::{AgentEvent, AgentHealth, incarnation::Incarnation};
+        use crate::agents::spawn::{ContextReport, ContextVerdict};
+        use crate::core::pump::{pump_agent, PumpConfig};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let (mut deps, storage, seats) = ring(&[("worker", "active")]).await;
+        let id = seats[0].id;
+        let holder = storage.participant_by_id(id).await.unwrap();
+        let cell = Arc::new(AtomicU64::new(0));
+        deps.epochs.insert(id, cell.clone());
+        let stamp = Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH));
+        let mut cfg = PumpConfig::new(deps.session_id.clone(), "worker", stamp.clone(), Incarnation::new());
+        let bridge = SignalingBridge::new();
+        let mut health = bridge.subscribe();
+        cfg.bridge = Some(bridge);
+        let (done, mut completions) = mpsc::channel(8);
+        cfg.sequencer_tx = Some(done);
+        cfg.participant_id = Some(id);
+        cfg.turn_epoch = Some(cell);
+        let (events, stream) = mpsc::channel(8);
+        let pump = tokio::spawn(pump_agent(cfg, stream, storage.clone(), Default::default()));
+        let (_control, mut rx) = mpsc::channel(8);
+        let mut deferred = VecDeque::new();
+        let end = |interrupted: bool| AgentEvent::TurnComplete {
+            stop_reason: interrupted.then(|| "interrupted".into()), subtype: None, is_error: interrupted,
+            api_error_status: None, context: ContextReport::none(ContextVerdict::NoWindow),
+        };
+        for epoch in 1..=7 {
+            if epoch == 2 {
+                assert_eq!(start_turn(&deps, &holder, &epoch, &mut rx, &mut deferred).await, Dealt::NothingUnread);
+                // Between-turn telemetry is processed before the next handoff.
+                events.send(AgentEvent::Health(AgentHealth::Running)).await.unwrap();
+                loop {
+                    if matches!(tokio::time::timeout(DEADLINE, health.recv()).await.unwrap().unwrap(),
+                        crate::signaling::SignalingEvent::AgentHealth { .. }) { break; }
+                }
+                continue;
+            }
+            post(&storage, "user", None, "next task").await;
+            assert_eq!(start_turn(&deps, &holder, &epoch, &mut rx, &mut deferred).await, Dealt::Live);
+            let interrupted = (3..=6).contains(&epoch);
+            if interrupted { stamp.store(epoch, Ordering::Release); }
+            events.send(end(interrupted)).await.unwrap();
+            let SequencerCommand::FromIncarnation { command, .. } =
+                tokio::time::timeout(DEADLINE, completions.recv()).await.unwrap().unwrap() else { panic!("unscoped completion") };
+            let SequencerCommand::TurnComplete { epoch: carried, .. } = *command else { panic!("expected completion") };
+            assert_eq!(carried, epoch, "the pump must report the turn that received input");
+        }
+        drop(events);
+        pump.await.unwrap();
     }
 
     /// The epoch publish itself, which nothing pinned — the round-1 review of

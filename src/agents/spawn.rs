@@ -775,6 +775,15 @@ impl ParticipantInput {
     /// all-or-nothing: the preface goes out only with a page it belongs to,
     /// never on its own (an empty page sends nothing, preface or not).
     pub async fn deliver_batch_prefaced(&self, preface: Option<&str>, msgs: &[PersistedMessage]) -> bool {
+        self.deliver_turn_page(preface, msgs, None).await
+    }
+
+    pub(crate) async fn deliver_turn_page(
+        &self,
+        preface: Option<&str>,
+        msgs: &[PersistedMessage],
+        epoch: Option<(&std::sync::atomic::AtomicU64, u64)>,
+    ) -> bool {
         // Checked BEFORE anything is sent, across the whole batch, so a bad row
         // in the middle cannot leave a prefix on the wire.
         for msg in msgs {
@@ -797,7 +806,14 @@ impl ParticipantInput {
             Some(p) if !p.is_empty() => format!("{p}{}{page}", crate::storage::WIRE_JOIN),
             _ => page,
         };
-        self.tx.send(OutgoingUserMessage::text(text)).await.is_ok()
+        let Ok(permit) = self.tx.reserve().await else { return false };
+        // Cancellation while waiting for capacity leaves the previous deal in
+        // force. Once reserved, publishing and sending have no suspension point.
+        if let Some((cell, epoch)) = epoch {
+            cell.store(epoch, std::sync::atomic::Ordering::Release);
+        }
+        permit.send(OutgoingUserMessage::text(text));
+        true
     }
 
     /// True once the receiving half is gone — a permanent API error or an
