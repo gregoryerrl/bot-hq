@@ -1,11 +1,15 @@
 //! A session's transcript: the file Claude Code itself keeps of a session, one
 //! JSON object per line, added to while the session runs.
 //!
-//! bot-hq never writes it. It reads it for three things:
+//! bot-hq never writes it. It reads it for four things:
 //! - **the receipt of a follow-up**: Claude Code's own record that a message
 //!   bot-hq handed over entered the session;
 //! - **the end of a turn**;
-//! - **what the session last said**, and whether it is asking something.
+//! - **what the session last said**, and whether it is asking something;
+//! - **what the session runs on**: the model its newest reply that the API
+//!   answered names, and the session's effort beside it (2.1.334: a reply's
+//!   `message.model` and `effort`). A model id and an effort word, each
+//!   only in its plain shape, and the reply's time: nothing of the text.
 //!
 //! **What counts as a receipt.** Not a tag somewhere in the text: a
 //! follow-up's text also sits in rows that only record a hook's output or a
@@ -71,6 +75,10 @@ const LAST_SAID_BYTES: usize = 8 * 1024;
 /// The longest question, and the longest option, kept of what a session asked.
 const ASKED_BYTES: usize = 2 * 1024;
 
+/// The longest model id, and the longest effort, kept of what a session runs on.
+const MODEL_BYTES: usize = 128;
+const EFFORT_BYTES: usize = 32;
+
 /// A row longer than this is passed over without being held in memory.
 const LONGEST_ROW: usize = 16 * 1024 * 1024;
 
@@ -119,6 +127,17 @@ pub struct Question {
     pub at: Option<DateTime<Utc>>,
 }
 
+/// What a session runs on, as one reply that the API answered says: the
+/// model it answered with (`message.model`), the session's effort beside it
+/// (the row's `effort`: none where the row names none that is a plain word),
+/// and the reply's own time. Nothing else of the row is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsOn {
+    pub model: String,
+    pub effort: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
 /// What has been read of one session's transcript.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
@@ -139,6 +158,9 @@ pub struct Facts {
     failed: Option<(DateTime<Utc>, String)>,
     last_said: Option<String>,
     asked: Vec<Question>,
+    /// What the session runs on, as its newest reply that the API answered
+    /// says, newest by the reply's own time.
+    runs_on: Option<RunsOn>,
     /// Rows in the shape of a hook's reason, and of a prompt, whatever they
     /// held: how many of each were seen.
     hook_feedbacks: u64,
@@ -177,36 +199,65 @@ struct Head<'a> {
     api_error: Option<bool>,
     /// Claude Code's word for that error (`server_error` seen). Whatever
     /// else a row has under this name is passed over.
-    error: Option<ErrorWord>,
+    error: Option<Word>,
 }
 
-/// A row's `error`: a word, or anything else.
+/// A row's field that ought to be a word (an `error`, a model, an effort): a
+/// word, or anything else, so that a field of another kind never makes the
+/// row unreadable.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ErrorWord {
+enum Word {
     Word(String),
     Other(serde::de::IgnoredAny),
 }
 
 /// The word kept for an API error: Claude Code's own when it is one short
 /// plain word, and `unknown` for anything else.
-fn error_word(given: Option<&ErrorWord>) -> String {
+fn error_word(given: Option<&Word>) -> String {
     match given {
-        Some(ErrorWord::Word(word)) if (1..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) => word.clone(),
+        Some(Word::Word(word)) if (1..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) => word.clone(),
         _ => "unknown".to_string(),
     }
+}
+
+/// A row's word, when it is one: at most `most` bytes, each `allowed`, and
+/// left as it is by what the transcript keeps of a text ([`kept`]: the
+/// credential redactor, then the cut). Anything else is no word of it.
+fn plain_word(given: Option<&Word>, most: usize, allowed: impl Fn(u8) -> bool) -> Option<String> {
+    let Some(Word::Word(word)) = given else {
+        return None;
+    };
+    ((1..=most).contains(&word.len()) && word.bytes().all(allowed) && kept(word, most) == word.as_str()).then(|| word.clone())
+}
+
+/// The model a reply names, when it is a model's id: letters, digits and
+/// `. _ - : @ / [ ]`, as Anthropic's, Bedrock's and Vertex's ids are written.
+/// Claude Code's `<synthetic>`, on the rows it writes itself, is none.
+fn model_word(given: Option<&Word>) -> Option<String> {
+    plain_word(given, MODEL_BYTES, |b| b.is_ascii_alphanumeric() || b"._-:@/[]".contains(&b))
+}
+
+/// The effort a reply names, when it is a plain word (`low` … `max`).
+fn effort_word(given: Option<&Word>) -> Option<String> {
+    plain_word(given, EFFORT_BYTES, |b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 /// What a row of the conversation is asked after that.
 #[derive(Deserialize)]
 struct Body {
     message: Option<Message>,
+    /// The session's effort, on a reply (2.1.334: beside `perTurnEffort`,
+    /// which is not read).
+    effort: Option<Word>,
 }
 
 #[derive(Deserialize)]
 struct Message {
     role: Option<String>,
     content: Option<Content>,
+    /// The model the API answered a reply with.
+    model: Option<Word>,
 }
 
 #[derive(Deserialize)]
@@ -329,7 +380,7 @@ impl Facts {
         }
         match (kind, head.subtype.as_deref()) {
             ("user", _) => self.took_user(line, at, head.meta == Some(true)),
-            ("assistant", _) => self.took_assistant(line, at),
+            ("assistant", _) => self.took_assistant(line, at, head.api_error == Some(true)),
             ("system", Some("turn_duration")) => {
                 if at.is_some() {
                     self.turn_end_prompts.push(self.prompt.clone());
@@ -391,11 +442,23 @@ impl Facts {
         }
     }
 
-    fn took_assistant(&mut self, line: &str, at: Option<DateTime<Utc>>) -> bool {
+    fn took_assistant(&mut self, line: &str, at: Option<DateTime<Utc>>, api_error: bool) -> bool {
         let Ok(body) = serde_json::from_str::<Body>(line) else {
             return false;
         };
-        match body.message.and_then(|message| message.content) {
+        let Some(message) = body.message else {
+            return true;
+        };
+        // What the session runs on: from a reply the API answered (not an API error's row, not one
+        // Claude Code wrote itself), placed in time, and newest by that time, not by its place in
+        // the file; two at the same time, the one read later. Its model and effort go together:
+        // a newer reply that names no effort leaves the effort not known.
+        if let (false, Some(at), Some(model)) = (api_error, at, model_word(message.model.as_ref())) {
+            if self.runs_on.as_ref().is_none_or(|seen| seen.at <= at) {
+                self.runs_on = Some(RunsOn { model, effort: effort_word(body.effort.as_ref()), at });
+            }
+        }
+        match message.content {
             Some(Content::Text(text)) => self.said(&text),
             Some(Content::Blocks(blocks)) => {
                 for block in blocks {
@@ -475,6 +538,14 @@ impl Facts {
     /// followed.
     pub fn pending_question(&self) -> Option<&Question> {
         self.asked.last()
+    }
+
+    /// What the session runs on, as the newest reply that the API answered
+    /// says (newest by the reply's own time, not by its place in the file):
+    /// its model, the session's effort beside it, and the reply's time.
+    /// `None` until such a reply has been read.
+    pub fn runs_on(&self) -> Option<&RunsOn> {
+        self.runs_on.as_ref()
     }
 
     /// Every receipt read so far, oldest first.
@@ -930,6 +1001,20 @@ pub(crate) mod recorded {
         )
     }
 
+    /// A reply the API answered, with what it ran on as Claude Code 2.1.334
+    /// records it: `message.model` and `requestedModel`, and the session's
+    /// `effort` beside `perTurnEffort` (none when `effort` is `None`).
+    pub(crate) fn reply_row(session: &str, at: &str, model: &str, effort: Option<&str>, text: &str) -> String {
+        let mut more = json!({"type": "assistant", "requestedModel": model,
+                              "message": {"model": model, "id": "msg_1", "type": "message", "role": "assistant",
+                                          "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 2, "output_tokens": 9}}});
+        if let Some(effort) = effort {
+            more["effort"] = json!(effort);
+            more["perTurnEffort"] = json!(effort);
+        }
+        with(base(session, at), more)
+    }
+
     pub(crate) fn said_row(session: &str, at: &str, text: &str) -> String {
         assistant_row(session, at, json!([{"type": "text", "text": text}]))
     }
@@ -1315,6 +1400,76 @@ mod tests {
         let facts = read(&[said_row(SESSION, "2026-11-10T07:06:00.000Z", &format!("the key is {token}, keep it"))]);
         let kept = facts.last_said().unwrap();
         assert!(kept.contains("[redacted") && !kept.contains(&token), "{kept}");
+    }
+
+    /// What the session runs on is read from its newest reply that the API
+    /// answered: the model it answered with, the session's effort beside it,
+    /// and that reply's own time. Newest by that time, not by the row's place
+    /// in the file; and the three are always one reply's.
+    #[test]
+    fn what_a_session_runs_on_is_its_newest_reply_that_the_api_answered() {
+        let at = |text: &str| time(text).unwrap();
+        let seen = |facts: &Facts| facts.runs_on().map(|seen| (seen.model.clone(), seen.effort.clone(), seen.at));
+        let mut lines = vec![prompt_row(SESSION, "2026-12-02T10:00:00.000Z", "Start.")];
+        assert_eq!(seen(&read(&lines)), None);
+        assert_eq!(Facts::default().runs_on(), None);
+        lines.push(reply_row(SESSION, "2026-12-02T10:00:05.000Z", "claude-haiku-5-5", Some("low"), "First words."));
+        lines.push(reply_row(SESSION, "2026-12-02T10:01:00.000Z", "claude-sonnet-5-5", Some("max"), "Second words."));
+        let newest = Some(("claude-sonnet-5-5".to_string(), Some("max".to_string()), at("2026-12-02T10:01:00.000Z")));
+        assert_eq!(seen(&read(&lines)), newest);
+
+        // Placed later, with an earlier time: not the newest.
+        lines.push(reply_row(SESSION, "2026-12-02T10:00:30.000Z", "claude-opus-5-5", Some("high"), "Late row."));
+        // No reply the API answered: an API error's row, and another of Claude Code's own.
+        lines.push(api_error_row(SESSION, "2026-12-02T10:02:00.000Z", json!("server_error")));
+        lines.push(with(base(SESSION, "2026-12-02T10:02:30.000Z"), json!({"type": "assistant", "effort": "low", "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": "No response requested."}]}})));
+        // Not the session's own main line: a helper's row, and another session's.
+        lines.push(with(base(SESSION, "2026-12-02T10:03:00.000Z"), json!({"type": "assistant", "isSidechain": true, "effort": "low", "message": {"model": "claude-haiku-5-5", "role": "assistant", "content": [{"type": "text", "text": "a helper"}]}})));
+        lines.push(reply_row(OTHER, "2026-12-02T10:04:00.000Z", "claude-haiku-5-5", Some("low"), "Another session."));
+        assert_eq!(seen(&read(&lines)), newest);
+
+        // A newer reply that names no effort: that reply's effort is not known, whatever an older one said.
+        lines.push(reply_row(SESSION, "2026-12-02T10:06:00.000Z", "claude-opus-5-5", None, "Newest."));
+        assert_eq!(seen(&read(&lines)), Some(("claude-opus-5-5".to_string(), None, at("2026-12-02T10:06:00.000Z"))));
+        // Two at the same time: the one read later.
+        lines.push(reply_row(SESSION, "2026-12-02T10:06:00.000Z", "claude-fable-5-1", Some("high"), "Same time."));
+        assert_eq!(seen(&read(&lines)), Some(("claude-fable-5-1".to_string(), Some("high".to_string()), at("2026-12-02T10:06:00.000Z"))));
+    }
+
+    /// Only a model that is a plain id, and an effort that is a plain word,
+    /// is taken, and only what the transcript's own keeping (the credential
+    /// redactor, then the cut) leaves as it is: never a text, never what has
+    /// a credential's shape, never from a row that cannot be placed in time.
+    /// The row's words are read all the same, and nothing of them is kept
+    /// with what the session runs on.
+    #[test]
+    fn what_a_session_runs_on_is_taken_only_in_the_shape_of_a_model_and_an_effort() {
+        let first = reply_row(SESSION, "2026-12-02T10:00:00.000Z", "claude-haiku-5-5", Some("low"), "First.");
+        let after = |line: String| {
+            let facts = read(&[first.clone(), line]);
+            (facts.runs_on().map(|seen| (seen.model.clone(), seen.effort.clone())), facts.last_said().map(str::to_string))
+        };
+        let reply = |model: serde_json::Value, effort: serde_json::Value| {
+            with(base(SESSION, "2026-12-02T10:01:00.000Z"), json!({"type": "assistant", "effort": effort, "message": {"model": model, "role": "assistant", "content": [{"type": "text", "text": "Words."}]}}))
+        };
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let earlier = Some(("claude-haiku-5-5".to_string(), Some("low".to_string())));
+        for model in [json!("claude haiku"), json!("m".repeat(129)), json!(""), json!("claude-opus-5-5\n"), json!({"id": "claude-opus-5-5"}), json!(7), json!(token)] {
+            assert_eq!(after(reply(model.clone(), json!("max"))), (earlier.clone(), Some("Words.".to_string())), "the model {model}");
+        }
+        for effort in [json!("very high"), json!("e".repeat(33)), json!({"level": "max"}), json!(token)] {
+            assert_eq!(after(reply(json!("claude-opus-5-5"), effort.clone())), (Some(("claude-opus-5-5".to_string(), None)), Some("Words.".to_string())), "the effort {effort}");
+        }
+        // The longest id that is taken, with every mark an id is written with.
+        let long = format!("arn:aws:bedrock:us-east-1:0:inference-profile/us.anthropic.claude-opus-5-5@v1[1m]_{}", "x".repeat(46));
+        assert_eq!(long.len(), 128);
+        assert_eq!(after(reply(json!(long), json!("x_high-2"))).0, Some((long.clone(), Some("x_high-2".to_string()))));
+        // With no time a row cannot be placed: nothing is taken from it.
+        let untimed = json!({"type": "assistant", "sessionId": SESSION, "effort": "max", "message": {"model": "claude-opus-5-5", "role": "assistant", "content": [{"type": "text", "text": "Untimed."}]}});
+        assert_eq!(after(untimed.to_string()).0, earlier);
+        // What is kept holds nothing of what the session said.
+        let facts = read(&[reply_row(SESSION, "2026-12-02T10:00:00.000Z", "claude-haiku-5-5", Some("low"), "A private sentence.")]);
+        assert!(!format!("{:?}", facts.runs_on()).contains("private"));
     }
 
     #[test]
