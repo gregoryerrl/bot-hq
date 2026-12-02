@@ -205,7 +205,20 @@ async fn flush_once<F>(
 mod tests {
     use super::*;
     use crate::storage::{MessageKind, Storage};
-    use std::sync::Mutex;
+
+    type Batches = mpsc::UnboundedReceiver<Vec<AgentMessage>>;
+
+    fn observe(storage: Arc<Storage>) -> (BatchEmitter, Batches) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let emitter = BatchEmitter::new(move |batch| tx.send(batch).unwrap(), storage);
+        (emitter, rx)
+    }
+
+    async fn receive(batches: &mut Batches) -> Option<Vec<AgentMessage>> {
+        tokio::time::timeout(Duration::from_secs(10), batches.recv())
+            .await
+            .expect("timed out waiting for the emitter")
+    }
 
     async fn test_storage_with_messages(
         session_id: &str,
@@ -224,36 +237,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_emitter_fetches_after_timer_window() {
         let storage = test_storage_with_messages("s1", &["hello", "world"]).await;
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage,
-        );
+        let (emitter, mut batches) = observe(storage);
 
         emitter.touch("s1".into(), 1);
         emitter.touch("s1".into(), 2);
 
-        // No flush yet — under N=20 + within 50ms window
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 1, "expected exactly one batch");
-        assert_eq!(captured[0].len(), 2);
-        assert_eq!(captured[0][0].content, "hello");
-        assert_eq!(captured[0][1].content, "world");
+        // With two touches and no explicit flush, only the timer can emit.
+        let batch = receive(&mut batches).await.unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].content, "hello");
+        assert_eq!(batch[1].content, "world");
+        drop(emitter);
+        assert!(receive(&mut batches).await.is_none(), "expected exactly one batch");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_emitter_watermark_advances_across_flushes() {
         let storage = Arc::new(Storage::memory().await.unwrap());
         storage.create_session("s1", "test", None).await.unwrap();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage.clone(),
-        );
+        let (emitter, mut batches) = observe(storage.clone());
 
         // First batch: 2 messages
         let id1 = storage
@@ -266,7 +268,7 @@ mod tests {
             .unwrap();
         emitter.touch("s1".into(), id1.message_id());
         emitter.touch("s1".into(), id2.message_id());
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(receive(&mut batches).await.unwrap().len(), 2);
 
         // Second batch: 1 new message, should fetch only it (watermark advanced)
         let id3 = storage
@@ -274,32 +276,23 @@ mod tests {
             .await
             .unwrap();
         emitter.touch("s1".into(), id3.message_id());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 2, "expected two batches across two flushes");
-        assert_eq!(captured[0].len(), 2);
-        assert_eq!(captured[1].len(), 1);
-        assert_eq!(captured[1][0].content, "c");
+        let second = receive(&mut batches).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].content, "c");
+        drop(emitter);
+        assert!(receive(&mut batches).await.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_emitter_flushes_immediately_on_explicit_flush() {
         let storage = test_storage_with_messages("s1", &["x"]).await;
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage,
-        );
+        let (emitter, mut batches) = observe(storage);
 
         emitter.touch("s1".into(), 1);
         emitter.flush();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].len(), 1);
+        drop(emitter);
+        assert_eq!(receive(&mut batches).await.unwrap().len(), 1);
+        assert!(receive(&mut batches).await.is_none());
     }
 
     /// The first touch after launch does NOT replay the channel. Three rows are
@@ -312,23 +305,17 @@ mod tests {
             .post_to_channel("s1", "participant", Some("hands"), MessageKind::Text.as_str(), "new", None)
             .await
             .unwrap();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage,
-        );
+        let (emitter, mut batches) = observe(storage);
         emitter.touch("s1".into(), fresh.message_id());
         emitter.flush();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        drop(emitter);
+        let batch = receive(&mut batches).await.unwrap();
         assert_eq!(
-            captured[0].iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            batch.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             vec!["new"],
             "only the row that was persisted since launch goes out"
         );
+        assert!(receive(&mut batches).await.is_none());
     }
 
     /// **The seed is the LOWEST id touched before the first flush** (round 8,
@@ -346,41 +333,29 @@ mod tests {
             .post_to_channel("s1", "participant", Some("hands"), MessageKind::Text.as_str(), "second", None)
             .await
             .unwrap();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage,
-        );
+        let (emitter, mut batches) = observe(storage);
         // The later row's notify lands first.
         emitter.touch("s1".into(), second.message_id());
         emitter.touch("s1".into(), first.message_id());
         emitter.flush();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        drop(emitter);
+        let batch = receive(&mut batches).await.unwrap();
         assert_eq!(
-            captured[0].iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            batch.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             vec!["first", "second"],
             "both rows persisted since launch go out; the history row does not"
         );
+        assert!(receive(&mut batches).await.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_emitter_no_emit_when_nothing_dirty() {
         let storage = test_storage_with_messages("s1", &["x"]).await;
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let emitter = BatchEmitter::new(
-            move |msgs| cap.lock().unwrap().push(msgs),
-            storage,
-        );
+        let (emitter, mut batches) = observe(storage);
 
         // No touch — flush should be a no-op
         emitter.flush();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert!(captured.lock().unwrap().is_empty());
+        drop(emitter);
+        assert!(receive(&mut batches).await.is_none());
     }
 }

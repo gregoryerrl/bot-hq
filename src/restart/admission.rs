@@ -176,7 +176,7 @@ mod tests {
     use crate::restart::{install::StagedBinary, record::file_hash};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, Command};
+    use std::process::Command;
     use std::time::{Duration, Instant};
 
     fn wait_for(path: &Path) {
@@ -191,8 +191,10 @@ mod tests {
         }
     }
 
-    fn start(exe: &Path, work: &Path, mode: &str, input: Stdio) -> Child {
-        Command::new(exe)
+    fn with_gui(exe: &Path, work: &Path, mode: &str, input: Stdio, check: impl FnOnce()) {
+        let hold = File::create(work.join("parent-running")).unwrap();
+        hold.lock().unwrap();
+        let child = Command::new(exe)
             .args([
                 "--exact",
                 "restart::admission::tests::fixture_gui",
@@ -205,9 +207,10 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
-    }
-    fn finished(child: Child) {
+            .unwrap();
+        wait_for(&work.join(format!("{mode}-ready")));
+        check();
+        drop(hold);
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
@@ -215,6 +218,14 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    fn ready(work: &Path, mode: &str) {
+        let parent = File::open(work.join("parent-running")).unwrap();
+        fs::write(work.join(format!("{mode}-ready")), "").unwrap();
+        // Hashing or publishing the copied test executable can be slow. Hold
+        // this GUI at exactly this point until the parent finishes or exits.
+        parent.lock_shared().unwrap();
     }
 
     #[test]
@@ -231,27 +242,20 @@ mod tests {
         let new = file_hash(&source).unwrap();
         let staged = StagedBinary::stage(&source, &exe, &new).unwrap();
 
-        let first = start(&exe, root, "ordinary", Stdio::null());
-        wait_for(&root.join("ordinary-ready"));
-        assert!(Replacement::reserve(root).is_err());
-        assert_eq!(file_hash(&exe).unwrap(), old);
-        fs::write(root.join("ordinary-done"), "").unwrap();
-        finished(first);
+        with_gui(&exe, root, "ordinary", Stdio::null(), || {
+            assert!(Replacement::reserve(root).is_err());
+            assert_eq!(file_hash(&exe).unwrap(), old);
+        });
 
         let lease = Replacement::reserve(root).unwrap();
-        let transferred = start(&exe, root, "handoff", lease.into_child_input());
-        wait_for(&root.join("handoff-ready"));
-        assert!(Replacement::reserve(root).is_err());
-        fs::write(root.join("handoff-done"), "").unwrap();
-        finished(transferred);
+        with_gui(&exe, root, "handoff", lease.into_child_input(), || {
+            assert!(Replacement::reserve(root).is_err());
+        });
 
-        let delayed = start(&exe, root, "delayed", Stdio::null());
-        wait_for(&root.join("delayed-mapped"));
-        let lease = Replacement::reserve(root).unwrap();
-        staged.publish(&lease, &old).unwrap();
-        drop(lease);
-        fs::write(root.join("delayed-check"), "").unwrap();
-        finished(delayed);
+        with_gui(&exe, root, "delayed", Stdio::null(), || {
+            let lease = Replacement::reserve(root).unwrap();
+            staged.publish(&lease, &old).unwrap();
+        });
         assert_eq!(file_hash(&exe).unwrap(), new);
     }
 
@@ -261,8 +265,7 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("BOT_HQ_TEST_GATE_DIR").unwrap());
         let mode = std::env::var("BOT_HQ_TEST_GUI").unwrap();
         if mode == "delayed" {
-            fs::write(root.join("delayed-mapped"), "").unwrap();
-            wait_for(&root.join("delayed-check"));
+            ready(&root, &mode);
             assert!(
                 matches!(enter_gui(),Err(e) if e.to_string().contains("replaced during startup"))
             );
@@ -271,8 +274,7 @@ mod tests {
         let gui = enter_gui().unwrap().unwrap();
         assert_eq!(gui.inherited, mode == "handoff");
         gui.claimed_data_home().unwrap();
-        fs::write(root.join(format!("{mode}-ready")), "").unwrap();
-        wait_for(&root.join(format!("{mode}-done")));
+        ready(&root, &mode);
         drop(gui);
     }
 }
