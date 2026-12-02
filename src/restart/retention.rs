@@ -24,6 +24,20 @@ fn hex(s: &str, n: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// A startup's readiness receipt, `ready-<candidate|old>-<nanoseconds>.json`.
+fn ready_receipt(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("ready-")
+        .and_then(|n| n.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let nonce = rest
+        .strip_prefix("candidate-")
+        .or_else(|| rest.strip_prefix("old-"));
+    nonce.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn minted(id: &str) -> bool {
     let mut parts = id.split('-');
     let (Some(date), Some(commit), Some(uuid)) = (parts.next(), parts.next(), parts.next()) else {
@@ -213,10 +227,12 @@ impl Inventory {
                         p.parse::<i64>().is_ok_and(|i| i > 0 && i.to_string() == p)
                             && matches!(ext, "json" | "lock")
                     }),
-                    Area::Attempt => matches!(
-                        name,
-                        "handover.json" | "decision.json" | "supervisor.ready" | "watch.ready"
-                    ),
+                    Area::Attempt => {
+                        matches!(
+                            name,
+                            "handover.json" | "decision.json" | "supervisor.ready" | "watch.ready"
+                        ) || ready_receipt(name)
+                    }
                 };
                 if !known || !md.is_file() {
                     return Ok(None);
@@ -682,6 +698,34 @@ mod tests {
             "still owned"
         );
         assert!(sweep(local).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_attempt_holding_a_readiness_receipt_can_retire() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let device = dir.metadata().unwrap().dev();
+        fs::write(dir.join("handover.json"), "{}").unwrap();
+        fs::write(dir.join("ready-candidate-1764706800123456789.json"), "{}").unwrap();
+        fs::write(dir.join("ready-old-17.json"), "{}").unwrap();
+        let inventory = Inventory::read(dir, Area::Attempt, device).unwrap();
+        assert_eq!(inventory.map(|i| i.entries.len()), Some(3));
+        for stray in [
+            "ready-other-1.json",
+            "ready-old-.json",
+            "ready-old-+1.json",
+            "ready-old-01x.json",
+            "ready-candidate-1.json.partial",
+        ] {
+            let other = tempfile::tempdir().unwrap();
+            fs::write(other.path().join(stray), "{}").unwrap();
+            assert!(
+                Inventory::read(other.path(), Area::Attempt, device)
+                    .unwrap()
+                    .is_none(),
+                "{stray}"
+            );
+        }
     }
 
     #[test]

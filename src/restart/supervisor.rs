@@ -4,7 +4,7 @@ use super::admission::Replacement;
 use super::handover::{Attempt, Verdict};
 use super::install::{backup_planner, schemas, StagedBinary};
 use super::procs::{installed_apps, retire_legacy, Process};
-use super::record::{file_hash, write_json, Owner, Record, Request};
+use super::record::{file_hash, read_json, write_json, Owner, Record, Request};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -145,7 +145,7 @@ impl Supervisor<'_> {
         Ok(())
     }
 
-    fn launch(&self, sha: &str, admission: Replacement) -> Result<Child> {
+    fn launch(&self, sha: &str, admission: Replacement, ready: &Path) -> Result<Child> {
         self.require_absent()?;
         ensure!(
             file_hash(&self.binary)? == sha,
@@ -167,6 +167,7 @@ impl Supervisor<'_> {
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .env("BOT_HQ_DATA_DIR", data)
             .env("BOT_HQ_RESTART_ID", &self.record.id)
+            .env(super::admission::READY_ENV, ready)
             .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
             .stdin(admission.into_child_input())
             .stdout(log.try_clone()?)
@@ -181,7 +182,12 @@ impl Supervisor<'_> {
         candidate: bool,
         admission: Replacement,
     ) -> Result<Child> {
-        let mut child = self.launch(sha, admission)?;
+        let kind = if candidate { "candidate" } else { "old" };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let receipt = self.attempt.dir.join(format!("ready-{kind}-{nonce}.json"));
+        let mut child = self.launch(sha, admission, &receipt)?;
         self.candidate_started |= candidate;
         self.record.mark(
             if candidate {
@@ -192,7 +198,13 @@ impl Supervisor<'_> {
             &child.id().to_string(),
         )?;
         let end = Instant::now() + self.timing.window;
+        let mut ready = false;
         loop {
+            if !ready && self.serving(&receipt, &child)? {
+                ready = true;
+                self.record
+                    .mark(&format!("{kind}-ready"), &child.id().to_string())?;
+            }
             if let Some(status) = child.try_wait()? {
                 self.record.mark(
                     if candidate {
@@ -214,6 +226,21 @@ impl Supervisor<'_> {
             )
             .await;
         }
+        if !ready && !self.serving(&receipt, &child)? {
+            // Alive is not serving: a start that hangs before its planner
+            // and signaling answer is stopped and treated as a failed start.
+            let status = match stop_group(&mut child, self.timing.poll).await {
+                Ok(status) => status,
+                Err(error) => {
+                    self.record
+                        .mark(&format!("{kind}-stop-unconfirmed"), &format!("{error:#}"))?;
+                    return Err(error.context(StopUnconfirmed));
+                }
+            };
+            self.record
+                .mark(&format!("{kind}-unready"), &status.to_string())?;
+            bail!("application did not report ready inside the startup window ({status})");
+        }
         self.record.mark(
             if candidate {
                 "window-passed"
@@ -226,6 +253,21 @@ impl Supervisor<'_> {
             owner.release()?;
         }
         Ok(child)
+    }
+
+    /// The launched process itself reported that it serves, from the
+    /// executable this supervisor verified and started.
+    fn serving(&self, receipt: &Path, child: &Child) -> Result<bool> {
+        match receipt.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(_) => (),
+        }
+        let Ok(said) = read_json::<super::admission::ReadyReceipt>(receipt) else {
+            return Ok(false);
+        };
+        Ok(said.pid == child.id()
+            && said.image.canonicalize().ok() == self.binary.canonicalize().ok())
     }
 
     async fn install(&mut self) -> Result<Child> {
@@ -311,6 +353,8 @@ impl Supervisor<'_> {
         let mut child = match instruction {
             Instruction::Install => match self.install().await {
                 Ok(child) => child,
+                // Nothing is started beside a start that may still run.
+                Err(e) if e.downcast_ref::<StopUnconfirmed>().is_some() => return Err(e),
                 Err(e) => {
                     self.record.mark("install-failed", &format!("{e:#}"))?;
                     self.recover(true).await?
@@ -338,6 +382,102 @@ impl Supervisor<'_> {
             sleep(self.timing.poll).await;
         }
         Ok(())
+    }
+}
+
+/// A start whose processes could not be confirmed stopped: no rollback may
+/// launch another copy beside it.
+#[derive(Debug)]
+struct StopUnconfirmed;
+
+impl std::fmt::Display for StopUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the unready start's processes were not confirmed stopped")
+    }
+}
+
+/// Stop a launched application and everything in its process group: a
+/// polite signal first, then a forced one, then reap it.
+///
+/// The leader stays unreaped until the group has been killed: while it is a
+/// zombie its id, and so the group's id, cannot be reused. Each wait is
+/// bounded, and an end that cannot be confirmed is an error, never a rollback.
+async fn stop_group(child: &mut Child, poll: Duration) -> Result<std::process::ExitStatus> {
+    let group = i32::try_from(child.id())?;
+    let leader_exited = |limit: Duration| async move {
+        let end = Instant::now() + limit;
+        loop {
+            if exited_unreaped(group)? {
+                return Ok::<_, anyhow::Error>(true);
+            }
+            if Instant::now() >= end {
+                return Ok(false);
+            }
+            sleep(poll).await;
+        }
+    };
+    // SAFETY: the child was spawned as the leader of its own process group
+    // and is not reaped before the last signal below.
+    unsafe { libc::killpg(group, libc::SIGTERM) };
+    if !leader_exited(Duration::from_secs(10)).await? {
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        ensure!(
+            leader_exited(Duration::from_secs(10)).await?,
+            "the unready application did not exit after SIGKILL"
+        );
+    }
+    // Its helpers share the group; none may outlive the start.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    let status = child.wait()?;
+    let end = Instant::now() + Duration::from_secs(10);
+    // Until the group is gone: macOS answers EPERM while a member is a zombie.
+    loop {
+        // SAFETY: signal 0 only probes whether any member of the group remains.
+        if unsafe { libc::killpg(group, 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            ensure!(
+                error.raw_os_error() == Some(libc::EPERM),
+                "cannot confirm the unready application's processes ended: {error}"
+            );
+        }
+        ensure!(
+            Instant::now() < end,
+            "processes of the unready application are still running"
+        );
+        sleep(poll).await;
+    }
+    Ok(status)
+}
+
+/// Whether the process has exited, leaving it a zombie (`WNOWAIT`).
+fn exited_unreaped(pid: i32) -> Result<bool> {
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: waits on our own child without reaping it.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            #[cfg(target_os = "linux")]
+            // SAFETY: waitid filled the record for a child state change.
+            let found = unsafe { info.si_pid() };
+            #[cfg(not(target_os = "linux"))]
+            let found = info.si_pid;
+            return Ok(found != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
     }
 }
 
@@ -436,10 +576,14 @@ mod tests {
         BINARIES
             .get_or_init(|| {
                 let dir = tempfile::tempdir().unwrap();
-                for (name, key) in [("old", "FAIL_OLD"), ("new", "FAIL_NEW")] {
+                for (name, key, hang) in [
+                    ("old", "FAIL_OLD", "HANG_OLD"),
+                    ("new", "FAIL_NEW", "HANG_NEW"),
+                ] {
                     let out = Command::new("cc")
                         .arg(format!("-DBUILD_NAME=\"{name}\""))
                         .arg(format!("-DFAIL_KEY=\"{key}\""))
+                        .arg(format!("-DHANG_KEY=\"{hang}\""))
                         .arg(
                             Path::new(env!("CARGO_MANIFEST_DIR"))
                                 .join("tests/fixtures/restart-application.c"),
@@ -607,6 +751,70 @@ mod tests {
                 .iter()
                 .any(|m| m.step == word)
         }
+
+        /// Every fixture process this attempt launched has ended.
+        fn none_left(&self) -> bool {
+            let pids = fs::read_to_string(self.root.path().join("pids")).unwrap_or_default();
+            pids.lines().all(|line| {
+                let pid: i32 = line.split(' ').nth(1).unwrap().parse().unwrap();
+                // SAFETY: signal 0 only probes for existence.
+                (unsafe { libc::kill(pid, 0) }) != 0
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_an_unready_start_leaves_no_member_of_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        // The leader dies on SIGTERM; its helper ignores it.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("(trap '' TERM; exec sleep 60) & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&helper)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = i32::try_from(child.id()).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&helper).map_or(true, |s| s.trim().is_empty()) {
+            assert!(std::time::Instant::now() < end, "helper never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop_group(&mut child, Duration::from_millis(20))
+            .await
+            .unwrap();
+        // SAFETY: signal 0 only probes for a remaining group member.
+        assert_eq!(unsafe { libc::killpg(group, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_never_reports_ready_is_stopped_and_the_kept_build_recovers() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["HANG_NEW"]).await.unwrap();
+        assert_eq!(f.launches(), "new\nold\n");
+        assert!(f.marked("candidate-unready") && !f.marked("window-passed"));
+        assert!(f.marked("restored") && f.marked("old-ready") && f.marked("old-window-passed"));
+        assert_eq!(
+            file_hash(&f.binary).unwrap(),
+            f.attempt.handover.kept_sha256
+        );
+        assert!(f.none_left(), "the hung candidate was stopped");
+    }
+
+    #[tokio::test]
+    async fn a_kept_build_that_never_reports_ready_fails_the_supervision() {
+        let mut f = Fixture::new().await;
+        assert!(f
+            .run(Some(Verdict::Go), true, &["HANG_NEW", "HANG_OLD"])
+            .await
+            .is_err());
+        assert_eq!(f.launches(), "new\nold\n");
+        assert!(f.marked("candidate-unready") && f.marked("old-unready"));
+        assert!(!f.marked("window-passed") && !f.marked("old-window-passed"));
+        assert!(f.none_left(), "no hung build is left running");
     }
 
     #[tokio::test]
@@ -618,7 +826,11 @@ mod tests {
             file_hash(&f.binary).unwrap(),
             f.attempt.handover.candidate_sha256
         );
-        assert!(f.marked("planner-backed-up") && f.marked("window-passed"));
+        assert!(
+            f.marked("planner-backed-up")
+                && f.marked("candidate-ready")
+                && f.marked("window-passed")
+        );
         assert!(!Owner::is_held(&f.local).unwrap());
     }
 

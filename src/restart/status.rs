@@ -44,6 +44,7 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
             | "stop-failed"
             | "restore-failed"
             | "old-gone"
+            | "old-unready"
             | "window-passed"
             | "old-window-passed"
             | "crashed-after-window"

@@ -157,6 +157,31 @@ async fn finish_gui_shutdown(native:&Arc<bot_hq::native::handle::Handle<bot_hq::
     std::process::exit(0);
 }
 
+/// A supervised start is ready once the planner answers a read and the
+/// signaling server accepts a connection; only then is the receipt written.
+#[cfg(unix)]
+async fn announce_restart_ready(
+    native: &Arc<bot_hq::native::handle::Handle<bot_hq::native::area::Native>>,
+    signaling: std::net::SocketAddr,
+    ready: &bot_hq::restart::admission::Readiness,
+) -> Result<()> {
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(55);
+    loop {
+        match native.admit() {
+            Ok(area) => {
+                area.projects().await?;
+                break;
+            }
+            Err(bot_hq::native::handle::NotNow::Starting) if tokio::time::Instant::now() < end => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(not_now) => anyhow::bail!("the planner did not open: {not_now:?}"),
+        }
+    }
+    tokio::net::TcpStream::connect(signaling).await?;
+    ready.announce(bot_hq::native::db::SCHEMA_VERSION, signaling)
+}
+
 fn run_gui(startup: &mut StartupState) -> Result<()> {
     #[cfg(unix)]
     let startup_admission = bot_hq::restart::admission::enter_gui()?;
@@ -514,6 +539,11 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let registry_for_setup = Arc::clone(&registry);
     let bridge_for_fs = Arc::clone(&bridge_arc);
     let paths_for_fs = paths.clone();
+    // A supervised restart waits for this app to say it serves.
+    #[cfg(unix)]
+    let restart_ready = startup_admission
+        .as_ref()
+        .and_then(|lease| lease.readiness());
 
     tauri::Builder::default()
         // Opener plugin — the update banner's "Download" button opens the
@@ -833,6 +863,16 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     let native = Arc::clone(&native_for_restart);
                     async move { finish_gui_shutdown(&native).await }
                 })?;
+                if let Some(ready) = restart_ready {
+                    let native = Arc::clone(&native_for_setup);
+                    let signaling = core_for_setup.signaling_addr;
+                    rt_for_setup.spawn(async move {
+                        match announce_restart_ready(&native, signaling, &ready).await {
+                            Ok(()) => tracing::info!("restart: reported ready to the supervisor"),
+                            Err(e) => tracing::error!(error = %format!("{e:#}"), "restart: not ready; the supervisor will stop this start"),
+                        }
+                    });
+                }
             }
             tracing::info!("Tauri setup complete; webview launching");
             Ok(())

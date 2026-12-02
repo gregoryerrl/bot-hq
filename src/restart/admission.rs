@@ -91,6 +91,65 @@ impl GuiAdmission {
         }
         Ok(())
     }
+
+    /// Where a supervised launch reports that it serves. An ordinary launch
+    /// has none: only the supervisor passes the checkout as standard input.
+    pub fn readiness(&self) -> Option<Readiness> {
+        if !self.inherited {
+            return None;
+        }
+        let path = PathBuf::from(std::env::var_os(READY_ENV)?);
+        path.is_absolute().then(|| Readiness {
+            path,
+            image: self.image.clone(),
+        })
+    }
+}
+
+/// The receipt path a supervisor gives the application it launches.
+pub(crate) const READY_ENV: &str = "BOT_HQ_RESTART_READY";
+
+/// What a supervised launch writes once its data home is claimed, the
+/// planner has answered a read and signaling accepts connections. A process
+/// that merely stays alive never writes it.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReadyReceipt {
+    pub pid: u32,
+    pub image: PathBuf,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub planner_schema: Option<i64>,
+    #[serde(default)]
+    pub signaling: Option<String>,
+}
+
+pub struct Readiness {
+    path: PathBuf,
+    image: PathBuf,
+}
+
+impl Readiness {
+    /// Called after the planner read and the signaling connection succeeded.
+    /// The mapped image must still be the file at the launched path.
+    pub fn announce(&self, planner_schema: i64, signaling: std::net::SocketAddr) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ensure!(
+            identity(&File::open(&self.image)?)? == loaded_image()?,
+            "the executable was replaced after startup"
+        );
+        super::record::write_json(
+            &self.path,
+            &ReadyReceipt {
+                pid: std::process::id(),
+                image: self.image.clone(),
+                commit: crate::core::build_info::BuildManifest::current().commit,
+                planner_schema: Some(planner_schema),
+                signaling: Some(signaling.to_string()),
+            },
+            true,
+        )
+    }
 }
 
 pub fn enter_gui() -> Result<Option<GuiAdmission>> {

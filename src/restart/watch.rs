@@ -130,6 +130,7 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
         let terminal = [
             "restore-failed",
             "old-gone",
+            "old-unready",
             "crashed-after-window",
             "db-kept-for-decision",
             "supervisor-failed",
