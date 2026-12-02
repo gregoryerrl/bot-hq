@@ -11,6 +11,13 @@ use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
 const HANDOVER_LIMIT: Duration = Duration::from_secs(120);
+/// How long a stalled stop holds session input while the incumbent's
+/// executable and installation lock are rechecked.
+const CONFIRM_INCUMBENT_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(60)
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LastLook {
@@ -145,39 +152,63 @@ impl SignalingBridge {
                 _ = cleanup => stopped.await,
             }
         }; // Drop a pending callback before accepting work: it must not exit later.
-        let mut reported = false;
-        loop {
-            match attempt
-                .confirm_serving_incumbent(&job.owner, &job.record)
-                .await
-            {
-                Ok(()) => break,
-                Err(error) if !reported => {
-                    reported = true;
-                    tracing::error!(restart=%job.record.id, %error, "cannot confirm the incumbent following supervisor exit");
-                    let _ = job.record.try_mark(
-                        "stop-unconfirmed",
-                        "supervisor exited; could not confirm the serving executable and owner",
-                    );
-                    if let Some(db) = self.storage_handle().await {
-                        let notice = crate::core::post_system_notice(
-                            &db, Some(self), &job.claim.actor.session_id,
-                            crate::storage::MessageKind::SystemNotice,
-                            format!("Restart {} lost its supervisor. Session input is held while the app verifies its installed executable and installation lock. See restart_status.", job.record.id),
-                            None,
+
+        // Input is held only for a bounded time: a check that keeps failing
+        // (a build in the user's checkout replaced the kept image) is
+        // recorded with the stop, and the live app reopens.
+        let confirm_until = Instant::now() + CONFIRM_INCUMBENT_LIMIT;
+        let mut last_error: Option<String> = None;
+        let unconfirmed = loop {
+            // A stalled read (the hash of the installed executable) cannot
+            // outlast the bound either.
+            let checked = tokio::time::timeout_at(
+                confirm_until,
+                attempt.confirm_serving_incumbent(&job.owner, &job.record),
+            )
+            .await;
+            match checked {
+                Ok(Ok(())) => break None,
+                Ok(Err(error)) => {
+                    if last_error.is_none() {
+                        tracing::error!(restart=%job.record.id, %error, "cannot confirm the incumbent following supervisor exit");
+                        let _ = job.record.try_mark(
+                            "stop-unconfirmed",
+                            "supervisor exited; could not confirm the serving executable and owner",
                         );
-                        let _ = tokio::time::timeout(Duration::from_secs(1), notice).await;
+                        if let Some(db) = self.storage_handle().await {
+                            let notice = crate::core::post_system_notice(
+                                &db, Some(self), &job.claim.actor.session_id,
+                                crate::storage::MessageKind::SystemNotice,
+                                format!("Restart {} lost its supervisor. Session input is held while the app verifies its installed executable and installation lock. See restart_status.", job.record.id),
+                                None,
+                            );
+                            let _ = tokio::time::timeout(Duration::from_secs(1), notice).await;
+                        }
                     }
+                    last_error = Some(format!("{error:#}"));
                 }
                 Err(_) => (),
             }
+            if Instant::now() >= confirm_until {
+                // The last check may have been cut short: report the last
+                // cause a check actually gave.
+                let error = last_error
+                    .take()
+                    .unwrap_or_else(|| "the check did not finish in time".into());
+                tracing::error!(restart=%job.record.id, %error, "reopening without confirming the incumbent");
+                break Some(error);
+            }
             sleep(Duration::from_secs(2)).await;
-        }
+        };
         let id = job.record.id.clone();
-        if let Err(error) = job.record.try_mark(
-            "stop-failed",
-            &format!("supervisor exited ({status}); incumbent still serving"),
-        ) {
+        let detail = match &unconfirmed {
+            None => format!("supervisor exited ({status}); incumbent still serving"),
+            Some(error) => format!(
+                "supervisor exited ({status}); incumbent still serving, unconfirmed after {}s: {error}",
+                CONFIRM_INCUMBENT_LIMIT.as_secs()
+            ),
+        };
+        if let Err(error) = job.record.try_mark("stop-failed", &detail) {
             tracing::warn!(restart=%id, %error, "could not record failed stop");
         }
         if let Err(error) = job.owner.release() {

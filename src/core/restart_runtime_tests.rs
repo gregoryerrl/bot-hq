@@ -351,6 +351,7 @@ enum Finish {
     Go,
     StopReturns,
     StopStalls,
+    StopMismatched,
     WatchLost,
     Deadline,
 }
@@ -367,7 +368,10 @@ async fn scheduled_handover(finish: Finish) {
     let hooks = root.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     repo.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
-    let stop_failure = matches!(finish, Finish::StopReturns | Finish::StopStalls);
+    let stop_failure = matches!(
+        finish,
+        Finish::StopReturns | Finish::StopStalls | Finish::StopMismatched
+    );
     let incumbent_bytes = b"the incumbent fixture image";
     std::fs::create_dir_all(root.join(".git/info")).unwrap();
     std::fs::write(root.join(".git/info/exclude"), "/target/\n").unwrap();
@@ -535,6 +539,10 @@ async fn scheduled_handover(finish: Finish) {
         }
     );
     if stop_failure {
+        if finish == Finish::StopMismatched {
+            // A build in the user's checkout replaced the kept image.
+            std::fs::write(root.join("target/release/bot-hq"), b"a later build").unwrap();
+        }
         let id = job.record.id.clone();
         let signal = attempt.dir.join("callback-started");
         let (late_exit, allow_exit) = tokio::sync::oneshot::channel::<()>();
@@ -567,6 +575,16 @@ async fn scheduled_handover(finish: Finish) {
         assert_eq!(cancel["result"]["status"], "not_active");
         let stored = crate::restart::status::report(local, Some(&id), None).unwrap();
         assert_eq!(stored["outcome"], "stop-failed");
+        if finish == Finish::StopMismatched {
+            let failed = stored["milestones"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["step"] == "stop-failed")
+                .unwrap()["detail"]
+                .to_string();
+            assert!(failed.contains("differs from the incumbent"), "{failed}");
+        }
     } else {
         bridge.reopen_restart(&job.record.id).await;
         bridge.finish_restart_work(&job.record.id);
@@ -598,4 +616,9 @@ async fn a_returned_shutdown_recovers_after_its_supervisor_exits() {
 #[tokio::test]
 async fn a_stalled_shutdown_is_cancelled_before_the_incumbent_accepts_work() {
     scheduled_handover(Finish::StopStalls).await;
+}
+
+#[tokio::test]
+async fn an_incumbent_whose_image_was_replaced_reopens_within_a_bound() {
+    scheduled_handover(Finish::StopMismatched).await;
 }
