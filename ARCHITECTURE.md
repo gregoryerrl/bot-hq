@@ -3235,8 +3235,9 @@ folder; its runs are in the Context Library's notes, not here.
   (`Runner::listed_for`): capacity spans accounts within the project. A
   folder whose list cannot be read stops only what depends on it
   (`f560e60a`): each run under it that has not ended holds its place in the
-  project's room and is taken to be in the checkout, and every operation on
-  such a run answers that its session is not known; a start under such a
+  project's room and is taken to be in the checkout (a refusal for room it
+  takes part in names that folder), and every operation on such a run
+  answers that its session is not known; a start under such a
   folder is refused before anything is reserved (a waiting start waits),
   for the session it would make could not be seen there. A folder that does
   not answer can hold such a look up to the command's time limit (20

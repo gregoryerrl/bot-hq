@@ -582,6 +582,27 @@ struct Others {
     /// Who holds the places that are counted: task number and what the
     /// list shows of its session, for saying why there is no room.
     holders: Vec<(i64, &'static str)>,
+    /// The tasks counted, and taken to be in the checkout, without being
+    /// seen: the list of the config folder their session is listed under
+    /// could not be read (`f560e60a`). Task number and folder.
+    unseen: Vec<(i64, Option<String>)>,
+}
+
+impl Others {
+    /// The folder whose list could not be read, when `task` is counted without being seen.
+    fn unseen_under(&self, task: i64) -> Option<Option<&str>> {
+        self.unseen.iter().find(|(number, _)| *number == task).map(|(_, folder)| folder.as_deref())
+    }
+
+    /// Why each task counted without being seen is counted so, a sentence each, without a
+    /// last full stop; empty when every task was seen.
+    fn unseen_words(&self) -> String {
+        self.unseen
+            .iter()
+            .map(|(task, folder)| format!("Task {task} is counted without being seen: Claude Code's list of sessions under {} could not be read", folder_words(folder.as_deref())))
+            .collect::<Vec<_>>()
+            .join(". ")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1262,7 +1283,15 @@ impl Runner {
         if self.live_runs_in(project).await?.is_empty() { return Ok(()); }
         let record = self.project(project).await?.context("project unavailable")?;
         let listed = self.listed_for(project, &[]).await.context("cannot confirm whether the shared checkout is free")?;
-        if let Some(task) = self.others_in(project, &record, &listed, None).await?.in_checkout {
+        let others = self.others_in(project, &record, &listed, None).await?;
+        if let Some(task) = others.in_checkout {
+            if let Some(folder) = others.unseen_under(task) {
+                anyhow::bail!(
+                    "Task {task} may be using the shared checkout: Claude Code's list of sessions under {} could not be read, so it is not known where its session is. \
+                     Open setup once that list can be read and shows it elsewhere.",
+                    folder_words(folder)
+                );
+            }
             anyhow::bail!("Task {task} may be using the shared checkout. Close its session there before opening setup.");
         }
         Ok(())
@@ -1458,7 +1487,7 @@ impl Runner {
     /// And one that is not counted still keeps others out of the checkout it
     /// was in while a removal of it is not settled.
     async fn others_in(&self, name: &str, project: &Project, listed: &Lists, except: Option<i64>) -> Result<Others> {
-        let mut others = Others { running: 0, in_checkout: None, holders: Vec::new() };
+        let mut others = Others { running: 0, in_checkout: None, holders: Vec::new(), unseen: Vec::new() };
         for other in self.live_runs_in(name).await? {
             if Some(other.id) == except {
                 continue;
@@ -1516,6 +1545,10 @@ impl Runner {
             }
             if !in_a_place_of_its_own {
                 others.in_checkout.get_or_insert(other.task_number);
+            }
+            // Counted, and in the checkout, for its folder's list could not be read: said so, with that folder.
+            if listed.in_folder(other.folder()).is_none() {
+                others.unseen.push((other.task_number, other.folder().map(str::to_owned)));
             }
         }
         Ok(others)
@@ -1802,10 +1835,21 @@ impl Runner {
             if others.holders.iter().any(|(_, sight)| *sight == "idle") {
                 text.push_str(". A task that is not marked done or dropped holds its place while its session lives, idle or not");
             }
+            if !others.unseen.is_empty() {
+                text.push_str(". ");
+                text.push_str(&others.unseen_words());
+            }
             return Ok(Some(("at_capacity", text)));
         }
         if let Some(number) = others.in_checkout {
-            let text = format!("task {number} is still in the project's checkout itself, not in a worktree of its own; another task is started once it has moved, or stopped");
+            let text = match others.unseen_under(number) {
+                Some(folder) => format!(
+                    "task {number} may be in the project's checkout itself: Claude Code's list of sessions under {} could not be read, so it is not known where its session is; \
+                     another task is started once that list can be read and shows it elsewhere",
+                    folder_words(folder)
+                ),
+                None => format!("task {number} is still in the project's checkout itself, not in a worktree of its own; another task is started once it has moved, or stopped"),
+            };
             return Ok(Some(("checkout_in_use", text)));
         }
         Ok(None)
@@ -3039,7 +3083,10 @@ impl Runner {
         let others = self.others_in(&task.project, project, listed, Some(run.id)).await?;
         let limit = self.limit_of(&task.project).await?;
         if others.running >= limit {
-            let text = format!("{} tasks of `{}` are running; its limit is {limit}.", others.running, task.project);
+            let mut text = format!("{} tasks of `{}` are running; its limit is {limit}.", others.running, task.project);
+            if !others.unseen.is_empty() {
+                text.push_str(&format!(" {}.", others.unseen_words()));
+            }
             return Ok(Some(NotNow { code: "at_capacity", text }));
         }
         // Where the session would wake: where it stopped. In a worktree
@@ -3048,7 +3095,13 @@ impl Runner {
         let sight = registry::sight_in(Some(listed), run.folder(), session);
         let in_its_own_place = in_a_place_of_its_own(listed, run, &sight, &project.checkout_path);
         if let Some(number) = others.in_checkout.filter(|_| !in_its_own_place) {
-            let text = format!("the session stopped in the project's checkout itself, and task {number} is working there now.");
+            let text = match others.unseen_under(number) {
+                Some(folder) => format!(
+                    "the session stopped in the project's checkout itself, and task {number} may be there: Claude Code's list of sessions under {} could not be read.",
+                    folder_words(folder)
+                ),
+                None => format!("the session stopped in the project's checkout itself, and task {number} is working there now."),
+            };
             return Ok(Some(NotNow { code: "checkout_in_use", text }));
         }
         let local = match checkout::local_settings(&project.user_repo) {
@@ -5987,6 +6040,7 @@ mod tests {
         w.fake.default_unreadable.store(true, Ordering::SeqCst);
         let held = runner.start_selected(second, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
         assert_eq!(word(&held), (State::Failed, "checkout_in_use"), "{held:?}");
+        assert!(held.text.contains("the default config folder could not be read"), "{}", held.text);
         assert_eq!(w.launches(), 1);
         w.fake.default_unreadable.store(false, Ordering::SeqCst);
         let started = runner.start_selected(second, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
@@ -6045,6 +6099,44 @@ mod tests {
         // The held folder is asked once a look, and the folders that answered twice.
         assert_eq!(w.asked_under(&held).len(), 1, "{:?}", w.fake.calls());
         assert_eq!(w.asked_under(&third).len(), 2, "{:?}", w.fake.calls());
+    }
+
+    /// A refusal for room that a run whose folder cannot be read takes part in names that
+    /// folder: the run is counted, or kept in the checkout, without being seen, and the words
+    /// say so and why, for a start, a wake and the setup terminal alike. The codes are those
+    /// of any lack of room.
+    #[tokio::test]
+    async fn a_refusal_for_room_names_the_folder_whose_list_could_not_be_read() {
+        let w = World::new().await;
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.long_ago().await;
+        w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
+        let folder = w.path("second").display().to_string();
+        w.run_under("pilot", 2, &folder).await;
+        w.fake.unreadable_in.lock().unwrap().push(folder.clone());
+        let unseen = format!("Task 2 is counted without being seen: Claude Code's list of sessions under the config folder {folder} could not be read");
+        let third = w.new_task(3, "agreed").await;
+
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let full = w.runner.start(third, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&full), (State::Failed, "at_capacity"), "{full:?}");
+        assert!(full.text.contains(&unseen), "{}", full.text);
+        let (_, kept) = w.runner.follow_up(w.task, "Also this.", Actor::User).await.unwrap();
+        assert_eq!(word(&kept), (State::Nothing, "at_capacity"), "{kept:?}");
+        assert!(kept.text.contains(&unseen) && kept.text.ends_with("The message waits."), "{}", kept.text);
+
+        sqlx::query("UPDATE projects_native SET max_running = 3").execute(w.db.pool()).await.unwrap();
+        let where_it_is = format!("Claude Code's list of sessions under the config folder {folder} could not be read");
+        let in_use = w.runner.start(third, "brief", Actor::User).await.unwrap();
+        assert_eq!(word(&in_use), (State::Failed, "checkout_in_use"), "{in_use:?}");
+        assert!(in_use.text.starts_with("task 2 may be in the project's checkout itself") && in_use.text.contains(&where_it_is), "{}", in_use.text);
+        let waits = w.runner.pump(w.task).await.unwrap();
+        assert_eq!(word(&waits), (State::Nothing, "checkout_in_use"), "{waits:?}");
+        assert!(waits.text.contains("task 2 may be there") && waits.text.contains(&where_it_is), "{}", waits.text);
+        let setup = w.runner.check_setup_location("pilot").await.unwrap_err().to_string();
+        assert!(setup.starts_with("Task 2 may be using the shared checkout") && setup.contains(&where_it_is), "{setup}");
+        assert_eq!(w.launches(), 1, "only the first start was launched");
+        assert!(!w.fake.commands().iter().any(|command| command.starts_with("resume ")), "{:?}", w.fake.commands());
     }
 
     #[tokio::test]
