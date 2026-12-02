@@ -14417,6 +14417,90 @@ mod tests {
         .expect("the pump persisted the turn's text");
     }
 
+    #[tokio::test]
+    async fn two_empty_deals_after_a_join_leave_the_next_real_completion_intact() {
+        use crate::agents::{AgentEvent, AgentHealth, incarnation::Incarnation};
+        use crate::agents::spawn::{ContextReport, ContextVerdict};
+        use crate::core::pump::{pump_agent, PumpConfig};
+        use crate::core::roster_boundary::RosterBoundary;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let (mut deps, storage, mut seats) = ring(&[("builder", "active")]).await;
+        let session = deps.session_id.clone();
+        let builder = seats[0].id;
+        let last_input = Arc::new(AtomicU64::new(0));
+        deps.epochs.insert(builder, last_input.clone());
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(bridge.clone());
+        let mut health = bridge.subscribe();
+        let (out, mut completions) = mpsc::channel(8);
+        let mut cfg = PumpConfig::new(session.clone(), "builder", Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH)),
+            Incarnation::new(), deps.inputs[&builder].recovered_epoch());
+        cfg.sequencer_tx = Some(out);
+        cfg.turn_epoch = Some(last_input.clone());
+        cfg.participant_id = Some(builder);
+        cfg.bridge = Some(bridge);
+        let (events, stream) = mpsc::channel(8);
+        let pump = tokio::spawn(pump_agent(cfg, stream, storage.clone(), Default::default()));
+        let end = || AgentEvent::TurnComplete {
+            stop_reason: None, subtype: None, is_error: false, api_error_status: None,
+            context: ContextReport::none(ContextVerdict::NoWindow),
+        };
+        let (tx, rx) = mpsc::channel(16);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        post(&storage, "user", None, "initial task").await;
+        send(&tx, summoning(&[builder])).await;
+        assert_eq!(seats[0].expect(1).await, ["initial task"]);
+        send(&tx, SequencerCommand::HaltDeclared { participant_id: Some(builder) }).await;
+        events.send(end()).await.unwrap();
+        send(&tx, tokio::time::timeout(DEADLINE, completions.recv()).await.unwrap().unwrap()).await;
+
+        // Install the second participant while the first holds the halt. The
+        // controller's summons is retained across the roster boundary.
+        let boundary = tokio::time::timeout(DEADLINE, RosterBoundary::acquire(tx.clone(), "add".into())).await.unwrap().unwrap();
+        let reviewer = storage.insert_participant(&session, "reviewer", "reviewer", None, None, "[]", "active", 1).await.unwrap();
+        let (input, mut peer) = late_stdin(reviewer);
+        let peer_epoch = Arc::new(AtomicU64::new(0));
+        boundary.bind(reviewer, Some((input, peer_epoch.clone()))).await.unwrap();
+        post(&storage, "system", None, "delegated request").await;
+        send(&tx, SequencerCommand::Summon { participant_id: builder }).await;
+        boundary.release().await.unwrap();
+        send(&tx, summoning(&[builder])).await;
+        assert_eq!(seats[0].expect(1).await, ["delegated request"]);
+        let delivered = last_input.load(Ordering::Acquire);
+        events.send(end()).await.unwrap();
+        send(&tx, tokio::time::timeout(DEADLINE, completions.recv()).await.unwrap().unwrap()).await;
+
+        // The duplicate summons finds nothing. The regular rotation then
+        // starts at the same seat and finds nothing again, before the peer.
+        let page = tokio::time::timeout(DEADLINE, peer.rx.recv()).await.unwrap().unwrap();
+        assert!(page.message.content.contains("delegated request"));
+        let peer_turn = peer_epoch.load(Ordering::Acquire);
+        assert_eq!(peer_turn, delivered + 3, "two empty deals before the peer");
+        assert!(seats[0].rx.try_recv().is_err(), "neither pass starts a runtime turn");
+        events.send(AgentEvent::Health(AgentHealth::Stalled)).await.unwrap();
+        loop {
+            if matches!(tokio::time::timeout(DEADLINE, health.recv()).await.unwrap().unwrap(),
+                crate::signaling::SignalingEvent::AgentHealth { health, .. } if health == "stalled") { break; }
+        }
+        post(&storage, "participant", Some("reviewer"), "review ready").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: reviewer, epoch: peer_turn, ending: SPOKE }).await;
+        assert_eq!(seats[0].expect(1).await, ["review ready"]);
+        events.send(AgentEvent::Text("work finished".into())).await.unwrap();
+        events.send(end()).await.unwrap();
+        let done = tokio::time::timeout(DEADLINE, completions.recv()).await.unwrap().unwrap();
+        let SequencerCommand::FromIncarnation { command, .. } = &done else { panic!("missing process identity") };
+        assert!(matches!(**command, SequencerCommand::TurnComplete { epoch, .. } if epoch == peer_turn + 1),
+            "natural completion must carry the real deal, not the last empty one: {done:?}");
+        send(&tx, done).await;
+        assert!(tokio::time::timeout(DEADLINE, peer.rx.recv()).await.unwrap().unwrap().message.content.contains("work finished"));
+        drop(tx);
+        assert!(exited(task).await);
+        drop(events);
+        pump.await.unwrap();
+    }
+
     /// The epoch publish itself, which nothing pinned — the round-1 review of
     /// a later task found a proposed handler that omitted it entirely and every
     /// test still green. That is the shape of defect this closes: the publish is
