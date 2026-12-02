@@ -659,6 +659,11 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A config folder in words (`None`: Claude Code's default folder).
+fn folder_words(folder: Option<&str>) -> String {
+    folder.map_or_else(|| "the default config folder".to_owned(), |folder| format!("the config folder {folder}"))
+}
+
 /// Whether a run's session is in a place of its own, and not in the
 /// project's checkout itself: what the rules about the checkout ask.
 ///
@@ -1324,17 +1329,20 @@ impl Runner {
     /// run of the project that has not ended (its room is counted across
     /// folders), and `also` (the folder a start would launch under, the
     /// folder of the run that would be woken). A folder that no run of the
-    /// project uses tells nothing of its room, and is not read. `None` when
-    /// one of them cannot be read: what else runs in the project, or what a
-    /// start would launch beside, is then not known.
-    async fn listed_for(&self, project: &str, also: &[Option<&str>]) -> Option<Lists> {
+    /// project uses tells nothing of its room, and is not read.
+    ///
+    /// A folder whose list cannot be read is kept as one
+    /// ([`Lists::in_folder`]), and stops only what depends on it
+    /// (`f560e60a`): each run under it holds its place in the project, and
+    /// is taken to be in the checkout ([`Self::others_in`]); nothing is
+    /// launched or woken under it, for what it would make could not be seen
+    /// there.
+    async fn listed_for(&self, project: &str, also: &[Option<&str>]) -> Result<Lists> {
         let folders: Vec<Option<String>> = sqlx::query_scalar("SELECT DISTINCT r.account_dir FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.account_dir")
             .bind(project)
             .fetch_all(self.db.pool())
-            .await
-            .ok()?;
-        let lists = Lists::of(self.claude.as_ref(), folders.into_iter().chain(also.iter().map(|folder| folder.map(str::to_owned)))).await;
-        lists.complete().then_some(lists)
+            .await?;
+        Ok(Lists::of(self.claude.as_ref(), folders.into_iter().chain(also.iter().map(|folder| folder.map(str::to_owned)))).await)
     }
 
     async fn task(&self, task_id: i64) -> Result<Task> {
@@ -1755,10 +1763,15 @@ impl Runner {
         // From the look at the checkout to the new session's listing, one activation in the project at a time.
 
         // The project's folders, and the one the start launches under: its session is to be seen there.
-        let Some(listed) = self.listed_for(&task.project, &[chosen.account_dir.as_deref()]).await else {
-            let text = "Claude Code's list of sessions cannot be read, so what else runs in the project, or under the config folder the start would run under, is not known";
+        let listed = self.listed_for(&task.project, &[chosen.account_dir.as_deref()]).await?;
+        // Launched only under a folder whose list was read: the session it makes is listed there and nowhere else.
+        if listed.in_folder(chosen.account_dir.as_deref()).is_none() {
+            let text = format!(
+                "Claude Code's list of sessions under {} cannot be read, so the session a start would make there could not be seen. Nothing was launched",
+                folder_words(chosen.account_dir.as_deref())
+            );
             return self.finish(op, None, State::Failed, "registry_unreadable", text).await;
-        };
+        }
         if let Some((code, text)) = self.no_room(&task.project, &project, &listed).await? {
             if when_busy == WhenBusy::Wait {
                 return self.defer(Some(op), &task, &project, by, &selection, &chosen, code, &text).await;
@@ -1916,9 +1929,11 @@ impl Runner {
         // The folder the start was asked under (`None`: the default folder, as for every request
         // before saved models), read with the project's: its session is to be seen there.
         let own = asked.chosen.as_ref().and_then(|chosen| chosen.account_dir.clone());
-        let Some(listed) = self.listed_for(&asked.project, &[own.as_deref()]).await else {
-            return waits("registry_unreadable", "Claude Code's list of sessions cannot be read, so what else runs in the project, or under the config folder the start would run under, is not known".into(), true).await;
-        };
+        let listed = self.listed_for(&asked.project, &[own.as_deref()]).await?;
+        if listed.in_folder(own.as_deref()).is_none() {
+            let text = format!("Claude Code's list of sessions under {} cannot be read, so the session the start would make there could not be seen", folder_words(own.as_deref()));
+            return waits("registry_unreadable", text, true).await;
+        }
         // No room, by the limit or by the checkout: the start waits, and is looked at again in time.
         // Nothing is stopped for it: a finished task's session that is not at work holds no place
         // ([`Self::others_in`]), so every place that is held is held by a task in progress.
@@ -2523,20 +2538,20 @@ impl Runner {
             // The list is as old as the beginning of its reading: what it
             // shows is said for the run's generation as it stood then.
             let began = self.follow_ups.rests().generation(run.id);
-            let listed = self.listed_for(&task.project, &[run.folder()]).await;
-            let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
-            let doubt = identity_doubt_of(listed.as_ref(), &run, &session, &sight, unclear.as_ref());
+            let listed = self.listed_for(&task.project, &[run.folder()]).await?;
+            let (sight, unclear) = registry::sight_and_why_in(Some(&listed), run.folder(), &session);
+            let doubt = identity_doubt_of(Some(&listed), &run, &session, &sight, unclear.as_ref());
             self.saw(run.id, began, &sight);
             if sight.is_alive() {
                 self.caught_up(&run).await?;
             }
             // The row a retirement leaves says nothing a wake could be made on. It is settled
             // first, with Claude Code's own stop; what the list shows then decides the rest.
-            if let Some(retired) = listed.as_ref().filter(|listed| !settled && retired_row(listed, &run, &session)) {
+            if !settled && retired_row(&listed, &run, &session) {
                 settled = true;
                 // What keeps a wake back is asked before the session is told anything, as before a
                 // delivery at rest: a session settled for a message that could not go was told for nothing.
-                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, retired).await? {
+                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
                     let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
                     return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
                 }
@@ -2544,8 +2559,8 @@ impl Runner {
                 match self.settle_retired(task_id, &run, &session, &by, json!({"message": true})).await? {
                     Settled::NoProcess => continue,
                     Settled::ServiceDown => {
-                        let fresh = self.listed_for(&task.project, &[run.folder()]).await;
-                        let woke = self.wake(task_id, &task, &run, &session, &project, fresh.as_ref(), true).await?;
+                        let fresh = self.listed_for(&task.project, &[run.folder()]).await?;
+                        let woke = self.wake(task_id, &task, &run, &session, &project, &fresh, true).await?;
                         return self.came_to(at_rest, &run, woke).await;
                     }
                     Settled::Not(kept) => return self.came_to(at_rest, &run, kept).await,
@@ -2600,17 +2615,15 @@ impl Runner {
             }
             if sight == Sight::NoProcess {
                 // By the list that showed it so, and by no other.
-                let woke = self.wake(task_id, &task, &run, &session, &project, listed.as_ref(), false).await?;
+                let woke = self.wake(task_id, &task, &run, &session, &project, &listed, false).await?;
                 return self.came_to(at_rest, &run, woke).await;
             }
             // Idle, and said to be at rest. What a wake asks last is asked
             // before the session is stopped too (the wake asks it again, of
             // the list as it is then).
-            if let Some(listed) = &listed {
-                if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
-                    let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
-                    return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
-                }
+            if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
+                let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+                return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
             }
             match self.stop_at_rest(task_id, &run, &session, stands.generation).await? {
                 // Stopped. What is done now is decided anew, by a list read
@@ -2966,9 +2979,9 @@ impl Runner {
     /// list as it is now: the project's limit, the checkout, the run's
     /// settings file.
     ///
-    /// `listed` is the list that showed the session with no process: the
-    /// caller's reason to wake it. Without one nothing is asked, and nothing
-    /// is woken.
+    /// `listed` holds the list that showed the session with no process: the
+    /// caller's reason to wake it. Without the run's own folder's list in it
+    /// nothing is asked, and nothing is woken.
     ///
     /// `service_down`: the caller has it from [`Self::settle_retired`] that
     /// Claude Code's background service is not running and holds no worker
@@ -2976,10 +2989,10 @@ impl Runner {
     /// whose row is what a retirement leaves ([`retired_row`]) is woken as
     /// one with no process is; the wake starts the service again.
     #[allow(clippy::too_many_arguments)]
-    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: Option<&Lists>, service_down: bool) -> Result<Report> {
-        let Some(listed) = listed else {
+    async fn wake(&self, task_id: i64, task: &Task, run: &Run, session: &str, project: &Project, listed: &Lists, service_down: bool) -> Result<Report> {
+        if listed.in_folder(run.folder()).is_none() {
             return Ok(Report::nothing("registry_unreadable", "what Claude Code's list shows of the session cannot be told"));
-        };
+        }
         let asleep = registry::sight_in(Some(listed), run.folder(), session) == Sight::NoProcess || (service_down && retired_row(listed, run, session));
         if !asleep {
             return Ok(Report::nothing("waits_for_the_turn_end", "the list does not show the session with no process; the message waits"));
@@ -4248,19 +4261,19 @@ impl Runner {
         if let Some(since) = self.paused(&task.project).await? {
             return refused("project_paused", format!("the project is paused (since {since}): its sessions are stopped, and a terminal would wake this one. Resume the project first"));
         }
-        let mut listed = self.listed_for(&task.project, &[run.folder()]).await;
+        let mut listed = self.listed_for(&task.project, &[run.folder()]).await?;
         // A session Claude Code's service retired is settled first: its terminal then wakes it,
         // as it wakes any session that has no process.
         let mut service_down = false;
-        if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
+        if retired_row(&listed, &run, &session) {
             match self.settle_retired(task_id, &run, &session, "user", json!({"terminal": true})).await? {
                 Settled::NoProcess => {}
                 Settled::ServiceDown => service_down = true,
                 Settled::Not(kept) => return Ok(Err(Report { text: format!("{} Its terminal was not opened", kept.text), ..kept })),
             }
-            listed = self.listed_for(&task.project, &[run.folder()]).await;
+            listed = self.listed_for(&task.project, &[run.folder()]).await?;
         }
-        let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
+        let (sight, unclear) = registry::sight_and_why_in(Some(&listed), run.folder(), &session);
         let wakes = match sight {
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
                 self.caught_up(&run).await?;
@@ -4268,7 +4281,7 @@ impl Runner {
             }
             Sight::NoProcess => true,
             // Claude Code's service is not running: the session has no process, and its terminal wakes it.
-            Sight::Unknown if service_down && listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) => true,
+            Sight::Unknown if service_down && retired_row(&listed, &run, &session) => true,
             Sight::Gone => return refused("session_gone", "Claude Code no longer lists the session".into()),
             Sight::Unknown => {
                 // Refused before anything of an opening is written down, and with when it can be.
@@ -4284,7 +4297,7 @@ impl Runner {
         };
         // Refused with when it can be asked for again, as on the planner, which leaves a new
         // terminal out on the same doubt ([`refused_on`], `runs.identity_doubt`).
-        let short = match own_short(listed.as_ref(), &run) {
+        let short = match own_short(Some(&listed), &run) {
             Ok(short) => short,
             Err((code, why)) => {
                 let text = format!("{why}. A new terminal is not opened by a short id that could reach another session. It can be asked for again once the short id is beyond doubt");
@@ -4294,7 +4307,7 @@ impl Runner {
         // `claude attach` takes part of a session's name in place of an id.
         // How it reads ids is not recorded, so a session whose id holds the
         // short id anywhere is minded too.
-        if let Some(also_meant) = listed.as_ref().and_then(|lists| lists.in_folder(run.folder())).and_then(|listed| registry::attach_could_mean(listed, &session, &short)) {
+        if let Some(also_meant) = listed.in_folder(run.folder()).and_then(|local| registry::attach_could_mean(local, &session, &short)) {
             // The short id is the session's own beyond doubt here: what keeps the terminal back is another session's name or id.
             let text = format!("{also_meant}. A new terminal is not opened while it could. It can be asked for again once no other session's name or id holds the short id");
             return refused("not_the_runs_own", text);
@@ -4306,15 +4319,13 @@ impl Runner {
                         The session is not opened until its record shows that wake's message, or until you give that wake up";
             return refused("wake_unsettled", text.into());
         }
-        if let Some(listed) = &listed {
-            if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, listed).await? {
-                let so = if wakes {
-                    "Opening the session in a terminal wakes it, so it is not opened now."
-                } else {
-                    "A terminal's client that is newly started wakes the session if it stops meanwhile, so it is held to the same, and is not started now."
-                };
-                return refused(not_now.code, format!("{} {so}", not_now.text));
-            }
+        if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
+            let so = if wakes {
+                "Opening the session in a terminal wakes it, so it is not opened now."
+            } else {
+                "A terminal's client that is newly started wakes the session if it stops meanwhile, so it is held to the same, and is not started now."
+            };
+            return refused(not_now.code, format!("{} {so}", not_now.text));
         }
         // On record before the client is started, as one change: the
         // operation, and the run as open in a view.
@@ -4797,6 +4808,10 @@ mod tests {
         unreadable_in: Kept<Vec<String>>,
         /// Folders whose list answers only after so long (and then as it would have).
         stalls_in: Kept<Vec<(String, Duration)>>,
+        /// Folders whose list is cut off at `claude`'s time limit.
+        timed_out_in: Kept<Vec<String>>,
+        /// The default folder's list alone cannot be read.
+        default_unreadable: AtomicBool,
     }
 
     /// The stand-in's own mark of the folder a row is listed under: absent for
@@ -4868,6 +4883,8 @@ mod tests {
                 service: Default::default(),
                 unreadable_in: Default::default(),
                 stalls_in: Default::default(),
+                timed_out_in: Default::default(),
+                default_unreadable: AtomicBool::new(false),
             }
         }
 
@@ -5104,7 +5121,13 @@ mod tests {
                 if let Some(stall) = stall {
                     tokio::time::sleep(stall).await;
                 }
-                if self.unreadable.load(Ordering::SeqCst) || account.is_some_and(|folder| self.unreadable_in.lock().unwrap().iter().any(|f| f == folder)) {
+                if account.is_some_and(|folder| self.timed_out_in.lock().unwrap().iter().any(|f| f == folder)) {
+                    return timed_out();
+                }
+                if self.unreadable.load(Ordering::SeqCst)
+                    || (account.is_none() && self.default_unreadable.load(Ordering::SeqCst))
+                    || account.is_some_and(|folder| self.unreadable_in.lock().unwrap().iter().any(|f| f == folder))
+                {
                     return ok("the list, in a form nobody recorded".to_string());
                 }
                 let mut late = self.late.lock().unwrap();
@@ -5384,22 +5407,31 @@ mod tests {
         /// A run of another project's task that has not ended, under the config folder
         /// `folder`, and listed there at work: what shares Claude Code with this world's project.
         async fn elsewhere(&self, folder: &str) -> i64 {
-            let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('other', 1, 'tasks/001.md', 'Task 1', 'running', 'now', 'now')")
+            self.run_under("other", 1, folder).await
+        }
+
+        /// Task `number` of `project`, in progress, with a run that has not ended under the
+        /// config folder `folder`, its session ([`ELSEWHERE`]) listed there at work, in a
+        /// place the run did not record.
+        async fn run_under(&self, project: &str, number: i64, folder: &str) -> i64 {
+            let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES (?, ?, 'tasks/x.md', 'Task', 'running', 'now', 'now')")
+                .bind(project)
+                .bind(number)
                 .execute(self.db.pool())
                 .await
                 .unwrap()
                 .last_insert_rowid();
-            let name = "bhq-other-t1-r1-0e0e";
+            let name = format!("bhq-{project}-t{number}-r1-0e0e");
             sqlx::query("INSERT INTO runs (task_id, name_tag, claude_session_id, short_id, started_at, recovered_to, account_dir) VALUES (?, ?, ?, ?, 'then', 'then', ?)")
                 .bind(task)
-                .bind(name)
+                .bind(&name)
                 .bind(ELSEWHERE)
                 .bind(short(ELSEWHERE))
                 .bind(folder)
                 .execute(self.db.pool())
                 .await
                 .unwrap();
-            self.fake.show_in(Some(folder), ELSEWHERE, Some(name), Shown::Working, &self.path("other"));
+            self.fake.show_in(Some(folder), ELSEWHERE, Some(&name), Shown::Working, &self.path("other"));
             task
         }
 
@@ -5634,8 +5666,9 @@ mod tests {
         w.fake.calls.lock().unwrap().clear();
         sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
         let second = w.new_task(2, "agreed").await;
+        // The first run's folder cannot be read: that run holds its place all the same (`f560e60a`).
         w.fake.unreadable_in.lock().unwrap().push(account.into());
-        assert_eq!(runner.start(second, "brief", Actor::User).await.unwrap().code, "registry_unreadable");
+        assert_eq!(runner.start(second, "brief", Actor::User).await.unwrap().code, "at_capacity");
         w.fake.unreadable_in.lock().unwrap().clear();
         assert_eq!(runner.start(second, "brief", Actor::User).await.unwrap().code, "at_capacity");
 
@@ -5839,6 +5872,107 @@ mod tests {
         w.fake.unreadable_in.lock().unwrap().clear();
         let tried = runner.try_waiting(request, brief).await.unwrap();
         assert!(matches!(&tried, Tried::Launched(report) if report.code == "started"), "{tried:?}");
+    }
+
+    /// Within a project, a run whose folder's list cannot be read is counted, not refused
+    /// (`f560e60a`): it holds a place, and is taken to be in the checkout, for nothing is
+    /// known of where it is. The project's other sessions go on: one under another folder is
+    /// paused and resumed, delivered to now (its stop in its own folder, its wake held to the
+    /// project's room), dropped, and woken as that room allows; a start and the setup terminal
+    /// are held to the same room; and the run that cannot be seen answers "not known" as before,
+    /// with nothing told to it.
+    #[tokio::test]
+    async fn a_run_whose_folder_cannot_be_read_holds_its_place_while_the_projects_others_go_on() {
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.long_ago().await;
+        let folder = w.path("second").display().to_string();
+        let unseen = w.run_under("pilot", 2, &folder).await;
+        w.fake.unreadable_in.lock().unwrap().push(folder.clone());
+
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!(paused.sessions.iter().map(|one| (one.number, one.outcome)).collect::<Vec<_>>(), [(1, "stopped"), (2, "not_known")], "{paused:?}");
+        w.fake.calls.lock().unwrap().clear();
+        let resumed = w.runner.resume("pilot", Actor::User, false).await.unwrap();
+        assert_eq!(resumed.continued.iter().map(|one| one.number).collect::<Vec<_>>(), [1], "{resumed:?}");
+        assert!(w.fake.commands().iter().any(|command| command.starts_with(&format!("resume {} ", SESSIONS[0]))), "not continued: {:?}", w.fake.commands());
+
+        w.runner.follow_up(w.task, "Also this.", Actor::User).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let delivered = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        let commands = w.fake.commands();
+        assert!(commands.len() == 2 && commands[0] == format!("stop {}", short(SESSIONS[0])) && commands[1].starts_with(&format!("resume {} ", SESSIONS[0])), "{commands:?}");
+
+        sqlx::query("UPDATE tasks SET status = 'dropped' WHERE id = ?").bind(w.task).execute(w.db.pool()).await.unwrap();
+        let dropped = w.runner.stop_dropped(w.task, Actor::User).await.unwrap().expect("the dropped task's session runs");
+        assert_eq!(word(&dropped), (State::Succeeded, "stopped"), "{dropped:?}");
+
+        // Agreed again, with the project's limit at one: the run that cannot be seen holds that place.
+        sqlx::query("UPDATE tasks SET status = 'running' WHERE id = ?").bind(w.task).execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        let (_, kept) = w.runner.follow_up(w.task, "And this.", Actor::User).await.unwrap();
+        assert_eq!(word(&kept), (State::Nothing, "at_capacity"), "{kept:?}");
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        let third = w.new_task(3, "agreed").await;
+        assert_eq!(word(&w.runner.start(third, "brief", Actor::User).await.unwrap()), (State::Failed, "at_capacity"));
+        // With room, a start is still kept out of the checkout the run may be in, and so is setup;
+        // the session in its own worktree is woken beside it.
+        sqlx::query("UPDATE projects_native SET max_running = 3").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.start(third, "brief", Actor::User).await.unwrap()), (State::Failed, "checkout_in_use"));
+        let setup = w.runner.check_setup_location("pilot").await.unwrap_err().to_string();
+        assert!(setup.contains("Task 2 may be using the shared checkout"), "{setup}");
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(w.launches(), 0, "nothing was launched beside the session that was woken");
+
+        assert_eq!(word(&w.runner.stop(unseen, Actor::User).await.unwrap()), (State::Failed, "registry_unreadable"));
+        let removal = w.runner.remove(unseen, Actor::User, None).await.unwrap();
+        assert_eq!(word(&removal), (State::Failed, "registry_unreadable"), "{removal:?}");
+        assert!(removal.text.contains("once Claude Code's list can be read"), "{}", removal.text);
+        assert!(w.asked_under(&folder).iter().all(|call| call.starts_with("agents ")), "{:?}", w.asked_under(&folder));
+    }
+
+    /// A start that may wait, in a project with a run whose folder's list is cut off at
+    /// `claude`'s time limit, waits for the place that run holds, and is launched once the
+    /// list shows that run stopped.
+    #[tokio::test]
+    async fn a_start_waits_for_the_place_of_a_run_whose_folder_cannot_be_read() {
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let folder = w.path("second").display().to_string();
+        w.run_under("pilot", 2, &folder).await;
+        w.fake.timed_out_in.lock().unwrap().push(folder.clone());
+        let wait = w.start_waiting(w.task, Actor::User).await;
+        assert_eq!(word(&wait), (State::Waiting, "waiting_for_room"), "{wait:?}");
+        let request: i64 = w.one("SELECT id FROM start_requests").await;
+        let tried = w.runner.try_waiting(request, brief).await.unwrap();
+        assert!(matches!(&tried, Tried::Waits { code, faulted: false } if code == "at_capacity"), "{tried:?}");
+        assert_eq!(w.launches(), 0);
+        w.fake.timed_out_in.lock().unwrap().clear();
+        w.fake.show(ELSEWHERE, None, Shown::NoProcess, &w.path("other"));
+        let tried = w.runner.try_waiting(request, brief).await.unwrap();
+        assert!(matches!(&tried, Tried::Launched(report) if report.code == "started"), "{tried:?}");
+    }
+
+    /// The same the other way round: with the default folder's list the one that cannot be
+    /// read, a start under another folder is held to the room the default folder's run may hold.
+    #[tokio::test]
+    async fn a_start_under_an_account_is_held_to_the_room_of_a_default_run_that_cannot_be_seen() {
+        let w = World::new().await;
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        let folder = w.path("home");
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![saved_row(&folder)])));
+        let second = w.new_task(2, "agreed").await;
+        w.fake.default_unreadable.store(true, Ordering::SeqCst);
+        let held = runner.start_selected(second, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(word(&held), (State::Failed, "checkout_in_use"), "{held:?}");
+        assert_eq!(w.launches(), 1);
+        w.fake.default_unreadable.store(false, Ordering::SeqCst);
+        let started = runner.start_selected(second, "brief", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(word(&started), (State::Succeeded, "started"), "{started:?}");
     }
 
     #[tokio::test]

@@ -479,9 +479,14 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   a wake and a terminal that wakes read the folders of the project's tasks
   and the one the start would run under. A folder that only another project
   uses is not read for them, so one that cannot be read, or answers slowly,
-  holds up nothing of the rest. A start under a folder whose list cannot be
-  read is refused before anything is launched (a waiting start waits), where
-  it could be launched before and then said to be not known.
+  holds up nothing of the rest. Within a project, a task whose folder cannot
+  be read holds its place: it is counted as running and as in the shared
+  checkout, and only its own operations answer that its session is not
+  known. The project's other tasks are stopped, paused, resumed, woken and
+  removed as before, and the watcher goes on seeing them. A start under a
+  folder whose list cannot be read is refused before anything is launched (a
+  waiting start waits), where it could be launched before and then said to
+  be not known.
 
 - A session can accept messages and watch wakes again when its runtime confirms
   the holder's turn has already ended. Recovery posts a system notice and a

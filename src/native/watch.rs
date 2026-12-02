@@ -755,14 +755,19 @@ impl Watcher {
                 self.by_name(folder, local, &mut changes, &mut to_do).await?;
             }
         }
-        let soon = self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
+        // Lists that could not all be read twice running: a run under a folder whose list was not
+        // read is not followed, and quickens nothing; the others are followed as before (EYES,
+        // plan review of `f560e60a`). With nothing to follow, the list is not asked again soon.
+        let failing = could_be_read == Some(false) && kept.list_readable == Some(false);
+        let followed = |run: &Watched| listed.as_ref().is_some_and(|listed| listed.in_folder(run.account_dir.as_deref()).is_some());
+        let counted: HashSet<i64> = runs.iter().filter(|run| !failing || followed(run)).map(|run| run.id).collect();
+        let soon = self.waiting(&runs, &seen, &counted, &mut changes, &mut to_do).await?;
         // The runs a turn of which ended: their reports are kept beside the looking, like everything a look finds to do.
         to_do.keeps = std::mem::take(&mut *self.turn_ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner())).into_iter().collect();
         // A session that does not sleep, and a start whose session is not
         // known yet, are things a look would see change.
-        let awake = runs.iter().any(|run| run.session.is_none() || !run.sleeps(&seen));
-        // A list that could not be read twice running is not asked again soon.
-        let no_list = listed.is_none() && could_be_read == Some(false);
+        let awake = runs.iter().filter(|run| counted.contains(&run.id)).any(|run| run.session.is_none() || !run.sleeps(&seen));
+        let no_list = failing && !runs.iter().any(followed);
         let busy = !no_list && (awake || out || soon || !to_do.is_empty());
         Ok((Looked { changes, to_do, busy, records_read }, kept.list_readable))
     }
@@ -1006,8 +1011,9 @@ impl Watcher {
     ///
     /// Returns whether a message waits for something that may change by
     /// itself: the runner is to be asked again in time, so the next look
-    /// should not be long.
-    async fn waiting(&self, runs: &[Watched], seen: &HashMap<i64, Sight>, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<bool> {
+    /// should not be long. Only a run in `counted` says so: one whose
+    /// folder's list could not be read twice running waits for that list.
+    async fn waiting(&self, runs: &[Watched], seen: &HashMap<i64, Sight>, counted: &HashSet<i64>, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<bool> {
         let mut soon = false;
         // Where no message waits any more, nothing is said to wait: one
         // statement, so that a message queued meanwhile keeps its word.
@@ -1066,8 +1072,9 @@ impl Watcher {
                 to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
             } else {
                 // Being asked right now, or held back by what may change by itself.
-                soon |= self.under_way(Kind::Pump, id)
-                    || self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(Kind::Pump, id)).is_some_and(|last| !only_the_run_changes(last.code));
+                soon |= counted.contains(&id)
+                    && (self.under_way(Kind::Pump, id)
+                        || self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(Kind::Pump, id)).is_some_and(|last| !only_the_run_changes(last.code)));
             }
         }
         // What was asked for runs that have ended is forgotten.
@@ -3753,6 +3760,60 @@ mod tests {
         w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z' WHERE id = 2").await;
         assert_eq!(w.tick().await, []);
         assert_eq!(w.list.reads(), 5, "only the active account still needs a read");
+    }
+
+    /// A folder whose list cannot be read leaves what the other folders' lists show
+    /// (`f560e60a`): the default folder's session is seen at work, and a session under its
+    /// run's name is found there, while the account's session is not known, for that reason;
+    /// that the lists could not all be read is said once. The same the other way round, with
+    /// the default folder's list the one that cannot be read.
+    #[tokio::test]
+    async fn a_folder_whose_list_cannot_be_read_leaves_what_the_others_show() {
+        let w = World::new().await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        w.run("UPDATE runs SET account_dir = '/accounts/second' WHERE id = 2").await;
+        let copy = "9fd2128a-c57b-4bb8-8c7c-fa10421260d2";
+        w.list.shows(vec![working(SESSIONS[0]), named(working(copy), &name_of(1))]);
+        assert_eq!(
+            w.tick().await,
+            [Change::List { readable: false }, sight(1, "working"), sight(2, "unknown"), of(1, What::Stray { session: copy.to_string() })]
+        );
+        assert_eq!(w.of_run(2, "unknown_because").await.as_deref(), Some("registry_unreadable: Claude Code's list of sessions could not be read"));
+        assert_eq!(w.watcher.health().list_readable, Some(false));
+        assert_eq!(w.tick().await, [], "said once, not at every look");
+        w.list.cannot_be_read();
+        w.list.accounts.lock().unwrap().insert("/accounts/second".into(), vec![working(SESSIONS[1])]);
+        assert_eq!(w.tick().await, [sight(1, "unknown"), sight(2, "working")]);
+    }
+
+    /// Looks come soon while a session that can be seen is at work, whatever another folder's
+    /// list does, and slow down once the lists could not all be read twice running and no
+    /// session that can be seen has anything going on (EYES, plan review of `f560e60a`).
+    #[tokio::test]
+    async fn looks_come_soon_while_a_session_that_can_be_seen_is_at_work() {
+        let w = World::new().await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        w.run("UPDATE runs SET account_dir = '/accounts/second' WHERE id = 2").await;
+        w.list.shows(vec![working(SESSIONS[0])]);
+        for look in 0..3 {
+            assert!(w.watcher.look().await.unwrap().busy, "look {look}: a session at work that can be seen was looked at less often");
+        }
+        w.list.shows(vec![stopped(SESSIONS[0])]);
+        assert!(!w.watcher.look().await.unwrap().busy, "nothing that can be seen is going on");
+        // The only session is under the folder that cannot be read: asked again soon once, and then not.
+        let w = World::new().await;
+        w.run("UPDATE runs SET account_dir = '/accounts/second'").await;
+        w.list.shows(vec![]);
+        assert!(w.watcher.look().await.unwrap().busy);
+        assert!(!w.watcher.look().await.unwrap().busy);
+        // A folder looked at only for a late worker slows nothing that works.
+        let w = World::new().await;
+        w.a_run(2, None).await;
+        sqlx::query("UPDATE runs SET account_dir = '/accounts/second', ended_at = ? WHERE id = 2").bind(now()).execute(w.db.pool()).await.unwrap();
+        w.list.shows(vec![working(SESSIONS[0])]);
+        for look in 0..3 {
+            assert!(w.watcher.look().await.unwrap().busy, "look {look}");
+        }
     }
 
     /// Wait for `wanted` among what the watcher says, passing over the rest.

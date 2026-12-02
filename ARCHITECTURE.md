@@ -3232,17 +3232,24 @@ folder; its runs are in the Context Library's notes, not here.
   project's room (a start, a waiting start, a wake, a terminal that wakes,
   the setup terminal's checkout check) reads the folders of the project's
   runs that have not ended and the folder a start would launch under
-  (`Runner::listed_for`): capacity spans accounts within the project. An
-  unreadable list in that scope keeps capacity unknown, and a start under a
-  folder whose list cannot be read is refused before anything is reserved
-  (a waiting start waits). Session identities and copies are checked only in
-  the run's own list. The watcher reads the default list, each folder in use
-  and, during the late-worker observation window, accounts whose last run
-  recently ended, all at once at each look: a folder that does not answer
-  holds that look up to the command's time limit (20 seconds). An
-  unavailable ended account is reported as an incomplete look while active
-  accounts keep their own sightings. The watcher reads records and hook
-  hints under that account's `projects/` folder.
+  (`Runner::listed_for`): capacity spans accounts within the project. A
+  folder whose list cannot be read stops only what depends on it
+  (`f560e60a`): each run under it that has not ended holds its place in the
+  project's room and is taken to be in the checkout, and every operation on
+  such a run answers that its session is not known; a start under such a
+  folder is refused before anything is reserved (a waiting start waits),
+  for the session it would make could not be seen there. Session identities
+  and copies are checked only in the run's own list. The watcher reads the
+  default list, each folder in use and, during the late-worker observation
+  window, accounts whose last run recently ended, all at once at each look:
+  a folder that does not answer holds that look up to the command's time
+  limit (20 seconds). Each folder is kept apart: a folder that cannot be
+  read makes the look incomplete and the sessions under it not known, while
+  the others keep their own sightings. Once the lists could not all be read
+  twice running, a session under a folder that was not read no longer
+  quickens the looks; with nothing else to follow they slow to the quiet
+  pace. The watcher reads records and hook hints under that account's
+  `projects/` folder.
 - **Launch settings and the turn-end hook.** A task is started with a settings
   file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
   their checkout, whole, plus one `Stop` hook after any of their own. Nothing

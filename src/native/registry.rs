@@ -154,21 +154,17 @@ impl Lists {
     /// What the watcher looks at: the default folder's list, each folder a run
     /// that has not ended uses, and each folder whose last run ended after
     /// `include_ended_since` (a worker can still come late there; what is seen
-    /// there cannot affect a project's room). `None` when the runs cannot be
-    /// read, or when the default folder's list or the list of a folder with
-    /// a run that has not ended cannot be.
+    /// there cannot affect a project's room). A folder whose list cannot be
+    /// read is kept as one ([`Self::in_folder`]): what the others show is
+    /// seen all the same (`f560e60a`). `None` only when the runs cannot be
+    /// read.
     pub(crate) async fn read(db: &crate::native::db::NativeDb, cli: &dyn crate::native::claude_cli::ClaudeCli, include_ended_since: Option<&str>) -> Option<Self> {
-        let folders: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT account_dir, MAX(ended_at IS NULL) FROM runs
+        let folders: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT account_dir FROM runs
              WHERE account_dir IS NOT NULL AND (ended_at IS NULL OR ended_at > ?)
-             GROUP BY account_dir ORDER BY account_dir",
+             ORDER BY account_dir",
         ).bind(include_ended_since).fetch_all(db.pool()).await.ok()?;
-        let lists = Self::of(cli, std::iter::once(None).chain(folders.iter().map(|(folder, _)| Some(folder.clone())))).await;
-        let needed = |folder: &Option<String>| folder.as_ref().is_none_or(|folder| folders.iter().any(|(there, active)| *active && there == folder));
-        if lists.lists.iter().any(|(folder, list)| list.is_none() && needed(folder)) {
-            return None;
-        }
-        Some(lists)
+        Some(Self::of(cli, std::iter::once(None).chain(folders.into_iter().map(Some))).await)
     }
 
     /// Whether every folder asked for was read.
