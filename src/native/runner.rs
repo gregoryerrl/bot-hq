@@ -9841,57 +9841,41 @@ mod tests {
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
         w.fake.calls.lock().unwrap().clear();
-        // The client is slow to start.
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (entered, opening_held) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
         let opening = tokio::spawn({
-            let (runner, gate, task) = (w.runner.clone(), gate.clone(), w.task);
+            let (runner, task) = (w.runner.clone(), w.task);
             async move {
                 let slow = move |_, _, _| async move {
-                    gate.acquire().await.unwrap().forget();
+                    entered.send(()).unwrap();
+                    released.await.unwrap();
                     Ok("a terminal")
                 };
                 runner.open_view(task, None, |_| async { None }, slow, |_, terminal| terminal).await.unwrap()
             }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!opening.is_finished());
-        let pumping = tokio::spawn({
-            let (runner, task) = (w.runner.clone(), w.task);
-            async move { runner.pump(task).await.unwrap() }
-        });
-        let starting = tokio::spawn({
-            let runner = w.runner.clone();
-            async move { runner.start(second, "brief", Actor::User).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // The end of a view of it, asked for meanwhile, waits its turn behind them. Its client is
-        // not found ended until the other task's start has been answered: the start and the end
-        // of the view are not ordered by the runner (a view that is closed first frees the
-        // session's place, rightly), and what is pinned here is the start answered while the
-        // view is still on record.
-        let ended = Arc::new(tokio::sync::Semaphore::new(0));
-        let asked = Arc::new(AtomicBool::new(false));
-        let closing = tokio::spawn({
-            let (runner, ended, asked) = (w.runner.clone(), ended.clone(), asked.clone());
-            async move {
-                let the_end = move || async move {
-                    asked.store(true, Ordering::SeqCst);
-                    ended.acquire().await.unwrap().forget();
-                    Some(true)
-                };
-                runner.close_view(1, the_end, || async {}).await.unwrap()
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(!pumping.is_finished(), "a wake was decided while the session's client was being started");
-        assert!(!starting.is_finished(), "another start was decided while the session's client was being started");
-        assert!(!asked.load(Ordering::SeqCst), "the end of a view was asked for while the session's client was being started");
-        gate.add_permits(1);
+        opening_held.await.unwrap();
+
+        let pumping = w.runner.pump(w.task);
+        let starting = w.runner.start(second, "brief", Actor::User);
+        tokio::pin!(pumping, starting);
+        // Poll all three operations while the client is held. Cancel this close before releasing
+        // the opening, so it cannot take the pump's lock or free the checkout ahead of the start.
+        tokio::select! {
+            biased;
+            _ = &mut pumping => panic!("a wake was decided while the client was starting"),
+            _ = &mut starting => panic!("another start was decided while the client was starting"),
+            _ = w.runner.close_view(1, || async { panic!("the end of the view was asked for while the client was starting") }, || async {}) =>
+                panic!("the close returned while the client was starting"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+
+        release.send(()).unwrap();
         assert!(opening.await.unwrap().expect("refused").op.is_some());
-        assert_eq!(word(&pumping.await.unwrap()), (State::Nothing, "open_in_a_view"));
-        assert_eq!(word(&starting.await.unwrap()), (State::Failed, "checkout_in_use"));
-        ended.add_permits(1);
-        assert!(closing.await.unwrap());
+        let (pumped, started) = tokio::join!(pumping, starting);
+        assert_eq!(word(&pumped.unwrap()), (State::Nothing, "open_in_a_view"));
+        assert_eq!(word(&started.unwrap()), (State::Failed, "checkout_in_use"));
+        assert!(w.runner.close_view(1, || async { Some(true) }, || async {}).await.unwrap());
         assert_eq!(w.attached().await, 0);
         assert_eq!(w.fake.commands(), [] as [String; 0], "something was set going beside an opening");
     }
