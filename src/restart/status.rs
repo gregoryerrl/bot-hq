@@ -56,6 +56,28 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
     last
 }
 
+pub(crate) fn settle_orphan(local: &Path, record: &Record) -> Result<()> {
+    use super::record::Owner;
+    if Owner::is_held(local)? {
+        return Ok(());
+    }
+    let owner = match Owner::take(local) {
+        Ok(owner) => owner,
+        Err(_) if Owner::is_held(local)? => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let steps = record.milestones()?;
+    if outcome(&steps).is_none() && !super::handover::helpers_running(record)? {
+        record.try_mark(
+            "ended-unfinished",
+            steps.last().map_or("unknown", |step| &step.step),
+        )?;
+    }
+    // An independent watch holds no owner lock. Only its own evidence or
+    // an explicit disarm ends it, including if the candidate just booted.
+    owner.release()
+}
+
 fn alarm(record: &Record, enabled: bool, steps: &[Milestone]) -> Result<Value> {
     let last = steps.iter().rev().find(|e| e.step.starts_with("alarm-"));
     let state = match last.map(|e| e.step.as_str()) {
@@ -134,6 +156,14 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
         start -= 1;
     }
     let terminal = outcome(&steps);
+    let source_move = if steps.iter().any(|s| s.step == "main-moved") {
+        "target_confirmed"
+    } else if steps.iter().any(|s| s.step == "main-moving") {
+        // A hook or the app may have stopped after Git updated the ref.
+        "unconfirmed"
+    } else {
+        "not_claimed"
+    };
     let wake = std::iter::once(&request.requested_by)
         .chain(request.also_wake.iter())
         .map(|to| wake(&record, to, terminal.is_some()))
@@ -143,7 +173,7 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
         "requested_by":request.requested_by,"requested_at":steps.first().map(|s|&s.at),
         "review":request.revision.review,"phase":terminal.or_else(||steps.iter().rev().find(|s|
             !s.step.starts_with("alarm-") && !s.step.starts_with("wake-"))).map(|s|&s.step),
-        "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),
+        "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),"fast_forward":source_move,
         "milestones":&steps[start..end],"milestone_count":steps.len(),"next_before_step":(start>0).then_some(start),
         "app_now":{"pid":std::process::id(),"build":crate::core::build_info::build_commit()},
         "wake":wake,"alarm":alarm(&record,request.alarm_env.is_some(),&steps)?,
@@ -187,6 +217,12 @@ mod tests {
         for _ in 0..30 {
             record.mark("waiting", &"x".repeat(1024)).unwrap();
         }
+        record.mark("main-moving", "").unwrap();
+        assert_eq!(
+            report(local.path(), Some(&record.id), None).unwrap()["fast_forward"],
+            "unconfirmed"
+        );
+        record.mark("main-moved", &"a".repeat(40)).unwrap();
         record.mark("old-window-passed", "").unwrap();
         record.mark("alarm-sent", "provider accepted").unwrap();
         let latest = report(local.path(), None, None).unwrap();

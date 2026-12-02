@@ -732,6 +732,27 @@ fn doc_write_reply(id: i64, slug: &str, redacted: usize, extra: Option<&str>) ->
     json!({"id": id, "slug": slug, "note": notes.join("; ")}).to_string()
 }
 
+async fn declare_halt(
+    bridge: &Arc<SignalingBridge>,
+    caller: &CallerIdentity,
+    args: &Value,
+    reason: String,
+    wake_after: Option<std::time::Duration>,
+) -> Result<Option<String>, JsonRpcError> {
+    if let Some(raw) = args.get("restart_id") {
+        let id = raw.as_str().ok_or_else(||
+            JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "restart_id must be a string")
+        )?;
+        return bridge.halt_for_restart(&caller.session_id, &caller.agent, reason, id, wake_after)
+            .await.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()));
+    }
+    Ok(match wake_after {
+        Some(delay) => bridge.mark_temporary_halt(caller.session_id.clone(), caller.agent.clone(), reason, delay).await,
+        None => bridge.mark_awaiting_user(caller.session_id.clone(), caller.agent.clone(), reason).await,
+    })
+}
+
+
 async fn call_tool(
     name: &str,
     args: Value,
@@ -830,18 +851,7 @@ async fn call_tool(
             // Round 12: a TEMPORARY halt when `wake_after_secs` is given — the
             // session wakes the declarer when the countdown ends.
             let wake_after = parse_wake_after(&args)?;
-            let prior = match wake_after {
-                Some(d) => {
-                    bridge
-                        .mark_temporary_halt(caller.session_id.clone(), caller.agent.clone(), reason, d)
-                        .await
-                }
-                None => {
-                    bridge
-                        .mark_awaiting_user(caller.session_id.clone(), caller.agent.clone(), reason)
-                        .await
-                }
-            };
+            let prior = declare_halt(bridge, caller, &args, reason, wake_after).await?;
             let ack = match wake_after {
                 Some(d) => format!(
                     "ok — TEMPORARY halt: the session wakes you in {}s (a turn dealt to you with a \
@@ -922,18 +932,7 @@ async fn call_tool(
                 .unwrap_or("Agent yielded — your move.")
                 .to_string();
             let wake_after = parse_wake_after(&args)?;
-            let prior = match wake_after {
-                Some(d) => {
-                    bridge
-                        .mark_temporary_halt(caller.session_id.clone(), caller.agent.clone(), reason, d)
-                        .await
-                }
-                None => {
-                    bridge
-                        .mark_awaiting_user(caller.session_id.clone(), caller.agent.clone(), reason)
-                        .await
-                }
-            };
+            let prior = declare_halt(bridge, caller, &args, reason, wake_after).await?;
             let ack = match wake_after {
                 Some(d) => format!(
                     "halted — TEMPORARY: the session wakes you in {}s (a turn dealt to you with a \

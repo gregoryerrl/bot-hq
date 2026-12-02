@@ -23,6 +23,8 @@ pub(crate) mod status;
 mod supervisor;
 #[cfg(unix)]
 mod watch;
+#[cfg(unix)]
+pub(crate) mod wake;
 
 use serde::{Deserialize, Serialize};
 

@@ -2752,6 +2752,14 @@ One optional voice meeting per session, outside the turn ring (`src/meeting/`,
   gate, so a replacement Start begins only after the earlier run has stopped
   and flushed.
 
+## Restarting the local installation from a controller
+
+On macOS and Linux a controller in the source-built release GUI can call `app_control restart` with a full commit id, local branch and review statement. The statement records the controller’s acceptance of that revision. `dry_run: true` returns the installation checks and current quiet counts. An actual request returns a restart id; the controller ends its turn so the app can reach quiet. An optional caller-stable `request_id` identifies retries.
+
+The app builds in a detached checkout with a private Cargo target. It checks the executable’s stamp, database versions and generated bindings. At handover it closes admission and gives the ring drains, final installation checks and fast-forward a shared 120-second deadline, shortened if the quiet wait expires sooner. It rechecks the controller and both helpers at the fast-forward and again before authorizing shutdown. A confirmed abort reopens admission while the helpers exit. A copied supervisor requires a positive decision for this particular handover before it can replace the executable. It observes a 60-second process startup window and can restore the kept executable. If shutdown stalls and the supervisor exits, the incumbent cancels its pending exit. It reopens session input after verifying its process identity, executable digest and ownership. An ownerless restart with a live helper stays under observation. An unqualified candidate leaves its independent alarm armed. The first protocol supports unchanged database schemas.
+
+`restart_status` reports milestones, the running and source revisions, the alarm and each wake receipt. Its `fast_forward` field distinguishes a confirmed target, a claimed move whose result remains unconfirmed, and a move never claimed. `main_now` gives the current observation when available. `restart_cancel` works before the stop barrier closes. The caller and optional `also_wake` sessions receive a system notice. A recipient can give its halt tools `restart_id` to associate that particular halt with completion. Another halt remains the user’s to release. An optional independent watch reads Pushover credentials from the local file configured in `restart_alarm_env`. Its recovery command uses the kept executable and checks the live databases before launch.
+
 ## Native tasks — the project planner (slice 1)
 
 A planner per project, over Claude Code's own background sessions

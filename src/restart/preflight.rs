@@ -63,6 +63,48 @@ pub(crate) fn installed_repo() -> Result<PathBuf> {
         .to_owned())
 }
 
+struct Checkout {
+    repo: PathBuf,
+    applications: Result<Vec<procs::Process>>,
+    ancestors: Result<Vec<procs::Process>>,
+}
+
+pub(crate) struct Installation {
+    build: BuildManifest,
+    checkout: Result<Checkout>,
+    available_bytes: Result<u64>,
+}
+
+impl Installation {
+    /// Process enumeration invokes ps. Observe it on the blocking pool so
+    /// the host can abandon this read at its handover deadline.
+    pub(crate) fn observe(local: &Path) -> Self {
+        Self {
+            build: BuildManifest::current(),
+            available_bytes: available(local),
+            checkout: installed_repo().map(|repo| Checkout {
+                applications: procs::installed_apps(&repo),
+                ancestors: procs::Process::current()
+                    .and_then(|app| procs::legacy_ancestors(&repo, &app)),
+                repo,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(repo: PathBuf, build: BuildManifest) -> Self {
+        Self {
+            build,
+            available_bytes: Ok(64 * 1024 * 1024 * 1024),
+            checkout: Ok(Checkout {
+                repo,
+                applications: procs::Process::current().map(|p| vec![p]),
+                ancestors: Ok(vec![]),
+            }),
+        }
+    }
+}
+
 fn available(path: &Path) -> Result<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -80,7 +122,11 @@ async fn policy(storage: &Storage, data: &Path, repo: &Path) -> Result<Policy> {
         .await?
         .unwrap_or_else(|| "bot-hq".into());
     let root = storage.cl_path_for_project(data, &project).await?;
-    Policy::resolve_at_root(data, Some(&project), Some(&root), None)
+    let data = data.to_owned();
+    tokio::task::spawn_blocking(move || {
+        Policy::resolve_at_root(&data, Some(&project), Some(&root), None)
+    })
+    .await?
 }
 
 async fn recipients(
@@ -126,7 +172,8 @@ pub(crate) async fn check(
     data: &Path,
     actor: &ControlActor,
     opts: &Options,
-    reserved: Option<(&Owner, &super::record::Record)>,
+    installed: Installation,
+    reserved: Option<(&Owner, &super::record::Record, &super::handover::Attempt)>,
 ) -> Preview {
     let local = data.join(".local");
     let mut checks = Vec::new();
@@ -151,20 +198,23 @@ pub(crate) async fn check(
     let wake = checked(
         &mut checks,
         "wake_recipients",
-        recipients(storage, actor, &opts.also_wake).await,
+        match reserved {
+            Some((_, record, _)) => record.request().map(|r| r.also_wake),
+            None => recipients(storage, actor, &opts.also_wake).await,
+        },
     );
     let keys = checked(
         &mut checks,
         "alarm",
         async {
-            alarm::configured(
-                storage.get_setting("restart_alarm_env").await?.as_deref(),
-                opts.alarm,
-            )
+            let setting = storage.get_setting("restart_alarm_env").await?;
+            let requested = opts.alarm;
+            tokio::task::spawn_blocking(move || alarm::configured(setting.as_deref(), requested))
+                .await?
         }
         .await,
     );
-    let build = BuildManifest::current();
+    let build = installed.build;
     let schemas = checked(
         &mut checks,
         "databases",
@@ -188,7 +238,7 @@ pub(crate) async fn check(
                 .len()
                 .saturating_add(local.join("native/native.db").metadata()?.len());
             ensure!(
-                available(&local)? >= 20 * 1024 * 1024 * 1024u64 + bytes.saturating_mul(3),
+                installed.available_bytes? >= 20 * 1024 * 1024 * 1024u64 + bytes.saturating_mul(3),
                 "insufficient space for the build and database copies"
             );
             Ok(())
@@ -197,8 +247,8 @@ pub(crate) async fn check(
     checked(
         &mut checks,
         "installation_owner",
-        (|| {
-            if let Some((owner, record)) = reserved {
+        async {
+            if let Some((owner, record, _)) = reserved {
                 owner.verify_record(record)?;
             } else {
                 ensure!(
@@ -210,12 +260,14 @@ pub(crate) async fn check(
                 !local.join("restart38.owner").try_exists()?,
                 "the legacy restart owner is present"
             );
+            let root = local.clone();
             ensure!(
-                !procs::legacy_install_active(&local)?,
+                !tokio::task::spawn_blocking(move || procs::legacy_install_active(&root)).await??,
                 "a legacy restart is running"
             );
             Ok(())
-        })(),
+        }
+        .await,
     );
     if reserved.is_none() {
         checked(
@@ -233,28 +285,34 @@ pub(crate) async fn check(
             })(),
         );
     }
-    let repo = checked(&mut checks, "serving_executable", installed_repo());
+    let checkout = checked(&mut checks, "serving_executable", installed.checkout);
     let mut head = None;
-    if let Some(repo) = &repo {
+    let mut repo = None;
+    if let Some(checkout) = checkout {
+        let root = checkout.repo;
         checked(
             &mut checks,
             "application_count",
-            (|| {
-                let apps = procs::installed_apps(repo)?;
+            checkout.applications.and_then(|apps| {
                 ensure!(
                     apps.len() == 1 && apps[0].pid == std::process::id(),
                     "expected only the running GUI in the installed checkout"
                 );
                 Ok(())
-            })(),
+            }),
         );
         checked(
             &mut checks,
             "legacy_supervisors",
-            (|| {
-                procs::legacy_ancestors(repo, &procs::Process::current()?)?;
+            checkout.ancestors.and_then(|current| {
+                if let Some((_, _, attempt)) = reserved {
+                    ensure!(
+                        current == attempt.handover.legacy_supervisors,
+                        "legacy supervisors changed after handover preparation"
+                    );
+                }
                 Ok(())
-            })(),
+            }),
         );
         if accepted.is_some() {
             head = checked(
@@ -262,9 +320,9 @@ pub(crate) async fn check(
                 "repository",
                 async {
                     Ok(repository::inspect(
-                        repo,
+                        &root,
                         &revision,
-                        &policy(storage, data, repo).await?,
+                        &policy(storage, data, &root).await?,
                         Operation::Restart(&build),
                     )
                     .await?
@@ -273,6 +331,7 @@ pub(crate) async fn check(
                 .await,
             );
         }
+        repo = Some(root);
     }
     let request = if checks.iter().all(|c| c.ok) {
         repo.zip(head).zip(wake).zip(keys).map(

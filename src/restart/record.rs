@@ -19,7 +19,7 @@ pub struct Recipient {
     pub slug: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub revision: Revision,
@@ -40,7 +40,7 @@ pub struct Milestone {
     pub detail: String,
 }
 
-fn private_file(path: &Path, create: bool) -> io::Result<File> {
+pub(super) fn private_file(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -57,7 +57,7 @@ fn private_file(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn exclusive(file: &File, wait: bool) -> io::Result<bool> {
+pub(super) fn exclusive(file: &File, wait: bool) -> io::Result<bool> {
     let flags = if wait {
         libc::LOCK_EX
     } else {
@@ -283,7 +283,7 @@ impl Record {
         self.append_milestone(step, detail, true)
     }
 
-    pub(super) fn try_mark(&self, step: &str, detail: &str) -> Result<()> {
+    pub(crate) fn try_mark(&self, step: &str, detail: &str) -> Result<()> {
         self.append_milestone(step, detail, false)
     }
 
@@ -371,12 +371,12 @@ pub(super) fn file_hash(path: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    fn request() -> Request {
+    pub(in crate::restart) fn request() -> Request {
         Request {
             revision: Revision {
                 commit: "a".repeat(40),
@@ -453,7 +453,7 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let owner = Owner::take(local.path()).unwrap();
         let record = owner.schedule(&request()).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut child = crate::process::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "restart::record::tests::receive_test_lock",

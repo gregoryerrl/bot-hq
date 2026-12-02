@@ -170,7 +170,7 @@ pub enum Operation<'a> {
     Restart(&'a BuildManifest),
 }
 
-pub(super) async fn clean_main_head(repo: &Path) -> Result<String> {
+pub(crate) async fn clean_main_head(repo: &Path) -> Result<String> {
     ensure!(
         line(repo, &["symbolic-ref", "HEAD"]).await? == "refs/heads/main",
         "the installed checkout must be on main"
@@ -209,6 +209,79 @@ pub(crate) async fn checkout_status(repo: &Path) -> Result<serde_json::Value> {
     .await?
     .is_empty();
     Ok(serde_json::json!({"observed":true,"head":head,"branch":branch,"clean":clean}))
+}
+
+/// Recheck the named base immediately before the local fast-forward. Keep
+/// the checkout’s normal Git hooks on mutating commands.
+pub(crate) async fn fast_forward<F, Fut>(
+    repo: &Path,
+    from: &str,
+    revision: &Revision,
+    data: &Path,
+    actor: &crate::storage::ControlActor,
+    claim: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    revision.validate()?;
+    let to = revision.commit.as_str();
+    ensure!(
+        clean_main_head(repo).await? == from,
+        "local main changed before fast-forward"
+    );
+    let branch = format!("refs/heads/{}", revision.branch);
+    ensure!(
+        line(repo, &["show-ref", "--verify", "--hash", &branch]).await? == to,
+        "the named branch changed before fast-forward"
+    );
+    if from == to {
+        return Ok(());
+    }
+    read_git(repo, &["merge-base", "--is-ancestor", from, to]).await?;
+    let mut git = crate::process::tokio_command("git");
+    git.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "SSH_AUTH_SOCK",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            git.env(key, value);
+        }
+    }
+    git.current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("BOT_HQ_DATA_DIR", data)
+        .env("BOT_HQ_SESSION_ID", &actor.session_id)
+        .env("BOT_HQ_AGENT", &actor.slug)
+        .args([
+            "--no-replace-objects",
+            "merge",
+            "--ff-only",
+            "--no-edit",
+            "--",
+            to,
+        ]);
+    // Repository reads can wait. Claim the mutation after their last await.
+    claim().await?;
+    let output = run_bounded(git, 128 * 1024, Duration::from_secs(60))
+        .await
+        .context("fast-forward outcome requires checking local main")?;
+    ensure!(
+        output.code == Some(0) && !output.truncated,
+        "git refused the fast-forward; inspect local main"
+    );
+    ensure!(
+        clean_main_head(repo).await? == to,
+        "local main did not settle at the accepted commit"
+    );
+    Ok(())
 }
 
 pub async fn inspect(
@@ -339,17 +412,16 @@ async fn installed_base(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
-    struct Fixture {
-        root: tempfile::TempDir,
+    pub(crate) struct Fixture {
+        pub(crate) root: tempfile::TempDir,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let repo = Self {
                 root: tempfile::tempdir().unwrap(),
             };
@@ -361,8 +433,8 @@ mod tests {
             repo
         }
 
-        fn git(&self, args: &[&str]) -> String {
-            let out = Command::new("git")
+        pub(crate) fn git(&self, args: &[&str]) -> String {
+            let out = crate::process::command("git")
                 .current_dir(self.root.path())
                 .env_remove("GIT_AUTHOR_EMAIL")
                 .env_remove("GIT_COMMITTER_EMAIL")
@@ -388,7 +460,7 @@ mod tests {
             self.git(&["commit", "-qm", message]);
         }
 
-        fn commit_build_contract(&self) {
+        pub(crate) fn commit_build_contract(&self) {
             let repo = self.root.path();
             fs::create_dir_all(repo.join("scripts")).unwrap();
             fs::create_dir_all(repo.join("src/native")).unwrap();
@@ -412,7 +484,7 @@ mod tests {
             self.git(&["commit", "-qm", "build contract"]);
         }
 
-        fn review(&self) -> Revision {
+        pub(crate) fn review(&self) -> Revision {
             let commit = self.git(&["rev-parse", "candidate"]);
             self.git(&["switch", "-q", "main"]);
             Revision {

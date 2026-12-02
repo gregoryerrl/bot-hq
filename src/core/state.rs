@@ -982,9 +982,13 @@ impl AppState {
     /// Auto-heals a SIGKILLed (stale) session via broadcast's respawn loop.
     /// No-op when the session isn't live or isn't paused (stale click).
     pub(crate) async fn resume_session_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
+        let _admission = self.bridge.restart_barrier.admit()?;
         self.bridge.authorize_control_effect(claim).await?;
         let text = format!("Session resumed by delegated controller {} of {}. Continue the recorded task and queued directions.", claim.actor.slug, claim.actor.session_id);
-        self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(claim)).await
+        self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(claim)).await?;
+        #[cfg(unix)]
+        self.bridge.release_restart_pause(session_id).await?;
+        Ok(())
     }
 
     /// The meeting work hold (B(a), plan of s-fcf14763). Written to the
@@ -1010,17 +1014,17 @@ impl AppState {
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<()> {
-        {
-            let sessions = self.sessions.lock().await;
-            let Some(handle) = sessions.get(session_id) else {
-                return Ok(()); // not live → nothing to resume
-            };
-            if !handle.activity.is_paused() {
-                return Ok(()); // not paused → stale click; don't nudge the session
-            }
+        let _admission = self.bridge.restart_barrier.admit()?;
+        let paused = self.sessions.lock().await.get(session_id)
+            .is_some_and(|handle| handle.activity.is_paused());
+        if paused {
+            self.broadcast(session_id, RESUME_NOTICE, Authored::ByHost).await?;
         }
-        // bot-hq's text in the user's voice: not the user's words (B1d).
-        self.broadcast(session_id, RESUME_NOTICE, Authored::ByHost).await
+        // An explicit resume also releases a saved pre-restart Pause when
+        // the new runtime has no in-memory latch (or has yet to start).
+        #[cfg(unix)]
+        self.bridge.release_restart_pause(session_id).await?;
+        Ok(())
     }
 
     /// **The Stop button, end to end** (round 11): decide with

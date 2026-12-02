@@ -585,6 +585,7 @@ reaches the column by a path 0078 did not see.)
 `src/restart/watch.rs` observes process and handover state independently. `src/restart/alarm.rs` claims a single emergency sender and sends only confirmed milestones plus a recovery command to Pushover.
 `src/restart/preflight.rs` checks the installation and resolves wake recipients. `src/restart/status.rs` reads restart history and pages milestones. `src/signaling/bridge/restart_control.rs` handles controller requests, audit identity, worker admission, cancellation and the quiet check.
 `src/restart/barrier.rs` reserves the stop boundary against new inputs while admitted operations finish, and parks turn delivery for the final drain.
+`src/signaling/bridge/restart_worker.rs` drives the build, quiet wait, helper readiness and handover. `src/restart/wake.rs` persists recipient state and posts idempotent notices. `src/signaling/bridge/restart_wakes.rs` reconciles the actual delivery receipts. `src/core/restart_runtime_tests.rs` exercises controller scheduling, handover and recipient delivery with a disposable checkout and session runtime.
 
 **What it does.** `src/main.rs` is the boot sequence: CLI arms (`policy-check`,
 `install-hooks`, `restart-supervisor`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data

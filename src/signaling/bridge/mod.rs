@@ -43,6 +43,10 @@ pub(crate) mod control_watches;
 mod native_control;
 mod machine_state;
 mod restart_control;
+#[cfg(unix)]
+mod restart_wakes;
+#[cfg(unix)]
+mod restart_worker;
 pub(crate) mod peer_relay;
 pub(crate) mod webview_lease;
 pub use action_gate::{

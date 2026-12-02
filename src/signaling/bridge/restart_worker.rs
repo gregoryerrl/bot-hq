@@ -1,0 +1,408 @@
+//! A single owned restart job, from build to the old app's shutdown.
+use super::{restart_control::Work, *};
+use crate::restart::{
+    build,
+    handover::{self, Attempt, Helpers, Verdict, Worker},
+    preflight, repository,
+};
+use anyhow::{ensure, Context, Result};
+use std::process::Child;
+use std::time::Duration;
+use tokio::time::{sleep, Instant};
+
+const HANDOVER_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LastLook {
+    Retry,
+    Go,
+}
+
+impl SignalingBridge {
+    /// Bind only in the GUI runtime. Tests can build a controller bridge with
+    /// no worker, or provide a shutdown callback that cannot exit the process.
+    pub fn start_restart_worker<F, Fut>(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        shutdown: F,
+    ) -> Result<()>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut receiver = self.restart_receiver()?;
+        let bridge = self.clone();
+        rt.spawn(async move {
+            while let Some(mut job) = receiver.recv().await {
+                let id = job.record.id.clone();
+                let result = bridge.restart_job(&mut job).await;
+                match result {
+                    Ok((attempt, helpers)) => {
+                        bridge
+                            .finish_restart_stop(job, attempt, helpers, shutdown())
+                            .await;
+                    }
+                    Err(error) => {
+                        let word = if *job.cancel.borrow() {
+                            "cancelled"
+                        } else {
+                            let steps = job.record.milestones().unwrap_or_default();
+                            if steps.iter().any(|s| s.step == "build-finished") {
+                                "handover-failed"
+                            } else if steps.iter().any(|s| s.step == "checking-candidate") {
+                                "candidate-refused"
+                            } else {
+                                "build-failed"
+                            }
+                        };
+                        if job
+                            .record
+                            .milestones()
+                            .is_ok_and(|s| crate::restart::status::outcome(&s).is_none())
+                        {
+                            let _ = job.record.mark(word, &format!("{error:#}"));
+                        }
+                        bridge.reopen_restart(&id).await;
+                        bridge.finish_restart_work(&id);
+                        // If abort could not reap a helper, its inherited
+                        // descriptor must continue to exclude another job.
+                        drop(job);
+                    }
+                }
+            }
+        });
+        let bridge = self.clone();
+        rt.spawn(async move {
+            let mut done = std::collections::HashSet::new();
+            loop {
+                if let Err(e) = bridge.reconcile_restarts(&mut done).await {
+                    tracing::warn!(error=%e,"restart reconciliation will retry");
+                }
+                sleep(Duration::from_secs(3)).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Normally the callback exits this process. If shutdown returns or
+    /// stalls, the surviving incumbent still owns both the job and the actual
+    /// supervisor child. A milestone or a stale PID alone cannot reopen it.
+    pub(crate) async fn finish_restart_stop(
+        self: &Arc<Self>,
+        job: Work,
+        attempt: Attempt,
+        mut helpers: Helpers,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) {
+        let stopped = async {
+            let began = Instant::now();
+            let mut slow_reported = false;
+            loop {
+                if let Ok(Some(status)) = helpers.supervisor.try_wait() {
+                    break status;
+                }
+                if !slow_reported && began.elapsed() >= Duration::from_secs(60) {
+                    slow_reported = true;
+                    if let Some(db) = self.storage_handle().await {
+                        let notice = crate::core::post_system_notice(
+                            &db, Some(self), &job.claim.actor.session_id,
+                            crate::storage::MessageKind::SystemNotice,
+                            format!("Restart {} is waiting for this app to exit. restart_status reports the supervisor's last observation.", job.record.id),
+                            None,
+                        );
+                        let _ = tokio::time::timeout(Duration::from_secs(1), notice).await;
+                    }
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::pin!(stopped);
+        let status = {
+            use futures::FutureExt;
+            let cleanup = std::panic::AssertUnwindSafe(shutdown).catch_unwind();
+            tokio::select! {
+                biased;
+                status = &mut stopped => status,
+                _ = cleanup => stopped.await,
+            }
+        }; // Drop a pending callback before accepting work: it must not exit later.
+        let mut reported = false;
+        loop {
+            match attempt
+                .confirm_serving_incumbent(&job.owner, &job.record)
+                .await
+            {
+                Ok(()) => break,
+                Err(error) if !reported => {
+                    reported = true;
+                    tracing::error!(restart=%job.record.id, %error, "cannot confirm the incumbent following supervisor exit");
+                    let _ = job.record.try_mark(
+                        "stop-unconfirmed",
+                        "supervisor exited; could not confirm the serving executable and owner",
+                    );
+                    if let Some(db) = self.storage_handle().await {
+                        let notice = crate::core::post_system_notice(
+                            &db, Some(self), &job.claim.actor.session_id,
+                            crate::storage::MessageKind::SystemNotice,
+                            format!("Restart {} lost its supervisor. Session input is held while the app verifies its installed executable and installation lock. See restart_status.", job.record.id),
+                            None,
+                        );
+                        let _ = tokio::time::timeout(Duration::from_secs(1), notice).await;
+                    }
+                }
+                Err(_) => (),
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+        let id = job.record.id.clone();
+        if let Err(error) = job.record.try_mark(
+            "stop-failed",
+            &format!("supervisor exited ({status}); incumbent still serving"),
+        ) {
+            tracing::warn!(restart=%id, %error, "could not record failed stop");
+        }
+        if let Err(error) = job.owner.release() {
+            tracing::warn!(restart=%id, %error, "could not explicitly release the installation lock");
+        }
+        self.reopen_restart(&id).await;
+        self.finish_restart_work(&id);
+        // The watch observes stop-failed with the old app alive. Reap it when
+        // it finishes without interrupting its independent monitoring.
+        if let Some(mut watch) = helpers.watch {
+            tokio::spawn(async move {
+                while matches!(watch.try_wait(), Ok(None)) {
+                    sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
+    }
+
+    async fn restart_job(self: &Arc<Self>, job: &mut Work) -> Result<(Attempt, Helpers)> {
+        let db = self
+            .storage_handle()
+            .await
+            .context("restart storage unavailable")?;
+        let req = job.record.request()?;
+        let built = build::candidate(
+            &job.owner,
+            &job.record,
+            &crate::core::build_info::BuildManifest::current(),
+            &mut job.cancel,
+            || self.authorize_control_effect(&job.claim),
+        )
+        .await?;
+        let end = Instant::now() + Duration::from_secs(req.max_wait_secs);
+        let mut consecutive = 0;
+        job.record.mark("waiting-for-quiet", "")?;
+        loop {
+            ensure!(!*job.cancel.borrow(), "restart cancelled");
+            if Instant::now() >= end {
+                job.record.mark("gave-up", "the quiet wait expired")?;
+                anyhow::bail!("restart quiet wait expired");
+            }
+            self.authorize_control_effect(&job.claim).await?;
+            consecutive = if self.restart_quiet(&db).await?.ready() {
+                consecutive + 1
+            } else {
+                0
+            };
+            if consecutive >= 2 {
+                let attempt =
+                    handover::prepare(&job.owner, &job.record, &built, &mut job.cancel).await?;
+                let supervisor =
+                    handover::spawn_worker(Worker::Supervisor, &job.owner, &job.record, &attempt)?;
+                let mut helpers = Helpers {
+                    supervisor,
+                    watch: None,
+                };
+                let result = self
+                    .restart_attempt(job, &attempt, &db, end, &mut helpers, || {
+                        handover::spawn_worker(Worker::Watch, &job.owner, &job.record, &attempt)
+                    })
+                    .await?;
+                if result == LastLook::Go {
+                    return Ok((attempt, helpers));
+                }
+                consecutive = 0;
+            }
+            tokio::select! {
+                _=job.cancel.wait_for(|v|*v)=>anyhow::bail!("restart cancelled"),
+                _=sleep(Duration::from_secs(5).min(end.saturating_duration_since(Instant::now())))=>(),
+            }
+        }
+    }
+
+    pub(crate) async fn restart_attempt(
+        self: &Arc<Self>,
+        job: &Work,
+        attempt: &Attempt,
+        db: &Storage,
+        end: Instant,
+        helpers: &mut Helpers,
+        start_watch: impl FnOnce() -> Result<Child>,
+    ) -> Result<LastLook> {
+        let last = async {
+            helpers.watch = Some(start_watch()?);
+            let ready_by = end.min(Instant::now() + Duration::from_secs(30));
+            while !helpers.ready(attempt)? {
+                ensure!(
+                    !*job.cancel.borrow() && Instant::now() < ready_by,
+                    "handover readiness cancelled or timed out"
+                );
+                sleep(Duration::from_millis(100)).await;
+            }
+            self.restart_last_look(
+                job,
+                attempt,
+                db,
+                end.min(Instant::now() + HANDOVER_LIMIT),
+                helpers,
+            )
+            .await
+        }
+        .await;
+        if matches!(last, Ok(LastLook::Go)) || matches!(attempt.decision(), Ok(Some(Verdict::Go))) {
+            return Ok(LastLook::Go);
+        }
+        let abort = attempt.decide(&job.owner, &job.record, Verdict::Abort);
+        if abort.is_ok() {
+            // The decision is write-once. Session input can resume
+            // immediately while we reap these owned children.
+            self.reopen_restart(&job.record.id).await;
+        } else if matches!(attempt.decision(), Ok(Some(Verdict::Go))) {
+            return Ok(LastLook::Go);
+        }
+        let cleanup = helpers.reap().await;
+        // A readable go wins even if a directory sync returned an
+        // error. If neither abort nor helper exit is confirmed, keep
+        // admission closed until the supervisor can no longer swap.
+        if abort.is_err() && cleanup.is_err() {
+            let _ = job.record.mark("handover-unconfirmed", &attempt.id);
+            loop {
+                if matches!(attempt.decision(), Ok(Some(Verdict::Go))) {
+                    return Ok(LastLook::Go);
+                }
+                if matches!(attempt.decision(), Ok(Some(Verdict::Abort)))
+                    || matches!(helpers.supervisor.try_wait(), Ok(Some(_)))
+                {
+                    break;
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+        self.reopen_restart(&job.record.id).await;
+        abort?;
+        cleanup?;
+        last
+    }
+
+    async fn restart_last_look(
+        &self,
+        job: &Work,
+        attempt: &Attempt,
+        db: &Storage,
+        end: Instant,
+        helpers: &mut Helpers,
+    ) -> Result<LastLook> {
+        if !self.try_close_restart(&job.record.id)? {
+            return Ok(LastLook::Retry);
+        }
+        // One clock covers both drains, every commit inspected, SQLite,
+        // helper readiness and the fast-forward. Dropping a pending git
+        // command cancels its owned process group. Only this task issues go.
+        tokio::time::timeout_at(end, async {
+            ensure!(Instant::now() < end, "handover deadline expired");
+            if self.drain_for_restart(&job.record.id).await.is_err()
+                || !self.restart_quiet(db).await?.ready()
+            {
+                return Ok(LastLook::Retry);
+            }
+            let data = self.data_dir().context("no restart data directory")?;
+            let preview = preflight::check(
+                db,
+                data,
+                &job.claim.actor,
+                &job.options,
+                self.restart_installation().await?,
+                Some((&job.owner, &job.record, attempt)),
+            )
+            .await;
+            let now = preview.request.with_context(|| {
+                let failures = preview
+                    .checks
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| format!("{} ({})", c.name, c.detail))
+                    .collect::<Vec<_>>();
+                format!("final preflight refused: {}", failures.join(", "))
+            })?;
+            let original = job.record.request()?;
+            ensure!(now == original, "restart inputs changed before handover");
+            repository::fast_forward(
+                &now.main_repo,
+                &now.main_from,
+                &now.revision,
+                data,
+                &job.claim.actor,
+                || async {
+                    self.authorize_control_effect(&job.claim).await?;
+                    ensure!(
+                        helpers.ready(attempt)?,
+                        "handover helpers lost before fast-forward"
+                    );
+                    ensure!(
+                        Instant::now() < end,
+                        "handover deadline expired before fast-forward"
+                    );
+                    job.record.try_mark(
+                        "main-moving",
+                        &format!("{} {}", now.main_from, now.revision.commit),
+                    )?;
+                    job.claim.check(self)?;
+                    ensure!(
+                        Instant::now() < end,
+                        "handover deadline expired before fast-forward"
+                    );
+                    Ok(())
+                },
+            )
+            .await?;
+            job.record.try_mark("main-moved", &now.revision.commit)?;
+            self.restart_drain_round().await?;
+            ensure!(
+                repository::clean_main_head(&now.main_repo).await? == now.revision.commit,
+                "local main changed after the fast-forward"
+            );
+            ensure!(
+                self.restart_quiet(db).await?.ready(),
+                "work resumed after main moved"
+            );
+            let pauses = self.snapshot_restart_pauses(&job.record).await?;
+            self.authorize_control_effect(&job.claim).await?;
+            ensure!(helpers.ready(attempt)?, "handover helpers lost before go");
+            // The Pause button sets its latch under this same session lock.
+            // Serialize the decision with a last-minute press on any recipient.
+            let core = self
+                .app_state
+                .get()
+                .and_then(Weak::upgrade)
+                .context("restart runtime unavailable")?;
+            let sessions = core.sessions.lock().await;
+            ensure!(
+                pauses.iter().all(|(id, paused)| sessions
+                    .get(id)
+                    .is_some_and(|h| h.activity.is_paused())
+                    == *paused),
+                "a recipient's pause changed before go"
+            );
+            job.claim.check(self)?;
+            ensure!(Instant::now() < end, "handover deadline expired before go");
+            attempt.decide(&job.owner, &job.record, Verdict::Go)?;
+            drop(sessions);
+            let _ = job.record.try_mark("go", &attempt.id);
+            Ok(LastLook::Go)
+        })
+        .await
+        .context("the handover deadline expired")?
+    }
+}

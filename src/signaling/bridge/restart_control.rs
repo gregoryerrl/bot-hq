@@ -35,6 +35,8 @@ pub(super) struct Coordinator {
     sender: std::sync::OnceLock<tokio::sync::mpsc::Sender<Work>>,
     active: std::sync::Mutex<Option<Active>>,
     requests: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    checkout: std::sync::OnceLock<(std::path::PathBuf, crate::core::build_info::BuildManifest)>,
 }
 
 #[derive(serde::Serialize)]
@@ -59,6 +61,30 @@ impl Quiet {
 }
 
 impl SignalingBridge {
+    #[cfg(all(unix, test))]
+    pub(crate) fn set_restart_test_checkout(
+        &self,
+        repo: std::path::PathBuf,
+        manifest: crate::core::build_info::BuildManifest,
+    ) {
+        self.restarts.checkout.set((repo, manifest)).unwrap();
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn restart_installation(&self) -> Result<preflight::Installation> {
+        #[cfg(test)]
+        if let Some((repo, build)) = self.restarts.checkout.get() {
+            return Ok(preflight::Installation::fixture(
+                repo.clone(),
+                build.clone(),
+            ));
+        }
+        let local = self
+            .data_dir()
+            .context("restart data home unavailable")?
+            .join(".local");
+        Ok(tokio::task::spawn_blocking(move || preflight::Installation::observe(&local)).await?)
+    }
     pub(crate) async fn restart_quiet(&self, storage: &Storage) -> Result<Quiet> {
         let (held_turns,running_gates,stale_gate_claims,approved_unclaimed):(i64,i64,i64,i64)=sqlx::query_as(
             "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
@@ -132,7 +158,7 @@ impl SignalingBridge {
     }
 
     #[cfg(unix)]
-    async fn restart_drain_round(&self) -> Result<()> {
+    pub(super) async fn restart_drain_round(&self) -> Result<()> {
         let rings = self.session_sequencer.lock().await.clone();
         let replies =
             futures::future::try_join_all(rings.into_iter().map(|(session, tx)| async move {
@@ -357,7 +383,15 @@ impl SignalingBridge {
                     set_audit(storage, audit, &detail).await?;
                 }
             }
-            let mut preview = preflight::check(storage, data, actor, &opts, None).await;
+            let mut preview = preflight::check(
+                storage,
+                data,
+                actor,
+                &opts,
+                self.restart_installation().await?,
+                None,
+            )
+            .await;
             let sender = self.restarts.sender.get().filter(|s| !s.is_closed());
             preview.checks.push(preflight::Check {
                 name: "coordinator",
@@ -414,7 +448,7 @@ impl SignalingBridge {
             let record = owner.schedule(&request)?;
             let answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
                 "running_build":request.running_build,"schema":preview.schemas,"wake":std::iter::once(&request.requested_by).chain(request.also_wake.iter()).collect::<Vec<_>>(),
-                "alarm":{"on":request.alarm_env.is_some()},"note":"End this turn. Restart waits for all turns, including yours. restart_status reports progress."});
+                "alarm":{"on":request.alarm_env.is_some()},"note":"End this turn. To wake on completion, pass this restart_id to halt or mark_awaiting_user. restart_status reports progress."});
             let (stop, cancel) = tokio::sync::watch::channel(false);
             *self
                 .restarts

@@ -2456,6 +2456,21 @@ impl SignalingBridge {
         halt_ring: bool,
         wake_at: Option<String>,
     ) {
+        if let Err(e)=self.emit_linked_halt(session_id,agent,text,halt_ring,wake_at,None).await {
+            tracing::warn!(?e,"could not declare halt");
+        }
+    }
+
+    async fn emit_linked_halt(
+        &self,
+        session_id: String,
+        agent: String,
+        text: String,
+        halt_ring: bool,
+        wake_at: Option<String>,
+        link: Option<Box<dyn FnOnce(&str) -> Result<()> + Send + '_>>,
+    ) -> Result<()> {
+        use anyhow::Context as _;
         // F10: a halt reason is agent (or host) text — a recap often quotes a
         // command — so it is redacted once, here, and the stored slot and the
         // banner event carry the same string. Every halt path ends here:
@@ -2509,7 +2524,8 @@ impl SignalingBridge {
                             session_id,
                             "halt declare refused: the session is closed"
                         );
-                        return;
+                        if link.is_some() { anyhow::bail!("restart recipient session is closed"); }
+                        return Ok(());
                     }
                     Err(e) => {
                         tracing::warn!(?e, session_id, "declare_session_halt failed");
@@ -2521,6 +2537,15 @@ impl SignalingBridge {
                 None => true,
             }
         };
+        if let Some(link) = link {
+            let id=halt_id.as_deref().context("restart halt could not be recorded")?;
+            if let Err(e)=link(id) {
+                if let Some(storage)=self.storage_handle().await {
+                    storage.clear_session_halt_if_owned(&session_id,id,&agent).await?;
+                }
+                return Err(e);
+            }
+        }
         self.set_session_awaiting(&session_id, &agent, halt_ring).await;
         if !recorded {
             // Best-effort, and on the same storage that just failed — but the
@@ -2548,6 +2573,31 @@ impl SignalingBridge {
             reason: text,
             halt_id,
         });
+        Ok(())
+    }
+
+    pub(crate) async fn halt_for_restart(self:&Arc<Self>, session:&str, agent:&str, reason:String,
+        id:&str, after:Option<std::time::Duration>) -> Result<Option<String>> {
+        #[cfg(not(unix))]
+        {let _=(session,agent,reason,id,after);anyhow::bail!("restart-linked halts are unavailable on this platform");}
+        #[cfg(unix)]
+        {
+            use anyhow::Context as _;
+            let local=self.data_dir().context("no restart data home")?.join(".local");
+            let record=crate::restart::record::Record::open(&local,id)?;
+            let request=record.request()?;
+            let to=std::iter::once(&request.requested_by).chain(request.also_wake.iter())
+                .find(|to|to.session==session && to.slug==agent).context("this participant is not a recipient of the restart")?;
+            let mut receipt=crate::restart::wake::LockedDebt::get(&record,to).await?;
+            anyhow::ensure!(crate::restart::status::outcome(&record.milestones()?).is_none(),"restart already finished; read restart_status");
+            let wake=after.map(|d|(chrono::Utc::now()+chrono::Duration::from_std(d).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
+            let prior=if after.is_none(){self.pending_halt_prompt(session,agent).await}else{None};
+            self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
+                receipt.debt.associated_halt=Some(stamp.to_owned());receipt.save()
+            }))).await?;
+            if let Some(at)=wake { self.arm_temporary_halt(session.into(),agent.into(),at); }
+            Ok(prior)
+        }
     }
 
     /// Called by the MCP `tools/call` handler for `mark_awaiting_user` and

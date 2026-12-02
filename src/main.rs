@@ -151,6 +151,12 @@ struct StartupState {
 /// fatal error anywhere on the way up comes back as one `Err` that `main`
 /// can report (see [`report_startup_fatal`]); `startup` receives the logs
 /// dir and the log guard as soon as each exists.
+async fn finish_gui_shutdown(native:&Arc<bot_hq::native::handle::Handle<bot_hq::native::area::Native>>) {
+    bot_hq::agents::spawn::reap_all_children();
+    bot_hq::tauri_cmd::native::see_out_on_signal(native,bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
+    std::process::exit(0);
+}
+
 fn run_gui(startup: &mut StartupState) -> Result<()> {
     #[cfg(unix)]
     let startup_admission = bot_hq::restart::admission::enter_gui()?;
@@ -386,10 +392,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             }
         }
         tracing::warn!("shutdown signal received; reaping children");
-        bot_hq::agents::spawn::reap_all_children();
-        // This is a task of the runtime: the area's end is awaited here, never blocked on.
-        bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
-        std::process::exit(0);
+        finish_gui_shutdown(&native_for_signal).await;
     });
 
     // Windows twin: ctrl_c ≈ SIGINT, ctrl_close ≈ SIGHUP (console window
@@ -414,10 +417,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             }
         }
         tracing::warn!("shutdown signal received; reaping children");
-        bot_hq::agents::spawn::reap_all_children();
-        // This is a task of the runtime: the area's end is awaited here, never blocked on.
-        bot_hq::tauri_cmd::native::see_out_on_signal(&native_for_signal, bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
-        std::process::exit(0);
+        finish_gui_shutdown(&native_for_signal).await;
     });
 
     // Export TypeScript bindings for the frontend at startup. Writes
@@ -826,6 +826,14 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     tracing::warn!(?e, "emit native:changed failed");
                 }
             });
+            #[cfg(unix)]
+            {
+                let native_for_restart = Arc::clone(&native_for_setup);
+                core_for_setup.bridge.start_restart_worker(&rt_for_setup, move || {
+                    let native = Arc::clone(&native_for_restart);
+                    async move { finish_gui_shutdown(&native).await }
+                })?;
+            }
             tracing::info!("Tauri setup complete; webview launching");
             Ok(())
         })

@@ -83,17 +83,14 @@ impl OwnedChild {
     /// identify our group while we check the workers the command left in it.
     async fn await_build_leader(&mut self) -> io::Result<()> {
         loop {
-            // SAFETY: initialized output storage; WNOWAIT leaves reaping to this owner.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
+            let (rc, signal) = {
+                // The OS buffer stays inside this synchronous read.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) };
+                (rc, info.si_signo)
             };
-            if rc == 0 && info.si_signo == libc::SIGCHLD {
+            if rc == 0 && signal == libc::SIGCHLD {
                 return Ok(());
             }
             if rc < 0 {

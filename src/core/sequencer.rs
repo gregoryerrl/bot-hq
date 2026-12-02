@@ -1009,6 +1009,8 @@ pub enum SequencerCommand {
     /// Ordered behind the connector's ordinary completions through its pump.
     RuntimeIdle { participant_id: i64, report: crate::agents::turn_status::RuntimeIdle },
     CheckStalled { slug: String, epoch: u64 },
+    #[cfg(unix)]
+    RestartWake { participant_id:i64, notice:i64, halt:Option<(String,String)> },
     RestartDrain(tokio::sync::oneshot::Sender<bool>),
     RestartOpen,
     /// Host lifecycle shutdown, acknowledged after the ring stops dealing.
@@ -2341,6 +2343,37 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             done.store(true, std::sync::atomic::Ordering::Release);
             continue;
         }
+        #[cfg(unix)]
+        if let SequencerCommand::RestartWake {participant_id,notice,halt} = cmd {
+            // The persistent receipt worker retries. Never enqueue multiple
+            // summons behind Pause, boot, an occupied turn or a different halt.
+            if state.paused || state.boot_hold || state.has_live_turn() || state.winding_down.is_some()
+                || state.boundary.is_some() || state.pause_releases_pending!=0 || work_held(&deps,&state)
+                || deps.activity.as_ref().is_some_and(|a|a.holds_wakes())
+                || deps.bridge.as_ref().is_some_and(|b|b.restart_barrier.deals_parked()) {continue;}
+            state.reseed_gates_if_needed(&deps).await;
+            if !state.open_gates.is_empty() || !matches!(deps.storage.pending_gate_ids(&deps.session_id).await,Ok(gates) if gates.is_empty())
+                || !matches!(deps.storage.participant_by_id(participant_id).await,Ok(Some(p)) if p.enabled && p.session_id==deps.session_id.as_ref())
+                || crate::restart::wake::received(&deps.storage,participant_id,notice).await.unwrap_or(true) {continue;}
+            match deps.storage.session_halt_owner(&deps.session_id).await {
+                Ok(Some((Some(current),by))) if halt.as_ref()==Some(&(current.clone(),by.clone())) => {
+                    if !deps.storage.clear_session_halt_if_owned(&deps.session_id,&current,&by).await.unwrap_or(false) {continue;}
+                    if !matches!(deps.storage.session_halt(&deps.session_id).await,Ok(None)) {continue;}
+                    state.halted_pending_user=false;
+                    if let Some(bridge)=&deps.bridge {
+                        bridge.notify_halts_cleared(deps.session_id.to_string());
+                        bridge.clear_session_awaiting(&deps.session_id).await;
+                    }
+                }
+                Ok(None) if !state.halted_pending_user=>(),
+                _=>continue,
+            }
+            if !state.summons.queue.iter().any(|s|s.participant_id==participant_id) {
+                state.summons.queue.push_back(QueuedSummon{participant_id,incarnation:None});
+            }
+            advance_turn(&deps,&mut rx,&mut state,false,false).await;
+            continue;
+        }
         if let SequencerCommand::RestartDrain(ack) = cmd {
             let busy=state.holder.is_some() || state.winding_down.is_some() || state.boundary.is_some() ||
                 state.boot_hold || state.restart_pending.is_some() || !state.deferred.is_empty();
@@ -2406,6 +2439,8 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         match cmd {
             SequencerCommand::StageDeliveryFinished(_) | SequencerCommand::SessionEnded(_) => unreachable!("handled before holds"),
             SequencerCommand::RestartDrain(_) => unreachable!("handled before holds"),
+            #[cfg(unix)]
+            SequencerCommand::RestartWake {..} => unreachable!("handled before holds"),
             SequencerCommand::RestartOpen => {
                 if let Some((user, reset)) = state.restart_pending.take() {
                     advance_turn(&deps, &mut rx, &mut state, user, reset).await;

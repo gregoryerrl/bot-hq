@@ -160,6 +160,10 @@ pub fn installed_apps(repo: &Path) -> Result<Vec<Process>> {
         let path = root.join("target").join(profile).join("bot-hq");
         path.canonicalize().unwrap_or(path)
     });
+    running_images(&targets)
+}
+
+pub(super) fn running_images(targets: &[PathBuf]) -> Result<Vec<Process>> {
     let out = crate::process::command("/bin/ps")
         .args(["-axww", "-o", "pid=,comm="])
         .env("LC_ALL", "C")

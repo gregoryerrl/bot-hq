@@ -1,0 +1,148 @@
+//! One durable wake obligation per named recipient. It survives a crash
+//! between posting the notice, summoning the participant, and seeing delivery.
+use super::record::{exclusive, private_file, read_json, write_json, Recipient, Record};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs::{DirBuilder, File};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Debt {
+    #[serde(default)]
+    pub paused_after: Option<i64>,
+    pub session: String,
+    pub participant: i64,
+    pub slug: String,
+    pub effective_participant: i64,
+    pub state: String,
+    pub notice_message_id: Option<i64>,
+    pub delivered_at: Option<String>,
+    pub associated_halt: Option<String>,
+}
+
+pub(crate) struct LockedDebt {
+    _lock: File,
+    path: PathBuf,
+    pub debt: Debt,
+}
+
+impl LockedDebt {
+    pub(crate) async fn get(record: &Record, to: &Recipient) -> Result<Self> {
+        let dir = record.dir.join("wake");
+        let participant = to.participant;
+        let (path, lock) = tokio::task::spawn_blocking(move || -> Result<_> {
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => File::open(dir.parent().context("wake has no record")?)?.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ensure!(
+                    dir.symlink_metadata()?.is_dir(),
+                    "invalid restart wake directory"
+                ),
+                Err(e) => return Err(e.into()),
+            }
+            let lock = private_file(&dir.join(format!("{participant}.lock")), true)?;
+            Ok((dir.join(format!("{participant}.json")), lock))
+        })
+        .await??;
+        // This wait can be cancelled by the handover deadline. No detached
+        // worker stays behind to acquire the lock or write a later receipt.
+        while !exclusive(&lock, false)? {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let debt: Debt = if path.try_exists()? {
+            read_json(&path)?
+        } else {
+            let debt = Debt {
+                paused_after: None,
+                session: to.session.clone(),
+                participant: to.participant,
+                slug: to.slug.clone(),
+                effective_participant: to.participant,
+                state: "owed".into(),
+                notice_message_id: None,
+                delivered_at: None,
+                associated_halt: None,
+            };
+            write_json(&path, &debt, true)?;
+            debt
+        };
+        ensure!(
+            debt.session == to.session
+                && debt.participant == to.participant
+                && debt.slug == to.slug,
+            "restart wake names a different recipient"
+        );
+        Ok(Self {
+            _lock: lock,
+            path,
+            debt,
+        })
+    }
+
+    pub(crate) fn save(&self) -> Result<()> {
+        write_json(&self.path, &self.debt, false)
+    }
+}
+
+/// A replacement participant gets its own notice even if its starting
+/// cursor was seeded past an earlier participant's pending notice.
+pub(crate) async fn post_once(
+    storage: &crate::storage::Storage,
+    record: &Record,
+    to: &Recipient,
+    effective: i64,
+    outcome: &str,
+) -> Result<i64> {
+    let key = format!(
+        "[System: restart {} wake {}/{}] ",
+        record.id, to.participant, effective
+    );
+    let request = record.request()?;
+    let steps = record.milestones()?;
+    let main = steps
+        .iter()
+        .rev()
+        .find(|s| s.step == "main-moved")
+        .map(|s| s.detail.as_str())
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let source = if let Some(head) = main {
+        format!("Main was observed at {head}.")
+    } else if steps.iter().any(|s| s.step == "main-moving") {
+        "The fast-forward was claimed. Its result is unconfirmed. Check main_now in restart_status."
+            .into()
+    } else {
+        "Use restart_status for the current main head.".into()
+    };
+    let body = format!(
+        "{key}Restart outcome {outcome} for commit {}. {source}",
+        request.revision.commit
+    );
+    let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let existing="SELECT id FROM messages WHERE session_id=? AND participant_id IS NULL AND origin='system' AND kind='system_notice' AND substr(content,1,length(?))=? ORDER BY id LIMIT 1";
+    let found: Option<i64> = sqlx::query_scalar(existing)
+        .bind(&to.session)
+        .bind(&key)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let id=match found {
+        Some(id)=>id,
+        None=>sqlx::query("INSERT INTO messages(session_id,participant_id,origin,kind,content,envelope,author,created_at)
+            SELECT ?,NULL,'system','system_notice',?,NULL,'user',? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND closed_at IS NULL AND archived=0)
+            RETURNING id").bind(&to.session).bind(body).bind(crate::storage::now_utc()).bind(&to.session)
+            .fetch_one(&mut *tx).await?.try_get("id")?,
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+use sqlx::Row as _;
+
+pub(crate) async fn received(
+    storage: &crate::storage::Storage,
+    participant: i64,
+    message: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM participant_deliveries WHERE participant_id=? AND message_id=? AND delivered_at IS NOT NULL AND withheld_reason IS NULL)")
+        .bind(participant).bind(message).fetch_one(storage.pool()).await?)
+}

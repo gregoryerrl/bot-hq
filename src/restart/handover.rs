@@ -11,6 +11,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Child;
+use std::time::Duration;
+use tokio::time::{sleep, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +43,49 @@ pub enum Verdict {
 pub enum Worker {
     Supervisor,
     Watch,
+}
+
+pub(crate) struct Helpers {
+    pub(crate) supervisor: Child,
+    pub(crate) watch: Option<Child>,
+}
+
+impl Helpers {
+    pub(crate) fn ready(&mut self, attempt: &Attempt) -> Result<bool> {
+        let watch = self
+            .watch
+            .as_mut()
+            .context("restart watch was not started")?;
+        ensure!(
+            self.supervisor.try_wait()?.is_none() && watch.try_wait()?.is_none(),
+            "a handover helper ended before readiness"
+        );
+        Ok(attempt.ready(Worker::Supervisor, &self.supervisor)?
+            && attempt.ready(Worker::Watch, watch)?)
+    }
+    pub(crate) async fn reap(&mut self) -> Result<()> {
+        // Children are owned and unreaped until try_wait returns a status.
+        for child in std::iter::once(&mut self.supervisor).chain(self.watch.iter_mut()) {
+            let began = Instant::now();
+            let mut signalled = false;
+            while child.try_wait()?.is_none() {
+                if !signalled && began.elapsed() >= Duration::from_secs(5) {
+                    if let Err(error) = child.kill() {
+                        if child.try_wait()?.is_none() {
+                            return Err(error.into());
+                        }
+                    }
+                    signalled = true;
+                }
+                ensure!(
+                    began.elapsed() < Duration::from_secs(8),
+                    "restart helper cleanup unconfirmed"
+                );
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Worker {
@@ -82,7 +127,26 @@ fn digest(value: &str) -> bool {
 }
 
 impl Attempt {
-    pub(super) fn seal(
+    pub(crate) async fn confirm_serving_incumbent(
+        &self,
+        owner: &Owner,
+        record: &Record,
+    ) -> Result<()> {
+        owner.verify_record(record)?;
+        ensure!(
+            Process::current()? == self.handover.old_app,
+            "this process is not the handover incumbent"
+        );
+        let target = record.request()?.main_repo.join("target/release/bot-hq");
+        let sha = tokio::task::spawn_blocking(move || file_hash(&target)).await??;
+        ensure!(
+            sha == self.handover.kept_sha256,
+            "the installed executable differs from the incumbent"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn seal(
         owner: &Owner,
         record: &Record,
         old_app: Process,
@@ -199,6 +263,33 @@ impl Attempt {
         );
         Ok(true)
     }
+}
+
+/// A ready worker's birth identity also covers a renamed image. The path
+/// census includes a worker that has started but has yet to acknowledge.
+pub(crate) fn helpers_running(record: &Record) -> Result<bool> {
+    for entry in fs::read_dir(&record.dir)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"attempt-")
+        {
+            continue;
+        }
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "invalid restart attempt directory"
+        );
+        for worker in [Worker::Supervisor, Worker::Watch] {
+            let path = entry.path().join(worker.ready());
+            if path.try_exists()? && !read_json::<Process>(&path)?.has_exited()? {
+                return Ok(true);
+            }
+        }
+    }
+    let image = record.dir.canonicalize()?.join("bot-hq");
+    Ok(!super::procs::running_images(&[image])?.is_empty())
 }
 
 /// Keep the executable that is actually serving. A rebuild at the same

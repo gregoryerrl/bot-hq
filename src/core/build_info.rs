@@ -110,7 +110,7 @@ pub fn build_commit() -> Option<String> {
 
 /// Values compiled into this executable. Reading them must never open the
 /// user's databases: it happens while the incumbent app still owns them.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildManifest {
     pub commit: Option<String>,
     pub profile: String,

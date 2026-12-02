@@ -191,6 +191,78 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn an_unqualified_candidate_cannot_disarm_the_watch_after_supervisor_loss() {
+        use crate::restart::{
+            record::{tests::request, Owner},
+            status,
+        };
+        use std::process::{Command, Stdio};
+
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        let attempt = Attempt::seal(
+            &owner,
+            &record,
+            Process::current().unwrap(),
+            vec![],
+            "b".repeat(64),
+            "a".repeat(64),
+        )
+        .unwrap();
+        attempt.decide(&owner, &record, Verdict::Go).unwrap();
+        let stand_in = || {
+            Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut watch = stand_in();
+        let mut candidate = stand_in();
+        let process = |id| crate::restart::procs::observe(id).unwrap().unwrap().0;
+        write_json(&attempt.dir.join("watch.ready"), &process(watch.id()), true).unwrap();
+        record.mark("swapped", "").unwrap();
+        record
+            .mark("candidate-launched", &candidate.id().to_string())
+            .unwrap();
+        owner.release().unwrap(); // the supervisor died during the window
+
+        status::settle_orphan(local.path(), &record).unwrap();
+        assert!(status::outcome(&record.milestones().unwrap()).is_none());
+        assert!(!disarmed(&record, &attempt).unwrap());
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        assert_eq!(
+            monitor.observe(
+                now,
+                Some(&[process(candidate.id())]),
+                Some(true),
+                false,
+                false,
+                false
+            ),
+            Action::Wait
+        );
+        drop(candidate.stdin.take());
+        candidate.wait().unwrap();
+        for action in [Action::Wait, Action::Wait, Action::Alarm] {
+            assert_eq!(
+                monitor.observe(now, Some(&[]), Some(true), false, false, false),
+                action
+            );
+        }
+        drop(watch.stdin.take());
+        watch.wait().unwrap();
+        status::settle_orphan(local.path(), &record).unwrap();
+        assert_eq!(
+            status::outcome(&record.milestones().unwrap()).unwrap().step,
+            "ended-unfinished"
+        );
+        assert!(!disarmed(&record, &attempt).unwrap());
+    }
+
+    #[test]
     fn three_confirmed_absences_or_continuous_downtime_are_required() {
         let start = Instant::now();
         let mut m = Monitor::default();
