@@ -251,6 +251,15 @@ pub struct RunView {
     pub model_asked: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_asked: Option<String>,
+    // What the session's own record says it runs on: the model and the
+    // effort of its newest reply that the API answered, and that reply's
+    // time. Written by the watcher; absent until the record showed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_seen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_seen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_seen_at: Option<String>,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -408,7 +417,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
    FROM tasks t";
 
-const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
+const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.model_seen, r.effort_seen, r.model_seen_at, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
@@ -504,6 +513,9 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         model_label: row.try_get("model_label")?,
         model_asked: row.try_get("model_asked")?,
         effort_asked: row.try_get("effort_asked")?,
+        model_seen: row.try_get("model_seen")?,
+        effort_seen: row.try_get("effort_seen")?,
+        model_seen_at: row.try_get("model_seen_at")?,
         id: row.try_get("id")?,
         name: row.try_get("name_tag")?,
         session: row.try_get("claude_session_id")?,
@@ -805,6 +817,9 @@ mod tests {
                 model_label: None,
                 model_asked: None,
                 effort_asked: None,
+                model_seen: None,
+                effort_seen: None,
+                model_seen_at: None,
                 id: 2,
                 name: "bhq-pilot-t1-r2-bbbb".into(),
                 session: Some("session-2".into()),

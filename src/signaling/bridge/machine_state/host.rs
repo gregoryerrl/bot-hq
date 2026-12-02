@@ -176,6 +176,30 @@ async fn planner(bridge: &SignalingBridge) -> (Sample, Sample) {
     (schema, Sample::at("native.projects", at, json!(page)))
 }
 
+/// What a run's start asked for, and what its session's own record says it
+/// runs on (`runs_on`: the model and effort of its newest reply that the API
+/// answered, and that reply's time), with what is not known left out; `None`
+/// when there is neither.
+fn run_model(run: &crate::native::board::RunView) -> Option<Value> {
+    let mut model = serde_json::Map::new();
+    for (key, value, most) in [("label", &run.model_label, 128), ("asked", &run.model_asked, 128), ("effort_asked", &run.effort_asked, 32)] {
+        if let Some(value) = value {
+            model.insert(key.into(), json!(safe(value, most)));
+        }
+    }
+    if let Some(seen) = &run.model_seen {
+        let mut runs_on = serde_json::Map::new();
+        runs_on.insert("model".into(), json!(safe(seen, 128)));
+        for (key, value, most) in [("effort", &run.effort_seen, 32), ("seen_at", &run.model_seen_at, 40)] {
+            if let Some(value) = value {
+                runs_on.insert(key.into(), json!(safe(value, most)));
+            }
+        }
+        model.insert("runs_on".into(), Value::Object(runs_on));
+    }
+    (!model.is_empty()).then_some(Value::Object(model))
+}
+
 fn project_tasks(board: Board, at: Time, readable: Option<bool>) -> Sample {
     let mut page = Page::new(0);
     for task in board.tasks {
@@ -184,8 +208,12 @@ fn project_tasks(board: Board, at: Time, readable: Option<bool>) -> Sample {
                 "working" | "waiting" | "idle" | "gone" => r.sight.as_str(),
                 _ => "unknown",
             };
-            json!({"id":r.id, "sight":sight,
-                "seen_at":r.last_seen_at.filter(|_|sight!="unknown")})
+            let mut shown = json!({"id":r.id, "sight":sight,
+                "seen_at":r.last_seen_at.clone().filter(|_|sight!="unknown")});
+            if let Some(model) = run_model(&r) {
+                shown["model"] = model;
+            }
+            shown
         });
         let start = task.start_request.map(|r| {
             json!({

@@ -326,11 +326,21 @@ async fn saved_model_start_is_shown_in_both_task_reads() {
     let started = did(&w.tools, "task_start", json!({"task": task, "model_id": "builder", "effort": "low"})).await;
     assert_eq!(started["requested_settings"]["model_id"], "builder");
     assert!(started.to_string().contains("Builder"));
+    assert!(started["settings_evidence"].as_str().unwrap().contains("run.model.runs_on"), "{}", started["settings_evidence"]);
     let read = did(&w.tools, "task_read", json!({"task": task})).await;
     let list = did(&w.tools, "tasks_list", json!({})).await;
     for run in [&read["run"], &list["tasks"][0]["run"]] {
         assert_eq!(run["account_folder"], json!(folder.to_str()));
         assert_eq!(run["model"], json!({"row":"builder", "label":"Builder", "asked":"opus", "effort_asked":"low"}));
+    }
+    // Its session's record says it runs on another model and effort, as the watcher writes it down:
+    // both reads show that beside what was asked, with the time of the reply that said so.
+    sqlx::query("UPDATE runs SET model_seen = 'claude-haiku-5-5', effort_seen = 'max', model_seen_at = '2026-12-02T10:01:00.000Z'").execute(&w.db().await).await.unwrap();
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    let list = did(&w.tools, "tasks_list", json!({})).await;
+    for run in [&read["run"], &list["tasks"][0]["run"]] {
+        assert_eq!(run["model"], json!({"row":"builder", "label":"Builder", "asked":"opus", "effort_asked":"low",
+                                        "runs_on": {"model": "claude-haiku-5-5", "effort": "max", "seen_at": "2026-12-02T10:01:00.000Z"}}));
     }
     let second = a_task(&w, "Second task", "Read the tests.").await;
     did(&w.tools, "task_mark", json!({"task": second, "status": "agreed"})).await;
@@ -624,6 +634,9 @@ async fn a_tasks_read_keeps_the_files_room_in_the_worst_case_with_a_capped_archi
                     one.model_label = Some(wide_500.clone());
                     one.model_asked = Some("m".repeat(128));
                     one.effort_asked = Some("medium".into());
+                    one.model_seen = Some("s".repeat(128));
+                    one.effort_seen = Some("e".repeat(32));
+                    one.model_seen_at = Some("2026-12-02T10:01:00.000Z".into());
                     one.last_line = Some(wide_2000.clone());
                     one.asking = Some(asks.clone());
                     one.waiting_for = Some(wide_500.clone());

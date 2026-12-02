@@ -981,7 +981,9 @@ Each observation carries `source`, `checked_at`, `observed_at`, `status`,
 Lists carry exact omission counts. The result fits the existing 48,000-byte
 read budget and the complete reply fits 48 KiB. The read projects metadata
 only. Native observations go through the admitted planner's public board.
-A run's sight and observation time describe the planner's last look.
+A run's sight and observation time describe the planner's last look. Its
+`model` holds what its start asked for and, once its session has answered,
+what the session's own record says it runs on (`runs_on`), nulls left out.
 
 The sign-in cache uses the launcher's exact account selection. The implicit
 Claude slot leaves `CLAUDE_CONFIG_DIR` unset. An explicit selection of the
@@ -3867,6 +3869,12 @@ project, …}`; an operation that is not in that file's table is refused.
   a prompt can hide what is typed at it.
   `tasks_list` and `task_read` show each run's account folder and requested
   model and effort. A saved row carries its id and label at launch.
+  Once the run's session has answered, both also show
+  `run.model.runs_on` (`model`, `effort`, `seen_at`): what the session's
+  own record says its newest reply ran on, and that reply's time, beside
+  what was asked (`asked` and `effort_asked` are null for a start that
+  named none). An alias asked, such as `opus`, is not the API's id, so
+  nothing compares the two for the reader: both are shown.
   Trust belongs to the checkout under one account. For project setup,
   `setup_open {project, model_id?}` uses the chosen row. For a refused
   start, `setup_open {project, task, failure}` and the window use that

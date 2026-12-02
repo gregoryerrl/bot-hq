@@ -369,7 +369,11 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   reading rides the record's ordinary reading, and a run's reading only ever
   moves to a newer reply. Nothing of the conversation is kept: a model id and
   an effort word in their plain shapes, never one the credential redactor
-  would change.
+  would change. `task_read` and `tasks_list` show it as `run.model.runs_on`
+  (`model`, `effort`, `seen_at`) beside what the start asked for, and
+  `machine_state` shows the same `model` on each run it lists. Nothing
+  compares the two for you: an alias asked, such as `opus`, is not the
+  API's id.
 
 - Session Settings can change an agent's effort after its current turn while
   keeping the conversation. The Driver has the same control. Changes remain

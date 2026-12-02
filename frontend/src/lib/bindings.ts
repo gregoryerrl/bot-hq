@@ -3745,7 +3745,7 @@ told_unsure: number | null;
  * user's Deliver now. `null`: its record does not end so, as far as
  * that look read.
  */
-failed_turn: FailedTurnView | null; account_dir?: string | null; model_row?: string | null; model_label?: string | null; model_asked?: string | null; effort_asked?: string | null }
+failed_turn: FailedTurnView | null; account_dir?: string | null; model_row?: string | null; model_label?: string | null; model_asked?: string | null; effort_asked?: string | null; model_seen?: string | null; effort_seen?: string | null; model_seen_at?: string | null }
 /**
  * What a Save did.
  */

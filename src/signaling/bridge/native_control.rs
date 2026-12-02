@@ -950,6 +950,10 @@ mod chain {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
             })
         }
+        /// A start that names a model or an effort launches as any start does here.
+        fn launch_selected<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str, _: &'a crate::native::claude_cli::TaskSelection, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            self.launch(cwd, name, settings, prompt, account)
+        }
         fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
@@ -1149,9 +1153,12 @@ mod chain {
         let task=made["answer"]["task"].as_i64().unwrap();
         w.ask(json!({"operation":"project_set_limit","project":"pilot","most":1})).await.unwrap();
         w.ask(json!({"operation":"task_mark","project":"pilot","task":task,"status":"agreed"})).await.unwrap();
-        let started=w.ask(json!({"operation":"task_start","project":"pilot","task":task})).await.unwrap();
+        let started=w.ask(json!({"operation":"task_start","project":"pilot","task":task,"model":"opus","effort":"low"})).await.unwrap();
         assert_eq!(started["answer"]["code"],"started");
         assert_eq!(w.ask(json!({"operation":"task_hold","project":"pilot","task":task,"on":true})).await.unwrap()["hold"],true);
+        // What its session's record says it runs on, as the watcher writes it down: not what was asked.
+        sqlx::query("UPDATE runs SET model_seen='claude-haiku-5-5', effort_seen='max', model_seen_at='2026-12-02T10:01:00.000Z' WHERE task_id=?")
+            .bind(task).execute(&w.planner().await).await.unwrap();
         let another=w.ask(json!({"operation":"task_write","project":"pilot","title":"second","brief":"fixture"})).await.unwrap();
         let waiting=another["answer"]["task"].as_i64().unwrap();
         w.ask(json!({"operation":"task_mark","project":"pilot","task":waiting,"status":"agreed"})).await.unwrap();
@@ -1163,6 +1170,7 @@ mod chain {
         let held=tasks.iter().find(|r|r["task"]==task).unwrap();
         assert_eq!(held["held"],true);
         assert!(held["run"]["id"].as_i64().is_some());
+        assert_eq!(held["run"]["model"],json!({"asked":"opus","effort_asked":"low","runs_on":{"model":"claude-haiku-5-5","effort":"max","seen_at":"2026-12-02T10:01:00.000Z"}}));
         assert_eq!(tasks.iter().find(|r|r["task"]==waiting).unwrap()["start"]["state"],"pending");
         assert!(!reply.to_string().contains("private native"));
     }

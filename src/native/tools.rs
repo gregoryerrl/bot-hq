@@ -582,13 +582,26 @@ fn remedy_words(remedy: &str) -> &str {
 /// file is hidden.
 fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
     shown.insert("account_folder".into(), json!(short(run.account_dir.as_deref().unwrap_or("default"), PATH_BYTES)));
-    if run.model_row.is_some() || run.model_asked.is_some() || run.effort_asked.is_some() {
-        shown.insert("model".into(), json!({
+    // What the session's own record says it runs on, beside what its start asked for: also of a start
+    // that named nothing, whose asked fields are then null (the user's own Claude Code settings decided).
+    let runs_on = run.model_seen.as_deref().map(|model| {
+        json!({
+            "model": short(model, 128),
+            "effort": run.effort_seen.as_deref().map(|effort| short(effort, WORD_BYTES)),
+            "seen_at": run.model_seen_at.as_deref().map(|at| short(at, WORD_BYTES)),
+        })
+    });
+    if run.model_row.is_some() || run.model_asked.is_some() || run.effort_asked.is_some() || runs_on.is_some() {
+        let mut model = json!({
             "row": run.model_row.as_deref().map(|id| short(id, 128)),
             "label": run.model_label.as_deref().map(|label| short(label, TITLE_BYTES)),
             "asked": run.model_asked.as_deref().map(|model| short(model, 128)),
             "effort_asked": run.effort_asked.as_deref().map(|effort| short(effort, WORD_BYTES)),
-        }));
+        });
+        if let Some(runs_on) = runs_on {
+            model["runs_on"] = runs_on;
+        }
+        shown.insert("model".into(), model);
     }
     shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
     put(shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
@@ -1473,7 +1486,7 @@ impl TaskTools {
         if selection != Default::default() {
             answer.insert("requested_settings".into(),json!(selection));
         }
-        answer.insert("settings_evidence".into(),json!("Launch arguments describe the request. A successful session start does not itself verify effective settings."));
+        answer.insert("settings_evidence".into(),json!("Launch arguments describe the request. What the session runs on is read from its own record once it has answered: task_read shows it as run.model.runs_on."));
         put(&mut answer, "log_line", Some(logged(&started.logged)));
         put(&mut answer, "left_over", started.left_over.as_deref().map(|left| json!(short(left, ACCOUNT_BYTES))));
         Ok((started.report.state == State::Succeeded, Value::Object(answer)))
@@ -1585,6 +1598,9 @@ mod tests {
             model_label: None,
             model_asked: None,
             effort_asked: None,
+            model_seen: None,
+            effort_seen: None,
+            model_seen_at: None,
             id: 7,
             name: "bhq-pilot-t1-r1-a1b2".into(),
             session: Some("2db186c2-7d3d-43d9-9ecd-d75125f27323".into()),
@@ -1710,6 +1726,28 @@ mod tests {
             assert!(!session.to_string().contains("notes-on"), "{session}");
             assert_eq!(session["refused_now"], json!(["opening its terminal"]), "{session}");
         }
+    }
+
+    /// What a run's session runs on, as its own record says, stands beside
+    /// what its start asked for (`model.runs_on`), in both reads and also of
+    /// a task whose file is hidden: bot-hq's own record. A start that named
+    /// nothing shows it with the asked fields null. Before the record showed
+    /// a reply, nothing is said of it.
+    #[test]
+    fn what_a_session_runs_on_stands_beside_what_was_asked() {
+        let asked = RunView { model_row: Some("builder".into()), model_label: Some("Builder".into()), model_asked: Some("opus".into()), effort_asked: Some("low".into()), ..not_known_run() };
+        let seen = RunView { model_seen: Some("claude-haiku-5-5".into()), effort_seen: Some("max".into()), model_seen_at: Some("2026-12-02T10:01:00.000Z".into()), ..asked.clone() };
+        let both = json!({"row": "builder", "label": "Builder", "asked": "opus", "effort_asked": "low", "runs_on": {"model": "claude-haiku-5-5", "effort": "max", "seen_at": "2026-12-02T10:01:00.000Z"}});
+        for shown in [run_shown(&seen, false, PREVIEWS[0]), run_shown(&seen, true, PREVIEWS[0]), row_shown(&task_with(seen.clone()), false)["run"].clone(), row_shown(&task_with(seen.clone()), true)["run"].clone()] {
+            assert_eq!(shown["model"], both, "{shown}");
+        }
+        assert_eq!(run_shown(&asked, false, PREVIEWS[0])["model"], json!({"row": "builder", "label": "Builder", "asked": "opus", "effort_asked": "low"}));
+        let default = RunView { model_seen: Some("claude-opus-5-5".into()), model_seen_at: Some("2026-12-02T10:05:00.000Z".into()), ..not_known_run() };
+        assert_eq!(
+            run_shown(&default, false, PREVIEWS[0])["model"],
+            json!({"row": null, "label": null, "asked": null, "effort_asked": null, "runs_on": {"model": "claude-opus-5-5", "effort": null, "seen_at": "2026-12-02T10:05:00.000Z"}})
+        );
+        assert!(run_shown(&not_known_run(), false, PREVIEWS[0]).get("model").is_none());
     }
 
     /// What a read shows of a start request with the stops bot-hq made to
