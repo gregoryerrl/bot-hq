@@ -27,8 +27,12 @@ pub struct ExeStamp {
 impl ExeStamp {
     /// `None` when the file cannot be read (gone, or unreadable).
     pub fn read(path: &Path) -> Option<ExeStamp> {
-        let md = std::fs::metadata(path).ok()?;
-        Some(ExeStamp {
+        Self::try_read(path).ok()
+    }
+
+    pub(crate) fn try_read(path: &Path) -> std::io::Result<ExeStamp> {
+        let md = std::fs::metadata(path)?;
+        Ok(ExeStamp {
             path: path.to_path_buf(),
             modified: md.modified().ok(),
             len: md.len(),
@@ -49,11 +53,17 @@ fn ino_of(_: &std::fs::Metadata) -> Option<u64> {
 }
 
 static LAUNCH: OnceLock<Option<ExeStamp>> = OnceLock::new();
+static STARTED: OnceLock<SystemTime> = OnceLock::new();
 
 /// Record the program file as it stands now. Called once, at the start of
 /// the GUI launch; later calls change nothing.
 pub fn record_launch_stamp() {
+    STARTED.get_or_init(SystemTime::now);
     LAUNCH.get_or_init(|| std::env::current_exe().ok().and_then(|p| ExeStamp::read(&p)));
+}
+
+pub fn started_at() -> Option<SystemTime> {
+    STARTED.get().copied()
 }
 
 /// The program file as it was at launch; `None` if it could not be read then.

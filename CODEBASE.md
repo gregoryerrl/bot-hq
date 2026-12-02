@@ -335,6 +335,16 @@ bridge method, outcome → status).
 
 ## C2. Signaling bridge — `src/signaling/bridge/`
 
+The delegated `machine_state` read is assembled in
+`src/signaling/bridge/machine_state/mod.rs` (observation contract, reply
+budget and source integration). `src/signaling/bridge/machine_state/host.rs`
+reads app, volume and OS state and projects the admitted planner's boards.
+`src/signaling/bridge/machine_state/classic.rs` reads session metadata,
+activity, card kinds and the human ledger.
+`src/signaling/bridge/machine_state/accounts.rs` groups account folders and
+joins records and marks. `src/signaling/bridge/machine_state/auth.rs` shares
+bounded sign-in probes and retains their observation times.
+
 **What it does.** `SignalingBridge` is the process-wide, session-agnostic hub the
 tool handlers call into: parks tray items (question / approval gate) with an
 in-memory oneshot + a durable `session_tray` row; flips the awaiting flag /

@@ -2519,6 +2519,7 @@ mod tests {
         }
 
         let samples = [
+            json!({"action":"machine_state"}),
             json!({"action":"admin","request":{"operation":"models"}}),
             json!({"action":"change_participant","session_id":"target","request_id":"change","revision":1,"request":{"kind":"add","role_id":1,"model_id":"model","label":"bench"}}),
             json!({"action":"cancel_participant_change","session_id":"target","request_id":"change"}),
@@ -2586,6 +2587,45 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<AppControlRequest>(bad).is_err(), "keep backend types strict");
         }
+    }
+
+    #[tokio::test]
+    async fn machine_state_reads_metadata_only_through_the_controller_facade() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let (bridge, storage) = two_role_session().await;
+        let home = tempfile::tempdir().unwrap();
+        let absent = home.path().join("absent");
+        sqlx::query("UPDATE models SET claude_config_dir=?").bind(absent.to_str()).execute(storage.pool()).await.unwrap();
+        storage.create_session("newer", "private fixture title", None).await.unwrap();
+        storage.record_user_words("newer", 1, "private ledger text").await.unwrap();
+        storage.declare_session_halt("newer", "worker", "checkpoint\nprivate halt continuation").await.unwrap();
+        let args = json!({"action":"machine_state"});
+        assert!(tool(&bridge, caller(), "app_control", args.clone()).await.unwrap().contains("refused"));
+        let mut driver = caller();
+        driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
+        sqlx::query("UPDATE roles SET capabilities='[\"control_bot_hq\"]' WHERE slug='hands'").execute(storage.pool()).await.unwrap();
+        assert!(tool(&bridge, driver.clone(), "app_control", args.clone()).await.unwrap().contains("not granted"));
+        sqlx::query("UPDATE session_participants SET capabilities='[\"control_bot_hq\"]' WHERE session_id='s1' AND slug='hands'").execute(storage.pool()).await.unwrap();
+        let raw = tool(&bridge, driver.clone(), "app_control", args).await.unwrap();
+        for secret in ["private fixture title", "private ledger text", "private halt continuation"] {
+            assert!(!raw.contains(secret));
+        }
+        assert!(raw.len() <= 49152);
+        let reply = parsed(&raw);
+        let state = &reply["result"];
+        assert_eq!(reply["actor"]["session_id"], "s1");
+        assert_eq!(state["last_user"]["value"]["session_id"], "newer");
+        assert_eq!(state["sessions"]["value"]["items"][0]["id"], "s1");
+        assert_eq!(state["sessions"]["value"]["items"][1]["halt"]["first_line"], "checkpoint");
+        assert_eq!(state["app"]["process"]["value"]["pid"], std::process::id());
+        assert_eq!(state["native"]["status"], "unavailable");
+        assert_eq!(state["app"]["planner_schema"]["value"], Value::Null);
+        assert_eq!(state["accounts"]["value"]["items"][0]["login"]["status"], "unavailable");
+        assert!(!absent.exists(), "a read cannot initialize a missing account");
+        let audit = storage.control_audit_page(None, None).await.unwrap();
+        assert_eq!(audit[0].operation, "machine_state");
+        assert!(serde_json::from_value::<crate::signaling::bridge::application_control::AppControlRequest>(
+            json!({"action":"machine_state","session_id":"elsewhere"})).is_err());
     }
 
     #[tokio::test]

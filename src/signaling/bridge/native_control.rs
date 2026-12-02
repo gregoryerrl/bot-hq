@@ -355,7 +355,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::NativeTurnEnd { project: seen.project, task: seen.task, number: seen.number, run: seen.run, count: seen.count, failed: seen.failed });
     }
 
-    fn native_owner(&self) -> Result<Arc<NativeHandle>> {
+    pub(super) fn native_owner(&self) -> Result<Arc<NativeHandle>> {
         self.native.get().and_then(|(owner, _)| owner.upgrade()).context("the native planner is not part of this run of bot-hq")
     }
 
@@ -1130,6 +1130,33 @@ mod chain {
 
     fn refused(answer: Result<Value>) -> String {
         format!("{:#}", answer.expect_err("it was not refused"))
+    }
+
+    #[tokio::test]
+    async fn machine_state_reads_held_tasks_via_the_admitted_planner() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        sqlx::query("UPDATE models SET claude_config_dir=?").bind(w.dir.path().join("absent").to_str()).execute(w.storage.pool()).await.unwrap();
+        let made=w.ask(json!({"operation":"task_write","project":"pilot","title":"private native title","brief":"private native brief"})).await.unwrap();
+        let task=made["answer"]["task"].as_i64().unwrap();
+        w.ask(json!({"operation":"project_set_limit","project":"pilot","most":1})).await.unwrap();
+        w.ask(json!({"operation":"task_mark","project":"pilot","task":task,"status":"agreed"})).await.unwrap();
+        let started=w.ask(json!({"operation":"task_start","project":"pilot","task":task})).await.unwrap();
+        assert_eq!(started["answer"]["code"],"started");
+        assert_eq!(w.ask(json!({"operation":"task_hold","project":"pilot","task":task,"on":true})).await.unwrap()["hold"],true);
+        let another=w.ask(json!({"operation":"task_write","project":"pilot","title":"second","brief":"fixture"})).await.unwrap();
+        let waiting=another["answer"]["task"].as_i64().unwrap();
+        w.ask(json!({"operation":"task_mark","project":"pilot","task":waiting,"status":"agreed"})).await.unwrap();
+        w.ask(json!({"operation":"task_start","project":"pilot","task":waiting})).await.unwrap();
+        let reply=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{},w.proof.as_ref()).await.unwrap();
+        assert_eq!(reply["result"]["app"]["planner_schema"]["value"],crate::native::db::SCHEMA_VERSION);
+        let projects=reply["result"]["native"]["value"]["items"].as_array().unwrap();
+        let tasks=projects[0]["tasks"]["value"]["items"].as_array().unwrap();
+        let held=tasks.iter().find(|r|r["task"]==task).unwrap();
+        assert_eq!(held["held"],true);
+        assert!(held["run"]["id"].as_i64().is_some());
+        assert_eq!(tasks.iter().find(|r|r["task"]==waiting).unwrap()["start"]["state"],"pending");
+        assert!(!reply.to_string().contains("private native"));
     }
 
     /// A controller makes a task, agrees it, starts it, reads it, sends its

@@ -102,6 +102,7 @@ pub(crate) enum AppControlRequest {
         request_id: String,
     },
     Watches,
+    MachineState {},
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
     Native { request: Value },
@@ -134,6 +135,7 @@ impl AppControlRequest {
             Self::Ack { .. } => ("ack", None),
             Self::Unwatch { .. } => ("unwatch", None),
             Self::Watches => ("watches", None),
+            Self::MachineState {} => ("machine_state", None),
             Self::Native { request } => (super::native_control::audit_name(request), None),
         }
     }
@@ -310,7 +312,7 @@ impl SignalingBridge {
                 .control_watches_for(actor.participant_id)
                 .await
                 .map(|watches| json!({"watches": watches})),
-            read => self.control_read(&storage, read).await,
+            read => self.control_read(&storage, read, &actor, proof).await,
         }
         .and_then(|value| {
             let reply = json!({"audit_id": audit, "actor": actor, "result": value});
@@ -383,9 +385,15 @@ impl SignalingBridge {
         Ok(json!({"status":"created", "session":session, "startup":startup}))
     }
 
-    async fn control_read(&self, storage: &Storage, request: AppControlRequest) -> Result<Value> {
+    async fn control_read(&self, storage: &Storage, request: AppControlRequest, actor: &ControlActor, proof: Option<&McpTokenProof>) -> Result<Value> {
         use AppControlRequest::*;
         let value = match request {
+            MachineState {} => {
+                let result = self.machine_state(storage, &actor.session_id).await;
+                let current = self.controller_authority(&actor.session_id, &actor.slug).await?;
+                anyhow::ensure!(&current == actor && proof.is_none_or(|p| self.token_proof_is_current(&actor.session_id, &actor.slug, p)), "caller changed during state read");
+                result
+            }
             ChangeParticipant { .. } | CancelParticipantChange { .. } => anyhow::bail!("participant changes are write operations"),
             Admin { .. } => anyhow::bail!("admin requests use the configuration facade"),
             Create { .. } => anyhow::bail!("creation is a write operation"),

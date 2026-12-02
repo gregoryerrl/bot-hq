@@ -25,6 +25,7 @@ pub enum Issue {
     Ambiguous,
     ScanLimit,
     TailLimit,
+    TimedOut,
     Unsupported,
 }
 
@@ -39,6 +40,7 @@ impl Issue {
             Self::Ambiguous => "ambiguous",
             Self::ScanLimit => "scan_limit",
             Self::TailLimit => "tail_limit",
+            Self::TimedOut => "timed_out",
             Self::Unsupported => "unsupported",
         }
     }
@@ -62,6 +64,7 @@ pub struct Call {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Meter {
+    pub coverage_warning: Option<&'static str>,
     pub windows: Vec<Window>,
     pub rate_limit_reached_type: Option<String>,
 }
@@ -158,7 +161,34 @@ impl Index {
         Ok(())
     }
 
-    fn claude(&mut self, root: &Path, ids: &[String]) -> Result<(), Issue> {
+    fn claude(
+        &mut self,
+        root: &Path,
+        ids: &[String],
+        cwd: &HashMap<String, PathBuf>,
+    ) -> Result<(), Issue> {
+        let mut missing = Vec::new();
+        for id in ids.iter().filter(|s| uuid(s)) {
+            let before = self.files.len();
+            if let Some(path) = cwd.get(id).and_then(|p| p.to_str()) {
+                let slug: String = path
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                if !slug.is_empty() && slug.len() <= 255 {
+                    self.add(
+                        id,
+                        Path::new("projects").join(slug).join(format!("{id}.jsonl")),
+                    );
+                }
+            }
+            if self.files.len() == before {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
         for project in self.children(Path::new("projects"))? {
             // Ignore ordinary entries beside the project directories. The
             // subsequent file open pins every component again.
@@ -167,12 +197,7 @@ impl Index {
                 Err(_) => return Err(Issue::Unreadable),
                 _ => (),
             }
-            for id in ids.iter().filter(|s| uuid(s)) {
-                if self.left == 0 {
-                    self.incomplete = true;
-                    return Ok(());
-                }
-                self.left -= 1;
+            for id in &missing {
                 self.add(id, project.join(format!("{id}.jsonl")));
             }
         }
@@ -186,6 +211,7 @@ pub fn read_home(
     root: &Path,
     runtime: Runtime,
     ids: &[String],
+    cwd: &HashMap<String, PathBuf>,
     remaining: &mut usize,
 ) -> Result<RecordReads, Issue> {
     if !cfg!(unix) {
@@ -210,7 +236,7 @@ pub fn read_home(
     };
     match runtime {
         Runtime::Codex => index.codex(Path::new(source), 0)?,
-        Runtime::ClaudeCode => index.claude(root, ids)?,
+        Runtime::ClaudeCode => index.claude(root, ids, cwd)?,
     }
     index
         .files
@@ -221,7 +247,7 @@ pub fn read_home(
         let matches = index.files.iter().filter(|f| f.id == *id).count();
         let issue = if !uuid(id) {
             Issue::InvalidId
-        } else if index.incomplete {
+        } else if index.incomplete && (matches == 0 || runtime == Runtime::Codex) {
             Issue::ScanLimit
         } else if matches > 1 {
             Issue::Ambiguous
@@ -255,7 +281,13 @@ pub fn read_home(
             });
         let missing = status.err().unwrap_or(Issue::NotReported);
         if call {
-            calls.insert(item.id.clone(), found.call.unwrap_or(Err(missing)));
+            let mut result = found.call.unwrap_or(Err(missing));
+            if let Ok(call) = &mut result {
+                if index.incomplete {
+                    call.warning = Some("scan_limit");
+                }
+            }
+            calls.insert(item.id.clone(), result);
         }
         if meter {
             match found.meter.unwrap_or(Err(missing)) {
@@ -283,7 +315,7 @@ pub fn read_home(
     let meter = match latest {
         Some(mut m) => {
             if let Some(e) = meter_problem {
-                m.warning = Some(e.reason());
+                m.value.coverage_warning = Some(e.reason());
             }
             Ok(m)
         }
@@ -389,6 +421,11 @@ impl Found {
                 }) else {
                     return Ok(());
                 };
+                if !(call && self.call.is_none() && payload.info.is_some()
+                    || meter && self.meter.is_none() && payload.rate_limits.is_some())
+                {
+                    return Ok(());
+                }
                 let at = row.timestamp.ok_or(Issue::Malformed)?;
                 if call && self.call.is_none() {
                     if let Some(info) = payload.info {
@@ -474,12 +511,15 @@ fn read_limits(at: DateTime<Utc>, limits: &Value) -> Observed<Meter> {
             row["window_minutes"].as_u64().filter(|n| *n > 0),
             row["used_percent"]
                 .as_f64()
-                .filter(|n| (0.0..=100.0).contains(n)),
+                .filter(|n| n.is_finite() && *n >= 0.0),
             row["resets_at"]
                 .as_i64()
                 .and_then(|t| DateTime::from_timestamp(t, 0)),
         );
         if let (Some(window_minutes), Some(used_percent), Some(resets_at)) = fields {
+            if used_percent > 100.0 {
+                warning.get_or_insert("above_100_percent");
+            }
             windows.push(Window {
                 slot,
                 window_minutes,
@@ -501,13 +541,20 @@ fn read_limits(at: DateTime<Utc>, limits: &Value) -> Observed<Meter> {
         warning.get_or_insert("weekly_not_reported");
     }
     let rate_limit_reached_type = limits["rate_limit_reached_type"].as_str().map(|s| match s {
-        "primary" | "secondary" | "primary_and_secondary" => s.to_owned(),
+        s if !s.is_empty()
+            && s.len() <= 40
+            && s.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') =>
+        {
+            s.to_owned()
+        }
         _ => "other".into(),
     });
     Ok(Observation {
         at,
         warning,
         value: Meter {
+            coverage_warning: None,
             windows,
             rate_limit_reached_type,
         },

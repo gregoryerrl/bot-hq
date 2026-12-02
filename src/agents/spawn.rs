@@ -565,14 +565,7 @@ pub async fn auth_status(claude_bin: &str, account_dir: Option<&str>) -> AuthPro
             return AuthProbe::LoggedOut;
         }
     }
-    let mut cmd = crate::process::tokio_command(claude_bin);
-    crate::appimage_env::scrub_tokio(&mut cmd);
-    apply_account_env(&mut cmd, account_dir);
-    cmd.args(["auth", "status", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let mut cmd = auth_status_command(claude_bin, account_dir);
     match tokio::time::timeout(AUTH_STATUS_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => parse_auth_status(&String::from_utf8_lossy(&out.stdout)),
         Ok(Err(e)) => AuthProbe::Unreadable(format!("couldn't launch claude: {e}")),
@@ -581,6 +574,19 @@ pub async fn auth_status(claude_bin: &str, account_dir: Option<&str>) -> AuthPro
             AUTH_STATUS_TIMEOUT.as_secs()
         )),
     }
+}
+
+/// The same fixed, account-isolated probe for launch and controller reads.
+pub(crate) fn auth_status_command(claude_bin: &str, account_dir: Option<&str>) -> Command {
+    let mut cmd = crate::process::tokio_command(claude_bin);
+    crate::appimage_env::scrub_tokio(&mut cmd);
+    apply_account_env(&mut cmd, account_dir);
+    cmd.args(["auth", "status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd
 }
 
 /// The JSON half of [`auth_status`], decided from the fields `loggedIn` and

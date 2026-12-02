@@ -29,7 +29,14 @@ fn token(at: &str, used: u64, percent: u32, reset: i64) -> Value {
 }
 
 fn read(root: &Path, runtime: Runtime) -> RecordReads {
-    read_home(root, runtime, &[ID.to_string()], &mut (32 * 1024 * 1024)).unwrap()
+    read_home(
+        root,
+        runtime,
+        &[ID.to_string()],
+        &HashMap::new(),
+        &mut (32 * 1024 * 1024),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -111,6 +118,7 @@ fn usage_records_respect_byte_limits_identity_and_file_type() {
         home.path(),
         Runtime::Codex,
         &[ID.into(), "../outside".into()],
+        &HashMap::new(),
         &mut 8,
     )
     .unwrap();
@@ -212,9 +220,67 @@ fn usage_records_skip_large_unrelated_rows_and_refuse_an_overflow() {
             &home.path().join("absent"),
             Runtime::ClaudeCode,
             &[],
+            &HashMap::new(),
             &mut 80
         )
         .unwrap_err(),
         Issue::Missing
     );
+}
+
+#[test]
+fn usage_records_pinned_project_precedes_a_copy_and_over_limit_is_observable() {
+    let home = tempdir().unwrap();
+    let row = json!({"type":"assistant","sessionId":ID,"timestamp":AT,"message":{"model":"m","usage":{"input_tokens":13}}});
+    write(
+        home.path(),
+        &format!("projects/-work-one/{ID}.jsonl"),
+        &[row.clone()],
+    );
+    write(home.path(), &format!("projects/copy/{ID}.jsonl"), &[row]);
+    let dirs = HashMap::from([(ID.to_string(), PathBuf::from("/work/one"))]);
+    let got = read_home(
+        home.path(),
+        Runtime::ClaudeCode,
+        &[ID.into()],
+        &dirs,
+        &mut 10000,
+    )
+    .unwrap();
+    assert_eq!(got.calls[ID].as_ref().unwrap().value.used_tokens, 13);
+    let high = token(AT, 12, 101, 1768000000);
+    let m = read_limits(AT.parse().unwrap(), &high["payload"]["rate_limits"]).unwrap();
+    assert_eq!(m.value.windows[1].used_percent, 101.0);
+    assert_eq!(m.warning, Some("above_100_percent"));
+}
+
+#[test]
+fn usage_records_scan_newer_partitions_first_and_keep_coverage_separate() {
+    let home = tempdir().unwrap();
+    for i in 1..=5 {
+        let id = format!("44444444-4444-4444-8444-{i:012}");
+        let mut row = token(AT, 8, 8, 1768000000);
+        row["payload"]["rate_limits"]["secondary"] = Value::Null;
+        let path = write(home.path(), &rollout(&format!("{i:02}"), &id), &[row]);
+        let changed = AT.parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(i);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(changed.into())
+            .unwrap();
+    }
+    let mut index = Index {
+        fs: RepoReads::new(home.path()).unwrap(),
+        left: 8,
+        incomplete: false,
+        files: vec![],
+    };
+    index.codex(Path::new("sessions"), 0).unwrap();
+    assert!(index.incomplete);
+    assert_eq!(index.files.len(), 1);
+    assert!(index.files[0].id.ends_with("000000000005"));
+    let meter = read(home.path(), Runtime::Codex).meter.unwrap();
+    assert_eq!(meter.warning, Some("weekly_not_reported"));
+    assert_eq!(meter.value.coverage_warning, Some("scan_limit"));
 }

@@ -41,6 +41,7 @@ pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;
 mod native_control;
+mod machine_state;
 pub(crate) mod peer_relay;
 pub(crate) mod webview_lease;
 pub use action_gate::{
@@ -606,6 +607,8 @@ pub struct SignalingBridge {
     /// `request_id`: the look for an earlier call under that id and this
     /// call's own word of it are one step (`native_control`).
     native_requests: Mutex<()>,
+    machine_auth: machine_state::AuthCache,
+    machine_record_scans: Arc<tokio::sync::Semaphore>,
     /// The environment a controller's checkout-setup terminal is started
     /// with, in a test: the app's own otherwise.
     #[cfg(test)]
@@ -857,6 +860,8 @@ impl SignalingBridge {
             app_state: std::sync::OnceLock::new(),
             native: std::sync::OnceLock::new(),
             native_requests: Mutex::new(()),
+            machine_auth: machine_state::AuthCache::default(),
+            machine_record_scans: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             native_setup_env: std::sync::Mutex::new(None),
             native_tools: std::sync::Mutex::new(HashMap::new()),

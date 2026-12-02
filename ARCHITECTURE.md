@@ -81,15 +81,6 @@ multi-thread runtime. Tauri owns the OS main thread.
 
 ## Process model
 
-The provider record reader can recover the last observed call size from a
-participant's recorded conversation ID and account directory. For Claude it
-sums new, cache-read and cache-creation input on the last main-conversation
-assistant call. For Codex it takes the last call's input and window from the
-same token-count event. The account meter has its own provider timestamp and
-can come from another thread in that home. Reads use pinned regular files,
-a bounded directory index and a bounded tail. Missing or unreadable evidence
-has an explicit reason.
-
 ```
                     ┌────────────────────────────────────────┐
                     │  bot-hq (Rust binary, main thread)     │
@@ -974,6 +965,51 @@ since D37 — see "The phase-advance vote"),
 `cl_folder_search`, `cl_register_folder_description`,
 `webview_screenshot`, `webview_lease`, `webview_release`, `webview_click`, `webview_type`, `webview_scroll`,
 `webview_press_key`.
+
+A controller can request `{"action":"machine_state"}` without arguments. The
+audited reply gives the running PID, launch time and build, database versions,
+available bytes on the data volume and load averages. It also gives account
+observations, open sessions, native project state and the most recent entry
+time and session in the classic human-authorship ledger. Session rows put the
+caller first, then sessions with a live activity tracker, then dormant ones.
+Each row includes halt metadata and the redacted first line, pending or queued
+cards and gates, and the enabled participants' saved models, pinned accounts
+and last observed call sizes.
+
+Each observation carries `source`, `checked_at`, `observed_at`, `status`,
+`reason` and `value`. An unavailable source carries a reason and a null value.
+Lists carry exact omission counts. The result fits the existing 48,000-byte
+read budget and the complete reply fits 48 KiB. The read projects metadata
+only. Native observations go through the admitted planner's public board.
+A run's sight and observation time describe the planner's last look.
+
+The sign-in cache uses the launcher's exact account selection. The implicit
+Claude slot leaves `CLAUDE_CONFIG_DIR` unset. An explicit selection of the
+same physical directory has its own login probe, cache entry and limit marks.
+The `default_slot` flag distinguishes them. The reader checks that the
+folder and its CLI config exist before invoking auth status, which can create
+a config in a fresh slot. An uninitialized slot reports `not_initialized`.
+A successful probe is cached for 60 seconds and a failed one for five. A failed
+refresh can return the previous observation with its original time and a
+stale status. Limits carry their reset and mark times and whether they match
+the probed sign-in. Saved account folders and folders still pinned by open
+participants are included. A gateway participant's folder holds its
+transcript and its model is identified as gateway-billed.
+
+On Unix the reader opens pinned regular files under the selected account,
+including the recorded conversation ID for per-participant usage. Claude
+counts new, cache-read and cache-creation input from the last real assistant
+call. Its denominator carries its own provenance, either a model-matched
+turn-end reading or a configured model window. Codex uses the last call's
+input and window together. Its account limit is sampled separately across
+recently modified files, including older date partitions. The provider's own
+timestamp, duration, percentage and reset survive a change of limit window.
+A passed weekly reset is stale. Each request reads up to 32 MiB of record
+tails, at most 1 MiB per file. A three-second deadline returns completed
+account scans and a timeout for the rest. Up to two filesystem workers can
+remain in an operating-system call across overlapping requests. Platforms without the pinned reader report
+`unsupported` for these records; Windows also reports load average as
+unsupported. The other sources can still answer.
 
 `app_control` requires the explicit `control_bot_hq` grant in BOTH the participant's
 invite snapshot and its current role. It is not granted to default/example roles.

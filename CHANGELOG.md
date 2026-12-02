@@ -7,9 +7,13 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Provider usage records.** The internal record reader can recover timestamped
-Claude and Codex call sizes and Codex account limit windows from bounded file
-tails. It preserves the provider's reading time across a limit reset.
+**Machine and account state in one read.** A delegated controller can use
+`app_control` with `{"action":"machine_state"}` to see the running build,
+disk and load, account expiry and limit observations, open sessions and
+their participants' last call sizes, native runs, waiting starts and holds,
+and when the user last wrote in a classic session. Sources carry timestamps
+and failures have explicit reasons. The read omits private conversation and
+credential fields.
 
 **Removed: the planner's own Driver.** The project Driver (one Codex conversation per project, in text and voice, beside a project's tasks) is gone, with its panel and voice in the window, its Codex request cards, its tools, instructions and daily notes, the hand-over of a task's turn end to it, and its five operations for a controller (`driver_status`, `driver_history`, `driver_say`, `driver_interrupt`, `driver_end`). The planner works from its window as before, and a classic session's controller works it through `app_control`'s action `native` with the task tools the Driver had (`tasks_list`, `task_read`, `task_report`, `task_write`, `task_mark`, `task_archive`, `task_restore`, `task_start`, `task_start_withdraw`, `task_follow_up`, `tasks_pause`, `tasks_resume`), whose answers are as before (two pause notes no longer mention the Driver's voice link or connection). A task's turn end is still counted, held back while the session's own work is in flight, and journaled as `native_turn_end` for a watching controller; the hook's question is now answered at once. The planner's database keeps its schema (7) and its `driver_turns` and `driver_requests` tables, unread, so the build that runs today still opens it; nothing in a project's `driver/` library folder is touched. The menu bar's line no longer counts Driver conversations or requests. Where an entry below names the project's Driver, that part went with it.
 
