@@ -74,6 +74,19 @@ pub(crate) struct Chosen {
 
 pub(crate) type Refusal = (&'static str, String);
 
+/// A saved or recorded folder must still identify an account before Claude is invoked.
+pub(super) fn validate_account_folder(folder: Option<&str>) -> Result<(), Refusal> {
+    let Some(dir) = folder else { return Ok(()) };
+    let path = std::path::Path::new(dir);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err((
+            "account_folder_missing",
+            format!("Config folder `{dir}` must be an existing absolute directory. Check the path and sign in there first."),
+        ));
+    }
+    Ok(())
+}
+
 impl Chosen {
     pub(crate) async fn resolve(models: &dyn Models, asked: &TaskSelection) -> Result<Self, Refusal> {
         asked.validate().map_err(|why| ("selection_unreadable", why))?;
@@ -126,17 +139,7 @@ impl Chosen {
                 format!("The model name saved on `{label}` cannot be passed to --model."),
             ));
         }
-        if let Some(dir) = row.config_dir.as_deref() {
-            let path = std::path::Path::new(dir);
-            if !path.is_absolute() || !path.is_dir() {
-                return Err((
-                    "account_folder_missing",
-                    format!(
-                        "The config folder on `{label}` must be an existing absolute directory. Check `{dir}` and sign in there first."
-                    ),
-                ));
-            }
-        }
+        validate_account_folder(row.config_dir.as_deref()).map_err(|(code, why)| (code, format!("Model row `{label}`: {why}")))?;
         chosen.account_dir = row.config_dir;
         chosen.model = Some(row.model_name);
         chosen.row = Some(row.id);

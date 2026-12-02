@@ -780,7 +780,7 @@ impl SignalingBridge {
                 None => (String::new(), opened.end),
             };
             return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "end": end, "opened": true, "screen": shows,
-                "means": "Claude Code is running in the project's native checkout under the selected account. First-run setup questions may appear before the trust prompt. Where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
+                "means": "Claude Code is running in the project's native checkout. First-run setup questions may appear before the trust prompt. Where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
         }
         let attempt = text(&mut args, "attempt")?;
         let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
@@ -1496,7 +1496,11 @@ mod chain {
         w.bridge.bind_native(&w.owner);
         let bin = w.dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        fs::write(bin.join("claude"), "#!/bin/sh\necho account=$CLAUDE_CONFIG_DIR\nsleep 30\n").unwrap();
+        fs::write(bin.join("claude"), r#"#!/bin/sh
+echo started >> "$0.started"
+echo "account=${CLAUDE_CONFIG_DIR-unset}"
+sleep 30
+"#).unwrap();
         fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
         *w.bridge.native_setup_env.lock().unwrap() = Some(vec![
             ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()).into()),
@@ -1520,6 +1524,30 @@ mod chain {
             w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
             sqlx::query("DELETE FROM models WHERE id = 'builder'").execute(w.storage.pool()).await.unwrap();
         }
+        let starts = bin.join("claude.started");
+        let before = fs::read_to_string(&starts).unwrap();
+        assert_eq!(before.lines().count(), 2);
+        fs::remove_dir(&folder).unwrap();
+        let retry = json!({"operation":"setup_open", "project":"pilot", "task":task, "failure":failure});
+        // The absolute folder the failed start used has disappeared. "." exists, but is relative.
+        for recorded in [folder.to_str().unwrap(), "."] {
+            sqlx::query("UPDATE ops SET payload = json_set(payload, '$.chosen.account_dir', ?) WHERE id = ?")
+                .bind(recorded).bind(failure).execute(&planner).await.unwrap();
+            let reply = w.ask(retry.clone()).await;
+            let registered = w.owner.admit().unwrap().runner.setup_live("pilot");
+            if let Ok(opened) = &reply {
+                w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
+            }
+            assert_eq!(fs::read_to_string(&starts).unwrap(), before, "Claude was started for {recorded}");
+            assert!(!registered, "setup was registered for {recorded}");
+            assert!(refused(reply).contains("account_folder_missing"));
+        }
+        // Schema-7 starts have no recorded account. Setup uses the default even when the app has its own folder.
+        sqlx::query("UPDATE ops SET payload = ? WHERE id = ?")
+            .bind(json!({"selection":{"model":"opus"}}).to_string()).bind(failure).execute(&planner).await.unwrap();
+        let opened = w.ask(retry).await.unwrap();
+        assert!(opened["screen"].as_str().unwrap().contains("account=unset"), "{opened}");
+        w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
     }
 
     /// A controller opens the checkout's setup terminal of a project, reads

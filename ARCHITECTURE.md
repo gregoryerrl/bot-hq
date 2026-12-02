@@ -3834,6 +3834,8 @@ project, …}`; an operation that is not in that file's table is refused.
   `setup_open {project, model_id?}` uses the chosen row. For a refused
   start, `setup_open {project, task, failure}` and the window use that
   operation's recorded folder, even if the model row has since changed.
+  If that folder is missing or relative, setup returns `account_folder_missing`
+  before opening a terminal. A failed start with no recorded folder uses the default.
   Retrying a trust refusal checks that its row still names the same folder.
   An account's first-run questions may precede its trust prompt.
   `setup_open` starts the checkout's setup terminal

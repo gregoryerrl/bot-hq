@@ -356,7 +356,9 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 - A controller can start a native task on a saved Claude Code model row with
   `task_start {project, task, model_id, effort?}`. The run keeps its chosen
   config folder for startup, trust, session commands, terminal and transcript
-  reads. Task reads show the saved row and requested settings. The planner
+  reads. If that folder disappears before checkout trust setup, the planner
+  reports `account_folder_missing` before launching Claude. Task reads show
+  the saved row and requested settings. The planner
   upgrades its database from schema 7 to 8 in one transaction. Older runs use
   the default account folder.
 

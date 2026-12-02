@@ -1267,8 +1267,9 @@ impl Runner {
     pub(crate) async fn setup_account(&self, failure: Option<i64>, model_id: Option<&str>) -> Result<Option<String>> {
         if let Some(op) = failure {
             anyhow::ensure!(model_id.is_none(), "a failed start already identifies its config folder");
-            let folder = sqlx::query_scalar("SELECT json_extract(payload, '$.chosen.account_dir') FROM ops WHERE id = ?")
+            let folder: Option<String> = sqlx::query_scalar("SELECT json_extract(payload, '$.chosen.account_dir') FROM ops WHERE id = ?")
                 .bind(op).fetch_one(self.db.pool()).await?;
+            crate::native::models::validate_account_folder(folder.as_deref()).map_err(|(code, why)| anyhow::anyhow!("{code}: {why}"))?;
             return Ok(folder);
         }
         let selection = crate::native::claude_cli::TaskSelection { model_id: model_id.map(str::to_owned), ..Default::default() };
