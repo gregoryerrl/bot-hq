@@ -2792,8 +2792,44 @@ folder; its runs are in the Context Library's notes, not here.
   count). The native checkout is never reset, cleaned, stashed or switched to
   another branch: `refresh` fetches, and moves the default branch only as a
   fast-forward of a clean tree that writes over no file of the checkout's
-  own. Per project: `max_running`, how many of its tasks may run at once (3
-  until the user sets it in the planner: 1 to 12, `Native::set_max_running`),
+  own. **The clone commits as the user's checkout of the project does**
+  (`Checkouts::mirror_identity`; 2026-12-02, feedback #188: a clone with no
+  identity of its own committed with the user's global one, and two commits
+  had to be re-authored before a public push). When the project is made
+  known and before every start, the six keys git makes an author and a
+  committer from (`user.name`, `user.email`, and `author.*` and
+  `committer.*`, which win over them for one of the two alone), as git
+  resolves them in the user's checkout (its own configuration first, then
+  the user's global and system configuration, conditional includes counted),
+  are set in the clone's own configuration as their one value, changed there
+  when they differ, and unset there when the user's checkout resolves none:
+  git's `--local` level of the clone only, those keys only (no signing key),
+  nothing global, nothing in the user's checkout, which is only read. Where
+  the user's checkout sets none of its own, that writes the user's general
+  identity into the clone's configuration, where before the clone fell
+  through to it. A worktree Claude Code makes under the clone shares its
+  configuration, so a task's commits carry what is mirrored, whatever global
+  configuration the session's own environment reads and whatever the user's
+  configuration gives the project's folder alone. That configuration is the
+  clone's, one for all of the project's tasks: a later start's mirroring
+  changes what the later commits of a task that is still running carry. So
+  the start's answer speaks of its own moment ("As of this start, commits
+  carry …"): who git itself says a commit made there is by (`git var
+  GIT_AUTHOR_IDENT` and `GIT_COMMITTER_IDENT`; both are said where they
+  differ), never one key read back, which says nothing of a key that wins
+  over it (EYES 72ccccb5), and where the user's checkout has each part from
+  (the repository's own configuration, or the user's git configuration;
+  `Identity::words`). A part no configuration sets is said as configured
+  nowhere: git made it up from the system account (seen on git 2.50.1: the
+  account's own name and `user@host`). Where git will not make one up (the
+  user's `user.useConfigOnly`, a host it cannot name), its own refusal is
+  passed on ("git would refuse to commit here: …") and the task is started
+  all the same. git is run here with the variables a `claude` command gets,
+  so what a session's own shell exports on top (`GIT_AUTHOR_NAME`, …) is not
+  seen, and wins over configuration as it does for any commit. A clone that
+  could not be given the identity is not started from (`identity_failed`).
+  Per project: `max_running`, how many of its tasks may run at once (3 until
+  the user sets it in the planner: 1 to 12, `Native::set_max_running`),
   and `git_rule`, what its tasks are told about git (`DEFAULT_GIT_RULE` until
   the user says otherwise). The runner reads the limit inside the project's
   turn, where a start or a wake decides by it; lowering it stops nothing.

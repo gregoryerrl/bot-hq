@@ -160,7 +160,7 @@ use futures::future::BoxFuture;
 use serde_json::json;
 use sqlx::Row;
 
-use crate::native::checkout::{self, Checkouts, LocalSettings, Tree};
+use crate::native::checkout::{self, Checkouts, Identity, LocalSettings, Tree};
 use crate::native::claude_cli::{read_removal, read_reply, read_service, read_stop, ClaudeCli, CliReply, Ran, Reply, Service, Told};
 use crate::native::db::{now, NativeDb};
 use crate::native::deferred;
@@ -1453,6 +1453,8 @@ impl Runner {
     pub async fn register(&self, project: &str, user_repo: &Path, rule_when_new: Option<&str>) -> Result<()> {
         let dest = checkout::dest_under(&self.places.native_dir, project)?;
         let made = self.checkouts.ensure(user_repo, &dest).await?;
+        // The clone commits as the repository does, from its first task on (feedback #188).
+        self.checkouts.mirror_identity(user_repo, &made.path).await?;
         sqlx::query(
             "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, git_rule, created_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (project) DO UPDATE SET user_repo = excluded.user_repo, checkout_path = excluded.checkout_path, remote_url = excluded.remote_url",
@@ -1927,6 +1929,12 @@ impl Runner {
         if let Tree::Left { why } = &base.tree {
             return self.finish(op, None, State::Failed, "checkout_not_current", why.clone()).await;
         }
+        // The clone is given the identity the user's checkout commits with now; who git says a
+        // commit there is by at this moment is said with the start (feedback #188).
+        let identity = match self.checkouts.mirror_identity(&project.user_repo, &checkout.path).await {
+            Ok(identity) => identity,
+            Err(failed) => return self.finish(op, None, State::Failed, "identity_failed", format!("{failed:#}")).await,
+        };
         let local = match checkout::local_settings(&project.user_repo) {
             LocalSettings::None => None,
             LocalSettings::Some(settings) => Some(settings),
@@ -2000,7 +2008,7 @@ impl Runner {
             &local_brief
         } else { prompt };
         let reply = self.claude.launch_selected(&checkout.path, &name, &settings, prompt,&selection).await;
-        let mut report = self.settle_start(op, task, run, &name, by.word(), Some(&reply)).await?;
+        let mut report = self.settle_start(op, task, run, &name, by.word(), Some(&reply), Some(&identity)).await?;
         if report.state == State::Succeeded {
             match tokio::time::timeout(self.waits.placed, self.until_placed(run, &project.checkout_path, &name)).await {
                 Ok(Ok(())) => {}
@@ -2042,7 +2050,7 @@ impl Runner {
 
     /// Say how a start ended, from its reply (when there is one) and from
     /// Claude Code's list, where the session is looked for by the run's name.
-    async fn settle_start(&self, op: i64, task: &Task, run: i64, name: &str, by: &str, reply: Option<&CliReply>) -> Result<Report> {
+    async fn settle_start(&self, op: i64, task: &Task, run: i64, name: &str, by: &str, reply: Option<&CliReply>, identity: Option<&Identity>) -> Result<Report> {
         let read = reply.map(read_reply);
         if let Some(Reply::NotTrusted { dir }) = &read {
             self.end_run(run).await?;
@@ -2088,7 +2096,13 @@ impl Runner {
                     .execute(self.db.pool())
                     .await?;
                 let idle = matches!(read, Some(Reply::Backgrounded { waiting_for_prompt: true, .. }));
-                let text = if idle { format!("session {short} started with nothing to do: its brief did not reach it") } else { format!("session {short} started as {name}") };
+                let mut text = if idle { format!("session {short} started with nothing to do: its brief did not reach it") } else { format!("session {short} started as {name}") };
+                // What its commits carry as things stand at this start, on record with it (feedback
+                // #188). The clone's configuration is the project's, shared by its tasks and
+                // mirrored again before the next start: nothing is promised beyond this moment.
+                if let Some(identity) = identity {
+                    text.push_str(&format!(". As of this start, {}.", identity.words()));
+                }
                 self.set_going(run).await?;
                 self.finish(op, Some(run), State::Succeeded, "started", text).await
             }
@@ -4280,7 +4294,7 @@ impl Runner {
         let (op, by): (i64, String) = (open.try_get("id")?, open.try_get("requested_by")?);
         let task = self.task(task_id).await?;
         let by = if by == "driver" { "driver" } else { "user" };
-        Ok(Some(self.settle_start(op, &task, run.id, &run.name, by, None).await?))
+        Ok(Some(self.settle_start(op, &task, run.id, &run.name, by, None, None).await?))
     }
 
     /// Settle every operation that is still written down as under way, or as
@@ -4320,7 +4334,7 @@ impl Runner {
                 ("start", Some(run)) => {
                     let task = self.task(task_id).await?;
                     let by = if by == "driver" { "driver" } else { "user" };
-                    self.settle_start(op, &task, run.id, &run.name, by, None).await?
+                    self.settle_start(op, &task, run.id, &run.name, by, None, None).await?
                 }
                 ("resume", Some(run)) => {
                     // That the session is alive now would not say that this wake arrived.
@@ -4923,6 +4937,8 @@ mod tests {
         runner: Arc<Runner>,
         queue: FollowUps,
         task: i64,
+        /// What git is run with here: apart from the developer's own configuration.
+        env: Vec<(OsString, OsString)>,
     }
 
     impl World {
@@ -4956,19 +4972,20 @@ mod tests {
             git(&root.join("seed"), &["push", "-q", "origin", "main"]);
             git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
             std::fs::create_dir_all(root.join("home")).unwrap();
-            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
+            let env: Vec<(OsString, OsString)> = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-                .chain([(OsString::from("GIT_CONFIG_GLOBAL"), OsString::from("/dev/null")), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))]);
+                .chain([(OsString::from("GIT_CONFIG_GLOBAL"), OsString::from("/dev/null")), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))])
+                .collect();
 
             let db = NativeDb::open(&NativeDb::file_under(&root.join("data"))).await.unwrap();
             let fake = Arc::new(Fake::new(db.clone()));
             let queue = FollowUps::new(db.clone());
             let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed, settle_again: Duration::ZERO };
-            let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env), queue.clone(), places).with_waits(waits));
+            let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env.clone()), queue.clone(), places).with_waits(waits));
             runner.register("pilot", &root.join("user"), None).await.unwrap();
-            let mut world = Self { dir, db, fake, runner, queue, task: 0 };
+            let mut world = Self { dir, db, fake, runner, queue, task: 0, env };
             world.task = world.new_task(1, "agreed").await;
             world
         }
@@ -4979,6 +4996,12 @@ mod tests {
 
         fn checkout(&self) -> PathBuf {
             self.path("data/native/checkouts/pilot")
+        }
+
+        /// git as this world runs it, for another runner over the same folders: a start reads
+        /// the identity git resolves, and the developer's own is not a test's to read.
+        fn checkouts(&self) -> Checkouts {
+            Checkouts::with_env(self.env.clone())
         }
 
         async fn new_task(&self, number: i64, status: &str) -> i64 {
@@ -5040,14 +5063,14 @@ mod tests {
         /// Another runner over the same database and the same stand-in, with other waits.
         fn with_waits(&self, waits: Waits) -> Runner {
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
-            Runner::new(self.db.clone(), self.fake.clone(), Checkouts::new(), self.queue.clone(), places).with_waits(waits)
+            Runner::new(self.db.clone(), self.fake.clone(), self.checkouts(), self.queue.clone(), places).with_waits(waits)
         }
 
         /// A runner as an app that was restarted has it: a new one, over the same database.
         fn restarted(&self, settle: Duration) -> Runner {
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO, settle_again: Duration::ZERO };
-            Runner::new(self.db.clone(), self.fake.clone(), Checkouts::new(), self.queue.clone(), places).with_waits(waits)
+            Runner::new(self.db.clone(), self.fake.clone(), self.checkouts(), self.queue.clone(), places).with_waits(waits)
         }
     }
 
@@ -5095,6 +5118,61 @@ mod tests {
         let (started, cursor): (String, Option<String>) = sqlx::query_as("SELECT started_at, recovered_to FROM runs").fetch_one(w.db.pool()).await.unwrap();
         assert_eq!(cursor.as_deref(), Some(started.as_str()));
         assert!(chrono::DateTime::parse_from_rfc3339(&started).is_ok(), "{started}");
+    }
+
+    /// Feedback #188: the native clone had no identity of its own, so a
+    /// task's commits carried the user's global one. The clone takes the
+    /// repository's own identity when the project is made known and before
+    /// each start, and the start's answer says who git reports a commit
+    /// there to be by at that moment.
+    #[tokio::test]
+    async fn a_start_gives_the_clone_the_repositorys_identity_and_says_what_commits_carry() {
+        let w = World::new().await;
+        let local = |key: &str| -> Option<String> {
+            let out = std::process::Command::new("git").current_dir(w.checkout()).args(["config", "--local", "--get", key]).output().unwrap();
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        // The user's checkout set none when the project was made known: the clone has none.
+        assert_eq!((local("user.name"), local("user.email")), (None, None));
+
+        // Made known again once the user's checkout has one: the clone gets it before any start.
+        git(&w.path("user"), &["config", "--local", "user.name", "Repo Owner"]);
+        git(&w.path("user"), &["config", "--local", "user.email", "owner@example.invalid"]);
+        w.runner.register("pilot", &w.path("user"), None).await.unwrap();
+        assert_eq!((local("user.name").as_deref(), local("user.email").as_deref()), (Some("Repo Owner"), Some("owner@example.invalid")));
+
+        // A start follows a change, and its answer says what commits carry.
+        git(&w.path("user"), &["config", "--local", "user.email", "owner2@example.invalid"]);
+        let report = w.runner.start(w.task, "brief", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert!(report.text.contains(". As of this start, commits carry `Repo Owner <owner2@example.invalid>` (the repository's own identity)."), "{}", report.text);
+        assert_eq!(local("user.email").as_deref(), Some("owner2@example.invalid"));
+        // What was said is on record with the operation.
+        let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'start'").await;
+        assert!(outcome.contains("As of this start, commits carry `Repo Owner <owner2@example.invalid>`"), "{outcome}");
+    }
+
+    /// A clone that cannot be given the identity is not started from: a
+    /// session there would commit as somebody else. Nothing is reserved and
+    /// nothing launched, and the start goes through once git can write.
+    #[tokio::test]
+    async fn a_clone_that_cannot_be_given_the_identity_is_not_started_from() {
+        let w = World::new().await;
+        git(&w.path("user"), &["config", "--local", "user.name", "Repo Owner"]);
+        git(&w.path("user"), &["config", "--local", "user.email", "owner@example.invalid"]);
+        // git cannot write the clone's configuration: another writer's lock stands in its place.
+        let lock = w.checkout().join(".git/config.lock");
+        std::fs::write(&lock, "").unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "identity_failed"), "{report:?}");
+        assert!(report.text.contains("setting user.name in the native checkout"), "{}", report.text);
+        assert_eq!((w.fake.commands().len(), w.one::<i64>("SELECT COUNT(*) FROM runs").await), (0, 0));
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+
+        std::fs::remove_file(&lock).unwrap();
+        let report = w.runner.start(w.task, "brief", Actor::Driver).await.unwrap();
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        assert!(report.text.contains(". As of this start, commits carry `Repo Owner <owner@example.invalid>` (the repository's own identity)."), "{}", report.text);
     }
 
     #[tokio::test]
@@ -5874,7 +5952,7 @@ mod tests {
         // The run's settings file was written again for the wake, by the app as it is now: here, one
         // whose program has moved since the start.
         let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
-        let later = Runner::new(w.db.clone(), w.fake.clone(), Checkouts::new(), w.queue.clone(), moved);
+        let later = Runner::new(w.db.clone(), w.fake.clone(), w.checkouts(), w.queue.clone(), moved);
         w.show(SESSIONS[0], Shown::NoProcess);
         w.long_ago().await; // the first wake was long ago, by the later app's clock
         let (_, report) = later.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
@@ -9241,7 +9319,7 @@ mod tests {
             let w = started().await;
             w.show(SESSIONS[0], how);
             let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
-            let later = Runner::new(w.db.clone(), w.fake.clone(), Checkouts::new(), w.queue.clone(), moved);
+            let later = Runner::new(w.db.clone(), w.fake.clone(), w.checkouts(), w.queue.clone(), moved);
             assert!(w.open_as(&later, w.task, None, Ok("a terminal")).await.0.is_ok(), "{how:?}");
             let written: Value = serde_json::from_str(&std::fs::read_to_string(w.path("data/native/runs/1/settings.json")).unwrap()).unwrap();
             let hook = written["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();

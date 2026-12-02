@@ -166,7 +166,11 @@ differently from a session:
   no coding agent of its own there, and the roles, the turn ring, the guardrails
   above and their git hooks do not apply: the task runs under *your* Claude Code
   settings (permissions, plugins, skills, MCP servers), as any Claude Code session
-  would.
+  would. Its commits carry the identity your own checkout of the project
+  commits with (`user.name` and `user.email`, and `author.*` or
+  `committer.*` where you set them, as git resolves them there, mirrored
+  into bot-hq's checkout before each start), and the start's answer says who
+  git reports as their author at that moment.
 - **Who works the tasks:** you, in the planner's window, and a session's
   controller (a role with Driver control, above) through the planner's own
   operations, with your powers: it writes a task's brief into the project's

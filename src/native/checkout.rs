@@ -23,6 +23,15 @@
 //! would run there are read through git itself (so `core.hooksPath` and a
 //! template count), and one carrying the managed marker stops the checkout
 //! from being used.
+//!
+//! **The clone commits as the user's checkout does.** The keys git makes an
+//! author and a committer from (`user.*`, `author.*`, `committer.*`) are kept
+//! in the clone's own configuration at what git resolves for the user's
+//! checkout of the project ([`Checkouts::mirror_identity`]), and written
+//! nowhere else: a clone left without them commits with whatever the user's
+//! global configuration says, which for a repository with an identity of its
+//! own is somebody else. Who a commit there is by is then asked of git
+//! itself, and said as of that moment.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -31,11 +40,22 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
-use crate::meeting::external::run_bounded;
+use crate::meeting::external::{clip_chars, run_bounded, Output};
 use crate::native::claude_cli::task_env;
 
 /// What a hook installed by bot-hq's policy layer carries.
 const MANAGED_MARKER: &str = "managed-by: bot-hq policy-check";
+
+/// The keys git makes a commit's author and committer from, beside its
+/// environment: the general ones, and the ones for either of the two alone,
+/// which win over them.
+const IDENTITY_KEYS: [&str; 6] = ["user.name", "user.email", "author.name", "author.email", "committer.name", "committer.email"];
+
+/// Those keys, as `git config --get-regexp` is asked for them.
+const IDENTITY_PATTERN: &str = r"^(user|author|committer)\.(name|email)$";
+
+/// Identity keys with their values, in the order git reads them.
+type Settings = std::collections::HashMap<String, Vec<String>>;
 
 /// The most of the user's local settings file that is read.
 const MAX_SETTINGS_BYTES: u64 = 1_048_576;
@@ -71,6 +91,81 @@ pub struct Base {
     /// The checkout's own `HEAD` after the refresh.
     pub head: String,
     pub tree: Tree,
+}
+
+/// Where git has one part of an identity (a name or an address) from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The user's checkout of the project sets it in its own configuration:
+    /// the repository's own.
+    Repository,
+    /// The user's git configuration outside the repository gives it (global
+    /// or system; a conditional include counted).
+    User,
+    /// No configuration sets it: git made it up from the system account.
+    Nowhere,
+}
+
+/// Who git says a commit made in the native checkout is by: its author, or
+/// its committer. The name and the address are git's own words for them
+/// (`git var`), not a configuration value read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    pub name: String,
+    pub email: String,
+    pub name_from: Source,
+    pub email_from: Source,
+}
+
+impl Who {
+    fn shown(&self) -> String {
+        format!("`{} <{}>`", self.name, self.email)
+    }
+
+    /// Where it comes from, in words that stand in a parenthesis.
+    fn from(&self) -> &'static str {
+        use Source::{Nowhere, Repository, User};
+        match (self.name_from, self.email_from) {
+            (Repository, Repository) => "the repository's own identity",
+            (User, User) => "the user's git identity: the project's checkout sets none of its own",
+            (Repository, User) => "the name is the repository's own; the address comes from the user's git configuration",
+            (User, Repository) => "the address is the repository's own; the name comes from the user's git configuration",
+            (Nowhere, Nowhere) => "configured nowhere: git made both up from the system account",
+            (Nowhere, Repository) => "the address is the repository's own; no name is configured, and git made one up from the system account",
+            (Nowhere, User) => "the address comes from the user's git configuration; no name is configured, and git made one up from the system account",
+            (Repository, Nowhere) => "the name is the repository's own; no address is configured, and git made one up from the system account",
+            (User, Nowhere) => "the name comes from the user's git configuration; no address is configured, and git made one up from the system account",
+        }
+    }
+}
+
+/// What git gives a commit made in the native checkout, once the identity
+/// of the user's checkout is mirrored into it
+/// ([`Checkouts::mirror_identity`]): the author and the committer, each as
+/// git itself says it at that moment, or git's own words for why it would
+/// not commit. True of the moment it was read: the clone's configuration is
+/// shared by every task of the project and mirrored again before each start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub author: Result<Who, String>,
+    pub committer: Result<Who, String>,
+}
+
+impl Identity {
+    /// For whoever starts a task: who git says its commits are by as things
+    /// stand, and where that comes from. One clause with no capital and no
+    /// full stop: its caller says when it was read. The author and the
+    /// committer are both said where they differ (`author.*` and
+    /// `committer.*` settings win over `user.*` for one of them alone).
+    pub fn words(&self) -> String {
+        match (&self.author, &self.committer) {
+            (Ok(author), Ok(committer)) if (&author.name, &author.email) == (&committer.name, &committer.email) => {
+                format!("commits carry {} ({})", author.shown(), author.from())
+            }
+            (Ok(author), Ok(committer)) => format!("commits carry {} as author ({}) and {} as committer ({})", author.shown(), author.from(), committer.shown(), committer.from()),
+            (Err(why), _) | (_, Err(why)) => format!("git would refuse to commit here: {why}"),
+        }
+    }
 }
 
 /// The user's untracked `.claude/settings.local.json`, as found.
@@ -206,6 +301,18 @@ impl Checkouts {
         owner.lock_owned().await
     }
 
+    /// Run git in `cwd`: everything it came to. An error when it could not
+    /// be run or did not finish in time.
+    async fn out<I, S>(&self, cwd: &Path, args: I, limit: Duration) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = crate::process::tokio_command("git");
+        cmd.current_dir(cwd).args(args).env_clear().envs(self.env.iter().map(|(name, value)| (name, value)));
+        run_bounded(cmd, 1024 * 1024, limit).await.context("git")
+    }
+
     /// Run git in `cwd`: its exit code, its trimmed output, and the first
     /// line of what it said on failure. An error when it could not be run or
     /// did not finish in time.
@@ -214,9 +321,7 @@ impl Checkouts {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut cmd = crate::process::tokio_command("git");
-        cmd.current_dir(cwd).args(args).env_clear().envs(self.env.iter().map(|(name, value)| (name, value)));
-        let out = run_bounded(cmd, 1024 * 1024, limit).await.context("git")?;
+        let out = self.out(cwd, args, limit).await?;
         let reason = out.reason();
         Ok((out.code, String::from_utf8_lossy(&out.stdout).trim().to_string(), reason))
     }
@@ -332,6 +437,114 @@ impl Checkouts {
         }
         managed.sort();
         Ok(managed)
+    }
+
+    /// Give the native checkout the identity the user's checkout of the
+    /// project commits with, and say who git then makes a commit there by.
+    ///
+    /// For each of the keys git makes an author and a committer from
+    /// ([`IDENTITY_KEYS`]: `user.*`, and `author.*` and `committer.*`, which
+    /// win over it for one of the two alone), what git resolves in the
+    /// user's checkout (its own configuration first, then the user's global
+    /// and system configuration, conditional includes counted) is set in the
+    /// clone's own configuration (`--local`) as its one value, changed there
+    /// when it differs, and unset there when the user's checkout resolves
+    /// none. So the clone commits as the project's checkout does, whatever
+    /// configuration outside the repository a session's own environment
+    /// reads, and whatever the user's configuration gives the project's
+    /// folder alone. Nothing else is written: no global configuration,
+    /// nothing in the user's checkout (which is only read), no other key (no
+    /// signing key). A worktree made under the clone shares its
+    /// configuration, so a task's commits carry what is mirrored here: the
+    /// commits of every task of the project, also of one that was started
+    /// before a later mirroring changed something.
+    ///
+    /// Then git itself is asked who a commit made in the clone is by, its
+    /// author and its committer (`git var`), and that is what is said
+    /// ([`Identity`]): never a value of one key read back, which says
+    /// nothing of a key that wins over it (EYES 72ccccb5). git is run with
+    /// the short list of variables a `claude` command gets
+    /// ([`Checkouts::new`]): what a session's own shell exports on top of
+    /// that (`GIT_AUTHOR_NAME`, …) is not seen here, and wins over any
+    /// configuration, as it does for every commit.
+    pub async fn mirror_identity(&self, user_repo: &Path, checkout: &Path) -> Result<Identity> {
+        let _owner = self.own(checkout).await;
+        // What the user's checkout sets itself (a file its own configuration includes counts),
+        // what git resolves there from wherever, and what the clone has of its own.
+        let own = self.identity_keys(user_repo, &["--local", "--includes"]).await.context("reading the identity the project's checkout sets itself")?;
+        let wanted = self.identity_keys(user_repo, &[]).await.context("reading the identity git resolves in the project's checkout")?;
+        let has = self.identity_keys(checkout, &["--local"]).await.context("reading the identity in the native checkout")?;
+        for key in IDENTITY_KEYS {
+            // Of several values git uses the last; the clone is left with that one alone.
+            let (wanted, has) = (wanted.get(key).and_then(|values| values.last()), has.get(key).map(Vec::as_slice).unwrap_or_default());
+            match wanted {
+                Some(wanted) if has == std::slice::from_ref(wanted) => {}
+                Some(wanted) => {
+                    self.git(checkout, ["config", "--local", "--replace-all", key, wanted], LOCAL).await.with_context(|| format!("setting {key} in the native checkout"))?;
+                }
+                None if has.is_empty() => {}
+                None => {
+                    self.git(checkout, ["config", "--local", "--unset-all", key], LOCAL).await.with_context(|| format!("unsetting {key} in the native checkout"))?;
+                }
+            }
+        }
+        // What git resolves in the clone now: where each part of what it says comes from.
+        let carried = self.identity_keys(checkout, &[]).await.context("reading the identity git resolves in the native checkout")?;
+        Ok(Identity { author: self.who(checkout, "author", &carried, &own).await?, committer: self.who(checkout, "committer", &carried, &own).await? })
+    }
+
+    /// The identity keys as `git config <scope>` gives them in `repo`: each
+    /// with its values in the order git reads them, the last being the one
+    /// git uses. No scope: as git resolves them there, from every
+    /// configuration it reads. A key nothing sets is not in what is returned.
+    async fn identity_keys(&self, repo: &Path, scope: &[&str]) -> Result<Settings> {
+        let args: Vec<&str> = ["config"].into_iter().chain(scope.iter().copied()).chain(["--null", "--get-regexp", IDENTITY_PATTERN]).collect();
+        let out = self.out(repo, args, LOCAL).await?;
+        match out.code {
+            Some(0) => {}
+            // Nothing read there sets any of them.
+            Some(1) => return Ok(Settings::new()),
+            _ => bail!("git: {}", out.reason()),
+        }
+        let mut found = Settings::new();
+        // One record for each value: the key, a line break, the value, a NUL. (A key written with no
+        // value has no line break; git refuses it for an identity, and it is taken as empty here.)
+        for record in String::from_utf8_lossy(&out.stdout).split('\0').filter(|record| !record.is_empty()) {
+            let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+            found.entry(key.to_string()).or_default().push(value.to_string());
+        }
+        Ok(found)
+    }
+
+    /// Who git says a commit made in `checkout` now is by, for one of the
+    /// two (`role`: `author` or `committer`): asked of git itself, which
+    /// knows which setting wins over which, and what it makes up from the
+    /// system account where nothing is set. `Err`: its last word on why it
+    /// would not commit. Where each part comes from is read off `carried`
+    /// (what git resolves in the clone) and `own` (what the user's checkout
+    /// sets itself).
+    async fn who(&self, checkout: &Path, role: &str, carried: &Settings, own: &Settings) -> Result<Result<Who, String>> {
+        let var = format!("GIT_{}_IDENT", role.to_ascii_uppercase());
+        let out = self.out(checkout, ["var", var.as_str()], LOCAL).await?;
+        if out.code != Some(0) {
+            // Its last line that begins `fatal:` is the reason; what stands before it is advice.
+            let why = out.stderr.lines().rev().find_map(|line| line.trim().strip_prefix("fatal: ")).map(str::to_string).unwrap_or_else(|| out.reason());
+            return Ok(Err(clip_chars(&why, 300)));
+        }
+        let said = String::from_utf8_lossy(&out.stdout);
+        // `Name <address> <seconds> <zone>`: git leaves no `<` and no `>` in a name or an address.
+        let Some((name, email)) = said.rsplit_once('>').and_then(|(who, _)| who.rsplit_once(" <")) else {
+            bail!("git var {var} gave what is no identity");
+        };
+        // The value git uses of a key: the last, and an empty one counts as none.
+        let used = |settings: &Settings, key: &str| settings.get(key).and_then(|values| values.last()).filter(|value| !value.is_empty()).cloned();
+        // The key git has a part from: the one for this role alone where it is set, the general one otherwise.
+        let from = |part: &str| match [format!("{role}.{part}"), format!("user.{part}")].into_iter().find_map(|key| used(carried, &key).map(|value| (key, value))) {
+            None => Source::Nowhere,
+            Some((key, value)) if used(own, &key).as_ref() == Some(&value) => Source::Repository,
+            Some(_) => Source::User,
+        };
+        Ok(Ok(Who { name: name.to_string(), email: email.to_string(), name_from: from("name"), email_from: from("email") }))
     }
 
     /// The default follows the project's published branch. A project can opt
@@ -786,6 +999,370 @@ mod tests {
         let base = w.checkouts.refresh(&dest, None).await.unwrap();
         assert_eq!(base.tree, Tree::FastForwarded { from: first });
         assert_eq!(base.head, second);
+    }
+
+    /// git without the setup helper's identity: what a commit made in `cwd`
+    /// is given comes from the configuration git finds there (the
+    /// repository's own, and `global` as the user's), as a task's commits do.
+    #[cfg(unix)]
+    fn git_as_configured(cwd: &Path, global: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("EMAIL")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?} in {}: {}", cwd.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// What a repository's own configuration file sets for `key`, if it sets it.
+    #[cfg(unix)]
+    fn own_setting(repo: &Path, key: &str) -> Option<String> {
+        let out = std::process::Command::new("git").current_dir(repo).args(["config", "--local", "--get", key]).output().unwrap();
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A `Checkouts` whose git reads `global` as the user's global
+    /// configuration: the World's own reads none.
+    #[cfg(unix)]
+    fn reading(w: &World, global: &Path) -> Checkouts {
+        let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", w.path("home").display().to_string())]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .chain([(OsString::from("GIT_CONFIG_GLOBAL"), global.as_os_str().to_os_string()), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))]);
+        Checkouts::with_env(env)
+    }
+
+    /// Every value a repository's own configuration file has for `key`.
+    #[cfg(unix)]
+    fn own_settings(repo: &Path, key: &str) -> Vec<String> {
+        let out = std::process::Command::new("git").current_dir(repo).args(["config", "--local", "--get-all", key]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+    }
+
+    /// Who a commit is by, as git says it for both of them.
+    #[cfg(unix)]
+    fn by(name: &str, email: &str, name_from: Source, email_from: Source) -> Result<Who, String> {
+        Ok(Who { name: name.into(), email: email.into(), name_from, email_from })
+    }
+
+    /// An author and a committer that are one and the same, from one place.
+    #[cfg(unix)]
+    fn both(name: &str, email: &str, from: Source) -> Identity {
+        Identity { author: by(name, email, from, from), committer: by(name, email, from, from) }
+    }
+
+    /// The author and the committer of the newest commit in `repo`, as git
+    /// finds its configuration there with `global` as the user's.
+    #[cfg(unix)]
+    fn newest_commit_by(repo: &Path, global: &Path) -> String {
+        git_as_configured(repo, global, &["log", "-1", "--format=%an <%ae> | %cn <%ce>"])
+    }
+
+    /// Feedback #188: a native task committed with the user's global identity
+    /// because the native clone had none of its own. The clone's own
+    /// `user.name` and `user.email` follow what the user's checkout commits
+    /// with, and a worktree made under the clone (as Claude Code makes one
+    /// for a task) commits with them. Nothing is written anywhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_users_checkouts_identity_is_mirrored_into_the_clone_and_reaches_its_worktrees() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        let before = w.user_state();
+        let nowhere = Path::new("/dev/null");
+
+        // The user's checkout has no identity to commit with (it sets none, and the global
+        // configuration is empty here): nothing is written. What git then makes of it is the
+        // machine's: a guess from the system account, said as configured nowhere, or a refusal.
+        let none = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        for who in [&none.author, &none.committer] {
+            if let Ok(who) = who {
+                assert_eq!((who.name_from, who.email_from), (Source::Nowhere, Source::Nowhere), "{who:?}");
+            }
+        }
+        assert_eq!((own_setting(&dest, "user.name"), own_setting(&dest, "user.email")), (None, None));
+
+        // The user's checkout has one of its own: the clone gets the same.
+        git(&user, &["config", "--local", "user.name", "Repo Owner"]);
+        git(&user, &["config", "--local", "user.email", "owner@example.invalid"]);
+        let mirrored = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(mirrored, both("Repo Owner", "owner@example.invalid", Source::Repository));
+        assert_eq!((own_setting(&dest, "user.name").as_deref(), own_setting(&dest, "user.email").as_deref()), (Some("Repo Owner"), Some("owner@example.invalid")));
+        assert_eq!(mirrored.words(), "commits carry `Repo Owner <owner@example.invalid>` (the repository's own identity)");
+        // A worktree made under the clone, as Claude Code makes one for a task, commits with it.
+        let worktree = dest.join(".claude/worktrees/bhq-pilot-t1-r1-a1b2");
+        git(&dest, &["worktree", "add", "-q", "-b", "worktree-bhq-pilot-t1-r1-a1b2", worktree.to_str().unwrap()]);
+        fs::write(worktree.join("REPORT.md"), "found\n").unwrap();
+        git_as_configured(&worktree, nowhere, &["add", "REPORT.md"]);
+        git_as_configured(&worktree, nowhere, &["commit", "-q", "-m", "report"]);
+        assert_eq!(newest_commit_by(&worktree, nowhere), "Repo Owner <owner@example.invalid> | Repo Owner <owner@example.invalid>");
+
+        // A change in the user's checkout is followed; what already matches is left as it is.
+        git(&user, &["config", "--local", "user.email", "other@example.invalid"]);
+        let changed = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(changed, both("Repo Owner", "other@example.invalid", Source::Repository));
+        assert_eq!(own_setting(&dest, "user.email").as_deref(), Some("other@example.invalid"));
+        let config_before = fs::read(dest.join(".git/config")).unwrap();
+        w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(fs::read(dest.join(".git/config")).unwrap(), config_before, "an identity that matched was written again");
+
+        // The user's checkout drops a key: the clone's goes with it, and that part is said as
+        // configured nowhere where git makes one up.
+        git(&user, &["config", "--local", "--unset", "user.name"]);
+        let half = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(own_setting(&dest, "user.name"), None);
+        if let Ok(author) = &half.author {
+            assert_eq!((author.email.as_str(), author.name_from, author.email_from), ("other@example.invalid", Source::Nowhere, Source::Repository));
+        }
+        git(&user, &["config", "--local", "user.name", "Repo Owner"]);
+        git(&user, &["config", "--local", "--unset", "user.email"]);
+        let other_half = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!((own_setting(&dest, "user.name").as_deref(), own_setting(&dest, "user.email")), (Some("Repo Owner"), None));
+        if let Ok(author) = &other_half.author {
+            assert_eq!((author.name.as_str(), author.name_from, author.email_from), ("Repo Owner", Source::Repository, Source::Nowhere));
+        }
+
+        // The user's own checkout kept its tree and hooks, and no global configuration was written.
+        assert_eq!(w.user_state(), before);
+        assert!(!w.path("home/.gitconfig").exists() && !w.path("home/.config").exists(), "a global configuration was written");
+    }
+
+    /// Where no identity is configured and git will not make one up (the
+    /// user's `user.useConfigOnly`), nothing says "commits carry": git's own
+    /// refusal is passed on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_identity_git_would_not_commit_with_is_said_in_gits_own_words() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        let global = w.path("home/.gitconfig");
+        fs::write(&global, "[user]\n\tuseConfigOnly = true\n").unwrap();
+        let strict = reading(&w, &global);
+
+        let none = strict.mirror_identity(&user, &dest).await.unwrap();
+        for who in [&none.author, &none.committer] {
+            assert!(matches!(who, Err(why) if why.contains("auto-detection is disabled") && !why.contains("fatal:")), "{who:?}");
+        }
+        assert!(none.words().starts_with("git would refuse to commit here: no ") && none.words().ends_with("auto-detection is disabled"), "{}", none.words());
+        // A name alone is no identity either.
+        git(&user, &["config", "--local", "user.name", "Repo Owner"]);
+        let half = strict.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(half.words(), "git would refuse to commit here: no email was given and auto-detection is disabled");
+        assert_eq!(own_setting(&dest, "user.name").as_deref(), Some("Repo Owner"), "what the user's checkout does set is mirrored all the same");
+        // With both it is an identity again.
+        git(&user, &["config", "--local", "user.email", "owner@example.invalid"]);
+        assert_eq!(strict.mirror_identity(&user, &dest).await.unwrap(), both("Repo Owner", "owner@example.invalid", Source::Repository));
+    }
+
+    /// The user's checkout sets no identity of its own and commits with the
+    /// user's global one: the clone is given that, written into its own
+    /// configuration, and it is said to come from the user's configuration.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_identity_from_the_users_global_configuration_is_given_to_the_clone_and_said_to_be_from_there() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        // The World's git reads no global file; this one does, through a Checkouts of its own.
+        let global = w.path("home/.gitconfig");
+        let written = "[user]\n\tname = Global Person\n\temail = global@example.invalid\n";
+        fs::write(&global, written).unwrap();
+        let reading_global = reading(&w, &global);
+
+        let elsewhere = reading_global.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(elsewhere, both("Global Person", "global@example.invalid", Source::User));
+        assert_eq!(elsewhere.words(), "commits carry `Global Person <global@example.invalid>` (the user's git identity: the project's checkout sets none of its own)");
+        // In the clone's own configuration, so a session commits with it whatever global
+        // configuration its own environment reads.
+        assert_eq!((own_setting(&dest, "user.name").as_deref(), own_setting(&dest, "user.email").as_deref()), (Some("Global Person"), Some("global@example.invalid")));
+
+        // Half and half: the repository names the author, the address comes from elsewhere.
+        git(&user, &["config", "--local", "user.name", "Repo Owner"]);
+        let mixed = reading_global.mirror_identity(&user, &dest).await.unwrap();
+        let half = by("Repo Owner", "global@example.invalid", Source::Repository, Source::User);
+        assert_eq!(mixed, Identity { author: half.clone(), committer: half });
+        assert_eq!(mixed.words(), "commits carry `Repo Owner <global@example.invalid>` (the name is the repository's own; the address comes from the user's git configuration)");
+        assert_eq!(fs::read_to_string(&global).unwrap(), written, "the global configuration was written");
+        assert_eq!((own_setting(&user, "user.name").as_deref(), own_setting(&user, "user.email")), (Some("Repo Owner"), None), "the user's checkout was written");
+    }
+
+    /// The user's git configuration can give one project's folder an identity
+    /// of its own (a conditional include on that folder). The clone is
+    /// another folder, so left to itself it would commit with the general
+    /// one: it is given what git resolves for the user's checkout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_identity_the_users_configuration_gives_the_projects_folder_alone_reaches_the_clone() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        let (global, for_the_project) = (w.path("home/.gitconfig"), w.path("home/for-the-project.gitconfig"));
+        fs::write(&for_the_project, "[user]\n\tname = Project Person\n\temail = project@example.invalid\n").unwrap();
+        let general = format!(
+            "[user]\n\tname = Global Person\n\temail = global@example.invalid\n[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+            user.canonicalize().unwrap().display(),
+            for_the_project.display()
+        );
+        fs::write(&global, &general).unwrap();
+        // As git resolves it before anything is mirrored: the project's folder has its own, the clone the general one.
+        assert_eq!(git_as_configured(&user, &global, &["config", "--get", "user.email"]), "project@example.invalid");
+        assert_eq!(git_as_configured(&dest, &global, &["config", "--get", "user.email"]), "global@example.invalid");
+
+        let given = reading(&w, &global).mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(given, both("Project Person", "project@example.invalid", Source::User));
+        assert_eq!(given.words(), "commits carry `Project Person <project@example.invalid>` (the user's git identity: the project's checkout sets none of its own)");
+        // A commit in a worktree of the clone carries it, under that global configuration and under none.
+        let worktree = dest.join(".claude/worktrees/bhq-pilot-t1-r1-a1b2");
+        git(&dest, &["worktree", "add", "-q", "-b", "worktree-bhq-pilot-t1-r1-a1b2", worktree.to_str().unwrap()]);
+        for (nth, configuration) in [global.as_path(), Path::new("/dev/null")].into_iter().enumerate() {
+            git_as_configured(&worktree, configuration, &["commit", "-q", "--allow-empty", "-m", &format!("commit {nth}")]);
+            assert_eq!(newest_commit_by(&worktree, configuration), "Project Person <project@example.invalid> | Project Person <project@example.invalid>");
+        }
+        assert_eq!(fs::read_to_string(&global).unwrap(), general, "the global configuration was written");
+        assert_eq!((own_setting(&user, "user.name"), own_setting(&user, "user.email")), (None, None), "the user's checkout was written");
+    }
+
+    /// EYES 72ccccb5: `author.*` and `committer.*` win over `user.*` for one
+    /// of the two alone, so a personal `author.email` in the user's global
+    /// configuration makes the author of a commit somebody the mirrored
+    /// `user.email` does not name. What is said is what git says of the
+    /// author and of the committer, never a `user.*` value read back; and
+    /// the more specific keys are mirrored like the general ones, so the
+    /// clone still commits as the user's checkout does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_setting_for_the_author_or_the_committer_alone_is_mirrored_and_said_as_git_says_it() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        let global = w.path("home/.gitconfig");
+        let general = "[user]\n\tname = Global Person\n\temail = global@example.invalid\n[author]\n\temail = personal@example.invalid\n";
+        fs::write(&global, general).unwrap();
+        git(&user, &["config", "--local", "user.name", "Repo Owner"]);
+        git(&user, &["config", "--local", "user.email", "owner@example.invalid"]);
+        let reading_global = reading(&w, &global);
+
+        // The author's address is the personal one, whatever `user.email` says: both are said.
+        let said = reading_global.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(
+            said,
+            Identity {
+                author: by("Repo Owner", "personal@example.invalid", Source::Repository, Source::User),
+                committer: by("Repo Owner", "owner@example.invalid", Source::Repository, Source::Repository),
+            }
+        );
+        assert_eq!(
+            said.words(),
+            "commits carry `Repo Owner <personal@example.invalid>` as author (the name is the repository's own; the address comes from the user's git configuration) and `Repo Owner <owner@example.invalid>` as committer (the repository's own identity)"
+        );
+        // And that is what a commit in a worktree of the clone carries: as the user's checkout
+        // commits, under that global configuration and under none.
+        let in_the_users = git_as_configured(&user, &global, &["var", "GIT_AUTHOR_IDENT"]);
+        assert!(in_the_users.starts_with("Repo Owner <personal@example.invalid> "), "{in_the_users}");
+        assert_eq!(own_setting(&dest, "author.email").as_deref(), Some("personal@example.invalid"));
+        let worktree = dest.join(".claude/worktrees/bhq-pilot-t1-r1-a1b2");
+        git(&dest, &["worktree", "add", "-q", "-b", "worktree-bhq-pilot-t1-r1-a1b2", worktree.to_str().unwrap()]);
+        for (nth, configuration) in [global.as_path(), Path::new("/dev/null")].into_iter().enumerate() {
+            git_as_configured(&worktree, configuration, &["commit", "-q", "--allow-empty", "-m", &format!("commit {nth}")]);
+            assert_eq!(newest_commit_by(&worktree, configuration), "Repo Owner <personal@example.invalid> | Repo Owner <owner@example.invalid>");
+        }
+
+        // The user's checkout sets its own for the author and names its committer: followed, and
+        // said as the repository's own.
+        git(&user, &["config", "--local", "author.email", "owner@example.invalid"]);
+        git(&user, &["config", "--local", "committer.name", "Repo Robot"]);
+        let own = reading_global.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(
+            own,
+            Identity {
+                author: by("Repo Owner", "owner@example.invalid", Source::Repository, Source::Repository),
+                committer: by("Repo Robot", "owner@example.invalid", Source::Repository, Source::Repository),
+            }
+        );
+        assert_eq!((own_setting(&dest, "author.email").as_deref(), own_setting(&dest, "committer.name").as_deref()), (Some("owner@example.invalid"), Some("Repo Robot")));
+        git_as_configured(&worktree, Path::new("/dev/null"), &["commit", "-q", "--allow-empty", "-m", "as the repository says"]);
+        assert_eq!(newest_commit_by(&worktree, Path::new("/dev/null")), "Repo Owner <owner@example.invalid> | Repo Robot <owner@example.invalid>");
+
+        // Dropped everywhere: the clone's go too, and one identity is said again.
+        git(&user, &["config", "--local", "--unset", "author.email"]);
+        git(&user, &["config", "--local", "--unset", "committer.name"]);
+        fs::write(&global, "[user]\n\tname = Global Person\n\temail = global@example.invalid\n").unwrap();
+        let plain = reading_global.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(plain, both("Repo Owner", "owner@example.invalid", Source::Repository));
+        assert_eq!((own_setting(&dest, "author.email"), own_setting(&dest, "committer.name")), (None, None));
+        assert_eq!((own_setting(&user, "user.name").as_deref(), own_setting(&user, "user.email").as_deref()), (Some("Repo Owner"), Some("owner@example.invalid")), "the user's checkout was written");
+    }
+
+    /// A key can have several values in a configuration file; git uses the
+    /// last. The clone gets that one, as its only value, and loses every
+    /// value of a key the user's checkout no longer resolves.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_with_several_values_is_mirrored_as_the_one_git_uses() {
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.unwrap();
+        git(&user, &["config", "--local", "--add", "user.name", "First Name"]);
+        git(&user, &["config", "--local", "--add", "user.name", "Second Name"]);
+        git(&user, &["config", "--local", "user.email", "owner@example.invalid"]);
+        // The clone has two of its own for the address, written by another hand.
+        git(&dest, &["config", "--local", "--add", "user.email", "stale@example.invalid"]);
+        git(&dest, &["config", "--local", "--add", "user.email", "staler@example.invalid"]);
+
+        let mirrored = w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(mirrored, both("Second Name", "owner@example.invalid", Source::Repository));
+        assert_eq!((own_settings(&dest, "user.name"), own_settings(&dest, "user.email")), (vec!["Second Name".to_string()], vec!["owner@example.invalid".to_string()]));
+
+        // Several values of a key that is to go: all go.
+        git(&dest, &["config", "--local", "--add", "user.name", "Third Name"]);
+        git(&user, &["config", "--local", "--unset-all", "user.name"]);
+        w.checkouts.mirror_identity(&user, &dest).await.unwrap();
+        assert_eq!(own_settings(&dest, "user.name"), Vec::<String>::new());
+        assert_eq!(own_settings(&user, "user.email"), vec!["owner@example.invalid".to_string()], "the user's checkout was written");
+    }
+
+    /// What is said of an identity, case by case: one identity with where it
+    /// comes from, the author and the committer where they differ, a part
+    /// that no configuration sets, and git's refusal.
+    #[test]
+    fn what_commits_carry_is_said_with_where_it_comes_from() {
+        use Source::{Nowhere, Repository, User};
+        let who = |name: &str, email: &str, name_from, email_from| Who { name: name.into(), email: email.into(), name_from, email_from };
+        let one = |who: Who| Identity { author: Ok(who.clone()), committer: Ok(who) }.words();
+        assert_eq!(one(who("A", "a@example.invalid", Repository, Repository)), "commits carry `A <a@example.invalid>` (the repository's own identity)");
+        assert_eq!(one(who("A", "a@example.invalid", User, User)), "commits carry `A <a@example.invalid>` (the user's git identity: the project's checkout sets none of its own)");
+        assert_eq!(one(who("A", "a@example.invalid", User, Repository)), "commits carry `A <a@example.invalid>` (the address is the repository's own; the name comes from the user's git configuration)");
+        assert_eq!(one(who("acct", "acct@host", Nowhere, Nowhere)), "commits carry `acct <acct@host>` (configured nowhere: git made both up from the system account)");
+        assert_eq!(
+            one(who("acct", "a@example.invalid", Nowhere, Repository)),
+            "commits carry `acct <a@example.invalid>` (the address is the repository's own; no name is configured, and git made one up from the system account)"
+        );
+        assert_eq!(
+            one(who("A", "acct@host", User, Nowhere)),
+            "commits carry `A <acct@host>` (the name comes from the user's git configuration; no address is configured, and git made one up from the system account)"
+        );
+        // The same name and address from two places is one identity, said once.
+        let same = Identity { author: Ok(who("A", "a@example.invalid", User, User)), committer: Ok(who("A", "a@example.invalid", Repository, Repository)) };
+        assert_eq!(same.words(), "commits carry `A <a@example.invalid>` (the user's git identity: the project's checkout sets none of its own)");
+        let two = Identity { author: Ok(who("A", "p@example.invalid", Repository, User)), committer: Ok(who("B", "a@example.invalid", Repository, Repository)) };
+        assert_eq!(
+            two.words(),
+            "commits carry `A <p@example.invalid>` as author (the name is the repository's own; the address comes from the user's git configuration) and `B <a@example.invalid>` as committer (the repository's own identity)"
+        );
+        // A refusal of either is a refusal to commit.
+        let refused = Identity { author: Ok(who("A", "a@example.invalid", Repository, Repository)), committer: Err("no email was given and auto-detection is disabled".into()) };
+        assert_eq!(refused.words(), "git would refuse to commit here: no email was given and auto-detection is disabled");
     }
 
     #[cfg(unix)]
