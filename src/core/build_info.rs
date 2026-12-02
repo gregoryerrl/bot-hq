@@ -7,7 +7,7 @@
 //! rebuild without a relaunch leaves the hooks on the new code and the app on
 //! the old — the two halves of the policy layer disagreeing, silently.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -106,6 +106,30 @@ pub fn exe_state(launch: Option<&ExeStamp>) -> ExeState {
 /// `cargo test` to recompile.
 pub fn build_commit() -> Option<String> {
     short_commit(option_env!("BOTHQ_BUILD_COMMIT"))
+}
+
+/// Values compiled into this executable. Reading them must never open the
+/// user's databases: it happens while the incumbent app still owns them.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildManifest {
+    pub commit: Option<String>,
+    pub profile: String,
+    pub classic_migration: i64,
+    pub planner_schema: i64,
+}
+
+impl BuildManifest {
+    pub fn current() -> Self {
+        Self {
+            // Keep the entire stamp. The footer shortens it for display only.
+            commit: option_env!("BOTHQ_BUILD_COMMIT")
+                .filter(|stamp| !stamp.is_empty())
+                .map(str::to_owned),
+            profile: profile().to_owned(),
+            classic_migration: crate::storage::MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0),
+            planner_schema: crate::native::db::SCHEMA_VERSION,
+        }
+    }
 }
 
 /// Seven hex characters of a full SHA, keeping a `-dirty` suffix; anything

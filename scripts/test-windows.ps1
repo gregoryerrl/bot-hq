@@ -79,6 +79,7 @@ try {
         --test policy_check_test `
         --test portable_home_test `
         --test relaunch_script_test `
+        --test restart_test `
         --test retired_identifier_test `
         --test retired_symbol_prose_test `
         --test signaling_test `

@@ -572,8 +572,11 @@ reaches the column by a path 0078 did not see.)
 
 ## G. Host shell + Tauri command/event layers
 
+`scripts/build-release.sh` builds the frontend and stamped release executable.
+`tests/restart_test.rs` exercises the headless executable metadata and bindings export.
+
 **What it does.** `src/main.rs` is the boot sequence: CLI arms (`policy-check`,
-`install-hooks`, `export-bindings`) short-circuit before the GUI; otherwise data
+`install-hooks`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data
 dir → logging → single-instance lock → tokio → `Storage` + boot sweeps →
 bridge + internal MCP + llm proxy → `CoreAppState` → signal
 reapers → bindings export → plugin registry seed → Tauri builder (`.setup`:

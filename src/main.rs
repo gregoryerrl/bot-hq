@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     if args.len() >= 2
-        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings")
+        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info")
     {
         attach_parent_console_if_bare();
     }
@@ -68,6 +68,12 @@ fn main() -> Result<()> {
     }
     if args.len() >= 2 && args[1] == "install-hooks" {
         return run_install_hooks_cli(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("build-info") {
+        anyhow::ensure!(args.len() == 3 && args[2] == "--json", "usage: bot-hq build-info --json");
+        let manifest = bot_hq::core::build_info::BuildManifest::current();
+        println!("{}", serde_json::to_string(&manifest)?);
+        return Ok(());
     }
     // A native task's turn-end hook: Claude Code runs it at the end of each
     // turn, and it asks the running app whether a follow-up is waiting. With
@@ -83,14 +89,16 @@ fn main() -> Result<()> {
     // Regenerate the frontend TypeScript bindings without launching the GUI
     // (dev/CI). The GUI also exports these on startup; this is the headless path.
     if args.len() >= 2 && args[1] == "export-bindings" {
+        anyhow::ensure!(args.len() <= 3, "usage: bot-hq export-bindings [output-file]");
+        let output = args.get(2).map(String::as_str).unwrap_or("frontend/src/lib/bindings.ts");
         let builder = bot_hq::tauri_specta_gen::builder();
         builder
             .export(
                 bot_hq::tauri_specta_gen::typescript_config(),
-                "frontend/src/lib/bindings.ts",
+                output,
             )
             .map_err(|e| anyhow::anyhow!("tauri-specta export failed: {e}"))?;
-        println!("bindings exported to frontend/src/lib/bindings.ts");
+        println!("bindings exported to {output}");
         return Ok(());
     }
 
