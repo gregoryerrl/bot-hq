@@ -18,6 +18,21 @@ pub(super) struct StagedBinary {
 }
 
 impl StagedBinary {
+    pub(super) fn restore_missing(self, admission: &Replacement) -> Result<()> {
+        admission.verify_target(&self.target)?;
+        let parent = self
+            .target
+            .parent()
+            .context("missing installation directory")?;
+        self.file
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        self.file.as_file().sync_all()?;
+        self.file.persist_noclobber(&self.target)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
     pub(super) fn stage(source: &Path, target: &Path, source_sha: &str) -> Result<Self> {
         let parent = target
             .parent()
@@ -177,6 +192,14 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"new");
         assert_eq!(old.metadata().unwrap().mode() & 0o777, 0o750);
+        let recovery = StagedBinary::stage(&new, &old, &new_sha).unwrap();
+        assert!(recovery.restore_missing(&lease).is_err());
+        fs::remove_file(&old).unwrap();
+        StagedBinary::stage(&new, &old, &new_sha)
+            .unwrap()
+            .restore_missing(&lease)
+            .unwrap();
+        assert_eq!(file_hash(&old).unwrap(), new_sha);
     }
 
     #[tokio::test]

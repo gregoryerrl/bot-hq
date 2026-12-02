@@ -2,6 +2,8 @@
 #[cfg(unix)]
 pub mod admission;
 #[cfg(unix)]
+mod alarm;
+#[cfg(unix)]
 pub mod build;
 #[cfg(unix)]
 pub mod handover;
@@ -14,6 +16,8 @@ pub mod record;
 pub mod repository;
 #[cfg(unix)]
 mod supervisor;
+#[cfg(unix)]
+mod watch;
 
 #[cfg(unix)]
 static LAUNCH_ENV: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
@@ -26,20 +30,48 @@ pub fn remember_launch_environment() {
 }
 
 #[cfg(unix)]
-pub fn supervisor_cli(args: &[String]) -> anyhow::Result<()> {
-    let [local, restart, attempt, digest] = args else {
-        anyhow::bail!("usage: bot-hq restart-supervisor <local-dir> <restart-id> <attempt-id> <handover-sha256>");
+pub fn worker_cli(mode: &str, args: &[String]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::path::PathBuf;
+    let (local, restart, attempt, digest) = match (mode, args) {
+        ("restart-supervisor" | "restart-watch", [local, id, attempt, hash]) => {
+            (PathBuf::from(local), id.clone(), attempt, hash)
+        }
+        ("restart-recover", [attempt, hash]) => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let dir = exe.parent().context("missing recovery record")?;
+            let root = dir.parent().context("missing restart history")?;
+            anyhow::ensure!(
+                exe.file_name().is_some_and(|n| n == "bot-hq")
+                    && root.file_name().is_some_and(|n| n == "restarts"),
+                "run recovery from the kept executable"
+            );
+            (
+                root.parent().context("missing local directory")?.to_owned(),
+                dir.file_name()
+                    .and_then(|s| s.to_str())
+                    .context("invalid restart id")?
+                    .to_owned(),
+                attempt,
+                hash,
+            )
+        }
+        _ => anyhow::bail!("invalid {mode} arguments"),
     };
-    let local = std::path::Path::new(local);
+    let local = local.as_path();
     anyhow::ensure!(local.is_absolute(), "restart data path must be absolute");
-    let record = record::Record::open(local, restart)?;
+    let record = record::Record::open(local, &restart)?;
     let attempt = handover::Attempt::open(&record, attempt, digest)?;
-    let owner = record::Owner::from_supervisor_input(&record)?;
-    let env = LAUNCH_ENV
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("launch environment unavailable"))?;
-    tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(supervisor::supervise(&record, &attempt, owner, local, env))
+        .build()?;
+    if mode == "restart-watch" {
+        return rt.block_on(watch::run(&record, &attempt));
+    }
+    let env = LAUNCH_ENV.get().context("launch environment unavailable")?;
+    if mode == "restart-recover" {
+        return rt.block_on(supervisor::manual_recovery(&record, &attempt, local, env));
+    }
+    let owner = record::Owner::from_supervisor_input(&record)?;
+    rt.block_on(supervisor::supervise(&record, &attempt, owner, local, env))
 }

@@ -37,6 +37,33 @@ pub enum Verdict {
     Abort,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Worker {
+    Supervisor,
+    Watch,
+}
+
+impl Worker {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Supervisor => "restart-supervisor",
+            Self::Watch => "restart-watch",
+        }
+    }
+    fn ready(self) -> &'static str {
+        match self {
+            Self::Supervisor => "supervisor.ready",
+            Self::Watch => "watch.ready",
+        }
+    }
+    fn log(self) -> &'static str {
+        match self {
+            Self::Supervisor => "supervisor.log",
+            Self::Watch => "watch.log",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Decision {
@@ -85,6 +112,7 @@ impl Attempt {
         write_json(&path, &handover, true)?;
         let sha256 = file_hash(&path)?;
         File::open(&record.dir)?.sync_all()?;
+        record.mark("handover-prepared", &id)?;
         Ok(Self {
             id,
             sha256,
@@ -158,8 +186,8 @@ impl Attempt {
         Ok(Some(decision.verdict))
     }
 
-    pub fn supervisor_ready(&self, child: &Child) -> Result<bool> {
-        let path = self.dir.join("supervisor.ready");
+    pub fn ready(&self, worker: Worker, child: &Child) -> Result<bool> {
+        let path = self.dir.join(worker.ready());
         if !path.try_exists()? {
             return Ok(false);
         }
@@ -167,7 +195,7 @@ impl Attempt {
         ensure!(
             acknowledged.pid == child.id()
                 && observe(child.id())?.is_some_and(|(p, _)| p == acknowledged),
-            "supervisor readiness belongs to another process"
+            "restart readiness belongs to another process"
         );
         Ok(true)
     }
@@ -232,7 +260,12 @@ pub async fn prepare(
     )
 }
 
-pub fn spawn_supervisor(owner: &Owner, record: &Record, attempt: &Attempt) -> Result<Child> {
+pub fn spawn_worker(
+    worker: Worker,
+    owner: &Owner,
+    record: &Record,
+    attempt: &Attempt,
+) -> Result<Child> {
     owner.verify_record(record)?;
     let local = record
         .dir
@@ -244,21 +277,30 @@ pub fn spawn_supervisor(owner: &Owner, record: &Record, attempt: &Attempt) -> Re
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(record.dir.join("supervisor.log"))?;
-    let env = super::LAUNCH_ENV
-        .get()
-        .context("original launch environment unavailable")?;
+        .open(record.dir.join(worker.log()))?;
     let mut cmd = crate::process::command(record.dir.join("bot-hq"));
-    cmd.arg("restart-supervisor")
+    cmd.arg(worker.mode())
         .arg(local)
         .arg(&record.id)
         .arg(&attempt.id)
         .arg(&attempt.sha256)
         .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(owner.supervisor_input()?)
         .stdout(log.try_clone()?)
         .stderr(log);
+    match worker {
+        Worker::Supervisor => {
+            let env = super::LAUNCH_ENV
+                .get()
+                .context("original launch environment unavailable")?;
+            cmd.envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(owner.supervisor_input()?);
+        }
+        Worker::Watch => {
+            cmd.env("PATH", "/usr/bin:/bin")
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null());
+        }
+    }
     // SAFETY: setsid is the only operation in the child before exec.
     unsafe {
         cmd.pre_exec(|| {

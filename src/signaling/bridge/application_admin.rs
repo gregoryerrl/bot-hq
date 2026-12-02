@@ -89,8 +89,8 @@ fn cli_settings_value(raw: Option<&str>) -> Result<Value> {
 }
 
 fn generic_setting(key: &str) -> Result<()> {
-    anyhow::ensure!(matches!(key, "worktree_default" | "adherence_nudges" | "promptcodes"),
-        "this setting requires its dedicated application control (such as Diagnostics or a preset installer); generic settings are worktree_default, adherence_nudges and promptcodes");
+    anyhow::ensure!(matches!(key, "worktree_default" | "adherence_nudges" | "promptcodes" | "restart_alarm_env"),
+        "this setting requires its dedicated application control; generic settings are worktree_default, adherence_nudges, promptcodes and restart_alarm_env");
     Ok(())
 }
 
@@ -214,6 +214,10 @@ impl SignalingBridge {
                 generic_setting(&key)?;
                 anyhow::ensure!(value.len() <= 64_000, "setting value is too large");
                 if key == "promptcodes" { anyhow::ensure!(serde_json::from_str::<Value>(&value)?.is_array(), "promptcodes must be a JSON list"); }
+                else if key == "restart_alarm_env" {
+                    anyhow::ensure!(value.is_empty() || (value.len() <= 4096 && !value.chars().any(char::is_control) &&
+                        crate::paths::expand_tilde(&value)?.is_absolute()), "restart_alarm_env takes a local absolute path or an empty string");
+                }
                 else { anyhow::ensure!(matches!(value.as_str(), "0" | "1"), "this boolean setting must be 0 or 1"); }
                 Storage::set_setting_on(&mut tx, &key, &value).await?;
                 (json!({"key":key,"saved":true}), json!({"resource":"setting","key":key}))

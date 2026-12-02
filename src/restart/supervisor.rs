@@ -262,10 +262,17 @@ impl Supervisor<'_> {
     async fn recover(&mut self, may_restore: bool) -> Result<Child> {
         self.require_absent()?;
         let old = self.attempt.handover.kept_sha256.clone();
-        let there = file_hash(&self.binary)?;
-        let staged = if there != old {
+        let there = match self.binary.symlink_metadata() {
+            Ok(_) => Some(file_hash(&self.binary)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let staged = if there.as_ref() != Some(&old) {
             ensure!(
-                may_restore && there == self.attempt.handover.candidate_sha256,
+                may_restore
+                    && there
+                        .as_ref()
+                        .is_none_or(|sha| sha == &self.attempt.handover.candidate_sha256),
                 "installed binary is outside this handover; retained for decision"
             );
             Some(StagedBinary::stage(
@@ -278,7 +285,10 @@ impl Supervisor<'_> {
         };
         let admission = self.reserve_startup()?;
         if let Some(staged) = staged {
-            staged.publish(&admission, &there)?;
+            match there {
+                Some(hash) => staged.publish(&admission, &hash)?,
+                None => staged.restore_missing(&admission)?,
+            }
             self.record.mark("restored", &old)?;
         }
         if self.candidate_started && schemas(&self.local).await.ok() != Some(self.expected) {
@@ -371,6 +381,46 @@ pub(super) async fn supervise(
         record.mark("supervisor-failed", &format!("{error:#}"))?;
     }
     result
+}
+
+/// Invoked by the user from the kept executable named in the alert. The
+/// recorded request must still be the latest owner and both databases must
+/// remain readable by this build. This entry point never restores a database.
+pub(super) async fn manual_recovery(
+    record: &Record,
+    attempt: &Attempt,
+    local: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<()> {
+    let owner = Owner::take(local)?;
+    owner.verify_record(record)?;
+    let kept = record.dir.join("bot-hq");
+    ensure!(
+        std::env::current_exe()?.canonicalize()? == kept.canonicalize()?
+            && file_hash(&kept)? == attempt.handover.kept_sha256,
+        "run recovery from the verified kept executable"
+    );
+    let request = record.request()?;
+    let build = crate::core::build_info::BuildManifest::current();
+    let expected = (build.classic_migration, build.planner_schema);
+    ensure!(schemas(local).await.ok() == Some(expected),
+        "the live database schemas are unconfirmed or incompatible; the live files and verified backup are preserved");
+    let binary = request.main_repo.join("target/release/bot-hq");
+    let mut job = Supervisor {
+        record,
+        attempt,
+        request,
+        local: local.to_owned(),
+        binary,
+        env,
+        timing: TIMING,
+        expected,
+        owner: Some(owner),
+        candidate_started: true,
+    };
+    let child = job.recover(true).await?;
+    println!("Kept build passed its startup window (pid {}).", child.id());
+    Ok(())
 }
 
 #[cfg(test)]

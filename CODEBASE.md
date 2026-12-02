@@ -582,6 +582,7 @@ reaches the column by a path 0078 did not see.)
 `src/restart/install.rs` verifies both executables before an atomic replacement and checks a consistent SQLite planner backup before publishing it.
 `src/restart/admission.rs` coordinates GUI startup with executable replacement on the checkout directory. `src/restart/loaded_image_macos.c` reads the device and inode of the process’s own loaded main executable through the macOS SDK.
 `src/restart/supervisor.rs` waits for the incumbent’s decision and exit, performs the verified swap, and supervises candidate and recovery startup.
+`src/restart/watch.rs` observes process and handover state independently. `src/restart/alarm.rs` claims a single emergency sender and sends only confirmed milestones plus a recovery command to Pushover.
 
 **What it does.** `src/main.rs` is the boot sequence: CLI arms (`policy-check`,
 `install-hooks`, `restart-supervisor`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data

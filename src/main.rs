@@ -63,13 +63,13 @@ fn main() -> Result<()> {
     // per commit; the GUI takes seconds.
     #[cfg(windows)]
     if args.len() >= 2
-        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info" | "restart-supervisor")
+        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info" | "restart-supervisor" | "restart-watch" | "restart-recover")
     {
         attach_parent_console_if_bare();
     }
-    if args.get(1).map(String::as_str) == Some("restart-supervisor") {
+    if matches!(args.get(1).map(String::as_str),Some("restart-supervisor" | "restart-watch" | "restart-recover")) {
         #[cfg(unix)]
-        return bot_hq::restart::supervisor_cli(&args[2..]);
+        return bot_hq::restart::worker_cli(&args[1], &args[2..]);
         #[cfg(not(unix))]
         anyhow::bail!("supervised restart is unavailable on this platform");
     }

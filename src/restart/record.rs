@@ -280,13 +280,21 @@ impl Record {
     /// Serialize writers on a separate stable inode. A complete replacement
     /// makes every append visible together, even if a writer dies mid-write.
     pub fn mark(&self, step: &str, detail: &str) -> Result<()> {
+        self.append_milestone(step, detail, true)
+    }
+
+    pub(super) fn try_mark(&self, step: &str, detail: &str) -> Result<()> {
+        self.append_milestone(step, detail, false)
+    }
+
+    fn append_milestone(&self, step: &str, detail: &str, wait: bool) -> Result<()> {
         ensure!(
             !step.is_empty() && step.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
             "invalid restart milestone"
         );
         let guard = private_file(&self.dir.join("state.lock"), true)?;
         ensure!(
-            exclusive(&guard, true)?,
+            exclusive(&guard, wait)?,
             "could not lock restart milestones"
         );
         let mut state = self.milestones()?;

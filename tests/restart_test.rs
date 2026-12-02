@@ -63,9 +63,11 @@ fn export_for_comparison_writes_only_the_requested_file() {
 #[test]
 fn a_malformed_supervisor_invocation_stays_headless() {
     let dir = tempfile::tempdir().unwrap();
-    let out = headless(dir.path(), &["restart-supervisor"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("supervis"));
+    for mode in ["restart-supervisor", "restart-watch", "restart-recover"] {
+        let out = headless(dir.path(), &[mode]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+    }
     assert!(!dir.path().join("data").exists());
 }
 
