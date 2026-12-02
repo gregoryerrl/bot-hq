@@ -630,6 +630,8 @@ pub struct ParticipantInput {
     session_id: Arc<str>,
     tx: mpsc::Sender<OutgoingUserMessage>,
     latest: Arc<std::sync::Mutex<Option<super::turn_status::TurnPage>>>,
+    /// Advanced only when the ring actually releases this input's holder.
+    recovered_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The ring always knows the deal number, even when a missing pump cell is
@@ -648,6 +650,7 @@ impl ParticipantInput {
             session_id: session_id.into(),
             tx,
             latest: Default::default(),
+            recovered_epoch: Default::default(),
         }
     }
 
@@ -827,6 +830,20 @@ impl ParticipantInput {
         }
     }
 
+    pub(crate) fn recovered_epoch(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.recovered_epoch.clone()
+    }
+
+    pub(crate) fn retire_if_idle(&self, epoch: u64) -> bool {
+        let latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+        if latest.as_ref().is_some_and(|page| page.claim_idle(epoch)) {
+            self.recovered_epoch.fetch_max(epoch, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
     pub(crate) fn confirmed_idle(&self, epoch: u64) -> bool {
         self.latest
             .lock()

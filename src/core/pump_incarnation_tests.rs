@@ -184,6 +184,7 @@ mod incarnation_fence {
                     "hands",
                     handle.interrupted_epoch(),
                     handle.incarnation(),
+                    handle.input().recovered_epoch(),
                 )
             };
             let receiver = std::mem::replace(&mut handle.event_rx, mpsc::channel(1).1);

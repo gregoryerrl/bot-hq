@@ -1115,7 +1115,7 @@ async fn spawn_session_handle(
             // completion read one number. Required by `PumpConfig::new`: there is
             // no default for it to fall back to (finding `3de92589`).
             ..PumpConfig::new(session.id.clone(), p.slug.clone(), handles[slot].interrupted_epoch(),
-                handles[slot].incarnation())
+                handles[slot].incarnation(), handles[slot].input().recovered_epoch())
         };
         let storage_clone = storage.clone();
         let ipav_clone = Arc::clone(&ipav);

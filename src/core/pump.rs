@@ -201,6 +201,8 @@ pub struct PumpConfig {
     /// when the line was deleted — so deleting it compiled, and every interrupt
     /// counted as an error again (finding `3de92589`).
     pub interrupted_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The last epoch the ring recovered for this participant's installed input.
+    pub(crate) recovered_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// True while this participant is ORIENTING rather than holding a turn
     /// (rc3 **D21**). Set before the primer goes out, cleared before the ring
     /// hands out turn one.
@@ -259,6 +261,7 @@ impl PumpConfig {
         slug: impl Into<Arc<str>>,
         interrupted_epoch: Arc<std::sync::atomic::AtomicU64>,
         incarnation: Arc<crate::agents::incarnation::Incarnation>,
+        recovered_epoch: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             incarnation,
@@ -280,6 +283,7 @@ impl PumpConfig {
             model_name: String::new(),
             turn_epoch: None,
             interrupted_epoch,
+            recovered_epoch,
             booting: None,
             boot_done: None,
             orienting: None,
@@ -1323,19 +1327,20 @@ pub async fn pump_agent(
     // handover — its first event IS how it learns.
     let mut turn_opened_at = std::time::Instant::now();
 
+    let mut applied_recovery = 0;
     loop {
-        let Some(event) = event_rx.recv().await else { break };
+        let event = event_rx.recv().await;
         let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
 
-        if let AgentEvent::RuntimeIdle(report) = event {
-            // The process itself reached a boundary, even when its result
-            // never reached this pump or carried an older epoch. Text and tool
-            // rows are already durable. Retire only the old turn's scratch;
-            // no pass, done vote, review settlement or successful result is
-            // inferred from idle. A newer bound turn keeps all its state.
-            if last_completed_epoch.is_none_or(|last| last < report.epoch)
-                && turn_epoch.is_none_or(|bound| bound <= report.epoch) {
-                last_completed_epoch = Some(report.epoch);
+        // Only a retirement committed by the ring may discard turn-local
+        // state. Its store precedes the next deal. An idle observation can
+        // already be obsolete while a later page of the SAME epoch is queued.
+        let retired = cfg.recovered_epoch.load(Ordering::Acquire);
+        if retired > applied_recovery {
+            applied_recovery = retired;
+            if last_completed_epoch.is_none_or(|last| last < retired)
+                && turn_epoch.is_none_or(|bound| bound <= retired) {
+                last_completed_epoch = Some(retired);
                 turn_epoch = None;
                 turn_started_at = None;
                 turn_opened_at = std::time::Instant::now();
@@ -1353,6 +1358,9 @@ pub async fn pump_agent(
                     if let Some(flag) = &cfg.in_atomic_tool { flag.store(false, Ordering::Release); }
                 }
             }
+        }
+        let Some(event) = event else { break };
+        if let AgentEvent::RuntimeIdle(report) = event {
             if let (Some(tx), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
                 let command = crate::core::sequencer::SequencerCommand::RuntimeIdle { participant_id, report };
                 if tx.send(command.from_incarnation(&cfg.incarnation)).await.is_err() { return; }
@@ -2791,6 +2799,7 @@ mod tests {
             account_email: None,
             model_name: String::new(),
             turn_epoch: None,
+            recovered_epoch: Default::default(),
             interrupted_epoch: Arc::new(std::sync::atomic::AtomicU64::new(
                 crate::agents::NO_INTERRUPT_EPOCH,
             )),
@@ -2823,6 +2832,56 @@ mod tests {
             ..fast_cfg(slug)
         };
         (cfg, rx)
+    }
+
+    #[tokio::test]
+    async fn a_delayed_idle_for_an_earlier_page_preserves_the_real_completion() {
+        use crate::agents::{ParticipantInput, spawn::PageEpoch, turn_status::RuntimeTurns};
+        use crate::core::sequencer::{SequencerCommand, TurnEnding};
+        use std::sync::atomic::AtomicU64;
+
+        for already_read in [false, true] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring) = cfg_with_ring("worker");
+            let cell = Arc::new(AtomicU64::new(0));
+            cfg.turn_epoch = Some(cell.clone());
+            let (out, mut pages) = mpsc::channel(2);
+            let input = ParticipantInput::new(cfg.session_id.clone(), out);
+            cfg.recovered_epoch = input.recovered_epoch();
+            let (events, stream) = mpsc::channel(8);
+            let session = cfg.session_id.clone();
+            let pump = tokio::spawn(pump_agent(cfg, stream, storage.clone(), state));
+            let mut runtime = RuntimeTurns::default();
+            let mut delayed = None;
+            for body in ["first page", "second page"] {
+                let row = storage.post_to_channel(session.clone(), "user", None,
+                    MessageKind::Text.as_str(), body, None).await.unwrap();
+                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number: 7, cell: Some(&cell) })).await);
+                if body == "first page" {
+                    runtime.input(pages.recv().await.unwrap().page, true);
+                    delayed = runtime.idle();
+                } else if already_read {
+                    runtime.input(pages.recv().await.unwrap().page, true);
+                }
+            }
+            // B is either still queued outside the connector, or has actively
+            // revoked A. Its actual output follows A's delayed report.
+            let vote = || AgentEvent::ToolUse {
+                id: "done".into(), name: "mcp__bot-hq-signaling__peer_ack".into(),
+                input: serde_json::json!({"final": true}),
+            };
+            if already_read { events.send(vote()).await.unwrap(); }
+            events.send(AgentEvent::RuntimeIdle(delayed.unwrap())).await.unwrap();
+            let SequencerCommand::RuntimeIdle { report, .. } = next_wire(&mut ring).await else { panic!("expected idle observation") };
+            report.confirm();
+            assert!(!input.retire_if_idle(7));
+            if !already_read { events.send(vote()).await.unwrap(); }
+            events.send(turn_end()).await.unwrap();
+            let SequencerCommand::TurnComplete { epoch, ending, .. } = next_wire(&mut ring).await else { panic!("expected the genuine completion") };
+            assert_eq!((epoch, ending), (7, TurnEnding::Done), "second page already read: {already_read}");
+            drop(events);
+            pump.await.unwrap();
+        }
     }
 
     /// A plain end-of-turn event.

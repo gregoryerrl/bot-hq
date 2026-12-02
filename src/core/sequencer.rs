@@ -1678,16 +1678,6 @@ impl RingState {
     ) -> bool {
         report.confirm();
         let epoch = report.epoch;
-        if !deps
-            .inputs
-            .get(&id)
-            .is_some_and(|input| input.confirmed_idle(epoch))
-        {
-            return false;
-        }
-        if let Some(owner) = owner {
-            owner.end_command_epoch(epoch);
-        }
         let why = match self.discarded {
             Some((waiting, carried)) if waiting == epoch => {
                 format!("receiving a completion for turn {carried}")
@@ -1700,7 +1690,11 @@ impl RingState {
             // waiting for the UI health to cross the stall threshold.
             _ => "the runtime ended without a matching completion".into(),
         };
-        self.recover_idle_holder(deps, id, epoch, why).await
+        let retired = self.recover_idle_holder(deps, id, epoch, why).await;
+        if retired {
+            if let Some(owner) = owner { owner.end_command_epoch(epoch); }
+        }
+        retired
     }
 
     async fn check_stalled(&mut self, deps: &SequencerDeps, slug: &str, epoch: u64) -> bool {
@@ -1745,7 +1739,7 @@ impl RingState {
             || !deps
                 .inputs
                 .get(&id)
-                .is_some_and(|input| input.confirmed_idle(epoch))
+                .is_some_and(|input| input.retire_if_idle(epoch))
         {
             return false;
         }
@@ -14139,7 +14133,7 @@ mod tests {
         let cell = Arc::new(AtomicU64::new(0));
         deps.epochs.insert(id, cell.clone());
         let stamp = Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH));
-        let mut cfg = PumpConfig::new(deps.session_id.clone(), "worker", stamp.clone(), Incarnation::new());
+        let mut cfg = PumpConfig::new(deps.session_id.clone(), "worker", stamp.clone(), Incarnation::new(), deps.inputs[&id].recovered_epoch());
         let bridge = SignalingBridge::new();
         let mut health = bridge.subscribe();
         cfg.bridge = Some(bridge);
@@ -14287,6 +14281,7 @@ mod tests {
             "worker",
             Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH)),
             owner.clone(),
+            deps.inputs[&id].recovered_epoch(),
         );
         cfg.participant_id = Some(id);
         cfg.turn_epoch = Some(epoch);

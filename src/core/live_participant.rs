@@ -202,6 +202,7 @@ impl CandidateDraft {
                 self.p.slug.clone(),
                 handle.interrupted_epoch(),
                 handle.incarnation(),
+                handle.input().recovered_epoch(),
             )
         };
         Ok(LiveCandidate {

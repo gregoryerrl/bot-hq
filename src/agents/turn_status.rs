@@ -45,14 +45,29 @@ impl TurnPage {
         }
     }
 
+    fn observation(&self, epoch: u64) -> Option<Arc<AtomicU8>> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.idle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+    }
+
+    #[cfg(test)]
     pub(crate) fn confirmed_idle(&self, epoch: u64) -> bool {
-        self.epoch == epoch
-            && self
-                .idle
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .upgrade()
-                .is_some_and(|seen| seen.load(Ordering::Acquire) == ORDERED)
+        self.observation(epoch)
+            .is_some_and(|seen| seen.load(Ordering::Acquire) == ORDERED)
+    }
+
+    /// Revocation and retirement compete for the same ordered observation.
+    /// Once consumed, a delayed report cannot re-arm it.
+    pub(crate) fn claim_idle(&self, epoch: u64) -> bool {
+        self.observation(epoch).is_some_and(|seen| {
+            seen.compare_exchange(ORDERED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
     }
 }
 
