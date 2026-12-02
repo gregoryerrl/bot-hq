@@ -111,6 +111,7 @@ impl SignalingBridge {
         request_id: &str,
         text: &str,
     ) -> Result<Value> {
+        let _admission = self.restart_barrier.admit()?;
         use sha2::{Digest, Sha256};
         anyhow::ensure!(
             target != claim.actor.session_id,

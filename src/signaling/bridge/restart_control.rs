@@ -113,7 +113,7 @@ impl SignalingBridge {
     }
 
     #[cfg(unix)]
-    pub(crate) fn close_restart_cancellation(&self, id: &str) -> Result<()> {
+    pub(crate) fn try_close_restart(&self, id: &str) -> Result<bool> {
         let mut active = self
             .restarts
             .active
@@ -124,8 +124,74 @@ impl SignalingBridge {
             .filter(|a| a.id == id)
             .context("restart no longer active")?;
         ensure!(!*job.cancel.borrow(), "restart cancelled");
+        if !self.restart_barrier.try_close(id)? {
+            return Ok(false);
+        }
         job.closed = true;
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    async fn restart_drain_round(&self) -> Result<()> {
+        let rings = self.session_sequencer.lock().await.clone();
+        let replies =
+            futures::future::try_join_all(rings.into_iter().map(|(session, tx)| async move {
+                let (ack, reply) = tokio::sync::oneshot::channel();
+                tx.send(crate::core::sequencer::SequencerCommand::RestartDrain(ack))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("ring {session} ended before the restart drain")
+                    })?;
+                ensure!(!reply.await?, "ring {session} has work in flight");
+                Ok::<_, anyhow::Error>(())
+            }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), replies)
+            .await
+            .context("restart ring drain timed out")??;
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn drain_for_restart(&self, id: &str) -> Result<()> {
+        self.restart_drain_round().await?;
+        self.restart_barrier.park_deals(id)?;
+        self.restart_drain_round().await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn reopen_restart(self: &Arc<Self>, id: &str) {
+        if !self.restart_barrier.open(id) {
+            return;
+        }
+        if let Some(job) = self
+            .restarts
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|a| a.id == id)
+        {
+            job.closed = false;
+        }
+        let rings = self.session_sequencer.lock().await.clone();
+        for (session, tx) in rings {
+            let bridge = self.clone();
+            tokio::spawn(async move {
+                if tx
+                    .send(crate::core::sequencer::SequencerCommand::RestartOpen)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                bridge.rearm_temporary_halt_for(&session).await;
+                if let Some(core) = bridge.app_state.get().and_then(Weak::upgrade) {
+                    if core.staged_response(&session).await.is_some() {
+                        bridge.notify_ring_stage(&session, true).await;
+                    }
+                }
+            });
+        }
     }
 
     #[cfg(unix)]

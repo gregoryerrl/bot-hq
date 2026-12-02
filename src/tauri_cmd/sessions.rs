@@ -734,6 +734,7 @@ pub async fn create_session(
     // Effort/ultracode/worktree picks (bundled — see SessionCreateOptions).
     options: SessionCreateOptions,
 ) -> Result<SessionInfo, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     let session = create_session_record(&core, SessionCreateInput {
         id: id.clone(), title, repo_path, project, multi_participant,
         slot0_model_id, slot1_model_id, options,
@@ -1216,6 +1217,7 @@ pub async fn respawn_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.ensure_session_started(&session_id).await?;
     Ok(())
 }
@@ -1235,6 +1237,7 @@ pub async fn reopen_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.reopen_session(&session_id).await?;
     Ok(())
 }
@@ -1331,6 +1334,7 @@ pub async fn resume_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.resume_session(&session_id).await?;
     Ok(())
 }
@@ -1345,6 +1349,7 @@ pub async fn restart_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.restart_session(&session_id).await?;
     Ok(())
 }

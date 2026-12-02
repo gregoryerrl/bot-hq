@@ -29,6 +29,7 @@ pub async fn resolve_choice(
     picked: String,
     confirm_stale: bool,
 ) -> Result<ResolveResult, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     use crate::signaling::ResolveOutcome;
     let outcome = core.resolve_choice(&choice_id, picked, confirm_stale).await?;
     Ok(match outcome {
@@ -128,6 +129,7 @@ pub async fn send_user_response(
     text: String,
     picks: Vec<StagedPick>,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     // Startup BEFORE any pick resolves (EYES U2): the picks record first and
     // the message posts last, so a send that failed on a dormant session
     // would already have applied its answers. Idempotent; refuses a closed row.
@@ -164,6 +166,7 @@ pub async fn stage_user_response(
     text: String,
     picks: Vec<StagedPick>,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.stage_user_response(
         &session_id,
         &text,
@@ -181,6 +184,7 @@ pub async fn unstage_user_response(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.unstage_user_response(&session_id).await;
     Ok(())
 }

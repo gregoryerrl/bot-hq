@@ -955,6 +955,7 @@ impl SignalingBridge {
         &self, choice_id: &str, picked: String, confirm_stale: bool,
         claim: Option<&super::control_claim::ControlClaim>,
     ) -> Result<ResolveOutcome> {
+        let _admission = self.restart_barrier.admit()?;
         let picked = if claim.is_some() { crate::policy::secret_scan::redact_string(picked) } else { picked };
         let actor = claim.map(|c| &c.actor);
         // SAFETY GATE: a gated command whose requesting agent has moved on
@@ -1762,6 +1763,7 @@ impl SignalingBridge {
         // was cut off in is found at boot. A claim that fails means a run is
         // in progress or done — nothing runs twice, and this is not a refusal
         // of the gate, so no refusal is recorded.
+        let Ok(_admission) = self.restart_barrier.admit() else { return GateRunOutcome::Unchanged; };
         if let Some(storage) = self.storage.lock().await.clone() {
             let claim = match authority {
                 GateRunAuthority::UserApproval => storage.claim_gate_run(choice_id).await,
@@ -2767,6 +2769,8 @@ impl SignalingBridge {
             tracing::debug!(session_id, gate_waits, "temporary halt expired behind an open gate; re-checking in 30 s");
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
+        let Ok(_admission) = self.restart_barrier.admit() else {return;};
+        if storage.session_halt_wake_at(session_id).await.ok().flatten().as_deref()!=Some(wake_at) {return;}
         let declared = storage
             .session_halt(session_id)
             .await
@@ -3017,6 +3021,32 @@ mod tests {
 
     use super::*;
     use crate::policy::ViolationOutcome;
+
+    #[tokio::test]
+    async fn restart_barrier_preserves_both_gate_authorities_for_later_claim() {
+        let bridge=SignalingBridge::new();
+        let storage=Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1","fixture",None).await.unwrap();
+        if storage.participant_by_slug("s1","hands").await.unwrap().is_none() {
+            storage.insert_participant("s1","hands","Fixture",None,None,r#"["edit_files","run_bash"]"#,"active",0).await.unwrap();
+        }
+        storage.insert_tray_entry("s1","human","hands",crate::storage::QuestionKind::Approval,
+            "fixture",Some(&["Approve".into(),"Reject".into()]),None,Some("printf fixture")).await.unwrap();
+        storage.answer_tray_entry("human","Approve").await.unwrap();
+        let row=storage.post_to_channel("s1","system",None,"system_notice","fixture review",None).await.unwrap().message_id();
+        storage.insert_queued_gate_with_approval("s1","auto","hands","fixture","printf fixture",false).await.unwrap();
+        storage.set_tray_body_row("auto",row).await.unwrap();
+        assert!(storage.mark_auto_gate_reviewed("auto",row).await.unwrap());
+        assert!(bridge.restart_barrier.try_close("r-test").unwrap());
+        for (id,auth) in [("human",GateRunAuthority::UserApproval),("auto",GateRunAuthority::ReviewedAuto{body_row_id:row})] {
+            assert!(matches!(bridge.run_authorized_gate("s1",id,"printf fixture",&mut String::new(),true,auth).await,GateRunOutcome::Unchanged));
+            assert!(storage.get_tray_entry(id).await.unwrap().unwrap().run_started_at.is_none());
+        }
+        assert!(bridge.restart_barrier.open("r-test"));
+        assert!(storage.claim_gate_run("human").await.unwrap());
+        assert!(storage.claim_auto_gate_run("auto",row).await.unwrap());
+    }
 
     #[tokio::test]
     async fn an_expired_duplicate_cannot_refuse_an_already_claimed_run() {

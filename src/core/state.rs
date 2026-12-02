@@ -625,6 +625,7 @@ impl AppState {
     }
 
     async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool) -> Result<()> {
+        let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // Fast path: already running AND healthy. A handle whose supervisor has
         // terminated (permanent API error / exhausted retry budget) lingers in
@@ -2001,6 +2002,7 @@ impl AppState {
 
     async fn broadcast_as_inner(&self, session_id: &str, text: &str, send: UserSend, authored: Authored,
         claim: Option<&crate::signaling::ControlClaim>) -> Result<()> {
+        let _admission = self.bridge.restart_barrier.admit()?;
         // The paste gate, FIRST — before any respawn work is spent on a
         // message that will be refused. s-f6a441ff: a 2,977,078-byte paste of
         // prod logs was accepted, delivered, and lodged in both participants'
@@ -2187,6 +2189,7 @@ impl AppState {
         picks: Vec<StagedPick>,
         send: UserSend,
     ) -> Result<()> {
+        let _admission = self.bridge.restart_barrier.admit()?;
         // Same paste gate as `broadcast`, checked BEFORE the picks resolve —
         // a Send refused halfway would consume the staged answers and drop the
         // message, leaving the user unsure what landed. Refuse whole instead:
@@ -2298,6 +2301,7 @@ impl AppState {
         text: &str,
         picks: Vec<StagedPick>,
     ) -> Result<()> {
+        let _admission = self.bridge.restart_barrier.admit()?;
         // The paste gate applies at STAGE time so the user hears the refusal
         // immediately, not minutes later at a boundary they aren't watching.
         if let Some(refusal) = Self::oversized_message_refusal(text.len()) {
@@ -2363,6 +2367,7 @@ impl AppState {
     /// the content is restored and the ring re-flagged, so the user's
     /// message survives to the next boundary instead of vanishing.
     pub async fn deliver_staged(&self, session_id: &str) {
+        let Ok(_admission) = self.bridge.restart_barrier.admit() else {return;};
         let Some((text, picks)) = self.staged_responses.lock().await.remove(session_id) else {
             return;
         };

@@ -1009,6 +1009,8 @@ pub enum SequencerCommand {
     /// Ordered behind the connector's ordinary completions through its pump.
     RuntimeIdle { participant_id: i64, report: crate::agents::turn_status::RuntimeIdle },
     CheckStalled { slug: String, epoch: u64 },
+    RestartDrain(tokio::sync::oneshot::Sender<bool>),
+    RestartOpen,
     /// Host lifecycle shutdown, acknowledged after the ring stops dealing.
     SessionEnded(tokio::sync::oneshot::Sender<()>),
     /// Process-origin control. Keep this envelope through deferred/paused/
@@ -1475,6 +1477,7 @@ impl HeldRelease {
 
 #[derive(Default)]
 struct RingState {
+    restart_pending: Option<(bool,bool)>,
     boundary: Option<BoundaryState>,
     /// The turn in flight. `None` is "the cycle has not started", which is also
     /// what `next_active_participant` reads as "reset to the front".
@@ -2338,6 +2341,12 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             done.store(true, std::sync::atomic::Ordering::Release);
             continue;
         }
+        if let SequencerCommand::RestartDrain(ack) = cmd {
+            let busy=state.holder.is_some() || state.winding_down.is_some() || state.boundary.is_some() ||
+                state.boot_hold || state.restart_pending.is_some() || !state.deferred.is_empty();
+            let _=ack.send(busy);
+            continue;
+        }
         if let SequencerCommand::RosterBoundary(command) = cmd {
             handle_roster_boundary(&mut deps, &mut rx, &mut state, command).await;
             continue;
@@ -2396,6 +2405,12 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         }
         match cmd {
             SequencerCommand::StageDeliveryFinished(_) | SequencerCommand::SessionEnded(_) => unreachable!("handled before holds"),
+            SequencerCommand::RestartDrain(_) => unreachable!("handled before holds"),
+            SequencerCommand::RestartOpen => {
+                if let Some((user, reset)) = state.restart_pending.take() {
+                    advance_turn(&deps, &mut rx, &mut state, user, reset).await;
+                }
+            }
             SequencerCommand::FromIncarnation { .. } => unreachable!("nested incarnation envelope"),
             SequencerCommand::RosterBoundary(_) => unreachable!("handled above the pause gate"),
             SequencerCommand::TurnComplete { participant_id, epoch, ending } => {
@@ -3505,6 +3520,12 @@ async fn advance_turn(
     user_spoke: bool,
     restarts_rotation: bool,
 ) {
+    if deps.bridge.as_ref().is_some_and(|b| b.restart_barrier.deals_parked()) {
+        let pending=state.restart_pending.get_or_insert((false,false));
+        pending.0 |= user_spoke;
+        pending.1 |= restarts_rotation;
+        return;
+    }
     if let Some(boundary) = state.boundary.as_mut() {
         boundary.retain_advance(user_spoke, restarts_rotation);
         return;

@@ -270,10 +270,12 @@ pub(crate) async fn wait_for_build(
     }
 }
 
-pub(super) async fn output(child: Child, timeout: Duration) -> io::Result<Output> {
+pub(super) async fn output(child: Child, timeout: Duration, admission: Option<std::sync::Arc<crate::restart::barrier::Input>>) -> io::Result<Output> {
     let mut owner = OwnedChild::new(child);
     let (cancel, mut cancelled) = oneshot::channel::<()>();
     let worker = tokio::spawn(async move {
+        // Disconnect drops the request future; process cleanup still owns admission.
+        let _admission = admission;
         let mut stdout = owner.child.stdout.take().expect("piped stdout");
         let mut stderr = owner.child.stderr.take().expect("piped stderr");
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -321,6 +323,26 @@ pub(super) async fn output(child: Child, timeout: Duration) -> io::Result<Output
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn restart_barrier_waits_for_cleanup_after_the_request_disconnects() {
+        use std::sync::Arc;
+        let gate=Arc::new(crate::restart::barrier::Barrier::default());
+        let lease=Arc::new(gate.admit().unwrap());
+        let child=crate::process::tokio_command("/bin/sleep").arg("20").process_group(0)
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let pid=child.id().unwrap();
+        let run=tokio::spawn(output(child,Duration::from_secs(30),Some(lease)));
+        tokio::time::timeout(Duration::from_secs(3),async {
+            while !CHILD_PIDS.lock().unwrap().contains(&pid) {tokio::task::yield_now().await;}
+        }).await.unwrap();
+        run.abort();
+        let _=run.await;
+        assert!(!gate.try_close("r-fixture").unwrap());
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while !gate.try_close("r-fixture").unwrap() {tokio::time::sleep(Duration::from_millis(20)).await;}
+        }).await.unwrap();
+        assert!(crate::process::is_gone(pid));
+    }
     use crate::policy::tool_gate::run_in_repo;
     use std::path::Path;
 

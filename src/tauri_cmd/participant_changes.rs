@@ -106,6 +106,7 @@ pub async fn change_session_participant(
     revision: i64,
     request: ParticipantChangeRequest,
 ) -> Result<ParticipantChangeView, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.change_participant(&session_id, &request_id, revision, request)
         .await?
         .try_into()
@@ -118,6 +119,7 @@ pub async fn cancel_session_participant_change(
     session_id: String,
     request_id: String,
 ) -> Result<bool, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     Ok(core
         .cancel_participant_change(&session_id, &request_id)
         .await?)

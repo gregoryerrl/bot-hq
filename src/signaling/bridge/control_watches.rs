@@ -412,6 +412,7 @@ impl WatchEngine {
     /// The wake: claim (or resume an undelivered claim), write the notice
     /// once, recheck everything at the release boundary, then release.
     pub async fn try_fire(&self, bridge: &SignalingBridge, storage: &Storage, watch_id: i64) -> FireOutcome {
+        let Ok(_admission) = bridge.restart_barrier.admit() else {return FireOutcome::Deferred("application restart");};
         let watch = match storage.control_watch_by_id(watch_id).await {
             Ok(Some(w)) => w,
             Ok(None) => return FireOutcome::NothingPending,

@@ -247,6 +247,16 @@ impl SignalingBridge {
         let audit = storage
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
+        let _admission = match &request {
+            AppControlRequest::Create {..} | AppControlRequest::Reopen {..} | AppControlRequest::Start {..} | AppControlRequest::Resume {..} |
+            AppControlRequest::Answer {..} | AppControlRequest::Send {..} | AppControlRequest::ChangeParticipant {..} | AppControlRequest::CancelParticipantChange {..} => {
+                match self.restart_barrier.admit() {
+                    Ok(lease) => Some(lease),
+                    Err(e) => { storage.finish_control_audit(audit,Some(&e.to_string())).await?; return Err(e); }
+                }
+            }
+            _ => None,
+        };
         let result = match request {
             AppControlRequest::Restart(o) => self.control_restart(&storage,&actor,o,claim.as_ref(),audit).await,
             AppControlRequest::RestartCancel {restart_id} => self.restart_cancel(&storage,&restart_id,claim.as_ref().unwrap(),audit).await,

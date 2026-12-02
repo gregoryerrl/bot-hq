@@ -508,13 +508,14 @@ pub async fn run_in_repo(
     timeout: Duration,
     envs: &[(&str, &str)],
 ) -> CommandOutput {
-    run_in_repo_with_spawn(command,cwd,timeout,envs,None).await
+    run_in_repo_with_spawn(command,cwd,timeout,envs,None,None).await
 }
 
 pub(crate) type CheckedSpawn<'a> = &'a (dyn Fn(&mut tokio::process::Command) -> std::io::Result<tokio::process::Child> + Send + Sync);
 
 pub(crate) async fn run_in_repo_with_spawn(
     command: &str, cwd: &Path, timeout: Duration, envs: &[(&str,&str)], spawn: Option<CheckedSpawn<'_>>,
+    _admission: Option<std::sync::Arc<crate::restart::barrier::Input>>,
 ) -> CommandOutput {
     // The agent's own shell, not a fixed one — see `gate_shell`. (Round 7's
     // sh→bash for s-06a3c60b was the same lesson one shell short: macOS's bash
@@ -531,7 +532,7 @@ pub(crate) async fn run_in_repo_with_spawn(
             code: -1,
         };
     }
-    run_in_shell_with_spawn(&gate_shell(), command, cwd, timeout, envs, spawn).await
+    run_in_shell_with_spawn(&gate_shell(), command, cwd, timeout, envs, spawn, _admission).await
 }
 
 /// Env pairs for a gated command run on behalf of `session_id` — the one
@@ -551,11 +552,12 @@ async fn run_in_shell(
     timeout: Duration,
     envs: &[(&str, &str)],
 ) -> CommandOutput {
-    run_in_shell_with_spawn(shell,command,cwd,timeout,envs,None).await
+    run_in_shell_with_spawn(shell,command,cwd,timeout,envs,None,None).await
 }
 
 async fn run_in_shell_with_spawn(
     shell: &str, command: &str, cwd: &Path, timeout: Duration, envs: &[(&str,&str)], spawn: Option<CheckedSpawn<'_>>,
+    _admission: Option<std::sync::Arc<crate::restart::barrier::Input>>,
 ) -> CommandOutput {
     let mut cmd = crate::process::tokio_command(shell);
     // A gated command is the user's own approved shell line, so it must
@@ -634,7 +636,7 @@ async fn run_in_shell_with_spawn(
         }
     };
     #[cfg(unix)]
-    let result = super::command_run::output(child, timeout).await;
+    let result = super::command_run::output(child, timeout, _admission).await;
     #[cfg(not(unix))]
     let result = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(result) => result,

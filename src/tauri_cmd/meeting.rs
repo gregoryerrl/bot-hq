@@ -221,6 +221,7 @@ pub async fn meeting_start(
     hold_work: bool,
     attempt: String,
 ) -> Result<crate::meeting::runtime::StartedView, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.meetings.claim_start(&session_id, &attempt).map_err(|e| AppError::Validation(format!("{e:#}")))?;
     if hold_work {
         core.set_work_hold(&session_id, true).await
@@ -289,6 +290,7 @@ pub async fn meeting_connect(
     attempt: String,
     offer_sdp: String,
 ) -> Result<crate::meeting::runtime::ConnectView, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     let facts = machine_facts(&core, &session_id).await?;
     core.meetings.connect_run(&session_id, run_id, &attempt, &offer_sdp, facts).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
@@ -303,6 +305,7 @@ pub async fn meeting_send_text(
     attempt: String,
     text: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.meetings.send_text(&session_id, run_id, &attempt, &text, &event_sink(app)).await.map_err(|e| AppError::Internal(format!("{e:#}")))
 }
 
@@ -333,6 +336,7 @@ pub async fn meeting_resume(
     hold_work: bool,
     attempt: String,
 ) -> Result<crate::meeting::runtime::StartedView, AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     core.meetings.claim_start(&session_id, &attempt).map_err(|e| AppError::Validation(format!("{e:#}")))?;
     if hold_work {
         core.set_work_hold(&session_id, true).await

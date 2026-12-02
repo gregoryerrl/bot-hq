@@ -179,6 +179,7 @@ impl SignalingBridge {
                 .execute_gated_with(session, command, timeout, &[])
                 .await;
         };
+        let admission = Arc::new(self.restart_barrier.admit()?);
         let (registration, mut stopped) = context
             .owner
             .attach_command(context.ticket)
@@ -227,7 +228,7 @@ impl SignalingBridge {
                 let envs = tool_gate::session_envs(&context.session);
                 let envs: Vec<_> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 let out =
-                    tool_gate::run_in_repo_with_spawn(&command, &cwd, timeout, &envs, Some(&spawn))
+                    tool_gate::run_in_repo_with_spawn(&command, &cwd, timeout, &envs, Some(&spawn), Some(admission.clone()))
                         .await;
                 Ok::<_, anyhow::Error>(GatedRun {
                     text: format_command_output(&out),

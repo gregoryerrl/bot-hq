@@ -503,6 +503,7 @@ struct CloseGateState {
 
 /// Shared signaling state.
 pub struct SignalingBridge {
+    pub(crate) restart_barrier: Arc<crate::restart::barrier::Barrier>,
     #[cfg(unix)]
     restarts: restart_control::Coordinator,
     /// Serialize identical gate preparations, including hook/MCP retries.
@@ -841,6 +842,7 @@ impl SignalingBridge {
         // recv loop on slow work (it hands off to a serial worker).
         let (event_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
+            restart_barrier: Default::default(),
             #[cfg(unix)]
             restarts: Default::default(),
             event_tx,

@@ -1,4 +1,5 @@
 //! Building and qualifying a revision of the running application.
+pub(crate) mod barrier;
 #[cfg(unix)]
 pub mod admission;
 #[cfg(unix)]

@@ -98,6 +98,24 @@ async fn routine_direct_output_is_not_rebroadcast_to_the_channel() {
 }
 
 #[tokio::test]
+async fn restart_barrier_respects_a_direct_command_waiting_at_spawn() {
+    let f=gate_fixture().await;
+    let spawn=f.state.bridge.block_direct_spawn();
+    let gate=&f.state.bridge.restart_barrier;
+    let task=run(&f,"printf admission-fixture");
+    tokio::time::timeout(Duration::from_secs(3),spawn.entered.notified()).await.unwrap();
+    assert!(!gate.try_close("r-fixture").unwrap());
+    spawn.release.notify_one();
+    let result=task.await.unwrap();
+    assert!(result.to_string().contains("admission-fixture"));
+    assert!(gate.try_close("r-fixture").unwrap());
+    let refused=tokio::time::timeout(Duration::from_secs(3),rpc(&f.state,"token-hands","printf another-fixture",false)).await.unwrap();
+    assert!(refused.to_string().contains("restarting"),"{refused}");
+    assert!(gate.open("r-fixture"));
+    f.end().await;
+}
+
+#[tokio::test]
 async fn every_issuer_interrupt_stops_direct_work_and_records_unknown_outcome() {
     // A TEMPORARY halt's interrupt included, on purpose (feedback #139): it
     // keeps the commands a Codex participant's own exec sessions run, never

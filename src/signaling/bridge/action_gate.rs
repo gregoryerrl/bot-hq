@@ -1655,6 +1655,7 @@ impl SignalingBridge {
         timeout: std::time::Duration,
         extra_envs: &[(&str, &str)],
     ) -> Result<GatedRun> {
+        let admission = Arc::new(self.restart_barrier.admit()?);
         let cwd = self.session_working_repo(session_id).await.ok_or_else(|| {
             anyhow::anyhow!(
                 "action_gate: session {session_id} has no working_repo_path — cannot execute `{command}`"
@@ -1666,7 +1667,7 @@ impl SignalingBridge {
         let session = tool_gate::session_envs(session_id);
         let mut envs: Vec<(&str, &str)> = session.iter().map(|(k, v)| (*k, v.as_str())).collect();
         envs.extend_from_slice(extra_envs);
-        let out = tool_gate::run_in_repo(command, &cwd, timeout, &envs).await;
+        let out = tool_gate::run_in_repo_with_spawn(command, &cwd, timeout, &envs, None, Some(admission)).await;
         Ok(GatedRun { text: format_command_output(&out), exit_code: out.code, stdout: out.stdout })
     }
 

@@ -59,6 +59,7 @@ pub async fn broadcast_message(
     session_id: String,
     text: String,
 ) -> Result<(), AppError> {
+    let _admission = core.bridge.restart_barrier.admit()?;
     // The user's Send waits for the roster (EYES U2 / 2b1592e0): the view's
     // mount respawns a dormant session in the background, and a Send in the
     // seconds after a relaunch used to fail with "no live session" and need

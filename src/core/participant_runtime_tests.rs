@@ -317,6 +317,35 @@ async fn driver_restart_retries_keep_the_first_result_and_reject_other_input() {
     f.end().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_barrier_refuses_input_and_replays_a_parked_deal_on_abort() {
+    let mut f=driver_fixture(true).await;
+    let bridge=f.state.bridge.clone();
+    let barrier=&bridge.restart_barrier;
+    let lease=barrier.admit().unwrap();
+    assert!(!barrier.try_close("r-fixture").unwrap());
+    drop(lease);
+    assert!(barrier.try_close("r-fixture").unwrap());
+    let error=driver_rpc(&f.state,serde_json::json!({"action":"send","session_id":"s1","request_id":"during-stop","text":"refused-marker"})).await.unwrap_err();
+    assert!(error.to_string().contains("restarting"));
+    assert!(f.state.stage_user_response("s1","refused-marker",vec![]).await.is_err());
+    assert!(f.state.staged_response("s1").await.is_none());
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content LIKE '%refused-marker%'").fetch_one(f.state.storage.pool()).await.unwrap();
+    assert_eq!(count,0);
+    bridge.drain_for_restart("r-fixture").await.unwrap();
+    f.state.storage.post_to_channel("s1","system",None,"system_notice","durable restart fixture",None).await.unwrap();
+    f.ring.send(SequencerCommand::Summon{participant_id:f.rows[0].id}).await.unwrap();
+    let (ack,reply)=oneshot::channel();
+    f.ring.send(SequencerCommand::RestartDrain(ack)).await.unwrap();
+    assert!(reply.await.unwrap(), "the drain must see the parked deal");
+    assert!(f.seats[0].input.try_recv().is_err());
+    bridge.reopen_restart("r-fixture").await;
+    let turn=tokio::time::timeout(Duration::from_secs(3),f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains("durable restart fixture"));
+    f.end().await;
+}
+
 /// A fixture whose first participant holds a live turn: the user's message
 /// was handed to it, so a direct command it asks for runs inside that turn.
 #[cfg(unix)]
