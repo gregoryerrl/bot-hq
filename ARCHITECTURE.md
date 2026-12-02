@@ -81,6 +81,15 @@ multi-thread runtime. Tauri owns the OS main thread.
 
 ## Process model
 
+The provider record reader can recover the last observed call size from a
+participant's recorded conversation ID and account directory. For Claude it
+sums new, cache-read and cache-creation input on the last main-conversation
+assistant call. For Codex it takes the last call's input and window from the
+same token-count event. The account meter has its own provider timestamp and
+can come from another thread in that home. Reads use pinned regular files,
+a bounded directory index and a bounded tail. Missing or unreadable evidence
+has an explicit reason.
+
 ```
                     ┌────────────────────────────────────────┐
                     │  bot-hq (Rust binary, main thread)     │

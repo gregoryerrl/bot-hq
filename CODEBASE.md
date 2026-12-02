@@ -67,6 +67,10 @@ table is §14.
 
 ## A. Agent runtime — `src/agents/`
 
+`src/agents/usage_records.rs` reads timestamped provider usage from the end of
+account-scoped session files. `src/agents/usage_records/tests.rs` exercises
+thread attribution, provider resets, transcript selection and the read bounds.
+
 **What it does.** Builds, launches, feeds and reads one `claude-code` subprocess
 per session participant: argv/env/`--settings` assembly, stream-json stdout →
 `AgentEvent`, stdin writes, retry supervision, the capability model, and the

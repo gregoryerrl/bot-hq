@@ -317,7 +317,7 @@ pub fn used_tokens_of(usage: &serde_json::Value) -> Option<u64> {
     if present.is_empty() {
         return None;
     }
-    Some(present.into_iter().sum())
+    present.into_iter().try_fold(0u64, u64::checked_add)
 }
 
 fn parse_context_usage(

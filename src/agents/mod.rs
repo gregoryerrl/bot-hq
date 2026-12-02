@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod protocol;
 pub mod spawn;
 pub mod turn_status;
+pub mod usage_records;
 
 pub use capability::{Capability, CapabilitySet, ResolvedCapabilities};
 pub use capability_prompt::{PeerFact, RosterFacts};

@@ -149,6 +149,14 @@ impl RepoReads {
     }
 
     fn entries(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        self.entries_up_to(path, MAX_ENTRIES)
+    }
+
+    /// Children beneath a pinned directory. One extra entry tells the caller
+    /// that its budget ended before enumeration did.
+    pub(crate) fn entries_up_to(&self, path: &Path, limit: usize) -> Result<Vec<PathBuf>> {
+        ensure!(path.components().all(|p| matches!(p, Component::Normal(_) | Component::CurDir))
+            && !self.excluded(path), "directory outside the read scope");
         let directory = self.open(path)?;
         ensure!(directory.metadata()?.is_dir(), "helper list requires a directory");
         #[cfg(unix)]
@@ -176,13 +184,33 @@ impl RepoReads {
                 let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                 if name==b"." || name==b".." {continue;}
                 entries.push(path.join(std::ffi::OsStr::from_bytes(name)));
-                if entries.len()>MAX_ENTRIES {break;}
+                if entries.len()>limit {break;}
             }
             entries.sort();
             Ok(entries)
         }
         #[cfg(not(unix))]
         anyhow::bail!("descriptor-relative helper reads unavailable")
+    }
+
+    /// Open a plain file for a caller that seeks a bounded distance from its
+    /// end. The descriptor is safe to use after a rename of any ancestor.
+    #[cfg(unix)]
+    pub(crate) fn seekable_file(&self, path: &Path) -> Result<Option<File>> {
+        ensure!(path.components().all(|p| matches!(p, Component::Normal(_)))
+            && !self.excluded(path), "file outside the read scope");
+        let file = match Self::walk(&self.directory, path)? {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(file.metadata()?.is_file(), "expected a regular file");
+        Ok(Some(file))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn seekable_file(&self, _: &Path) -> Result<Option<File>> {
+        anyhow::bail!("descriptor-relative reads unavailable")
     }
 
     /// The whole of one regular file, as its bytes are: read through the
