@@ -50,6 +50,16 @@ use futures::future::BoxFuture;
 pub const KEPT_VARIABLES: &[&str] =
     &["HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LC_ALL", "LC_CTYPE"];
 
+/// The variable that names the config folder a `claude` command runs under:
+/// the account it is signed in as, and with it the background service, the
+/// list of sessions, the sessions' records and the trusted checkouts of that
+/// folder (measured on 2.1.334: each is kept per folder, and a command under
+/// one folder reaches no session of another). It is never kept from the
+/// app's own environment ([`KEPT_VARIABLES`]): a run is given it only when
+/// the run was started on a saved model row that names a folder, and then
+/// every command of that run is given the same value, for the run's life.
+pub const ACCOUNT_VARIABLE: &str = "CLAUDE_CONFIG_DIR";
+
 /// How a run of the command ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ran {
@@ -322,15 +332,32 @@ fn checked_short_id(short_id: &str) -> Result<&str, String> {
 pub struct TaskSelection {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// A saved model row's id, in place of a model name: the row's model name
+    /// is what the command line is given, and the row's config folder is
+    /// what the run runs under. Resolved by the runner before a start is
+    /// written down; never given to `claude` itself. Selections written
+    /// before it existed read as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 impl TaskSelection {
-    pub fn validate(&self) -> Result<(),String> {
-        if self.model.as_deref().is_some_and(|m| m.is_empty() || m.len()>128 || !m.as_bytes()[0].is_ascii_alphanumeric() ||
-            !m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b))) {
+    /// Whether a model name is one `--model` can be given.
+    pub fn model_name_usable(name: &str) -> bool {
+        !name.is_empty() && name.len() <= 128 && name.as_bytes()[0].is_ascii_alphanumeric() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model_id.is_some() && self.model.is_some() {
+            return Err("`model_id` names a saved model row and `model` a Claude model name: give one or the other".into());
+        }
+        if self.model_id.as_deref().is_some_and(|id| id.trim().is_empty() || id.len() > 128) {
+            return Err("invalid saved model row id".into());
+        }
+        if self.model.as_deref().is_some_and(|model| !Self::model_name_usable(model)) {
             return Err("invalid Claude model name or alias".into());
         }
-        if self.effort.as_deref().is_some_and(|e| !matches!(e,"low"|"medium"|"high"|"xhigh"|"max")) {
+        if self.effort.as_deref().is_some_and(|effort| !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")) {
             return Err("invalid Claude effort level".into());
         }
         Ok(())
@@ -343,6 +370,9 @@ pub fn argv_launch(name: &str, settings: &Path, prompt: &str) -> Result<Vec<OsSt
 
 fn argv_launch_selected(name:&str,settings:&Path,prompt:&str,selection:&TaskSelection)->Result<Vec<OsString>,String> {
     selection.validate()?;
+    if selection.model_id.is_some() {
+        return Err("a saved model row is resolved to its model name and folder before a launch; this selection was not".into());
+    }
     let plain = !name.is_empty()
         && name.len() <= 100
         && !name.starts_with('-')
@@ -414,24 +444,29 @@ pub fn argv_attach(short_id: &str) -> Result<Vec<OsString>, String> {
 
 /// The `claude` commands the area uses. One implementation runs the real
 /// program; tests use a stand-in.
+///
+/// Every command takes the config folder it runs under (`account`:
+/// [`ACCOUNT_VARIABLE`]), `None` for Claude Code's default folder. A
+/// command for a run is given the run's own folder, always: under another
+/// folder it would reach another account's sessions, or none.
 pub trait ClaudeCli: Send + Sync {
     /// Start a new background session from the checkout `cwd`, in a
     /// worktree of its own that is named as the session is.
-    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply>;
-    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection)->BoxFuture<'a,CliReply> {
-        if selection == &TaskSelection::default() {return self.launch(cwd,name,settings,prompt)}
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection,account:Option<&'a str>)->BoxFuture<'a,CliReply> {
+        if selection == &TaskSelection::default() {return self.launch(cwd,name,settings,prompt,account)}
         Box::pin(async {CliReply::not_started("this Claude connector cannot select model/effort")})
     }
     /// Wake a session that has no process, with a prompt.
-    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply>;
-    /// The registry, as JSON on stdout.
-    fn agents(&self) -> BoxFuture<'_, CliReply>;
-    fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply>;
-    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply>;
-    /// Whether Claude Code's background service runs, as `claude daemon
-    /// status` says it ([`read_service`]). A connector that does not ask
-    /// says nothing, which is read as not known.
-    fn service(&self) -> BoxFuture<'_, CliReply> {
+    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    /// The registry of one folder, as JSON on stdout.
+    fn agents<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    fn stop<'a>(&'a self, short_id: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>, account: Option<&'a str>) -> BoxFuture<'a, CliReply>;
+    /// Whether Claude Code's background service of the folder runs, as
+    /// `claude daemon status` says it ([`read_service`]). A connector that
+    /// does not ask says nothing, which is read as not known.
+    fn service<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { CliReply::not_started("this Claude connector does not ask after the background service") })
     }
 }
@@ -483,17 +518,30 @@ impl RealClaude {
 
     /// What a terminal is given to run `claude attach <short id>`: the
     /// program, its arguments, and the same environment every other `claude`
-    /// command of the area gets.
-    pub fn attach(&self, short_id: &str) -> Result<(OsString, Vec<OsString>, Vec<(OsString, OsString)>), String> {
-        Ok((self.program.clone(), argv_attach(short_id)?, self.env.clone()))
+    /// command of the area gets, with the run's folder when it has one.
+    pub fn attach(&self, short_id: &str, account: Option<&str>) -> Result<(OsString, Vec<OsString>, Vec<(OsString, OsString)>), String> {
+        Ok((self.program.clone(), argv_attach(short_id)?, self.env_under(account)))
     }
 
-    /// Run the program once, in `cwd`, within `limit`.
-    async fn run(&self, cwd: &Path, args: Result<Vec<OsString>, String>, limit: Duration) -> CliReply {
+    /// The commands' environment, under the folder `account` when there is
+    /// one: the app's own value of the variable is never among them
+    /// ([`task_env`]), so a run on the default folder gets none.
+    fn env_under(&self, account: Option<&str>) -> Vec<(OsString, OsString)> {
+        let mut env = self.env.clone();
+        if let Some(account) = account {
+            env.push((ACCOUNT_VARIABLE.into(), account.into()));
+        }
+        env
+    }
+
+    /// Run the program once, in `cwd`, within `limit`, under the folder
+    /// `account` when there is one.
+    async fn run(&self, cwd: &Path, args: Result<Vec<OsString>, String>, limit: Duration, account: Option<&str>) -> CliReply {
         let args = match args {
             Ok(args) => args,
             Err(why) => return CliReply::not_started(why),
         };
+        let env = self.env_under(account);
         // Files, not pipes: see the module's notes. The command's handle is
         // opened on its own and appends; a clone of the reader's handle would
         // share one position with it.
@@ -512,7 +560,7 @@ impl RealClaude {
         cmd.args(&args)
             .current_dir(cwd)
             .env_clear()
-            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(child_out))
             .stderr(std::process::Stdio::from(child_err));
@@ -552,32 +600,32 @@ fn read_back(path: &Path, cap: u64) -> String {
 }
 
 impl ClaudeCli for RealClaude {
-    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection)->BoxFuture<'a,CliReply> {
-        Box::pin(self.run(cwd,argv_launch_selected(name,settings,prompt,selection),self.limits.start))
+    fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection,account:Option<&'a str>)->BoxFuture<'a,CliReply> {
+        Box::pin(self.run(cwd,argv_launch_selected(name,settings,prompt,selection),self.limits.start,account))
     }
 
-    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start))
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start, account))
     }
 
-    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(cwd, argv_resume(session_id, prompt), self.limits.start))
+    fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(cwd, argv_resume(session_id, prompt), self.limits.start, account))
     }
 
-    fn agents(&self) -> BoxFuture<'_, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, Ok(argv_agents()), self.limits.agents))
+    fn agents<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_agents()), self.limits.agents, account))
     }
 
-    fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop))
+    fn stop<'a>(&'a self, short_id: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop, account))
     }
 
-    fn service(&self) -> BoxFuture<'_, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents))
+    fn service<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents, account))
     }
 
-    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove))
+    fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove, account))
     }
 }
 
@@ -591,13 +639,34 @@ mod tests {
 
     #[test]
     fn selected_model_and_effort_precede_the_literal_prompt() {
-        let selection=TaskSelection {model:Some("opus".into()),effort:Some("high".into())};
+        let selection=TaskSelection {model:Some("opus".into()),effort:Some("high".into()),model_id:None};
         let argv=argv_launch_selected("task",Path::new("/settings"),"--user supplied", &selection).unwrap();
         assert_eq!(strings(&argv)[7..],["--model","opus","--effort","high","--","--user supplied"]);
         for invalid in ["--help","x y","x\nmore",""] {
-            assert!(TaskSelection{model:Some(invalid.into()),effort:None}.validate().is_err());
+            assert!(TaskSelection{model:Some(invalid.into()),effort:None,model_id:None}.validate().is_err());
         }
-        assert!(TaskSelection{model:None,effort:Some("unknown".into())}.validate().is_err());
+        assert!(TaskSelection{model:None,effort:Some("unknown".into()),model_id:None}.validate().is_err());
+    }
+
+    /// A saved model row's id stands in for a model name, never beside one,
+    /// and is resolved before any launch: a selection that still carries one
+    /// starts nothing. Selections written before the field existed read as
+    /// none, and are written as before.
+    #[test]
+    fn a_saved_model_row_excludes_a_model_name_and_is_resolved_before_a_launch() {
+        let row = TaskSelection { model: None, effort: Some("low".into()), model_id: Some("m-1".into()) };
+        assert_eq!(row.validate(), Ok(()));
+        let both = TaskSelection { model: Some("opus".into()), effort: None, model_id: Some("m-1".into()) };
+        assert!(both.validate().unwrap_err().contains("one or the other"));
+        for bad in ["", "  ", &"x".repeat(129)] {
+            assert!(TaskSelection { model: None, effort: None, model_id: Some(bad.into()) }.validate().is_err(), "{bad:?}");
+        }
+        assert!(argv_launch_selected("task", Path::new("/settings"), "do", &row).unwrap_err().contains("resolved"));
+        let old: TaskSelection = serde_json::from_str(r#"{"model":"opus","effort":null}"#).unwrap();
+        assert_eq!(old, TaskSelection { model: Some("opus".into()), effort: None, model_id: None });
+        assert_eq!(serde_json::to_string(&TaskSelection::default()).unwrap(), r#"{"model":null,"effort":null}"#);
+        assert_eq!(serde_json::to_string(&row).unwrap(), r#"{"model":null,"effort":"low","model_id":"m-1"}"#);
+        assert!(TaskSelection::model_name_usable("claude-opus-4-5[1m]") && !TaskSelection::model_name_usable("--model"));
     }
 
     #[test]
@@ -607,11 +676,20 @@ mod tests {
         for not_one in ["", "bhq-pilot-t1-r1-a1b2", "--help", "2db186c2-7d3d-43d9-9ecd-d75125f27323", "2db186c", "2DB186C2", "2db186c2 x"] {
             assert!(argv_attach(not_one).is_err(), "{not_one:?}");
         }
-        let real = RealClaude::with("claude", [("PATH".into(), "/usr/bin".into()), ("BOT_HQ_SESSION_ID".into(), "s-1".into())], PathBuf::from("/x"), Limits::default());
-        let (program, args, env) = real.attach("2db186c2").unwrap();
+        let real = RealClaude::with(
+            "claude",
+            [("PATH".into(), "/usr/bin".into()), ("BOT_HQ_SESSION_ID".into(), "s-1".into()), (ACCOUNT_VARIABLE.into(), "/the/apps/own".into())],
+            PathBuf::from("/x"),
+            Limits::default(),
+        );
+        let (program, args, env) = real.attach("2db186c2", None).unwrap();
         assert_eq!((program.to_str(), strings(&args)), (Some("claude"), vec!["attach".to_string(), "2db186c2".to_string()]));
         assert!(env.iter().any(|(name, _)| name == "PATH") && !env.iter().any(|(name, _)| name == "BOT_HQ_SESSION_ID"));
-        assert!(real.attach("pilot").is_err());
+        // The app's own folder never reaches a run on the default folder; a run on an account's folder is given exactly that one.
+        assert!(!env.iter().any(|(name, _)| name == ACCOUNT_VARIABLE));
+        let (_, _, env) = real.attach("2db186c2", Some("/accounts/second")).unwrap();
+        assert_eq!(env.iter().filter(|(name, _)| name == ACCOUNT_VARIABLE).map(|(_, value)| value.to_str().unwrap()).collect::<Vec<_>>(), ["/accounts/second"]);
+        assert!(real.attach("pilot", None).is_err());
     }
 
     fn finished(code: i32, stdout: &str, stderr: &str) -> CliReply {
@@ -969,7 +1047,7 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting backgrou
             std::fs::create_dir_all(&cwd).unwrap();
             let settings = s.dir.path().join("settings.json");
 
-            let reply = s.claude.launch(&cwd, "bhq-pilot-t1-r1-a1b2", &settings, "Do the task.\nSecond line.").await;
+            let reply = s.claude.launch(&cwd, "bhq-pilot-t1-r1-a1b2", &settings, "Do the task.\nSecond line.", None).await;
             assert!(reply.succeeded(), "{reply:?}");
             assert_eq!(reply.stderr, "Starting background service…\n");
             assert_eq!(
@@ -989,7 +1067,7 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting backgrou
             assert!(env.iter().any(|n| n == "HOME") && env.iter().any(|n| n == "PATH"));
 
             // The commands of no project run in the neutral folder.
-            let reply = s.claude.agents().await;
+            let reply = s.claude.agents(None).await;
             assert!(reply.succeeded());
             assert_eq!(s.file("args"), "agents\n--json\n--all\n");
             assert_eq!(
@@ -998,13 +1076,39 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting backgrou
             );
         }
 
+        /// A command for a run on an account's folder is given the folder's
+        /// variable, with the run's value; one for a run on the default folder
+        /// is given none, whatever the app's own environment holds.
+        #[tokio::test]
+        async fn a_command_runs_under_the_runs_folder_and_under_no_other() {
+            let s = StandIn::new(r#"env | sort > "$HERE/env.$1""#, Duration::from_secs(20));
+            let variable = |name: &str| -> Vec<String> {
+                s.file(name).lines().filter(|line| line.starts_with(&format!("{ACCOUNT_VARIABLE}="))).map(str::to_string).collect()
+            };
+            assert!(s.claude.agents(Some("/accounts/second")).await.succeeded());
+            assert_eq!(variable("env.agents"), [format!("{ACCOUNT_VARIABLE}=/accounts/second")]);
+            // The app's own value (`/elsewhere`, set by the stand-in) is dropped with the rest of its environment.
+            assert!(s.claude.agents(None).await.succeeded());
+            assert_eq!(variable("env.agents"), [] as [String; 0]);
+            assert!(s.claude.stop("2db186c2", Some("/accounts/second")).await.succeeded());
+            assert_eq!(variable("env.stop"), [format!("{ACCOUNT_VARIABLE}=/accounts/second")]);
+            assert!(s.claude.service(None).await.succeeded());
+            assert_eq!(variable("env.daemon"), [] as [String; 0]);
+            assert!(s.claude.remove("2db186c2", None, Some("/accounts/third")).await.succeeded());
+            assert_eq!(variable("env.rm"), [format!("{ACCOUNT_VARIABLE}=/accounts/third")]);
+            assert!(s.claude.resume(s.dir.path(), SESSION, "Go on.", Some("/accounts/second")).await.succeeded());
+            assert_eq!(variable("env.--bg"), [format!("{ACCOUNT_VARIABLE}=/accounts/second")]);
+            assert!(s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "p", None).await.succeeded());
+            assert_eq!(variable("env.--bg"), [] as [String; 0]);
+        }
+
         #[tokio::test]
         async fn an_argument_refused_here_starts_nothing() {
             let s = StandIn::new(r#"echo ran > "$HERE/ran""#, Duration::from_secs(20));
-            let reply = s.claude.stop("--any").await;
+            let reply = s.claude.stop("--any", None).await;
             assert_eq!(reply.ran, Ran::NotStarted);
             assert!(!reply.stderr.is_empty());
-            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "  ").await;
+            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "  ", None).await;
             assert_eq!(reply.ran, Ran::NotStarted);
             assert_eq!(s.file("ran"), "", "the program was run");
         }
@@ -1013,7 +1117,7 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2"; echo "Starting backgrou
         async fn a_missing_program_is_reported_not_guessed() {
             let dir = tempfile::tempdir().unwrap();
             let claude = RealClaude::with(dir.path().join("no-such-claude"), [], dir.path().to_path_buf(), Limits::default());
-            let reply = claude.agents().await;
+            let reply = claude.agents(None).await;
             assert_eq!(reply.ran, Ran::NotStarted);
             assert!(reply.stderr.contains("no-such-claude"), "{reply:?}");
             assert_eq!(read_reply(&reply), Reply::Other);
@@ -1030,7 +1134,7 @@ echo "backgrounded · 2db186c2 · bhq-pilot-t1-r1-a1b2""#,
                 Duration::from_secs(20),
             );
             let began = Instant::now();
-            let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.").await;
+            let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.", None).await;
             let service = s.pid("service");
             assert!(began.elapsed() < Duration::from_secs(10), "the call waited for what the command left running");
             assert!(reply.succeeded(), "{reply:?}");
@@ -1051,7 +1155,7 @@ echo "Starting background service…" >&2
 echo $! > "$HERE/service""#,
                     Duration::from_secs(20),
                 );
-                let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.").await;
+                let reply = s.claude.resume(s.dir.path(), SESSION, "A follow-up.", None).await;
                 let service = s.pid("service");
                 // Read a little later than the command's end, as a slower machine would.
                 assert!(alive(&service), "round {round}: the writer is gone");
@@ -1084,7 +1188,7 @@ exec sleep 300"#,
                 Duration::from_millis(1500),
             );
             let began = Instant::now();
-            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "p").await;
+            let reply = s.claude.launch(s.dir.path(), "bhq-a-t1-r1-0000", &s.dir.path().join("s.json"), "p", None).await;
             let (own, service) = (s.pid("self"), s.pid("service"));
             assert_eq!(reply.ran, Ran::TimedOut, "{reply:?}");
             assert!(began.elapsed() < Duration::from_secs(10));
@@ -1099,7 +1203,7 @@ exec sleep 300"#,
         #[tokio::test]
         async fn the_command_is_not_in_the_apps_process_group() {
             let s = StandIn::new(r#"ps -o pgid= -p $$ | tr -d ' ' > "$HERE/group""#, Duration::from_secs(20));
-            assert!(s.claude.agents().await.succeeded());
+            assert!(s.claude.agents(None).await.succeeded());
             let ours = std::process::Command::new("ps").args(["-o", "pgid=", "-p", &std::process::id().to_string()]).output().unwrap();
             let ours = String::from_utf8_lossy(&ours.stdout).trim().to_string();
             let theirs = s.pid("group");

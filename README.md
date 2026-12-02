@@ -186,6 +186,14 @@ differently from a session:
   dropped holds no place while its session is idle or asleep, and nothing is
   stopped to make room.) The planner's own Driver, a Codex conversation per
   project in text and voice, was removed on 2026-12-02.
+- A controller can start a task with a saved Claude Code model using
+  `task_start {project, task, model_id, effort?}`. The row supplies the model
+  and signed-in config folder. The run keeps that folder for its commands,
+  terminal and session record, even if the row is later edited. `task_read`
+  and `tasks_list` show the account folder and requested settings.
+  Use `setup_open {project, model_id}` to prepare a checkout under that
+  account, or give `setup_open` the task and failed operation after a trust
+  refusal. Claude Code may show first-run setup before asking about trust.
 
 Known limits, among others: a session whose row in Claude Code's list is unclear in
 any shape but the one a retirement leaves is shown as not known, and bot-hq does not

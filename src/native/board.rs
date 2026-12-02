@@ -240,6 +240,17 @@ pub struct RunView {
     /// user's Deliver now. `null`: its record does not end so, as far as
     /// that look read.
     pub failed_turn: Option<FailedTurnView>,
+    // Launch settings recorded when the run was reserved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_row: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_asked: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_asked: Option<String>,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -361,7 +372,8 @@ fn requested_of(payload: &str) -> Option<RequestedView> {
         Some(serde_json::Value::String(text)) => Some(Some(text.clone())),
         Some(_) => None,
     };
-    Some(RequestedView { model: field("model")?, effort: field("effort")? })
+    let model = field("model")?.or_else(|| value.pointer("/chosen/model").and_then(|name| name.as_str()).map(str::to_owned));
+    Some(RequestedView { model, effort: field("effort")? })
 }
 
 /// One task, whole.
@@ -396,7 +408,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
         (SELECT COUNT(*) FROM follow_ups f JOIN runs r ON r.id = f.run_id WHERE r.task_id = t.id AND f.state = 'uncertain') AS undecided
    FROM tasks t";
 
-const RUNS: &str = "SELECT r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
+const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
@@ -487,6 +499,11 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
     });
     let refused = refused_on(&sight, unknown_because.as_deref(), identity_doubt.as_deref()).into_iter().map(String::from).collect();
     Ok(RunView {
+        account_dir: row.try_get("account_dir")?,
+        model_row: row.try_get("model_row")?,
+        model_label: row.try_get("model_label")?,
+        model_asked: row.try_get("model_asked")?,
+        effort_asked: row.try_get("effort_asked")?,
         id: row.try_get("id")?,
         name: row.try_get("name_tag")?,
         session: row.try_get("claude_session_id")?,
@@ -783,6 +800,11 @@ mod tests {
         assert_eq!(
             run,
             RunView {
+                account_dir: None,
+                model_row: None,
+                model_label: None,
+                model_asked: None,
+                effort_asked: None,
                 id: 2,
                 name: "bhq-pilot-t1-r2-bbbb".into(),
                 session: Some("session-2".into()),

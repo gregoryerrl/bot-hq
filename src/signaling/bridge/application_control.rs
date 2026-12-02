@@ -307,7 +307,8 @@ impl SignalingBridge {
                     .await
                     .map(|removed| json!({"status": if removed {"removed"} else {"absent"}, "request_id": request_id})),
             },
-            AppControlRequest::Native { request } => self.control_native(&storage, &actor, request, claim.as_ref(), audit).await,
+            // Keep the planner's nested lifecycle futures out of the stack frame of every RPC.
+            AppControlRequest::Native { request } => Box::pin(self.control_native(&storage, &actor, request, claim.as_ref(), audit)).await,
             AppControlRequest::Watches => storage
                 .control_watches_for(actor.participant_id)
                 .await

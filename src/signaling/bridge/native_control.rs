@@ -748,10 +748,17 @@ impl SignalingBridge {
         let registry = Arc::clone(self.terminal_registry().context("the app's terminals are not there yet")?);
         if operation == "setup_open" {
             let (task, failure) = (whole(&mut args, "task")?, whole(&mut args, "failure")?);
+            let model_id = if args.get("model_id").is_some_and(|value| !value.is_null()) {
+                Some(text(&mut args, "model_id")?)
+            } else {
+                args.remove("model_id");
+                None
+            };
+            anyhow::ensure!(task.is_none() || model_id.is_none(), "a failed start already identifies its config folder; give model_id only for project setup");
             nothing_left(&args, operation)?;
             anyhow::ensure!(task.is_some() == failure.is_some(), "`task` and `failure` go together: the task whose start was refused for the checkout's trust, and the operation id (`op`) of that refused start. Neither, to prepare a project before any task is started in it");
             let attempt = uuid::Uuid::new_v4().to_string();
-            let opened = crate::tauri_cmd::native::checkout_trust_open(Arc::clone(&registry), owner, self.app_handle.get().cloned(), project, task.zip(failure), &attempt, self.native_setup_env()).await.map_err(|refused| anyhow::anyhow!("{refused}"))?;
+            let opened = crate::tauri_cmd::native::checkout_setup_open(Arc::clone(&registry), owner, self.app_handle.get().cloned(), project, task.zip(failure), model_id.as_deref(), &attempt, self.native_setup_env()).await.map_err(|refused| anyhow::anyhow!("{refused}"))?;
             // Kept alive for the controller, which is no window that says so every few seconds.
             let (weak, of, id) = (Arc::downgrade(owner), project.to_string(), opened.terminal);
             tokio::spawn(async move {
@@ -773,7 +780,7 @@ impl SignalingBridge {
                 None => (String::new(), opened.end),
             };
             return Ok(json!({"project": project, "attempt": attempt, "terminal": opened.terminal, "end": end, "opened": true, "screen": shows,
-                "means": "This is Claude Code itself, started in the project's native checkout: where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
+                "means": "Claude Code is running in the project's native checkout under the selected account. First-run setup questions may appear before the trust prompt. Where it asks whether the folder is trusted, setup_type {attempt, terminal, keys: [\"enter\"]} takes the choice it highlights (read the screen first: setup_read). Once it is past that prompt the checkout is trusted: setup_close {attempt} ends it, and the task's start is asked again (task_start). It is ended by itself after fifteen minutes. No task is started while it is open."}));
         }
         let attempt = text(&mut args, "attempt")?;
         let key = crate::tauri_cmd::native::setup_terminal_key(&attempt).map_err(|refused| anyhow::anyhow!("{refused}"))?;
@@ -925,7 +932,7 @@ mod chain {
     }
 
     impl ClaudeCli for Listing {
-        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 let gate = self.hold.lock().unwrap().clone();
                 if let Some(gate) = gate {
@@ -943,16 +950,16 @@ mod chain {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {} · {name}\n", &session[..8]), stderr: String::new() }
             })
         }
-        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn agents(&self) -> BoxFuture<'_, CliReply> {
+        fn agents<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move { CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() } })
         }
-        fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn stop<'a>(&'a self, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
     }
@@ -1030,8 +1037,9 @@ mod chain {
             last_push: Arc::new(move || reads.last_push()),
             library_pace: Duration::from_millis(20),
             terminals: Arc::clone(&terminals),
+            models: Arc::new(storage.clone()),
             claude: list.clone(),
-            client: Arc::new(move |short: &str| -> std::result::Result<portable_pty::CommandBuilder, String> {
+            client: Arc::new(move |short: &str, _account: Option<&str>| -> std::result::Result<portable_pty::CommandBuilder, String> {
                 let script = client.ok_or("no client in this test")?;
                 let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
                 cmd.args(["-c", script, "client", short]);
@@ -1479,6 +1487,39 @@ mod chain {
             before = end;
         }
         assert!(moving > 20, "the terminal stood still in {reads} reads: nothing was shown by this");
+    }
+
+    #[tokio::test]
+    async fn saved_model_setup_uses_the_selected_or_failed_starts_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let bin = w.dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("claude"), "#!/bin/sh\necho account=$CLAUDE_CONFIG_DIR\nsleep 30\n").unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        *w.bridge.native_setup_env.lock().unwrap() = Some(vec![
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()).into()),
+            ("CLAUDE_CONFIG_DIR".into(), "app-account".into()),
+        ]);
+        let folder = w.dir.path().join("account");
+        fs::create_dir(&folder).unwrap();
+        sqlx::query("INSERT INTO models (id, display_name, model_name, claude_config_dir) VALUES ('builder', 'Builder', 'opus', ?)")
+            .bind(folder.to_str()).execute(w.storage.pool()).await.unwrap();
+        let task = w.owner.admit().unwrap().create("pilot", "Setup", None, "Check.", Actor::User).await.unwrap().task;
+        let planner = w.planner().await;
+        let failure = sqlx::query("INSERT INTO ops (task_id, kind, requested_by, payload, state, outcome) VALUES (?, 'start', 'driver', ?, 'failed', 'needs_trust: checkout')")
+            .bind(task).bind(json!({"selection":{"model_id":"builder"}, "chosen":{"account_dir":folder}}).to_string())
+            .execute(&planner).await.unwrap().last_insert_rowid();
+        for request in [json!({"model_id":"builder"}), json!({"task":task, "failure":failure})] {
+            let mut request = request;
+            request["operation"] = json!("setup_open");
+            request["project"] = json!("pilot");
+            let opened = w.ask(request).await.unwrap();
+            assert!(opened["screen"].as_str().unwrap().contains(&format!("account={}", folder.display())), "{opened}");
+            w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
+            sqlx::query("DELETE FROM models WHERE id = 'builder'").execute(w.storage.pool()).await.unwrap();
+        }
     }
 
     /// A controller opens the checkout's setup terminal of a project, reads

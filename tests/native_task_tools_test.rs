@@ -58,7 +58,12 @@ fn never() -> CliReply {
 }
 
 impl ClaudeCli for Listing {
-    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+    fn launch_selected<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str, selection: &'a bot_hq::native::claude_cli::TaskSelection, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        assert!(selection.model_id.is_none());
+        self.launch(cwd, name, settings, prompt, account)
+    }
+
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
             let session = {
                 let mut launched = self.launched.lock().unwrap();
@@ -72,29 +77,29 @@ impl ClaudeCli for Listing {
             } else {
                 cwd.to_path_buf()
             };
-            self.rows.lock().unwrap().push(json!({"id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
+            self.rows.lock().unwrap().push(json!({"folder": account, "id": &session[..8], "sessionId": session, "name": name, "kind": "background", "pid": 4242,
                 "cwd": place.display().to_string(), "status": "busy", "state": "working", "startedAt": 1}));
             let told = if self.says_another_id.load(Ordering::SeqCst) { "0badc0de" } else { &session[..8] };
             CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("backgrounded · {told} · {name}\n"), stderr: String::new() }
         })
     }
 
-    fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+    fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { never() })
     }
 
-    fn agents(&self) -> BoxFuture<'_, CliReply> {
+    fn agents<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
-            let rows = self.rows.lock().unwrap().clone();
+            let rows = self.rows.lock().unwrap().iter().filter(|row| row["folder"].as_str() == account).cloned().collect();
             CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(rows).to_string(), stderr: String::new() }
         })
     }
 
-    fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+    fn stop<'a>(&'a self, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { never() })
     }
 
-    fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+    fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { never() })
     }
 }
@@ -166,8 +171,9 @@ async fn world() -> World {
         last_push: Arc::new(move || reads.last_push()),
         library_pace: Duration::from_millis(20),
         terminals: Arc::new(TerminalRegistry::new()),
+        models: Arc::new(storage.clone()),
         claude: list.clone(),
-        client: Arc::new(|_: &str| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+        client: Arc::new(|_: &str, _: Option<&str>| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
         checkouts: Checkouts::with_env(
             [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                 .into_iter()
@@ -301,6 +307,37 @@ async fn the_tools_answer_by_their_names_and_no_other_name_does_anything() {
     }
     assert_eq!((w.board().await, w.history()), (board, history), "a call under a name that is no tool changed something");
     assert!(w.list.launched.lock().unwrap().is_empty());
+    w.end().await;
+}
+
+#[tokio::test]
+async fn saved_model_start_is_shown_in_both_task_reads() {
+    let w = world().await;
+    let task = a_task(&w, "First task", "Read the source.").await;
+    did(&w.tools, "task_mark", json!({"task": task, "status": "agreed"})).await;
+    let folder = w.dir.path().join("second");
+    fs::create_dir(&folder).unwrap();
+    sqlx::query("INSERT INTO models (id, display_name, model_name, claude_config_dir, runtime) VALUES ('builder', 'Builder', 'opus', ?, 'claude_code'), ('other', 'Other', 'other', NULL, 'codex')")
+        .bind(folder.to_str()).execute(w.storage.pool()).await.unwrap();
+    let both = refused(&w.tools, "task_start", json!({"task": task, "model_id": "builder", "model": "opus"})).await;
+    assert!(both.contains("one or the other"), "{both}");
+    let other = refused(&w.tools, "task_start", json!({"task": task, "model_id": "other"})).await;
+    assert!(other.contains("model_codex"), "{other}");
+    let started = did(&w.tools, "task_start", json!({"task": task, "model_id": "builder", "effort": "low"})).await;
+    assert_eq!(started["requested_settings"]["model_id"], "builder");
+    assert!(started.to_string().contains("Builder"));
+    let read = did(&w.tools, "task_read", json!({"task": task})).await;
+    let list = did(&w.tools, "tasks_list", json!({})).await;
+    for run in [&read["run"], &list["tasks"][0]["run"]] {
+        assert_eq!(run["account_folder"], json!(folder.to_str()));
+        assert_eq!(run["model"], json!({"row":"builder", "label":"Builder", "asked":"opus", "effort_asked":"low"}));
+    }
+    let second = a_task(&w, "Second task", "Read the tests.").await;
+    did(&w.tools, "task_mark", json!({"task": second, "status": "agreed"})).await;
+    let wait = call(&w.tools, "task_start", json!({"task": second, "model_id": "builder"})).await;
+    assert!(!wait.success && wait.text.contains("waiting_for_room"), "{}", wait.text);
+    let listed = did(&w.tools, "tasks_list", json!({"status":"agreed"})).await;
+    assert_eq!(listed["tasks"][0]["start_request"]["model_id"], "builder");
     w.end().await;
 }
 
@@ -582,6 +619,11 @@ async fn a_tasks_read_keeps_the_files_room_in_the_worst_case_with_a_capped_archi
             area: Arc::new(ForController(w.handle.clone())),
             page: Box::new(move |page| {
                 let worst = |one: &mut bot_hq::native::board::RunView| {
+                    one.account_dir = Some(wide_2000.clone());
+                    one.model_row = Some("x".repeat(128));
+                    one.model_label = Some(wide_500.clone());
+                    one.model_asked = Some("m".repeat(128));
+                    one.effort_asked = Some("medium".into());
                     one.last_line = Some(wide_2000.clone());
                     one.asking = Some(asks.clone());
                     one.waiting_for = Some(wide_500.clone());

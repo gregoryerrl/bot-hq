@@ -25,6 +25,7 @@ pub mod handle;
 pub mod hook;
 pub mod launch;
 pub mod library;
+pub mod models;
 pub mod registry;
 pub mod report;
 pub mod rest;

@@ -406,6 +406,20 @@ pub fn forward_standing(mut changes: tokio::sync::watch::Receiver<u64>, emit: im
     })
 }
 
+impl crate::native::models::Models for crate::storage::Storage {
+    fn row<'a>(&'a self, id: &'a str) -> futures::future::BoxFuture<'a, anyhow::Result<Option<crate::native::models::ModelRow>>> {
+        Box::pin(async move {
+            Ok(self.get_model(id).await?.map(|row| crate::native::models::ModelRow {
+                id: row.id, label: row.display_name, runtime: row.runtime, model_name: row.model_name,
+                config_dir: crate::storage::normalize_config_dir(row.claude_config_dir.as_deref()),
+                has_endpoint: row.base_url.is_some_and(|value| !value.is_empty()),
+                has_token: row.auth_token.is_some_and(|value| !value.is_empty()),
+                has_cli_settings: row.cli_settings.is_some(),
+            }))
+        })
+    }
+}
+
 /// Start the native area with the app, on the runtime this is called in.
 /// The area's own start runs by itself and is counted by its owner; what
 /// the area says has changed, and each change of where it stands, are
@@ -417,6 +431,7 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         let emit = Arc::clone(&emit);
         move |change| emit(change)
     });
+    let storage = core.storage.clone();
     let (local_dir, bridge, terminals) = (core.paths.local_dir.clone(), Arc::clone(&core.bridge), Arc::clone(&core.terminals));
     native.begin(move |wanted| async move {
         let exe = std::env::current_exe().map_err(|failed| format!("where the bot-hq program is could not be told: {failed}"))?;
@@ -424,6 +439,7 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         // A turn's end the planner tells of is said to the bridge too, for controllers' watches.
         let journal = Arc::clone(&bridge);
         let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals);
+        config.models = Arc::new(storage);
         config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
         let area = Native::bring_up(config, wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
@@ -797,6 +813,14 @@ pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRe
     app: Option<tauri::AppHandle>, project: &str, blocked: Option<(i64,i64)>, attempt: &str,
     env: impl IntoIterator<Item=(std::ffi::OsString,std::ffi::OsString)>)
     -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
+    checkout_setup_open(registry, native, app, project, blocked, None, attempt, env).await
+}
+
+pub(crate) async fn checkout_setup_open(
+    registry: Arc<crate::core::terminal::TerminalRegistry>, native: &NativeHandle, app: Option<tauri::AppHandle>,
+    project: &str, blocked: Option<(i64, i64)>, model_id: Option<&str>, attempt: &str,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<crate::tauri_cmd::terminal::TerminalOpenView, AppError> {
     let key = setup_terminal_key(&attempt)?;
     let area = admitted(&native)?;
     let _activation = area.runner.one_activation_in(project).await;
@@ -815,9 +839,14 @@ pub async fn checkout_trust_open(registry: Arc<crate::core::terminal::TerminalRe
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(AppError::Conflict("registered checkout is no longer its original directory".into()));
     }
+    let folder = area.runner.setup_account(blocked.map(|(_, failure)| failure), model_id).await?;
+    crate::native::asked::still().await.map_err(|why| AppError::Unauthorized(format!("{why:#}")))?;
     let mut command = portable_pty::CommandBuilder::new("claude");
     command.env_clear();
     for (name,value) in crate::native::claude_cli::task_env(env) { command.env(name,value); }
+    if let Some(folder) = folder {
+        command.env(crate::native::claude_cli::ACCOUNT_VARIABLE, folder);
+    }
     let (terminal, _) = registry.ensure_command(&key, command, Some(board.project.checkout_path.into()), app).await?;
     area.runner.remember_setup(project,Arc::clone(&terminal));
     let runner=Arc::downgrade(&area.runner);

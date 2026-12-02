@@ -99,7 +99,7 @@ use tokio::sync::broadcast;
 use crate::native::claude_cli::ClaudeCli;
 use crate::native::db::{now, NativeDb};
 use crate::native::followups::{Counted, FollowUps, Route, Stored, TurnEnded};
-use crate::native::registry::{self, AgentRow, IdentityDoubt, Registry, Sight, Unclear};
+use crate::native::registry::{self, AgentRow, IdentityDoubt, Lists, Registry, Sight, Unclear};
 use crate::native::rest;
 use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
@@ -369,6 +369,7 @@ struct Watched {
     task: i64,
     project: String,
     session: Option<String>,
+    account_dir: Option<String>,
     sight: String,
     /// Why what the list shows of the session is not known, when it is not.
     unknown_because: Option<String>,
@@ -707,10 +708,14 @@ impl Watcher {
         let (mut changes, mut to_do) = (Vec::new(), ToDo::default());
         // The runs first, then the list: see the module's words on the order.
         let runs = self.runs().await?;
+        // All ended_at values use now()'s UTC representation. An unbounded duration includes every end.
+        let since = chrono::Duration::from_std(self.pace.after_end).ok()
+            .and_then(|ago| chrono::Utc::now().checked_sub_signed(ago))
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default();
         if runs.is_empty() {
             kept.records.clear();
             kept.doubts.clear();
-            if !self.a_run_ended_lately().await? {
+            if !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM runs WHERE ended_at > ?)").bind(&since).fetch_one(self.db.pool()).await? {
                 return Ok((Looked { changes, to_do, busy: false, records_read: 0 }, None));
             }
         }
@@ -719,7 +724,7 @@ impl Watcher {
         // of each session is said for its run's generation as it stood then
         // ([`crate::native::rest`]).
         let began: HashMap<i64, u64> = runs.iter().map(|run| (run.id, self.follow_ups.rests().generation(run.id))).collect();
-        let listed = self.read_list(kept, &mut changes).await;
+        let listed = self.read_list(kept, &mut changes, &since).await;
         let seen = match &listed {
             Some(listed) => self.see_all(&runs, listed, &mut changes).await?,
             None => self.none_seen(&runs, &mut changes).await?,
@@ -746,7 +751,9 @@ impl Watcher {
             self.continue_after_failure(run, &mut changes).await?;
         }
         if let Some(listed) = &listed {
-            self.by_name(listed, &mut changes, &mut to_do).await?;
+            for (folder, local) in listed.each() {
+                self.by_name(folder, local, &mut changes, &mut to_do).await?;
+            }
         }
         let soon = self.waiting(&runs, &seen, &mut changes, &mut to_do).await?;
         // The runs a turn of which ended: their reports are kept beside the looking, like everything a look finds to do.
@@ -757,7 +764,7 @@ impl Watcher {
         // A list that could not be read twice running is not asked again soon.
         let no_list = listed.is_none() && could_be_read == Some(false);
         let busy = !no_list && (awake || out || soon || !to_do.is_empty());
-        Ok((Looked { changes, to_do, busy, records_read }, Some(listed.is_some())))
+        Ok((Looked { changes, to_do, busy, records_read }, kept.list_readable))
     }
 
     /// Do what a look found to do: ask the runner, for each run on its own,
@@ -922,16 +929,6 @@ impl Watcher {
         self.flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(kind, run))
     }
 
-    /// Whether a run ended a short while ago: see [`Pace::after_end`]. Times
-    /// are compared as they are written, all by [`now`].
-    async fn a_run_ended_lately(&self) -> Result<bool> {
-        let Some(since) = chrono::Duration::from_std(self.pace.after_end).ok().and_then(|ago| chrono::Utc::now().checked_sub_signed(ago)) else {
-            return Ok(true);
-        };
-        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runs WHERE ended_at > ?)").bind(since).fetch_one(self.db.pool()).await?)
-    }
-
     /// The sessions the list shows under names bot-hq gave to runs.
     ///
     /// Under the name of a start that is not settled, its session may have
@@ -941,7 +938,7 @@ impl Watcher {
     /// copy, or the session of a start its user gave up. It is written
     /// down, once, and said. Nothing is done to it, and it is never taken
     /// as the run's.
-    async fn by_name(&self, listed: &Registry, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<()> {
+    async fn by_name(&self, folder: Option<&str>, listed: &Registry, changes: &mut Vec<Change>, to_do: &mut ToDo) -> Result<()> {
         let mut names: Vec<&str> = listed.rows.iter().filter_map(|row| row.name.as_deref()).filter(|name| name.starts_with(NAME_OPENS)).collect();
         names.sort_unstable();
         names.dedup();
@@ -951,9 +948,10 @@ impl Watcher {
         let runs = sqlx::query(
             "SELECT r.id, r.task_id, t.project, r.name_tag, r.claude_session_id, r.ended_at
                FROM runs r JOIN tasks t ON t.id = r.task_id
-              WHERE r.name_tag IN (SELECT value FROM json_each(?)) ORDER BY r.id",
+              WHERE r.account_dir IS ?2 AND r.name_tag IN (SELECT value FROM json_each(?1)) ORDER BY r.id",
         )
         .bind(serde_json::to_string(&names)?)
+        .bind(folder)
         .fetch_all(self.db.pool())
         .await?;
         for row in runs {
@@ -1089,7 +1087,7 @@ impl Watcher {
     async fn runs(&self) -> Result<Vec<Watched>> {
         let rows = sqlx::query(
             "SELECT r.id, r.task_id, t.project, r.claude_session_id, r.sight, r.unknown_because, r.identity_doubt, r.short_id, r.waiting_for, r.worktree_path, r.transcript_path, r.last_line, r.asking,
-                    r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree, r.failed_turn_at
+                    r.account_dir, r.set_going_at, p.checkout_path, r.name_tag, r.own_worktree, r.failed_turn_at
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.ended_at IS NULL ORDER BY r.id",
         )
@@ -1102,6 +1100,7 @@ impl Watcher {
                 task: row.try_get("task_id")?,
                 project: row.try_get("project")?,
                 session: row.try_get("claude_session_id")?,
+                account_dir: row.try_get("account_dir")?,
                 sight: row.try_get("sight")?,
                 unknown_because: row.try_get("unknown_because")?,
                 identity_doubt: row.try_get("identity_doubt")?,
@@ -1123,9 +1122,9 @@ impl Watcher {
 
     /// The list, read once at a look. That it cannot be read, or can be
     /// again, is said once.
-    async fn read_list(&self, kept: &mut Kept, changes: &mut Vec<Change>) -> Option<Registry> {
-        let listed = registry::read(&self.claude.agents().await);
-        let readable = listed.is_some();
+    async fn read_list(&self, kept: &mut Kept, changes: &mut Vec<Change>, since: &str) -> Option<Lists> {
+        let listed = Lists::read(&self.db, self.claude.as_ref(), Some(since)).await;
+        let readable = listed.as_ref().is_some_and(Lists::complete);
         if readable != kept.list_readable.unwrap_or(true) {
             self.say(changes, Change::List { readable });
         }
@@ -1136,10 +1135,17 @@ impl Watcher {
     /// What the list shows of each run, written down where that changed.
     /// Returns what it showed of every run that has a session, `Unknown`
     /// included.
-    async fn see_all(&self, runs: &[Watched], listed: &Registry, changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
+    async fn see_all(&self, runs: &[Watched], listed: &Lists, changes: &mut Vec<Change>) -> Result<HashMap<i64, Sight>> {
         let mut seen = HashMap::new();
         for run in runs {
-            if let Some(sight) = self.see(run, listed, changes).await? {
+            let Some(local) = listed.in_folder(run.account_dir.as_deref()) else {
+                if run.session.is_some() {
+                    self.not_known(run, &Unclear::Unread, None, changes).await?;
+                    seen.insert(run.id, Sight::Unknown);
+                }
+                continue;
+            };
+            if let Some(sight) = self.see(run, local, changes).await? {
                 seen.insert(run.id, sight);
             }
         }
@@ -1306,7 +1312,8 @@ impl Watcher {
             }
             // Where the hook last said the record is.
             let hint = run.transcript_path.as_deref().map(PathBuf::from);
-            let (dir, bytes) = (self.projects_dir.clone(), self.pace.look_bytes);
+            let dir = run.account_dir.as_ref().map(|folder| Path::new(folder).join("projects")).unwrap_or_else(|| self.projects_dir.clone());
+            let bytes = self.pace.look_bytes;
             // A file is looked at off the threads everything else here runs on.
             let read = tokio::task::spawn_blocking(move || {
                 if !gone_out && record.unchanged(hint.as_deref()) {
@@ -1641,6 +1648,7 @@ mod tests {
     #[derive(Default)]
     struct Listing {
         rows: Mutex<Option<Vec<Value>>>,
+        accounts: Mutex<HashMap<String, Vec<Value>>>,
         reads: Mutex<usize>,
         /// What happens to the database while the list is being read.
         meanwhile: Mutex<Option<(NativeDb, &'static str)>>,
@@ -1689,11 +1697,11 @@ mod tests {
     }
 
     impl ClaudeCli for Listing {
-        fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
         /// A wake that wakes: the session takes the prompt, and the list shows it at work.
-        fn resume<'a>(&'a self, _: &'a Path, session_id: &'a str, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        fn resume<'a>(&'a self, _: &'a Path, session_id: &'a str, prompt: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.woken.lock().unwrap().push((session_id.to_string(), prompt.to_string()));
                 let only = *self.wake_gate_for.lock().unwrap();
@@ -1710,7 +1718,7 @@ mod tests {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout, stderr: String::new() }
             })
         }
-        fn agents(&self) -> BoxFuture<'_, CliReply> {
+        fn agents<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 let read = {
                     let mut reads = self.reads.lock().unwrap();
@@ -1732,17 +1740,20 @@ mod tests {
                 if let Some((db, sql)) = meanwhile {
                     sqlx::query(sql).execute(db.pool()).await.unwrap();
                 }
-                let rows = self.rows.lock().unwrap().clone();
+                let rows = match account {
+                    Some(folder) => self.accounts.lock().unwrap().get(folder).cloned(),
+                    None => self.rows.lock().unwrap().clone(),
+                };
                 match rows {
                     Some(rows) => CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(rows).to_string(), stderr: String::new() },
                     None => CliReply { ran: Ran::Finished { code: Some(1) }, stdout: String::new(), stderr: "error: the service could not be reached\n".into() },
                 }
             })
         }
-        fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn stop<'a>(&'a self, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
     }
@@ -2488,7 +2499,7 @@ mod tests {
                 1,
                 None,
                 |_| async { None::<&'static str> },
-                move |_, short, _| async move {
+                move |_, short, _, _| async move {
                     *noted.lock().unwrap() = short;
                     Ok("a terminal")
                 },
@@ -2763,6 +2774,47 @@ mod tests {
         std::fs::write(&path, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_modified(std::time::SystemTime::now() + HOUR).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_model_watcher_reads_each_account_once_and_ignores_foreign_names() {
+        let w = World::new().await;
+        w.a_run(2, Some(SESSIONS[1])).await;
+        w.run("UPDATE runs SET account_dir = '/accounts/second'").await;
+        let mut foreign = stopped(SESSIONS[0]);
+        foreign["name"] = json!(name_of(2));
+        w.list.shows(vec![foreign]);
+        w.list.accounts.lock().unwrap().insert("/accounts/second".into(), vec![working(SESSIONS[0]), stopped(SESSIONS[1])]);
+        w.tick().await;
+        assert_eq!(w.list.reads(), 2);
+        assert_eq!(w.of_run(1, "sight").await.as_deref(), Some("working"));
+        assert_eq!(w.of_run(2, "sight").await.as_deref(), Some("no_process"));
+        let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM copies").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(copies, 0);
+    }
+
+    #[tokio::test]
+    async fn saved_model_record_uses_the_runs_folder_and_hook_hint() {
+        let w = World::new().await;
+        let session = SESSIONS[0];
+        w.list.shows(vec![working(session)]);
+        w.writes(session, &[said_row(session, EARLIER, "Default account")]);
+        let folder = w.projects.path().join("second");
+        let records = folder.join("projects");
+        let write = |place: &str, words: &str| {
+            let dir = records.join(place);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{session}.jsonl"));
+            std::fs::write(&path, format!("{}\n", said_row(session, EARLIER, words))).unwrap();
+            path
+        };
+        w.list.accounts.lock().unwrap().insert(folder.display().to_string(), vec![working(session)]);
+        let hint = write("-first", "Hook record");
+        write("-second", "Other record");
+        sqlx::query("UPDATE runs SET account_dir = ?, transcript_path = ? WHERE id = 1")
+            .bind(folder.to_str()).bind(hint.to_str()).execute(w.db.pool()).await.unwrap();
+        w.tick().await;
+        assert_eq!(w.of_run(1, "last_line").await.as_deref(), Some("Hook record"));
     }
 
     #[tokio::test]
@@ -3656,17 +3708,51 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_is_read_for_a_while_after_the_last_run_ended() {
-        // A start that was given up may show its session after all.
+        // A worker from a given-up start can appear after the last run in its account ended.
+        for folder in [None, Some("/accounts/second")] {
+            let w = World::new().await;
+            sqlx::query("UPDATE runs SET claude_session_id = NULL, short_id = NULL, ended_at = ?, account_dir = ?")
+                .bind(now()).bind(folder).execute(w.db.pool()).await.unwrap();
+            let late = named(working(SESSIONS[0]), &name_of(1));
+            w.list.shows(vec![]);
+            if let Some(folder) = folder {
+                w.list.accounts.lock().unwrap().insert(folder.into(), vec![late]);
+            } else {
+                w.list.shows(vec![late]);
+            }
+            assert_eq!(w.tick().await, [of(1, What::Stray { session: SESSIONS[0].to_string() })], "{folder:?}");
+            assert_eq!(w.of_run(1, "claude_session_id").await, None);
+            let per_look = if folder.is_some() { 2 } else { 1 };
+            assert_eq!(w.list.reads(), per_look);
+            assert_eq!(w.tick().await, [], "the stray is reported once");
+            assert_eq!(w.list.reads(), 2 * per_look);
+
+            // After the grace period the idle watcher makes no list call.
+            w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
+            assert_eq!(w.tick().await, []);
+            assert_eq!(w.list.reads(), 2 * per_look);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recently_ended_account_is_observed_without_obscuring_an_active_one() {
         let w = World::new().await;
-        w.run("UPDATE runs SET claude_session_id = NULL, short_id = NULL").await;
-        sqlx::query("UPDATE runs SET ended_at = ?").bind(now()).execute(w.db.pool()).await.unwrap();
-        w.list.shows(vec![named(working(SESSIONS[0]), &name_of(1))]);
-        assert_eq!(w.tick().await, [of(1, What::Stray { session: SESSIONS[0].to_string() })]);
-        assert_eq!(w.list.reads(), 1);
-        // Not for ever.
-        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z'").await;
+        w.a_run(2, None).await;
+        sqlx::query("UPDATE runs SET account_dir = '/accounts/second', ended_at = ? WHERE id = 2")
+            .bind(now()).execute(w.db.pool()).await.unwrap();
+        w.list.shows(vec![working(SESSIONS[0])]);
+        // The extra account's list is unavailable. The active account is still observable.
+        assert_eq!(w.tick().await, [Change::List { readable: false }, sight(1, "working")]);
+        assert_eq!(w.watcher.health().list_readable, Some(false));
+        assert_eq!(w.list.reads(), 2);
+        let late = named(working(SESSIONS[1]), &name_of(2));
+        w.list.accounts.lock().unwrap().insert("/accounts/second".into(), vec![late]);
+        assert_eq!(w.tick().await, [Change::List { readable: true }, of(2, What::Stray { session: SESSIONS[1].to_string() })]);
+        assert_eq!(w.watcher.health().list_readable, Some(true));
+        assert_eq!(w.list.reads(), 4);
+        w.run("UPDATE runs SET ended_at = '2020-01-01T00:00:00.000Z' WHERE id = 2").await;
         assert_eq!(w.tick().await, []);
-        assert_eq!(w.list.reads(), 1);
+        assert_eq!(w.list.reads(), 5, "only the active account still needs a read");
     }
 
     /// Wait for `wanted` among what the watcher says, passing over the rest.

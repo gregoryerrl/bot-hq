@@ -95,6 +95,7 @@ pub struct Config {
     /// its own.
     pub terminals: Arc<TerminalRegistry>,
     pub claude: Arc<dyn ClaudeCli>,
+    pub models: crate::native::models::Catalog,
     /// What runs as a view's client.
     pub client: view::Client,
     /// How the projects' checkouts are kept: with which environment `git`
@@ -142,6 +143,7 @@ impl Config {
             terminals,
             client: view::real_client(Arc::clone(&claude)),
             claude,
+            models: Arc::new(crate::native::models::NoModels),
             checkouts: Checkouts::new(),
             waits: Waits::default(),
             watch_pace: watch::Pace::default(),
@@ -259,7 +261,7 @@ impl Native {
         let follow_ups = FollowUps::new(db.clone()).holding_for(config.watch_pace.turn_ends_held);
         let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
-        let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_waits(config.waits));
+        let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits));
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's
@@ -1124,7 +1126,7 @@ mod tests {
     impl ClaudeCli for Listing {
         /// The session starts and works: it is listed under its name, and
         /// the answer is Claude Code's for a session sent to the background.
-        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str) -> BoxFuture<'a, CliReply> {
+        fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, prompt: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 let session = {
                     let mut launched = self.launched.lock().unwrap();
@@ -1137,11 +1139,11 @@ mod tests {
             })
         }
 
-        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
 
-        fn agents(&self) -> BoxFuture<'_, CliReply> {
+        fn agents<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 let gate = self.gate.lock().unwrap().clone();
@@ -1153,12 +1155,12 @@ mod tests {
             })
         }
 
-        fn stop<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn stop<'a>(&'a self, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
 
         /// The session is gone from the list, and Claude Code says so.
-        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.rows.lock().unwrap().retain(|row| row["id"] != short);
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("removed {short}\n"), stderr: String::new() }
@@ -1279,6 +1281,7 @@ mod tests {
                 },
                 library_pace: Duration::from_millis(20),
                 terminals: Arc::new(TerminalRegistry::new()),
+                models: Arc::new(crate::native::models::NoModels),
                 claude: self.list.clone(),
                 checkouts: Checkouts::with_env(
                     [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.dir.path().join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
@@ -1287,7 +1290,7 @@ mod tests {
                 ),
                 client: {
                     let script = self.client;
-                    Arc::new(move |short: &str| -> Result<portable_pty::CommandBuilder, String> {
+                    Arc::new(move |short: &str, _account: Option<&str>| -> Result<portable_pty::CommandBuilder, String> {
                         let script = script.ok_or("no client in this test")?;
                         let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
                         cmd.args(["-c", script, "client", short]);

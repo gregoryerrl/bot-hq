@@ -3745,7 +3745,7 @@ told_unsure: number | null;
  * user's Deliver now. `null`: its record does not end so, as far as
  * that look read.
  */
-failed_turn: FailedTurnView | null }
+failed_turn: FailedTurnView | null; account_dir?: string | null; model_row?: string | null; model_label?: string | null; model_asked?: string | null; effort_asked?: string | null }
 /**
  * What a Save did.
  */
@@ -4108,7 +4108,7 @@ outcome: string | null; outcome_text: string | null; cancelled_by: string | null
  * request: a cancel that came after it was written down does not undo
  * it.
  */
-room_stops: RoomStopView[] }
+room_stops: RoomStopView[]; model_id?: string | null }
 /**
  * The answer to a Start or a Resume.
  */

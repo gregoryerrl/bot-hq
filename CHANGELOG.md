@@ -15,7 +15,7 @@ and when the user last wrote in a classic session. Sources carry timestamps
 and failures have explicit reasons. The read omits private conversation and
 credential fields.
 
-**Removed: the planner's own Driver.** The project Driver (one Codex conversation per project, in text and voice, beside a project's tasks) is gone, with its panel and voice in the window, its Codex request cards, its tools, instructions and daily notes, the hand-over of a task's turn end to it, and its five operations for a controller (`driver_status`, `driver_history`, `driver_say`, `driver_interrupt`, `driver_end`). The planner works from its window as before, and a classic session's controller works it through `app_control`'s action `native` with the task tools the Driver had (`tasks_list`, `task_read`, `task_report`, `task_write`, `task_mark`, `task_archive`, `task_restore`, `task_start`, `task_start_withdraw`, `task_follow_up`, `tasks_pause`, `tasks_resume`), whose answers are as before (two pause notes no longer mention the Driver's voice link or connection). A task's turn end is still counted, held back while the session's own work is in flight, and journaled as `native_turn_end` for a watching controller; the hook's question is now answered at once. The planner's database keeps its schema (7) and its `driver_turns` and `driver_requests` tables, unread, so the build that runs today still opens it; nothing in a project's `driver/` library folder is touched. The menu bar's line no longer counts Driver conversations or requests. Where an entry below names the project's Driver, that part went with it.
+**Removed: the planner's own Driver.** The project Driver (one Codex conversation per project, in text and voice, beside a project's tasks) is gone, with its panel and voice in the window, its Codex request cards, its tools, instructions and daily notes, the hand-over of a task's turn end to it, and its five operations for a controller (`driver_status`, `driver_history`, `driver_say`, `driver_interrupt`, `driver_end`). The planner works from its window as before, and a classic session's controller works it through `app_control`'s action `native` with the task tools the Driver had (`tasks_list`, `task_read`, `task_report`, `task_write`, `task_mark`, `task_archive`, `task_restore`, `task_start`, `task_start_withdraw`, `task_follow_up`, `tasks_pause`, `tasks_resume`), whose answers are as before (two pause notes no longer mention the Driver's voice link or connection). A task's turn end is still counted, held back while the session's own work is in flight, and journaled as `native_turn_end` for a watching controller; the hook's question is now answered at once. That removal retained the planner's schema 7 and its unread `driver_turns` and `driver_requests` tables; nothing in a project's `driver/` library folder is touched. The menu bar's line no longer counts Driver conversations or requests. Where an entry below names the project's Driver, that part went with it.
 
 **Removed: managed helper sub-agents.** The `delegate_tasks` and `helper_result` tools and the Roles tab's **Sub-agent development** capability are gone, with the helpers' own Claude and Codex startup. A role that held the capability keeps its other grants (the stored grant is no longer read, and is dropped when the role is next saved); batches already recorded stay in the database, unread, and a session's `helpers` document stays as it is. Native Agent/Workflow/Task delegation stays disabled for every newly started participant.
 
@@ -352,6 +352,13 @@ no longer expose native Agent/Workflow/Task delegation, with or without the chec
 the checkbox grants managed helpers only. Existing processes adopt this at restart.
 
 ### Added
+
+- A controller can start a native task on a saved Claude Code model row with
+  `task_start {project, task, model_id, effort?}`. The run keeps its chosen
+  config folder for startup, trust, session commands, terminal and transcript
+  reads. Task reads show the saved row and requested settings. The planner
+  upgrades its database from schema 7 to 8 in one transaction. Older runs use
+  the default account folder.
 
 - Session Settings can change an agent's effort after its current turn while
   keeping the conversation. The Driver has the same control. Changes remain

@@ -199,6 +199,8 @@ pub struct StartRequestView {
     /// request: a cancel that came after it was written down does not undo
     /// it.
     pub room_stops: Vec<RoomStopView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 /// The columns [`view_of`] reads, of `start_requests` named `r`.
@@ -214,6 +216,7 @@ pub(crate) fn view_of(row: &sqlx::sqlite::SqliteRow) -> Result<StartRequestView>
         id: row.try_get("id")?,
         task: row.try_get("task_id")?,
         by: row.try_get("requested_by")?,
+        model_id: field("model_id"),
         model: field("model"),
         effort: field("effort"),
         waits_because: row.try_get::<Option<String>, _>("waits_because")?.filter(|_| pending),
@@ -268,6 +271,7 @@ pub(crate) struct Waiting {
     /// `None`: what it asked for cannot be read, so it cannot be launched as
     /// it was asked.
     pub selection: Option<crate::native::claude_cli::TaskSelection>,
+    pub chosen: Option<crate::native::models::Chosen>,
     pub checkout_path: String,
     pub state: String,
 }
@@ -282,13 +286,24 @@ pub(crate) async fn waiting<'e>(within: impl sqlx::SqliteExecutor<'e>, id: i64) 
     };
     let by: String = row.try_get("requested_by")?;
     let selection: String = row.try_get("selection")?;
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        #[serde(flatten)]
+        selection: crate::native::claude_cli::TaskSelection,
+        chosen: Option<crate::native::models::Chosen>,
+    }
+    let saved = serde_json::from_str::<Saved>(&selection).ok().filter(|saved| {
+        saved.selection.model_id.as_ref() == saved.chosen.as_ref().and_then(|chosen| chosen.row.as_ref())
+    });
+    let (selection, chosen) = saved.map(|s| (Some(s.selection), s.chosen)).unwrap_or_default();
     Ok(Some(Waiting {
         id: row.try_get("id")?,
         project: row.try_get("project")?,
         task: row.try_get("task_id")?,
         by: if by == "driver" { Actor::Driver } else { Actor::User },
         // A selection that cannot be read is no selection: nothing is launched with settings that were not asked for.
-        selection: serde_json::from_str(&selection).ok(),
+        selection,
+        chosen,
         checkout_path: row.try_get("checkout_path")?,
         state: row.try_get("state")?,
     }))

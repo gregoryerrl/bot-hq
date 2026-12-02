@@ -2779,8 +2779,8 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 7). It is NOT a migration of the main database, so a build without
-  the area boots on the same data. A file at schema 1 to 6 is brought to 7
+  (schema 8). The planner manages this file independently of the main database.
+  A file at schema 1 through 7 is brought to 8
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
@@ -2797,14 +2797,17 @@ folder; its runs are in the Context Library's notes, not here.
   `paused_by`, which nothing reads yet either; and the table
   `turn_end_receipts`. The step to 7 gives each run that has not ended and has
   a turn end counted its cursor at that turn end and one receipt for it, so
-  that its record is judged from there); nothing is removed or rewritten, and no task
-  is archived by the step.
+  that its record is judged from there). Schema 8 adds eight nullable columns
+  on `runs`. `account_dir`, `model_row`, `model_label`, `model_asked` and
+  `effort_asked` record the launch selection. `model_seen`, `effort_seen`
+  and `model_seen_at` are reserved for observations. Prior runs keep using
+  the default account folder. All intervening upgrades and the stamp commit
+  together.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  So a build of schema 1 to 6 no longer opens a file that a build of schema 7
-  has opened, and nothing puts an older file back over a newer one. The file is
+  After this upgrade a build that only reads schema 7 refuses the file. The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
   `BEGIN IMMEDIATE`) and waits its turn there: a plain transaction that reads
@@ -2815,8 +2818,7 @@ folder; its runs are in the Context Library's notes, not here.
   `projects_native`, `tasks`, `runs`, `ops`, `follow_ups`, `copies`,
   `task_archive_events`, `start_requests`, and `driver_turns` and
   `driver_requests`: the project Driver's records, kept with their rows and
-  read by nothing since it was removed, so that the schema stays 7 and every
-  build that reads 7 still opens the file. Beside it:
+  retained since its removal in schema 7. Beside it:
   `checkouts/<project>/` (below), `runs/<run>/` (`settings.json`, a run's
   launch settings, and `report-kept.json`, the copy bot-hq keeps of the run's
   report: "A task's report", below), `hook.sock` (the turn-end hook's socket)
@@ -3210,6 +3212,24 @@ folder; its runs are in the Context Library's notes, not here.
   in the native checkout stops launch. An unset task base uses the existing
   remote-default path. The disabled push URL remains until deliberately
   reconfigured; changing a base preference never silently enables pushes.
+- **Saved models and account folders.** A controller may give `task_start`
+  one of `model_id` (a saved row) and `model` (a Claude model name), with
+  optional `effort`. A saved row must use Claude Code with its account's
+  sign-in, a usable model name and an existing config folder when one is
+  specified. Gateway credentials, custom CLI settings and Codex rows are
+  refused before reserving a run. A queued start resolves the row again
+  when room opens and reports a deleted row or changed model or account.
+  The start records the request and resolved choice in its operation.
+  Every later command takes its folder from the run, including service
+  status, stop, wake, attach and removal. The default uses Claude Code's
+  usual environment. `Lists::read` reads the default list and one list per
+  distinct active account folder in parallel. Capacity spans accounts. An
+  unreadable list keeps capacity unknown, and session identities and copies
+  are checked only in the run's own list. During the late-worker observation
+  window the watcher also reads accounts whose last run recently ended.
+  An unavailable ended account is reported as an incomplete look while
+  active accounts keep their own sightings. The watcher reads records and
+  hook hints under that account's `projects/` folder.
 - **Launch settings and the turn-end hook.** A task is started with a settings
   file (`launch.rs`): the user's untracked `.claude/settings.local.json` of
   their checkout, whole, plus one `Stop` hook after any of their own. Nothing
@@ -3729,7 +3749,7 @@ project, …}`; an operation that is not in that file's table is refused.
 - **What it may do** is what the user does in the planner's window, in any
   project: read (`health`, `projects`, `tasks_list`, `task_read`,
   `task_report`); make and revise a task, mark, archive and restore it;
-  start it (model and effort) or withdraw a start that waits; send its
+  start it (saved model row or model name, with optional effort) or withdraw a start that waits; send its
   session a message, deliver now, stop, hold, release and remove; send a
   message again or drop it; pause and resume a project or all of them; set a
   project's limit and its rule for git, look at its task files again;
@@ -3808,8 +3828,16 @@ project, …}`; an operation that is not in that file's table is refused.
   session's record cannot name the controller. The audit row keeps who,
   which terminal, how many bytes of text and which keys, and never the text:
   a prompt can hide what is typed at it.
+  `tasks_list` and `task_read` show each run's account folder and requested
+  model and effort. A saved row carries its id and label at launch.
+  Trust belongs to the checkout under one account. For project setup,
+  `setup_open {project, model_id?}` uses the chosen row. For a refused
+  start, `setup_open {project, task, failure}` and the window use that
+  operation's recorded folder, even if the model row has since changed.
+  Retrying a trust refusal checks that its row still names the same folder.
+  An account's first-run questions may precede its trust prompt.
   `setup_open` starts the checkout's setup terminal
-  (`tauri_cmd::native::checkout_trust_open`, Claude Code itself in the
+  (`tauri_cmd::native::checkout_setup_open`, Claude Code itself in the
   project's native checkout, where it asks whether the folder is trusted),
   keeps it alive for fifteen minutes (the planner ends one half a minute
   after its opener's last sign), and `setup_read`, `setup_type` and

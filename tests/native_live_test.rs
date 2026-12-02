@@ -190,7 +190,8 @@ impl Live {
                     library_pace: Duration::from_millis(20),
                     terminals: Arc::new(TerminalRegistry::new()),
                     claude,
-                    client: Arc::new(|_: &str| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
+                    models: Arc::new(bot_hq::native::models::NoModels),
+                    client: Arc::new(|_: &str, _: Option<&str>| -> Result<portable_pty::CommandBuilder, String> { Err("no client in this test".to_string()) }),
                     checkouts: Checkouts::with_env(
                         [("PATH", std::env::var("PATH").unwrap_or_default()), ("HOME", dir.join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                             .into_iter()
@@ -472,7 +473,7 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
             // start result still has no such evidence and follows the unknown path.
             let refused = sqlx::query_scalar::<_,i64>("SELECT EXISTS(SELECT 1 FROM ops o JOIN runs r ON r.id=o.run_id WHERE r.id=? AND r.ended_at IS NOT NULL AND o.kind='start' AND o.state='failed' AND o.outcome GLOB 'needs_trust:*')").bind(run).fetch_one(db).await;
             if matches!(refused,Ok(1)) {
-                let listed = registry::read(&live.cli.agents().await);
+                let listed = registry::read(&live.cli.agents(None).await);
                 if listed.as_ref().is_some_and(|r|r.unreadable()==0 && registry::named(r,&name).is_empty()) {
                     seen.note(live, LEFT, true, format!("run {run} ({name}): refused for trust before launch; no matching session"));
                     continue;
@@ -489,7 +490,7 @@ async fn way_out(live: &Live, db: &sqlx::SqlitePool, seen: &mut Seen) {
             continue;
         }
         let before = || async {
-            probe_sight(registry::read(&live.cli.agents().await).as_ref(), session.as_deref().unwrap(), short.as_deref().unwrap(), &name)
+            probe_sight(registry::read(&live.cli.agents(None).await).as_ref(), session.as_deref().unwrap(), short.as_deref().unwrap(), &name)
         };
         let sight = before().await;
         if sight != Sight::NoProcess && !sight.is_alive() {
@@ -561,7 +562,7 @@ impl Worktrees {
     }
 
     async fn listed(&self) -> Option<Registry> {
-        registry::read(&self.claude.agents().await)
+        registry::read(&self.claude.agents(None).await)
     }
 
     /// Where the worktree of the session `name` is, as the area builds it.
@@ -665,7 +666,7 @@ async fn start_probe(w: &mut Worktrees, probe: &mut Probe, prompt: &str) -> Resu
     }
     probe.asked = true;
     let launched = Instant::now();
-    let reply = w.claude.launch(&w.checkout, &probe.name, &probe.settings, prompt).await;
+    let reply = w.claude.launch(&w.checkout, &probe.name, &probe.settings, prompt, None).await;
     w.say(format!("{}: the start: {}", probe.name, reply_said(&reply)));
     match read_reply(&reply) {
         Reply::NotTrusted { dir } => {
@@ -679,7 +680,7 @@ async fn start_probe(w: &mut Worktrees, probe: &mut Probe, prompt: &str) -> Resu
     let mut first: Option<String> = None;
     let found = w
         .until(&format!("{name}: listed under its name"), Duration::from_secs(60), async || {
-            let listed = registry::read(&w.claude.agents().await)?;
+            let listed = registry::read(&w.claude.agents(None).await)?;
             let rows = registry::named(&listed, &name);
             let row = rows.first()?;
             first = Some(format!("{} row(s); the first: {}", rows.len(), row_said(row)));
@@ -797,16 +798,16 @@ async fn worktree_probe(w: &mut Worktrees, a: &mut Probe, b: &mut Probe) -> Resu
     if !probe_sight(w.listed().await.as_ref(), &a_session, &a_short, &a.name).is_alive() {
         bail!("could not verify the first session before stopping it");
     }
-    let stopped = w.claude.stop(&a_short).await;
+    let stopped = w.claude.stop(&a_short, None).await;
     w.say(format!("{}: the stop: {}", a.name, reply_said(&stopped)));
-    let asleep = w.until(&format!("{}: no process", a.name), Duration::from_secs(120), async || Some(registry::sight(registry::read(&w.claude.agents().await).as_ref(), &a_session)).filter(|sight| *sight == Sight::NoProcess)).await;
+    let asleep = w.until(&format!("{}: no process", a.name), Duration::from_secs(120), async || Some(registry::sight(registry::read(&w.claude.agents(None).await).as_ref(), &a_session)).filter(|sight| *sight == Sight::NoProcess)).await;
     if asleep.is_none() {
         w.note(&format!("{}: stopped, the list shows it with no process", a.name), false, "it was not seen with no process: it is not woken");
         bail!("the first session was not seen with no process");
     }
     let place = w.listed().await.and_then(|listed| registry::row_of(&listed, &a_session).map(row_said));
     w.note(&format!("{}: stopped, the list shows it with no process", a.name), true, format!("{place:?}; its worktree is still there: {}", own.is_dir()));
-    let woke = w.claude.resume(&w.checkout, &a_session, "This is the same short check. Delete the file probe.txt in the folder you are in now, then answer with the single word again. Do nothing else.").await;
+    let woke = w.claude.resume(&w.checkout, &a_session, "This is the same short check. Delete the file probe.txt in the folder you are in now, then answer with the single word again. Do nothing else.", None).await;
     let woken = Instant::now();
     let read = read_reply(&woke);
     w.note(&format!("{}: a wake from the checkout wakes the same session", a.name), matches!(&read, Reply::Woke { short, .. } if *short == a_short), format!("{read:?}; {}", reply_said(&woke)));
@@ -851,7 +852,7 @@ async fn worktree_way_out(w: &mut Worktrees, probes: &mut [&mut Probe]) {
         let (session, short_id) = probe.ids.clone().expect("set above");
         let before = probe_sight(w.listed().await.as_ref(), &session, &short_id, &name);
         if before.is_alive() {
-            let stopped = w.claude.stop(&short_id).await;
+            let stopped = w.claude.stop(&short_id, None).await;
             w.say(format!("  {name}: the stop of {short_id}: {}", reply_said(&stopped)));
             w.until(&format!("  {name}: no process"), Duration::from_secs(120), async || {
                 let sight = probe_sight(w.listed().await.as_ref(), &session, &short_id, &name);
@@ -866,7 +867,7 @@ async fn worktree_way_out(w: &mut Worktrees, probes: &mut [&mut Probe]) {
             w.note(LEFT, false, format!("{name} ({session}): {before_remove:?}; removal skipped, worktree present: {}", w.own(&name).exists()));
             continue;
         }
-        let removed = w.claude.remove(&short_id, None).await;
+        let removed = w.claude.remove(&short_id, None, None).await;
         w.say(format!("  {name}: the removal of {short_id}: {}", reply_said(&removed)));
         let after = registry::sight(w.listed().await.as_ref(), &session);
         let own = w.own(&name);
@@ -944,7 +945,7 @@ struct StandIn {
 const STAND_IN_SESSION: &str = "2db186c2-5dc1-4c3f-9a0e-0d6f3a1b7c11";
 
 impl ClaudeCli for StandIn {
-    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, _: &'a str) -> BoxFuture<'a, CliReply> {
+    fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, _: &'a Path, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
             let short = &STAND_IN_SESSION[..8];
             self.rows.lock().unwrap().push(serde_json::json!({"id": short, "sessionId": STAND_IN_SESSION, "name": name, "kind": "background", "pid": 4242,
@@ -953,15 +954,15 @@ impl ClaudeCli for StandIn {
         })
     }
 
-    fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+    fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "not in this test".into() } })
     }
 
-    fn agents(&self) -> BoxFuture<'_, CliReply> {
+    fn agents<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move { CliReply { ran: Ran::Finished { code: Some(0) }, stdout: serde_json::Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() } })
     }
 
-    fn stop<'a>(&'a self, short_id: &'a str) -> BoxFuture<'a, CliReply> {
+    fn stop<'a>(&'a self, short_id: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
             self.stopped.lock().unwrap().push(short_id.to_string());
             for row in self.rows.lock().unwrap().iter_mut().filter(|row| row["id"] == short_id) {
@@ -976,7 +977,7 @@ impl ClaudeCli for StandIn {
         })
     }
 
-    fn remove<'a>(&'a self, short_id: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+    fn remove<'a>(&'a self, short_id: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async move {
             self.rows.lock().unwrap().retain(|row| row["id"] != short_id);
             CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("removed {short_id}\n"), stderr: String::new() }
@@ -1247,7 +1248,7 @@ async fn live_selected_model_and_effort() -> Result<()> {
         let brief=format!("Use the Skill tool to invoke the project skill {skill_name}. Use ToolSearch to check whether the Discord MCP's discord_get_messages tool is available. Do not call the Discord tool or read any channel. In your reply give the skill's evidence word, whether the tool was discovered, and {marker}. No edits, commits, pushes or other actions.");
         let task=area.create(PROJECT,"Verify selected task model",None,&brief,Actor::User).await?.task;
         seen.task=Some(task);area.mark(task,"agreed",Actor::User).await?;
-        let selection=bot_hq::native::claude_cli::TaskSelection{model:Some("opus".into()),effort:Some("high".into())};
+        let selection=bot_hq::native::claude_cli::TaskSelection{model:Some("opus".into()),effort:Some("high".into()), model_id: None};
         let started=area.start_selected(task,Actor::User,selection,None).await?;
         live.say(format!("the start: {}",said(&started.report)));
         let (run,session)=live.until("the selected task was started",Duration::from_secs(120),async ||{

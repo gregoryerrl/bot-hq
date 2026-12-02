@@ -581,6 +581,15 @@ fn remedy_words(remedy: &str) -> &str {
 /// never suggested. All of it is bot-hq's own record, also of a task whose
 /// file is hidden.
 fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
+    shown.insert("account_folder".into(), json!(short(run.account_dir.as_deref().unwrap_or("default"), PATH_BYTES)));
+    if run.model_row.is_some() || run.model_asked.is_some() || run.effort_asked.is_some() {
+        shown.insert("model".into(), json!({
+            "row": run.model_row.as_deref().map(|id| short(id, 128)),
+            "label": run.model_label.as_deref().map(|label| short(label, TITLE_BYTES)),
+            "asked": run.model_asked.as_deref().map(|model| short(model, 128)),
+            "effort_asked": run.effort_asked.as_deref().map(|effort| short(effort, WORD_BYTES)),
+        }));
+    }
     shown.insert("sight".into(), json!(short(&run.sight, WORD_BYTES)));
     put(shown, "waiting_for", run.waiting_for.as_deref().map(|what| json!(short(what, TITLE_BYTES))));
     // The time of `sight`, so not beside "unknown", where it would read as the time of now.
@@ -624,7 +633,7 @@ const LAST_TURN_FAILED: &str = "an API error ended the session's last turn and n
 /// A run as a read shows it: its identity, whether it is the task's
 /// current one, what is seen of its session now and apart from that when it
 /// was last seen alive ([`session_now`]), and the previews of what its
-/// session last said and asks. No path, no session id, no remote.
+/// session last said and asks. The launch account folder is shown to the controller.
 ///
 /// Of a task whose file is not for an agent's eyes (`hidden`), only what
 /// bot-hq itself records of the run is shown: what the session said and
@@ -825,6 +834,7 @@ fn start_request_shown(request: &crate::native::deferred::StartRequestView) -> V
     shown.insert("state".into(), json!(short(&request.state, WORD_BYTES)));
     shown.insert("asked_by".into(), json!(short(&request.by, WORD_BYTES)));
     shown.insert("asked_at".into(), json!(request.created_at));
+    put(&mut shown, "model_id", request.model_id.as_deref().map(|id| json!(short(id, 128))));
     put(&mut shown, "model", request.model.as_deref().map(|model| json!(short(model, WORD_BYTES))));
     put(&mut shown, "effort", request.effort.as_deref().map(|effort| json!(short(effort, WORD_BYTES))));
     put(&mut shown, "waits_because", request.waits_because.as_deref().map(|code| json!(short(code, WORD_BYTES))));
@@ -1444,10 +1454,14 @@ impl TaskTools {
 
     async fn task_start(&self, args: &Value) -> Told {
         let args = object(args)?;
-        only(&args, &["task","model","effort"])?;
+        only(&args, &["task", "model_id", "model", "effort"])?;
         let task = id_of(&args, "task")?;
         self.mine(task).await?;
-        let selection=crate::native::claude_cli::TaskSelection {model:text_of(&args,"model")?.map(str::to_owned),effort:text_of(&args,"effort")?.map(str::to_owned)};
+        let selection = crate::native::claude_cli::TaskSelection {
+            model_id: text_of(&args, "model_id")?.map(str::to_owned),
+            model: text_of(&args, "model")?.map(str::to_owned),
+            effort: text_of(&args, "effort")?.map(str::to_owned),
+        };
         selection.validate().map_err(anyhow::Error::msg)?;
         let started = self.area.start(task,selection.clone()).await?;
         let mut answer = report(&started.report);
@@ -1566,6 +1580,11 @@ mod tests {
     /// seen idle, and a message that waits for it.
     fn not_known_run() -> RunView {
         RunView {
+            account_dir: None,
+            model_row: None,
+            model_label: None,
+            model_asked: None,
+            effort_asked: None,
             id: 7,
             name: "bhq-pilot-t1-r1-a1b2".into(),
             session: Some("2db186c2-7d3d-43d9-9ecd-d75125f27323".into()),
@@ -1713,6 +1732,7 @@ mod tests {
             finished_at: None,
         };
         let mut request = StartRequestView {
+            model_id: None,
             id: 7,
             task: 9,
             by: "driver".into(),

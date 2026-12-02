@@ -85,12 +85,12 @@ pub fn key(run: i64) -> String {
 
 /// Makes the command of a session's terminal client from the short id to
 /// attach to.
-pub type Client = Arc<dyn Fn(&str) -> Result<CommandBuilder, String> + Send + Sync>;
+pub type Client = Arc<dyn Fn(&str, Option<&str>) -> Result<CommandBuilder, String> + Send + Sync>;
 
 /// The real client: `claude attach <short id>`.
 pub fn real_client(claude: Arc<RealClaude>) -> Client {
-    Arc::new(move |short| {
-        let (program, args, env) = claude.attach(short)?;
+    Arc::new(move |short, folder| {
+        let (program, args, env) = claude.attach(short, folder)?;
         Ok(pty_command(program, args, env))
     })
 }
@@ -278,8 +278,8 @@ impl Views {
             self.ended(task, run, &terminal).await.context("the end of the task's last view is not written down yet, and could not be written now; no view is opened")?;
         }
         let there = |run: i64| async move { self.terminals.get_live(&key(run)).await };
-        let attach = |run: i64, short: String, cwd| async move {
-            let cmd = (self.client)(&short).map_err(anyhow::Error::msg)?;
+        let attach = |run: i64, short: String, cwd, folder: Option<String>| async move {
+            let cmd = (self.client)(&short, folder.as_deref()).map_err(anyhow::Error::msg)?;
             let (terminal, made) = self.terminals.ensure_command(&key(run), cmd, Some(cwd), app).await?;
             if made {
                 // Its end is waited for from the moment it is there.
@@ -619,13 +619,13 @@ mod tests {
     }
 
     impl ClaudeCli for Listing {
-        fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn launch<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a Path, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, CliReply> {
+        fn resume<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
         }
-        fn agents(&self) -> BoxFuture<'_, CliReply> {
+        fn agents<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 let gate = self.gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
@@ -637,7 +637,7 @@ mod tests {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(self.rows.lock().unwrap().clone()).to_string(), stderr: String::new() }
             })
         }
-        fn stop<'a>(&'a self, short: &'a str) -> BoxFuture<'a, CliReply> {
+        fn stop<'a>(&'a self, short: &'a str, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("stop {short}")).await;
                 for row in self.rows.lock().unwrap().iter_mut().filter(|row| row["id"] == short) {
@@ -649,7 +649,7 @@ mod tests {
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: format!("stopped {short}\n"), stderr: String::new() }
             })
         }
-        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        fn remove<'a>(&'a self, short: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async move {
                 self.note(format!("remove {short}")).await;
                 self.rows.lock().unwrap().retain(|row| row["id"] != short);
@@ -727,14 +727,14 @@ mod tests {
             let no_client: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
             let client: Client = Arc::new({
                 let (script, no_client) = (script.clone(), no_client.clone());
-                move |short: &str| {
+                move |short: &str, account: Option<&str>| {
                     let fails = no_client.lock().unwrap().clone();
                     if let Some(fails) = fails {
                         fails();
                         return Err("the client could not be made".into());
                     }
                     let mut cmd = CommandBuilder::new("/bin/sh");
-                    cmd.args(["-c", *script.lock().unwrap(), "client", short]);
+                    cmd.args(["-c", *script.lock().unwrap(), "client", short, account.unwrap_or("default")]);
                     Ok(cmd)
                 }
             });
@@ -833,6 +833,19 @@ mod tests {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "cat"]);
         cmd
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_model_view_passes_the_runs_account_to_its_client() {
+        let w = World::new("echo account=$2; sleep 30").await;
+        sqlx::query("UPDATE runs SET account_dir = ? WHERE id = 1").bind(w.dir.path().to_str()).execute(w.db.pool()).await.unwrap();
+        w.shows(true);
+        let opened = w.open().await;
+        let term = w.terminals.get_live(&opened.key).await.unwrap();
+        eventually!(printed(&term).contains("account="), "the client did not print its account");
+        let account = printed(&term);
+        assert!(w.views.close(1, opened.view).await.unwrap());
+        assert!(account.contains(&format!("account={}", w.dir.path().display())), "{account}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -964,7 +977,7 @@ mod tests {
         ] {
             w.shows(true);
             w.list.rows.lock().unwrap().push(beside.clone());
-            let listed = crate::native::registry::read(&w.list.agents().await).expect("the list is read");
+            let listed = crate::native::registry::read(&w.list.agents(None).await).expect("the list is read");
             assert!(crate::native::registry::sight(Some(&listed), SESSION).is_alive(), "{beside}: the session is not seen alive");
             let refused = refused_on(&w).await;
             assert_eq!((refused.state, refused.code), (State::Nothing, code), "{beside}: {refused:?}");
@@ -1676,7 +1689,7 @@ mod tests {
         let app_env = [("PATH", std::env::var_os("PATH").unwrap()), ("HOME", dir.path().into()), ("BOT_HQ_SESSION_ID", "s-0a3813c2".into())];
         let claude = Arc::new(RealClaude::with(&program, app_env.map(|(name, value)| (OsString::from(name), value)), dir.path().join("neutral"), Limits::default()));
         let client = real_client(claude);
-        let term = SessionTerminal::spawn_command(&key(1), client("2db186c2").unwrap(), Some(dir.path().to_path_buf()), None).unwrap();
+        let term = SessionTerminal::spawn_command(&key(1), client("2db186c2", None).unwrap(), Some(dir.path().to_path_buf()), None).unwrap();
         tokio::time::timeout(Duration::from_secs(10), term.wait_dead()).await.expect("the stand-in client did not end");
         assert_eq!(std::fs::read_to_string(dir.path().join("args")).unwrap(), "attach 2db186c2\n", "{}", printed(&term));
         let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
@@ -1685,6 +1698,6 @@ mod tests {
         }
         assert!(env.lines().any(|line| line.starts_with("PATH=")), "{env}");
         // A short id that is none makes no command.
-        assert!(client("not-a-short-id").is_err());
+        assert!(client("not-a-short-id", None).is_err());
     }
 }

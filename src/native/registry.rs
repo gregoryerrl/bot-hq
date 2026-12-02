@@ -123,6 +123,75 @@ pub fn read(reply: &CliReply) -> Option<Registry> {
     parse(&reply.stdout).ok()
 }
 
+/// Session lists by config folder. Every live account and the default must be readable
+/// before their state is used. A watcher also looks for late workers in accounts whose last
+/// run recently ended. Those observations cannot affect project capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Lists {
+    /// The default folder's list.
+    default: Registry,
+    /// The other folders' lists, each under its folder as the run stores it.
+    // An unreadable account is retained here only when watched solely for a late worker.
+    others: Vec<(String, Option<Registry>)>,
+}
+
+impl Lists {
+    pub(crate) async fn read(db: &crate::native::db::NativeDb, cli: &dyn crate::native::claude_cli::ClaudeCli, include_ended_since: Option<&str>) -> Option<Self> {
+        let folders: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT account_dir, MAX(ended_at IS NULL) FROM runs
+             WHERE account_dir IS NOT NULL AND (ended_at IS NULL OR ended_at > ?)
+             GROUP BY account_dir ORDER BY account_dir",
+        ).bind(include_ended_since).fetch_all(db.pool()).await.ok()?;
+        let reads = folders.into_iter().map(|(folder, active)| async move {
+            let local = read(&cli.agents(Some(&folder)).await);
+            if active && local.is_none() { return None; }
+            Some((folder, local))
+        });
+        let (default, others) = futures::join!(cli.agents(None), futures::future::join_all(reads));
+        Some(Self { default: read(&default)?, others: others.into_iter().collect::<Option<_>>()? })
+    }
+
+    /// Whether the watcher also read every account observed solely for late workers.
+    pub(crate) fn complete(&self) -> bool {
+        self.others.iter().all(|(_, list)| list.is_some())
+    }
+
+    /// The default folder's list alone: what a build before folders read.
+    #[cfg(test)]
+    pub(super) fn of(default: Registry) -> Self {
+        Self { default, others: Vec::new() }
+    }
+
+    /// The list of `folder` (`None`: the default folder), or `None` when that
+    /// folder's list was not read: what it shows is then not known, as a list
+    /// that could not be read is, never "nothing there".
+    pub fn in_folder(&self, folder: Option<&str>) -> Option<&Registry> {
+        match folder {
+            None => Some(&self.default),
+            Some(folder) => self.others.iter().find(|(there, _)| there == folder).and_then(|(_, list)| list.as_ref()),
+        }
+    }
+
+    /// Every list that was read, with its folder.
+    pub fn each(&self) -> impl Iterator<Item = (Option<&str>, &Registry)> {
+        std::iter::once((None, &self.default)).chain(self.others.iter().filter_map(|(folder, list)| Some((Some(folder.as_str()), list.as_ref()?))))
+    }
+
+
+}
+
+/// What the run's own folder's list shows of its session: [`sight`] in the
+/// list of `folder`, with a folder that was not read as a list that could
+/// not be read.
+pub(crate) fn sight_in(lists: Option<&Lists>, folder: Option<&str>, session_id: &str) -> Sight {
+    sight(lists.and_then(|lists| lists.in_folder(folder)), session_id)
+}
+
+/// [`sight_and_why`] in the run's own folder's list.
+pub(crate) fn sight_and_why_in(lists: Option<&Lists>, folder: Option<&str>, session_id: &str) -> (Sight, Option<Unclear>) {
+    sight_and_why(lists.and_then(|lists| lists.in_folder(folder)), session_id)
+}
+
 /// What the registry shows of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sight {
@@ -618,6 +687,29 @@ mod tests {
             seen(r#"{"cwd": "/private/tmp/repo/.claude/worktrees/bg-one-notes", "id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "sessionId": "2db186c2-7d3d-43d9-9ecd-d75125f27323", "state": "done"}"#),
             Sight::NoProcess
         );
+    }
+
+    /// A run's session is looked for in its own folder's list and in no
+    /// other: the same id under another folder is another account's session,
+    /// a short id there is no collision, and a folder whose list was not
+    /// read is a list that could not be read, not an empty one.
+    #[test]
+    fn a_lookup_is_made_in_the_runs_own_folders_list_alone() {
+        let stopped = parse(&recorded(r#"{"cwd": "/private/tmp/repo", "id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "sessionId": "2db186c2-7d3d-43d9-9ecd-d75125f27323", "state": "done"}"#)).unwrap();
+        // Under the second folder, a session with the same short id and the same full id, alive.
+        let second = parse(&format!(
+            r#"[{{"cwd": "/private/tmp/repo", "id": "2db186c2", "kind": "background", "name": "bhq-pilot-t1-r1-a1b2", "pid": 38296, "sessionId": "{OURS}", "state": "working", "status": "busy"}}, {{}}]"#
+        ))
+        .unwrap();
+        let lists = Lists { default: stopped, others: vec![("/accounts/second".into(), Some(second))] };
+        assert_eq!(sight_in(Some(&lists), None, OURS), Sight::NoProcess);
+        assert_eq!(sight_in(Some(&lists), Some("/accounts/second"), OURS), Sight::Working);
+        assert_eq!(sight_and_why_in(Some(&lists), Some("/accounts/third"), OURS), (Sight::Unknown, Some(Unclear::Unread)));
+        assert_eq!(sight_and_why_in(None, None, OURS), (Sight::Unknown, Some(Unclear::Unread)));
+        // Only the second folder's list has a nameless entry. That uncertainty stays local.
+        let short = Some("2db186c2");
+        assert_eq!(own_short_id(lists.in_folder(None).unwrap(), OURS, short).as_deref(), Ok("2db186c2"));
+        assert!(own_short_id(lists.in_folder(Some("/accounts/second")).unwrap(), OURS, short).unwrap_err().unreadable);
     }
 
     #[test]
