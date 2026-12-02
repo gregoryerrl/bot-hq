@@ -77,6 +77,19 @@ fn exclusive(file: &File, wait: bool) -> io::Result<bool> {
     }
 }
 
+fn unlock(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: the caller still owns the same open file description.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Never unlink owner.lock. Unlinking it would let two processes claim
 /// different inodes for the same restart installation.
 #[derive(Debug)]
@@ -86,6 +99,40 @@ pub struct Owner {
 }
 
 impl Owner {
+    /// Release at a confirmed terminal outcome. A concurrent fork can hold a
+    /// close-on-exec duplicate until it execs. Closing only our descriptor
+    /// leaves the lock busy in that interval. During handover, drop our copy
+    /// instead: explicitly unlocking there would also unlock the other owner.
+    pub fn release(self) -> Result<()> {
+        Ok(unlock(&self.file)?)
+    }
+    pub(super) fn verify_record(&self, record: &Record) -> Result<()> {
+        let actual = self.file.metadata()?;
+        let probe = private_file(&self.root.join("owner.lock"), false)?;
+        let named = probe.metadata()?;
+        ensure!(
+            record.dir.parent() == Some(self.root.as_path())
+                && named.dev() == actual.dev()
+                && named.ino() == actual.ino(),
+            "restart no longer owns this installation"
+        );
+        if exclusive(&probe, false)? {
+            unlock(&probe)?;
+            anyhow::bail!("restart descriptor does not hold the installation lock");
+        }
+        ensure!(
+            exclusive(&self.file, false)?,
+            "restart descriptor does not hold the installation lock"
+        );
+        let mut label = vec![0; record.id.len()];
+        ensure!(
+            actual.len() == label.len() as u64
+                && self.file.read_exact_at(&mut label, 0).is_ok()
+                && label == record.id.as_bytes(),
+            "installation lock belongs to a different restart"
+        );
+        Ok(())
+    }
     pub fn take(local_dir: &Path) -> Result<Self> {
         let root = local_dir.join("restarts");
         match DirBuilder::new().mode(0o700).create(&root) {
@@ -113,7 +160,12 @@ impl Owner {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        Ok(!exclusive(&file, false)?)
+        if exclusive(&file, false)? {
+            unlock(&file)?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
     }
 
     /// Give the supervisor a duplicate of the SAME open file description.
@@ -131,34 +183,18 @@ impl Owner {
             .parent()
             .context("restart directory has no parent")?;
         let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let named = private_file(&root.join("owner.lock"), false)?;
-        let actual = file.metadata()?;
-        let expected = named.metadata()?;
-        ensure!(
-            actual.dev() == expected.dev() && actual.ino() == expected.ino(),
-            "supervisor did not inherit the installation lock"
-        );
-        ensure!(
-            !exclusive(&named, false)? && exclusive(&file, false)?,
-            "supervisor descriptor does not hold the installation lock"
-        );
-        let mut label = vec![0; record.id.len()];
-        ensure!(
-            actual.len() == label.len() as u64
-                && file.read_exact_at(&mut label, 0).is_ok()
-                && label == record.id.as_bytes(),
-            "installation lock belongs to a different restart"
-        );
+        let owner = Self {
+            root: root.to_path_buf(),
+            file,
+        };
+        owner.verify_record(record)?;
         let null = File::open("/dev/null")?;
         // SAFETY: stdin in this CLI process is exclusively the descriptor
         // inherited for handover. The close-on-exec duplicate above owns it now.
         if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
-        Ok(Self {
-            root: root.to_path_buf(),
-            file,
-        })
+        Ok(owner)
     }
 
     pub fn schedule(&self, request: &Request) -> Result<Record> {
@@ -275,7 +311,7 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize, once: bool) -> Res
     Ok(())
 }
 
-fn open_regular(path: &Path) -> Result<File> {
+pub(super) fn open_regular(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -359,9 +395,12 @@ mod tests {
         let inode = owner.file.metadata().unwrap().ino();
         assert!(Owner::is_held(local.path()).unwrap());
         assert!(Owner::take(local.path()).is_err());
-        drop(owner);
+        let fork_copy = owner.file.try_clone().unwrap();
+        owner.release().unwrap();
         let successor = Owner::take(local.path()).unwrap();
         assert_eq!(successor.file.metadata().unwrap().ino(), inode);
+        drop(fork_copy);
+        assert!(Owner::is_held(local.path()).unwrap());
     }
 
     #[test]
@@ -450,7 +489,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(Owner::is_held(&root).unwrap());
-        drop(owner);
+        let stdin = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap())
+            .metadata()
+            .unwrap();
+        let null = File::open("/dev/null").unwrap().metadata().unwrap();
+        assert_eq!((stdin.dev(), stdin.ino()), (null.dev(), null.ino()));
+        owner.release().unwrap();
         assert!(
             !Owner::is_held(&root).unwrap(),
             "stdin or a spare descriptor still holds the lock"

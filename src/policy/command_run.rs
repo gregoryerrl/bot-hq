@@ -29,14 +29,18 @@ impl OwnedChild {
         }
     }
 
-    fn signal(&self, signal: i32) {
+    fn signal(&self, signal: i32) -> io::Result<()> {
         if self.armed {
             // SAFETY: setsid made pid the group leader. This owner has not
             // reaped it, so the number cannot refer to an unrelated process.
-            unsafe {
-                libc::kill(-(self.pid as i32), signal);
+            if unsafe { libc::kill(-(self.pid as i32), signal) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err);
+                }
             }
         }
+        Ok(())
     }
 
     fn try_reap(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
@@ -75,19 +79,153 @@ impl OwnedChild {
         }
     }
 
+    /// Observe the exit without releasing the leader's PID. It continues to
+    /// identify our group while we check the workers the command left in it.
+    async fn await_build_leader(&mut self) -> io::Result<()> {
+        loop {
+            // SAFETY: initialized output storage; WNOWAIT leaves reaping to this owner.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if rc == 0 && info.si_signo == libc::SIGCHLD {
+                return Ok(());
+            }
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    self.armed = false;
+                    CHILD_PIDS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.pid);
+                }
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    async fn build_workers_remain(&self) -> io::Result<bool> {
+        // No command arguments or environments are read. The process list
+        // is sampled only once the leader has ended, or during cleanup.
+        let mut ps = crate::process::tokio_command("/bin/ps");
+        ps.args(["-ax", "-o", "pid=,pgid=,stat="])
+            .env("LC_ALL", "C")
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(REAP_BOUND, ps.output())
+            .await
+            .map_err(|_| io::Error::other("build process-group check timed out"))??;
+        if !out.status.success() {
+            return Err(io::Error::other(
+                "could not inspect the build process group",
+            ));
+        }
+        let mut leader_seen = false;
+        for row in out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|row| !row.is_empty())
+        {
+            let mut fields = std::str::from_utf8(row)
+                .map_err(io::Error::other)?
+                .split_whitespace();
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .ok_or_else(|| io::Error::other("incomplete process list"))
+            };
+            let pid = number()?;
+            let pgid = number()?;
+            let state = fields
+                .next()
+                .ok_or_else(|| io::Error::other("missing process state"))?;
+            if pgid == self.pid {
+                if pid == self.pid {
+                    leader_seen = true;
+                } else if !state.starts_with('Z') {
+                    return Ok(true);
+                }
+            }
+        }
+        if !leader_seen {
+            return Err(io::Error::other(
+                "process list omitted the reserved build leader",
+            ));
+        }
+        Ok(false)
+    }
+
+    async fn drain_build_workers(&self) -> io::Result<()> {
+        while self.build_workers_remain().await? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    async fn finish_build(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.await_build_leader().await?;
+        tokio::time::timeout(TERMINATE_GRACE, self.drain_build_workers())
+            .await
+            .map_err(|_| io::Error::other("build launcher exited with workers still running"))??;
+        // Close the sampling boundary while the PID is still reserved. A
+        // worker that forked as the process table was sampled is covered too.
+        if let Err(error) = self.signal(libc::SIGKILL) {
+            // Darwin can report EPERM for a group containing only the
+            // reserved zombie. Accept that case only with a fresh empty
+            // census; a permission failure with a live worker is a refusal.
+            if error.raw_os_error() != Some(libc::EPERM) || self.build_workers_remain().await? {
+                return Err(error);
+            }
+        }
+        tokio::time::timeout(REAP_BOUND, self.drain_build_workers())
+            .await
+            .map_err(|_| io::Error::other("build workers did not drain"))??;
+        self.wait().await
+    }
+
+    async fn stop_build(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.stop_group().await;
+        matches!(
+            tokio::time::timeout(REAP_BOUND, async {
+                self.await_build_leader().await?;
+                self.drain_build_workers().await?;
+                self.wait().await
+            })
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
     async fn stop(&mut self) -> bool {
         if !self.armed {
             return true;
         }
-        self.signal(libc::SIGINT);
-        tokio::time::sleep(INTERRUPT_GRACE).await;
-        self.signal(libc::SIGTERM);
-        tokio::time::sleep(TERMINATE_GRACE).await;
-        self.signal(libc::SIGKILL);
+        self.stop_group().await;
         matches!(
             tokio::time::timeout(REAP_BOUND, self.wait()).await,
             Ok(Ok(_))
         )
+    }
+
+    async fn stop_group(&self) {
+        let _ = self.signal(libc::SIGINT);
+        tokio::time::sleep(INTERRUPT_GRACE).await;
+        let _ = self.signal(libc::SIGTERM);
+        tokio::time::sleep(TERMINATE_GRACE).await;
+        let _ = self.signal(libc::SIGKILL);
     }
 }
 
@@ -96,12 +234,39 @@ impl Drop for OwnedChild {
         if self.armed {
             // Runtime shutdown/panic fallback. Order matters: kill while
             // identity is reserved, unregister, THEN let tokio drop/reap Child.
-            self.signal(libc::SIGKILL);
+            let _ = self.signal(libc::SIGKILL);
             CHILD_PIDS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.pid);
         }
+    }
+}
+
+/// A background build writes directly to its own log. Keep the same process
+/// group ownership and shutdown registration as a captured host command.
+pub(crate) async fn wait_for_build(
+    child: Child,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let mut owner = OwnedChild::new(child);
+    let error = tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|stop| *stop) => io::Error::new(io::ErrorKind::Interrupted, "build cancelled"),
+        result = tokio::time::timeout(limit, owner.finish_build()) => match result {
+            Ok(Ok(status)) => return Ok(status),
+            Ok(Err(error)) => error,
+            Err(_) => io::Error::new(io::ErrorKind::TimedOut, "build deadline expired"),
+        }
+    };
+    if owner.stop_build().await {
+        Err(error)
+    } else {
+        Err(io::Error::new(
+            error.kind(),
+            format!("{error}; build process cleanup unconfirmed"),
+        ))
     }
 }
 
