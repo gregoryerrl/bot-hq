@@ -260,13 +260,17 @@ impl Record {
     }
 
     pub fn request(&self) -> Result<Request> {
+        pinned_json(&self.dir.join("request.json"), &self.request_digest()?)
+    }
+
+    pub(super) fn request_digest(&self) -> Result<String> {
         let state = self.milestones()?;
         let hash = state
             .first()
             .filter(|event| event.step == "scheduled")
             .and_then(|event| event.detail.strip_prefix("request "))
             .context("restart has no scheduled request digest")?;
-        pinned_json(&self.dir.join("request.json"), hash)
+        Ok(hash.to_owned())
     }
 
     pub fn milestones(&self) -> Result<Vec<Milestone>> {

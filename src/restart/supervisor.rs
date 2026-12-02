@@ -1,0 +1,612 @@
+//! The detached process from the kept executable. The supervisor never sends
+//! an alarm. All application launches use the original in-memory environment.
+use super::admission::Replacement;
+use super::handover::{Attempt, Verdict};
+use super::install::{backup_planner, schemas, StagedBinary};
+use super::procs::{installed_apps, retire_legacy, Process};
+use super::record::{file_hash, write_json, Owner, Record, Request};
+use anyhow::{bail, ensure, Context, Result};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::Duration;
+use tokio::time::{sleep, Instant};
+
+#[derive(Clone, Copy)]
+struct Timing {
+    poll: Duration,
+    handover: Duration,
+    slow_stop: Duration,
+    stop: Duration,
+    legacy: Duration,
+    window: Duration,
+    monitor: Duration,
+}
+
+const TIMING: Timing = Timing {
+    poll: Duration::from_millis(200),
+    handover: Duration::from_secs(3600),
+    slow_stop: Duration::from_secs(60),
+    stop: Duration::from_secs(600),
+    legacy: Duration::from_secs(20),
+    window: Duration::from_secs(60),
+    monitor: Duration::from_secs(1800),
+};
+
+struct Supervisor<'a> {
+    record: &'a Record,
+    attempt: &'a Attempt,
+    request: Request,
+    local: PathBuf,
+    binary: PathBuf,
+    env: &'a [(OsString, OsString)],
+    timing: Timing,
+    expected: (i64, i64),
+    owner: Option<Owner>,
+    candidate_started: bool,
+}
+
+enum Instruction {
+    Abort,
+    Install,
+    LaunchUnchanged,
+}
+
+impl Supervisor<'_> {
+    async fn instruction(&self, exited: &impl Fn() -> Result<bool>) -> Result<Instruction> {
+        let began = Instant::now();
+        let mut invalid_reported = false;
+        loop {
+            let decision = self.attempt.decision();
+            match decision {
+                Ok(Some(Verdict::Abort)) => return Ok(Instruction::Abort),
+                Ok(Some(Verdict::Go)) => return Ok(Instruction::Install),
+                Err(_) if !invalid_reported => {
+                    self.record.mark("go-invalid", &self.attempt.id)?;
+                    invalid_reported = true;
+                }
+                _ => (),
+            }
+            if exited()? {
+                // The app could have published its decision and then exited
+                // between the two reads above. Its final decision is visible now.
+                return Ok(match self.attempt.decision() {
+                    Ok(Some(Verdict::Go)) => Instruction::Install,
+                    Ok(Some(Verdict::Abort)) => Instruction::Abort,
+                    _ => Instruction::LaunchUnchanged,
+                });
+            }
+            ensure!(
+                began.elapsed() < self.timing.handover,
+                "handover deadline expired with the incumbent alive"
+            );
+            sleep(self.timing.poll).await;
+        }
+    }
+
+    async fn wait_for_stop(&self, exited: &impl Fn() -> Result<bool>) -> Result<()> {
+        let began = Instant::now();
+        let mut slow = false;
+        while !exited()? {
+            if !slow && began.elapsed() >= self.timing.slow_stop {
+                self.record.mark("stop-slow", "")?;
+                slow = true;
+            }
+            if began.elapsed() >= self.timing.stop {
+                self.record.mark("stop-failed", "")?;
+                bail!("incumbent stayed alive through the stop deadline");
+            }
+            sleep(self.timing.poll).await;
+        }
+        for process in &self.attempt.handover.legacy_supervisors {
+            let began = Instant::now();
+            let mut signalled = false;
+            while !process.has_exited()? {
+                if !signalled && began.elapsed() >= self.timing.legacy {
+                    retire_legacy(&self.request.main_repo, process)?;
+                    signalled = true;
+                }
+                ensure!(
+                    began.elapsed() < self.timing.legacy * 2,
+                    "legacy supervisor did not exit"
+                );
+                sleep(self.timing.poll).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_startup(&self) -> Result<Replacement> {
+        let admission = Replacement::reserve(&self.request.main_repo)?;
+        self.require_absent()?;
+        // LockGuard at normal startup already replaces a dead PID. Clearing
+        // its own stale PID also handles the case where that number was reused.
+        let lock = self.local.join("lock");
+        match fs::read_to_string(&lock) {
+            Ok(s) if s.trim().parse::<u32>().ok() == Some(self.attempt.handover.old_app.pid) => {
+                fs::remove_file(&lock)?;
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(admission)
+    }
+
+    fn require_absent(&self) -> Result<()> {
+        ensure!(
+            installed_apps(&self.request.main_repo)?.is_empty(),
+            "an installed application is running"
+        );
+        Ok(())
+    }
+
+    fn launch(&self, sha: &str, admission: Replacement) -> Result<Child> {
+        self.require_absent()?;
+        ensure!(
+            file_hash(&self.binary)? == sha,
+            "installed executable changed before launch"
+        );
+        let log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.local.join("bot-hq.log"))?;
+        let data = self
+            .local
+            .parent()
+            .context("restart has no data directory")?;
+        Ok(crate::process::command(&self.binary)
+            .current_dir(&self.request.main_repo)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env("BOT_HQ_DATA_DIR", data)
+            .env("BOT_HQ_RESTART_ID", &self.record.id)
+            .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
+            .stdin(admission.into_child_input())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .process_group(0)
+            .spawn()?)
+    }
+
+    async fn startup_window(
+        &mut self,
+        sha: &str,
+        candidate: bool,
+        admission: Replacement,
+    ) -> Result<Child> {
+        let mut child = self.launch(sha, admission)?;
+        self.candidate_started |= candidate;
+        self.record.mark(
+            if candidate {
+                "candidate-launched"
+            } else {
+                "launched-old"
+            },
+            &child.id().to_string(),
+        )?;
+        let end = Instant::now() + self.timing.window;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.record.mark(
+                    if candidate {
+                        "candidate-gone"
+                    } else {
+                        "old-gone"
+                    },
+                    &status.to_string(),
+                )?;
+                bail!("application exited inside the startup window ({status})");
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            sleep(
+                self.timing
+                    .poll
+                    .min(end.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        }
+        self.record.mark(
+            if candidate {
+                "window-passed"
+            } else {
+                "old-window-passed"
+            },
+            &child.id().to_string(),
+        )?;
+        if let Some(owner) = self.owner.take() {
+            owner.release()?;
+        }
+        Ok(child)
+    }
+
+    async fn install(&mut self) -> Result<Child> {
+        let new = self.attempt.handover.candidate_sha256.clone();
+        let staged = StagedBinary::stage(&self.record.dir.join("candidate"), &self.binary, &new)?;
+        let admission = self.reserve_startup()?;
+        let head = super::repository::clean_main_head(&self.request.main_repo).await?;
+        ensure!(
+            head.eq_ignore_ascii_case(&self.request.revision.commit),
+            "main moved since the handover"
+        );
+        ensure!(
+            schemas(&self.local).await? == self.expected,
+            "live database schemas changed before install"
+        );
+        let hash = backup_planner(
+            &self.local,
+            &self.record.dir.join("planner-before.db"),
+            self.expected.1,
+        )
+        .await?;
+        self.record.mark("planner-backed-up", &hash)?;
+        let before = self.record.dir.join("bot-hq.log.before");
+        if self.local.join("bot-hq.log").try_exists()? {
+            ensure!(!before.try_exists()?, "previous log was already retained");
+            fs::rename(self.local.join("bot-hq.log"), before)?;
+        }
+        self.require_absent()?;
+        staged.publish(&admission, &self.attempt.handover.kept_sha256)?;
+        self.record.mark("swapped", &new)?;
+        self.startup_window(&new, true, admission).await
+    }
+
+    async fn recover(&mut self, may_restore: bool) -> Result<Child> {
+        self.require_absent()?;
+        let old = self.attempt.handover.kept_sha256.clone();
+        let there = file_hash(&self.binary)?;
+        let staged = if there != old {
+            ensure!(
+                may_restore && there == self.attempt.handover.candidate_sha256,
+                "installed binary is outside this handover; retained for decision"
+            );
+            Some(StagedBinary::stage(
+                &self.record.dir.join("bot-hq"),
+                &self.binary,
+                &old,
+            )?)
+        } else {
+            None
+        };
+        let admission = self.reserve_startup()?;
+        if let Some(staged) = staged {
+            staged.publish(&admission, &there)?;
+            self.record.mark("restored", &old)?;
+        }
+        if self.candidate_started && schemas(&self.local).await.ok() != Some(self.expected) {
+            self.record.mark(
+                "db-kept-for-decision",
+                "database schemas differ from the kept build",
+            )?;
+            bail!("kept build cannot open the current databases");
+        }
+        self.startup_window(&old, false, admission).await
+    }
+
+    async fn run(&mut self, exited: impl Fn() -> Result<bool>) -> Result<()> {
+        let instruction = self.instruction(&exited).await?;
+        if matches!(instruction, Instruction::Abort) {
+            self.record.mark("handover-aborted", &self.attempt.id)?;
+            return Ok(()); // The incumbent retains its copy of the lock.
+        }
+        self.wait_for_stop(&exited).await?;
+        let mut child = match instruction {
+            Instruction::Install => match self.install().await {
+                Ok(child) => child,
+                Err(e) => {
+                    self.record.mark("install-failed", &format!("{e:#}"))?;
+                    self.recover(true).await?
+                }
+            },
+            Instruction::LaunchUnchanged => {
+                self.record.mark("app-gone-without-go", &self.attempt.id)?;
+                self.recover(false).await?
+            }
+            Instruction::Abort => unreachable!(),
+        };
+        let end = Instant::now() + self.timing.monitor;
+        while Instant::now() < end {
+            if let Some(status) = child.try_wait()? {
+                self.record.mark(
+                    if status.success() {
+                        "ended-deliberately"
+                    } else {
+                        "crashed-after-window"
+                    },
+                    &status.to_string(),
+                )?;
+                break;
+            }
+            sleep(self.timing.poll).await;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn supervise(
+    record: &Record,
+    attempt: &Attempt,
+    owner: Owner,
+    local: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<()> {
+    let request = record.request()?;
+    let binary = request.main_repo.join("target/release/bot-hq");
+    let kept = record.dir.join("bot-hq");
+    let me = Process::current()?;
+    ensure!(
+        attempt.handover.old_app.program.canonicalize()? == binary.canonicalize()?,
+        "handover incumbent was not the installed release executable"
+    );
+    ensure!(
+        me.program.canonicalize()? == kept.canonicalize()?
+            && file_hash(&kept)? == attempt.handover.kept_sha256,
+        "restart supervisor must run from the verified kept executable"
+    );
+    write_json(&attempt.dir.join("supervisor.ready"), &me, true)?;
+    record.mark("supervisor-ready", &me.pid.to_string())?;
+    let build = crate::core::build_info::BuildManifest::current();
+    let mut job = Supervisor {
+        record,
+        attempt,
+        owner: Some(owner),
+        local: local.to_owned(),
+        binary,
+        request,
+        env,
+        expected: (build.classic_migration, build.planner_schema),
+        timing: TIMING,
+        candidate_started: false,
+    };
+    let result = job.run(|| attempt.handover.old_app.has_exited()).await;
+    if let Err(error) = &result {
+        record.mark("supervisor-failed", &format!("{error:#}"))?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restart::{record::Recipient, repository::Revision};
+    use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection, Executor};
+    use std::process::Command;
+
+    static BINARIES: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+    fn fixture_binary(name: &str) -> PathBuf {
+        BINARIES
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                for (name, key) in [("old", "FAIL_OLD"), ("new", "FAIL_NEW")] {
+                    let out = Command::new("cc")
+                        .arg(format!("-DBUILD_NAME=\"{name}\""))
+                        .arg(format!("-DFAIL_KEY=\"{key}\""))
+                        .arg(
+                            Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("tests/fixtures/restart-application.c"),
+                        )
+                        .arg("-o")
+                        .arg(dir.path().join(name))
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                dir
+            })
+            .path()
+            .join(name)
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        local: PathBuf,
+        binary: PathBuf,
+        record: Record,
+        attempt: Attempt,
+        owner: Option<Owner>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let local = root.path().join(".local");
+            let repo = root.path().join("checkout");
+            let binary = repo.join("target/release/bot-hq");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::create_dir_all(local.join("native")).unwrap();
+            fs::copy(fixture_binary("old"), &binary).unwrap();
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_GLOBAL", root.path().join("no-config"))
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q", "--template=", "-b", "main"]);
+            fs::write(repo.join(".gitignore"), "/target/\n").unwrap();
+            git(&["add", ".gitignore"]);
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-qm",
+                "fixture",
+            ]);
+            let head = git(&["rev-parse", "HEAD"]);
+            for (path,sql) in [("bot-hq.db","CREATE TABLE _sqlx_migrations(version INTEGER, success INTEGER); INSERT INTO _sqlx_migrations VALUES(118,1)"),
+                ("native/native.db","PRAGMA user_version=7; CREATE TABLE sample(value); INSERT INTO sample VALUES(1)")] {
+                let mut db = SqliteConnectOptions::new().filename(local.join(path)).create_if_missing(true).connect().await.unwrap();
+                db.execute(sql).await.unwrap();
+                db.close().await.unwrap();
+            }
+            let owner = Owner::take(&local).unwrap();
+            let record = owner
+                .schedule(&Request {
+                    revision: Revision {
+                        commit: head.clone(),
+                        branch: "main".into(),
+                        review: "Test fixture".into(),
+                    },
+                    main_repo: repo,
+                    main_from: head.clone(),
+                    running_build: head,
+                    requested_by: Recipient {
+                        session: "s-fixture".into(),
+                        participant: 1,
+                        slug: "driver".into(),
+                    },
+                    also_wake: vec![],
+                    request_id: None,
+                    max_wait_secs: 60,
+                    alarm_env: None,
+                })
+                .unwrap();
+            fs::copy(&binary, record.dir.join("bot-hq")).unwrap();
+            fs::copy(fixture_binary("new"), record.dir.join("candidate")).unwrap();
+            let attempt = Attempt::seal(
+                &owner,
+                &record,
+                Process::current().unwrap(),
+                vec![],
+                file_hash(&binary).unwrap(),
+                file_hash(&record.dir.join("candidate")).unwrap(),
+            )
+            .unwrap();
+            Self {
+                root,
+                local,
+                binary,
+                record,
+                attempt,
+                owner: Some(owner),
+            }
+        }
+
+        async fn run(
+            &mut self,
+            verdict: Option<Verdict>,
+            exited: bool,
+            flags: &[&str],
+        ) -> Result<()> {
+            if let Some(v) = verdict {
+                self.attempt
+                    .decide(self.owner.as_ref().unwrap(), &self.record, v)?;
+            }
+            let env = flags
+                .iter()
+                .map(|&key| (key.into(), "1".into()))
+                .collect::<Vec<_>>();
+            let timing = Timing {
+                poll: Duration::from_millis(10),
+                handover: Duration::from_secs(1),
+                slow_stop: Duration::from_millis(20),
+                stop: Duration::from_millis(60),
+                legacy: Duration::from_millis(50),
+                window: Duration::from_secs(5),
+                monitor: Duration::from_secs(4),
+            };
+            let mut job = Supervisor {
+                record: &self.record,
+                attempt: &self.attempt,
+                request: self.record.request()?,
+                local: self.local.clone(),
+                binary: self.binary.clone(),
+                env: &env,
+                timing,
+                expected: (118, 7),
+                owner: self.owner.take(),
+                candidate_started: false,
+            };
+            job.run(|| Ok(exited)).await
+        }
+
+        fn launches(&self) -> String {
+            match fs::read_to_string(self.root.path().join("launches")) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        fn marked(&self, word: &str) -> bool {
+            self.record
+                .milestones()
+                .unwrap()
+                .iter()
+                .any(|m| m.step == word)
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_and_stopped_installs_the_exact_candidate_and_observes_its_window() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &[]).await.unwrap();
+        assert_eq!(f.launches(), "new\n");
+        assert_eq!(
+            file_hash(&f.binary).unwrap(),
+            f.attempt.handover.candidate_sha256
+        );
+        assert!(f.marked("planner-backed-up") && f.marked("window-passed"));
+        assert!(!Owner::is_held(&f.local).unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_candidate_restores_the_kept_binary_and_observes_its_window() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW"]).await.unwrap();
+        assert_eq!(f.launches(), "new\nold\n");
+        assert_eq!(
+            file_hash(&f.binary).unwrap(),
+            f.attempt.handover.kept_sha256
+        );
+        assert!(
+            f.marked("candidate-gone") && f.marked("restored") && f.marked("old-window-passed")
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_the_incumbent_without_go_launches_only_the_unchanged_binary() {
+        let mut f = Fixture::new().await;
+        f.run(None, true, &[]).await.unwrap();
+        assert_eq!(f.launches(), "old\n");
+        assert!(f.marked("app-gone-without-go") && !f.marked("swapped"));
+    }
+
+    #[tokio::test]
+    async fn abort_or_an_incumbent_still_alive_never_swaps_or_launches() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Abort), false, &[]).await.unwrap();
+        assert_eq!(f.launches(), "");
+        assert!(f.marked("handover-aborted") && !f.marked("swapped"));
+        let mut f = Fixture::new().await;
+        assert!(f.run(Some(Verdict::Go), false, &[]).await.is_err());
+        assert_eq!(f.launches(), "");
+        assert_eq!(
+            file_hash(&f.binary).unwrap(),
+            f.attempt.handover.kept_sha256
+        );
+        assert!(f.marked("stop-failed") && !f.marked("swapped"));
+    }
+}

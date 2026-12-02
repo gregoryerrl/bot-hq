@@ -32,6 +32,11 @@ use tracing_subscriber::EnvFilter;
 tauri::embed_plist::embed_info_plist!("../Info.plist");
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if !matches!(args.get(1).map(String::as_str), Some("build-info" | "policy-check" | "install-hooks" | "export-bindings" | "native-hook" | "restart-watch")) {
+        bot_hq::restart::remember_launch_environment();
+    }
     // Default RUST_BACKTRACE=full so a Rust panic anywhere prints a full
     // backtrace to stderr. Without this the panic dies as a bare `abort()`
     // and we lose the panic site. User can pin a different level by
@@ -56,12 +61,17 @@ fn main() -> Result<()> {
     // CLI subcommand dispatch — runs BEFORE GUI init so git hooks don't
     // pay the GUI startup cost. Hooks invoke us hundreds of milliseconds
     // per commit; the GUI takes seconds.
-    let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     if args.len() >= 2
-        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info")
+        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info" | "restart-supervisor")
     {
         attach_parent_console_if_bare();
+    }
+    if args.get(1).map(String::as_str) == Some("restart-supervisor") {
+        #[cfg(unix)]
+        return bot_hq::restart::supervisor_cli(&args[2..]);
+        #[cfg(not(unix))]
+        anyhow::bail!("supervised restart is unavailable on this platform");
     }
     if args.len() >= 2 && args[1] == "policy-check" {
         return run_policy_check_cli(&args[2..]);
@@ -142,6 +152,8 @@ struct StartupState {
 /// can report (see [`report_startup_fatal`]); `startup` receives the logs
 /// dir and the log guard as soon as each exists.
 fn run_gui(startup: &mut StartupState) -> Result<()> {
+    #[cfg(unix)]
+    let startup_admission = bot_hq::restart::admission::enter_gui()?;
     // Load .env if present (best-effort; ignored if missing). Runs BEFORE
     // logging is initialised so a `RUST_LOG` set there reaches `EnvFilter`.
     if let Ok(env_path) = std::env::current_dir().map(|p| p.join(".env")) {
@@ -163,6 +175,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     tracing::info!(data_dir = %paths.data_dir.display(), outcome = ?init_outcome, "data dir ready");
 
     let _lock = LockGuard::acquire(&paths.lock_path)?;
+    #[cfg(unix)]
+    if let Some(lease) = &startup_admission { lease.claimed_data_home()?; }
 
     // Tokio runtime on dedicated worker threads. Tauri owns the OS main
     // thread; all async I/O (storage, agents, HTTP, bridge subscriber)

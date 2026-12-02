@@ -1,4 +1,9 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "src/restart/loaded_image_macos.c";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().file(source).compile("bothq_loaded_image");
+    }
     // Windows: cargo's test binaries get no application manifest (only the
     // [[bin]] does, via tauri-build). Without one the loader activates the
     // legacy v5.82 Common-Controls assembly, whose comctl32.dll fails to bind

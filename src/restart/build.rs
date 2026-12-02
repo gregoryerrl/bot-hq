@@ -250,55 +250,6 @@ impl BuildTree<'_> {
         Ok(())
     }
 
-    async fn probe(
-        &self,
-        exe: &Path,
-        scratch: &Path,
-        args: &[&str],
-        cancel: &mut watch::Receiver<bool>,
-    ) -> Result<Vec<u8>> {
-        // A candidate missing a CLI arm could fall through to GUI startup.
-        // Give both probes disposable homes, including when they fail.
-        use tokio::io::AsyncReadExt;
-        const LIMIT: Duration = Duration::from_secs(30);
-        ensure!(!*cancel.borrow(), "build cancelled");
-        let mut cmd = crate::process::tokio_command(exe);
-        cmd.env_clear()
-            .current_dir(scratch)
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", scratch)
-            .env("TMPDIR", scratch)
-            .env("BOT_HQ_DATA_DIR", scratch.join("data"))
-            .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
-            .args(args);
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("candidate probe has no output pipe")?;
-        let read = async move {
-            let mut bytes = Vec::new();
-            tokio::time::timeout(LIMIT, stdout.take(16385).read_to_end(&mut bytes)).await??;
-            ensure!(
-                bytes.len() <= 16384,
-                "candidate probe exceeded its output budget"
-            );
-            Ok::<_, anyhow::Error>(bytes)
-        };
-        let (status, bytes) = tokio::join!(
-            crate::policy::command_run::wait_for_build(child, cancel, LIMIT),
-            read
-        );
-        ensure!(status?.success(), "candidate {} failed", args[0]);
-        bytes
-    }
-
     async fn qualify<F, Fut>(
         &self,
         installed: &BuildManifest,
@@ -315,14 +266,13 @@ impl BuildTree<'_> {
         let sha256 = tokio::task::spawn_blocking(move || copy_executable(&output, &dest)).await??;
         let scratch = tempfile::tempdir_in(&self.record.dir)?;
         authorize().await?;
-        let bytes = self
-            .probe(
-                &candidate,
-                scratch.path(),
-                &["build-info", "--json"],
-                cancel,
-            )
-            .await?;
+        let bytes = probe(
+            &candidate,
+            scratch.path(),
+            &["build-info", "--json"],
+            cancel,
+        )
+        .await?;
         let manifest: BuildManifest =
             serde_json::from_slice(&bytes).context("invalid candidate build information")?;
         ensure!(
@@ -335,7 +285,7 @@ impl BuildTree<'_> {
             "candidate database schemas differ from the installed release"
         );
         authorize().await?;
-        self.probe(
+        probe(
             &candidate,
             scratch.path(),
             &["export-bindings", "bindings.ts"],
@@ -365,9 +315,57 @@ impl BuildTree<'_> {
     }
 }
 
+pub(super) async fn probe(
+    exe: &Path,
+    scratch: &Path,
+    args: &[&str],
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>> {
+    // A candidate missing a CLI arm could fall through to GUI startup.
+    // Give both probes disposable homes, including when they fail.
+    use tokio::io::AsyncReadExt;
+    const LIMIT: Duration = Duration::from_secs(30);
+    ensure!(!*cancel.borrow(), "build cancelled");
+    let mut cmd = crate::process::tokio_command(exe);
+    cmd.env_clear()
+        .current_dir(scratch)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", scratch)
+        .env("TMPDIR", scratch)
+        .env("BOT_HQ_DATA_DIR", scratch.join("data"))
+        .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
+        .args(args);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("candidate probe has no output pipe")?;
+    let read = async move {
+        let mut bytes = Vec::new();
+        tokio::time::timeout(LIMIT, stdout.take(16385).read_to_end(&mut bytes)).await??;
+        ensure!(
+            bytes.len() <= 16384,
+            "candidate probe exceeded its output budget"
+        );
+        Ok::<_, anyhow::Error>(bytes)
+    };
+    let (status, bytes) = tokio::join!(
+        crate::policy::command_run::wait_for_build(child, cancel, LIMIT),
+        read
+    );
+    ensure!(status?.success(), "candidate {} failed", args[0]);
+    bytes
+}
+
 /// Copy to a private file before executing or installing it. Shells and other
 /// builds may reuse the original pathname after its build returns.
-fn copy_executable(src: &Path, dest: &Path) -> Result<String> {
+pub(super) fn copy_executable(src: &Path, dest: &Path) -> Result<String> {
     let parent = dest.parent().context("candidate has no directory")?;
     let mut input = open_regular(src)?;
     ensure!(

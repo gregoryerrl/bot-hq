@@ -60,6 +60,15 @@ fn export_for_comparison_writes_only_the_requested_file() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+#[test]
+fn a_malformed_supervisor_invocation_stays_headless() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = headless(dir.path(), &["restart-supervisor"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("supervis"));
+    assert!(!dir.path().join("data").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn build_script_checks_target_isolation_before_building_and_css_before_cargo() {

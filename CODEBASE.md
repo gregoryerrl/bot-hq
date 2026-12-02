@@ -577,9 +577,14 @@ reaches the column by a path 0078 did not see.)
 `src/restart/mod.rs` groups release qualification. `src/restart/repository.rs` validates the accepted revision, checks its local branch and fast-forward range, and screens each commit with the project's message and content policies.
 `src/restart/record.rs` owns the installation lock, the immutable restart request and its durable milestone history on Unix.
 `src/restart/build.rs` materializes a detached build checkout, runs npm and the accepted build script in a private target, and checks the candidate's stamp, schemas and generated bindings.
+`src/restart/procs.rs` reads process birth, parent and executable for supervised handover on macOS and Linux.
+`src/restart/handover.rs` pins executable hashes and the old process in a separate immutable record per attempt, with one durable go or abort decision.
+`src/restart/install.rs` verifies both executables before an atomic replacement and checks a consistent SQLite planner backup before publishing it.
+`src/restart/admission.rs` coordinates GUI startup with executable replacement on the checkout directory. `src/restart/loaded_image_macos.c` reads the device and inode of the process’s own loaded main executable through the macOS SDK.
+`src/restart/supervisor.rs` waits for the incumbent’s decision and exit, performs the verified swap, and supervises candidate and recovery startup.
 
 **What it does.** `src/main.rs` is the boot sequence: CLI arms (`policy-check`,
-`install-hooks`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data
+`install-hooks`, `restart-supervisor`, `build-info --json`, `export-bindings [output-file]`) short-circuit before the GUI; otherwise data
 dir → logging → single-instance lock → tokio → `Storage` + boot sweeps →
 bridge + internal MCP + llm proxy → `CoreAppState` → signal
 reapers → bindings export → plugin registry seed → Tauri builder (`.setup`:

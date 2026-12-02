@@ -170,17 +170,7 @@ pub enum Operation<'a> {
     Restart(&'a BuildManifest),
 }
 
-pub async fn inspect(
-    repo: &Path,
-    revision: &Revision,
-    policy: &Policy,
-    operation: Operation<'_>,
-) -> Result<CheckedRange> {
-    revision.validate()?;
-    let branch = format!("refs/heads/{}", revision.branch);
-    read_git(repo, &["check-ref-format", &branch])
-        .await
-        .context("invalid local branch name")?;
+pub(super) async fn clean_main_head(repo: &Path) -> Result<String> {
     ensure!(
         line(repo, &["symbolic-ref", "HEAD"]).await? == "refs/heads/main",
         "the installed checkout must be on main"
@@ -200,7 +190,21 @@ pub async fn inspect(
         .is_empty(),
         "the main checkout has changes"
     );
-    let main_head = line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).await
+}
+
+pub async fn inspect(
+    repo: &Path,
+    revision: &Revision,
+    policy: &Policy,
+    operation: Operation<'_>,
+) -> Result<CheckedRange> {
+    revision.validate()?;
+    let branch = format!("refs/heads/{}", revision.branch);
+    read_git(repo, &["check-ref-format", &branch])
+        .await
+        .context("invalid local branch name")?;
+    let main_head = clean_main_head(repo).await?;
     let tip = line(repo, &["show-ref", "--verify", "--hash", &branch])
         .await
         .context("local branch not found")?;
