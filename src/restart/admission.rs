@@ -154,15 +154,34 @@ pub struct Readiness {
     image: PathBuf,
 }
 
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Called first thing in `main`: the planner's patience counts from here,
+/// on the same clock as the supervisor's window, which starts at the spawn.
+pub fn mark_process_start() {
+    let _ = PROCESS_START.set(std::time::Instant::now());
+}
+
+fn process_start() -> std::time::Instant {
+    *PROCESS_START.get_or_init(std::time::Instant::now)
+}
+
+/// `start` + the patience the supervisor passed (seconds, 1..=3600), else 55 s.
+fn planner_deadline(start: std::time::Instant, value: Option<&str>) -> std::time::Instant {
+    let secs = value
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| (1..=3600).contains(s))
+        .unwrap_or(55);
+    start + std::time::Duration::from_secs(secs)
+}
+
 impl Readiness {
-    /// The seconds the supervisor allows this launch's planner to open.
-    pub fn patience(&self) -> std::time::Duration {
-        let secs = std::env::var(PATIENCE_ENV)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|s| (1..=3600).contains(s))
-            .unwrap_or(55);
-        std::time::Duration::from_secs(secs)
+    /// When this launch's planner must have opened, counted from process
+    /// start, and that patience itself.
+    pub fn planner_deadline(&self) -> (std::time::Instant, std::time::Duration) {
+        let start = process_start();
+        let deadline = planner_deadline(start, std::env::var(PATIENCE_ENV).ok().as_deref());
+        (deadline, deadline - start)
     }
 
     /// Called after the planner read and the signaling connection succeeded.
@@ -295,6 +314,24 @@ impl Replacement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_patience_counts_from_process_start_and_falls_back_to_55_seconds() {
+        use std::time::Duration;
+        let start = std::time::Instant::now();
+        let at = |v: Option<&str>| super::planner_deadline(start, v) - start;
+        assert_eq!(at(Some("300")), Duration::from_secs(300));
+        assert_eq!(at(Some("55")), Duration::from_secs(55));
+        for bad in [None, Some("0"), Some("abc"), Some("3601"), Some("")] {
+            assert_eq!(at(bad), Duration::from_secs(55), "{bad:?}");
+        }
+        // Marked once, at the very start of the process.
+        super::mark_process_start();
+        let first = super::process_start();
+        super::mark_process_start();
+        assert_eq!(super::process_start(), first);
+        assert!(first <= std::time::Instant::now());
+    }
+
     use super::*;
     use crate::restart::{install::StagedBinary, record::file_hash};
     use std::fs;

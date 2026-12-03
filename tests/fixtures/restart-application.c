@@ -32,6 +32,13 @@ int main(int argc, char **argv) {
     if (!out) return 94;
     fprintf(out, "%s %d\n", BUILD_NAME, (int)getpid());
     if (fclose(out)) return 95;
+    n = snprintf(path, sizeof(path), "%s/patience", data);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 93;
+    out = fopen(path, "a");
+    if (!out) return 94;
+    const char *patience = getenv("BOT_HQ_RESTART_PATIENCE_SECS");
+    fprintf(out, "%s %s\n", BUILD_NAME, patience ? patience : "-");
+    if (fclose(out)) return 95;
     if (getenv(FAIL_KEY)) return 7;
     int r;
     /* Signaling serves, the planner reports it cannot open. */

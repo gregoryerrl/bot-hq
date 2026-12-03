@@ -32,6 +32,8 @@ use tracing_subscriber::EnvFilter;
 tauri::embed_plist::embed_info_plist!("../Info.plist");
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    bot_hq::restart::admission::mark_process_start();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(unix)]
     if !matches!(args.get(1).map(String::as_str), Some("build-info" | "policy-check" | "install-hooks" | "export-bindings" | "native-hook" | "restart-watch")) {
@@ -168,8 +170,9 @@ async fn announce_restart_ready(
     signaling: std::net::SocketAddr,
     ready: &bot_hq::restart::admission::Readiness,
 ) -> Result<()> {
-    let patience = ready.patience();
-    let end = tokio::time::Instant::now() + patience;
+    // One clock with the supervisor: from process start, not Tauri setup.
+    let (deadline, patience) = ready.planner_deadline();
+    let end = tokio::time::Instant::from_std(deadline);
     tokio::net::TcpStream::connect(signaling).await?;
     ready.announce_serving(signaling)?;
     let opened = loop {
@@ -185,7 +188,7 @@ async fn announce_restart_ready(
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             Err(bot_hq::native::handle::NotNow::Starting) => {
-                break Err(format!("the planner did not open within {} s", patience.as_secs()))
+                break Err(format!("the planner did not open within {} s of the process start", patience.as_secs()))
             }
             Err(not_now) => break Err(format!("the planner did not open: {not_now:?}")),
         }

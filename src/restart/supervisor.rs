@@ -166,16 +166,19 @@ impl Supervisor<'_> {
         ready: &Path,
         candidate: bool,
     ) -> Result<Child> {
-        // The app's own planner patience ends a margin before this side's.
-        let bound = if candidate {
-            self.timing.window
+        // Counted by the app from its own process start, this clock's spawn.
+        // A candidate's ends a margin before the window, so its degraded
+        // receipt comes before the stop. A kept build's is the whole late
+        // bound: a slow planner is not reported degraded before it.
+        let patience = if candidate {
+            self.timing
+                .window
+                .saturating_sub(Duration::from_secs(5))
+                .as_secs()
+                .max(1)
         } else {
-            self.timing.late.max(self.timing.window)
+            self.timing.late.max(self.timing.window).as_secs().max(1)
         };
-        let patience = bound
-            .saturating_sub(Duration::from_secs(5))
-            .as_secs()
-            .max(1);
         ensure!(
             file_hash(&self.binary)? == sha,
             "installed executable changed before launch"
@@ -1616,6 +1619,19 @@ mod tests {
             detail(&f, "old-degraded").contains("did not open"),
             "{}",
             detail(&f, "old-degraded")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_planner_patience_ends_before_a_candidate_s_window_and_at_a_kept_build_s_bound() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW"]).await.unwrap();
+        // Test timing: window 5 s, late 7.5 s. A candidate's patience ends a
+        // margin (5 s, at least 1 s) before the window; the kept build's is
+        // the whole late bound, so a slow planner is not called degraded early.
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("patience")).unwrap(),
+            "new 1\nold 7\n"
         );
     }
 
