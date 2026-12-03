@@ -942,6 +942,11 @@ mod tests {
             .join(name)
     }
 
+    /// One fixture at a time: their apps' receipts race a 5-second window,
+    /// which a full suite's load beside them can exceed.
+    static FIXTURES: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        std::sync::LazyLock::new(Default::default);
+
     struct Fixture {
         root: tempfile::TempDir,
         local: PathBuf,
@@ -949,10 +954,52 @@ mod tests {
         record: Record,
         attempt: Attempt,
         owner: Option<Owner>,
+        /// A `./start` launched in its own process group.
+        launcher: Option<u32>,
+        /// Dropped last: after the apps are reaped and the folder is gone.
+        _turn: tokio::sync::OwnedMutexGuard<()>,
+    }
+
+    /// Nothing a fixture launched outlives it: an app whose folder is
+    /// deleted while it runs has no readable executable.
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(group) = self.launcher.take() {
+                // SAFETY: the process group of the launcher this fixture started.
+                unsafe { libc::killpg(group as i32, libc::SIGKILL) };
+            }
+            let Ok(root) = self.root.path().canonicalize() else {
+                return;
+            };
+            let pids = fs::read_to_string(root.join("pids")).unwrap_or_default();
+            for pid in pids
+                .lines()
+                .filter_map(|l| l.split(' ').nth(1)?.parse::<u32>().ok())
+            {
+                // Only a process still running one of this fixture's files.
+                if !crate::restart::procs::observe(pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(p, _)| p.program.starts_with(&root))
+                {
+                    continue;
+                }
+                // SAFETY: a fixture app of this test, identified above.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                // SAFETY: WNOHANG reaps this child if it has ended, else returns.
+                while unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) } == 0
+                    && std::time::Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     impl Fixture {
         async fn new() -> Self {
+            let turn = FIXTURES.clone().lock_owned().await;
             let root = tempfile::tempdir().unwrap();
             let local = root.path().join(".local");
             let repo = root.path().join("checkout");
@@ -1034,6 +1081,8 @@ mod tests {
                 record,
                 attempt,
                 owner: Some(owner),
+                launcher: None,
+                _turn: turn,
             }
         }
 
@@ -1093,14 +1142,17 @@ mod tests {
                 .any(|m| m.step == word)
         }
 
-        /// Every fixture process this attempt launched has ended.
-        fn none_left(&self) -> bool {
+        /// Every fixture process of this kind (`new`, `old`) has ended:
+        /// the ones the supervisor stopped. One that passed may run on.
+        fn none_left(&self, kind: &str) -> bool {
             let pids = fs::read_to_string(self.root.path().join("pids")).unwrap_or_default();
-            pids.lines().all(|line| {
-                let pid: i32 = line.split(' ').nth(1).unwrap().parse().unwrap();
-                // SAFETY: signal 0 only probes for existence.
-                (unsafe { libc::kill(pid, 0) }) != 0
-            })
+            pids.lines()
+                .filter(|l| l.split(' ').next() == Some(kind))
+                .all(|line| {
+                    let pid: i32 = line.split(' ').nth(1).unwrap().parse().unwrap();
+                    // SAFETY: signal 0 only probes for existence.
+                    (unsafe { libc::kill(pid, 0) }) != 0
+                })
         }
     }
 
@@ -1287,8 +1339,10 @@ mod tests {
         let mut launcher = Command::new("/bin/bash")
             .arg("./start")
             .current_dir(&repo)
+            .process_group(0)
             .spawn()
             .unwrap();
+        f.launcher = Some(launcher.id());
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while installed_apps(&repo).unwrap().is_empty() {
             assert!(
@@ -1307,6 +1361,8 @@ mod tests {
             // SAFETY: the fixture app this test started, by its observed pid.
             unsafe { libc::kill(app.pid as i32, libc::SIGKILL) };
         }
+        // Reaped here: its group id may be reused, so Drop must not signal it.
+        f.launcher = None;
         launcher.wait().unwrap();
         assert!(
             refused.contains("bot-hq may already be running"),
@@ -1457,7 +1513,7 @@ mod tests {
             file_hash(&f.binary).unwrap(),
             f.attempt.handover.kept_sha256
         );
-        assert!(f.none_left(), "the hung candidate was stopped");
+        assert!(f.none_left("new"), "the hung candidate was stopped");
     }
 
     #[tokio::test]
@@ -1473,7 +1529,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&f.binary).unwrap(), "rebuilt\n");
         assert!(!f.marked("restored"));
         assert!(
-            f.none_left(),
+            f.none_left("new"),
             "the start beside a replaced file was stopped"
         );
     }
@@ -1504,7 +1560,6 @@ mod tests {
             "old-ready-late"
         );
         assert!(!Owner::is_held(&f.local).unwrap());
-        assert!(f.none_left());
     }
 
     #[tokio::test]
@@ -1562,7 +1617,6 @@ mod tests {
             "{}",
             detail(&f, "old-degraded")
         );
-        assert!(f.none_left());
     }
 
     #[tokio::test]
@@ -1574,7 +1628,7 @@ mod tests {
         assert_eq!(f.launches(), "new\nold\n");
         assert!(f.marked("candidate-unready") && !f.marked("window-passed"));
         assert!(f.marked("restored") && f.marked("old-window-passed"));
-        assert!(f.none_left());
+        assert!(f.none_left("new"), "the candidate was stopped");
     }
 
     #[tokio::test]
@@ -1587,7 +1641,10 @@ mod tests {
         assert_eq!(f.launches(), "new\nold\n");
         assert!(f.marked("candidate-unready") && f.marked("old-unready"));
         assert!(!f.marked("window-passed") && !f.marked("old-window-passed"));
-        assert!(f.none_left(), "no hung build is left running");
+        assert!(
+            f.none_left("new") && f.none_left("old"),
+            "no hung build is left running"
+        );
     }
 
     #[tokio::test]
@@ -1635,6 +1692,7 @@ mod tests {
         f.run(Some(Verdict::Abort), false, &[]).await.unwrap();
         assert_eq!(f.launches(), "");
         assert!(f.marked("handover-aborted") && !f.marked("swapped"));
+        drop(f); // one fixture at a time
         let mut f = Fixture::new().await;
         assert!(f.run(Some(Verdict::Go), false, &[]).await.is_err());
         assert_eq!(f.launches(), "");
