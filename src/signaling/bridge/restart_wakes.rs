@@ -216,7 +216,13 @@ impl SignalingBridge {
                 let pending = r.clone();
                 let home = local.clone();
                 if let Some(Err(error)) = self
-                    .restart_housekeeping(move || status::settle_orphan(&home, &pending))
+                    .restart_housekeeping(move || {
+                        let announced = crate::restart::admission::announced_ready();
+                        if status::settle_serving_candidate(&home, &pending, announced)? {
+                            return Ok(());
+                        }
+                        status::settle_orphan(&home, &pending)
+                    })
                     .await?
                 {
                     tracing::warn!(restart=%r.id, %error, "cannot settle unfinished restart");

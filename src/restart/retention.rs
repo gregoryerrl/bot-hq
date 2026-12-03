@@ -347,6 +347,7 @@ fn settled(record: &Record) -> Result<Option<Settled>> {
             | "old-window-passed"
             | "old-ready-late"
             | "old-degraded"
+            | "candidate-serving-unsupervised"
             | "cancelled"
             | "gave-up"
             | "build-failed"

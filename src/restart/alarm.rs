@@ -137,6 +137,7 @@ fn compose(first: String, command: String, steps: &[Milestone]) -> String {
         "window-passed",
         "old-ready-late",
         "old-degraded",
+        "candidate-serving-unsupervised",
         "crashed-after-window",
         "supervisor-failed",
     ];

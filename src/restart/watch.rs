@@ -191,7 +191,10 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
             apps.as_deref(),
             gone,
             terminal,
-            has("window-passed") || has("old-window-passed") || has("old-ready-late"),
+            has("window-passed")
+                || has("old-window-passed")
+                || has("old-ready-late")
+                || has("candidate-serving-unsupervised"),
             has("ended-deliberately")
                 || (has("stop-failed") && apps.as_ref().is_some_and(|a| !a.is_empty())),
         );

@@ -50,6 +50,7 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
             | "old-window-passed"
             | "old-ready-late"
             | "old-degraded"
+            | "candidate-serving-unsupervised"
             | "crashed-after-window"
             | "ended-unfinished"
             | "db-kept-for-decision" => last = Some(event),
@@ -95,6 +96,78 @@ pub(crate) fn settle_orphan(local: &Path, record: &Record) -> Result<()> {
     // An independent watch holds no owner lock. Only its own evidence or
     // an explicit disarm ends it, including if the candidate just booted.
     owner.release()
+}
+
+/// A candidate whose supervisor is gone settles the record itself once it
+/// serves, so the requester hears now, not when the watch expires, and new
+/// restarts are admitted. Every condition is evidence this process holds:
+/// it reported `ready` to this record's receipt (`announced`: the restart id
+/// and receipt path it wrote, set only by a supervised launch), the receipt
+/// still names it, the latest handover launched it as the candidate, its
+/// executable is the candidate's, and no supervisor holds the installation
+/// or still runs. The watch is not disarmed: it keeps observing.
+pub(crate) fn settle_serving_candidate(
+    local: &Path,
+    record: &Record,
+    announced: Option<&(String, std::path::PathBuf)>,
+) -> Result<bool> {
+    use super::admission::{ReadyReceipt, ReadyState};
+    use super::handover::Attempt;
+    use super::procs::Process;
+    use super::record::{file_hash, Owner};
+    let Some((id, receipt)) = announced else {
+        return Ok(false);
+    };
+    if *id != record.id || local.join("restart38.owner").try_exists()? {
+        return Ok(false);
+    }
+    let steps = record.milestones()?;
+    let Some(start) = steps.iter().rposition(|e| e.step == "handover-prepared") else {
+        return Ok(false);
+    };
+    let me = Process::current()?;
+    let launched = steps[start..]
+        .iter()
+        .rev()
+        .find(|e| e.step == "candidate-launched")
+        .is_some_and(|e| e.detail == me.pid.to_string());
+    let dir = record.dir.join(format!("attempt-{}", steps[start].detail));
+    if outcome(&steps).is_some() || !launched || receipt.parent() != Some(dir.as_path()) {
+        return Ok(false);
+    }
+    let ours = read_json::<ReadyReceipt>(receipt)
+        .is_ok_and(|r| r.pid == me.pid && r.state() == ReadyState::Ready);
+    if !ours {
+        return Ok(false);
+    }
+    let Ok(owner) = Owner::take(local) else {
+        return Ok(false);
+    };
+    let settled = (|| -> Result<bool> {
+        let attempt = Attempt::open(
+            record,
+            &steps[start].detail,
+            &file_hash(&dir.join("handover.json"))?,
+        )?;
+        let supervisor_gone =
+            read_json::<Process>(&attempt.dir.join("supervisor.ready"))?.has_exited()?;
+        if !supervisor_gone
+            || file_hash(&me.program)? != attempt.handover.candidate_sha256
+            || outcome(&record.milestones()?).is_some()
+        {
+            return Ok(false);
+        }
+        record.try_mark(
+            "candidate-serving-unsupervised",
+            &format!(
+                "pid {}: the new build serves; its supervisor ended before the startup window was observed",
+                me.pid
+            ),
+        )?;
+        Ok(true)
+    })();
+    owner.release()?;
+    settled
 }
 
 fn alarm(record: &Record, enabled: bool, steps: &[Milestone]) -> Result<Value> {
@@ -205,10 +278,125 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::restart::record::write_json;
     use crate::restart::{
         record::{Owner, Request},
         repository::Revision,
     };
+    /// A record whose supervisor died after launching this test process as
+    /// its candidate; `serving` says whether the candidate reported ready.
+    fn unsupervised_candidate(
+        local: &Path,
+    ) -> (
+        Record,
+        crate::restart::handover::Attempt,
+        std::path::PathBuf,
+    ) {
+        use crate::restart::{handover::Attempt, procs::Process, record::file_hash};
+        let owner = Owner::take(local).unwrap();
+        let record = owner
+            .schedule(&crate::restart::record::tests::request())
+            .unwrap();
+        let me = Process::current().unwrap();
+        let attempt = Attempt::seal(
+            &owner,
+            &record,
+            me.clone(),
+            vec![],
+            "b".repeat(64),
+            file_hash(&me.program).unwrap(),
+        )
+        .unwrap();
+        // The supervisor wrote its ready file, then died.
+        let mut dead = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let supervisor = crate::restart::procs::observe(dead.id())
+            .unwrap()
+            .unwrap()
+            .0;
+        dead.kill().unwrap();
+        dead.wait().unwrap();
+        write_json(&attempt.dir.join("supervisor.ready"), &supervisor, true).unwrap();
+        record.mark("swapped", "").unwrap();
+        record
+            .mark("candidate-launched", &me.pid.to_string())
+            .unwrap();
+        let receipt = attempt.dir.join("ready-candidate-1.json");
+        write_json(
+            &receipt,
+            &crate::restart::admission::ReadyReceipt {
+                pid: me.pid,
+                image: me.program.clone(),
+                commit: None,
+                planner_schema: Some(8),
+                signaling: Some("127.0.0.1:1".into()),
+                state: Some(crate::restart::admission::ReadyState::Ready),
+                why: None,
+            },
+            false,
+        )
+        .unwrap();
+        owner.release().unwrap();
+        (record, attempt, receipt)
+    }
+
+    #[test]
+    fn a_serving_candidate_whose_supervisor_is_gone_settles_its_own_record() {
+        let local = tempfile::tempdir().unwrap();
+        let (record, _, receipt) = unsupervised_candidate(local.path());
+        let announced = (record.id.clone(), receipt);
+        assert!(settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
+        let steps = record.milestones().unwrap();
+        assert_eq!(
+            outcome(&steps).unwrap().step,
+            "candidate-serving-unsupervised"
+        );
+        // Settled: a new restart is admitted, and nothing settles it twice.
+        assert!(!Owner::is_held(local.path()).unwrap());
+        assert!(!settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
+    }
+
+    #[test]
+    fn a_candidate_settles_nothing_without_its_own_ready_report_or_beside_its_supervisor() {
+        let local = tempfile::tempdir().unwrap();
+        let (record, attempt, receipt) = unsupervised_candidate(local.path());
+        let settles = |announced: Option<&(String, std::path::PathBuf)>| {
+            let done = settle_serving_candidate(local.path(), &record, announced).unwrap();
+            assert!(outcome(&record.milestones().unwrap()).is_none());
+            done
+        };
+        // Never reported ready (serving, degraded, or not a supervised start).
+        assert!(!settles(None));
+        // Reported ready to another restart, or to another receipt.
+        assert!(!settles(Some(&("r-other".into(), receipt.clone()))));
+        assert!(!settles(Some(&(
+            record.id.clone(),
+            attempt.dir.join("ready-candidate-2.json")
+        ))));
+        let announced = (record.id.clone(), receipt.clone());
+        // The receipt now names another process.
+        let mut other: crate::restart::admission::ReadyReceipt = read_json(&receipt).unwrap();
+        other.pid += 1;
+        write_json(&receipt, &other, false).unwrap();
+        assert!(!settles(Some(&announced)));
+        other.pid -= 1;
+        write_json(&receipt, &other, false).unwrap();
+        // A live supervisor holds the installation.
+        let held = Owner::take(local.path()).unwrap();
+        assert!(!settles(Some(&announced)));
+        held.release().unwrap();
+        // A supervisor still running (its ready file names a live process).
+        write_json(
+            &attempt.dir.join("supervisor.ready"),
+            &crate::restart::procs::Process::current().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(!settles(Some(&announced)));
+    }
+
     #[test]
     fn an_orphan_is_left_alone_while_a_legacy_installer_owns_the_installation() {
         let local = tempfile::tempdir().unwrap();

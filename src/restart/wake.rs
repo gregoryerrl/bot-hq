@@ -87,13 +87,17 @@ impl LockedDebt {
 
 /// A replacement participant gets its own notice even if its starting
 /// cursor was seeded past an earlier participant's pending notice.
-/// What the requester is told when the kept build, not the candidate, ended
-/// the restart: on time (nothing added), late, or without its planner.
+/// What the requester is told beyond the outcome: the kept build ended the
+/// restart late or without its planner, or the candidate settled it itself
+/// after its supervisor ended. Nothing is added on time.
 fn kept_build(outcome: &str, steps: &[super::record::Milestone]) -> String {
     match outcome {
         "old-ready-late" => {
             " The kept build runs; its planner opened after the startup window.".to_owned()
         }
+        "candidate-serving-unsupervised" => " The new build runs and serves; its supervisor ended \
+             before the startup window was observed, so the new build settled this restart itself."
+            .to_owned(),
         "old-degraded" => {
             let why: String = steps
                 .iter()
@@ -184,6 +188,8 @@ mod kept_build_tests {
         };
         assert_eq!(kept_build("old-window-passed", &[]), "");
         assert!(kept_build("old-ready-late", &[]).contains("opened after the startup window"));
+        assert!(kept_build("candidate-serving-unsupervised", &[])
+            .contains("settled this restart itself"));
         let late = [step(
             "old-degraded",
             "the planner did not open within 300 s of the launch",

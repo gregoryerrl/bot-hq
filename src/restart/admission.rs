@@ -154,6 +154,15 @@ pub struct Readiness {
     image: PathBuf,
 }
 
+static ANNOUNCED_READY: std::sync::OnceLock<(String, PathBuf)> = std::sync::OnceLock::new();
+
+/// The restart id and receipt path this process reported `ready` to, if it
+/// is a supervised launch that did: its evidence for settling its own
+/// record when its supervisor is gone.
+pub(crate) fn announced_ready() -> Option<&'static (String, PathBuf)> {
+    ANNOUNCED_READY.get()
+}
+
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Called first thing in `main`: the planner's patience counts from here,
@@ -187,7 +196,11 @@ impl Readiness {
     /// Called after the planner read and the signaling connection succeeded.
     /// The mapped image must still be the file at the launched path.
     pub fn announce(&self, planner_schema: i64, signaling: std::net::SocketAddr) -> Result<()> {
-        self.write(ReadyState::Ready, Some(planner_schema), signaling, None)
+        self.write(ReadyState::Ready, Some(planner_schema), signaling, None)?;
+        if let Ok(id) = std::env::var("BOT_HQ_RESTART_ID") {
+            let _ = ANNOUNCED_READY.set((id, self.path.clone()));
+        }
+        Ok(())
     }
 
     /// Signaling accepts connections; the planner has not opened yet.
