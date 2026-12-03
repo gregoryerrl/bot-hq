@@ -52,6 +52,9 @@ struct Supervisor<'a> {
     expected: (i64, i64),
     owner: Option<Owner>,
     candidate_started: bool,
+    /// Run by a person (`restart-recover`): nothing is replaced while a
+    /// build or `./start` runs in the checkout.
+    manual: bool,
 }
 
 enum Instruction {
@@ -333,6 +336,18 @@ impl Supervisor<'_> {
             None
         };
         let admission = self.reserve_startup().await?;
+        if self.manual {
+            // Again, now that no app can start: a census, not a lock.
+            let builds = super::procs::checkout_builds(&self.request.main_repo)?;
+            if !builds.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "a build or ./start runs in {} ({})",
+                    self.request.main_repo.display(),
+                    builds.join(", ")
+                )
+                .context(BuildsRunning));
+            }
+        }
         if let Some(staged) = staged {
             match there {
                 Some(hash) => staged.publish(&admission, &hash)?,
@@ -417,6 +432,17 @@ async fn wait_absent(
             );
         }
         sleep(poll).await;
+    }
+}
+
+/// A person's recovery found a build or launcher in the checkout under
+/// startup admission, before anything was put back.
+#[derive(Debug)]
+struct BuildsRunning;
+
+impl std::fmt::Display for BuildsRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was replaced")
     }
 }
 
@@ -550,6 +576,7 @@ pub(super) async fn supervise(
         expected: (build.classic_migration, build.planner_schema),
         timing: TIMING,
         candidate_started: false,
+        manual: false,
     };
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
     if let Err(error) = &result {
@@ -613,6 +640,37 @@ pub(super) async fn manual_recovery(
     if let Err(error) = owner.verify_record(record) {
         return Err(refuse(format!("{error:#}"), &leave));
     }
+    let request = record
+        .request()
+        .map_err(|error| refuse(format!("{error:#}"), &leave))?;
+    // A running bot-hq first: the `./start` that launched it is its parent.
+    let binary = request.main_repo.join("target/release/bot-hq");
+    let repo = request.main_repo.clone();
+    if let Err(error) = wait_absent(|| installed_apps(&repo), TIMING.absent, TIMING.poll).await {
+        return Err(refuse(
+            format!("{error:#}: bot-hq may already be running"),
+            &format!(
+                "Look for its window. If there is none, wait 10 minutes and run this command \
+                 again; if it still refuses after 30 minutes, leave everything as it is and {help}."
+            ),
+        ));
+    }
+    // A build or launcher in the checkout can write the executable this
+    // would put back, or start bot-hq itself: wait for it to end.
+    match super::procs::checkout_builds(&request.main_repo) {
+        Ok(builds) if builds.is_empty() => (),
+        Ok(builds) => {
+            return Err(refuse(
+                format!(
+                    "a build or ./start still runs in {} ({}): it may still be starting bot-hq.",
+                    request.main_repo.display(),
+                    builds.join(", ")
+                ),
+                &wait,
+            ))
+        }
+        Err(error) => return Err(refuse(format!("{error:#}"), &wait)),
+    }
     let kept = record.dir.join("bot-hq");
     let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
     let from_kept = me.is_some()
@@ -624,9 +682,6 @@ pub(super) async fn manual_recovery(
             "Run it exactly as the alert gives it, in a Terminal.",
         ));
     }
-    let request = record
-        .request()
-        .map_err(|error| refuse(format!("{error:#}"), &leave))?;
     let build = crate::core::build_info::BuildManifest::current();
     let expected = (build.classic_migration, build.planner_schema);
     if schemas(local).await.ok() != Some(expected) {
@@ -635,17 +690,6 @@ pub(super) async fn manual_recovery(
              the live files and verified backup are preserved"
                 .into(),
             &leave,
-        ));
-    }
-    let binary = request.main_repo.join("target/release/bot-hq");
-    let repo = request.main_repo.clone();
-    if let Err(error) = wait_absent(|| installed_apps(&repo), TIMING.absent, TIMING.poll).await {
-        return Err(refuse(
-            format!("{error:#}: bot-hq may already be running"),
-            &format!(
-                "Look for its window. If there is none, wait 10 minutes and run this command \
-                 again; if it still refuses after 30 minutes, leave everything as it is and {help}."
-            ),
         ));
     }
     let mut job = Supervisor {
@@ -659,8 +703,12 @@ pub(super) async fn manual_recovery(
         expected,
         owner: Some(owner),
         candidate_started: true,
+        manual: true,
     };
     let child = job.recover(true).await.map_err(|error| {
+        if error.downcast_ref::<BuildsRunning>().is_some() {
+            return refuse(format!("{:#}", error.root_cause()), &wait);
+        }
         anyhow::anyhow!(
             "NOT DONE: {error:#}\nThe restart record {} lists each step taken (its state file). {leave}",
             record.dir.display()
@@ -841,6 +889,7 @@ mod tests {
                 expected: (118, 7),
                 owner: self.owner.take(),
                 candidate_started: false,
+                manual: false,
             };
             job.run(|| Ok(exited)).await
         }
@@ -908,6 +957,145 @@ mod tests {
             "{elsewhere}"
         );
         assert!(!crate::restart::record::Owner::is_held(&f.local).unwrap());
+    }
+
+    /// A `cargo` (a link to sleep) working in `dir`, ended when dropped.
+    struct Build(std::process::Child);
+    impl Build {
+        fn in_dir(root: &Path, dir: &Path) -> Self {
+            let link = root.join("cargo");
+            if !link.exists() {
+                std::os::unix::fs::symlink("/bin/sleep", &link).unwrap();
+            }
+            let child = Command::new(link)
+                .arg("30")
+                .current_dir(dir)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            Self(child)
+        }
+    }
+    impl Drop for Build {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_waits_while_a_build_runs_in_the_checkout() {
+        let mut f = Fixture::new().await;
+        f.owner.take().unwrap().release().unwrap();
+        let repo = f.record.request().unwrap().main_repo;
+        let build = Build::in_dir(f.root.path(), &repo);
+        let refused = format!(
+            "{:#}",
+            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            refused.starts_with("NOT DONE, nothing changed:"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("pid {}", build.0.id())),
+            "{refused}"
+        );
+        assert!(refused.contains("Wait 10 minutes"), "{refused}");
+        drop(build);
+        let next = format!(
+            "{:#}",
+            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                .await
+                .unwrap_err()
+        );
+        assert!(next.contains("exactly as the alert gives it"), "{next}");
+        assert!(!crate::restart::record::Owner::is_held(&f.local).unwrap());
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_beside_a_running_app_says_to_look_for_its_window() {
+        let mut f = Fixture::new().await;
+        f.owner.take().unwrap().release().unwrap();
+        let repo = f.record.request().unwrap().main_repo;
+        // A running app of the installed executable, launched by `./start`.
+        // A link, not a copy: macOS refuses to run a copied system binary.
+        fs::remove_file(&f.binary).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", &f.binary).unwrap();
+        fs::write(repo.join("start"), "target/release/bot-hq 30\n").unwrap();
+        let mut launcher = Command::new("/bin/bash")
+            .arg("./start")
+            .current_dir(&repo)
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while installed_apps(&repo).unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the fixture app did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let refused = format!(
+            "{:#}",
+            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                .await
+                .unwrap_err()
+        );
+        for app in installed_apps(&repo).unwrap() {
+            // SAFETY: the fixture app this test started, by its observed pid.
+            unsafe { libc::kill(app.pid as i32, libc::SIGKILL) };
+        }
+        launcher.wait().unwrap();
+        assert!(
+            refused.contains("bot-hq may already be running"),
+            "{refused}"
+        );
+        assert!(refused.contains("Look for its window"), "{refused}");
+        assert!(!refused.contains("a build or ./start"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_person_s_recovery_replaces_nothing_while_a_build_runs_in_the_checkout() {
+        let mut f = Fixture::new().await;
+        // The installed file is the candidate; recovery would put the kept build back.
+        fs::copy(f.record.dir.join("candidate"), &f.binary).unwrap();
+        let before = file_hash(&f.binary).unwrap();
+        let repo = f.record.request().unwrap().main_repo;
+        let _build = Build::in_dir(f.root.path(), &repo.clone());
+        let mut job = Supervisor {
+            record: &f.record,
+            attempt: &f.attempt,
+            request: f.record.request().unwrap(),
+            local: f.local.clone(),
+            binary: f.binary.clone(),
+            env: &[],
+            timing: Timing {
+                poll: Duration::from_millis(10),
+                handover: Duration::from_secs(1),
+                slow_stop: Duration::from_millis(20),
+                stop: Duration::from_millis(60),
+                legacy: Duration::from_millis(50),
+                window: Duration::from_secs(5),
+                monitor: Duration::from_secs(4),
+                absent: Duration::from_millis(200),
+            },
+            expected: (118, 7),
+            owner: f.owner.take(),
+            candidate_started: true,
+            manual: true,
+        };
+        let error = job.recover(true).await.unwrap_err();
+        assert!(error.downcast_ref::<BuildsRunning>().is_some(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("nothing was replaced"),
+            "{error:#}"
+        );
+        assert_eq!(file_hash(&f.binary).unwrap(), before);
+        assert!(f.launches().is_empty());
+        assert!(!f.marked("restored"));
     }
 
     #[tokio::test]

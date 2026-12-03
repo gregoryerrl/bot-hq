@@ -297,6 +297,119 @@ pub(super) fn legacy_install_active(local: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// What `./start` runs that writes the installed executable or its
+/// frontend: the launcher itself (a shell running `./start` or the
+/// checkout's `start`), `cargo`, `rustc`, `npm run`, and `node` running
+/// `tsc`, `vite` or the import-cycle check. Other node and npm processes
+/// (MCP servers, Codex) are not builds.
+fn checkout_build(command: &str, repo: &Path) -> bool {
+    let words: Vec<&str> = command.split_ascii_whitespace().collect();
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let base = |word: &str| word.rsplit('/').next().unwrap_or(word).to_owned();
+    let start = repo.join("start");
+    match base(first).as_str() {
+        "cargo" | "rustc" => true,
+        "npm" => words.get(1) == Some(&"run"),
+        "node" => words[1..].iter().any(|w| {
+            w.ends_with("/tsc") || w.ends_with("/vite") || base(w) == "check-import-cycles.mjs"
+        }),
+        "bash" | "sh" | "zsh" => words[1..]
+            .iter()
+            .any(|w| *w == "./start" || Path::new(w) == start),
+        _ => false,
+    }
+}
+
+/// Processes of `listed` (pid, command line) that are builds or launchers
+/// working in `repo` or anywhere below it. One whose working directory cannot
+/// be read while it still runs counts as one. A census, not a lock: an
+/// unmodified launcher can start right after it.
+fn builds_in(
+    repo: &Path,
+    listed: &[(u32, String)],
+    cwd: impl Fn(u32) -> Option<PathBuf>,
+) -> Vec<String> {
+    let root = repo.canonicalize().unwrap_or_else(|_| repo.to_owned());
+    let mut found = Vec::new();
+    for (pid, command) in listed {
+        if !checkout_build(command, &root) && !checkout_build(command, repo) {
+            continue;
+        }
+        match cwd(*pid) {
+            Some(dir) => {
+                let dir = dir.canonicalize().unwrap_or(dir);
+                if dir.starts_with(&root) {
+                    found.push(format!("pid {pid}"));
+                }
+            }
+            None if !gone(*pid) => found.push(format!("pid {pid} (working directory unreadable)")),
+            None => (),
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn working_directory(pid: u32) -> Option<PathBuf> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: proc_pidinfo receives precisely the size of its output buffer.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let raw = &info.pvi_cdir.vip_path;
+    let bytes: Vec<u8> = raw
+        .iter()
+        .flatten()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn working_directory(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn working_directory(_: u32) -> Option<PathBuf> {
+    None
+}
+
+/// The builds and launchers that run in the installed checkout now, for a
+/// refusal before the installed executable is replaced by hand.
+pub(super) fn checkout_builds(repo: &Path) -> Result<Vec<String>> {
+    let out = crate::process::command("/bin/ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .env("LC_ALL", "C")
+        .output()?;
+    ensure!(out.status.success(), "cannot check running build processes");
+    let me = std::process::id();
+    let listed: Vec<(u32, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|row| {
+            let row = row.trim_start();
+            let end = row.find(char::is_whitespace)?;
+            let pid = row[..end].parse().ok()?;
+            (pid != me).then(|| (pid, row[end..].trim().to_owned()))
+        })
+        .collect();
+    Ok(builds_in(repo, &listed, working_directory))
+}
+
 /// Only for the legacy wrappers recorded in the incumbent's ancestor chain.
 /// The caller has already observed the app's exit and waited its grace.
 pub(super) fn retire_legacy(repo: &Path, process: &Process) -> Result<()> {
@@ -450,6 +563,106 @@ mod tests {
             [child.id()]
         );
         assert!(installed_apps(fixture.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_what_start_runs_counts_as_a_checkout_build() {
+        let repo = Path::new("/r/bot-hq");
+        for yes in [
+            "/Users/u/.rustup/toolchains/x/bin/cargo build --release",
+            "rustc --crate-name bot_hq src/lib.rs",
+            "npm run build",
+            "node /r/bot-hq/frontend/node_modules/.bin/vite build",
+            "node node_modules/typescript/bin/tsc --noEmit",
+            "node scripts/check-import-cycles.mjs src",
+            "/bin/bash ./start --release",
+            "bash /r/bot-hq/start",
+        ] {
+            assert!(checkout_build(yes, repo), "{yes}");
+        }
+        for no in [
+            "node /u/.nvm/bin/codex app-server --listen stdio://",
+            "npm exec @scope/mcp-server",
+            "bash /private/tmp/r37test/start --release",
+            "/bin/sleep 30",
+            "",
+        ] {
+            assert!(!checkout_build(no, repo), "{no}");
+        }
+    }
+
+    /// Children this test started, ended and reaped whatever the outcome.
+    struct Started(Vec<std::process::Child>);
+    impl Drop for Started {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_build_or_launcher_counts_only_in_the_checkout_and_an_unreadable_one_counts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (repo, other, bin) = (root.join("checkout"), root.join("other"), root.join("bin"));
+        for dir in [&repo, &repo.join("frontend"), &other, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/sleep", bin.join("cargo")).unwrap();
+        // A builtin keeps the launcher itself running, with no child of its own.
+        std::fs::write(repo.join("start"), "read -r -t 30 line\n").unwrap();
+        let cargo_in = |dir: &Path| {
+            std::process::Command::new(bin.join("cargo"))
+                .arg("30")
+                .current_dir(dir)
+                .spawn()
+                .unwrap()
+        };
+        let mut started = Started(vec![cargo_in(&other)]);
+        let elsewhere = started.0[0].id();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            checkout_builds(&repo).unwrap().is_empty(),
+            "an unrelated build"
+        );
+        started.0.push(cargo_in(&repo.join("frontend")));
+        std::fs::create_dir_all(repo.join("src/restart")).unwrap();
+        started.0.push(cargo_in(&repo.join("src/restart")));
+        started.0.push(
+            std::process::Command::new("/bin/bash")
+                .arg("./start")
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (build, below, launcher) = (started.0[1].id(), started.0[2].id(), started.0[3].id());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let found = checkout_builds(&repo).unwrap();
+        assert!(found.contains(&format!("pid {build}")), "{found:?}");
+        assert!(found.contains(&format!("pid {launcher}")), "{found:?}");
+        assert!(
+            found.contains(&format!("pid {below}")),
+            "a build from a subdirectory: {found:?}"
+        );
+        assert!(!found
+            .iter()
+            .any(|p| p.starts_with(&format!("pid {elsewhere}"))));
+        // A matching process whose directory cannot be read counts while it runs.
+        let listed = [(elsewhere, format!("{} 30", bin.join("cargo").display()))];
+        assert_eq!(
+            builds_in(&repo, &listed, |_| None),
+            [format!("pid {elsewhere} (working directory unreadable)")]
+        );
+        drop(started);
+        assert!(
+            builds_in(&repo, &listed, |_| None).is_empty(),
+            "a gone process"
+        );
+        assert!(checkout_builds(&repo).unwrap().is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
