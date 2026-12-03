@@ -1106,6 +1106,19 @@ async fn call_tool(
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(output))
         }
+        "prod_read_configure" => {
+            // Stage B: propose the project's prod_read block — values only,
+            // one approval card; ungated like prod_read (both roles).
+            let proposal = match crate::signaling::bridge::prod_read_configure::parse_args(&args) {
+                Ok(p) => p,
+                Err(why) => return Ok(ToolCallResult::error(format!("prod_read_configure refused: {why}"))),
+            };
+            let output = bridge
+                .prod_read_configure(caller.session_id.clone(), caller.agent.clone(), proposal)
+                .await
+                .map_err(internal_err_no_prefix)?;
+            Ok(ToolCallResult::text(output))
+        }
         "read_gate" => {
             // Group K (tray `ef8fe5de`): the reviewer's own path to a listed
             // read. Ungated — the project's lists are its limit.

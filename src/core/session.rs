@@ -574,6 +574,10 @@ async fn spawn_session_handle(
     // snapshot freezes the resolved general+project blueprint plus the global
     // Tool-Gate keyword list at spawn. Best-effort: a write failure is logged
     // (resolve falls back to the live blueprint merge) but never blocks spawn.
+    // Under the policy write lock, so an approved `prod_read_configure` lands
+    // either before this resolve or after this snapshot exists (and refreshes
+    // it) — never between the two.
+    let policy_write = crate::policy::POLICY_WRITE_LOCK.lock().await;
     match crate::policy::session_policy::read_session_policy(&paths.data_dir, &session.id) {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -627,6 +631,7 @@ async fn spawn_session_handle(
             "reading existing session-policy snapshot failed; not re-seeding"
         ),
     }
+    drop(policy_write);
 
     // Install git hooks in the working repo as the mechanical backstop.
     // Per DeepSeek-V4-Pro's review: MCP tools = auditable primary path,

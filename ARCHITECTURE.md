@@ -951,12 +951,12 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (51)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (52)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
 `web_search`, `request_phase_advance`, `file_feedback`, `resolve_feedback`, `request_approval`,
-`action_gate`, `read_gate` (group K: the reviewer's own path to a listed read), `prod_read` (group K: read-only Postgres SQL on the project's production database, parked with its SQL), `gate_status`, `gate_history`, `check_commit_message`, `flag_finding` (alias `eyes_flag`),
+`action_gate`, `read_gate` (group K: the reviewer's own path to a listed read), `prod_read` (group K: read-only Postgres SQL on the project's production database, parked with its SQL), `prod_read_configure` (Stage B: an agent proposes the `prod_read:` block's values, one approval card writes them), `gate_status`, `gate_history`, `check_commit_message`, `flag_finding` (alias `eyes_flag`),
 `disposition_finding`, `check_open_findings`, `get_finding`, `override_reviewer_block`,
 `approve_finding`, `close_session`, `list_my_pending_questions`, `withdraw_question`,
 `supersede_question`, `session_doc_write`, `session_doc_edit`, `session_doc_search`,
@@ -1759,7 +1759,30 @@ shows the SQL. The gate row is marked
 read the password from the configured file (parsed, never sourced) and pass
 `PGPASSWORD` in psql's environment. It is routed like a listed read: reviewed first
 from the executor, straight to the user from the reviewer. A data read's result row keeps the first 48 KB and the last
-8 KB of its output.
+8 KB of its output. A SQL card carries the block's fingerprint (`-- bot-hq prod_read
+config <16 hex>`, the command's first heredoc line); approval refuses before the
+password is read when the effective block differs from the one it was parked under.
+
+**`prod_read_configure`** (`bridge/prod_read_configure.rs`, Stage B, card `40103b52`)
+is the setup path for that block. An agent proposes values only (a key named like a
+secret, a value the secret scan would redact, a leftover `<…>` placeholder or a
+second password source refuses); the password file or env file must be absolute,
+readable and outside the library and every git worktree of the project's and the
+session's repositories, and `password_var` is checked for presence only. The card
+shows the whole block, its diff against the current one and the guard sentence;
+its command is inert shell (`: prod_read_configure <project> <path> <baseline> <<'…'`)
+carrying the target file's sha256 at park. The row is typed `prod_read_configure`
+at its INSERT (`action_gate::typed_park`, a task-local, so an overlapping generic
+park never inherits it), and approval writes only for that type and only on the
+user's own Approve — a reviewed auto-run or an untyped lookalike is refused. The
+write runs under `policy::POLICY_WRITE_LOCK` (also taken by the settings forms,
+the controller's `set_policy`/`set_tool_gate` and the spawn seed): the file must
+still hash to the baseline, the block is rebuilt and must equal the card's, the
+splice (`policy::prod_read_setup::block_lines`) must leave every other key equal,
+and the text goes through `cl_write_file_if_unchanged` (atomic, versioned,
+rescanned). Then every open session of the project whose snapshot's block equals
+the previous effective block is moved to the new one; a session with its own block
+is left and named in the reply.
 
 **The zsh `"$var:x"` trap is refused before any of this** (feedback #96,
 `src/policy/shell_lint.rs`). Under zsh, `$name:` followed by a modifier letter

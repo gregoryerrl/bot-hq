@@ -1834,6 +1834,49 @@ impl SignalingBridge {
             ran_ms: started.elapsed().as_millis() as u64,
             _running: running,
         };
+        // **An approved `prod_read_configure`** (Stage B): a local policy write,
+        // never a shell run — only a row typed so from its INSERT, and only on
+        // the user's own Approve. A row that merely LOOKS like one (its
+        // command opens the same way, untyped) runs nothing either.
+        let configure = row.as_ref().and_then(|r| r.exec_kind.as_deref()) == Some(super::prod_read_configure::EXEC_KIND);
+        if configure || command.starts_with(super::prod_read_configure::COMMAND_HEAD) {
+            let refused = match (configure, authority) {
+                (false, _) => Some((
+                    "NOT RUN: this card's command reads like a prod_read_configure card but the gate was not \
+                     parked by that tool, so nothing was written. Use prod_read_configure."
+                        .to_string(),
+                    "not a prod_read_configure gate".to_string(),
+                )),
+                (true, GateRunAuthority::ReviewedAuto { .. }) => Some((
+                    "NOT RUN: a prod_read_configure card is written only on the user's own Approve.".to_string(),
+                    "no automatic policy write".to_string(),
+                )),
+                (true, GateRunAuthority::UserApproval) => {
+                    let agent = row.as_ref().map(|r| r.agent.clone()).unwrap_or_default();
+                    match self.apply_prod_read_configure(session_id, &agent, command).await {
+                        Ok(text) => {
+                            body.push_str(&text);
+                            return GateRunOutcome::Ran(ran(Some(0)));
+                        }
+                        Err(refusal) => Some(refusal),
+                    }
+                }
+            };
+            if let Some((refusal, short)) = refused {
+                self.refuse_approved_run(
+                    session_id,
+                    choice_id,
+                    command,
+                    row.as_ref(),
+                    body,
+                    &refusal,
+                    &short,
+                    "approved but NOT RUN: prod_read_configure refused",
+                )
+                .await;
+                return GateRunOutcome::Refused;
+            }
+        }
         // **A push re-run** (round 12): the command is the sha-pinned `git push`
         // the hook's death left unrun. It gets a single-use nonce its own
         // pre-push hook redeems (instead of parking a second gate), a bound

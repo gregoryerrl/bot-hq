@@ -168,6 +168,13 @@ pub struct ProdReadConfig {
     pub psql: Option<String>,
 }
 
+/// One policy write at a time, process-wide, from its read to its write: the
+/// settings forms (general, project, session), the controller's `set_policy`
+/// and an approved `prod_read_configure` (read, splice, write, session
+/// refresh). Without it two overlapping saves could each read the file before
+/// the other wrote it, restoring an old block or losing an edit.
+pub static POLICY_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A config value still shaped `<…>` — a placeholder the user has yet to
 /// fill (the drafted `prod_read:` blocks ship them). It parses as a real
 /// string, so without this a call parked, went through review and approval,

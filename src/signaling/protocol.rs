@@ -487,6 +487,25 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
             }),
         },
         ToolDescriptor {
+            name: "prod_read_configure",
+            description: "Propose the values of the project's `prod_read:` block (its policy.yaml) — values only, never a password: name where the password is read from (`password_file`, or `env_file` + `password_var`). bot-hq checks the proposal (engine postgres; no placeholder left; the password file or env file absolute, readable and outside the Context Library and every git worktree of the project; `password_var` present in `env_file` — its value is never read into anything) and parks ONE approval card with the whole block and its diff against the current one. On Approve bot-hq writes the block into the project's policy.yaml (versioned in the library) and the project's open sessions that used the old block read the new one; nothing connects to the database. Fields left out keep the current block's values. The login need not be a dedicated read-only role: every prod_read query runs in one read-only transaction; a read-only role is the stronger boundary and the user's choice. From the executor it is reviewed first; from the reviewer it parks straight for the user. Returns the gate_id at once.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "database": { "type": "string", "description": "The database name." },
+                    "user": { "type": "string", "description": "The database login." },
+                    "env_file": { "type": "string", "description": "Absolute path of a dotenv file holding the password (with password_var)." },
+                    "password_var": { "type": "string", "description": "The variable in env_file that holds the password." },
+                    "password_file": { "type": "string", "description": "Absolute path of a file whose first line is the password (instead of env_file + password_var)." },
+                    "host": { "type": "string", "description": "Optional; default the current block's." },
+                    "port": { "type": "integer", "description": "Optional; default the current block's, else 5432." },
+                    "sslmode": { "type": "string", "description": "Optional PGSSLMODE (require, verify-full, …)." },
+                    "statement_timeout_ms": { "type": "integer", "description": "Optional default statement timeout, at most 300000." },
+                    "psql": { "type": "string", "description": "Optional path of the psql to run when it is not on PATH." }
+                }
+            }),
+        },
+        ToolDescriptor {
             name: "read_gate",
             description: "Park ONE read listed in production_reads/staging_reads for user approval. A listed read in Bash is refused and points here. Only one command matching an entry, optionally piped into head/tail/jq/grep/wc/cut (bare names, Unix /bin or /usr/bin paths, or plain `command <filter>`), each filter reading only its pipe: no file operands or file-loading options. rg is agent-shell-only; use grep here. No shell continuation, redirection, computed value (including unquoted glob/brace syntax) or other wrapper; write verbs and database clients refuse (SQL: prod_read). From a reviewer it parks directly and names the reviewer; from an executor it is reviewed first. Returns gate_id immediately; approval delivers output as a row, also readable with gate_status.",
             input_schema: serde_json::json!({

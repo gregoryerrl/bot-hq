@@ -242,6 +242,9 @@ enum QueueSubject<'a> {
     /// A forced approval that is neither (#127): the command text is the
     /// whole content, including script text bot-hq cannot parse.
     Explicit,
+    /// A `prod_read_configure` card: a local write of the project's
+    /// `prod_read:` block, nothing run against a database.
+    PolicyWrite,
 }
 
 /// Which bound a reply speaks of.
@@ -1163,6 +1166,7 @@ impl SignalingBridge {
                     })
                 });
                 let subject = match &listed_subject {
+                    _ if park_kind() == Some(super::prod_read_configure::EXEC_KIND) => QueueSubject::PolicyWrite,
                     Some(read) => QueueSubject::Listed(read),
                     None if outward => QueueSubject::Publish,
                     None => QueueSubject::Explicit,
@@ -2501,6 +2505,14 @@ impl SignalingBridge {
                  file a `blocking` finding with gate_id \"{gate_id}\" (say why). Anything else lets \
                  it park for the user after your turn.]"
             ),
+            QueueSubject::PolicyWrite => format!(
+                "🛠 Local policy write queued for review (gate {gate_id}) — {agent} proposes the project's \
+                 `prod_read:` block (prod_read_configure):\n`{command}`{card_extra}\n\n\
+                 [Reviewer: on the user's Approve bot-hq writes this block into the named policy.yaml; \
+                 nothing connects to the database now, but every later prod_read uses this target, \
+                 login and password source. Read them. To stop it, file a `blocking` finding with \
+                 gate_id \"{gate_id}\" (say why). Anything else lets it park for the user after your turn.]"
+            ),
             QueueSubject::Publish => format!(
             "📨 Outward publish queued for review (gate {gate_id}) — {agent} wants to run:\n\
              `{command}`\n\n{body}\n\n\
@@ -2528,6 +2540,7 @@ impl SignalingBridge {
                     QueueSubject::Publish => "outward publish",
                     QueueSubject::Listed(_) => "listed data read",
                     QueueSubject::Explicit => "forced approval request",
+                    QueueSubject::PolicyWrite => "local policy write",
                 },
                 stored.len(),
                 crate::storage::WIRE_BODY_CLAMP_BYTES
@@ -7905,6 +7918,143 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let out = bridge.prod_read("s1".into(), "hands".into(), "select 'new card';".into(), None, None).await.unwrap();
         let result = approve(&bridge, &gate_id_in(&out)).await;
         assert!(result.contains("pw=n3w"), "{result}");
+    }
+
+    /// A project's `policy.yaml` holding a filled block, written over the
+    /// general one `prod_read_fixture` wrote; the session `s1` registered on
+    /// that project with a snapshot seeded as at spawn. Returns the project
+    /// and the file.
+    #[cfg(unix)]
+    async fn configure_fixture(
+        bridge: &std::sync::Arc<SignalingBridge>,
+        data: &std::path::Path,
+        repo: &std::path::Path,
+        secrets: &std::path::Path,
+    ) -> (String, std::path::PathBuf) {
+        prod_read_fixture(data, secrets);
+        let project = repo.file_name().unwrap().to_str().unwrap().to_string();
+        let dir = data.join("library/projects").join(&project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "push_gate: ask\n\nprod_read:\n  engine: postgres\n  host: db.example\n  database: main\n  user: ro\n  \
+                 password_file: {}\n  psql: {}\n\n# kept below the block\nforbidden_in_commits:\n- WIP\n",
+                secrets.join("pw").display(),
+                secrets.join("psql").display()
+            ),
+        )
+        .unwrap();
+        bridge.register_session("s1".into(), Some(project.clone())).await;
+        seed_snapshot(data, &project, "s1");
+        (project, path)
+    }
+
+    /// The snapshot a spawn seeds: the resolved general + project policy.
+    #[cfg(unix)]
+    fn seed_snapshot(data: &std::path::Path, project: &str, session: &str) {
+        let root = data.join("library/projects").join(project);
+        let policy = crate::policy::Policy::resolve_at_root(data, Some(project), Some(&root), None).unwrap();
+        let sp = crate::policy::SessionPolicy { policy, tool_gate: tool_gate::load(data) };
+        crate::policy::session_policy::write_session_policy(data, session, &sp).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn snapshot_user(data: &std::path::Path, session: &str) -> String {
+        crate::policy::session_policy::read_session_policy(data, session)
+            .unwrap()
+            .unwrap()
+            .policy
+            .prod_read
+            .unwrap()
+            .user
+    }
+
+    /// Stage B (b): an approved `prod_read_configure` card writes the block
+    /// into the project's `policy.yaml` — every other line kept — refreshes
+    /// the open sessions that used the old block (one with its own block is
+    /// left and named), and an older SQL card refuses, while a new one runs
+    /// against the new password file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approved_configure_writes_the_block_refreshes_sessions_and_retires_older_cards() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let (project, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        storage.create_session("s2", "t", Some(&repo.path().display().to_string())).await.unwrap();
+        seed_snapshot(data.path(), &project, "s2");
+        let mut own = crate::policy::session_policy::read_session_policy(data.path(), "s2").unwrap().unwrap();
+        own.policy.prod_read.as_mut().unwrap().user = "mine".into();
+        crate::policy::session_policy::write_session_policy(data.path(), "s2", &own).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let old_card = gate_id_in(&bridge.prod_read("s1".into(), "hands".into(), "select 'old';".into(), None, None).await.unwrap());
+        let pw2 = secrets.path().join("pw2");
+        std::fs::write(&pw2, "n3w\n").unwrap();
+        let proposal = crate::signaling::bridge::prod_read_configure::Proposal {
+            user: Some("app".into()),
+            password_file: Some(pw2.display().to_string()),
+            ..Default::default()
+        };
+        let parked = bridge.prod_read_configure("s1".into(), "hands".into(), proposal).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "nothing is written before Approve");
+        let row = storage.get_tray_entry(&gate_id_in(&parked)).await.unwrap().unwrap();
+        assert_eq!(row.exec_kind.as_deref(), Some("prod_read_configure"));
+        let result = approve(&bridge, &gate_id_in(&parked)).await;
+        assert!(result.contains(&format!("prod_read configured for project {project}")), "{result}");
+        assert!(result.contains("lines 3–9 replaced"), "{result}");
+        assert!(result.contains("now reading the new block: s1."), "{result}");
+        assert!(result.contains("Left as they were (their own block differs from the old one): s2."), "{result}");
+        assert!(!result.contains("n3w") && !result.contains("s3cret"), "{result}");
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("push_gate: ask\n\nprod_read:\n"), "{after}");
+        assert!(after.contains("  user: app\n") && after.ends_with("# kept below the block\nforbidden_in_commits:\n- WIP\n"), "{after}");
+        assert_eq!(snapshot_user(data.path(), "s1"), "app");
+        assert_eq!(snapshot_user(data.path(), "s2"), "mine");
+
+        let stale = approve(&bridge, &old_card).await;
+        assert!(stale.contains("NOT RUN: the prod_read configuration changed"), "{stale}");
+        let fresh = bridge.prod_read("s1".into(), "hands".into(), "select 'new';".into(), None, None).await.unwrap();
+        let ran = approve(&bridge, &gate_id_in(&fresh)).await;
+        assert!(ran.contains("pw=n3w"), "{ran}");
+    }
+
+    /// A configure card whose file changed after it parked writes nothing;
+    /// a command that only LOOKS like one (parked untyped) writes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configure_card_writes_only_what_it_showed_and_only_when_typed() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let (project, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let proposal = crate::signaling::bridge::prod_read_configure::Proposal {
+            user: Some("app".into()),
+            ..Default::default()
+        };
+        let first = bridge.prod_read_configure("s1".into(), "hands".into(), proposal.clone()).await.unwrap();
+        let edited = format!("{}# a later edit\n", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &edited).unwrap();
+        let result = approve(&bridge, &gate_id_in(&first)).await;
+        assert!(result.contains("changed since the card was parked"), "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(snapshot_user(data.path(), "s1"), "ro");
+
+        // The same command, parked untyped.
+        let typed = bridge.prod_read_configure("s1".into(), "hands".into(), proposal).await.unwrap();
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let command = storage.get_tray_entry(&gate_id_in(&typed)).await.unwrap().unwrap().command_text.unwrap();
+        bridge.resolve_choice(&gate_id_in(&typed), "Reject".into()).await.unwrap();
+        let (lookalike, _, _) = parked(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        let result = approve(&bridge, &lookalike).await;
+        assert!(result.contains("not parked by that tool"), "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "{project}");
     }
 
     /// prod_read refuses before anything parks: no config, a write.

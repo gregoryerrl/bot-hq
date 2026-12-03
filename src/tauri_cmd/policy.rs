@@ -51,6 +51,7 @@ pub async fn set_general_policy(
     policy: Policy,
 ) -> Result<(), AppError> {
     let dd = data_dir(&bridge)?;
+    let _policy_write = policy::POLICY_WRITE_LOCK.lock().await;
     let path = policy::general_policy_path(&dd);
     let policy = keep_stored_prod_read(policy, &path);
     policy::write_policy_file(&path, &policy)?;
@@ -199,6 +200,7 @@ pub async fn set_project_policy(
         .cl_path_for_project(&dd, &project)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let _policy_write = policy::POLICY_WRITE_LOCK.lock().await;
     let path = root.join("policy.yaml");
     let policy = keep_stored_prod_read(policy, &path);
     policy::write_policy_file(&path, &policy)?;
@@ -233,6 +235,7 @@ pub async fn set_session_policy(
     // …and its `prod_read` block, which the gear tab has no controls for: a
     // draft loaded before an approved `prod_read_configure` refreshed the
     // snapshot must not write the old block back.
+    let _policy_write = policy::POLICY_WRITE_LOCK.lock().await;
     let (tool_gate, policy) = match policy::session_policy::read_session_policy(&dd, &session_id)? {
         Some(sp) => (sp.tool_gate, Policy { prod_read: sp.policy.prod_read, ..policy }),
         None => (policy::tool_gate::load(&dd), policy),
@@ -276,6 +279,7 @@ pub async fn set_session_tool_gate(
     keywords: Vec<GatedKeyword>,
 ) -> Result<(), AppError> {
     let dd = data_dir(&bridge)?;
+    let _policy_write = policy::POLICY_WRITE_LOCK.lock().await;
     let policy = match policy::session_policy::read_session_policy(&dd, &session_id)? {
         Some(sp) => sp.policy,
         None => bridge.resolve_policy_for(&session_id).await?,

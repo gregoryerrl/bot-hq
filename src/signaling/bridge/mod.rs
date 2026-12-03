@@ -66,6 +66,7 @@ mod findings;
 mod outward_body;
 pub(crate) use outward_body::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};
 mod prod_read;
+pub(crate) mod prod_read_configure;
 mod readback;
 mod session_docs;
 pub(crate) use session_docs::{
@@ -513,6 +514,10 @@ pub struct SignalingBridge {
     /// Serialize identical gate preparations, including hook/MCP retries.
     /// Weak entries keep an in-flight lock stable without retaining commands.
     gate_preparations: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
+    /// The bridge's own handle, for a `&self` path that must call an
+    /// `Arc<Self>` method (an approved `prod_read_configure` write goes
+    /// through the library's guarded write, which pushes the library after).
+    me: Weak<SignalingBridge>,
     participant_controls: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     event_tx: broadcast::Sender<SignalingEvent>,
     pending: Mutex<HashMap<String, Parked>>,
@@ -845,7 +850,8 @@ impl SignalingBridge {
         // gives wide headroom; the main.rs handler also no longer blocks its
         // recv loop on slow work (it hands off to a serial worker).
         let (event_tx, _) = broadcast::channel(1024);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             restart_barrier: Default::default(),
             #[cfg(unix)]
             restarts: Default::default(),

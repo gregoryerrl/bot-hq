@@ -135,6 +135,14 @@ impl SignalingBridge {
         let claim = claim.context("delegated configuration requires a write claim")?;
         let operation = request.identity().0;
         let target = request.identity().1.unwrap_or(&claim.actor.session_id).to_string();
+        // A policy or snapshot write reads and writes under the process-wide
+        // policy write lock (as the settings forms and an approved
+        // `prod_read_configure` do), taken before the writer claim's
+        // transaction so no lock is ever awaited while that is held.
+        let _policy_write = match &request {
+            SetPolicy { .. } | SetToolGate { .. } => Some(policy::POLICY_WRITE_LOCK.lock().await),
+            _ => None,
+        };
         // Resolve filesystem destinations before the writer claim. Session
         // snapshots retain the OTHER half (policy or keyword list) at save.
         let path = match &request {

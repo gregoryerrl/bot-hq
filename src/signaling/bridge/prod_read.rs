@@ -350,6 +350,12 @@ pub(crate) fn password(cfg: &ProdReadConfig) -> Result<String, String> {
         return Err("prod_read has no password source: set `password_file`, or `env_file` and `password_var`".to_string());
     };
     let text = std::fs::read_to_string(file).map_err(|e| format!("reading env_file `{file}`: {e}"))?;
+    env_value(&text, var).ok_or_else(|| format!("`{var}` is not set in env_file `{file}`"))
+}
+
+/// `var`'s value in a dotenv text, parsed as [`password`] parses it (the
+/// one parser: `prod_read_configure` asks it whether the variable is there).
+pub(crate) fn env_value(text: &str, var: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
         let line = line.strip_prefix("export ").unwrap_or(line);
@@ -362,9 +368,9 @@ pub(crate) fn password(cfg: &ProdReadConfig) -> Result<String, String> {
             (Some('"'), Some('"')) | (Some('\''), Some('\'')) if value.len() >= 2 => &value[1..value.len() - 1],
             _ => value.split(" #").next().unwrap_or(value).trim_end(),
         };
-        return Ok(unquoted.to_string());
+        return Some(unquoted.to_string());
     }
-    Err(format!("`{var}` is not set in env_file `{file}`"))
+    None
 }
 
 impl SignalingBridge {
