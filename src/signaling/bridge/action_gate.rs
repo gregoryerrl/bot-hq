@@ -257,6 +257,22 @@ enum Bound {
 }
 
 impl SignalingBridge {
+    /// Declare that the park of `command` about to run writes a row of kind
+    /// `kind` (`exec_kind`): `persist_question` and the reviewed queue read it
+    /// at their INSERT. Held for the park's duration by the returned guard.
+    pub(super) fn typed_park(&self, session_id: &str, command: &str, kind: &'static str) -> TypedPark<'_> {
+        let key = (session_id.to_string(), command.to_string());
+        let mut parks = self.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
+        parks.entry(key.clone()).and_modify(|e| e.1 += 1).or_insert((kind, 1));
+        TypedPark { bridge: self, key }
+    }
+
+    /// The kind a park of `command` in progress writes its row with, if any.
+    pub(super) fn typed_park_kind(&self, session_id: &str, command: &str) -> Option<&'static str> {
+        let parks = self.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
+        parks.get(&(session_id.to_string(), command.to_string())).map(|e| e.0)
+    }
+
     async fn gate_preparation_lock(
         &self,
         session_id: &str,
@@ -972,6 +988,16 @@ impl SignalingBridge {
         let storage = self.storage.lock().await.clone();
         if let Some(storage) = storage {
             if let Some(row) = storage.active_gate_for_command(session_id, command).await? {
+                // A typed park never adopts, or retypes, a row of another kind.
+                if let Some(kind) = self.typed_park_kind(session_id, command) {
+                    if row.exec_kind.as_deref() != Some(kind) {
+                        anyhow::bail!(
+                            "an identical command is already parked as a gate of another kind (gate_id: {}); \
+                             nothing new was parked. Read gate_status, or withdraw that gate and re-issue",
+                            row.choice_id
+                        );
+                    }
+                }
                 if row.status == "auto_running" {
                     anyhow::bail!("the identical automatic run was already claimed (gate_id: {}); approval cannot be added retroactively. Read gate_status; nothing new was parked or run", row.choice_id);
                 }
@@ -2524,7 +2550,7 @@ impl SignalingBridge {
             );
         }
         storage
-            .insert_queued_gate_with_approval(session_id, &gate_id, agent, &prompt, command, approval_required)
+            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, self.typed_park_kind(session_id, command))
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_body_digest(session_id, &gate_id, command).await;
@@ -3329,6 +3355,25 @@ pub(super) fn format_command_output(out: &tool_gate::CommandOutput) -> String {
         tool_gate::gate_shell_label(),
     ));
     s
+}
+
+/// The guard of [`SignalingBridge::typed_park`]: the declaration ends with
+/// the park.
+pub(super) struct TypedPark<'a> {
+    bridge: &'a SignalingBridge,
+    key: (String, String),
+}
+
+impl Drop for TypedPark<'_> {
+    fn drop(&mut self) {
+        let mut parks = self.bridge.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = parks.get_mut(&self.key) {
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                parks.remove(&self.key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7761,6 +7806,62 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let result = approve(&bridge, &gate_id_in(&out)).await;
         assert!(result.contains("bytes not shown"), "{} bytes", result.len());
         assert!(result.len() < 64 * 1024, "{} bytes", result.len());
+    }
+
+    /// A typed gate's row carries its kind from its INSERT — the park reads
+    /// the declaration, nothing marks the row afterwards — and a typed park
+    /// never adopts or retypes an identical generic gate.
+    #[tokio::test]
+    async fn a_typed_gate_is_typed_at_its_insert_and_never_adopts_another_kind() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let typed = {
+            let _typed = bridge.typed_park("s1", "echo typed", "prod_read");
+            bridge.park_gated_command_with("s1", "hands", "echo typed", None, None).await.unwrap()
+        };
+        let row = storage.get_tray_entry(typed.gate_id()).await.unwrap().unwrap();
+        assert_eq!(row.exec_kind.as_deref(), Some("prod_read"));
+        assert_eq!(bridge.typed_park_kind("s1", "echo typed"), None, "the declaration ends with the park");
+
+        let generic = bridge.park_gated_command_with("s1", "hands", "echo plain", None, None).await.unwrap();
+        let err = {
+            let _typed = bridge.typed_park("s1", "echo plain", "prod_read");
+            bridge.park_gated_command_with("s1", "hands", "echo plain", None, None).await.unwrap_err()
+        };
+        assert!(err.to_string().contains("another kind"), "{err}");
+        let row = storage.get_tray_entry(generic.gate_id()).await.unwrap().unwrap();
+        assert_eq!(row.exec_kind, None, "the generic gate keeps its kind");
+        assert_eq!(row.status, "pending");
+    }
+
+    /// From the executor with a reviewer present, prod_read QUEUES — and the
+    /// queued row is already typed, before any review promotes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_prod_read_is_typed_before_its_review() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, _eyes, _, _) = outward_fixture(&data, &repo).await;
+        prod_read_fixture(data.path(), repo.path());
+        let out = bridge.prod_read("s1".into(), "hands".into(), "select 1;".into(), None, None).await.unwrap();
+        assert!(out.contains("QUEUED"), "{out}");
+        let row = storage.get_tray_entry(&gate_id_in(&out)).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("queued", Some("prod_read")));
+    }
+
+    /// The reviewed queue writes the kind with its row too.
+    #[tokio::test]
+    async fn a_queued_typed_gate_is_typed_at_its_insert() {
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage
+            .insert_queued_gate_typed("s1", "q1", "hands", "card", "echo q", true, Some("prod_read_configure"))
+            .await
+            .unwrap();
+        let row = storage.get_tray_entry("q1").await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("queued", Some("prod_read_configure")));
     }
 
     /// prod_read refuses before anything parks: no config, a write.

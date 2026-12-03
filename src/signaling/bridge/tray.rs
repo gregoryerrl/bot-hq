@@ -726,8 +726,11 @@ impl SignalingBridge {
         let Some(storage) = self.storage.lock().await.clone() else {
             return;
         };
+        // A typed gate (`prod_read`, `prod_read_configure`) carries its kind
+        // from this INSERT — never marked after the card is visible.
+        let exec_kind = command_text.and_then(|c| self.typed_park_kind(session_id, c));
         if let Err(e) = storage
-            .insert_tray_entry(
+            .insert_tray_entry_typed(
                 session_id,
                 choice_id,
                 agent,
@@ -736,6 +739,7 @@ impl SignalingBridge {
                 options,
                 supersedes_id,
                 command_text,
+                exec_kind,
             )
             .await
         {

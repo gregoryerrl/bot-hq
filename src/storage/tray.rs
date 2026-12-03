@@ -173,6 +173,25 @@ impl Storage {
         supersedes_id: Option<i64>,
         command_text: Option<&str>,
     ) -> Result<i64> {
+        self.insert_tray_entry_typed(session_id, choice_id, agent, kind, prompt, options, supersedes_id, command_text, None)
+            .await
+    }
+
+    /// [`Self::insert_tray_entry`] with the row's `exec_kind` written by the
+    /// same INSERT (a typed gate is never visible untyped).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_tray_entry_typed(
+        &self,
+        session_id: &str,
+        choice_id: &str,
+        agent: &str,
+        kind: QuestionKind,
+        prompt: &str,
+        options: Option<&[String]>,
+        supersedes_id: Option<i64>,
+        command_text: Option<&str>,
+        exec_kind: Option<&str>,
+    ) -> Result<i64> {
         // F10: the prompt and every option are redacted before they are stored
         // — each option BEFORE the JSON is built, never the JSON text (EYES
         // 8eea5190). The bridge's park already redacted them so its in-memory
@@ -189,8 +208,8 @@ impl Storage {
             });
         let res = sqlx::query(
             "INSERT INTO session_tray \
-                (session_id, choice_id, agent, kind, prompt, options_json, supersedes_id, command_text, asked_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, choice_id, agent, kind, prompt, options_json, supersedes_id, command_text, asked_at, exec_kind) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(choice_id)
@@ -201,6 +220,7 @@ impl Storage {
         .bind(supersedes_id)
         .bind(command_text)
         .bind(now_utc())
+        .bind(exec_kind)
         .execute(&self.pool)
         .await
         .with_context(|| format!("inserting tray entry {choice_id} for session {session_id}"))?;
@@ -365,13 +385,29 @@ impl Storage {
         command: &str,
         approval_required: bool,
     ) -> Result<i64> {
+        self.insert_queued_gate_typed(session_id, choice_id, agent, prompt, command, approval_required, None).await
+    }
+
+    /// [`Self::insert_queued_gate_with_approval`] with the row's `exec_kind`
+    /// written by the same INSERT (a typed gate is never visible untyped).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_queued_gate_typed(
+        &self,
+        session_id: &str,
+        choice_id: &str,
+        agent: &str,
+        prompt: &str,
+        command: &str,
+        approval_required: bool,
+        exec_kind: Option<&str>,
+    ) -> Result<i64> {
         // F10: the card's prompt is redacted like every tray prompt; the
         // command is stored as written (see `insert_tray_entry`).
         let prompt = crate::policy::secret_scan::redact(prompt);
         let res = sqlx::query(
             "INSERT INTO session_tray \
-                (session_id, choice_id, agent, kind, prompt, options_json, command_text, asked_at, status, approval_required) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, choice_id, agent, kind, prompt, options_json, command_text, asked_at, status, approval_required, exec_kind) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(choice_id)
@@ -383,6 +419,7 @@ impl Storage {
         .bind(now_utc())
         .bind(TRAY_STATUS_QUEUED)
         .bind(approval_required)
+        .bind(exec_kind)
         .execute(&self.pool)
         .await
         .with_context(|| format!("queueing outward gate {choice_id} for session {session_id}"))?;

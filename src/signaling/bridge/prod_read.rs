@@ -410,6 +410,10 @@ impl SignalingBridge {
             sql.trim_end()
         );
         let reviewer = self.session_reviewers(&session_id).iter().any(|slug| slug == &agent);
+        // The row is written with `exec_kind = prod_read` — the mark that lets
+        // approval pass the password, set by this handler alone (0089) and
+        // carried by the row from its INSERT.
+        let _typed = self.typed_park(&session_id, &command, "prod_read");
         let outcome = self
             .park_gated_command_as(
                 &session_id,
@@ -422,12 +426,6 @@ impl SignalingBridge {
                 super::action_gate::ReviewIntent::Routine,
             )
             .await?;
-        // The mark that lets approval pass the password — written by this
-        // handler alone (0089).
-        let storage = self.storage.lock().await.clone();
-        if let Some(storage) = storage {
-            storage.set_tray_exec_kind(outcome.gate_id(), "prod_read").await?;
-        }
         Ok(super::action_gate::park_outcome_text(&outcome, &command))
     }
 }
