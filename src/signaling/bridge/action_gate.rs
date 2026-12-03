@@ -257,22 +257,6 @@ enum Bound {
 }
 
 impl SignalingBridge {
-    /// Declare that the park of `command` about to run writes a row of kind
-    /// `kind` (`exec_kind`): `persist_question` and the reviewed queue read it
-    /// at their INSERT. Held for the park's duration by the returned guard.
-    pub(super) fn typed_park(&self, session_id: &str, command: &str, kind: &'static str) -> TypedPark<'_> {
-        let key = (session_id.to_string(), command.to_string());
-        let mut parks = self.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
-        parks.entry(key.clone()).and_modify(|e| e.1 += 1).or_insert((kind, 1));
-        TypedPark { bridge: self, key }
-    }
-
-    /// The kind a park of `command` in progress writes its row with, if any.
-    pub(super) fn typed_park_kind(&self, session_id: &str, command: &str) -> Option<&'static str> {
-        let parks = self.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
-        parks.get(&(session_id.to_string(), command.to_string())).map(|e| e.0)
-    }
-
     async fn gate_preparation_lock(
         &self,
         session_id: &str,
@@ -988,15 +972,15 @@ impl SignalingBridge {
         let storage = self.storage.lock().await.clone();
         if let Some(storage) = storage {
             if let Some(row) = storage.active_gate_for_command(session_id, command).await? {
-                // A typed park never adopts, or retypes, a row of another kind.
-                if let Some(kind) = self.typed_park_kind(session_id, command) {
-                    if row.exec_kind.as_deref() != Some(kind) {
-                        anyhow::bail!(
-                            "an identical command is already parked as a gate of another kind (gate_id: {}); \
-                             nothing new was parked. Read gate_status, or withdraw that gate and re-issue",
-                            row.choice_id
-                        );
-                    }
+                // A park never adopts, or retypes, a row of another kind: a
+                // typed park meeting a generic gate, or a generic park meeting
+                // a typed one (EYES `bc832ca2`).
+                if row.exec_kind.as_deref() != park_kind() {
+                    anyhow::bail!(
+                        "an identical command is already parked as a gate of another kind (gate_id: {}); \
+                         nothing new was parked. Read gate_status, or withdraw that gate and re-issue",
+                        row.choice_id
+                    );
                 }
                 if row.status == "auto_running" {
                     anyhow::bail!("the identical automatic run was already claimed (gate_id: {}); approval cannot be added retroactively. Read gate_status; nothing new was parked or run", row.choice_id);
@@ -2550,7 +2534,7 @@ impl SignalingBridge {
             );
         }
         storage
-            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, self.typed_park_kind(session_id, command))
+            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind())
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_body_digest(session_id, &gate_id, command).await;
@@ -3357,23 +3341,24 @@ pub(super) fn format_command_output(out: &tool_gate::CommandOutput) -> String {
     s
 }
 
-/// The guard of [`SignalingBridge::typed_park`]: the declaration ends with
-/// the park.
-pub(super) struct TypedPark<'a> {
-    bridge: &'a SignalingBridge,
-    key: (String, String),
+tokio::task_local! {
+    /// The `exec_kind` the park running in THIS request's future writes its
+    /// row with (`prod_read`, `prod_read_configure`) — scoped to the typed
+    /// handler's own future, so a concurrent park of the same command from
+    /// another request can never see it (EYES `bc832ca2`).
+    static PARK_KIND: &'static str;
 }
 
-impl Drop for TypedPark<'_> {
-    fn drop(&mut self) {
-        let mut parks = self.bridge.typed_parks.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = parks.get_mut(&self.key) {
-            entry.1 -= 1;
-            if entry.1 == 0 {
-                parks.remove(&self.key);
-            }
-        }
-    }
+/// Run `park` as a typed park of `kind`: its row is written with that
+/// `exec_kind` by the INSERT itself.
+pub(super) async fn typed_park<F: std::future::Future>(kind: &'static str, park: F) -> F::Output {
+    PARK_KIND.scope(kind, park).await
+}
+
+/// The kind the park running in the current request's future writes, if it
+/// is a typed park.
+pub(super) fn park_kind() -> Option<&'static str> {
+    PARK_KIND.try_with(|k| *k).ok()
 }
 
 #[cfg(test)]
@@ -7809,31 +7794,61 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
     }
 
     /// A typed gate's row carries its kind from its INSERT — the park reads
-    /// the declaration, nothing marks the row afterwards — and a typed park
-    /// never adopts or retypes an identical generic gate.
+    /// it from its own request's future, nothing marks the row afterwards —
+    /// and no park adopts or retypes an identical gate of another kind.
     #[tokio::test]
     async fn a_typed_gate_is_typed_at_its_insert_and_never_adopts_another_kind() {
         let data = tempdir().unwrap();
         let repo = tempdir().unwrap();
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
         let storage = bridge.storage.lock().await.clone().unwrap();
-        let typed = {
-            let _typed = bridge.typed_park("s1", "echo typed", "prod_read");
-            bridge.park_gated_command_with("s1", "hands", "echo typed", None, None).await.unwrap()
-        };
+        let typed = typed_park("prod_read", bridge.park_gated_command_with("s1", "hands", "echo typed", None, None))
+            .await
+            .unwrap();
         let row = storage.get_tray_entry(typed.gate_id()).await.unwrap().unwrap();
         assert_eq!(row.exec_kind.as_deref(), Some("prod_read"));
-        assert_eq!(bridge.typed_park_kind("s1", "echo typed"), None, "the declaration ends with the park");
+        assert_eq!(park_kind(), None, "the kind ends with the typed park's future");
+        // A generic park of the same command neither adopts nor retypes it.
+        let err = bridge.park_gated_command_with("s1", "hands", "echo typed", None, None).await.unwrap_err();
+        assert!(err.to_string().contains("another kind"), "{err}");
 
         let generic = bridge.park_gated_command_with("s1", "hands", "echo plain", None, None).await.unwrap();
-        let err = {
-            let _typed = bridge.typed_park("s1", "echo plain", "prod_read");
-            bridge.park_gated_command_with("s1", "hands", "echo plain", None, None).await.unwrap_err()
-        };
+        let err = typed_park("prod_read", bridge.park_gated_command_with("s1", "hands", "echo plain", None, None))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another kind"), "{err}");
         let row = storage.get_tray_entry(generic.gate_id()).await.unwrap().unwrap();
         assert_eq!(row.exec_kind, None, "the generic gate keeps its kind");
         assert_eq!(row.status, "pending");
+    }
+
+    /// EYES `bc832ca2`: a generic park that OVERLAPS a typed park of the same
+    /// command — both waiting on the same preparation lock, the generic one
+    /// first in line — gets a generic row; the typed request refuses.
+    #[tokio::test]
+    async fn an_overlapping_generic_park_never_inherits_a_typed_kind() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let lock = bridge.gate_preparation_lock("s1", "echo overlap").await;
+        let held = lock.lock().await;
+        let b = bridge.clone();
+        let generic = tokio::spawn(async move { b.park_gated_command_with("s1", "hands", "echo overlap", None, None).await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let b = bridge.clone();
+        let typed = tokio::spawn(typed_park("prod_read", async move {
+            b.park_gated_command_with("s1", "hands", "echo overlap", None, None).await
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        let generic = generic.await.unwrap().unwrap();
+        let err = typed.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("another kind"), "{err}");
+        let row = storage.get_tray_entry(generic.gate_id()).await.unwrap().unwrap();
+        assert_eq!(row.exec_kind, None, "the generic park must not inherit prod_read");
+        assert_eq!(storage.pending_gate_ids("s1").await.unwrap().len(), 1);
     }
 
     /// From the executor with a reviewer present, prod_read QUEUES — and the

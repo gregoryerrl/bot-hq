@@ -513,11 +513,6 @@ pub struct SignalingBridge {
     /// Serialize identical gate preparations, including hook/MCP retries.
     /// Weak entries keep an in-flight lock stable without retaining commands.
     gate_preparations: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
-    /// The typed gates being parked right now, `(session, command)` → the
-    /// `exec_kind` their row is written with and how many parks hold it
-    /// (`prod_read`, `prod_read_configure`): the row carries its kind from its
-    /// INSERT, so no Approve can find it untyped ([`TypedPark`]).
-    typed_parks: std::sync::Mutex<HashMap<(String, String), (&'static str, usize)>>,
     participant_controls: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     event_tx: broadcast::Sender<SignalingEvent>,
     pending: Mutex<HashMap<String, Parked>>,
@@ -867,7 +862,6 @@ impl SignalingBridge {
             session_awaiting: Mutex::new(HashMap::new()),
             session_sequencer: Mutex::new(HashMap::new()),
             gate_preparations: Mutex::new(HashMap::new()),
-            typed_parks: std::sync::Mutex::new(HashMap::new()),
             participant_controls: Mutex::new(HashMap::new()),
             session_activity: Mutex::new(HashMap::new()),
             work_hold_locks: std::sync::Mutex::new(HashMap::new()),

@@ -728,7 +728,7 @@ impl SignalingBridge {
         };
         // A typed gate (`prod_read`, `prod_read_configure`) carries its kind
         // from this INSERT — never marked after the card is visible.
-        let exec_kind = command_text.and_then(|c| self.typed_park_kind(session_id, c));
+        let exec_kind = command_text.and(super::action_gate::park_kind());
         if let Err(e) = storage
             .insert_tray_entry_typed(
                 session_id,

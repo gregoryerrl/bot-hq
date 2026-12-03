@@ -413,9 +413,9 @@ impl SignalingBridge {
         // The row is written with `exec_kind = prod_read` — the mark that lets
         // approval pass the password, set by this handler alone (0089) and
         // carried by the row from its INSERT.
-        let _typed = self.typed_park(&session_id, &command, "prod_read");
-        let outcome = self
-            .park_gated_command_as(
+        let outcome = super::action_gate::typed_park(
+            "prod_read",
+            self.park_gated_command_as(
                 &session_id,
                 &agent,
                 &command,
@@ -424,8 +424,9 @@ impl SignalingBridge {
                 Some(&card),
                 None,
                 super::action_gate::ReviewIntent::Routine,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         Ok(super::action_gate::park_outcome_text(&outcome, &command))
     }
 }
