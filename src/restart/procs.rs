@@ -752,19 +752,31 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let binary = fixture.path().join("target/release/bot-hq");
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::copy("/bin/sleep", &binary).unwrap();
+        // A link: on macOS a copied platform binary is killed at exec.
+        std::os::unix::fs::symlink("/bin/sleep", &binary).unwrap();
         let mut child = std::process::Command::new(&binary)
             .arg("10")
             .spawn()
             .unwrap();
-        let seen = installed_apps(fixture.path());
+        // The link resolves to /bin/sleep, so another test's linked fixture
+        // app may be listed too: look for this child only.
+        let pids = || -> Vec<u32> {
+            installed_apps(fixture.path())
+                .unwrap()
+                .iter()
+                .map(|p| p.pid)
+                .collect()
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = pids();
+        while !seen.contains(&child.id()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seen = pids();
+        }
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(
-            seen.unwrap().iter().map(|p| p.pid).collect::<Vec<_>>(),
-            [child.id()]
-        );
-        assert!(installed_apps(fixture.path()).unwrap().is_empty());
+        assert!(seen.contains(&child.id()), "{seen:?}");
+        assert!(!pids().contains(&child.id()));
     }
 
     #[test]

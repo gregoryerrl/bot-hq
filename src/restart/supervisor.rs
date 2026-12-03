@@ -408,7 +408,10 @@ impl Supervisor<'_> {
 }
 
 /// Processes of the installed executable that only pass through (a hook, a
-/// policy check) end on their own: wait a bounded time before refusing.
+/// policy check) end on their own: wait a bounded time before refusing. A
+/// look that fails (a process unreadable at that instant, such as one that
+/// dies in exec) is not an answer either: look again, and fail with its
+/// error only when the bound ends without a successful empty look.
 async fn wait_absent(
     probe: impl Fn() -> Result<Vec<Process>>,
     limit: Duration,
@@ -416,7 +419,14 @@ async fn wait_absent(
 ) -> Result<()> {
     let end = Instant::now() + limit;
     loop {
-        let running = probe()?;
+        let running = match probe() {
+            Ok(running) => running,
+            Err(error) if Instant::now() >= end => return Err(error),
+            Err(_) => {
+                sleep(poll).await;
+                continue;
+            }
+        };
         if running.is_empty() {
             return Ok(());
         }
@@ -1256,6 +1266,39 @@ mod tests {
         assert!(began.elapsed() >= Duration::from_millis(100));
         assert!(
             format!("{error:#}").contains(&format!("pid {}", me.pid)),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_look_that_fails_is_retried_within_the_bound() {
+        // One process unreadable at the instant of a look must not fail it.
+        let seen = std::cell::Cell::new(0);
+        let flaky = || {
+            seen.set(seen.get() + 1);
+            if seen.get() < 3 {
+                bail!("could not read process 1's birth and parent")
+            }
+            Ok(vec![])
+        };
+        wait_absent(flaky, Duration::from_secs(2), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(seen.get(), 3);
+        // A look that keeps failing fails at the bound, with its own error.
+        let broken =
+            || -> Result<Vec<Process>> { bail!("cannot check running application processes") };
+        let began = std::time::Instant::now();
+        let error = wait_absent(
+            broken,
+            Duration::from_millis(100),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert!(
+            format!("{error:#}").contains("cannot check running application processes"),
             "{error:#}"
         );
     }
