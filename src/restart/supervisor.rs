@@ -236,9 +236,41 @@ impl Supervisor<'_> {
             )
             .await;
         }
-        if !ready && !self.serving(&receipt, &child)? {
+        // A receipt is read once; at the window's end the same child must
+        // still run, from the very file this supervisor verified and started.
+        if let Some(status) = child.try_wait()? {
+            self.record.mark(
+                if candidate {
+                    "candidate-gone"
+                } else {
+                    "old-gone"
+                },
+                &status.to_string(),
+            )?;
+            bail!("application exited at the end of the startup window ({status})");
+        }
+        let failure = if !ready && !self.serving(&receipt, &child)? {
             // Alive is not serving: a start that hangs before its planner
             // and signaling answer is stopped and treated as a failed start.
+            Some((
+                "unready",
+                "did not report ready inside the startup window".to_owned(),
+            ))
+        } else {
+            match file_hash(&self.binary) {
+                Ok(now) if now == sha => None,
+                found => Some((
+                    "replaced",
+                    format!(
+                        "installed executable changed inside the startup window (now {})",
+                        found.map_or_else(|e| format!("unreadable: {e:#}"), |h| h)
+                    ),
+                )),
+            }
+        };
+        if let Some((step, why)) = failure {
+            // The file is left as found: recovery restores only this
+            // handover's own builds and keeps any other for a person.
             let status = match stop_group(&mut child, self.timing.poll).await {
                 Ok(status) => status,
                 Err(error) => {
@@ -248,8 +280,8 @@ impl Supervisor<'_> {
                 }
             };
             self.record
-                .mark(&format!("{kind}-unready"), &status.to_string())?;
-            bail!("application did not report ready inside the startup window ({status})");
+                .mark(&format!("{kind}-{step}"), &format!("{why}; {status}"))?;
+            bail!("application {why} ({status})");
         }
         self.record.mark(
             if candidate {
@@ -800,14 +832,15 @@ mod tests {
         BINARIES
             .get_or_init(|| {
                 let dir = tempfile::tempdir().unwrap();
-                for (name, key, hang) in [
-                    ("old", "FAIL_OLD", "HANG_OLD"),
-                    ("new", "FAIL_NEW", "HANG_NEW"),
+                for (name, key, hang, replace) in [
+                    ("old", "FAIL_OLD", "HANG_OLD", "REPLACE_OLD"),
+                    ("new", "FAIL_NEW", "HANG_NEW", "REPLACE_NEW"),
                 ] {
                     let out = Command::new("cc")
                         .arg(format!("-DBUILD_NAME=\"{name}\""))
                         .arg(format!("-DFAIL_KEY=\"{key}\""))
                         .arg(format!("-DHANG_KEY=\"{hang}\""))
+                        .arg(format!("-DREPLACE_KEY=\"{replace}\""))
                         .arg(
                             Path::new(env!("CARGO_MANIFEST_DIR"))
                                 .join("tests/fixtures/restart-application.c"),
@@ -1342,6 +1375,24 @@ mod tests {
             f.attempt.handover.kept_sha256
         );
         assert!(f.none_left(), "the hung candidate was stopped");
+    }
+
+    #[tokio::test]
+    async fn an_executable_replaced_inside_the_window_never_passes_it() {
+        let mut f = Fixture::new().await;
+        // The candidate reports ready, then a rebuild replaces the file.
+        let outcome = f.run(Some(Verdict::Go), true, &["REPLACE_NEW"]).await;
+        assert!(outcome.is_err(), "nothing qualified is installed");
+        assert_eq!(f.launches(), "new\n");
+        assert!(f.marked("candidate-ready") && f.marked("candidate-replaced"));
+        assert!(!f.marked("window-passed") && !f.marked("old-window-passed"));
+        // The rebuilt file is kept for a person to decide, not overwritten.
+        assert_eq!(fs::read_to_string(&f.binary).unwrap(), "rebuilt\n");
+        assert!(!f.marked("restored"));
+        assert!(
+            f.none_left(),
+            "the start beside a replaced file was stopped"
+        );
     }
 
     #[tokio::test]

@@ -131,6 +131,7 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
             "restore-failed",
             "old-gone",
             "old-unready",
+            "old-replaced",
             "crashed-after-window",
             "db-kept-for-decision",
             "supervisor-failed",

@@ -31,6 +31,16 @@ int main(int argc, char **argv) {
         fprintf(out, "{\"pid\":%d,\"image\":\"%s\"}\n", (int)getpid(), argv[0]);
         if (fclose(out) || rename(temp, ready)) return 98;
     }
+    /* A rebuild replaces the installed file while this start serves. */
+    if (getenv(REPLACE_KEY)) {
+        char temp[4200];
+        n = snprintf(temp, sizeof(temp), "%s.rebuilt", argv[0]);
+        if (n < 0 || (size_t)n >= sizeof(temp)) return 99;
+        out = fopen(temp, "w");
+        if (!out) return 100;
+        fprintf(out, "rebuilt\n");
+        if (fclose(out) || rename(temp, argv[0])) return 101;
+    }
     sleep(7);
     return 0;
 }
