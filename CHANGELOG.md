@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **An unfinished `prod_read` block is said at the start.** When a session starts for a project whose `prod_read:` block still holds `<…>` placeholders, its channel gets one notice naming the policy file's absolute path, the block's lines and the fields left to fill, and saying who fills them: the user at this Mac, or an agent proposing the values with `prod_read_configure`. A project without a block, or with a filled one, gets no notice. The Context Library's editor shows the same in one line above a project's `policy.yaml`.
 
+**A `prod_read` card runs only against the block it was parked under.** Each card now carries a fingerprint of the project's `prod_read:` block (target, login and password source). If the block changed between the card and your Approve, the query is not sent and no password is read; the row says so and the agent re-issues the query. Cards parked before this build refuse the same way. A `prod_read` card is also marked as one from the moment it exists, never a moment later.
+
 **Machine and account state in one read.** A delegated controller can use
 `app_control` with `{"action":"machine_state"}` to see the running build,
 disk and load, account expiry and limit observations, open sessions and

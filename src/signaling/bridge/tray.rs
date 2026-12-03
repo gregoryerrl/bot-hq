@@ -1990,6 +1990,29 @@ impl SignalingBridge {
         let mut envs: Vec<(String, String)> = Vec::new();
         if prod_read {
             let cfg = self.resolve_policy_for(session_id).await.ok().and_then(|p| p.prod_read);
+            // The card was parked under ONE block: if the block changed since
+            // (a `prod_read_configure` write, a hand edit), the command would
+            // pair that card's target with the new credential. Checked before
+            // the password is read; a card parked before the check carries no
+            // fingerprint and refuses too.
+            if let Some(cfg) = cfg.as_ref() {
+                if super::prod_read::parked_fingerprint(command) != Some(cfg.fingerprint().as_str()) {
+                    self.refuse_approved_run(
+                        session_id,
+                        choice_id,
+                        command,
+                        row.as_ref(),
+                        body,
+                        "NOT RUN: the prod_read configuration changed since this card was parked (or the \
+                         card predates the check), so its query was not sent and no password was read. \
+                         Re-issue prod_read; the new card shows the current target.",
+                        "the prod_read configuration changed since the card",
+                        "approved but NOT RUN: prod_read configuration changed",
+                    )
+                    .await;
+                    return GateRunOutcome::Refused;
+                }
+            }
             match cfg.as_ref().map(super::prod_read::password) {
                 Some(Ok(password)) => envs.push(("PGPASSWORD".to_string(), password)),
                 Some(Err(why)) => {

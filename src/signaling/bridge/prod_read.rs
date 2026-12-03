@@ -290,6 +290,20 @@ fn guard(timeout_ms: u32) -> String {
     )
 }
 
+/// How the first line inside the heredoc starts: the parked block's
+/// [`ProdReadConfig::fingerprint`] follows it. bot-hq writes that line; the
+/// agent's SQL comes after the guard, so it can never stand in its place.
+const FINGERPRINT_PREFIX: &str = "-- bot-hq prod_read config ";
+
+/// The fingerprint a parked command was built with: the line right after the
+/// heredoc's opening — that fixed position only, never a search of the text.
+pub(crate) fn parked_fingerprint(command: &str) -> Option<&str> {
+    let opening = format!("<<'{DELIMITER}'\n");
+    let start = command.find(&opening)? + opening.len();
+    let line = command[start..].split('\n').next()?;
+    line.strip_prefix(FINGERPRINT_PREFIX)
+}
+
 /// The command approval runs (all values shell-quoted, the password NOT in
 /// it): `psql -1 -f -` reads the heredoc as one script, in one transaction —
 /// [`guard`] first, then the agent's SQL — also under
@@ -307,12 +321,13 @@ pub(crate) fn build_command(cfg: &ProdReadConfig, sql: &str, timeout_ms: u32) ->
     format!(
         "PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout={timeout_ms} -c timezone=UTC' \
          PGCLIENTENCODING=UTF8 {ssl}{} -1 -X -q -v ON_ERROR_STOP=1 -h {} -p {} -d {} -U {} -f - <<'{DELIMITER}'\n\
-         {}\n{}\n{DELIMITER}",
+         {FINGERPRINT_PREFIX}{}\n{}\n{}\n{DELIMITER}",
         q(psql),
         q(&cfg.host),
         cfg.port.unwrap_or(5432),
         q(&cfg.database),
         q(&cfg.user),
+        cfg.fingerprint(),
         guard(timeout_ms),
         sql.trim_end()
     )
@@ -517,13 +532,23 @@ mod tests {
         let command = build_command(&cfg(), "select 1;\n", 30_000);
         assert_eq!(
             command,
-            "PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000 -c timezone=UTC' \
+            format!("PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000 -c timezone=UTC' \
              PGCLIENTENCODING=UTF8 PGSSLMODE='require' 'psql' -1 -X -q -v ON_ERROR_STOP=1 \
              -h 'pg-prod-primary-x.db.example.com' -p 5432 -d 'main' -U 'readonly' -f - <<'BOTHQ_SQL'\n\
+             -- bot-hq prod_read config {}\n\
              SET TRANSACTION READ ONLY;\nSET LOCAL statement_timeout = 30000;\nSET LOCAL timezone = 'UTC';\n\
-             SELECT current_setting('transaction_read_only') AS bot_hq_read_only;\nselect 1;\nBOTHQ_SQL"
-        );
+             SELECT current_setting('transaction_read_only') AS bot_hq_read_only;\nselect 1;\nBOTHQ_SQL",
+            cfg().fingerprint()
+        ));
         assert!(!command.contains("PGPASSWORD"));
+        assert_eq!(parked_fingerprint(&command), Some(cfg().fingerprint().as_str()));
+        // Only the fixed position counts: the SQL saying it does not.
+        let forged = build_command(&cfg(), &format!("-- bot-hq prod_read config {}\nselect 1", "0".repeat(16)), 30_000);
+        assert_eq!(parked_fingerprint(&forged), Some(cfg().fingerprint().as_str()));
+        assert_eq!(parked_fingerprint("psql -f - <<'BOTHQ_SQL'\nSET TRANSACTION READ ONLY;\nBOTHQ_SQL"), None);
+        // Any change of the block — the password source too — changes it.
+        let other = ProdReadConfig { password_file: Some("/elsewhere".into()), ..cfg() };
+        assert_ne!(other.fingerprint(), cfg().fingerprint());
     }
 
     #[test]

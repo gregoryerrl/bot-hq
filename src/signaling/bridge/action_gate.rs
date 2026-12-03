@@ -7879,6 +7879,34 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("queued", Some("prod_read_configure")));
     }
 
+    /// A SQL card parked under one block and approved after the block
+    /// changed refuses before the password is read — with the new block's
+    /// password file sitting right there; the same block runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prod_read_card_refuses_after_its_block_changed() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        prod_read_fixture(data.path(), repo.path());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let out = bridge.prod_read("s1".into(), "hands".into(), "select 'old card';".into(), None, None).await.unwrap();
+        let stale = gate_id_in(&out);
+        // The block changes: another login, another password file.
+        let general = data.path().join("config/general-policy.yaml");
+        let text = std::fs::read_to_string(&general).unwrap();
+        let other_pw = repo.path().join("pw2");
+        std::fs::write(&other_pw, "n3w\n").unwrap();
+        let changed = text.replace("user: ro", "user: other").replace(&repo.path().join("pw").display().to_string(), &other_pw.display().to_string());
+        std::fs::write(&general, &changed).unwrap();
+        let result = approve(&bridge, &stale).await;
+        assert!(result.contains("NOT RUN: the prod_read configuration changed"), "{result}");
+        assert!(!result.contains("n3w") && !result.contains("pw="), "{result}");
+        // A card parked under the current block runs.
+        let out = bridge.prod_read("s1".into(), "hands".into(), "select 'new card';".into(), None, None).await.unwrap();
+        let result = approve(&bridge, &gate_id_in(&out)).await;
+        assert!(result.contains("pw=n3w"), "{result}");
+    }
+
     /// prod_read refuses before anything parks: no config, a write.
     #[tokio::test]
     async fn prod_read_refuses_without_config_and_on_a_write() {

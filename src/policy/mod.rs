@@ -180,6 +180,16 @@ pub(crate) fn is_placeholder(value: &str) -> bool {
 }
 
 impl ProdReadConfig {
+    /// A short digest of the WHOLE block — host, login, password source and
+    /// all — that a parked `prod_read` command carries (its first SQL line),
+    /// so an Approve after the block changed refuses instead of pairing the
+    /// old card with the new credential.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        format!("{:x}", Sha256::digest(&bytes))[..16].to_string()
+    }
+
     /// The fields whose value is still a placeholder, in the block's order.
     pub fn placeholders(&self) -> Vec<&'static str> {
         [
