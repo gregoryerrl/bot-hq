@@ -135,7 +135,7 @@ impl SignalingBridge {
             WriteOp::Replace(content)
         };
         let mut msg = self
-            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, confirm_overwrite)
+            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, confirm_overwrite, None)
             .await?;
         if redacted > 0 {
             msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
@@ -181,7 +181,34 @@ impl SignalingBridge {
         // must match the file as it is.
         let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
         let op = WriteOp::ReplaceIf { content, expected };
-        let mut msg = self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, true).await?;
+        let mut msg = self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, true, None).await?;
+        if redacted > 0 {
+            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
+        }
+        Ok(msg)
+    }
+
+    /// [`Self::cl_write_file_if_unchanged`] pinned to the project folder the
+    /// caller resolved and checked: when the project's library folder now
+    /// resolves elsewhere, nothing is written and the refusal starts with
+    /// [`Self::CL_WRITE_CONFLICT`] (an approved `prod_read_configure` writes
+    /// only the file its card named — EYES `45638ad2`). Redacts like it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cl_write_file_if_unchanged_at(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: String,
+        project: String,
+        project_root: PathBuf,
+        file_path: String,
+        content: String,
+        expected: Option<String>,
+    ) -> Result<String> {
+        let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
+        let op = WriteOp::ReplaceIf { content, expected };
+        let mut msg = self
+            .write_cl(session_id, agent, project, file_path, op, false, true, Some(project_root))
+            .await?;
         if redacted > 0 {
             msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
         }
@@ -228,7 +255,7 @@ impl SignalingBridge {
         // An edit names the text it changes, so it cannot drop a line it did
         // not name: the replace guard is not its business.
         let mut msg = self
-            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, false)
+            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, false, None)
             .await?;
         if redacted > 0 {
             msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
@@ -263,6 +290,7 @@ impl SignalingBridge {
         op: WriteOp,
         confirm_shrink: bool,
         confirm_overwrite: bool,
+        pinned_root: Option<PathBuf>,
     ) -> Result<String> {
         if project.trim().is_empty() {
             anyhow::bail!("project is required");
@@ -319,6 +347,17 @@ impl SignalingBridge {
             .cl_project_root(&project)
             .await
             .ok_or_else(|| anyhow::anyhow!("bridge data_dir is not configured"))?;
+        if let Some(pinned) = pinned_root {
+            if pinned != project_root {
+                anyhow::bail!(
+                    "{}: project '{project}' now keeps its library in `{}`, not the `{}` this write was \
+                     checked against, and nothing was written.",
+                    Self::CL_WRITE_CONFLICT,
+                    project_root.display(),
+                    pinned.display()
+                );
+            }
+        }
         // The whole library is one local git repo; every agent write snapshots
         // it (see `git_version_library`).
         let library_root = self.cl_library_root();

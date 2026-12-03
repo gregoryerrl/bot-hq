@@ -214,6 +214,19 @@ impl ProdReadConfig {
         .map(|(key, _)| key)
         .collect()
     }
+
+    /// Why this block cannot be handed to psql as it stands, without echoing
+    /// the offending value: a `database` that psql would read as a connection
+    /// string (`-d` expands a value holding `=` or opening with a
+    /// `postgres(ql)://` URI), which can carry a password and override the
+    /// host and login the card shows (EYES `45d28105`).
+    pub fn connection_problem(&self) -> Option<&'static str> {
+        let db = self.database.trim().to_ascii_lowercase();
+        (db.contains('=') || db.starts_with("postgresql://") || db.starts_with("postgres://")).then_some(
+            "the `database` field is a connection string — psql would read a host, a login or a password \
+             from it, overriding what the card shows. Give the plain database name",
+        )
+    }
 }
 
 /// `git push` gate. Set per tier (global/project/session); a session inherits

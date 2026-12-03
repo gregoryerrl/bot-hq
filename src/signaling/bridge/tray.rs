@@ -2038,6 +2038,11 @@ impl SignalingBridge {
             // pair that card's target with the new credential. Checked before
             // the password is read; a card parked before the check carries no
             // fingerprint and refuses too.
+            if let Some(why) = cfg.as_ref().and_then(|c| c.connection_problem()) {
+                let refusal = format!("NOT RUN: {why}. No password was read.");
+                self.refuse_approved_run(session_id, choice_id, command, row.as_ref(), body, &refusal, "the prod_read block is a connection string", "approved but NOT RUN: prod_read connection string").await;
+                return GateRunOutcome::Refused;
+            }
             if let Some(cfg) = cfg.as_ref() {
                 if super::prod_read::parked_fingerprint(command) != Some(cfg.fingerprint().as_str()) {
                     self.refuse_approved_run(

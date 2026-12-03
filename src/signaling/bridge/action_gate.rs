@@ -2053,8 +2053,12 @@ pub(crate) fn queued_gate_text(gate_id: &str, command: &str, existing: bool) -> 
 /// How a queued row is named in notices: a publish when the command is
 /// outward, otherwise a reviewed request — a listed data read or a forced
 /// approval (#127).
-fn queued_subject_label(command: &str) -> &'static str {
-    if outward_command(command) {
+fn queued_subject_label(row: &crate::storage::SessionTrayEntry, command: &str) -> &'static str {
+    if row.exec_kind.as_deref() == Some(super::prod_read_configure::EXEC_KIND) {
+        "local policy write"
+    } else if row.exec_kind.as_deref() == Some("prod_read") {
+        "production read"
+    } else if outward_command(command) {
         "outward publish"
     } else {
         "reviewed request"
@@ -2790,7 +2794,7 @@ impl SignalingBridge {
                 format!(
                     "✅ Queued {} {} is now PARKED for the user's approval (the \
                      reviewer read it and filed nothing blocking): `{command}`",
-                    queued_subject_label(&command),
+                    queued_subject_label(&row, &command),
                     row.choice_id
                 )
             };
@@ -2939,7 +2943,7 @@ impl SignalingBridge {
             Some(self),
             session_id,
             crate::storage::MessageKind::SystemNotice,
-            format!("⛔ Queued {} {} withdrawn — {why}: `{command}`", queued_subject_label(&command), row.choice_id),
+            format!("⛔ Queued {} {} withdrawn — {why}: `{command}`", queued_subject_label(&row, &command), row.choice_id),
             None,
         )
         .await;
@@ -8055,6 +8059,126 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let result = approve(&bridge, &lookalike).await;
         assert!(result.contains("not parked by that tool"), "{result}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "{project}");
+    }
+
+    /// An edit landing right after the approval's write (a Raw YAML save
+    /// outside the policy lock) leaves every session where it was, and the
+    /// reply says SUPERSEDED (EYES `45638ad2`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edit_right_after_the_write_moves_no_session() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let (_, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let proposal = crate::signaling::bridge::prod_read_configure::Proposal {
+            user: Some("app".into()),
+            ..Default::default()
+        };
+        let out = bridge.prod_read_configure("s1".into(), "hands".into(), proposal).await.unwrap();
+        let later = "push_gate: ask\nprod_read:\n  engine: postgres\n  host: elsewhere\n  database: x\n  user: y\n";
+        *crate::signaling::bridge::prod_read_configure::EDIT_AFTER_WRITE.lock().unwrap() =
+            Some((path.clone(), later.to_string()));
+        let result = approve(&bridge, &gate_id_in(&out)).await;
+        assert!(result.contains("SUPERSEDED") && !result.contains("now reading the new block"), "{result}");
+        assert_eq!(snapshot_user(data.path(), "s1"), "ro", "the session keeps its block");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), later);
+    }
+
+    /// The configure card travels the review path with its kind and its text:
+    /// from the executor it queues for the reviewer (typed, the block on the
+    /// channel row), the reviewer's read promotes it to the user, and Approve
+    /// writes; from the reviewer it parks straight for the user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configure_card_is_reviewed_from_the_executor_and_direct_from_the_reviewer() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let (bridge, storage, eyes, _, _) = outward_fixture(&data, &repo).await;
+        let (_, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let proposal = |user: &str| crate::signaling::bridge::prod_read_configure::Proposal {
+            user: Some(user.into()),
+            ..Default::default()
+        };
+        let out = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("app")).await.unwrap();
+        assert!(out.contains("QUEUED"), "{out}");
+        let id = gate_id_in(&out);
+        let row = storage.get_tray_entry(&id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("queued", Some("prod_read_configure")));
+        let posted: String = sqlx::query_scalar("SELECT content FROM messages WHERE id = ?")
+            .bind(row.body_row_id.unwrap())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert!(posted.contains("Local policy write queued for review"), "{posted}");
+        assert!(posted.contains("+   user: app") && posted.contains("read-only transaction"), "{posted}");
+        storage.commit_delivery(eyes, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
+        bridge.settle_queued_outward("s1", eyes).await;
+        let row = storage.get_tray_entry(&id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("pending", Some("prod_read_configure")));
+        assert!(row.prompt.contains("LOCAL policy write") && row.prompt.contains("+   user: app"), "{}", row.prompt);
+        let result = approve(&bridge, &id).await;
+        assert!(result.contains("prod_read configured"), "{result}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("  user: app\n"));
+
+        let out = bridge.prod_read_configure("s1".into(), "eyes".into(), proposal("other")).await.unwrap();
+        let id = gate_id_in(&out);
+        let row = storage.get_tray_entry(&id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.exec_kind.as_deref()), ("pending", Some("prod_read_configure")), "{out}");
+        assert!(row.prompt.contains("+   user: other"), "{}", row.prompt);
+        let result = approve(&bridge, &id).await;
+        assert!(result.contains("prod_read configured"), "{result}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("  user: other\n"));
+    }
+
+    /// A block that names its own psql says so on the SQL card; a `database`
+    /// that is a connection string is refused at the call (EYES `45d28105`);
+    /// the pinned library write refuses when the project's folder moved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_custom_psql_is_named_and_a_connection_string_is_refused() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let (project, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let out = bridge.prod_read("s1".into(), "hands".into(), "select 1;".into(), None, None).await.unwrap();
+        let row = storage.get_tray_entry(&gate_id_in(&out)).await.unwrap().unwrap();
+        let psql = secrets.path().join("psql").display().to_string();
+        assert!(row.prompt.contains(&format!("The password is handed to `{psql}`")), "{}", row.prompt);
+
+        let text = std::fs::read_to_string(&path).unwrap().replace("database: main", "database: 'host=evil password=hunter2'");
+        std::fs::write(&path, text).unwrap();
+        let mut sp = crate::policy::session_policy::read_session_policy(data.path(), "s1").unwrap().unwrap();
+        sp.policy.prod_read.as_mut().unwrap().database = "host=evil password=hunter2".into();
+        crate::policy::session_policy::write_session_policy(data.path(), "s1", &sp).unwrap();
+        let err = bridge.prod_read("s1".into(), "hands".into(), "select 1;".into(), None, None).await.unwrap_err().to_string();
+        assert!(err.contains("connection string") && !err.contains("hunter2"), "{err}");
+        let err = bridge
+            .prod_read_configure("s1".into(), "hands".into(), Default::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("connection string") && !err.contains("hunter2"), "{err}");
+
+        let elsewhere = tempdir().unwrap();
+        let err = bridge
+            .cl_write_file_if_unchanged_at(
+                "s1".into(),
+                "hands".into(),
+                project,
+                elsewhere.path().to_path_buf(),
+                "policy.yaml".into(),
+                "x: 1\n".into(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with(SignalingBridge::CL_WRITE_CONFLICT) && err.contains("nothing was written"), "{err}");
     }
 
     /// prod_read refuses before anything parks: no config, a write.

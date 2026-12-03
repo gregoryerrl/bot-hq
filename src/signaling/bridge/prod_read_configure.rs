@@ -179,6 +179,43 @@ pub(crate) fn proposed_block(current: Option<&ProdReadConfig>, p: &Proposal) -> 
     Ok(cfg)
 }
 
+/// Every string value of a block, by field name.
+fn block_values(cfg: &ProdReadConfig) -> Vec<(&'static str, &str)> {
+    let mut out = vec![
+        ("engine", cfg.engine.as_str()),
+        ("host", cfg.host.as_str()),
+        ("database", cfg.database.as_str()),
+        ("user", cfg.user.as_str()),
+    ];
+    for (field, value) in [
+        ("sslmode", &cfg.sslmode),
+        ("env_file", &cfg.env_file),
+        ("password_var", &cfg.password_var),
+        ("password_file", &cfg.password_file),
+        ("psql", &cfg.psql),
+    ] {
+        if let Some(v) = value {
+            out.push((field, v.as_str()));
+        }
+    }
+    out
+}
+
+/// The current block as the card shows it: re-rendered from the values bot-hq
+/// reads, never the file's raw lines — a key the typed parser ignores (a
+/// `password:` written by hand) or a comment can hold a secret, and a
+/// `database` that is a connection string can too (EYES `45d28105`).
+fn shown_old_block(old: Option<&ProdReadConfig>) -> String {
+    let Some(old) = old else { return "prod_read: (no values bot-hq reads)\n".to_string() };
+    let mut shown = old.clone();
+    if shown.connection_problem().is_some() {
+        shown.database = "[a connection string — not shown]".into();
+    }
+    let text = render_block(&shown);
+    let (text, _) = crate::policy::secret_scan::redact_counting(text);
+    text
+}
+
 /// A YAML scalar for one value, as serde_yaml writes it (quoted when needed).
 fn scalar<T: serde::Serialize>(v: &T) -> String {
     serde_yaml::to_string(v).unwrap_or_default().trim_end().to_string()
@@ -315,14 +352,14 @@ pub(crate) fn check_secret_file(field: &str, file: &str, forbidden_roots: &[Path
     std::fs::File::open(path).map_err(|e| format!("`{field}` `{file}` cannot be read: {e}"))?;
     let real = path.canonicalize().map_err(|e| format!("`{field}` `{file}`: {e}"))?;
     for root in forbidden_roots {
-        if let Ok(root_real) = root.canonicalize() {
-            if real.starts_with(&root_real) {
-                return Err(format!(
-                    "`{field}` `{file}` lies inside `{}` — a secret must not live where it is \
-                     versioned or committed; keep it outside the Context Library and the project's checkouts",
-                    root_real.display()
-                ));
-            }
+        // A root that cannot be resolved is compared as written, never skipped.
+        let root_real = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if real.starts_with(&root_real) || path.starts_with(root) {
+            return Err(format!(
+                "`{field}` `{file}` lies inside `{}` — a secret must not live where it is \
+                 versioned or committed; keep it outside the Context Library and the project's checkouts",
+                root_real.display()
+            ));
         }
     }
     Ok(real)
@@ -347,25 +384,53 @@ pub(crate) fn check_password_present(cfg: &ProdReadConfig) -> Result<(), String>
     if present { Ok(()) } else { Err(format!("`{var}` is not set in env_file `{file}`")) }
 }
 
-/// The git worktrees of `repo` (the checkout itself included), from
-/// `git worktree list --porcelain`; an unreadable repo contributes itself.
-pub(crate) fn worktrees_of(repo: &Path) -> Vec<PathBuf> {
+/// The git worktrees of `repo` (the checkout itself included), read from
+/// `git worktree list --porcelain -z` — NUL-separated, so a path git would
+/// quote in the line form is read as the bytes it is (EYES `9986ab53`). A
+/// folder that is not in a git repository at all (git says so, and it holds
+/// no `.git`) contributes itself; any other failure is an error, never an
+/// empty list.
+pub(crate) fn worktrees_of(repo: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = vec![repo.to_path_buf()];
-    if let Ok(o) = std::process::Command::new("git")
+    if !repo.exists() {
+        return Ok(out);
+    }
+    let o = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["worktree", "list", "--porcelain"])
+        .args(["worktree", "list", "--porcelain", "-z"])
         .output()
-    {
-        if o.status.success() {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                if let Some(p) = line.strip_prefix("worktree ") {
-                    out.push(PathBuf::from(p));
-                }
-            }
+        .map_err(|e| format!("git could not be run to list the worktrees of `{}`: {e}", repo.display()))?;
+    if !o.status.success() {
+        let said = String::from_utf8_lossy(&o.stderr);
+        if said.contains("not a git repository") && !repo.join(".git").exists() {
+            return Ok(out);
+        }
+        return Err(format!(
+            "the git worktrees of `{}` cannot be listed ({}), so a secret file cannot be shown to lie outside them",
+            repo.display(),
+            said.trim()
+        ));
+    }
+    for field in o.stdout.split(|b| *b == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            out.push(path_from_bytes(path)?);
         }
     }
-    out
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    String::from_utf8(bytes.to_vec())
+        .map(PathBuf::from)
+        .map_err(|_| "git listed a worktree path that is not UTF-8".to_string())
 }
 
 /// The `-`/`+` lines between the block the file holds and the proposal.
@@ -390,6 +455,8 @@ pub(crate) struct Prepared {
     pub path: PathBuf,
     pub text: Option<String>,
     pub old_lines: Option<(usize, usize)>,
+    /// The block the file holds now, as parsed.
+    pub old_cfg: Option<ProdReadConfig>,
     pub cfg: ProdReadConfig,
     pub block: String,
 }
@@ -421,6 +488,20 @@ pub(crate) fn prepare(path: &Path, proposal: &Proposal, forbidden_roots: &[PathB
         return Err(format!("`{}` holds a `prod_read` this scan cannot place — nothing is proposed", path.display()));
     }
     let cfg = proposed_block(current_policy.prod_read.as_ref(), proposal)?;
+    // The WHOLE block, inherited values included (EYES `45d28105`): a value
+    // kept from the current block is checked like a proposed one, and no
+    // refusal repeats the value.
+    if let Some(why) = cfg.connection_problem() {
+        return Err(why.to_string());
+    }
+    for (field, value) in block_values(&cfg) {
+        if value.chars().any(char::is_control) {
+            return Err(format!("`{field}` holds a line break or a control character"));
+        }
+        if crate::policy::secret_scan::redact_counting(value.to_string()).1 > 0 {
+            return Err(format!("`{field}` looks like a secret — the block takes values only"));
+        }
+    }
     for (field, file) in [("password_file", &cfg.password_file), ("env_file", &cfg.env_file)] {
         if let Some(file) = file {
             check_secret_file(field, file, forbidden_roots)?;
@@ -434,18 +515,13 @@ pub(crate) fn prepare(path: &Path, proposal: &Proposal, forbidden_roots: &[PathB
     if block.lines().any(|l| l == DELIMITER) || crate::policy::secret_scan::redact_counting(block.clone()).1 > 0 {
         return Err("the rendered block holds text bot-hq would not write".into());
     }
-    Ok(Prepared { path: path.to_path_buf(), text, old_lines, cfg, block })
+    Ok(Prepared { path: path.to_path_buf(), text, old_lines, old_cfg: current_policy.prod_read, cfg, block })
 }
 
 impl Prepared {
     /// The approval card's own text.
     pub(crate) fn card(&self, project: &str) -> String {
-        let old_block = match (self.text.as_deref(), self.old_lines) {
-            (Some(text), Some((start, end))) => Some(
-                text.lines().skip(start - 1).take(end + 1 - start).collect::<Vec<_>>().join("\n"),
-            ),
-            _ => None,
-        };
+        let old_block = self.old_lines.map(|_| shown_old_block(self.old_cfg.as_ref()));
         let place = match self.old_lines {
             Some((start, end)) => format!("replaces lines {start}–{end} of"),
             None if self.text.is_some() => "is appended to".to_string(),
@@ -454,10 +530,17 @@ impl Prepared {
         format!(
             "Set up prod_read for project {project} (prod_read_configure) — a LOCAL policy write: on Approve \
              bot-hq writes this block into `{}` (it {place} that file) and the project's open sessions that use \
-             the old block read the new one. Nothing connects to the database.\n```yaml\n{}```\nDiff:\n```diff\n{}```\n{GUARD_SENTENCE}",
+             the old block read the new one. Nothing connects to the database.\n```yaml\n{}```\nDiff:\n```diff\n{}```\n{}{GUARD_SENTENCE}{}",
             self.path.display(),
             self.block,
             diff(old_block.as_deref(), &self.block),
+            if self.old_lines.is_some() {
+                "The old lines are shown as the values bot-hq reads from them; any other key or comment \
+                 in those lines is not shown, and is replaced too.\n"
+            } else {
+                ""
+            },
+            super::prod_read::custom_psql_note(&self.cfg),
         )
     }
 }
@@ -466,31 +549,35 @@ impl SignalingBridge {
     /// The roots a secret file must lie outside: the library, the project's
     /// CL folder, and every git worktree of the project's checkout and of the
     /// session's repository.
-    pub(crate) async fn secret_forbidden_roots(&self, session_id: &str, project: &str) -> Vec<PathBuf> {
+    /// Every lookup fails CLOSED (EYES `9986ab53`): a root that cannot be
+    /// listed refuses the proposal rather than leaving a checkout unchecked.
+    pub(crate) async fn secret_forbidden_roots(&self, session_id: &str, project: &str) -> Result<Vec<PathBuf>, String> {
         let mut roots = Vec::new();
-        if let Some(lib) = self.cl_library_root() {
-            roots.push(lib);
+        roots.push(self.cl_library_root().ok_or("bot-hq's library folder is not known")?);
+        roots.push(self.cl_project_root(project).await.ok_or("the project's library folder is not known")?);
+        let storage = self.storage.lock().await.clone().ok_or("bot-hq's storage is not available")?;
+        let mut repos: Vec<String> = Vec::new();
+        match storage.get_project(project).await {
+            Ok(Some(p)) => repos.extend(p.working_repo_path),
+            Ok(None) => {}
+            Err(e) => return Err(format!("the project's record cannot be read: {e}")),
         }
-        if let Some(root) = self.cl_project_root(project).await {
-            roots.push(root);
-        }
-        let storage = self.storage.lock().await.clone();
-        if let Some(storage) = storage {
-            let mut repos: Vec<String> = Vec::new();
-            if let Ok(Some(p)) = storage.get_project(project).await {
-                repos.extend(p.working_repo_path);
-            }
-            if let Ok(Some(s)) = storage.get_session(session_id).await {
+        match storage.get_session(session_id).await {
+            Ok(Some(s)) => {
                 repos.extend(s.working_repo_path);
                 repos.extend(s.base_repo_path);
             }
-            for repo in repos {
-                let repo = PathBuf::from(repo);
-                let found = tokio::task::spawn_blocking(move || worktrees_of(&repo)).await.unwrap_or_default();
-                roots.extend(found);
-            }
+            Ok(None) => return Err("this session's record is missing".into()),
+            Err(e) => return Err(format!("this session's record cannot be read: {e}")),
         }
-        roots
+        for repo in repos {
+            let repo = PathBuf::from(repo);
+            let found = tokio::task::spawn_blocking(move || worktrees_of(&repo))
+                .await
+                .map_err(|e| format!("listing git worktrees: {e}"))??;
+            roots.extend(found);
+        }
+        Ok(roots)
     }
 
     /// The `prod_read_configure` tool: check the proposal, then park one card
@@ -508,7 +595,10 @@ impl SignalingBridge {
         };
         let root = self.cl_project_root(&project).await;
         let path = crate::policy::prod_read_setup::project_policy_path(&data_dir, &project, root.as_deref());
-        let roots = self.secret_forbidden_roots(&session_id, &project).await;
+        let roots = self
+            .secret_forbidden_roots(&session_id, &project)
+            .await
+            .map_err(|why| anyhow::anyhow!("prod_read_configure refused: {why}"))?;
         let prepared = {
             let path = path.clone();
             tokio::task::spawn_blocking(move || prepare(&path, &proposal, &roots))
@@ -577,6 +667,11 @@ fn without_prod_read(p: &Policy) -> serde_json::Value {
     serde_json::to_value(p).unwrap_or_default()
 }
 
+/// Tests: an edit to land on this file right after the approval's write, as
+/// a Raw YAML save outside the policy lock would (EYES `45638ad2`).
+#[cfg(test)]
+pub(crate) static EDIT_AFTER_WRITE: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
 /// What an approved configure card did to the project's open sessions.
 #[derive(Debug, Default)]
 struct Refreshed {
@@ -607,8 +702,10 @@ impl SignalingBridge {
         if self.project_for_session(session_id).await.as_deref() != Some(parked.project.as_str()) {
             return Err(refuse(format!("this session's project is no longer `{}`.", parked.project)));
         }
-        let root = self.cl_project_root(&parked.project).await;
-        let path = crate::policy::prod_read_setup::project_policy_path(&data_dir, &parked.project, root.as_deref());
+        let Some(root) = self.cl_project_root(&parked.project).await else {
+            return Err(refuse("the project's library folder is not known.".into()));
+        };
+        let path = crate::policy::prod_read_setup::project_policy_path(&data_dir, &parked.project, Some(&root));
         if path != parked.path {
             return Err(refuse(format!(
                 "the project's policy file is now `{}`, not the `{}` the card named.",
@@ -619,7 +716,10 @@ impl SignalingBridge {
         let Some(cfg) = parse_block(&parked.block) else {
             return Err(refuse("the card's block does not parse.".into()));
         };
-        let roots = self.secret_forbidden_roots(session_id, &parked.project).await;
+        let roots = match self.secret_forbidden_roots(session_id, &parked.project).await {
+            Ok(roots) => roots,
+            Err(why) => return Err(refuse(format!("{why}."))),
+        };
         let _policy_write = crate::policy::POLICY_WRITE_LOCK.lock().await;
         // The file as the card's diff saw it, else nothing.
         let text = match std::fs::read_to_string(&path) {
@@ -672,19 +772,26 @@ impl SignalingBridge {
                 path.display()
             )));
         }
-        let old_effective =
-            crate::policy::Policy::resolve_at_root(&data_dir, Some(&parked.project), root.as_deref(), None)
-                .ok()
-                .and_then(|p| p.prod_read);
+        // The exact blocks the sessions move between (EYES `45638ad2`): the
+        // previous effective block from the text the card was checked against
+        // (the project's own, else the general policy's — the project's wins
+        // whole), and the approved block itself, never a re-read.
+        let old_effective = match old_policy.prod_read.clone() {
+            Some(old) => Some(old),
+            None => match crate::policy::Policy::resolve_at_root(&data_dir, None, None, None) {
+                Ok(general) => general.prod_read,
+                Err(e) => return Err(refuse(format!("the general policy cannot be read: {e:#}."))),
+            },
+        };
         let written = bridge
-            .cl_write_file_if_unchanged(
+            .cl_write_file_if_unchanged_at(
                 session_id.to_string(),
                 agent.to_string(),
                 parked.project.clone(),
+                root.clone(),
                 "policy.yaml".to_string(),
-                new_text,
+                new_text.clone(),
                 text.clone(),
-                false,
             )
             .await;
         let mut out = String::new();
@@ -704,10 +811,22 @@ impl SignalingBridge {
         if let Err(e) = crate::policy::audit::record_policy_write(&data_dir, &path) {
             out.push_str(&format!("Note: the policy audit could not record this write ({e:#}); the next audit logs it as a change.\n"));
         }
-        let new_effective =
-            crate::policy::Policy::resolve_at_root(&data_dir, Some(&parked.project), root.as_deref(), None)
-                .ok()
-                .and_then(|p| p.prod_read);
+        #[cfg(test)]
+        if let Some((at, text)) = EDIT_AFTER_WRITE.lock().unwrap().take_if(|(at, _)| at == &path) {
+            std::fs::write(at, text).unwrap();
+        }
+        // An edit that does not take the policy lock (a Raw YAML or library
+        // save) can land right after the write: then the approved block is no
+        // longer what the file says, and no session is moved to it.
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(new_text.as_str()) {
+            out.push_str(
+                "SUPERSEDED: the file changed again right after this write (an edit outside the policy \
+                 forms), so no open session was moved to the approved block; each keeps its own. Re-check \
+                 the file and re-issue prod_read_configure if the block is still wanted.",
+            );
+            return Ok(out);
+        }
+        let new_effective = Some(cfg.clone());
         let refreshed = self.refresh_session_blocks(&data_dir, &parked.project, &old_effective, &new_effective).await;
         out.push_str(&format!(
             "Open sessions of the project now reading the new block: {}.",
@@ -882,8 +1001,61 @@ mod tests {
         git(&["worktree", "add", "-q", &wt.display().to_string()]);
         let in_wt = wt.join(".env");
         std::fs::write(&in_wt, "DB_PASSWORD=x\n").unwrap();
-        let roots = worktrees_of(&repo);
+        let roots = worktrees_of(&repo).unwrap();
         assert!(check_secret_file("env_file", &in_wt.display().to_string(), &roots).unwrap_err().contains("inside"));
+        // A worktree whose path git quotes in its line output (a line break,
+        // a double quote) is read as the path it is (EYES `9986ab53`).
+        let odd = dir.path().join("w\"t\nx");
+        let added = git(&["worktree", "add", "-q", "--detach", &odd.display().to_string()]);
+        assert!(added.status.success(), "{added:?}");
+        let in_odd = odd.join("pw");
+        std::fs::write(&in_odd, "x\n").unwrap();
+        let roots = worktrees_of(&repo).unwrap();
+        assert!(roots.contains(&odd.canonicalize().unwrap()), "{roots:?}");
+        assert!(check_secret_file("password_file", &in_odd.display().to_string(), &roots).unwrap_err().contains("inside"));
+        // A checkout whose worktrees cannot be listed is an error, not an
+        // empty list; a plain folder outside any repository is itself.
+        let broken = dir.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /nonexistent/elsewhere\n").unwrap();
+        assert!(worktrees_of(&broken).unwrap_err().contains("cannot be listed"));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(worktrees_of(plain.path()).unwrap(), vec![plain.path().to_path_buf()]);
+    }
+
+    /// The whole block is checked, inherited values included, and the card
+    /// never shows a value bot-hq does not read (EYES `45d28105`).
+    #[test]
+    fn a_connection_string_or_a_hidden_password_never_reaches_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = dir.path().join("pw");
+        std::fs::write(&pw, "s3cret\n").unwrap();
+        let path = dir.path().join("policy.yaml");
+        let proposal = Proposal { password_file: Some(pw.display().to_string()), ..Default::default() };
+        // A connection string proposed, or inherited from the file.
+        for db in ["host=evil password=hunter2 dbname=x", "postgresql://u:hunter2@evil/x", "POSTGRES://evil/x"] {
+            let p = Proposal { database: Some(db.into()), host: Some("h".into()), user: Some("u".into()), ..proposal.clone() };
+            let why = prepare(&path, &p, &[]).err().unwrap();
+            assert!(why.contains("connection string") && !why.contains("hunter2"), "{why}");
+            std::fs::write(&path, format!("prod_read:\n  engine: postgres\n  host: h\n  database: '{db}'\n  user: u\n")).unwrap();
+            let why = prepare(&path, &proposal, &[]).err().unwrap();
+            assert!(why.contains("connection string") && !why.contains("hunter2"), "{why}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // A `password:` key the typed parser ignores, and a comment, in the
+        // old block: replaced, never shown.
+        std::fs::write(
+            &path,
+            "prod_read:\n  engine: postgres\n  host: h\n  # old pw hunter2\n  password: hunter2\n  database: d\n  user: u\n",
+        )
+        .unwrap();
+        let p = Proposal { user: Some("app".into()), ..proposal.clone() };
+        let prepared = prepare(&path, &p, &[]).unwrap();
+        let card = prepared.card("p");
+        assert!(!card.contains("hunter2"), "{card}");
+        assert!(card.contains("- prod_read:") && card.contains("-   user: u") && card.contains("+   user: app"), "{card}");
+        assert!(card.contains("any other key or comment"), "{card}");
+        assert_eq!(prepared.old_lines, Some((1, 7)));
     }
 
     #[test]

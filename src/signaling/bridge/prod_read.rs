@@ -333,6 +333,19 @@ pub(crate) fn build_command(cfg: &ProdReadConfig, sql: &str, timeout_ms: u32) ->
     )
 }
 
+/// The card's line for a block that names its own `psql`: that executable
+/// receives the password, so the approver sees which one (EYES, the review of
+/// `prod_read_configure`). Empty for the `psql` on PATH.
+pub(crate) fn custom_psql_note(cfg: &ProdReadConfig) -> String {
+    match cfg.psql.as_deref().map(str::trim).filter(|p| !p.is_empty() && *p != "psql") {
+        Some(p) => format!(
+            "\nThe password is handed to `{p}` — the block's own psql, not the one on PATH; approve only if \
+             you trust that executable."
+        ),
+        None => String::new(),
+    }
+}
+
 /// The password, read now from the configured place: `password_file` (its
 /// first line), or `password_var` in the dotenv `env_file` — parsed, not
 /// sourced (EYES: sourcing runs the file as shell and exports every secret in
@@ -408,6 +421,9 @@ impl SignalingBridge {
         if cfg.host.trim().is_empty() || cfg.database.trim().is_empty() || cfg.user.trim().is_empty() {
             anyhow::bail!("the project's prod_read block needs a host, a database and a user");
         }
+        if let Some(why) = cfg.connection_problem() {
+            anyhow::bail!("the project's prod_read block is refused: {why}");
+        }
         // Windows line ends become plain ones, so the SQL checked is the SQL
         // run; a lone carriage return is refused by the check.
         let sql = sql.replace("\r\n", "\n");
@@ -424,10 +440,11 @@ impl SignalingBridge {
         let command = build_command(&cfg, &sql, timeout);
         let card = format!(
             "Production read (prod_read) on {}/{} as {} — one read-only transaction, {timeout} ms \
-             statement timeout:\n```sql\n{}\n```",
+             statement timeout:{}\n```sql\n{}\n```",
             cfg.host,
             cfg.database,
             cfg.user,
+            custom_psql_note(&cfg),
             sql.trim_end()
         );
         let reviewer = self.session_reviewers(&session_id).iter().any(|slug| slug == &agent);

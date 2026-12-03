@@ -1762,14 +1762,24 @@ from the executor, straight to the user from the reviewer. A data read's result 
 8 KB of its output. A SQL card carries the block's fingerprint (`-- bot-hq prod_read
 config <16 hex>`, the command's first heredoc line); approval refuses before the
 password is read when the effective block differs from the one it was parked under.
+A `database` that psql would expand as a connection string (`=` or a `postgres(ql)://`
+URI, which can carry a password and override host and login) is refused at the call
+and at approval (`ProdReadConfig::connection_problem`), and a block naming its own
+`psql` says on the card which executable receives the password.
 
 **`prod_read_configure`** (`bridge/prod_read_configure.rs`, Stage B, card `40103b52`)
 is the setup path for that block. An agent proposes values only (a key named like a
 secret, a value the secret scan would redact, a leftover `<…>` placeholder or a
-second password source refuses); the password file or env file must be absolute,
-readable and outside the library and every git worktree of the project's and the
-session's repositories, and `password_var` is checked for presence only. The card
-shows the whole block, its diff against the current one and the guard sentence;
+second password source refuses), and the WHOLE resulting block, inherited values
+included, is checked again (a connection-string `database` refuses, no refusal
+repeats a value); the password file or env file must be absolute, readable and
+outside the library and every git worktree of the project's and the session's
+repositories — listed with `git worktree list --porcelain -z`, and any lookup that
+fails refuses rather than skipping a root — and `password_var` is checked for
+presence only. The card shows the whole block, its diff against the current one
+(the old side re-rendered from the values bot-hq reads, so a hand-written
+`password:` key or a comment in the old lines never reaches the card) and the guard
+sentence;
 its command is inert shell (`: prod_read_configure <project> <path> <baseline> <<'…'`)
 carrying the target file's sha256 at park. The row is typed `prod_read_configure`
 at its INSERT (`action_gate::typed_park`, a task-local, so an overlapping generic
@@ -1779,10 +1789,13 @@ write runs under `policy::POLICY_WRITE_LOCK` (also taken by the settings forms,
 the controller's `set_policy`/`set_tool_gate` and the spawn seed): the file must
 still hash to the baseline, the block is rebuilt and must equal the card's, the
 splice (`policy::prod_read_setup::block_lines`) must leave every other key equal,
-and the text goes through `cl_write_file_if_unchanged` (atomic, versioned,
-rescanned). Then every open session of the project whose snapshot's block equals
-the previous effective block is moved to the new one; a session with its own block
-is left and named in the reply.
+and the text goes through `cl_write_file_if_unchanged_at` (atomic, versioned,
+rescanned, pinned to the project folder the approval checked). The file is read
+back: if an edit outside the lock already replaced it, the reply says SUPERSEDED and
+no session moves. Otherwise every open session of the project whose snapshot's block
+equals the previous effective block (taken from the checked text, else the general
+policy) is moved to exactly the approved block; a session with its own block is left
+and named in the reply.
 
 **The zsh `"$var:x"` trap is refused before any of this** (feedback #96,
 `src/policy/shell_lint.rs`). Under zsh, `$name:` followed by a modifier letter
