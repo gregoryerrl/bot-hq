@@ -87,14 +87,18 @@ impl LockedDebt {
 
 /// A replacement participant gets its own notice even if its starting
 /// cursor was seeded past an earlier participant's pending notice.
-/// What the requester is told beyond the outcome: the kept build ended the
-/// restart late or without its planner, or the candidate settled it itself
-/// after its supervisor ended. Nothing is added on time.
-fn kept_build(outcome: &str, steps: &[super::record::Milestone]) -> String {
+/// What the requester is told beyond the outcome: after a fallback, that the
+/// kept build (the one running before the request) runs, not the requested
+/// commit, and whether its planner opened late or not at all; or that the
+/// candidate settled the restart itself after its supervisor ended. Nothing
+/// is added on time. The sentence after this one says where main was observed.
+fn kept_build(outcome: &str, steps: &[super::record::Milestone], running: &str) -> String {
+    let kept = format!(" The kept build {running} runs");
     match outcome {
-        "old-ready-late" => {
-            " The kept build runs; its planner opened after the startup window.".to_owned()
-        }
+        "old-window-passed" => format!("{kept}; the requested commit is not installed."),
+        "old-ready-late" => format!(
+            "{kept}; the requested commit is not installed. Its planner opened after the startup window."
+        ),
         "candidate-serving-unsupervised" => " The new build runs and serves; its supervisor ended \
              before the startup window was observed, so the new build settled this restart itself."
             .to_owned(),
@@ -106,7 +110,8 @@ fn kept_build(outcome: &str, steps: &[super::record::Milestone]) -> String {
                 .map(|s| s.detail.chars().take(300).collect())
                 .unwrap_or_default();
             format!(
-                " The kept build runs without its planner ({why}): sessions work, native tasks do not."
+                "{kept} without its planner ({why}): sessions work, native tasks do not. \
+                 The requested commit is not installed."
             )
         }
         _ => String::new(),
@@ -140,7 +145,7 @@ pub(crate) async fn post_once(
     } else {
         "Use restart_status for the current main head.".into()
     };
-    let kept = kept_build(outcome, &steps);
+    let kept = kept_build(outcome, &steps, &request.running_build);
     let body = format!(
         "{key}Restart outcome {outcome} for commit {}.{kept} {source}",
         request.revision.commit
@@ -186,20 +191,27 @@ mod kept_build_tests {
             at: "2026-12-03T03:00:00Z".into(),
             detail: detail.into(),
         };
-        assert_eq!(kept_build("old-window-passed", &[]), "");
-        assert!(kept_build("old-ready-late", &[]).contains("opened after the startup window"));
-        assert!(kept_build("candidate-serving-unsupervised", &[])
-            .contains("settled this restart itself"));
-        let late = [step(
+        let kept = |outcome: &str, steps: &[Milestone]| kept_build(outcome, steps, "28cb14e");
+        assert_eq!(kept("window-passed", &[]), "");
+        // A fallback says in words that the old build runs, not the commit.
+        let back = kept("old-window-passed", &[]);
+        assert!(back.contains("The kept build 28cb14e runs"), "{back}");
+        assert!(back.contains("not installed"), "{back}");
+        let late = kept("old-ready-late", &[]);
+        assert!(late.contains("The kept build 28cb14e runs"), "{late}");
+        assert!(late.contains("opened after the startup window"));
+        assert!(kept("candidate-serving-unsupervised", &[]).contains("settled this restart itself"));
+        let slow = [step(
             "old-degraded",
             "the planner did not open within 300 s of the launch",
         )];
-        let said = kept_build("old-degraded", &late);
+        let said = kept("old-degraded", &slow);
+        assert!(said.contains("The kept build 28cb14e runs"), "{said}");
         assert!(said.contains("without its planner (the planner did not open within 300 s"));
         let failed = [step(
             "old-degraded",
             "the planner did not open: Unavailable(\"db\")",
         )];
-        assert!(kept_build("old-degraded", &failed).contains("Unavailable"));
+        assert!(kept("old-degraded", &failed).contains("Unavailable"));
     }
 }
