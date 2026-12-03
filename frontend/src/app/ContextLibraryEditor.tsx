@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
 import { useServerDraft } from "../hooks/useServerDraft";
 import { cn } from "../lib/cn";
@@ -9,6 +10,7 @@ import type {
   ClFolderView,
   ClIndexEntryView,
   Policy,
+  ProdReadReadiness,
   ProjectView,
 } from "../lib/bindings";
 import { type OpenTab, tabKey, tabLabel } from "./contextLibraryShared";
@@ -210,6 +212,7 @@ function ProjectPolicyEditor({
           ]}
         />
       </div>
+      <ProdReadMarker project={tab.project} />
       {view === "form" ? (
         <ProjectPolicyForm project={tab.project} />
       ) : (
@@ -223,6 +226,36 @@ function ProjectPolicyEditor({
   );
 }
 
+/**
+ * One line above a project policy whose `prod_read:` block still holds `<…>`
+ * placeholders (Stage B): which fields, and where. The rule is the backend's
+ * (`ProdReadConfig::placeholders`), never re-implemented here.
+ */
+export function ProdReadMarker({ project }: { project: string }) {
+  const { data } = useTauriQuery<ProdReadReadiness | null>(
+    "get_project_prod_read_readiness",
+    { project },
+  );
+  if (!data) return null;
+  const lines =
+    data.start_line == null
+      ? ""
+      : data.start_line === data.end_line
+        ? ` (line ${data.start_line})`
+        : ` (lines ${data.start_line}–${data.end_line})`;
+  return (
+    <p
+      role="status"
+      data-testid="prod-read-marker"
+      className="flex-shrink-0 border-b border-outline-variant bg-warning-container/20 px-4 py-1.5 font-code-sm text-code-sm text-on-surface"
+    >
+      prod_read is not ready: {data.fields.join(", ")} still placeholder{data.fields.length === 1 ? "" : "s"} in{" "}
+      {data.path}
+      {lines}. Fill them here, or an agent proposes the values with prod_read_configure (one approval card).
+    </p>
+  );
+}
+
 function ProjectPolicyForm({ project }: { project: string }) {
   const { data: server, refetch, isLoading } = useTauriQuery<Policy>(
     "get_project_policy",
@@ -233,6 +266,7 @@ function ProjectPolicyForm({ project }: { project: string }) {
   );
 
   const { draft, setDraft, dirty } = useServerDraft<Policy>(server ?? {});
+  const queryClient = useQueryClient();
 
   const onSave = async () => {
     try {
@@ -241,6 +275,7 @@ function ProjectPolicyForm({ project }: { project: string }) {
       return; // `save.error` renders below; no unhandled rejection
     }
     await refetch();
+    await queryClient.invalidateQueries({ queryKey: ["get_project_prod_read_readiness"] });
   };
 
   return (

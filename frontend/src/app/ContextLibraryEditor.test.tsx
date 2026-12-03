@@ -341,4 +341,39 @@ describe("Context Library editor", () => {
 
   // Measurement rendering is covered by MeasurementView.test.tsx — that
   // component lives on the Context Manager subtab, not in an editor tab.
+
+  it("marks a project policy whose prod_read block still holds placeholders", async () => {
+    let readiness: unknown = {
+      fields: ["database", "user"],
+      path: "/data/library/projects/p/policy.yaml",
+      start_line: 4,
+      end_line: 9,
+    };
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_project_prod_read_readiness") return readiness;
+      if (cmd === "get_project_policy") return {};
+      return [];
+    });
+    const { qc } = renderEditor({ kind: "file", project: "p", filePath: "policy.yaml" });
+    const marker = await screen.findByTestId("prod-read-marker");
+    expect(marker.textContent).toContain(
+      "database, user still placeholders in /data/library/projects/p/policy.yaml (lines 4–9)",
+    );
+    expect(marker.textContent).toContain("prod_read_configure");
+    expect(mockInvoke).toHaveBeenCalledWith("get_project_prod_read_readiness", { project: "p" });
+    readiness = null;
+    await qc.invalidateQueries({ queryKey: ["get_project_prod_read_readiness"] });
+    await waitFor(() => expect(screen.queryByTestId("prod-read-marker")).toBeNull());
+  });
+
+  it("shows no prod_read marker on a file that is not a policy", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cl_read_file")
+        return { project: "p", file_path: "a.md", content: "x", size_bytes: 1, truncated: false, binary: false };
+      return [];
+    });
+    renderEditor();
+    await screen.findByDisplayValue("x").catch(() => undefined);
+    expect(mockInvoke).not.toHaveBeenCalledWith("get_project_prod_read_readiness", expect.anything());
+  });
 });

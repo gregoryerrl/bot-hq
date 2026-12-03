@@ -1553,6 +1553,14 @@ async getProjectPolicy(project: string) : Promise<Result<Policy, AppError>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getProjectProdReadReadiness(project: string) : Promise<Result<ProdReadReadiness | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_project_prod_read_readiness", { project }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async setProjectPolicy(project: string, policy: Policy) : Promise<Result<null, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("set_project_policy", { project, policy }) };
@@ -3427,6 +3435,13 @@ statement_timeout_ms?: number | null;
  * `libpq` is not linked by default).
  */
 psql?: string | null }
+/**
+ * An unfinished `prod_read` block of a project (Stage B): the fields still
+ * `<…>` placeholders and where the block lives, for the policy editor's
+ * one-line marker. `None` when the project's effective block (its own, else
+ * the general policy's) is absent or filled.
+ */
+export type ProdReadReadiness = { fields: string[]; path: string; start_line: number | null; end_line: number | null }
 /**
  * What a pause of a project came to, for whoever asked for it
  * ([`crate::native::runner::Runner::pause`]).

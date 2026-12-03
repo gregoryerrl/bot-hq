@@ -169,6 +169,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         policy::get_general_policy,
         policy::set_general_policy,
         policy::get_project_policy,
+        policy::get_project_prod_read_readiness,
         policy::set_project_policy,
         policy::get_session_policy,
         policy::set_session_policy,

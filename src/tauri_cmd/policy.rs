@@ -129,6 +129,51 @@ pub async fn get_project_policy(
     Ok(policy::read_policy_file(&root.join("policy.yaml"))?)
 }
 
+/// An unfinished `prod_read` block of a project (Stage B): the fields still
+/// `<…>` placeholders and where the block lives, for the policy editor's
+/// one-line marker. `None` when the project's effective block (its own, else
+/// the general policy's) is absent or filled.
+#[derive(Debug, Clone, serde::Serialize, specta::Type, PartialEq)]
+pub struct ProdReadReadiness {
+    pub fields: Vec<String>,
+    pub path: String,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+}
+
+/// The join the command runs, callable without Tauri state.
+pub(crate) fn project_prod_read_readiness(
+    data_dir: &std::path::Path,
+    project: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<Option<ProdReadReadiness>> {
+    let effective = Policy::resolve_at_root(data_dir, Some(project), Some(project_root), None)?;
+    let Some(cfg) = effective.prod_read else { return Ok(None) };
+    Ok(policy::prod_read_setup::not_ready(data_dir, Some(project), Some(project_root), None, &cfg).map(|nr| {
+        ProdReadReadiness {
+            fields: nr.fields.iter().map(|f| f.to_string()).collect(),
+            path: nr.path.display().to_string(),
+            start_line: nr.lines.map(|(s, _)| s as u32),
+            end_line: nr.lines.map(|(_, e)| e as u32),
+        }
+    }))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_project_prod_read_readiness(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    storage: tauri::State<'_, Arc<Storage>>,
+    project: String,
+) -> Result<Option<ProdReadReadiness>, AppError> {
+    let dd = data_dir(&bridge)?;
+    let root = storage
+        .cl_path_for_project(&dd, &project)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    project_prod_read_readiness(&dd, &project, &root).map_err(|e| AppError::Internal(format!("{e:#}")))
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn set_project_policy(
@@ -241,6 +286,27 @@ mod tests {
         PushGateMode, SessionPolicy,
     };
     use tempfile::tempdir;
+
+    /// Stage B (a): the editor's marker reads the project's effective block
+    /// through the one placeholder rule, with the file and its lines.
+    #[test]
+    fn prod_read_readiness_names_the_fields_and_the_lines() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library/projects/demo");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(super::project_prod_read_readiness(dir.path(), "demo", &root).unwrap(), None);
+        std::fs::write(
+            root.join("policy.yaml"),
+            "push_gate: ask\nprod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: app\n  password_file: /run/pw\n",
+        )
+        .unwrap();
+        let ready = super::project_prod_read_readiness(dir.path(), "demo", &root).unwrap().unwrap();
+        assert_eq!(ready.fields, ["database"]);
+        assert_eq!(ready.path, root.join("policy.yaml").display().to_string());
+        assert_eq!((ready.start_line, ready.end_line), (Some(2), Some(7)));
+        std::fs::write(root.join("policy.yaml"), "prod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n").unwrap();
+        assert_eq!(super::project_prod_read_readiness(dir.path(), "demo", &root).unwrap(), None);
+    }
 
     fn sample_policy() -> Policy {
         Policy {

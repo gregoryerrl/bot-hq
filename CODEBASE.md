@@ -623,7 +623,7 @@ fs watcher (`cl:changed`, `plugin:assets_changed`).
 | `src/tauri_cmd/findings.rs`, `src/tauri_cmd/models.rs`, `src/tauri_cmd/updates.rs`, `src/tauri_cmd/telemetry.rs`, `src/tauri_cmd/terminal.rs`, `src/tauri_cmd/tool_gate.rs`, `src/tauri_cmd/notifications.rs` | thin wrappers (notifications = Windows ToastEnabled registry read; uncfg'd parser; terminal = input / resize, and `terminal_snapshot` (the session's `terminal_open` was removed 2026-12): any terminal that is there, by its key, read anew without making or starting anything) | S |
 | `src/tauri_cmd/files.rs` | `read_workspace_file` (path-guarded, size-capped): `allowed_roots` = repo (`Hidden::SecretClass` — `.git`, `.env*`, key/credentials files refused, `.github`/`.gitignore` viewable) + temp dirs + library + the session's claude-code `tool-results` dirs (`claude_tool_results_dirs`, all `Hidden::AllDotted`); deepest containing root wins | M |
 | `src/tauri_cmd/roles.rs` | roles CRUD + capabilities | L |
-| `src/tauri_cmd/policy.rs` | 3-tier policy get/set | M |
+| `src/tauri_cmd/policy.rs` | 3-tier policy get/set; `get_project_prod_read_readiness` (the policy editor's marker for an unfinished `prod_read` block, via `policy::prod_read_setup`) | M |
 | `src/tauri_cmd/screenshot.rs` | NOT a command: `capture_main_window` helper for the `webview_screenshot` MCP tool | S |
 | `src/tauri_cmd/cl.rs` | 20 CL commands (index/folder search, file/project CRUD, `cl_write_file` UI twin) — duplicates bridge helpers (tracked CL v2 consolidation) | L |
 | `src/tauri_events/mod.rs`, `src/tauri_events/types.rs` | event-name consts + payload structs (every emitted name has a const, incl. the subscriber's `SESSION_RESYNC` / `SESSION_HALT_CLEARED` / `SESSION_STAGE_DELIVERED`) | S / M |
