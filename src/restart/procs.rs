@@ -77,6 +77,65 @@ fn program(pid: u32) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+/// The path the process was last exec'd from, still readable after the file
+/// (or its folder) was deleted: the head of `KERN_PROCARGS2`, after the
+/// argument count. A relative exec is recorded resolved; an absolute one as
+/// it was given (`/var/…`, not `/private/var/…`). The kernel places it in the
+/// process's own memory at exec, so the process itself could alter it; only
+/// a path equal to an installed target makes it count as running.
+#[cfg(target_os = "macos")]
+fn exec_path(pid: u32) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut max: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the output is one c_int and `size` says so.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut max as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ensure!(rc == 0 && max > 0, "could not read the argument size limit");
+    let mut buf = vec![0u8; max as usize];
+    let mut size = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    // SAFETY: the output allocation is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(anyhow::Error::new(io::Error::last_os_error())
+            .context(format!("could not read process {pid}'s exec path")));
+    }
+    let head = buf
+        .get(std::mem::size_of::<libc::c_int>()..size)
+        .context("incomplete process arguments")?;
+    let end = head
+        .iter()
+        .position(|b| *b == 0)
+        .context("unterminated exec path")?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(&head[..end]));
+    ensure!(path.is_absolute(), "exec path is not an absolute path");
+    Ok(path.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exec_path(pid: u32) -> Result<PathBuf> {
+    anyhow::bail!("cannot read process {pid}'s exec path on this platform")
+}
+
 #[cfg(target_os = "linux")]
 fn details(pid: u32) -> Result<Details> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
@@ -121,7 +180,19 @@ pub fn observe(pid: u32) -> Result<Option<(Process, u32)>> {
         if before.zombie {
             return Ok(None);
         }
-        let program = program(pid)?;
+        // A deleted executable (ENOENT) is identified by the path it was
+        // started from; birth is checked on both sides of either read.
+        let program = match program(pid) {
+            Err(error) if unlinked_image(&error) => {
+                exec_path(pid).map(|p| real_prefix(&p)).with_context(|| {
+                    format!(
+                        "process {pid}'s executable was deleted and the path it was \
+                         started from could not be read, so it could not be identified"
+                    )
+                })?
+            }
+            other => other?,
+        };
         let after = details(pid)?;
         if after.zombie {
             return Ok(None);
@@ -144,6 +215,29 @@ pub fn observe(pid: u32) -> Result<Option<(Process, u32)>> {
         Err(error) if no_such_process(&error) && ending(pid) => Ok(None),
         other => other,
     }
+}
+
+/// `path` with its longest existing ancestor made canonical: the recorded
+/// exec path is as given to exec (`/var/…`, not `/private/var/…`), and its
+/// file, perhaps its folders too, no longer exist.
+fn real_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_owned()
+}
+
+fn unlinked_image(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+    })
 }
 
 fn no_such_process(error: &anyhow::Error) -> bool {
@@ -873,6 +967,119 @@ mod tests {
         child.wait().unwrap();
         assert!(seen.contains(&child.id()), "{seen:?}");
         assert!(!pids().contains(&child.id()));
+    }
+
+    #[test]
+    fn a_deleted_path_keeps_its_existing_ancestors_made_canonical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(real.join("here")).unwrap();
+        std::os::unix::fs::symlink(real.join("here"), real.join("link")).unwrap();
+        let gone = tmp.path().join("link/target/release/bot-hq");
+        assert_eq!(real_prefix(&gone), real.join("here/target/release/bot-hq"));
+        assert_eq!(real_prefix(&real.join("here")), real.join("here"));
+    }
+
+    /// A real executable of its own (a copied platform binary is killed at
+    /// exec on macOS), so deleting its file leaves a live, unlinked image.
+    #[cfg(target_os = "macos")]
+    fn own_sleeper(dir: &Path) -> PathBuf {
+        let source = dir.join("sleeper.c");
+        std::fs::write(
+            &source,
+            "#include <unistd.h>\nint main(){write(1,\"r\",1);sleep(30);return 0;}\n",
+        )
+        .unwrap();
+        let out = dir.join("sleeper");
+        let built = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plain_copy(from: &Path, to: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Starts `file` (a copy of the sleeper), then deletes the file.
+    #[cfg(target_os = "macos")]
+    fn unlinked(sleeper: &Path, file: &Path) -> std::process::Child {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // A byte copy: a clone (what fs::copy makes here) is killed once its
+        // file is deleted, which would leave nothing to identify.
+        plain_copy(sleeper, file);
+        let mut child = std::process::Command::new(file)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its first write says main runs: deleting the file while the
+        // loader still pages it in kills the process.
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut byte).unwrap();
+        std::fs::remove_file(file).unwrap();
+        child
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stranger_whose_file_was_deleted_is_skipped_and_the_app_still_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleeper = own_sleeper(tmp.path());
+        let mut stranger = unlinked(&sleeper, &tmp.path().join("gone/bot-hq"));
+        let repo = tmp.path().join("checkout");
+        let binary = repo.join("target/release/bot-hq");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        plain_copy(&sleeper, &binary);
+        let mut app = std::process::Command::new(&binary)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = installed_apps(&repo);
+        while !seen
+            .as_ref()
+            .is_ok_and(|s| s.iter().any(|p| p.pid == app.id()))
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seen = installed_apps(&repo);
+        }
+        for child in [&mut stranger, &mut app] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let seen: Vec<u32> = seen.unwrap().iter().map(|p| p.pid).collect();
+        assert!(seen.contains(&app.id()), "{seen:?}");
+        assert!(!seen.contains(&stranger.id()), "{seen:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_whose_installed_file_was_deleted_still_counts_as_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleeper = own_sleeper(tmp.path());
+        let repo = tmp.path().join("checkout");
+        let mut app = unlinked(&sleeper, &repo.join("target/release/bot-hq"));
+        let seen = installed_apps(&repo);
+        app.kill().unwrap();
+        app.wait().unwrap();
+        let seen = seen.unwrap();
+        let found = seen.iter().find(|p| p.pid == app.id()).expect("counted");
+        assert_eq!(
+            found.program,
+            repo.canonicalize().unwrap().join("target/release/bot-hq")
+        );
     }
 
     #[test]
