@@ -597,6 +597,59 @@ pub(super) async fn supervise(
     result
 }
 
+/// The refusal for a `restart38.owner` a legacy installer or recovery left.
+/// It shows the removal by hand only when `procs::legacy_owner` confirmed the
+/// owner and every launcher or build gone; otherwise the wait stands.
+fn legacy_owner_refusal(
+    local: &Path,
+    record: &Record,
+    error: &anyhow::Error,
+    help: &str,
+) -> Option<anyhow::Error> {
+    use super::procs::{legacy_owner, LegacyOwner};
+    let wait = format!(
+        "Wait 10 minutes and run this command again. If it still refuses after 30 minutes, \
+         leave everything as it is and {help}."
+    );
+    let state = match record.request() {
+        Ok(request) => legacy_owner(local, &request.main_repo),
+        Err(e) => LegacyOwner::Held(format!("the restart request is unreadable: {e:#}")),
+    };
+    let dir = local.join("restart38.owner");
+    let shell = |path: &Path| {
+        let text = path.display().to_string();
+        if text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        {
+            text
+        } else {
+            format!("'{}'", text.replace('\'', r"'\''"))
+        }
+    };
+    let (cause, next) = match state {
+        LegacyOwner::Absent => return None,
+        LegacyOwner::Held(why) => (format!("{error:#}: {why}."), wait),
+        LegacyOwner::Left { pid, started } => (
+            format!(
+                "{error:#}: {} was left by pid {pid} (started {started}), which has ended, and no \
+                 legacy restart script or wrapper, bot-hq, build or ./start runs now: a killed restart or \
+                 recovery left it behind.",
+                dir.display()
+            ),
+            format!(
+                "Remove it by hand, then run this command again:\n  rm {} && rmdir {}\n\
+                 If anything here is unclear, leave everything as it is and {help}.",
+                shell(&dir.join("owner")),
+                shell(&dir)
+            ),
+        ),
+    };
+    Some(anyhow::anyhow!(
+        "NOT DONE, nothing changed: {cause}\n{next}"
+    ))
+}
+
 /// Invoked by the user from the kept executable named in the alert. The
 /// recorded request must still be the latest owner and both databases must
 /// remain readable by this build. This entry point never restores a database.
@@ -634,6 +687,12 @@ pub(super) async fn manual_recovery(
                     )
                 })
                 .unwrap_or_default();
+            // Only when no product restart or recovery holds the lock.
+            if supervisor.is_empty() && matches!(Owner::is_held(local), Ok(false)) {
+                if let Some(refusal) = legacy_owner_refusal(local, record, &error, &help) {
+                    return Err(refusal);
+                }
+            }
             return Err(refuse(format!("{error:#}.{supervisor}"), &wait));
         }
     };
@@ -957,6 +1016,81 @@ mod tests {
             "{elsewhere}"
         );
         assert!(!crate::restart::record::Owner::is_held(&f.local).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_left_legacy_owner_is_shown_for_removal_by_hand_only_once_its_owner_is_gone() {
+        let mut f = Fixture::new().await;
+        f.owner.take().unwrap().release().unwrap();
+        let marker = f.local.join("restart38.owner");
+        fs::create_dir(&marker).unwrap();
+        async fn refusal(f: &Fixture) -> String {
+            format!(
+                "{:#}",
+                manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                    .await
+                    .unwrap_err()
+            )
+        }
+        let removal = format!(
+            "rm {}/owner && rmdir {}",
+            marker.display(),
+            marker.display()
+        );
+        // Its owner still runs: wait, and nothing to remove.
+        let me = std::process::id();
+        let started = super::super::procs::start_text(me).unwrap().unwrap();
+        fs::write(marker.join("owner"), format!("{me} {started}\n")).unwrap();
+        let held = refusal(&f).await;
+        assert!(held.starts_with("NOT DONE, nothing changed:"), "{held}");
+        assert!(held.contains("still runs"), "{held}");
+        assert!(held.contains("Wait 10 minutes"), "{held}");
+        assert!(!held.contains("rmdir"), "{held}");
+        // Its owner ended, and nothing of the restart runs.
+        let mut ended = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (pid, at) = (
+            ended.id(),
+            super::super::procs::start_text(ended.id())
+                .unwrap()
+                .unwrap(),
+        );
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        fs::write(marker.join("owner"), format!("{pid} {at}\n")).unwrap();
+        let left = refusal(&f).await;
+        assert!(left.starts_with("NOT DONE, nothing changed:"), "{left}");
+        assert!(left.contains(&format!("pid {pid}")), "{left}");
+        assert!(left.contains("has ended"), "{left}");
+        assert!(left.contains(&removal), "{left}");
+        assert!(left.contains("then run this command again"), "{left}");
+        assert!(!left.contains("Wait 10 minutes"), "{left}");
+        assert!(left.contains("Driver cannot answer"), "{left}");
+        // ... but not while a start wrapper of the dead owner runs.
+        let script = f.local.join("start-or-restore-abc1234.sh");
+        fs::write(&script, "read -r -t 30 line\n").unwrap();
+        let mut wrapper = Command::new("/bin/bash")
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let wrapped = refusal(&f).await;
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+        assert!(wrapped.contains("wrapper still runs"), "{wrapped}");
+        assert!(wrapped.contains("Wait 10 minutes"), "{wrapped}");
+        assert!(!wrapped.contains("rmdir"), "{wrapped}");
+        // ... nor while a build runs in the checkout.
+        let build = Build::in_dir(f.root.path(), &f.record.request().unwrap().main_repo);
+        let building = refusal(&f).await;
+        assert!(
+            building.contains("a build or ./start still runs"),
+            "{building}"
+        );
+        assert!(!building.contains("rmdir"), "{building}");
+        drop(build);
+        assert!(marker.join("owner").exists());
+        assert!(f.launches().is_empty());
     }
 
     /// A `cargo` (a link to sleep) working in `dir`, ended when dropped.

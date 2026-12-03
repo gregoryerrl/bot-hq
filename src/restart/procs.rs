@@ -410,6 +410,208 @@ pub(super) fn checkout_builds(repo: &Path) -> Result<Vec<String>> {
     Ok(builds_in(repo, &listed, working_directory))
 }
 
+/// What a person may be told about a `restart38.owner` directory.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LegacyOwner {
+    Absent,
+    /// Why it may still be in use, or why that cannot be confirmed.
+    Held(String),
+    /// Its recorded owner ended, and no legacy script, bot-hq, build or
+    /// launcher of the checkout runs: a killed restart left it behind.
+    Left {
+        pid: u32,
+        started: String,
+    },
+}
+
+/// Reads `restart38.owner/owner` (`[word] <pid> <ps lstart>`, as legacy
+/// installers and recoveries write it). `Left` needs every check to answer:
+/// the owner's pid is gone (a pid that runs under another start time may be
+/// a reused pid and stays unconfirmed), and no legacy script, installed
+/// bot-hq, build or `./start` of the checkout runs. It removes nothing.
+pub(super) fn legacy_owner(local: &Path, repo: &Path) -> LegacyOwner {
+    let dir = local.join("restart38.owner");
+    let held = |why: String| LegacyOwner::Held(why);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return LegacyOwner::Absent,
+        Err(e) => return held(format!("{} could not be read: {e}", dir.display())),
+        Ok(meta) if !meta.is_dir() => return held(format!("{} is not a directory", dir.display())),
+        Ok(_) => (),
+    }
+    let file = dir.join("owner");
+    let text = match std::fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_file() && meta.len() <= 512 => std::fs::read_to_string(&file).ok(),
+        _ => None,
+    };
+    let Some(text) = text else {
+        return held(format!("its owner is not recorded in {}", file.display()));
+    };
+    // `[word] <pid> <start>`: the start keeps the spacing `ps` gave it.
+    let split = |s: &str| {
+        let s = s.trim_start();
+        s.split_once(char::is_whitespace)
+            .map_or((s.to_owned(), String::new()), |(a, b)| {
+                (a.to_owned(), b.trim().to_owned())
+            })
+    };
+    let (first, rest) = split(text.trim());
+    let (word, started) = if first.parse::<u32>().is_ok() {
+        (first, rest)
+    } else {
+        split(&rest)
+    };
+    let Some(pid) = word.parse::<u32>().ok().filter(|p| *p > 1) else {
+        return held(format!(
+            "its owner record {:?} is not understood",
+            text.trim()
+        ));
+    };
+    let shown = if started.is_empty() {
+        format!("pid {pid}")
+    } else {
+        format!("pid {pid} (started {started})")
+    };
+    match start_text(pid) {
+        Ok(None) => (),
+        Ok(Some(now)) if same_start(&now, &started) => {
+            return held(format!("its owner, {shown}, still runs"))
+        }
+        Ok(Some(_)) => {
+            return held(format!(
+                "pid {pid} runs under another start time, so its owner, {shown}, cannot be confirmed ended"
+            ))
+        }
+        Err(e) => return held(format!("its owner, {shown}, could not be checked: {e:#}")),
+    }
+    let ended = format!("its owner, {shown}, has ended");
+    match legacy_install_active(local) {
+        Ok(false) => (),
+        Ok(true) => return held(format!("{ended}, but a legacy restart script still runs")),
+        Err(e) => {
+            return held(format!(
+                "{ended}, but legacy restart scripts could not be checked: {e:#}"
+            ))
+        }
+    }
+    match legacy_wrappers(local, repo) {
+        Ok(found) if found.is_empty() => (),
+        Ok(found) => {
+            return held(format!(
+                "{ended}, but a legacy start or relaunch wrapper still runs ({})",
+                found.join(", ")
+            ))
+        }
+        Err(e) => {
+            return held(format!(
+                "{ended}, but legacy wrappers could not be checked: {e:#}"
+            ))
+        }
+    }
+    match installed_apps(repo) {
+        Ok(apps) if apps.is_empty() => (),
+        Ok(apps) => {
+            let pids: Vec<_> = apps.iter().map(|p| p.pid.to_string()).collect();
+            return held(format!(
+                "{ended}, but bot-hq runs (pid {})",
+                pids.join(", ")
+            ));
+        }
+        Err(e) => return held(format!("{ended}, but bot-hq could not be checked: {e:#}")),
+    }
+    match checkout_builds(repo) {
+        Ok(builds) if builds.is_empty() => LegacyOwner::Left { pid, started },
+        Ok(builds) => held(format!(
+            "{ended}, but a build or ./start still runs in {} ({})",
+            repo.display(),
+            builds.join(", ")
+        )),
+        Err(e) => held(format!("{ended}, but builds could not be checked: {e:#}")),
+    }
+}
+
+/// A legacy installer's start wrapper (`<local>/start-or-restore-<sha>.sh`)
+/// or its detached `<repo>/scripts/relaunch.sh`: either can still back up,
+/// restore or run `./start` after the owner that started it died. A
+/// relative path may belong to this installation and counts too.
+fn legacy_wrapper(command: &str, local: &[PathBuf], repo: &[PathBuf]) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let script = |w: &str, dirs: &[PathBuf], name: &dyn Fn(&str) -> bool| {
+        let path = Path::new(w);
+        let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        name(file)
+            && (!w.starts_with('/') || path.parent().is_some_and(|p| dirs.iter().any(|d| d == p)))
+    };
+    let start = |f: &str| f.starts_with("start-or-restore-") && f.ends_with(".sh");
+    let scripts: Vec<PathBuf> = repo.iter().map(|r| r.join("scripts")).collect();
+    let relaunch = |f: &str| f == "relaunch.sh";
+    words.iter().take(2).any(|w| script(w, local, &start))
+        || (words.contains(&"--detached")
+            && words.iter().take(2).any(|w| {
+                script(w, &scripts, &relaunch)
+                    && (w.starts_with('/') || w.ends_with("scripts/relaunch.sh"))
+            }))
+}
+
+/// Both the given and the resolved form of a directory, as `ps` may show either.
+fn forms(dir: &Path) -> Vec<PathBuf> {
+    let mut all = vec![dir.to_path_buf()];
+    if let Ok(real) = dir.canonicalize() {
+        if real != dir {
+            all.push(real);
+        }
+    }
+    all
+}
+
+/// This installation's legacy start and relaunch wrappers running now, for
+/// the attended removal of a left `restart38.owner` only. Restart admission
+/// keeps using `legacy_install_active`: a running app's launch chain holds them.
+fn legacy_wrappers(local: &Path, repo: &Path) -> Result<Vec<String>> {
+    let out = crate::process::command("/bin/ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .env("LC_ALL", "C")
+        .output()?;
+    ensure!(out.status.success(), "cannot check legacy wrappers");
+    let me = std::process::id();
+    let (local, repo) = (forms(local), forms(repo));
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|row| {
+            let row = row.trim_start();
+            let end = row.find(char::is_whitespace)?;
+            let pid: u32 = row[..end].parse().ok()?;
+            (pid != me && legacy_wrapper(row[end..].trim(), &local, &repo))
+                .then(|| format!("pid {pid}"))
+        })
+        .collect())
+}
+
+/// Whether two `ps -o lstart=` texts name the same instant, whichever
+/// locale printed them (`Thu Dec  3 …` in C, `Thu  3 Dec …` day-first).
+fn same_start(a: &str, b: &str) -> bool {
+    let words = |s: &str| {
+        let mut w: Vec<String> = s.split_whitespace().map(str::to_owned).collect();
+        w.sort_unstable();
+        w
+    };
+    words(a) == words(b)
+}
+
+/// A process's start time as `ps -o lstart=` prints it, the form a legacy
+/// installer records; `None` when no process has that pid.
+pub(super) fn start_text(pid: u32) -> Result<Option<String>> {
+    let out = crate::process::command("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && !text.is_empty() {
+        return Ok(Some(text));
+    }
+    ensure!(gone(pid), "could not read the start time of pid {pid}");
+    Ok(None)
+}
+
 /// Only for the legacy wrappers recorded in the incumbent's ancestor chain.
 /// The caller has already observed the app's exit and waited its grace.
 pub(super) fn retire_legacy(repo: &Path, process: &Process) -> Result<()> {
@@ -591,6 +793,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_legacy_start_or_relaunch_wrapper_counts_for_this_installation_only() {
+        let local = [PathBuf::from("/u/.bot-hq/.local")];
+        let repo = [PathBuf::from("/u/Projects/bot-hq")];
+        for yes in [
+            "bash /u/.bot-hq/.local/start-or-restore-a384289.sh --release",
+            "/bin/bash /u/Projects/bot-hq/scripts/relaunch.sh --detached --from s-1 --delay 0",
+            "bash scripts/relaunch.sh --detached",
+            "bash ./start-or-restore-a384289.sh --release",
+        ] {
+            assert!(legacy_wrapper(yes, &local, &repo), "{yes}");
+        }
+        for no in [
+            "bash /u/Projects/bot-hq/scripts/relaunch.sh",
+            "bash /other/bot-hq/scripts/relaunch.sh --detached",
+            "bash /other/.local/start-or-restore-a384289.sh --release",
+            "bash /u/.bot-hq/.local/restart45-a384289.sh",
+            "vim /u/.bot-hq/.local/start-or-restore-a384289.sh.bak",
+            "/bin/sleep 30",
+            "",
+        ] {
+            assert!(!legacy_wrapper(no, &local, &repo), "{no}");
+        }
+    }
+
     /// Children this test started, ended and reaped whatever the outcome.
     struct Started(Vec<std::process::Child>);
     impl Drop for Started {
@@ -663,6 +890,97 @@ mod tests {
             "a gone process"
         );
         assert!(checkout_builds(&repo).unwrap().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_left_legacy_owner_is_named_only_once_its_owner_and_every_launcher_or_build_are_gone() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (local, repo, bin) = (root.join("local"), root.join("checkout"), root.join("bin"));
+        for dir in [&local, &repo, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let held = |want: &str| match legacy_owner(&local, &repo) {
+            LegacyOwner::Held(why) => assert!(why.contains(want), "{why}"),
+            other => panic!("expected held ({want}), got {other:?}"),
+        };
+        assert_eq!(legacy_owner(&local, &repo), LegacyOwner::Absent);
+        let marker = local.join("restart38.owner");
+        std::fs::create_dir(&marker).unwrap();
+        held("its owner is not recorded");
+        let ticket = |text: String| std::fs::write(marker.join("owner"), text + "\n").unwrap();
+        ticket("unexpected".into());
+        held("not understood");
+        // The owner runs: this test's own process, as an installer records it.
+        let me = std::process::id();
+        let mine = start_text(me).unwrap().unwrap();
+        ticket(format!("{me} {mine}"));
+        held("still runs");
+        // ... also in the day-first form of the installer's own locale.
+        let words: Vec<&str> = mine.split_whitespace().collect();
+        let day_first = [words[0], words[2], words[1], words[3], words[4]].join(" ");
+        ticket(format!("{me} {day_first}"));
+        held("still runs");
+        // A pid with another start time may be a reused pid or another clock.
+        ticket(format!("{me} Thu Jan  1 00:00:00 1970"));
+        held("cannot be confirmed");
+        // An owner that ended, as a recovery records it.
+        let mut ended = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (pid, at) = (ended.id(), start_text(ended.id()).unwrap().unwrap());
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        ticket(format!("recover {pid} {at}"));
+        assert_eq!(
+            legacy_owner(&local, &repo),
+            LegacyOwner::Left {
+                pid,
+                started: at.clone()
+            }
+        );
+        // ... but not while a legacy script, a build or a launcher runs.
+        std::fs::write(local.join("restart45-abc1234.sh"), "read -r -t 30 line\n").unwrap();
+        let script = Started(vec![std::process::Command::new("/bin/bash")
+            .arg(local.join("restart45-abc1234.sh"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        held("a legacy restart script still runs");
+        drop(script);
+        // A start wrapper the dead owner started, between its steps.
+        std::fs::write(
+            local.join("start-or-restore-abc1234.sh"),
+            "read -r -t 30 line\n",
+        )
+        .unwrap();
+        let wrapper = Started(vec![std::process::Command::new("/bin/bash")
+            .arg(local.join("start-or-restore-abc1234.sh"))
+            .arg("--release")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        held("a legacy start or relaunch wrapper still runs");
+        drop(wrapper);
+        std::os::unix::fs::symlink("/bin/sleep", bin.join("cargo")).unwrap();
+        let build = Started(vec![std::process::Command::new(bin.join("cargo"))
+            .arg("30")
+            .current_dir(&repo)
+            .spawn()
+            .unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        held("a build or ./start still runs");
+        drop(build);
+        assert!(matches!(
+            legacy_owner(&local, &repo),
+            LegacyOwner::Left { .. }
+        ));
+        // Nothing here removes it.
+        assert!(marker.join("owner").exists());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
