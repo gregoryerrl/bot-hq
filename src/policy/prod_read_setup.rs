@@ -98,15 +98,26 @@ impl NotReady {
         self.fields.join(", ")
     }
 
-    /// The system notice a session of `project` gets once, at spawn.
-    pub fn spawn_notice(&self, project: &str) -> String {
-        format!(
-            "`prod_read` is not ready for project {project}: {} still holds placeholders for {}. \
-             The user — the person at this Mac — fills them, or an agent proposes the values with \
-             `prod_read_configure` (one approval card).",
-            self.location(),
-            self.field_list()
-        )
+    /// The system notice a session gets once, at spawn. `prod_read_configure`
+    /// writes a project's `policy.yaml`, so a session with no project (its
+    /// block is the general policy's or its own) is told only who fills it.
+    pub fn spawn_notice(&self, project: Option<&str>) -> String {
+        let fill = "still holds placeholders for";
+        match project {
+            Some(project) => format!(
+                "`prod_read` is not ready for project {project}: {} {fill} {}. The user — the person \
+                 at this Mac — fills them, or an agent proposes the values with `prod_read_configure` \
+                 (one approval card).",
+                self.location(),
+                self.field_list()
+            ),
+            None => format!(
+                "`prod_read` is not ready for this session, which has no project: {} {fill} {}. The \
+                 user — the person at this Mac — fills them.",
+                self.location(),
+                self.field_list()
+            ),
+        }
     }
 }
 
@@ -244,7 +255,10 @@ mod tests {
         assert_eq!(nr.path, root.join("policy.yaml"));
         assert_eq!(nr.lines, Some((5, 12)));
         assert_eq!(nr.fields, ["database", "user", "env_file"]);
-        let notice = nr.spawn_notice("demo");
+        let notice = nr.spawn_notice(Some("demo"));
+        let projectless = nr.spawn_notice(None);
+        assert!(projectless.starts_with("`prod_read` is not ready for this session, which has no project: `"), "{projectless}");
+        assert!(!projectless.contains("prod_read_configure") && !projectless.contains("(none)"), "{projectless}");
         assert!(notice.starts_with("`prod_read` is not ready for project demo: `"), "{notice}");
         assert!(notice.contains("policy.yaml` (lines 5–12) still holds placeholders for database, user, env_file."), "{notice}");
         assert!(notice.contains("the person at this Mac") && notice.contains("`prod_read_configure` (one approval card)"));

@@ -460,7 +460,7 @@ pub(crate) async fn post_prod_read_notice(
 ) -> Option<String> {
     let cfg = policy.prod_read.as_ref()?;
     let not_ready = crate::policy::prod_read_setup::not_ready(data_dir, project, project_root, Some(session_id), cfg)?;
-    let text = not_ready.spawn_notice(project.unwrap_or("(none)"));
+    let text = not_ready.spawn_notice(project);
     crate::core::post_system_notice(
         storage,
         Some(bridge),
