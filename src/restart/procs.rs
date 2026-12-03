@@ -40,6 +40,11 @@ fn details(pid: u32) -> Result<Details> {
             size,
         )
     };
+    if n <= 0 {
+        // Keep the kernel's reason: ESRCH for a live pid means it is ending.
+        return Err(anyhow::Error::new(io::Error::last_os_error())
+            .context(format!("could not read process {pid}'s birth and parent")));
+    }
     ensure!(n == size, "could not read process {pid}'s birth and parent");
     let data = unsafe { data.assume_init() };
     ensure!(data.pbi_pid == pid, "process identity changed during read");
@@ -56,7 +61,10 @@ fn program(pid: u32) -> Result<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the output allocation is writable for the given byte count.
     let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    ensure!(n > 0, "could not read process {pid}'s executable");
+    if n <= 0 {
+        return Err(anyhow::Error::new(io::Error::last_os_error())
+            .context(format!("could not read process {pid}'s executable")));
+    }
     let end = buf
         .iter()
         .position(|b| *b == 0)
@@ -133,8 +141,52 @@ pub fn observe(pid: u32) -> Result<Option<(Process, u32)>> {
     })();
     match observation {
         Err(_) if gone(pid) || details(pid).is_ok_and(|d| d.zombie) => Ok(None),
+        Err(error) if no_such_process(&error) && ending(pid) => Ok(None),
         other => other,
     }
+}
+
+fn no_such_process(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+    })
+}
+
+/// On macOS a process that is exiting, or a zombie, still answers signal
+/// zero while `proc_pidinfo` and `proc_pidpath` refuse it with ESRCH. Only
+/// the kernel's own state confirms that: `ps` marks it `Z` (zombie) or with
+/// the `E` flag (trying to exit, `?E` while it tears down). A pid `ps` no
+/// longer lists is gone. Anything else, including a failed `ps`, stays
+/// unconfirmed.
+#[cfg(target_os = "macos")]
+fn ending(pid: u32) -> bool {
+    let Ok(out) = crate::process::command("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return false;
+    };
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    if out.status.success() {
+        ending_state(stat)
+    } else {
+        stat.is_empty() && gone(pid)
+    }
+}
+
+/// A `ps -o stat=` value: a state letter, then flag letters. A zombie
+/// (`Z…`) or the `E` flag (trying to exit, as in `?E` during teardown).
+fn ending_state(stat: &str) -> bool {
+    stat.starts_with('Z') || stat.chars().skip(1).any(|c| c == 'E')
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ending(_: u32) -> bool {
+    false
 }
 
 impl Process {
@@ -745,6 +797,50 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(process.has_exited().unwrap());
+    }
+
+    #[test]
+    fn only_a_zombie_or_an_exiting_process_counts_as_ending() {
+        // The state letter, then flags: `E` (trying to exit) is a flag.
+        for yes in ["?E", "Z", "Z+", "ZE", "SE", "RE+"] {
+            assert!(ending_state(yes), "{yes}");
+        }
+        for no in ["S+", "R", "Ss", "U", "?", ""] {
+            assert!(!ending_state(no), "{no}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unreaped_ended_child_counts_as_exited_not_as_unreadable() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let recorded = observe(pid).unwrap().unwrap().0;
+        // SAFETY: the child this test started and has not reaped.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let stat = || {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stat().starts_with('Z') && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(stat().starts_with('Z'), "{}", stat());
+        assert!(!gone(pid), "a zombie still answers signal zero");
+        let seen = observe(pid);
+        let exited = recorded.has_exited();
+        child.wait().unwrap();
+        assert!(matches!(seen, Ok(None)), "{seen:?}");
+        assert!(matches!(exited, Ok(true)), "{exited:?}");
+        // A pid that cannot be read for another reason stays an error.
+        assert!(observe(1).is_err());
     }
 
     #[test]
