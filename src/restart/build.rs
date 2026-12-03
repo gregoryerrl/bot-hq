@@ -929,7 +929,8 @@ echo 'npm fixture'
         let marker = f.first_target().join("build-pid");
         let stop = async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !marker.exists() {
+                // The shell creates the file before `echo` writes the pid.
+                while !fs::read_to_string(&marker).is_ok_and(|s| s.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -1152,8 +1153,14 @@ echo 'npm fixture'
         fs::create_dir_all(&root).unwrap();
         // Not a directory: the removal fails after the group is known gone.
         fs::write(root.join(&name), "in the way").unwrap();
-        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        // Observed while it surely runs, then ended: a `true` may already be
+        // a zombie at the look, which `observe` reports as gone.
+        let mut ended = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let leader = procs::observe(ended.id()).unwrap().unwrap().0;
+        ended.kill().unwrap();
         ended.wait().unwrap();
         let marker = record.dir.join("build-group.json");
         write_json(&marker, &Some(leader), false).unwrap();
