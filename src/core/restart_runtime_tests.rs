@@ -346,6 +346,22 @@ fn waiting_helper(dir: &Path, ready_file: &str, finish_file: &str) -> Child {
     child
 }
 
+/// A helper that never acknowledges: it starts and waits like the others,
+/// and writes no readiness file. `exits` makes it end at once instead.
+fn silent_helper(dir: &Path, finish_file: &str, exits: bool) -> Child {
+    let script = if exits {
+        "exit 0"
+    } else {
+        "i=0; while [ ! -f \"$1\" ] && [ \"$i\" -lt 600 ]; do i=$((i+1)); sleep 0.05; done"
+    };
+    crate::process::command("/bin/sh")
+        .args(["-c", script, "restart-helper", finish_file])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Finish {
     Go,
@@ -355,6 +371,10 @@ enum Finish {
     StopStalls,
     StopMismatched,
     WatchLost,
+    /// The watch ends before it acknowledges (the detached child is gone).
+    WatchExitsUnready,
+    /// The watch runs and never acknowledges within the readiness bound.
+    WatchNeverReady,
     Deadline,
 }
 
@@ -489,8 +509,12 @@ async fn scheduled_handover(finish: Finish) {
     } else {
         None
     };
+    let unready = matches!(finish, Finish::WatchExitsUnready | Finish::WatchNeverReady);
     let limit = if blocking.is_some() {
         Duration::from_millis(400)
+    } else if finish == Finish::WatchNeverReady {
+        // The readiness wait ends at the earlier of 30 s and the attempt's end.
+        Duration::from_millis(1500)
     } else {
         Duration::from_secs(30)
     };
@@ -501,7 +525,17 @@ async fn scheduled_handover(finish: Finish) {
             db,
             tokio::time::Instant::now() + limit,
             &mut helpers,
-            || Ok(waiting_helper(&attempt.dir, "watch.ready", "decision.json")),
+            || {
+                Ok(if unready {
+                    silent_helper(
+                        &attempt.dir,
+                        "decision.json",
+                        finish == Finish::WatchExitsUnready,
+                    )
+                } else {
+                    waiting_helper(&attempt.dir, "watch.ready", "decision.json")
+                })
+            },
         )
         .await;
     if let Some(tx) = blocking {
@@ -519,15 +553,19 @@ async fn scheduled_handover(finish: Finish) {
     } else {
         let error = format!("{:#}", result.unwrap_err());
         assert!(
-            error.contains(if finish == Finish::Deadline {
-                "deadline"
-            } else {
-                "helpers lost before go"
+            error.contains(match finish {
+                Finish::Deadline => "deadline",
+                Finish::WatchExitsUnready => "ended before readiness",
+                Finish::WatchNeverReady => "readiness cancelled or timed out",
+                _ => "helpers lost before go",
             }),
             "{error}"
         );
         assert_eq!(attempt.decision().unwrap(), Some(Verdict::Abort));
         assert!(!has("go") && bridge.restart_barrier.admit().is_ok());
+        if unready {
+            assert!(!attempt.dir.join("watch.ready").exists());
+        }
         assert!(helpers.supervisor.try_wait().unwrap().is_some());
         assert!(helpers
             .watch
@@ -537,7 +575,10 @@ async fn scheduled_handover(finish: Finish) {
             .unwrap()
             .is_some());
     }
-    let moved = finish != Finish::Deadline;
+    let moved = !matches!(
+        finish,
+        Finish::Deadline | Finish::WatchExitsUnready | Finish::WatchNeverReady
+    );
     assert_eq!(has("main-moving"), moved);
     assert_eq!(has("main-moved"), moved);
     assert_eq!(
@@ -626,6 +667,16 @@ async fn a_request_waits_for_retention_holding_the_installation_lock() {
 #[tokio::test]
 async fn losing_helper_readiness_after_main_moves_aborts_and_reopens_admission() {
     scheduled_handover(Finish::WatchLost).await;
+}
+
+#[tokio::test]
+async fn a_watch_that_ends_before_acknowledging_aborts_without_moving_main() {
+    scheduled_handover(Finish::WatchExitsUnready).await;
+}
+
+#[tokio::test]
+async fn a_watch_that_never_acknowledges_aborts_within_the_bound_without_moving_main() {
+    scheduled_handover(Finish::WatchNeverReady).await;
 }
 
 #[tokio::test]
