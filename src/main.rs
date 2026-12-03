@@ -71,7 +71,19 @@ fn main() -> Result<()> {
     }
     if matches!(args.get(1).map(String::as_str),Some("restart-supervisor" | "restart-watch" | "restart-recover")) {
         #[cfg(unix)]
-        return bot_hq::restart::worker_cli(&args[1], &args[2..]);
+        {
+            let result = bot_hq::restart::worker_cli(&args[1], &args[2..]);
+            // A person reads the recovery command at a terminal: the reason
+            // and the next step, without the backtrace set above for panics.
+            if args[1] == "restart-recover" {
+                if let Err(e) = result {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            return result;
+        }
         #[cfg(not(unix))]
         anyhow::bail!("supervised restart is unavailable on this platform");
     }

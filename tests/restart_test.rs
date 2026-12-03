@@ -71,6 +71,31 @@ fn a_malformed_supervisor_invocation_stays_headless() {
     assert!(!dir.path().join("data").exists());
 }
 
+/// A person reads the recovery command's refusal at a terminal: the reason
+/// and the next step, never a Rust backtrace.
+#[cfg(unix)]
+#[test]
+fn a_recovery_refusal_is_plain_text_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
+        .args(["restart-recover", "attempt", "hash"])
+        .current_dir(dir.path())
+        .env("BOT_HQ_DATA_DIR", dir.path().join("data"))
+        .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("run recovery from the kept executable"),
+        "{err}"
+    );
+    assert!(!err.contains("Stack backtrace"), "{err}");
+    assert!(!dir.path().join("data").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn build_script_checks_target_isolation_before_building_and_css_before_cargo() {
