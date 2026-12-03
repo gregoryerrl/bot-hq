@@ -29,6 +29,7 @@ pub mod data_reads;
 pub mod hook_phases;
 pub mod hooks;
 pub mod presets;
+pub mod prod_read_setup;
 pub mod read_only_rules;
 pub mod secret_scan;
 pub mod session_policy;
@@ -165,6 +166,37 @@ pub struct ProdReadConfig {
     /// `libpq` is not linked by default).
     #[serde(default)]
     pub psql: Option<String>,
+}
+
+/// A config value still shaped `<…>` — a placeholder the user has yet to
+/// fill (the drafted `prod_read:` blocks ship them). It parses as a real
+/// string, so without this a call parked, went through review and approval,
+/// and only then failed on the unreadable env file (an earlier review). The
+/// one rule: `prod_read`, the spawn notice, the policy editor's marker and
+/// `prod_read_configure` all ask it through [`ProdReadConfig::placeholders`].
+pub(crate) fn is_placeholder(value: &str) -> bool {
+    let value = value.trim();
+    value.len() >= 2 && value.starts_with('<') && value.ends_with('>')
+}
+
+impl ProdReadConfig {
+    /// The fields whose value is still a placeholder, in the block's order.
+    pub fn placeholders(&self) -> Vec<&'static str> {
+        [
+            ("host", Some(self.host.as_str())),
+            ("database", Some(self.database.as_str())),
+            ("user", Some(self.user.as_str())),
+            ("sslmode", self.sslmode.as_deref()),
+            ("env_file", self.env_file.as_deref()),
+            ("password_var", self.password_var.as_deref()),
+            ("password_file", self.password_file.as_deref()),
+            ("psql", self.psql.as_deref()),
+        ]
+        .into_iter()
+        .filter(|(_, value)| value.is_some_and(is_placeholder))
+        .map(|(key, _)| key)
+        .collect()
+    }
 }
 
 /// `git push` gate. Set per tier (global/project/session); a session inherits

@@ -50,6 +50,24 @@ mod spawn_drafts {
         assert!(recovery < spawn.find(".participants_for_session(").unwrap());
     }
 
+    /// Stage B (a): the `prod_read` notice is posted from the snapshot SEED
+    /// only — after a successful first write — so a re-spawn or a restart,
+    /// which finds the snapshot, posts nothing more.
+    #[test]
+    fn the_prod_read_notice_follows_only_a_successful_first_seed() {
+        let source = include_str!("session.rs");
+        let spawn = &source[source.find("async fn spawn_session_handle(").unwrap()..];
+        let seed = spawn.find("Ok(None) => {").unwrap();
+        let kept = spawn.find("Ok(Some(_)) => {}").unwrap();
+        let written = spawn.find("write_session_policy(").unwrap();
+        let ok = spawn[written..].find("Ok(()) => {").unwrap() + written;
+        let notice = spawn.find("post_prod_read_notice(").unwrap();
+        assert!(kept < seed && seed < written && written < ok && ok < notice, "the notice must follow the seed's successful write");
+        assert_eq!(spawn.matches("post_prod_read_notice(").count(), 1);
+        let end = spawn.find("Install git hooks").unwrap();
+        assert!(notice < end);
+    }
+
     #[tokio::test]
     async fn delayed_spawn_drafts_do_not_write_through_close_or_rollback_on_either_connector() {
         for codex in [false, true] {

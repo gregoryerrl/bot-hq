@@ -2480,3 +2480,45 @@ async fn switching_a_reviewer_reposts_a_previously_read_body_to_its_fresh_contex
         .contains("review this outstanding decision again"));
     f.end().await;
 }
+
+/// Stage B (a): a session whose policy has an unfinished `prod_read` block
+/// is told ONCE, in its channel, and the row reaches the next turn's batch;
+/// a ready block or none posts nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unfinished_prod_read_block_is_said_once_and_reaches_the_next_turn() {
+    let f = Fixture::with_database(false, false).await;
+    let data = f.state.paths.data_dir.clone();
+    let root = data.join("library/projects/demo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("policy.yaml"),
+        "push_gate: ask\nprod_read:\n  engine: postgres\n  host: db.example\n  database: <database>\n  user: <database login>\n  password_file: /run/pw\n",
+    )
+    .unwrap();
+    let policy = crate::policy::Policy::resolve_at_root(&data, Some("demo"), Some(&root), None).unwrap();
+    let posted = crate::core::session::post_prod_read_notice(
+        &f.state.storage, &f.state.bridge, &data, "s1", Some("demo"), Some(&root), &policy,
+    )
+    .await
+    .unwrap();
+    assert!(posted.contains(&format!("`{}` (lines 2–7)", root.join("policy.yaml").display())), "{posted}");
+    assert!(posted.contains("placeholders for database, user."), "{posted}");
+    // A ready block, and no block, post nothing.
+    let mut ready = policy.clone();
+    ready.prod_read.as_mut().unwrap().database = "main".into();
+    ready.prod_read.as_mut().unwrap().user = "app".into();
+    for p in [ready, crate::policy::Policy::default()] {
+        assert!(crate::core::session::post_prod_read_notice(
+            &f.state.storage, &f.state.bridge, &data, "s1", Some("demo"), Some(&root), &p,
+        ).await.is_none());
+    }
+    let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE session_id = 's1' AND content LIKE '%prod_read` is not ready%'")
+        .fetch_one(f.state.storage.pool()).await.unwrap();
+    assert_eq!(notices, 1);
+    let mut f = f;
+    f.ring.send(SequencerCommand::Summon { participant_id: f.rows[0].id }).await.unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains("`prod_read` is not ready for project demo"), "{}", turn.message.content);
+    f.end().await;
+}

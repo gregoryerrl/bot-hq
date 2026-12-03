@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**An unfinished `prod_read` block is said at the start.** When a session starts for a project whose `prod_read:` block still holds `<…>` placeholders, its channel gets one notice naming the policy file's absolute path, the block's lines and the fields left to fill, and saying who fills them: the user at this Mac, or an agent proposing the values with `prod_read_configure`. A project without a block, or with a filled one, gets no notice.
+
 **Machine and account state in one read.** A delegated controller can use
 `app_control` with `{"action":"machine_state"}` to see the running build,
 disk and load, account expiry and limit observations, open sessions and

@@ -443,6 +443,36 @@ pub(crate) async fn resolve_session_project(
     }
 }
 
+/// The spawn notice for an unfinished `prod_read` block (Stage B): when the
+/// session's freshly seeded policy has a block that still holds `<…>`
+/// placeholders, one system row in its channel names the file, its lines,
+/// the fields, who fills them and the one-card way to propose them. A
+/// project with no block, or a ready one, gets nothing. Returns the text it
+/// posted, for the tests.
+pub(crate) async fn post_prod_read_notice(
+    storage: &Storage,
+    bridge: &SignalingBridge,
+    data_dir: &Path,
+    session_id: &str,
+    project: Option<&str>,
+    project_root: Option<&Path>,
+    policy: &crate::policy::Policy,
+) -> Option<String> {
+    let cfg = policy.prod_read.as_ref()?;
+    let not_ready = crate::policy::prod_read_setup::not_ready(data_dir, project, project_root, Some(session_id), cfg)?;
+    let text = not_ready.spawn_notice(project.unwrap_or("(none)"));
+    crate::core::post_system_notice(
+        storage,
+        Some(bridge),
+        session_id,
+        crate::storage::MessageKind::SystemNotice,
+        text.clone(),
+        None,
+    )
+    .await?;
+    Some(text)
+}
+
 async fn spawn_session_handle(
     session: Session,
     working_repo_path: Option<PathBuf>,
@@ -559,12 +589,29 @@ async fn spawn_session_handle(
                         policy: seed,
                         tool_gate,
                     };
-                    if let Err(err) = crate::policy::session_policy::write_session_policy(
+                    match crate::policy::session_policy::write_session_policy(
                         &paths.data_dir,
                         &session.id,
                         &sp,
                     ) {
-                        tracing::warn!(%err, session_id = %session.id, "failed to seed session-policy snapshot");
+                        Err(err) => {
+                            tracing::warn!(%err, session_id = %session.id, "failed to seed session-policy snapshot");
+                        }
+                        // The seed is the session's first: an unfinished
+                        // `prod_read` block is said ONCE, here — a re-spawn or
+                        // a restart finds the snapshot and posts nothing.
+                        Ok(()) => {
+                            post_prod_read_notice(
+                                &storage,
+                                &bridge,
+                                &paths.data_dir,
+                                &session.id,
+                                project.as_deref(),
+                                project_root.as_deref(),
+                                &sp.policy,
+                            )
+                            .await;
+                        }
                     }
                 }
                 Err(err) => tracing::warn!(
