@@ -108,6 +108,21 @@ impl GuiAdmission {
 
 /// The receipt path a supervisor gives the application it launches.
 pub(crate) const READY_ENV: &str = "BOT_HQ_RESTART_READY";
+/// How many seconds the launched application gives its planner before it
+/// reports itself degraded (or, for a candidate, not ready).
+pub(crate) const PATIENCE_ENV: &str = "BOT_HQ_RESTART_PATIENCE_SECS";
+
+/// What a receipt says. A receipt without `state` (the first protocol) is
+/// `ready`. `serving`: signaling accepts connections and the planner has not
+/// opened yet. `degraded`: signaling serves and the planner failed or did not
+/// open within the patience; `why` says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReadyState {
+    Ready,
+    Serving,
+    Degraded,
+}
 
 /// What a supervised launch writes once its data home is claimed, the
 /// planner has answered a read and signaling accepts connections. A process
@@ -122,6 +137,16 @@ pub(crate) struct ReadyReceipt {
     pub planner_schema: Option<i64>,
     #[serde(default)]
     pub signaling: Option<String>,
+    #[serde(default)]
+    pub state: Option<ReadyState>,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+impl ReadyReceipt {
+    pub(crate) fn state(&self) -> ReadyState {
+        self.state.unwrap_or(ReadyState::Ready)
+    }
 }
 
 pub struct Readiness {
@@ -130,9 +155,45 @@ pub struct Readiness {
 }
 
 impl Readiness {
+    /// The seconds the supervisor allows this launch's planner to open.
+    pub fn patience(&self) -> std::time::Duration {
+        let secs = std::env::var(PATIENCE_ENV)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| (1..=3600).contains(s))
+            .unwrap_or(55);
+        std::time::Duration::from_secs(secs)
+    }
+
     /// Called after the planner read and the signaling connection succeeded.
     /// The mapped image must still be the file at the launched path.
     pub fn announce(&self, planner_schema: i64, signaling: std::net::SocketAddr) -> Result<()> {
+        self.write(ReadyState::Ready, Some(planner_schema), signaling, None)
+    }
+
+    /// Signaling accepts connections; the planner has not opened yet.
+    pub fn announce_serving(&self, signaling: std::net::SocketAddr) -> Result<()> {
+        self.write(ReadyState::Serving, None, signaling, None)
+    }
+
+    /// Signaling serves, and the planner failed or did not open in time.
+    pub fn announce_degraded(&self, signaling: std::net::SocketAddr, why: &str) -> Result<()> {
+        // Bounded and on one line: the supervisor records it as a milestone.
+        let why: String = why
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(300)
+            .collect();
+        self.write(ReadyState::Degraded, None, signaling, Some(why))
+    }
+
+    fn write(
+        &self,
+        state: ReadyState,
+        planner_schema: Option<i64>,
+        signaling: std::net::SocketAddr,
+        why: Option<String>,
+    ) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ensure!(
             identity(&File::open(&self.image)?)? == loaded_image()?,
@@ -144,10 +205,13 @@ impl Readiness {
                 pid: std::process::id(),
                 image: self.image.clone(),
                 commit: crate::core::build_info::BuildManifest::current().commit,
-                planner_schema: Some(planner_schema),
+                planner_schema,
                 signaling: Some(signaling.to_string()),
+                state: Some(state),
+                why,
             },
-            true,
+            // Replaced as it progresses: serving, then ready or degraded.
+            false,
         )
     }
 }

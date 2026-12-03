@@ -3,6 +3,18 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/* Replace the receipt atomically, as the application does. */
+static int receipt(const char *ready, const char *image, const char *tail) {
+    char temp[4200];
+    int n = snprintf(temp, sizeof(temp), "%s.partial", ready);
+    if (n < 0 || (size_t)n >= sizeof(temp)) return 96;
+    FILE *out = fopen(temp, "w");
+    if (!out) return 97;
+    fprintf(out, "{\"pid\":%d,\"image\":\"%s\"%s}\n", (int)getpid(), image, tail);
+    if (fclose(out) || rename(temp, ready)) return 98;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *data = getenv("BOT_HQ_DATA_DIR");
     const char *ready = getenv("BOT_HQ_RESTART_READY");
@@ -21,16 +33,24 @@ int main(int argc, char **argv) {
     fprintf(out, "%s %d\n", BUILD_NAME, (int)getpid());
     if (fclose(out)) return 95;
     if (getenv(FAIL_KEY)) return 7;
-    /* A hung start: alive through the window, never serving. */
-    if (!getenv(HANG_KEY)) {
-        char temp[4200];
-        n = snprintf(temp, sizeof(temp), "%s.partial", ready);
-        if (n < 0 || (size_t)n >= sizeof(temp)) return 96;
-        out = fopen(temp, "w");
-        if (!out) return 97;
-        fprintf(out, "{\"pid\":%d,\"image\":\"%s\"}\n", (int)getpid(), argv[0]);
-        if (fclose(out) || rename(temp, ready)) return 98;
+    int r;
+    /* Signaling serves, the planner reports it cannot open. */
+    if (getenv(DEGRADE_KEY)) {
+        if ((r = receipt(ready, argv[0], ",\"state\":\"degraded\",\"why\":\"fixture planner unavailable\"")))
+            return r;
+        sleep(9);
+        return 0;
     }
+    /* Signaling serves; the planner opens after the window, or never. */
+    if (getenv(LATE_KEY) || getenv(SERVE_KEY)) {
+        if ((r = receipt(ready, argv[0], ",\"state\":\"serving\""))) return r;
+        sleep(6);
+        if (getenv(LATE_KEY) && (r = receipt(ready, argv[0], ",\"state\":\"ready\""))) return r;
+        sleep(3);
+        return 0;
+    }
+    /* A hung start: alive through the window, never serving. */
+    if (!getenv(HANG_KEY) && (r = receipt(ready, argv[0], ""))) return r;
     /* A rebuild replaces the installed file while this start serves. */
     if (getenv(REPLACE_KEY)) {
         char temp[4200];

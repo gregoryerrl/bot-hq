@@ -157,29 +157,46 @@ async fn finish_gui_shutdown(native:&Arc<bot_hq::native::handle::Handle<bot_hq::
     std::process::exit(0);
 }
 
-/// A supervised start is ready once the planner answers a read and the
-/// signaling server accepts a connection; only then is the receipt written.
+/// A supervised start reports `serving` once its signaling server accepts a
+/// connection, then `ready` once the planner answers a read. A planner that
+/// fails, or has not opened within the patience the supervisor gave, is
+/// reported `degraded`: the supervisor stops a candidate for that, and keeps
+/// a kept build running without its planner.
 #[cfg(unix)]
 async fn announce_restart_ready(
     native: &Arc<bot_hq::native::handle::Handle<bot_hq::native::area::Native>>,
     signaling: std::net::SocketAddr,
     ready: &bot_hq::restart::admission::Readiness,
 ) -> Result<()> {
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(55);
-    loop {
+    let patience = ready.patience();
+    let end = tokio::time::Instant::now() + patience;
+    tokio::net::TcpStream::connect(signaling).await?;
+    ready.announce_serving(signaling)?;
+    let opened = loop {
         match native.admit() {
             Ok(area) => {
-                area.projects().await?;
-                break;
+                break area
+                    .projects()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("the planner's first read failed: {e:#}"))
             }
             Err(bot_hq::native::handle::NotNow::Starting) if tokio::time::Instant::now() < end => {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            Err(not_now) => anyhow::bail!("the planner did not open: {not_now:?}"),
+            Err(bot_hq::native::handle::NotNow::Starting) => {
+                break Err(format!("the planner did not open within {} s", patience.as_secs()))
+            }
+            Err(not_now) => break Err(format!("the planner did not open: {not_now:?}")),
+        }
+    };
+    match opened {
+        Ok(()) => ready.announce(bot_hq::native::db::SCHEMA_VERSION, signaling),
+        Err(why) => {
+            ready.announce_degraded(signaling, &why)?;
+            anyhow::bail!(why)
         }
     }
-    tokio::net::TcpStream::connect(signaling).await?;
-    ready.announce(bot_hq::native::db::SCHEMA_VERSION, signaling)
 }
 
 fn run_gui(startup: &mut StartupState) -> Result<()> {
@@ -869,7 +886,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     rt_for_setup.spawn(async move {
                         match announce_restart_ready(&native, signaling, &ready).await {
                             Ok(()) => tracing::info!("restart: reported ready to the supervisor"),
-                            Err(e) => tracing::error!(error = %format!("{e:#}"), "restart: not ready; the supervisor will stop this start"),
+                            Err(e) => tracing::error!(error = %format!("{e:#}"), "restart: not ready; reported to the supervisor (a candidate is stopped, a kept build stays up without its planner)"),
                         }
                     });
                 }

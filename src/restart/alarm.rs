@@ -93,8 +93,28 @@ pub(super) fn message(
     attempt: &super::handover::Attempt,
     steps: &[Milestone],
 ) -> String {
-    let mut lines = vec![format!("bot-hq is down after restart {}.", record.id)];
-    let command = recovery(record, attempt);
+    compose(
+        format!("bot-hq is down after restart {}.", record.id),
+        recovery(record, attempt),
+        steps,
+    )
+}
+
+/// The kept build runs and serves sessions, but its planner did not open.
+/// No recovery command: it would refuse beside the running app.
+pub(super) fn degraded_message(record: &Record, steps: &[Milestone]) -> String {
+    compose(
+        format!(
+            "bot-hq is up without its planner after restart {}: sessions work, native tasks do not.",
+            record.id
+        ),
+        "Read restart_status in bot-hq for the reason.".into(),
+        steps,
+    )
+}
+
+fn compose(first: String, command: String, steps: &[Milestone]) -> String {
+    let mut lines = vec![first];
     // Only host milestone names and times go to the provider. Review text,
     // paths, git output, error detail and credentials never enter this message.
     let allowed = [
@@ -115,6 +135,8 @@ pub(super) fn message(
         "old-replaced",
         "db-kept-for-decision",
         "window-passed",
+        "old-ready-late",
+        "old-degraded",
         "crashed-after-window",
         "supervisor-failed",
     ];
@@ -495,6 +517,24 @@ pub(super) mod tests {
         )
         .unwrap();
         assert!(configured(b.path.to_str(), None).is_err());
+    }
+
+    #[test]
+    fn a_degraded_alarm_says_bot_hq_is_up_and_carries_no_reason_or_command() {
+        let b = Bench::new();
+        let steps = vec![Milestone {
+            step: "old-degraded".into(),
+            at: "2026-12-03T03:00:00Z".into(),
+            detail: "private planner reason".into(),
+        }];
+        let body = degraded_message(&b.record, &steps);
+        assert!(
+            body.starts_with("bot-hq is up without its planner"),
+            "{body}"
+        );
+        assert!(body.contains("03:00:00 UTC old-degraded"), "{body}");
+        assert!(!body.contains("private") && !body.contains("restart-recover"));
+        assert!(body.len() <= 1024);
     }
 
     #[tokio::test]

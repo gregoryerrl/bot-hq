@@ -48,6 +48,8 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
             | "old-replaced"
             | "window-passed"
             | "old-window-passed"
+            | "old-ready-late"
+            | "old-degraded"
             | "crashed-after-window"
             | "ended-unfinished"
             | "db-kept-for-decision" => last = Some(event),

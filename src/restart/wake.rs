@@ -87,6 +87,28 @@ impl LockedDebt {
 
 /// A replacement participant gets its own notice even if its starting
 /// cursor was seeded past an earlier participant's pending notice.
+/// What the requester is told when the kept build, not the candidate, ended
+/// the restart: on time (nothing added), late, or without its planner.
+fn kept_build(outcome: &str, steps: &[super::record::Milestone]) -> String {
+    match outcome {
+        "old-ready-late" => {
+            " The kept build runs; its planner opened after the startup window.".to_owned()
+        }
+        "old-degraded" => {
+            let why: String = steps
+                .iter()
+                .rev()
+                .find(|s| s.step == "old-degraded")
+                .map(|s| s.detail.chars().take(300).collect())
+                .unwrap_or_default();
+            format!(
+                " The kept build runs without its planner ({why}): sessions work, native tasks do not."
+            )
+        }
+        _ => String::new(),
+    }
+}
+
 pub(crate) async fn post_once(
     storage: &crate::storage::Storage,
     record: &Record,
@@ -114,8 +136,9 @@ pub(crate) async fn post_once(
     } else {
         "Use restart_status for the current main head.".into()
     };
+    let kept = kept_build(outcome, &steps);
     let body = format!(
-        "{key}Restart outcome {outcome} for commit {}. {source}",
+        "{key}Restart outcome {outcome} for commit {}.{kept} {source}",
         request.revision.commit
     );
     let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -145,4 +168,32 @@ pub(crate) async fn received(
 ) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM participant_deliveries WHERE participant_id=? AND message_id=? AND delivered_at IS NOT NULL AND withheld_reason IS NULL)")
         .bind(participant).bind(message).fetch_one(storage.pool()).await?)
+}
+
+#[cfg(test)]
+mod kept_build_tests {
+    use super::*;
+    use crate::restart::record::Milestone;
+
+    #[test]
+    fn the_notice_says_whether_the_kept_build_was_late_or_runs_without_its_planner() {
+        let step = |step: &str, detail: &str| Milestone {
+            step: step.into(),
+            at: "2026-12-03T03:00:00Z".into(),
+            detail: detail.into(),
+        };
+        assert_eq!(kept_build("old-window-passed", &[]), "");
+        assert!(kept_build("old-ready-late", &[]).contains("opened after the startup window"));
+        let late = [step(
+            "old-degraded",
+            "the planner did not open within 300 s of the launch",
+        )];
+        let said = kept_build("old-degraded", &late);
+        assert!(said.contains("without its planner (the planner did not open within 300 s"));
+        let failed = [step(
+            "old-degraded",
+            "the planner did not open: Unavailable(\"db\")",
+        )];
+        assert!(kept_build("old-degraded", &failed).contains("Unavailable"));
+    }
 }

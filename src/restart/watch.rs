@@ -71,6 +71,27 @@ impl Monitor {
     }
 }
 
+/// The one exception to "no alarm beside a running app": exactly the kept
+/// build this attempt recorded as running without its planner (its pid,
+/// birth and executable), and no other app of the installed executable.
+fn degraded_alone(attempt: &Attempt, apps: &[Process]) -> bool {
+    read_json::<Process>(&attempt.dir.join("degraded.json"))
+        .is_ok_and(|kept| apps.len() == 1 && apps[0] == kept)
+}
+
+/// This attempt is still the record's latest handover and was not ended on purpose.
+fn still_current(record: &Record, attempt: &Attempt, known: &[super::record::Milestone]) -> bool {
+    let updated = record.milestones().ok();
+    let latest = updated.as_deref().unwrap_or(known);
+    latest
+        .iter()
+        .rposition(|e| e.step == "handover-prepared")
+        .is_some_and(|i| {
+            latest[i].detail == attempt.id
+                && !latest[i..].iter().any(|e| e.step == "ended-deliberately")
+        })
+}
+
 fn disarmed(record: &Record, attempt: &Attempt) -> Result<bool> {
     Ok(record.dir.join("disarm").try_exists()?
         || matches!(attempt.decision(), Ok(Some(Verdict::Abort))))
@@ -116,6 +137,33 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
         let current = &steps[start..];
         let has = |name: &str| current.iter().any(|s| s.step == name);
         let apps = installed_apps(&request.main_repo).ok();
+        if has("old-degraded") && apps.as_deref().is_some_and(|a| degraded_alone(attempt, a)) {
+            let (Some(path), Some(transport)) = (&request.alarm_env, &transport) else {
+                record.mark("alarm-disabled", "running without its planner")?;
+                return Ok(());
+            };
+            let eligible = || -> Result<bool> {
+                Ok(!disarmed(record, attempt).unwrap_or(true)
+                    && still_current(record, attempt, &steps)
+                    && installed_apps(&request.main_repo)
+                        .is_ok_and(|a| degraded_alone(attempt, &a)))
+            };
+            if sender
+                .send(
+                    record,
+                    path,
+                    transport,
+                    &alarm::degraded_message(record, &steps),
+                    Duration::from_secs(30),
+                    eligible,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let gone = read_json::<Process>(&attempt.dir.join("supervisor.ready"))
             .ok()
             .filter(|p| {
@@ -143,7 +191,7 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
             apps.as_deref(),
             gone,
             terminal,
-            has("window-passed") || has("old-window-passed"),
+            has("window-passed") || has("old-window-passed") || has("old-ready-late"),
             has("ended-deliberately")
                 || (has("stop-failed") && apps.as_ref().is_some_and(|a| !a.is_empty())),
         );
@@ -155,19 +203,9 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
                     return Ok(());
                 };
                 let eligible = || -> Result<bool> {
-                    if disarmed(record, attempt).unwrap_or(true) {
-                        return Ok(false);
-                    }
-                    let updated = record.milestones().ok();
-                    let latest = updated.as_deref().unwrap_or(&steps);
-                    let current = latest.iter().rposition(|e| e.step == "handover-prepared");
-                    if current.is_none_or(|i| {
-                        latest[i].detail != attempt.id
-                            || latest[i..].iter().any(|e| e.step == "ended-deliberately")
-                    }) {
-                        return Ok(false);
-                    }
-                    Ok(installed_apps(&request.main_repo).is_ok_and(|apps| apps.is_empty()))
+                    Ok(!disarmed(record, attempt).unwrap_or(true)
+                        && still_current(record, attempt, &steps)
+                        && installed_apps(&request.main_repo).is_ok_and(|apps| apps.is_empty()))
                 };
                 if sender
                     .send(
@@ -197,10 +235,13 @@ pub(super) async fn after_supervision(
     failed: bool,
     transport: impl FnOnce() -> Result<Pushover>,
 ) -> Result<()> {
-    let crashed = record.milestones().is_ok_and(|steps| {
-        super::status::outcome(&steps).is_some_and(|m| m.step == "crashed-after-window")
-    });
-    if failed || crashed {
+    let outcome = record
+        .milestones()
+        .ok()
+        .and_then(|steps| super::status::outcome(&steps).map(|m| m.step.clone()));
+    let crashed = outcome.as_deref() == Some("crashed-after-window");
+    let degraded = outcome.as_deref() == Some("old-degraded");
+    if failed || crashed || degraded {
         stand_in(record, attempt, &transport()?).await?;
     }
     Ok(())
@@ -222,17 +263,29 @@ pub(super) async fn stand_in(
         return Ok(());
     };
     record.mark("watch-stand-in", "the watch of this attempt is gone")?;
+    let steps = record.milestones().unwrap_or_default();
+    let degraded = super::status::outcome(&steps).is_some_and(|m| m.step == "old-degraded");
     let eligible = || -> Result<bool> {
         Ok(!disarmed(record, attempt).unwrap_or(true)
-            && installed_apps(&request.main_repo).is_ok_and(|apps| apps.is_empty()))
+            && installed_apps(&request.main_repo).is_ok_and(|apps| {
+                if degraded {
+                    degraded_alone(attempt, &apps)
+                } else {
+                    apps.is_empty()
+                }
+            }))
     };
-    let steps = record.milestones().unwrap_or_default();
+    let body = if degraded {
+        alarm::degraded_message(record, &steps)
+    } else {
+        alarm::message(record, attempt, &steps)
+    };
     Sender::default()
         .send(
             record,
             path,
             transport,
-            &alarm::message(record, attempt, &steps),
+            &body,
             Duration::from_secs(30),
             eligible,
         )
@@ -243,6 +296,46 @@ pub(super) async fn stand_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_recorded_kept_build_running_alone_may_be_alarmed_as_degraded() {
+        use crate::restart::record::{tests::request, Owner};
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        let attempt = Attempt::seal(
+            &owner,
+            &record,
+            Process::current().unwrap(),
+            vec![],
+            "b".repeat(64),
+            "a".repeat(64),
+        )
+        .unwrap();
+        let kept = Process::current().unwrap();
+        assert!(
+            !degraded_alone(&attempt, std::slice::from_ref(&kept)),
+            "nothing recorded"
+        );
+        write_json(&attempt.dir.join("degraded.json"), &kept, true).unwrap();
+        assert!(degraded_alone(&attempt, std::slice::from_ref(&kept)));
+        assert!(
+            !degraded_alone(&attempt, &[]),
+            "it is down: the usual alarm"
+        );
+        let other = Process {
+            pid: kept.pid + 1,
+            ..kept.clone()
+        };
+        assert!(!degraded_alone(&attempt, &[kept.clone(), other.clone()]));
+        assert!(!degraded_alone(&attempt, &[other]));
+        let reborn = Process {
+            start: "another birth".into(),
+            ..kept.clone()
+        };
+        assert!(!degraded_alone(&attempt, &[reborn]));
+        owner.release().unwrap();
+    }
     #[test]
     fn an_unqualified_candidate_cannot_disarm_the_watch_after_supervisor_loss() {
         use crate::restart::{

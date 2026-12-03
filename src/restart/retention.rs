@@ -345,6 +345,8 @@ fn settled(record: &Record) -> Result<Option<Settled>> {
         outcome.step.as_str(),
         "window-passed"
             | "old-window-passed"
+            | "old-ready-late"
+            | "old-degraded"
             | "cancelled"
             | "gave-up"
             | "build-failed"

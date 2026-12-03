@@ -1,6 +1,6 @@
 //! The detached process from the kept executable. The supervisor never sends
 //! an alarm. All application launches use the original in-memory environment.
-use super::admission::Replacement;
+use super::admission::{ReadyState, Replacement};
 use super::handover::{Attempt, Verdict};
 use super::install::{backup_planner, schemas, StagedBinary};
 use super::procs::{installed_apps, retire_legacy, Process};
@@ -24,6 +24,9 @@ struct Timing {
     stop: Duration,
     legacy: Duration,
     window: Duration,
+    /// How long a kept build whose signaling serves may take to open its
+    /// planner before it is recorded as running without it.
+    late: Duration,
     monitor: Duration,
     /// How long a passing process of the installed executable may delay a
     /// launch before it counts as a running application.
@@ -37,6 +40,7 @@ const TIMING: Timing = Timing {
     stop: Duration::from_secs(600),
     legacy: Duration::from_secs(20),
     window: Duration::from_secs(60),
+    late: Duration::from_secs(300),
     monitor: Duration::from_secs(1800),
     absent: Duration::from_secs(15),
 };
@@ -155,7 +159,23 @@ impl Supervisor<'_> {
     }
 
     /// Called only after `require_absent` has waited out passing processes.
-    fn launch(&self, sha: &str, admission: Replacement, ready: &Path) -> Result<Child> {
+    fn launch(
+        &self,
+        sha: &str,
+        admission: Replacement,
+        ready: &Path,
+        candidate: bool,
+    ) -> Result<Child> {
+        // The app's own planner patience ends a margin before this side's.
+        let bound = if candidate {
+            self.timing.window
+        } else {
+            self.timing.late.max(self.timing.window)
+        };
+        let patience = bound
+            .saturating_sub(Duration::from_secs(5))
+            .as_secs()
+            .max(1);
         ensure!(
             file_hash(&self.binary)? == sha,
             "installed executable changed before launch"
@@ -177,6 +197,7 @@ impl Supervisor<'_> {
             .env("BOT_HQ_DATA_DIR", data)
             .env("BOT_HQ_RESTART_ID", &self.record.id)
             .env(super::admission::READY_ENV, ready)
+            .env(super::admission::PATIENCE_ENV, patience.to_string())
             .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
             .stdin(admission.into_child_input())
             .stdout(log.try_clone()?)
@@ -197,7 +218,8 @@ impl Supervisor<'_> {
             .as_nanos();
         let receipt = self.attempt.dir.join(format!("ready-{kind}-{nonce}.json"));
         self.require_absent().await?;
-        let mut child = self.launch(sha, admission, &receipt)?;
+        let launched = Instant::now();
+        let mut child = self.launch(sha, admission, &receipt, candidate)?;
         self.candidate_started |= candidate;
         self.record.mark(
             if candidate {
@@ -207,11 +229,19 @@ impl Supervisor<'_> {
             },
             &child.id().to_string(),
         )?;
-        let end = Instant::now() + self.timing.window;
+        // A candidate must be ready inside the window. A kept build whose
+        // signaling serves is kept running: it may still become ready (late)
+        // until `late`, or it reports, or is found, without its planner.
+        let window_end = launched + self.timing.window;
+        let late_end = launched + self.timing.late.max(self.timing.window);
         let mut ready = false;
+        let mut late = false;
+        let mut said = None;
         loop {
-            if !ready && self.serving(&receipt, &child)? {
+            said = self.receipt(&receipt, &child)?.or(said);
+            if !ready && matches!(&said, Some((ReadyState::Ready, _))) {
                 ready = true;
+                late = Instant::now() > window_end;
                 self.record
                     .mark(&format!("{kind}-ready"), &child.id().to_string())?;
             }
@@ -226,18 +256,20 @@ impl Supervisor<'_> {
                 )?;
                 bail!("application exited inside the startup window ({status})");
             }
-            if Instant::now() >= end {
+            let now = Instant::now();
+            let degraded = matches!(&said, Some((ReadyState::Degraded, _)));
+            let end = match &said {
+                _ if ready || candidate => window_end,
+                Some((ReadyState::Serving, _)) => late_end,
+                _ => window_end,
+            };
+            if (!candidate && degraded) || (ready && now >= window_end) || now >= end {
                 break;
             }
-            sleep(
-                self.timing
-                    .poll
-                    .min(end.saturating_duration_since(Instant::now())),
-            )
-            .await;
+            sleep(self.timing.poll.min(end.saturating_duration_since(now))).await;
         }
-        // A receipt is read once; at the window's end the same child must
-        // still run, from the very file this supervisor verified and started.
+        // A receipt is read once; at the end the same child must still run,
+        // from the very file this supervisor verified and started.
         if let Some(status) = child.try_wait()? {
             self.record.mark(
                 if candidate {
@@ -249,67 +281,107 @@ impl Supervisor<'_> {
             )?;
             bail!("application exited at the end of the startup window ({status})");
         }
-        let failure = if !ready && !self.serving(&receipt, &child)? {
-            // Alive is not serving: a start that hangs before its planner
-            // and signaling answer is stopped and treated as a failed start.
-            Some((
-                "unready",
-                "did not report ready inside the startup window".to_owned(),
-            ))
-        } else {
-            match file_hash(&self.binary) {
-                Ok(now) if now == sha => None,
-                found => Some((
-                    "replaced",
-                    format!(
-                        "installed executable changed inside the startup window (now {})",
-                        found.map_or_else(|e| format!("unreadable: {e:#}"), |h| h)
-                    ),
-                )),
-            }
-        };
-        if let Some((step, why)) = failure {
-            // The file is left as found: recovery restores only this
-            // handover's own builds and keeps any other for a person.
-            let status = match stop_group(&mut child, self.timing.poll).await {
-                Ok(status) => status,
-                Err(error) => {
-                    self.record
-                        .mark(&format!("{kind}-stop-unconfirmed"), &format!("{error:#}"))?;
-                    return Err(error.context(StopUnconfirmed));
-                }
-            };
-            self.record
-                .mark(&format!("{kind}-{step}"), &format!("{why}; {status}"))?;
-            bail!("application {why} ({status})");
-        }
-        self.record.mark(
-            if candidate {
+        let outcome = match (&said, ready) {
+            (_, true) => Ok(if candidate {
                 "window-passed"
+            } else if late {
+                "old-ready-late"
             } else {
                 "old-window-passed"
-            },
-            &child.id().to_string(),
-        )?;
+            }),
+            (Some((ReadyState::Degraded, why)), false) if !candidate => Err(why
+                .clone()
+                .unwrap_or_else(|| "the planner did not open".into())),
+            (Some((ReadyState::Serving, _)), false) if !candidate => Err(format!(
+                "the planner did not open within {} s of the launch",
+                self.timing.late.as_secs()
+            )),
+            _ => {
+                return Err(self
+                    .failed_start(
+                        &mut child,
+                        kind,
+                        "unready",
+                        "did not report ready inside the startup window".into(),
+                    )
+                    .await)
+            }
+        };
+        match file_hash(&self.binary) {
+            Ok(now) if now == sha => (),
+            found => {
+                let why = format!(
+                    "installed executable changed inside the startup window (now {})",
+                    found.unwrap_or_else(|e| format!("unreadable: {e:#}"))
+                );
+                return Err(self.failed_start(&mut child, kind, "replaced", why).await);
+            }
+        }
+        match outcome {
+            Ok(step) => self.record.mark(step, &child.id().to_string())?,
+            Err(why) => {
+                // The alarm may go while exactly this process runs.
+                let process = super::procs::observe(child.id())?
+                    .context("the kept build ended while it was recorded")?
+                    .0;
+                write_json(&self.attempt.dir.join("degraded.json"), &process, true)?;
+                self.record.mark("old-degraded", &why)?;
+            }
+        }
         if let Some(owner) = self.owner.take() {
             owner.release()?;
         }
         Ok(child)
     }
 
-    /// The launched process itself reported that it serves, from the
-    /// executable this supervisor verified and started.
-    fn serving(&self, receipt: &Path, child: &Child) -> Result<bool> {
+    /// Stop a start that did not qualify, then record why. The file is
+    /// left as found: recovery restores only this handover's own builds.
+    async fn failed_start(
+        &mut self,
+        child: &mut Child,
+        kind: &str,
+        step: &str,
+        why: String,
+    ) -> anyhow::Error {
+        let status = match stop_group(child, self.timing.poll).await {
+            Ok(status) => status,
+            Err(error) => {
+                if let Err(e) = self
+                    .record
+                    .mark(&format!("{kind}-stop-unconfirmed"), &format!("{error:#}"))
+                {
+                    return e;
+                }
+                return error.context(StopUnconfirmed);
+            }
+        };
+        if let Err(e) = self
+            .record
+            .mark(&format!("{kind}-{step}"), &format!("{why}; {status}"))
+        {
+            return e;
+        }
+        anyhow::anyhow!("application {why} ({status})")
+    }
+
+    /// What the launched process itself reported, from the executable this
+    /// supervisor verified and started; `None` without a valid receipt.
+    fn receipt(
+        &self,
+        receipt: &Path,
+        child: &Child,
+    ) -> Result<Option<(ReadyState, Option<String>)>> {
         match receipt.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
             Ok(_) => (),
         }
         let Ok(said) = read_json::<super::admission::ReadyReceipt>(receipt) else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(said.pid == child.id()
+        Ok((said.pid == child.id()
             && said.image.canonicalize().ok() == self.binary.canonicalize().ok())
+        .then(|| (said.state(), said.why.clone())))
     }
 
     async fn install(&mut self) -> Result<Child> {
@@ -815,7 +887,18 @@ pub(super) async fn manual_recovery(
             record.dir.display()
         )
     })?;
-    println!("Kept build passed its startup window (pid {}).", child.id());
+    let steps = record.milestones().unwrap_or_default();
+    match super::status::outcome(&steps).map(|m| (m.step.as_str(), m.detail.as_str())) {
+        Some(("old-degraded", why)) => println!(
+            "Kept build runs without its planner (pid {}): {why}. Sessions work, native tasks do not.",
+            child.id()
+        ),
+        Some(("old-ready-late", _)) => println!(
+            "Kept build passed its startup window late (pid {}): its planner opened after the window.",
+            child.id()
+        ),
+        _ => println!("Kept build passed its startup window (pid {}).", child.id()),
+    }
     Ok(())
 }
 
@@ -832,15 +915,13 @@ mod tests {
         BINARIES
             .get_or_init(|| {
                 let dir = tempfile::tempdir().unwrap();
-                for (name, key, hang, replace) in [
-                    ("old", "FAIL_OLD", "HANG_OLD", "REPLACE_OLD"),
-                    ("new", "FAIL_NEW", "HANG_NEW", "REPLACE_NEW"),
-                ] {
+                for (name, tag) in [("old", "OLD"), ("new", "NEW")] {
                     let out = Command::new("cc")
                         .arg(format!("-DBUILD_NAME=\"{name}\""))
-                        .arg(format!("-DFAIL_KEY=\"{key}\""))
-                        .arg(format!("-DHANG_KEY=\"{hang}\""))
-                        .arg(format!("-DREPLACE_KEY=\"{replace}\""))
+                        .args(
+                            ["FAIL", "HANG", "REPLACE", "DEGRADE", "LATE", "SERVE"]
+                                .map(|key| format!("-D{key}_KEY=\"{key}_{tag}\"")),
+                        )
                         .arg(
                             Path::new(env!("CARGO_MANIFEST_DIR"))
                                 .join("tests/fixtures/restart-application.c"),
@@ -977,6 +1058,7 @@ mod tests {
                 stop: Duration::from_millis(60),
                 legacy: Duration::from_millis(50),
                 window: Duration::from_secs(5),
+                late: Duration::from_millis(7500),
                 monitor: Duration::from_secs(4),
                 absent: Duration::from_millis(200),
             };
@@ -1256,6 +1338,7 @@ mod tests {
                 stop: Duration::from_millis(60),
                 legacy: Duration::from_millis(50),
                 window: Duration::from_secs(5),
+                late: Duration::from_millis(7500),
                 monitor: Duration::from_secs(4),
                 absent: Duration::from_millis(200),
             },
@@ -1393,6 +1476,105 @@ mod tests {
             f.none_left(),
             "the start beside a replaced file was stopped"
         );
+    }
+
+    fn detail(f: &Fixture, word: &str) -> String {
+        f.record
+            .milestones()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.step == word)
+            .map(|m| m.detail)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_kept_build_whose_planner_opens_after_the_window_passes_late() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW", "LATE_OLD"])
+            .await
+            .unwrap();
+        assert_eq!(f.launches(), "new\nold\n");
+        assert!(f.marked("old-ready") && f.marked("old-ready-late"));
+        assert!(!f.marked("old-window-passed") && !f.marked("old-unready"));
+        assert!(!f.marked("old-degraded"));
+        let steps = f.record.milestones().unwrap();
+        assert_eq!(
+            crate::restart::status::outcome(&steps).unwrap().step,
+            "old-ready-late"
+        );
+        assert!(!Owner::is_held(&f.local).unwrap());
+        assert!(f.none_left());
+    }
+
+    #[tokio::test]
+    async fn a_kept_build_without_its_planner_stays_up_and_is_recorded_degraded() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW", "DEGRADE_OLD"])
+            .await
+            .unwrap();
+        assert_eq!(f.launches(), "new\nold\n");
+        assert!(f.marked("old-degraded") && !f.marked("old-unready"));
+        assert!(detail(&f, "old-degraded").contains("fixture planner unavailable"));
+        assert!(!f.marked("old-window-passed"));
+        // Its process is kept for the alarm, which may go while it runs.
+        let kept: Process = read_json(&f.attempt.dir.join("degraded.json")).unwrap();
+        let pid = fs::read_to_string(f.root.path().join("pids"))
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("old ").map(|p| p.parse::<u32>().unwrap()))
+            .unwrap();
+        assert_eq!(kept.pid, pid);
+        // It still runs after supervision ended: nothing stopped it.
+        let alive = matches!(kept.has_exited(), Ok(false));
+        // SAFETY: the fixture's kept build, by the pid this test recorded.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        assert!(alive, "the kept build was left running");
+        let steps = f.record.milestones().unwrap();
+        assert_eq!(
+            crate::restart::status::outcome(&steps).unwrap().step,
+            "old-degraded"
+        );
+        // Recorded at once, not at the window's end.
+        let at = |word: &str| {
+            let m = steps.iter().find(|m| m.step == word).unwrap();
+            chrono::DateTime::parse_from_rfc3339(&m.at).unwrap()
+        };
+        assert!((at("old-degraded") - at("launched-old")).num_milliseconds() < 4000);
+        assert!(!Owner::is_held(&f.local).unwrap());
+        // Killed above; unreaped (its handle was dropped), so a zombie.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(kept.has_exited(), Ok(true)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(kept.has_exited(), Ok(true)));
+    }
+
+    #[tokio::test]
+    async fn a_kept_build_whose_planner_never_opens_is_degraded_at_the_late_bound() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW", "SERVE_OLD"])
+            .await
+            .unwrap();
+        assert!(f.marked("old-degraded") && !f.marked("old-ready"));
+        assert!(
+            detail(&f, "old-degraded").contains("did not open"),
+            "{}",
+            detail(&f, "old-degraded")
+        );
+        assert!(f.none_left());
+    }
+
+    #[tokio::test]
+    async fn a_candidate_without_its_planner_is_still_a_failed_start() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["DEGRADE_NEW"])
+            .await
+            .unwrap();
+        assert_eq!(f.launches(), "new\nold\n");
+        assert!(f.marked("candidate-unready") && !f.marked("window-passed"));
+        assert!(f.marked("restored") && f.marked("old-window-passed"));
+        assert!(f.none_left());
     }
 
     #[tokio::test]
