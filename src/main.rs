@@ -168,6 +168,8 @@ struct StartupState {
 async fn finish_gui_shutdown(native:&Arc<bot_hq::native::handle::Handle<bot_hq::native::area::Native>>) {
     bot_hq::agents::spawn::reap_all_children();
     bot_hq::tauri_cmd::native::see_out_on_signal(native,bot_hq::tauri_cmd::native::EXIT_BUDGET).await;
+    #[cfg(unix)]
+    bot_hq::restart::admission::mark_deliberate_end();
     std::process::exit(0);
 }
 
@@ -915,7 +917,13 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         // callback that does nothing. Ours sees the native area out at the
         // loop's exit, on this thread, and leaves every other event alone.
         .run(move |_app, event| {
-            let _ = bot_hq::tauri_cmd::native::see_out_at_exit(&rt_for_exit, &native_for_exit, &event, bot_hq::tauri_cmd::native::EXIT_BUDGET);
+            let exiting = bot_hq::tauri_cmd::native::see_out_at_exit(&rt_for_exit, &native_for_exit, &event, bot_hq::tauri_cmd::native::EXIT_BUDGET);
+            #[cfg(unix)]
+            if exiting.is_some() {
+                bot_hq::restart::admission::mark_deliberate_end();
+            }
+            #[cfg(not(unix))]
+            let _ = exiting;
         });
 
     // The loop above does not come back: the process exits from inside it.

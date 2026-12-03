@@ -1,7 +1,7 @@
 //! Bounded reads of the durable restart record. A later alarm or delivery
 //! milestone does not erase the already observed installation outcome.
 use super::record::{read_json, Milestone, Recipient, Record};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -168,6 +168,57 @@ pub(crate) fn settle_serving_candidate(
     })();
     owner.release()?;
     settled
+}
+
+/// A supervisor writes `ended-deliberately` when its app exits cleanly, and
+/// the watch then finishes. A candidate that settled its record itself
+/// (`candidate-serving-unsupervised`) has no supervisor left to say so, so
+/// it says so itself on a clean exit (a quit, a signal, the next restart's
+/// handover): otherwise its watch would alarm about this record on the next
+/// outage, beside that outage's own record. Only the record this process
+/// reported `ready` to and settled under its own pid is marked; a crash
+/// writes nothing and leaves the watch armed.
+pub(crate) fn mark_deliberate_end(
+    announced: Option<&(String, std::path::PathBuf)>,
+) -> Result<bool> {
+    let Some((id, receipt)) = announced else {
+        return Ok(false);
+    };
+    let local = receipt
+        .ancestors()
+        .nth(4)
+        .context("restart receipt is outside a data home")?;
+    let record = Record::open(local, id)?;
+    ensure!(
+        receipt.ancestors().nth(2) == Some(record.dir.as_path()),
+        "restart receipt is outside its record"
+    );
+    let me = std::process::id();
+    let steps = record.milestones()?;
+    let Some(at) = steps
+        .iter()
+        .rposition(|e| e.step == "candidate-serving-unsupervised")
+    else {
+        return Ok(false);
+    };
+    let settled_by_me = outcome(&steps).is_some_and(|o| std::ptr::eq(o, &steps[at]))
+        && steps[at].detail.starts_with(&format!("pid {me}:"));
+    if !settled_by_me || steps[at..].iter().any(|e| e.step == "ended-deliberately") {
+        return Ok(false);
+    }
+    // Brief contention with the watch or housekeeping on the record's lock.
+    let detail = format!("pid {me}: the new build that settled this restart exited cleanly");
+    let mut tries = 0;
+    loop {
+        match record.try_mark("ended-deliberately", &detail) {
+            Ok(()) => return Ok(true),
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn alarm(record: &Record, enabled: bool, steps: &[Milestone]) -> Result<Value> {
@@ -395,6 +446,61 @@ mod tests {
         )
         .unwrap();
         assert!(!settles(Some(&announced)));
+    }
+
+    #[test]
+    fn a_candidate_that_settled_its_record_marks_its_own_clean_end() {
+        let local = tempfile::tempdir().unwrap();
+        let (record, _, receipt) = unsupervised_candidate(local.path());
+        let announced = (record.id.clone(), receipt);
+        assert!(settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
+        assert!(mark_deliberate_end(Some(&announced)).unwrap());
+        let steps = record.milestones().unwrap();
+        let last = steps.last().unwrap();
+        assert_eq!(last.step, "ended-deliberately");
+        assert!(last.detail.contains(&format!("pid {}", std::process::id())));
+        // The outcome stands; its watch now sees a deliberate end.
+        assert_eq!(
+            outcome(&steps).unwrap().step,
+            "candidate-serving-unsupervised"
+        );
+        // Once only.
+        assert!(!mark_deliberate_end(Some(&announced)).unwrap());
+        let marks = record.milestones().unwrap();
+        assert_eq!(marks.len(), steps.len());
+    }
+
+    #[test]
+    fn a_clean_end_marks_only_a_record_this_process_settled_itself() {
+        let local = tempfile::tempdir().unwrap();
+        let (record, _, receipt) = unsupervised_candidate(local.path());
+        let announced = (record.id.clone(), receipt);
+        let unchanged = |record: &Record| {
+            assert!(!record
+                .milestones()
+                .unwrap()
+                .iter()
+                .any(|s| s.step == "ended-deliberately"));
+        };
+        // Not a supervised launch that reported ready.
+        assert!(!mark_deliberate_end(None).unwrap());
+        // Not settled by itself: its supervisor ends the record.
+        assert!(!mark_deliberate_end(Some(&announced)).unwrap());
+        unchanged(&record);
+        record.mark("window-passed", "1").unwrap();
+        assert!(!mark_deliberate_end(Some(&announced)).unwrap());
+        unchanged(&record);
+        // Settled by another process.
+        let local = tempfile::tempdir().unwrap();
+        let (record, _, receipt) = unsupervised_candidate(local.path());
+        record
+            .mark(
+                "candidate-serving-unsupervised",
+                &format!("pid {}: the new build serves", std::process::id() + 1),
+            )
+            .unwrap();
+        assert!(!mark_deliberate_end(Some(&(record.id.clone(), receipt))).unwrap());
+        unchanged(&record);
     }
 
     #[test]

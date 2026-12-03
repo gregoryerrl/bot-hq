@@ -163,6 +163,23 @@ pub(crate) fn announced_ready() -> Option<&'static (String, PathBuf)> {
     ANNOUNCED_READY.get()
 }
 
+/// Called on each clean exit of the GUI (a quit, a signal, a restart's
+/// handover): a candidate that settled its own restart record marks that it
+/// ended on purpose, so that record's watch finishes instead of alarming on
+/// the next outage. A crash never gets here and leaves the watch armed.
+pub fn mark_deliberate_end() {
+    match super::status::mark_deliberate_end(announced_ready()) {
+        Ok(true) => {
+            tracing::info!("restart: marked the clean end on the restart this build settled")
+        }
+        Ok(false) => (),
+        Err(e) => tracing::warn!(
+            error = %format!("{e:#}"),
+            "restart: could not mark the clean end on the restart this build settled"
+        ),
+    }
+}
+
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Called first thing in `main`: the planner's patience counts from here,
