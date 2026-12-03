@@ -471,7 +471,7 @@ fn checkout_build(command: &str, repo: &Path) -> bool {
 
 /// Processes of `listed` (pid, command line) that are builds or launchers
 /// working in `repo` or anywhere below it. One whose working directory cannot
-/// be read while it still runs counts as one. A census, not a lock: an
+/// be read while it still runs (not exiting, not a zombie) counts as one. A census, not a lock: an
 /// unmodified launcher can start right after it.
 fn builds_in(
     repo: &Path,
@@ -491,7 +491,11 @@ fn builds_in(
                     found.push(format!("pid {pid}"));
                 }
             }
-            None if !gone(*pid) => found.push(format!("pid {pid} (working directory unreadable)")),
+            // An exiting or zombie process answers signal 0 but not
+            // proc_pidinfo: it has ended, it is not unreadable.
+            None if !gone(*pid) && !ending(*pid) => {
+                found.push(format!("pid {pid} (working directory unreadable)"))
+            }
             None => (),
         }
     }
@@ -1206,6 +1210,26 @@ mod tests {
             "a gone process"
         );
         assert!(checkout_builds(&repo).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ending_build_whose_directory_cannot_be_read_does_not_count() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // Killed and not reaped: a zombie still answers signal 0.
+        child.kill().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ending(child.id()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let listed = [(child.id(), "cargo build --release".to_owned())];
+        let found = builds_in(repo.path(), &listed, |_| None);
+        child.wait().unwrap();
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
