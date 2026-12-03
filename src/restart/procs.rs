@@ -180,10 +180,11 @@ pub fn observe(pid: u32) -> Result<Option<(Process, u32)>> {
         if before.zombie {
             return Ok(None);
         }
-        // A deleted executable (ENOENT) is identified by the path it was
-        // started from; birth is checked on both sides of either read.
+        // On macOS a deleted executable (ENOENT) is identified by the path
+        // it was started from; birth is checked on both sides of either
+        // read. Linux names it `<path> (deleted)`, and ENOENT there means gone.
         let program = match program(pid) {
-            Err(error) if unlinked_image(&error) => {
+            Err(error) if cfg!(target_os = "macos") && unlinked_image(&error) => {
                 exec_path(pid).map(|p| real_prefix(&p)).with_context(|| {
                     format!(
                         "process {pid}'s executable was deleted and the path it was \
