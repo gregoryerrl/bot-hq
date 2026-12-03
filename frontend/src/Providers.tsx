@@ -84,6 +84,9 @@ const CL_KEYS = [
   "list_projects",
   "cl_folder_search",
   "cl_read_file",
+  // The policy editor's `prod_read` marker: a Raw YAML save, or an approved
+  // `prod_read_configure` write, changes the file it reads.
+  "get_project_prod_read_readiness",
 ] as const;
 // Project registry (register/unregister) and session creation (the dialog and
 // plugin-created sessions alike, `session:created`) are DB-only changes nothing

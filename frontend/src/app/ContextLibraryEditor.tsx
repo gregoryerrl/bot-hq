@@ -251,7 +251,7 @@ export function ProdReadMarker({ project }: { project: string }) {
     >
       prod_read is not ready: {data.fields.join(", ")} still placeholder{data.fields.length === 1 ? "" : "s"} in{" "}
       {data.path}
-      {lines}. Fill them here, or an agent proposes the values with prod_read_configure (one approval card).
+      {lines}. Fill them in that file, or an agent proposes the values with prod_read_configure (one approval card).
     </p>
   );
 }

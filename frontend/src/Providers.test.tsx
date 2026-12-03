@@ -118,6 +118,17 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(client!.getQueryState(key)?.isInvalidated).toBe(true);
   });
 
+  it("refreshes the prod_read marker when a library file changes", async () => {
+    let client: import("@tanstack/react-query").QueryClient | undefined;
+    function Probe() { client = useQueryClient(); return null; }
+    render(<Providers><Probe /></Providers>);
+    await waitFor(() => expect(handlers.has("cl:changed")).toBe(true));
+    const key = ["get_project_prod_read_readiness", { project: "p" }];
+    client!.setQueryData(key, { fields: ["database"], path: "/x/policy.yaml", start_line: 1, end_line: 3 });
+    emit("cl:changed", { project: "p" });
+    expect(client!.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   it("refreshes configuration queries after a delegated settings change", async () => {
     let client: import("@tanstack/react-query").QueryClient | undefined;
     function Probe() { client = useQueryClient(); return null; }

@@ -52,6 +52,7 @@ pub async fn set_general_policy(
 ) -> Result<(), AppError> {
     let dd = data_dir(&bridge)?;
     let path = policy::general_policy_path(&dd);
+    let policy = keep_stored_prod_read(policy, &path);
     policy::write_policy_file(&path, &policy)?;
     policy::audit::record_policy_write(&dd, &path)?;
     Ok(())
@@ -110,6 +111,17 @@ pub async fn resolve_policy_preset_offer(
 ) -> Result<(), AppError> {
     let dd = data_dir(&bridge)?;
     resolve_policy_offer_inner(&storage, &dd, install).await
+}
+
+/// The settings forms have no `prod_read` controls, so a form's draft carries
+/// whatever block it loaded — possibly one an approved `prod_read_configure`
+/// has replaced since. A form save keeps the block the file holds NOW (none
+/// stays none); an unreadable file keeps the form's, as a save always did.
+fn keep_stored_prod_read(mut incoming: Policy, path: &std::path::Path) -> Policy {
+    if let Ok(stored) = policy::read_policy_file(path) {
+        incoming.prod_read = stored.prod_read;
+    }
+    incoming
 }
 
 // --- Project tier ------------------------------------------------------------
@@ -188,6 +200,7 @@ pub async fn set_project_policy(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let path = root.join("policy.yaml");
+    let policy = keep_stored_prod_read(policy, &path);
     policy::write_policy_file(&path, &policy)?;
     policy::audit::record_policy_write(&dd, &path)?;
     Ok(())
@@ -217,9 +230,12 @@ pub async fn set_session_policy(
     let dd = data_dir(&bridge)?;
     // Preserve the snapshot's frozen tool_gate; seed from the global list if no
     // snapshot exists yet (matches the spawn-time seed in core/session.rs).
-    let tool_gate = match policy::session_policy::read_session_policy(&dd, &session_id)? {
-        Some(sp) => sp.tool_gate,
-        None => policy::tool_gate::load(&dd),
+    // …and its `prod_read` block, which the gear tab has no controls for: a
+    // draft loaded before an approved `prod_read_configure` refreshed the
+    // snapshot must not write the old block back.
+    let (tool_gate, policy) = match policy::session_policy::read_session_policy(&dd, &session_id)? {
+        Some(sp) => (sp.tool_gate, Policy { prod_read: sp.policy.prod_read, ..policy }),
+        None => (policy::tool_gate::load(&dd), policy),
     };
     let sp = SessionPolicy { policy, tool_gate };
     policy::session_policy::write_session_policy(&dd, &session_id, &sp)?;
@@ -286,6 +302,25 @@ mod tests {
         PushGateMode, SessionPolicy,
     };
     use tempfile::tempdir;
+
+    /// A form save never writes back a `prod_read` block the form loaded
+    /// before an approved setup replaced it.
+    #[test]
+    fn a_form_save_keeps_the_stored_prod_read_block() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(&path, "prod_read:\n  engine: postgres\n  host: new\n  database: d\n  user: u\n").unwrap();
+        let stale = Policy {
+            push_gate: PushGateMode::Ask,
+            prod_read: Some(crate::policy::ProdReadConfig { host: "old".into(), ..Default::default() }),
+            ..Policy::default()
+        };
+        let kept = super::keep_stored_prod_read(stale.clone(), &path);
+        assert_eq!(kept.prod_read.unwrap().host, "new");
+        assert_eq!(kept.push_gate, PushGateMode::Ask);
+        std::fs::write(&path, "push_gate: auto\n").unwrap();
+        assert_eq!(super::keep_stored_prod_read(stale, &path).prod_read, None);
+    }
 
     /// Stage B (a): the editor's marker reads the project's effective block
     /// through the one placeholder rule, with the file and its lines.
