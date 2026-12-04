@@ -72,9 +72,11 @@ struct BuildTree<'a> {
     record: &'a Record,
 }
 
-/// Only a fully qualified build returns its cache for reuse. An interrupted
-/// app or unconfirmed process cleanup leaves a uniquely named target with
-/// its original record; subsequent builds cannot write into it.
+/// A qualified build returns its cache for reuse, and so does a cancelled,
+/// failed or refused one once its commands are confirmed gone
+/// (`settle_unfinished`). An interrupted app, unconfirmed process cleanup or
+/// a cache that shares the installed target leaves a uniquely named target
+/// with its original record; subsequent builds cannot write into it.
 struct CargoCache {
     root: PathBuf,
     name: String,
@@ -461,6 +463,33 @@ where
         record,
         env,
     };
+    let built = run_build(&tree, &cache, installed, cancel, authorize, &log).await;
+    if built.is_err() {
+        let cancelled = *cancel.borrow();
+        if let Err(error) = settle_unfinished(&tree, &cache, cancelled, GROUP_PATIENCE).await {
+            tracing::warn!(restart = %record.id, error = %format!("{error:#}"), "the unfinished build's checkout or cache was not handed back");
+        }
+    }
+    built
+}
+
+/// How long a cancelled or failed build waits for its command group to be
+/// confirmed gone before it leaves its checkout and cache to a later cleanup.
+const GROUP_PATIENCE: Duration = Duration::from_secs(15);
+
+async fn run_build<F, Fut>(
+    tree: &BuildTree<'_>,
+    cache: &CargoCache,
+    installed: &BuildManifest,
+    cancel: &mut watch::Receiver<bool>,
+    authorize: &F,
+    log: &File,
+) -> Result<Artifact>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let record = tree.record;
     ensure!(
         matches!(fs::symlink_metadata(&tree.tree), Err(ref e) if e.kind() == io::ErrorKind::NotFound),
         "build checkout already exists or cannot be inspected"
@@ -471,22 +500,30 @@ where
         .tree
         .to_str()
         .context("build checkout path is not UTF-8")?;
+    // The add runs to its own bounded end even when a cancel arrives: a
+    // registration it made is then known (`checkout-created`) and removed by
+    // the cleanup, instead of being cut off at an unknown point.
+    let (_keep, mut adding) = watch::channel(false);
     tree.git(
         &tree.repo,
         &["worktree", "add", "--detach", "--", path, &tree.commit],
-        cancel,
+        &mut adding,
     )
     .await?;
+    // Evidence that Git's registration is through: only a checkout created
+    // this far is ever removed by force.
+    record.mark("checkout-created", "")?;
+    ensure!(!*cancel.borrow(), "build cancelled");
     tree.check_tree(cancel).await?;
     authorize().await?;
     let mut npm = tree.program("npm", &tree.tree.join("frontend"));
     npm.args(["ci", "--prefer-offline", "--no-audit", "--no-fund"]);
-    tree.logged(npm, &log, cancel).await?;
+    tree.logged(npm, log, cancel).await?;
     tree.check_tree(cancel).await?;
     authorize().await?;
     tree.logged(
         tree.program(tree.tree.join("scripts/build-release.sh"), &tree.tree),
-        &log,
+        log,
         cancel,
     )
     .await?;
@@ -497,19 +534,175 @@ where
     record.mark("build-finished", &built.sha256)?;
     // This checkout was created just for this record. Normal git removal
     // preserves unexpected work. A retained checkout is recorded for cleanup.
-    if tree
-        .git(&tree.repo, &["worktree", "remove", "--", path], cancel)
-        .await
-        .is_err()
-    {
-        record.mark("build-tree-kept", "git did not remove the build checkout")?;
-    } else {
-        record.mark("checkout-removed", "")?;
+    // A cancel arriving now must not interrupt the removal: it runs to its
+    // own bounded end, and the cancel is honoured just below.
+    let (pending, repo, at) = (record.clone(), tree.repo.clone(), tree.tree.clone());
+    // The build is qualified: a removal that fails or does not finish keeps
+    // the checkout for a person and the restart goes on, as before.
+    match tokio::task::spawn_blocking(move || remove_checkout(&pending, &repo, &at, false)).await? {
+        Ok(true) => record.mark("checkout-removed", "")?,
+        Ok(false) => record.mark("build-tree-kept", "git did not remove the build checkout")?,
+        Err(error) => record.mark("build-tree-kept", &format!("{error:#}"))?,
     }
     ensure!(!*cancel.borrow(), "build cancelled");
     cache.return_ready()?;
     record.mark("cache-returned", &cache.name)?;
     Ok(built)
+}
+
+/// A build that was cancelled, failed or refused gives back what it took once
+/// nothing of it runs. Its checkout leaves the main checkout's worktree list
+/// (`checkout-removed`; `build-tree-kept` if Git refuses). Its Cargo cache goes
+/// back to the next build (`cache-returned`) when the build was cancelled or
+/// its commands ended by themselves, and only while the cache is still apart
+/// from the installed target; a build command whose wait failed otherwise (a
+/// deadline, a worker left behind) keeps its group named, so the record's
+/// later cleanup reclaims that cache. A group that may still run (named and
+/// not confirmed gone within `patience`, or announced and never named) leaves
+/// both as they are, for that same later cleanup.
+async fn settle_unfinished(
+    tree: &BuildTree<'_>,
+    cache: &CargoCache,
+    cancelled: bool,
+    patience: Duration,
+) -> Result<()> {
+    let record = tree.record;
+    let marker = record.dir.join("build-group.json");
+    let named = match fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+        Ok(_) => match read_json::<Option<super::procs::Process>>(&marker)? {
+            Some(leader) => Some(leader),
+            None => return Ok(()),
+        },
+    };
+    if let Some(leader) = &named {
+        let end = std::time::Instant::now() + patience;
+        while !group_gone(leader)? {
+            if std::time::Instant::now() >= end {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let pending = record.clone();
+    tokio::task::spawn_blocking(move || remove_tree(&pending)).await??;
+    // Not cancelled: every Git command of this build ran to its end, so a
+    // checkout that was never created is known not to exist.
+    let steps = record.milestones()?;
+    if !cancelled
+        && steps.iter().any(|s| s.step == "build-begun")
+        && !steps.iter().any(|s| {
+            matches!(
+                s.step.as_str(),
+                "checkout-created" | "checkout-removed" | "build-tree-kept"
+            )
+        })
+        && matches!(fs::symlink_metadata(&tree.tree), Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        record.mark("checkout-removed", "no checkout was created")?;
+    }
+    let returned = record
+        .milestones()?
+        .iter()
+        .any(|s| s.step == "cache-returned" && s.detail == cache.name);
+    if !returned
+        && (cancelled || named.is_none())
+        && isolated_target(&tree.target, &tree.repo).is_ok()
+    {
+        hand_back(record, &cache.root, &cache.name)?;
+    }
+    Ok(())
+}
+
+/// Take a build's private checkout off the main checkout's worktree list once
+/// nothing of the build runs and Git's registration of it is known to be
+/// through (`checkout-created`). A checkout whose `git worktree add` may still
+/// run, or ended with an unknown outcome, stays for inspection. A checkout
+/// already removed, or kept because Git refused to remove it
+/// (`build-tree-kept`, left for a person), is left alone. The removal is
+/// bounded and its process reaped; one that does not finish is tried again.
+fn remove_tree(record: &Record) -> Result<()> {
+    let steps = record.milestones()?;
+    let has = |name: &str| steps.iter().any(|s| s.step == name);
+    if !has("checkout-created") || has("checkout-removed") || has("build-tree-kept") {
+        return Ok(());
+    }
+    // A removal that began before (an app that ended during it) may still
+    // run: only one whose Git process is named and confirmed ended is retried.
+    if let Some(at) = steps.iter().rposition(|s| s.step == "checkout-removing") {
+        let named: Option<super::procs::Process> = serde_json::from_str(&steps[at].detail).ok();
+        if !named.map(|p| p.has_exited()).transpose()?.unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    let tree = record.dir.join("tree");
+    match fs::symlink_metadata(&tree) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return record.mark("checkout-removed", "no checkout was left");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let repo = record.request()?.main_repo;
+    if remove_checkout(record, &repo, &tree, true)? {
+        record.mark("checkout-removed", "")
+    } else {
+        record.mark("build-tree-kept", "git did not remove the build checkout")
+    }
+}
+
+/// Run one `git worktree remove` of a build checkout, recorded before it can
+/// act: `checkout-removing` with no detail before the spawn, then again naming
+/// the Git process. A later cleanup retries only once that process is
+/// confirmed ended. Bounded at 90 s, then killed and reaped (an error: the
+/// next pass may try again). True when Git removed it.
+fn remove_checkout(record: &Record, repo: &Path, tree: &Path, force: bool) -> Result<bool> {
+    let path = tree.to_str().context("build checkout path is not UTF-8")?;
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", path]);
+    record.mark("checkout-removing", "")?;
+    let mut git = crate::core::git::hardened(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Ok(Some((named, _))) = super::procs::observe(git.id()) {
+        if let Ok(detail) = serde_json::to_string(&named) {
+            let _ = record.mark("checkout-removing", &detail);
+        }
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(status) = git.try_wait()? {
+            return Ok(status.success());
+        }
+        if std::time::Instant::now() >= end {
+            let _ = git.kill();
+            git.wait()?;
+            bail!("git did not finish removing the build checkout");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Hand a borrowed cache back to the next build. The record first gives up
+/// its own claim to reclaim it (`cache-returned`, then its group marker); only
+/// then is the cache published. A failure in between leaves it unpublished,
+/// so no later borrower can hold a cache this record may still delete.
+fn hand_back(record: &Record, root: &Path, name: &str) -> Result<()> {
+    record.mark("cache-returned", name)?;
+    match fs::remove_file(record.dir.join("build-group.json")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    write_json(&root.join("ready.json"), &name, true)
 }
 
 /// For a record whose app ended during its build: once the build command's
@@ -536,12 +729,54 @@ pub(crate) fn reclaim_abandoned(record: &Record) -> Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    reclaim_cache(record)?;
+    // Nothing of the build runs any more: its checkout leaves the main
+    // checkout, and a cancelled build's cache goes back to the next build
+    // when no other cache was returned meanwhile; any other is reclaimed.
+    remove_tree(record)?;
+    let cancelled =
+        super::status::outcome(&record.milestones()?).is_some_and(|o| o.step == "cancelled");
+    match cancelled.then(|| returnable(record)).transpose()?.flatten() {
+        Some((root, name)) => hand_back(record, &root, &name)?,
+        None => reclaim_cache(record)?,
+    }
     // Last: a failure above leaves the marker for the next pass.
-    if marked {
+    if marked && marker.try_exists()? {
         fs::remove_file(&marker)?;
     }
     Ok(true)
+}
+
+/// The cache a cancelled build borrowed, if it can still go back: neither
+/// returned nor reclaimed, no other cache waiting for the next build, and
+/// still apart from the installed target.
+fn returnable(record: &Record) -> Result<Option<(PathBuf, String)>> {
+    let receipt = record.dir.join("cargo-cache.json");
+    if !receipt.try_exists()? {
+        return Ok(None);
+    }
+    let name: String = read_json(&receipt)?;
+    ensure!(
+        name.starts_with("target-r")
+            && name.len() < 110
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+        "invalid build cache record"
+    );
+    if record.milestones()?.iter().any(|s| {
+        matches!(s.step.as_str(), "cache-returned" | "cache-reclaimed") && s.detail == name
+    }) {
+        return Ok(None);
+    }
+    let root = record
+        .dir
+        .ancestors()
+        .nth(2)
+        .context("restart has no data home")?
+        .join("restart-build");
+    let cache = root.join(&name);
+    let usable = matches!(root.join("ready.json").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        && cache.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && isolated_target(&cache, &record.request()?.main_repo).is_ok();
+    Ok(usable.then_some((root, name)))
 }
 
 fn reclaim_cache(record: &Record) -> Result<()> {
@@ -588,6 +823,11 @@ fn reclaim_cache(record: &Record) -> Result<()> {
 /// since ended by itself. Returns the records reclaimed.
 pub(crate) fn reclaim_pending(local: &Path) -> Result<Vec<String>> {
     let mut reclaimed = Vec::new();
+    // Only between restarts: a running job owns the installation, and its
+    // build may be borrowing or about to return a cache.
+    let Ok(owner) = Owner::take(local) else {
+        return Ok(reclaimed);
+    };
     for record in super::status::records(local)? {
         if !record.dir.join("build-group.json").try_exists()? {
             continue;
@@ -606,6 +846,7 @@ pub(crate) fn reclaim_pending(local: &Path) -> Result<Vec<String>> {
             }
         }
     }
+    owner.release()?;
     Ok(reclaimed)
 }
 
@@ -781,6 +1022,54 @@ echo 'npm fixture'
                 .join("local/restart-build")
                 .join(format!("target-{}", self.record.id))
         }
+
+        fn no_build_checkout(&self) {
+            no_build_checkout(self.root.path(), &self.record);
+        }
+
+        fn cache_returned(&self) {
+            cache_returned(self.root.path(), &self.record);
+        }
+
+        fn steps(&self) -> Vec<String> {
+            steps(&self.record)
+        }
+    }
+
+    /// The main checkout lists no worktree but itself, and the record's
+    /// private checkout is gone.
+    fn no_build_checkout(root: &Path, record: &Record) {
+        let out = StdCommand::new("git")
+            .current_dir(root.join("main checkout"))
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+        assert!(!record.dir.join("tree").exists());
+        assert!(steps(record).iter().any(|s| s == "checkout-removed"));
+    }
+
+    /// The next build borrows this build's cache: it was handed back.
+    fn cache_returned(root: &Path, record: &Record) {
+        let name = format!("target-{}", record.id);
+        let ready: String = read_json(&root.join("local/restart-build/ready.json")).unwrap();
+        assert_eq!(ready, name);
+        assert!(root.join("local/restart-build").join(&name).is_dir());
+        assert!(record
+            .milestones()
+            .unwrap()
+            .iter()
+            .any(|m| m.step == "cache-returned" && m.detail == name));
+    }
+
+    fn steps(record: &Record) -> Vec<String> {
+        record
+            .milestones()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.step)
+            .collect()
     }
 
     #[tokio::test]
@@ -850,8 +1139,33 @@ echo 'npm fixture'
                 .unwrap()
                 .iter()
                 .all(|m| m.step != "build-finished"));
+            // A refused candidate leaves nothing in the main checkout and
+            // hands its warm cache to the next build.
+            f.no_build_checkout();
+            f.cache_returned();
             f.unchanged();
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_leaves_no_checkout_and_keeps_its_cache_warm() {
+        let f = Fixture::new("#!/bin/sh\necho 'compile error' >&2\nexit 3\n");
+        let (_tx, mut cancel) = watch::channel(false);
+        let err = build_with(
+            &f.owner,
+            &f.record,
+            &f.installed,
+            &mut cancel,
+            &|| async { Ok(()) },
+            f.env(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("build command failed"), "{err:#}");
+        f.no_build_checkout();
+        f.cache_returned();
+        assert!(!f.record.dir.join("build-group.json").exists());
+        f.unchanged();
     }
 
     #[tokio::test]
@@ -887,6 +1201,9 @@ echo 'npm fixture'
             "{err:#}"
         );
         assert!(!f.record.dir.join("tree").exists());
+        // A cache that shares the installed target is never handed back.
+        assert!(!cache_root.join("ready.json").exists());
+        assert!(!f.steps().iter().any(|s| s == "cache-returned"));
         f.unchanged();
     }
 
@@ -955,11 +1272,12 @@ echo 'npm fixture'
             .unwrap();
         assert!(crate::process::is_gone(pid));
         assert!(!f.record.dir.join("candidate").exists());
-        // A wait that ended in an error keeps the group named: only a
-        // confirmed drain removes it, and a later cleanup probes the group.
-        let named: Option<crate::restart::procs::Process> =
-            read_json(&f.record.dir.join("build-group.json")).unwrap();
-        assert!(named.is_some());
+        // Its group confirmed gone, a cancelled build removes its checkout
+        // from the main checkout and hands its warm cache to the next build;
+        // nothing is left for a later cleanup.
+        f.no_build_checkout();
+        f.cache_returned();
+        assert!(!f.record.dir.join("build-group.json").exists());
         f.unchanged();
     }
 
@@ -990,7 +1308,216 @@ echo 'npm fixture'
             .path()
             .join("local/restart-build/ready.json")
             .exists());
+        // The checkout goes all the same; the group stays named so that a
+        // later cleanup reclaims the cache once it finds the group gone.
+        f.no_build_checkout();
+        assert!(f.record.dir.join("build-group.json").exists());
         f.unchanged();
+    }
+
+    #[tokio::test]
+    async fn a_build_group_still_running_keeps_the_checkout_and_cache_until_it_ends() {
+        use std::os::unix::process::CommandExt;
+        let f = Fixture::new(SCRIPT);
+        let request = f.record.request().unwrap();
+        let cache =
+            CargoCache::borrow(f.root.path().join("local/restart-build"), &f.record).unwrap();
+        let tree = BuildTree {
+            env: f.env(),
+            repo: request.main_repo.clone(),
+            tree: f.record.dir.join("tree"),
+            target: cache.root.join(&cache.name),
+            commit: request.revision.commit.clone(),
+            record: &f.record,
+        };
+        f.record.mark("build-begun", "").unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let path = tree.tree.to_str().unwrap().to_owned();
+        tree.git(
+            &tree.repo,
+            &["worktree", "add", "--detach", "--", &path, &tree.commit],
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        f.record.mark("checkout-created", "").unwrap();
+        // A member of the build's group still runs: nothing is touched.
+        let mut live = StdCommand::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = crate::restart::procs::observe(live.id())
+            .unwrap()
+            .unwrap()
+            .0;
+        let marker = f.record.dir.join("build-group.json");
+        write_json(&marker, &Some(leader), false).unwrap();
+        settle_unfinished(&tree, &cache, true, Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(tree.tree.exists());
+        assert!(!f
+            .root
+            .path()
+            .join("local/restart-build/ready.json")
+            .exists());
+        assert!(marker.exists());
+        assert!(!f
+            .steps()
+            .iter()
+            .any(|s| s == "checkout-removed" || s == "cache-returned"));
+        // The build settles as cancelled. Once its group has ended, the
+        // app's housekeeping pass removes the checkout and hands the cache
+        // back, since no other cache was returned meanwhile.
+        f.record.mark("cancelled", "build cancelled").unwrap();
+        let local = f.root.path().join("local");
+        let ready = local.join("restart-build/ready.json");
+        // Its job has ended.
+        f.owner.release().unwrap();
+        assert!(reclaim_pending(&local).unwrap().is_empty());
+        assert!(tree.tree.exists());
+        live.kill().unwrap();
+        live.wait().unwrap();
+        // A newer restart owns the installation: its build may be borrowing,
+        // so nothing is removed or published under it.
+        let newer = Owner::take(&local).unwrap();
+        assert!(reclaim_pending(&local).unwrap().is_empty());
+        assert!(tree.tree.exists() && marker.exists() && !ready.exists());
+        newer.release().unwrap();
+        assert_eq!(reclaim_pending(&local).unwrap(), vec![f.record.id.clone()]);
+        no_build_checkout(f.root.path(), &f.record);
+        cache_returned(f.root.path(), &f.record);
+        assert!(!marker.exists());
+        assert!(!steps(&f.record).iter().any(|s| s == "cache-reclaimed"));
+    }
+
+    #[test]
+    fn a_checkout_whose_registration_may_still_run_is_kept_for_inspection() {
+        use crate::restart::record::tests::request;
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        // The app ended while `git worktree add` ran: no group marker, no
+        // evidence that the registration is through.
+        record.mark("build-begun", "").unwrap();
+        fs::create_dir_all(record.dir.join("tree/half")).unwrap();
+        owner.release().unwrap();
+        settle(local.path(), &record);
+        assert!(reclaim_abandoned(&record).unwrap());
+        assert!(reclaim_pending(local.path()).unwrap().is_empty());
+        assert!(record.dir.join("tree/half").is_dir());
+        assert!(!steps(&record)
+            .iter()
+            .any(|s| s == "checkout-removed" || s == "build-tree-kept"));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_checkout_add_still_removes_the_registration() {
+        let f = Fixture::new(SCRIPT);
+        let (tx, mut cancel) = watch::channel(false);
+        // The cancel arrives just before the add starts: the add runs to its
+        // end, and the cleanup removes what it registered.
+        let authorize = || {
+            let _ = tx.send(true);
+            async { Ok(()) }
+        };
+        let err = build_with(
+            &f.owner,
+            &f.record,
+            &f.installed,
+            &mut cancel,
+            &authorize,
+            f.env(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        assert!(f.steps().iter().any(|s| s == "checkout-created"));
+        f.no_build_checkout();
+        f.cache_returned();
+        f.unchanged();
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_may_still_run_is_not_started_again() {
+        use std::os::unix::process::CommandExt;
+        let f = Fixture::new(SCRIPT);
+        let request = f.record.request().unwrap();
+        let tree = f.record.dir.join("tree");
+        let path = tree.to_str().unwrap().to_owned();
+        let out = StdCommand::new("git")
+            .current_dir(&request.main_repo)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                "--",
+                &path,
+                &request.revision.commit,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        f.record.mark("build-begun", "").unwrap();
+        f.record.mark("checkout-created", "").unwrap();
+        f.owner.release().unwrap(); // the app ended during a removal
+        let kept = |record: &Record| {
+            assert!(tree.is_dir());
+            assert!(!steps(record)
+                .iter()
+                .any(|s| s == "checkout-removed" || s == "build-tree-kept"));
+        };
+        // Begun, its Git process never named: left for inspection.
+        f.record.mark("checkout-removing", "").unwrap();
+        reclaim_abandoned(&f.record).unwrap();
+        kept(&f.record);
+        // Named and still running: not started a second time.
+        let mut git = StdCommand::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let named = crate::restart::procs::observe(git.id()).unwrap().unwrap().0;
+        f.record
+            .mark("checkout-removing", &serde_json::to_string(&named).unwrap())
+            .unwrap();
+        reclaim_abandoned(&f.record).unwrap();
+        kept(&f.record);
+        // Confirmed ended: the next pass removes the checkout.
+        git.kill().unwrap();
+        git.wait().unwrap();
+        reclaim_abandoned(&f.record).unwrap();
+        no_build_checkout(f.root.path(), &f.record);
+    }
+
+    #[test]
+    fn a_hand_back_that_cannot_be_recorded_publishes_nothing() {
+        use std::os::unix::process::CommandExt;
+        let f = Fixture::new(SCRIPT);
+        let root = f.root.path().join("local/restart-build");
+        let cache = CargoCache::borrow(root.clone(), &f.record).unwrap();
+        let mut ended = StdCommand::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = crate::restart::procs::observe(ended.id())
+            .unwrap()
+            .unwrap()
+            .0;
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let marker = f.record.dir.join("build-group.json");
+        write_json(&marker, &Some(leader), false).unwrap();
+        // The record cannot be written: the hand-back must not publish a
+        // cache that this record's cleanup could still delete.
+        fs::set_permissions(&f.record.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = hand_back(&f.record, &cache.root, &cache.name);
+        fs::set_permissions(&f.record.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert!(!root.join("ready.json").exists());
+        assert!(marker.exists());
     }
 
     #[tokio::test]
