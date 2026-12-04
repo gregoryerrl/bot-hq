@@ -72,6 +72,22 @@ pub fn block_lines(text: &str) -> BlockLines {
     }
 }
 
+/// Where a session's effective `prod_read` block comes from — which decides
+/// what fixes it (EYES `902292cb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The project's `policy.yaml`: `prod_read_configure` writes it, and the
+    /// sessions on its old block move to the new one.
+    Project,
+    /// The general policy, which a project without a block inherits. A
+    /// project block proposed with `prod_read_configure` replaces it whole.
+    General,
+    /// This session's own snapshot, which differs from the blueprint (edited
+    /// for this session, or taken before the blueprint changed). Nothing the
+    /// project's card writes changes it.
+    Session,
+}
+
 /// A `prod_read` block that still holds placeholders, and where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotReady {
@@ -81,6 +97,22 @@ pub struct NotReady {
     pub lines: Option<(usize, usize)>,
     /// The fields still shaped `<…>`.
     pub fields: Vec<&'static str>,
+    /// Which file that is.
+    pub source: Source,
+}
+
+/// Who fills a block — said by the spawn notice, the `prod_read` refusal and
+/// the editor's marker alike.
+pub const WHO_FILLS: &str = "the user — the person at this Mac, not a teammate —";
+
+/// What a session that keeps its own policy is told to do: its snapshot is
+/// its own, so only an edit of that file or a new session changes it.
+fn session_own_next() -> String {
+    format!(
+        "{} edits the `prod_read:` block of that file by hand, or starts a new session, which takes the \
+         project's policy; `prod_read_configure` would not change this session",
+        capitalized(WHO_FILLS)
+    )
 }
 
 impl NotReady {
@@ -103,17 +135,60 @@ impl NotReady {
     /// block is the general policy's or its own) is told only who fills it.
     pub fn spawn_notice(&self, project: Option<&str>) -> String {
         let fill = "still holds placeholders for";
-        match project {
-            Some(project) => format!(
+        match (project, self.source) {
+            (Some(project), Source::Project) => format!(
                 "`prod_read` is not ready for project {project}: {} {fill} {}. The user — the person \
                  at this Mac — fills them, or an agent proposes the values with `prod_read_configure` \
                  (one approval card).",
                 self.location(),
                 self.field_list()
             ),
-            None => format!(
-                "`prod_read` is not ready for this session, which has no project: {} {fill} {}. The \
-                 user — the person at this Mac — fills them.",
+            (Some(project), Source::General) => format!(
+                "`prod_read` is not ready for project {project}: it inherits the general policy's block, and \
+                 {} {fill} {}. The user — the person at this Mac — fills them there, or an agent proposes a \
+                 whole block for this project with `prod_read_configure` (one approval card).",
+                self.location(),
+                self.field_list()
+            ),
+            _ => format!(
+                "`prod_read` is not ready for this session{}: {} {fill} {}. The user — the person at this \
+                 Mac — fills them.",
+                if project.is_none() { ", which has no project" } else { "" },
+                self.location(),
+                self.field_list()
+            ),
+        }
+    }
+
+    /// The `prod_read` refusal for this block: where, what, who, what next —
+    /// a next step that changes THIS session's effective policy.
+    pub fn refusal(&self, project: Option<&str>) -> String {
+        let who = capitalized(WHO_FILLS);
+        match (project, self.source) {
+            (_, Source::Session) => format!(
+                "prod_read is not ready for this session: its own policy {} still holds placeholders for {} \
+                 (this session's snapshot, which differs from the project's policy). {}.",
+                self.location(),
+                self.field_list(),
+                session_own_next()
+            ),
+            (Some(project), Source::General) => format!(
+                "prod_read is not ready: project {project} has no block of its own and inherits the general \
+                 policy's, and {} still holds placeholders for {}. {who} fills them there, or propose a whole \
+                 block for this project with `prod_read_configure` (one approval card) — host, database, user \
+                 and a password source, because a project block does not take the general one's values.",
+                self.location(),
+                self.field_list()
+            ),
+            (Some(_), _) => format!(
+                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them, or propose the \
+                 values with `prod_read_configure` (one approval card).",
+                self.location(),
+                self.field_list()
+            ),
+            (None, _) => format!(
+                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them \
+                 (`prod_read_configure` writes a project's policy.yaml, and this session has no project).",
                 self.location(),
                 self.field_list()
             ),
@@ -121,29 +196,24 @@ impl NotReady {
     }
 }
 
-/// Who fills a block, and the one-card way to propose it — said by the
-/// spawn notice, the `prod_read` refusal and the editor's marker alike.
-pub const WHO_FILLS: &str = "the user — the person at this Mac, not a teammate —";
-
-impl NotReady {
-    /// The `prod_read` refusal for this block: where, what, who, what next.
-    pub fn refusal(&self, project: Option<&str>) -> String {
-        let next = match project {
-            Some(_) => "fills them, or propose the values with `prod_read_configure` (one approval card)",
-            None => "fills them (`prod_read_configure` writes a project's policy.yaml, and this session has no project)",
-        };
-        format!(
-            "prod_read is not ready: {} still holds placeholders for {}. {} {next}.",
-            self.location(),
-            self.field_list(),
-            capitalized(WHO_FILLS)
-        )
+/// The refusal when the session's effective policy has no block at all: the
+/// file that lacks it, who adds it, and a next step that reaches THIS
+/// session — its own snapshot when the project's policy has a block it lacks.
+pub fn not_configured(
+    data_dir: &Path,
+    project: Option<&str>,
+    project_root: Option<&Path>,
+    session_id: Option<&str>,
+) -> String {
+    if source_of(data_dir, project, project_root, session_id, None) == Source::Session {
+        let path = absolute(&super::session_policy::session_policy_path(data_dir, session_id.unwrap_or_default()));
+        return format!(
+            "prod_read is not configured for this session: its own policy `{}` (this session's snapshot) has no \
+             `prod_read:` block, while the project's policy now has one. {}.",
+            path.display(),
+            session_own_next()
+        );
     }
-}
-
-/// The refusal when no block is configured at all: the file a block would go
-/// in, who adds it, and the one-card way to propose it.
-pub fn not_configured(data_dir: &Path, project: Option<&str>, project_root: Option<&Path>) -> String {
     match project {
         Some(p) => format!(
             "prod_read is not configured for project {p}: its policy file `{}` has no `prod_read:` block. {} \
@@ -159,6 +229,34 @@ pub fn not_configured(data_dir: &Path, project: Option<&str>, project_root: Opti
             capitalized(WHO_FILLS),
             absolute(&super::general_policy_path(data_dir)).display()
         ),
+    }
+}
+
+/// Where `effective` (a session's effective block, or its absence) comes
+/// from: the session's own snapshot when it has one that differs from the
+/// blueprint, else the project's file when that has a block, else the
+/// general policy.
+pub fn source_of(
+    data_dir: &Path,
+    project: Option<&str>,
+    project_root: Option<&Path>,
+    session_id: Option<&str>,
+    effective: Option<&ProdReadConfig>,
+) -> Source {
+    let project_block = project
+        .and_then(|p| file_block(&project_policy_path(data_dir, p, project_root)))
+        .and_then(|(_, b)| b);
+    let blueprint = project_block
+        .clone()
+        .or_else(|| file_block(&super::general_policy_path(data_dir)).and_then(|(_, b)| b));
+    let has_snapshot = session_id
+        .is_some_and(|sid| matches!(super::session_policy::read_session_policy(data_dir, sid), Ok(Some(_))));
+    if has_snapshot && effective != blueprint.as_ref() {
+        Source::Session
+    } else if project_block.is_some() {
+        Source::Project
+    } else {
+        Source::General
     }
 }
 
@@ -186,10 +284,9 @@ fn file_block(path: &Path) -> Option<(String, Option<ProdReadConfig>)> {
 }
 
 /// Whether `cfg` — a session's effective block — still holds placeholders,
-/// and if so where it lives: the project's `policy.yaml` when its parsed
-/// block is `cfg`, else the general policy when its block is, else the
-/// session's own snapshot (a block edited for that session alone). `None`
-/// when nothing is a placeholder.
+/// and if so where it lives ([`source_of`]): the session's own snapshot when
+/// it differs from the blueprint, else the project's `policy.yaml` when that
+/// has a block, else the general policy. `None` when nothing is a placeholder.
 pub fn not_ready(
     data_dir: &Path,
     project: Option<&str>,
@@ -201,34 +298,17 @@ pub fn not_ready(
     if fields.is_empty() {
         return None;
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = project {
-        candidates.push(project_policy_path(data_dir, p, project_root));
-    }
-    candidates.push(super::general_policy_path(data_dir));
-    for path in candidates {
-        if let Some((text, Some(block))) = file_block(&path) {
-            if &block == cfg {
-                let lines = match block_lines(&text) {
-                    BlockLines::Found { start, end } => Some((start, end)),
-                    _ => None,
-                };
-                return Some(NotReady { path: absolute(&path), lines, fields });
-            }
-        }
-    }
-    let path = match session_id {
-        Some(sid) => super::session_policy::session_policy_path(data_dir, sid),
-        None => match project {
-            Some(p) => project_policy_path(data_dir, p, project_root),
-            None => super::general_policy_path(data_dir),
-        },
+    let source = source_of(data_dir, project, project_root, session_id, Some(cfg));
+    let path = match (source, session_id, project) {
+        (Source::Session, Some(sid), _) => super::session_policy::session_policy_path(data_dir, sid),
+        (Source::Project, _, Some(p)) => project_policy_path(data_dir, p, project_root),
+        _ => super::general_policy_path(data_dir),
     };
     let lines = std::fs::read_to_string(&path).ok().and_then(|text| match block_lines(&text) {
         BlockLines::Found { start, end } => Some((start, end)),
         _ => None,
     });
-    Some(NotReady { path: absolute(&path), lines, fields })
+    Some(NotReady { path: absolute(&path), lines, fields, source })
 }
 
 /// The path made absolute without resolving links (the data dir is absolute
@@ -302,6 +382,7 @@ mod tests {
         let cfg = parsed(DRAFTED);
         let nr = not_ready(data.path(), Some("demo"), Some(&root), Some("s1"), &cfg).unwrap();
         assert_eq!(nr.path, root.join("policy.yaml"));
+        assert_eq!(nr.source, Source::Project);
         assert_eq!(nr.lines, Some((5, 12)));
         assert_eq!(nr.fields, ["database", "user", "env_file"]);
         let notice = nr.spawn_notice(Some("demo"));
@@ -321,11 +402,20 @@ mod tests {
         assert_eq!(nr.path, general);
         assert_eq!(nr.lines, Some((2, 9)));
 
-        // A block neither file holds is the session's own snapshot's.
+        assert_eq!(nr.source, Source::General);
+
+        // A session snapshot whose block differs from the blueprint is the
+        // source (EYES `902292cb`); one equal to it is not.
         let mut own = cfg.clone();
         own.host = "<host>".into();
+        let mut policy = Policy::default();
+        policy.prod_read = Some(own.clone());
+        let sp = crate::policy::SessionPolicy { policy, tool_gate: Vec::new() };
+        crate::policy::session_policy::write_session_policy(data.path(), "s1", &sp).unwrap();
         let nr = not_ready(data.path(), Some("demo"), Some(&root), Some("s1"), &own).unwrap();
         assert_eq!(nr.path, super::super::session_policy::session_policy_path(data.path(), "s1"));
+        assert_eq!(nr.source, Source::Session);
+        assert_eq!(not_ready(data.path(), Some("demo"), Some(&root), Some("s1"), &cfg).unwrap().source, Source::General);
         assert_eq!(nr.fields, ["host", "database", "user", "env_file"]);
 
         // A ready block is not reported.

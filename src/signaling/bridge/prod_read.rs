@@ -411,7 +411,7 @@ impl SignalingBridge {
             match data_dir.as_deref() {
                 Some(dd) => anyhow::bail!(
                     "{}",
-                    crate::policy::prod_read_setup::not_configured(dd, project.as_deref(), project_root.as_deref())
+                    crate::policy::prod_read_setup::not_configured(dd, project.as_deref(), project_root.as_deref(), Some(&session_id))
                 ),
                 None => anyhow::bail!("prod_read is not configured for this session's project"),
             }

@@ -1753,7 +1753,9 @@ first statements make the transaction read-only, set its timeout and run one que
 after which PostgreSQL refuses to make it read-write; `PGOPTIONS` repeats the settings.
 A direct call to a known function acting outside the transaction (`OUTSIDE_EFFECTS`:
 `dblink`, `pg_terminate_backend`, `set_config`, `lo_`…) is refused too; a function the
-database defines can still reach them, so a read-only role is the real boundary. The card
+database defines can still reach them (a `SECURITY DEFINER` one with its owner's rights),
+which neither the transaction nor the login's role prevents. The transaction is the
+guard; a dedicated read-only role is the stronger boundary and the user's choice. The card
 shows the SQL. The gate row is marked
 `exec_kind = prod_read` (0089) by the handler alone, and only then does approval
 read the password from the configured file (parsed, never sourced) and pass

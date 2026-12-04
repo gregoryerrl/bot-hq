@@ -8298,6 +8298,75 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         );
     }
 
+    /// EYES `902292cb`: the refusal's next step reaches THIS session's
+    /// effective policy. A snapshot without a block, or with its own unfinished
+    /// one, while the project's policy is ready, is sent to that snapshot (or a
+    /// new session), never to a project card that would leave it as it is; a
+    /// project inheriting the general policy's unfinished block is told a
+    /// project card takes a whole block.
+    #[tokio::test]
+    async fn the_prod_read_refusal_reaches_the_sessions_own_policy() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let project = repo.path().file_name().unwrap().to_str().unwrap().to_string();
+        bridge.register_session("s1".into(), Some(project.clone())).await;
+        let dir = data.path().join("library/projects").join(&project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.yaml");
+        let snapshot = crate::policy::session_policy::session_policy_path(data.path(), "s1");
+        let write_snapshot = |block: Option<crate::policy::ProdReadConfig>| {
+            let mut policy = crate::policy::Policy::default();
+            policy.prod_read = block;
+            let sp = crate::policy::SessionPolicy { policy, tool_gate: tool_gate::load(data.path()) };
+            crate::policy::session_policy::write_session_policy(data.path(), "s1", &sp).unwrap();
+        };
+        let ask = || bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None);
+
+        // The project's policy is ready; the session's snapshot has no block.
+        std::fs::write(&file, "prod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n  password_file: /pw\n").unwrap();
+        write_snapshot(None);
+        let err = ask().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!(
+                "prod_read is not configured for this session: its own policy `{}` (this session's snapshot) has \
+                 no `prod_read:` block, while the project's policy now has one.",
+                snapshot.display()
+            )) && err.contains("starts a new session") && err.contains("would not change this session"),
+            "{err}"
+        );
+        // The snapshot has its own unfinished block.
+        let mut own: crate::policy::ProdReadConfig =
+            serde_yaml::from_str("engine: postgres\nhost: h\ndatabase: <database>\nuser: u\npassword_file: /pw\n").unwrap();
+        own.port = Some(5433);
+        write_snapshot(Some(own));
+        let err = ask().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!(
+                "prod_read is not ready for this session: its own policy `{}` (lines",
+                snapshot.display()
+            )) && err.contains("placeholders for database (this session's snapshot") && err.contains("would not change this session"),
+            "{err}"
+        );
+        assert!(!err.contains("or propose the values"), "{err}");
+
+        // No project block: the general policy's unfinished block is inherited.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&snapshot).unwrap();
+        std::fs::create_dir_all(data.path().join("config")).unwrap();
+        let general = data.path().join("config/general-policy.yaml");
+        std::fs::write(&general, "prod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: u\n  password_file: /pw\n").unwrap();
+        let err = ask().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!(
+                "prod_read is not ready: project {project} has no block of its own and inherits the general \
+                 policy's, and `{}` (lines 1–6) still holds placeholders for database.",
+                general.display()
+            )) && err.contains("propose a whole block for this project with `prod_read_configure`"),
+            "{err}"
+        );
+    }
+
     /// prod_read refuses before anything parks: no config, a write.
     #[tokio::test]
     async fn prod_read_refuses_without_config_and_on_a_write() {
