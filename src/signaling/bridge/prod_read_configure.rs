@@ -472,7 +472,7 @@ pub(crate) fn worktrees_of(repo: &Path) -> Result<Vec<PathBuf>, String> {
     if !present(repo)? {
         return Ok(out);
     }
-    let o = std::process::Command::new("git")
+    let o = crate::process::command("git")
         .arg("-C")
         .arg(repo)
         .args(["worktree", "list", "--porcelain", "-z"])
