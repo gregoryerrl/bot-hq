@@ -138,21 +138,23 @@ impl NotReady {
         match (project, self.source) {
             (Some(project), Source::Project) => format!(
                 "`prod_read` is not ready for project {project}: {} {fill} {}. The user — the person \
-                 at this Mac — fills them, or an agent proposes the values with `prod_read_configure` \
-                 (one approval card).",
+                 at this Mac — fills them (a hand edit reaches sessions started after it), or an agent \
+                 proposes the values with `prod_read_configure` (one approval card, which also moves this \
+                 session to the new block).",
                 self.location(),
                 self.field_list()
             ),
             (Some(project), Source::General) => format!(
                 "`prod_read` is not ready for project {project}: it inherits the general policy's block, and \
-                 {} {fill} {}. The user — the person at this Mac — fills them there, or an agent proposes a \
-                 whole block for this project with `prod_read_configure` (one approval card).",
+                 {} {fill} {}. The user — the person at this Mac — fills them there (a hand edit reaches \
+                 sessions started after it), or an agent proposes a whole block for this project with \
+                 `prod_read_configure` (one approval card, which also moves this session to the new block).",
                 self.location(),
                 self.field_list()
             ),
             _ => format!(
                 "`prod_read` is not ready for this session{}: {} {fill} {}. The user — the person at this \
-                 Mac — fills them.",
+                 Mac — fills them (a hand edit reaches sessions started after it).",
                 if project.is_none() { ", which has no project" } else { "" },
                 self.location(),
                 self.field_list()
@@ -174,21 +176,25 @@ impl NotReady {
             ),
             (Some(project), Source::General) => format!(
                 "prod_read is not ready: project {project} has no block of its own and inherits the general \
-                 policy's, and {} still holds placeholders for {}. {who} fills them there, or propose a whole \
-                 block for this project with `prod_read_configure` (one approval card) — host, database, user \
-                 and a password source, because a project block does not take the general one's values.",
+                 policy's, and {} still holds placeholders for {}. {who} fills them there (a hand edit reaches \
+                 sessions started after it), or propose a whole block for this project with \
+                 `prod_read_configure` (one approval card, which also moves this session to the new block) — \
+                 host, database, user and a password source, because a project block does not take the general \
+                 one's values.",
                 self.location(),
                 self.field_list()
             ),
             (Some(_), _) => format!(
-                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them, or propose the \
-                 values with `prod_read_configure` (one approval card).",
+                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them (a hand edit \
+                 reaches sessions started after it), or propose the values with `prod_read_configure` (one \
+                 approval card, which also moves this session to the new block).",
                 self.location(),
                 self.field_list()
             ),
             (None, _) => format!(
-                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them \
-                 (`prod_read_configure` writes a project's policy.yaml, and this session has no project).",
+                "prod_read is not ready: {} still holds placeholders for {}. {who} fills them; a hand edit \
+                 reaches sessions started after it (`prod_read_configure` writes a project's policy.yaml, and \
+                 this session has no project).",
                 self.location(),
                 self.field_list()
             ),
@@ -218,14 +224,15 @@ pub fn not_configured(
         Some(p) => format!(
             "prod_read is not configured for project {p}: its policy file `{}` has no `prod_read:` block. {} \
              adds one (engine: postgres, host, port, database, user, sslmode, env_file + password_var or \
-             password_file, statement_timeout_ms), or propose the values with `prod_read_configure` (one \
-             approval card).",
+             password_file, statement_timeout_ms; a hand edit reaches sessions started after it), or propose \
+             the values with `prod_read_configure` (one approval card, which also moves this session to the \
+             new block).",
             absolute(&project_policy_path(data_dir, p, project_root)).display(),
             capitalized(WHO_FILLS)
         ),
         None => format!(
             "prod_read is not configured for this session, which has no project: {} adds a `prod_read:` block \
-             to the general policy `{}`.",
+             to the general policy `{}` (a hand edit reaches sessions started after it).",
             capitalized(WHO_FILLS),
             absolute(&super::general_policy_path(data_dir)).display()
         ),
@@ -391,7 +398,7 @@ mod tests {
         assert!(!projectless.contains("prod_read_configure") && !projectless.contains("(none)"), "{projectless}");
         assert!(notice.starts_with("`prod_read` is not ready for project demo: `"), "{notice}");
         assert!(notice.contains("policy.yaml` (lines 5–12) still holds placeholders for database, user, env_file."), "{notice}");
-        assert!(notice.contains("the person at this Mac") && notice.contains("`prod_read_configure` (one approval card)"));
+        assert!(notice.contains("the person at this Mac") && notice.contains("`prod_read_configure` (one approval card, which also moves this session to the new block)") && notice.contains("a hand edit reaches sessions started after it"));
 
         // The general policy's block, when the project sets none.
         std::fs::write(root.join("policy.yaml"), "push_gate: ask\n").unwrap();

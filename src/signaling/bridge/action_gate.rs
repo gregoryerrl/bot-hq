@@ -8278,7 +8278,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
                 "prod_read is not configured for project {project}: its policy file `{}` has no `prod_read:` block. \
                  The user — the person at this Mac, not a teammate — adds one",
                 file.display()
-            )) && err.to_string().ends_with("or propose the values with `prod_read_configure` (one approval card)."),
+            )) && err.to_string().ends_with("or propose the values with `prod_read_configure` (one approval card, which also moves this session to the new block)."),
             "{err}"
         );
         std::fs::write(
@@ -8291,8 +8291,9 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             err.to_string(),
             format!(
                 "prod_read is not ready: `{}` (lines 3–8) still holds placeholders for database, user. The user — \
-                 the person at this Mac, not a teammate — fills them, or propose the values with \
-                 `prod_read_configure` (one approval card).",
+                 the person at this Mac, not a teammate — fills them (a hand edit reaches sessions started after \
+                 it), or propose the values with `prod_read_configure` (one approval card, which also moves this \
+                 session to the new block).",
                 file.display()
             )
         );
@@ -8378,7 +8379,8 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert!(
             err.to_string().contains(&format!(
                 "prod_read is not configured for this session, which has no project: The user — the person at \
-                 this Mac, not a teammate — adds a `prod_read:` block to the general policy `{}`.",
+                 this Mac, not a teammate — adds a `prod_read:` block to the general policy `{}` (a hand edit reaches \
+                 sessions started after it).",
                 general.display()
             )),
             "{err}"
@@ -8407,8 +8409,9 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             err.to_string(),
             format!(
                 "prod_read is not ready: `{}` (lines 1–7) still holds placeholders for database, user, env_file, \
-                 password_var. The user — the person at this Mac, not a teammate — fills them (`prod_read_configure` \
-                 writes a project's policy.yaml, and this session has no project).",
+                 password_var. The user — the person at this Mac, not a teammate — fills them; a hand edit reaches \
+                 sessions started after it (`prod_read_configure` writes a project's policy.yaml, and this session \
+                 has no project).",
                 general.display()
             )
         );

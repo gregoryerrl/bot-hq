@@ -433,8 +433,9 @@ impl SignalingBridge {
             match not_ready {
                 Some(nr) => anyhow::bail!("{}", nr.refusal(project.as_deref())),
                 None => anyhow::bail!(
-                    "prod_read is not ready: the block still holds placeholders for {}. {} fills them, or \
-                     propose the values with `prod_read_configure` (one approval card).",
+                    "prod_read is not ready: the block still holds placeholders for {}. {} fills them (a hand \
+                     edit reaches sessions started after it), or propose the values with `prod_read_configure` \
+                     (one approval card).",
                     placeholders.join(", "),
                     "The user — the person at this Mac, not a teammate —"
                 ),
