@@ -1781,8 +1781,10 @@ presence only. The card shows the whole block, its diff against the current one
 `password:` key or a comment in the old lines never reaches the card) and the guard
 sentence. A file that already holds a recognizable credential (a key named like a
 password or token, a URI with `user:password@`, a connection-string `database`, or
-text the secret scan recognizes) is refused at the proposal and again at approval,
-named by line and never by value, because the library's write versions the file's
+text the secret scan recognizes — found line by line and in the parsed document, so
+a flow mapping counts) is refused at the proposal and again at approval, named by
+line or kind and never by key or value (a proposed value carrying an address with a
+password is refused the same way), because the library's write versions the file's
 current text first (`baseline_credential`);
 its command is inert shell (`: prod_read_configure <project> <path> <baseline> <<'…'`)
 carrying the target file's sha256 at park. The row is typed `prod_read_configure`

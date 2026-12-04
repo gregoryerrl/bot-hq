@@ -192,22 +192,59 @@ pub(crate) fn baseline_credential(text: &str, block: Option<&ProdReadConfig>) ->
         let n = i + 1;
         let body = line.trim_start().trim_start_matches("- ");
         if let Some((key, _)) = body.split_once(':') {
-            let key = key.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
-            let named = ["password", "passwd", "pwd", "secret", "token", "credential", "api_key", "apikey"]
-                .iter()
-                .any(|w| key.contains(w));
-            if named && !matches!(key.as_str(), "password_var" | "password_file") && !key.contains(' ') {
-                return Some(format!("line {n} has a `{key}` key"));
+            if !key.contains(' ') && credential_key(key.trim().trim_matches(|c| c == '"' || c == '\'')) {
+                return Some(format!("line {n} has a key named like a password or token"));
             }
         }
         if uri_with_password(line) {
-            return Some(format!("line {n} has a URI carrying a password"));
+            return Some(format!("line {n} has an address carrying a password"));
+        }
+    }
+    // The parsed document too, whatever its syntax (EYES `2e44fe06`): a key
+    // inside a flow mapping (`extra: {password: …}`) or a quoted one that the
+    // line scan cannot place.
+    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) {
+        if let Some(why) = credential_in_value(&doc) {
+            return Some(why.into());
         }
     }
     if crate::policy::secret_scan::redact_counting(text.to_string()).1 > 0 {
         return Some("text the secret scan recognizes".into());
     }
     None
+}
+
+/// A key named like a credential (`password_var` / `password_file`, which
+/// name where one is read from, excepted).
+fn credential_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    !matches!(key.as_str(), "password_var" | "password_file")
+        && ["password", "passwd", "pwd", "secret", "token", "credential", "api_key", "apikey"]
+            .iter()
+            .any(|w| key.contains(w))
+}
+
+/// A credential-named key, or a string carrying a password in an address,
+/// anywhere in a parsed YAML document — said without the key or the value.
+fn credential_in_value(value: &serde_yaml::Value) -> Option<&'static str> {
+    use serde_yaml::Value;
+    match value {
+        Value::String(s) if uri_with_password(s) => Some("an address carrying a password"),
+        Value::Sequence(items) => items.iter().find_map(credential_in_value),
+        Value::Mapping(map) => map.iter().find_map(|(k, v)| {
+            let named = match k {
+                Value::String(k) => credential_key(k),
+                other => credential_in_value(other).is_some(),
+            };
+            if named {
+                Some("a key named like a password or token")
+            } else {
+                credential_in_value(v)
+            }
+        }),
+        Value::Tagged(t) => credential_in_value(&t.value),
+        _ => None,
+    }
 }
 
 /// A `scheme://user:password@host` anywhere in the line.
@@ -561,7 +598,7 @@ pub(crate) fn prepare(path: &Path, proposal: &Proposal, forbidden_roots: &[PathB
         if value.chars().any(char::is_control) {
             return Err(format!("`{field}` holds a line break or a control character"));
         }
-        if crate::policy::secret_scan::redact_counting(value.to_string()).1 > 0 {
+        if crate::policy::secret_scan::redact_counting(value.to_string()).1 > 0 || uri_with_password(value) {
             return Err(format!("`{field}` looks like a secret — the block takes values only"));
         }
     }

@@ -8112,6 +8112,32 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         .unwrap();
         assert_eq!(rows, 0);
         assert!(std::fs::read_to_string(&path).unwrap().contains("password: hunter2"), "the user's file is left as it is");
+
+        // A flow mapping the line scan cannot read, and a proposed value that
+        // carries a password in an address (EYES `2e44fe06`), on the tool path.
+        let clean = std::fs::read_to_string(&path).unwrap().replace("  password: hunter2\n", "");
+        std::fs::write(&path, format!("{clean}extra: {{\"a\": 1, \"db_PASSWORD\": hunter2}}\n")).unwrap();
+        let err = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("fourth")).await.unwrap_err().to_string();
+        assert!(err.contains("a key named like a password or token") && !err.contains("hunter2") && !err.contains("PASSWORD"), "{err}");
+        std::fs::write(&path, &clean).unwrap();
+        for (field, value) in [("host", "postgres://u:hunter2@db.example"), ("psql", "https://u:hunter2@example/psql")] {
+            let mut p = proposal("fifth");
+            match field {
+                "host" => p.host = Some(value.into()),
+                _ => p.psql = Some(value.into()),
+            }
+            let err = bridge.prod_read_configure("s1".into(), "hands".into(), p).await.unwrap_err().to_string();
+            assert!(err.contains(&format!("`{field}` looks like a secret")) && !err.contains("hunter2"), "{err}");
+        }
+        let history = std::process::Command::new("git").arg("-C").arg(&library).args(["log", "-p", "--all"]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&history.stdout).contains("hunter2"));
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_tray WHERE prompt LIKE '%hunter2%' OR command_text LIKE '%hunter2%'",
+        )
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// An edit landing right after the approval's write (a Raw YAML save
