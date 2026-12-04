@@ -1779,7 +1779,11 @@ fails refuses rather than skipping a root — and `password_var` is checked for
 presence only. The card shows the whole block, its diff against the current one
 (the old side re-rendered from the values bot-hq reads, so a hand-written
 `password:` key or a comment in the old lines never reaches the card) and the guard
-sentence;
+sentence. A file that already holds a recognizable credential (a key named like a
+password or token, a URI with `user:password@`, a connection-string `database`, or
+text the secret scan recognizes) is refused at the proposal and again at approval,
+named by line and never by value, because the library's write versions the file's
+current text first (`baseline_credential`);
 its command is inert shell (`: prod_read_configure <project> <path> <baseline> <<'…'`)
 carrying the target file's sha256 at park. The row is typed `prod_read_configure`
 at its INSERT (`action_gate::typed_park`, a task-local, so an overlapping generic
@@ -1794,8 +1798,9 @@ rescanned, pinned to the project folder the approval checked). The file is read
 back: if an edit outside the lock already replaced it, the reply says SUPERSEDED and
 no session moves. Otherwise every open session of the project whose snapshot's block
 equals the previous effective block (taken from the checked text, else the general
-policy) is moved to exactly the approved block; a session with its own block is left
-and named in the reply.
+policy) is moved to exactly the approved block, and the policy audit records the
+bytes this approval wrote (`audit::record_policy_write_body`); a session with its own
+block is left and named in the reply.
 
 **The zsh `"$var:x"` trap is refused before any of this** (feedback #96,
 `src/policy/shell_lint.rs`). Under zsh, `$name:` followed by a modifier letter

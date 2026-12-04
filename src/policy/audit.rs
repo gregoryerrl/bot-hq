@@ -200,6 +200,16 @@ pub fn record_policy_write(data_dir: &Path, path: &Path) -> Result<()> {
     cache.save(data_dir)
 }
 
+/// [`record_policy_write`] for the exact bytes a writer put there, not
+/// whatever the file holds when this runs: an edit that lands between the
+/// write and this record is then still logged as a change, never as the
+/// writer's own (an approved `prod_read_configure`).
+pub fn record_policy_write_body(data_dir: &Path, path: &Path, body: &str) -> Result<()> {
+    let mut cache = HashCache::load(data_dir)?;
+    cache.entries.insert(path.display().to_string(), content_hash(body));
+    cache.save(data_dir)
+}
+
 /// SHA-256 hex digest (64 lowercase hex chars). Replaces the old non-cryptographic
 /// `DefaultHasher` (16 hex chars): the v1 hash was only 64-bit (weak collision
 /// resistance for a tamper-detection mechanism) AND `DefaultHasher` is explicitly

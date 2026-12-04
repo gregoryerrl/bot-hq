@@ -179,6 +179,46 @@ pub(crate) fn proposed_block(current: Option<&ProdReadConfig>, p: &Proposal) -> 
     Ok(cfg)
 }
 
+/// Where a policy file already holds a recognizable credential, named by line
+/// and kind and never by value: a key named like a password or token (the
+/// typed parser ignores it, so it would otherwise sit unseen), a URI with a
+/// `user:password@`, a connection-string `database`, or text the secret scan
+/// redacts.
+pub(crate) fn baseline_credential(text: &str, block: Option<&ProdReadConfig>) -> Option<String> {
+    if block.is_some_and(|b| b.connection_problem().is_some()) {
+        return Some("the prod_read `database` is a connection string".into());
+    }
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let body = line.trim_start().trim_start_matches("- ");
+        if let Some((key, _)) = body.split_once(':') {
+            let key = key.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+            let named = ["password", "passwd", "pwd", "secret", "token", "credential", "api_key", "apikey"]
+                .iter()
+                .any(|w| key.contains(w));
+            if named && !matches!(key.as_str(), "password_var" | "password_file") && !key.contains(' ') {
+                return Some(format!("line {n} has a `{key}` key"));
+            }
+        }
+        if uri_with_password(line) {
+            return Some(format!("line {n} has a URI carrying a password"));
+        }
+    }
+    if crate::policy::secret_scan::redact_counting(text.to_string()).1 > 0 {
+        return Some("text the secret scan recognizes".into());
+    }
+    None
+}
+
+/// A `scheme://user:password@host` anywhere in the line.
+fn uri_with_password(line: &str) -> bool {
+    line.match_indices("://").any(|(at, _)| {
+        let rest = &line[at + 3..];
+        let authority = rest.split(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'').next().unwrap_or("");
+        authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
+}
+
 /// Every string value of a block, by field name.
 fn block_values(cfg: &ProdReadConfig) -> Vec<(&'static str, &str)> {
     let mut out = vec![
@@ -392,7 +432,7 @@ pub(crate) fn check_password_present(cfg: &ProdReadConfig) -> Result<(), String>
 /// empty list.
 pub(crate) fn worktrees_of(repo: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = vec![repo.to_path_buf()];
-    if !repo.exists() {
+    if !present(repo)? {
         return Ok(out);
     }
     let o = std::process::Command::new("git")
@@ -403,7 +443,7 @@ pub(crate) fn worktrees_of(repo: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| format!("git could not be run to list the worktrees of `{}`: {e}", repo.display()))?;
     if !o.status.success() {
         let said = String::from_utf8_lossy(&o.stderr);
-        if said.contains("not a git repository") && !repo.join(".git").exists() {
+        if said.contains("not a git repository") && !present(&repo.join(".git"))? {
             return Ok(out);
         }
         return Err(format!(
@@ -418,6 +458,17 @@ pub(crate) fn worktrees_of(repo: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(out)
+}
+
+/// Whether `path` is there: absent only on NotFound; any other metadata error
+/// (a folder that cannot be read) is an error, never "not there" (EYES
+/// `371d3bb4`).
+fn present(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("`{}` cannot be examined ({e}), so its git worktrees cannot be listed", path.display())),
+    }
 }
 
 #[cfg(unix)]
@@ -473,6 +524,18 @@ pub(crate) fn prepare(path: &Path, proposal: &Proposal, forbidden_roots: &[PathB
         Some(t) => serde_yaml::from_str(t).map_err(|e| format!("`{}` does not parse as a policy: {e}", path.display()))?,
         None => Policy::default(),
     };
+    // The library's write versions the file's current text before replacing
+    // it, so a credential already in the file would land in its history by
+    // this very approval (EYES `4aeb4934`): such a file is refused, and the
+    // user removes the credential by hand first.
+    if let Some(why) = text.as_deref().and_then(|t| baseline_credential(t, current_policy.prod_read.as_ref())) {
+        return Err(format!(
+            "`{}` already holds what looks like a credential ({why}). bot-hq versions the file's current text \
+             when it writes, so it will not write this file: the user — the person at this Mac — removes the \
+             credential from it by hand first, then re-issue prod_read_configure",
+            path.display()
+        ));
+    }
     let old_lines = match text.as_deref().map(block_lines) {
         Some(BlockLines::Unrecognized) => {
             return Err(format!(
@@ -808,9 +871,6 @@ impl SignalingBridge {
             )),
             Err(e) => return Err(refuse(format!("the library's write refused: {e:#}."))),
         }
-        if let Err(e) = crate::policy::audit::record_policy_write(&data_dir, &path) {
-            out.push_str(&format!("Note: the policy audit could not record this write ({e:#}); the next audit logs it as a change.\n"));
-        }
         #[cfg(test)]
         if let Some((at, text)) = EDIT_AFTER_WRITE.lock().unwrap().take_if(|(at, _)| at == &path) {
             std::fs::write(at, text).unwrap();
@@ -825,6 +885,11 @@ impl SignalingBridge {
                  the file and re-issue prod_read_configure if the block is still wanted.",
             );
             return Ok(out);
+        }
+        // The audit records the bytes this approval wrote (EYES, the review of
+        // 1f2e1df): a later edit is still logged as a change.
+        if let Err(e) = crate::policy::audit::record_policy_write_body(&data_dir, &path, &new_text) {
+            out.push_str(&format!("Note: the policy audit could not record this write ({e:#}); the next audit logs it as a change.\n"));
         }
         let new_effective = Some(cfg.clone());
         let refreshed = self.refresh_session_blocks(&data_dir, &parked.project, &old_effective, &new_effective).await;
@@ -1004,15 +1069,28 @@ mod tests {
         let roots = worktrees_of(&repo).unwrap();
         assert!(check_secret_file("env_file", &in_wt.display().to_string(), &roots).unwrap_err().contains("inside"));
         // A worktree whose path git quotes in its line output (a line break,
-        // a double quote) is read as the path it is (EYES `9986ab53`).
-        let odd = dir.path().join("w\"t\nx");
-        let added = git(&["worktree", "add", "-q", "--detach", &odd.display().to_string()]);
-        assert!(added.status.success(), "{added:?}");
-        let in_odd = odd.join("pw");
-        std::fs::write(&in_odd, "x\n").unwrap();
-        let roots = worktrees_of(&repo).unwrap();
-        assert!(roots.contains(&odd.canonicalize().unwrap()), "{roots:?}");
-        assert!(check_secret_file("password_file", &in_odd.display().to_string(), &roots).unwrap_err().contains("inside"));
+        // a double quote) is read as the path it is (EYES `9986ab53`) — on
+        // Unix, where such a name can exist (EYES `371d3bb4`).
+        #[cfg(unix)]
+        {
+            let odd = dir.path().join("w\"t\nx");
+            let added = git(&["worktree", "add", "-q", "--detach", &odd.display().to_string()]);
+            assert!(added.status.success(), "{added:?}");
+            let in_odd = odd.join("pw");
+            std::fs::write(&in_odd, "x\n").unwrap();
+            let roots = worktrees_of(&repo).unwrap();
+            assert!(roots.contains(&odd.canonicalize().unwrap()), "{roots:?}");
+            assert!(check_secret_file("password_file", &in_odd.display().to_string(), &roots).unwrap_err().contains("inside"));
+            // A checkout whose metadata cannot be read is an error, not an
+            // absent path.
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(locked.join("repo")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = worktrees_of(&locked.join("repo"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(unreadable.unwrap_err().contains("cannot be examined"));
+        }
         // A checkout whose worktrees cannot be listed is an error, not an
         // empty list; a plain folder outside any repository is itself.
         let broken = dir.path().join("broken");
@@ -1042,14 +1120,26 @@ mod tests {
             assert!(why.contains("connection string") && !why.contains("hunter2"), "{why}");
             std::fs::remove_file(&path).unwrap();
         }
-        // A `password:` key the typed parser ignores, and a comment, in the
-        // old block: replaced, never shown.
+        // A recognizable credential anywhere in the file refuses before any
+        // card — the library would version it (EYES `4aeb4934`) — naming the
+        // line, never the value.
+        let p = Proposal { user: Some("app".into()), ..proposal.clone() };
+        for file in [
+            "prod_read:\n  engine: postgres\n  host: h\n  password: hunter2\n  database: d\n  user: u\n",
+            "notes:\n- see postgres://u:hunter2@h/d\nprod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n",
+            "api_token: hunter2\nprod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n",
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let why = prepare(&path, &p, &[]).err().unwrap();
+            assert!(why.contains("already holds what looks like a credential (line") && !why.contains("hunter2"), "{why}");
+        }
+        // A comment and a key bot-hq does not read, in the old block:
+        // replaced, never shown.
         std::fs::write(
             &path,
-            "prod_read:\n  engine: postgres\n  host: h\n  # old pw hunter2\n  password: hunter2\n  database: d\n  user: u\n",
+            "prod_read:\n  engine: postgres\n  host: h\n  # old note hunter2\n  owner: hunter2\n  database: d\n  user: u\n",
         )
         .unwrap();
-        let p = Proposal { user: Some("app".into()), ..proposal.clone() };
         let prepared = prepare(&path, &p, &[]).unwrap();
         let card = prepared.card("p");
         assert!(!card.contains("hunter2"), "{card}");

@@ -8061,6 +8061,59 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "{project}");
     }
 
+    /// A credential already in the project's `policy.yaml` never reaches the
+    /// library's git history or a gate row through this tool: the proposal is
+    /// refused, and a card parked on the clean file refuses at Approve once
+    /// the credential appears (EYES `4aeb4934`) — with a real library repo.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_credential_in_the_file_never_reaches_the_library_history_or_a_gate() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let secrets = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let (_, path) = configure_fixture(&bridge, data.path(), repo.path(), secrets.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let proposal = |user: &str| crate::signaling::bridge::prod_read_configure::Proposal {
+            user: Some(user.into()),
+            ..Default::default()
+        };
+        // A first approved write makes the library a repository with history.
+        let out = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("app")).await.unwrap();
+        assert!(approve(&bridge, &gate_id_in(&out)).await.contains("prod_read configured"));
+        let library = data.path().join("library");
+        assert!(library.join(".git").exists());
+        let with_password = |text: &str| text.replace("  user: app\n", "  user: app\n  password: hunter2\n");
+
+        // Parked on a clean file; the credential appears before Approve.
+        let out = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("other")).await.unwrap();
+        std::fs::write(&path, with_password(&std::fs::read_to_string(&path).unwrap())).unwrap();
+        let result = approve(&bridge, &gate_id_in(&out)).await;
+        assert!(result.contains("NOT RUN") && !result.contains("hunter2"), "{result}");
+
+        // Proposed on a file that already holds it.
+        let err = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("third")).await.unwrap_err().to_string();
+        assert!(err.contains("already holds what looks like a credential (line") && !err.contains("hunter2"), "{err}");
+
+        let history = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&library)
+            .args(["log", "-p", "--all"])
+            .output()
+            .unwrap();
+        assert!(history.status.success());
+        let history = String::from_utf8_lossy(&history.stdout);
+        assert!(history.contains("user: app") && !history.contains("hunter2"), "{history}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_tray WHERE prompt LIKE '%hunter2%' OR command_text LIKE '%hunter2%'",
+        )
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("password: hunter2"), "the user's file is left as it is");
+    }
+
     /// An edit landing right after the approval's write (a Raw YAML save
     /// outside the policy lock) leaves every session where it was, and the
     /// reply says SUPERSEDED (EYES `45638ad2`).
