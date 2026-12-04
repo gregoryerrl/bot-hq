@@ -109,17 +109,8 @@ impl SignalingBridge {
         Ok(tokio::task::spawn_blocking(move || preflight::Installation::observe(&local)).await?)
     }
     pub(crate) async fn restart_quiet(&self, storage: &Storage) -> Result<Quiet> {
-        let (held_turns,running_gates,stale_gate_claims,approved_unclaimed):(i64,i64,i64,i64)=sqlx::query_as(
-            "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
-               WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL)
-             SELECT (SELECT count(*) FROM sessions WHERE closed_at IS NULL AND current_turn_participant_id IS NOT NULL),
-                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND (age IS NULL OR age < 900)),
-                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND age >= 900),
-                    (SELECT count(*) FROM gates WHERE run_started_at IS NULL AND
-                      ((status='answered' AND picked_option='Approve' AND
-                        (run_not_before IS NULL OR julianday(run_not_before)<=julianday('now'))) OR
-                       (status='queued' AND approval_required=0 AND reviewed_at IS NOT NULL)))"
-        ).fetch_one(storage.pool()).await?;
+        let (held_turns, running_gates, stale_gate_claims, approved_unclaimed) =
+            gate_quiet_counts(storage).await?;
         let busy_sessions = self
             .session_activity
             .lock()
@@ -499,6 +490,41 @@ impl SignalingBridge {
     }
 }
 
+/// The tray rows that keep a restart from being quiet: held turns, gate runs
+/// claimed and still running, claims older than 15 minutes, and approvals
+/// bot-hq itself will still run but has not claimed. Those are, in open
+/// sessions only: a scheduled run whose window is open (the scheduler's
+/// work), reviewed automatic work (the automatic worker's, on the same terms
+/// as `reviewed_auto_gates`), and an approval answered in the last 60 seconds
+/// whose run the answer is claiming now. An approval answered earlier and
+/// never claimed is never run later (nothing runs it at boot), so it is not
+/// counted: a push gate carried out by the hook, or a row from before run
+/// tracking.
+pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(i64, i64, i64, i64)> {
+    Ok(sqlx::query_as(
+        "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
+               WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL),
+             open_gates AS (SELECT * FROM gates WHERE EXISTS
+               (SELECT 1 FROM sessions s WHERE s.id = gates.session_id AND s.closed_at IS NULL))
+             SELECT (SELECT count(*) FROM sessions WHERE closed_at IS NULL AND current_turn_participant_id IS NOT NULL),
+                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND (age IS NULL OR age < 900)),
+                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND age >= 900),
+                    (SELECT count(*) FROM open_gates WHERE run_started_at IS NULL AND (
+                       (status='answered' AND picked_option='Approve' AND run_not_before IS NOT NULL
+                        AND julianday(run_not_before)<=julianday('now')
+                        AND (run_not_after IS NULL OR julianday(run_not_after)>julianday('now')))
+                    OR (status='queued' AND kind='approval' AND approval_required=0 AND reviewed_at IS NOT NULL
+                        AND exec_kind IS NULL AND urgent_reason IS NULL
+                        AND run_not_before IS NULL AND run_not_after IS NULL)
+                    OR (status='answered' AND picked_option='Approve' AND run_not_before IS NULL
+                        AND answered_at IS NOT NULL
+                        AND (julianday('now')-julianday(answered_at))*86400 < 60
+                        AND command_text NOT LIKE 'git push%' AND prompt NOT LIKE 'Allow `git push`%')))"
+    )
+    .fetch_one(storage.pool())
+    .await?)
+}
+
 #[cfg(unix)]
 async fn set_audit(storage: &Storage, id: i64, detail: &Value) -> Result<()> {
     let result = sqlx::query(
@@ -513,4 +539,175 @@ async fn set_audit(storage: &Storage, id: i64, detail: &Value) -> Result<()> {
         "restart audit could not be updated"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::gate_quiet_counts;
+    use crate::storage::{QuestionKind, Storage};
+
+    const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    const LONG_AGO: &str = "'2026-09-05T10:00:00.000Z'";
+
+    async fn approval(s: &Storage, session: &str, id: &str, prompt: &str, command: &str) {
+        let gate = ["Approve".to_string(), "Reject".to_string()];
+        s.insert_tray_entry(
+            session,
+            id,
+            "hands",
+            QuestionKind::Approval,
+            prompt,
+            Some(&gate),
+            None,
+            Some(command),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn sql(s: &Storage, sql: &str) {
+        sqlx::query(sql).execute(s.pool()).await.unwrap();
+    }
+
+    async fn answered(s: &Storage, id: &str, at: &str) {
+        sql(s, &format!("UPDATE session_tray SET status='answered', picked_option='Approve', answered_at={at} WHERE choice_id='{id}'")).await;
+    }
+
+    async fn unclaimed(s: &Storage) -> i64 {
+        gate_quiet_counts(s).await.unwrap().3
+    }
+
+    /// Only approvals bot-hq itself will still run keep a restart from being
+    /// quiet: a due scheduled run, reviewed automatic work, and an approval
+    /// answered moments ago whose run is being claimed now. Push approvals the
+    /// hook carries out, rows from before run tracking and rows of closed
+    /// sessions never run here and must not hold a restart for good.
+    #[tokio::test]
+    async fn only_approvals_bot_hq_will_still_run_are_counted() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s-open", "open", None).await.unwrap();
+        s.create_session("s-closed", "closed", None).await.unwrap();
+        assert_eq!(unclaimed(&s).await, 0);
+
+        // Answered long ago and never claimed (before run tracking).
+        approval(
+            &s,
+            "s-open",
+            "old",
+            "Run gated command?",
+            "gh pr create --fill",
+        )
+        .await;
+        answered(&s, "old", LONG_AGO).await;
+        // A push gate the hook carried out just now: bot-hq runs nothing.
+        approval(
+            &s,
+            "s-open",
+            "push",
+            "Allow `git push` to `main` in this session's repo?",
+            "git push origin abc123:refs/heads/main",
+        )
+        .await;
+        answered(&s, "push", NOW).await;
+        // Answered just now, in a session that is closed.
+        approval(
+            &s,
+            "s-closed",
+            "closed",
+            "Run gated command?",
+            "gh issue close 3",
+        )
+        .await;
+        answered(&s, "closed", NOW).await;
+        // Scheduled runs whose window has not opened, or has closed.
+        approval(
+            &s,
+            "s-open",
+            "later",
+            "Run gated command?",
+            "gh release view",
+        )
+        .await;
+        answered(&s, "later", NOW).await;
+        sql(&s, "UPDATE session_tray SET run_not_before='2999-01-01T00:00:00.000Z' WHERE choice_id='later'").await;
+        approval(
+            &s,
+            "s-open",
+            "expired",
+            "Run gated command?",
+            "gh release list",
+        )
+        .await;
+        answered(&s, "expired", LONG_AGO).await;
+        sql(&s, "UPDATE session_tray SET run_not_before='2026-09-05T10:00:00.000Z', run_not_after='2026-09-05T11:00:00.000Z' WHERE choice_id='expired'").await;
+        // Reviewed automatic work of the closed session.
+        s.insert_queued_gate_with_approval(
+            "s-closed",
+            "auto-closed",
+            "hands",
+            "Run gated command?",
+            "gh issue view 1",
+            false,
+        )
+        .await
+        .unwrap();
+        sql(&s, "UPDATE session_tray SET reviewed_at='2026-12-04T00:00:00.000Z' WHERE choice_id='auto-closed'").await;
+        sql(
+            &s,
+            "UPDATE sessions SET closed_at='2026-12-04T00:00:00.000Z' WHERE id='s-closed'",
+        )
+        .await;
+        assert_eq!(unclaimed(&s).await, 0, "none of these will run here");
+
+        // What bot-hq will still run, one at a time.
+        approval(
+            &s,
+            "s-open",
+            "fresh",
+            "Run gated command?",
+            "gh issue view 9",
+        )
+        .await;
+        answered(&s, "fresh", NOW).await;
+        assert_eq!(
+            unclaimed(&s).await,
+            1,
+            "an approval answered moments ago is being claimed"
+        );
+        sql(
+            &s,
+            &format!("UPDATE session_tray SET run_started_at={NOW} WHERE choice_id='fresh'"),
+        )
+        .await;
+        assert_eq!(
+            unclaimed(&s).await,
+            0,
+            "once claimed it counts as a running gate"
+        );
+        approval(&s, "s-open", "due", "Run gated command?", "gh pr merge 2").await;
+        answered(&s, "due", LONG_AGO).await;
+        sql(&s, "UPDATE session_tray SET run_not_before='2026-12-01T00:00:00.000Z', run_not_after='2999-01-01T00:00:00.000Z' WHERE choice_id='due'").await;
+        assert_eq!(unclaimed(&s).await, 1, "a due scheduled run");
+        sql(
+            &s,
+            "UPDATE session_tray SET run_refusal='cancelled' WHERE choice_id='due'",
+        )
+        .await;
+        s.insert_queued_gate_with_approval(
+            "s-open",
+            "auto",
+            "hands",
+            "Run gated command?",
+            "gh issue view 2",
+            false,
+        )
+        .await
+        .unwrap();
+        sql(
+            &s,
+            "UPDATE session_tray SET reviewed_at='2026-12-04T00:00:00.000Z' WHERE choice_id='auto'",
+        )
+        .await;
+        assert_eq!(unclaimed(&s).await, 1, "reviewed automatic work");
+    }
 }
