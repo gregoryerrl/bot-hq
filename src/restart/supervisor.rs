@@ -813,21 +813,32 @@ pub(super) async fn manual_recovery(
             return Err(refuse(format!("{error:#}.{supervisor}"), &wait));
         }
     };
+    // Every refusal from here on gives the lock back at once: dropping the
+    // owner alone leaves it held while a concurrently forked child keeps a
+    // duplicate. Nothing here is a handover, which must not unlock.
+    let released = |owner: Owner, refusal: anyhow::Error| {
+        let _ = owner.release();
+        refusal
+    };
     if let Err(error) = owner.verify_record(record) {
-        return Err(refuse(format!("{error:#}"), &leave));
+        return Err(released(owner, refuse(format!("{error:#}"), &leave)));
     }
-    let request = record
-        .request()
-        .map_err(|error| refuse(format!("{error:#}"), &leave))?;
+    let request = match record.request() {
+        Ok(request) => request,
+        Err(error) => return Err(released(owner, refuse(format!("{error:#}"), &leave))),
+    };
     // A running bot-hq first: the `./start` that launched it is its parent.
     let binary = request.main_repo.join("target/release/bot-hq");
     let repo = request.main_repo.clone();
     if let Err(error) = wait_absent(|| installed_apps(&repo), TIMING.absent, TIMING.poll).await {
-        return Err(refuse(
-            format!("{error:#}: bot-hq may already be running"),
-            &format!(
-                "Look for its window. If there is none, wait 10 minutes and run this command \
-                 again; if it still refuses after 30 minutes, leave everything as it is and {help}."
+        return Err(released(
+            owner,
+            refuse(
+                format!("{error:#}: bot-hq may already be running"),
+                &format!(
+                    "Look for its window. If there is none, wait 10 minutes and run this command \
+                     again; if it still refuses after 30 minutes, leave everything as it is and {help}."
+                ),
             ),
         ));
     }
@@ -835,17 +846,18 @@ pub(super) async fn manual_recovery(
     // would put back, or start bot-hq itself: wait for it to end.
     match super::procs::checkout_builds(&request.main_repo) {
         Ok(builds) if builds.is_empty() => (),
-        Ok(builds) => {
-            return Err(refuse(
+        Ok(builds) => return Err(released(
+            owner,
+            refuse(
                 format!(
                     "a build or ./start still runs in {} ({}): it may still be starting bot-hq.",
                     request.main_repo.display(),
                     builds.join(", ")
                 ),
                 &wait,
-            ))
-        }
-        Err(error) => return Err(refuse(format!("{error:#}"), &wait)),
+            ),
+        )),
+        Err(error) => return Err(released(owner, refuse(format!("{error:#}"), &wait))),
     }
     let kept = record.dir.join("bot-hq");
     let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
@@ -853,19 +865,25 @@ pub(super) async fn manual_recovery(
         && me == kept.canonicalize().ok()
         && file_hash(&kept).ok().as_ref() == Some(&attempt.handover.kept_sha256);
     if !from_kept {
-        return Err(refuse(
-            "this command must run from the verified kept executable of this restart".into(),
-            "Run it exactly as the alert gives it, in a Terminal.",
+        return Err(released(
+            owner,
+            refuse(
+                "this command must run from the verified kept executable of this restart".into(),
+                "Run it exactly as the alert gives it, in a Terminal.",
+            ),
         ));
     }
     let build = crate::core::build_info::BuildManifest::current();
     let expected = (build.classic_migration, build.planner_schema);
     if schemas(local).await.ok() != Some(expected) {
-        return Err(refuse(
-            "the live database schemas are unconfirmed or incompatible with the kept build; \
-             the live files and verified backup are preserved"
-                .into(),
-            &leave,
+        return Err(released(
+            owner,
+            refuse(
+                "the live database schemas are unconfirmed or incompatible with the kept build; \
+                 the live files and verified backup are preserved"
+                    .into(),
+                &leave,
+            ),
         ));
     }
     let mut job = Supervisor {
@@ -881,15 +899,21 @@ pub(super) async fn manual_recovery(
         candidate_started: true,
         manual: true,
     };
-    let child = job.recover(true).await.map_err(|error| {
-        if error.downcast_ref::<BuildsRunning>().is_some() {
-            return refuse(format!("{:#}", error.root_cause()), &wait);
+    let child = match job.recover(true).await {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(owner) = job.owner.take() {
+                let _ = owner.release();
+            }
+            if error.downcast_ref::<BuildsRunning>().is_some() {
+                return Err(refuse(format!("{:#}", error.root_cause()), &wait));
+            }
+            return Err(anyhow::anyhow!(
+                "NOT DONE: {error:#}\nThe restart record {} lists each step taken (its state file). {leave}",
+                record.dir.display()
+            ));
         }
-        anyhow::anyhow!(
-            "NOT DONE: {error:#}\nThe restart record {} lists each step taken (its state file). {leave}",
-            record.dir.display()
-        )
-    })?;
+    };
     let steps = record.milestones().unwrap_or_default();
     match super::status::outcome(&steps).map(|m| (m.step.as_str(), m.detail.as_str())) {
         Some(("old-degraded", why)) => println!(
@@ -1318,6 +1342,9 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains("Wait 10 minutes"), "{refused}");
+        // The refusal gave the lock back at once, whatever another thread
+        // forked meanwhile: the next attempt can take it.
+        assert!(!crate::restart::record::Owner::is_held(&f.local).unwrap());
         drop(build);
         let next = format!(
             "{:#}",
