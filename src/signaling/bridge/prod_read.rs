@@ -400,23 +400,45 @@ impl SignalingBridge {
         approve_after: Option<String>,
     ) -> Result<String> {
         let policy = self.resolve_policy_for(&session_id).await?;
+        // Where the block lives (or would), for a refusal that says where,
+        // who and what next (Stage B (c)).
+        let data_dir = self.data_dir.clone();
+        let (project, project_root) = match data_dir.as_deref() {
+            Some(dd) => self.resolve_project_and_root(dd, &session_id).await,
+            None => (None, None),
+        };
         let Some(cfg) = policy.prod_read else {
-            anyhow::bail!(
-                "prod_read is not configured for this session's project: the user adds a \
-                 `prod_read:` block (engine: postgres, host, port, database, user, sslmode, \
-                 env_file + password_var or password_file, statement_timeout_ms) to its policy.yaml"
-            );
+            match data_dir.as_deref() {
+                Some(dd) => anyhow::bail!(
+                    "{}",
+                    crate::policy::prod_read_setup::not_configured(dd, project.as_deref(), project_root.as_deref())
+                ),
+                None => anyhow::bail!("prod_read is not configured for this session's project"),
+            }
         };
         if !cfg.engine.trim().eq_ignore_ascii_case("postgres") {
             anyhow::bail!("prod_read supports `engine: postgres` only; this project sets `{}`", cfg.engine);
         }
         let placeholders = cfg.placeholders();
         if !placeholders.is_empty() {
-            anyhow::bail!(
-                "the project's prod_read block still has placeholders: {} — the user fills them in \
-                 its policy.yaml before prod_read can run",
-                placeholders.join(", ")
-            );
+            let not_ready = data_dir.as_deref().and_then(|dd| {
+                crate::policy::prod_read_setup::not_ready(
+                    dd,
+                    project.as_deref(),
+                    project_root.as_deref(),
+                    Some(&session_id),
+                    &cfg,
+                )
+            });
+            match not_ready {
+                Some(nr) => anyhow::bail!("{}", nr.refusal(project.as_deref())),
+                None => anyhow::bail!(
+                    "prod_read is not ready: the block still holds placeholders for {}. {} fills them, or \
+                     propose the values with `prod_read_configure` (one approval card).",
+                    placeholders.join(", "),
+                    "The user — the person at this Mac, not a teammate —"
+                ),
+            }
         }
         if cfg.host.trim().is_empty() || cfg.database.trim().is_empty() || cfg.user.trim().is_empty() {
             anyhow::bail!("the project's prod_read block needs a host, a database and a user");

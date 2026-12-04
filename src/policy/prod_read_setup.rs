@@ -121,6 +121,55 @@ impl NotReady {
     }
 }
 
+/// Who fills a block, and the one-card way to propose it — said by the
+/// spawn notice, the `prod_read` refusal and the editor's marker alike.
+pub const WHO_FILLS: &str = "the user — the person at this Mac, not a teammate —";
+
+impl NotReady {
+    /// The `prod_read` refusal for this block: where, what, who, what next.
+    pub fn refusal(&self, project: Option<&str>) -> String {
+        let next = match project {
+            Some(_) => "fills them, or propose the values with `prod_read_configure` (one approval card)",
+            None => "fills them (`prod_read_configure` writes a project's policy.yaml, and this session has no project)",
+        };
+        format!(
+            "prod_read is not ready: {} still holds placeholders for {}. {} {next}.",
+            self.location(),
+            self.field_list(),
+            capitalized(WHO_FILLS)
+        )
+    }
+}
+
+/// The refusal when no block is configured at all: the file a block would go
+/// in, who adds it, and the one-card way to propose it.
+pub fn not_configured(data_dir: &Path, project: Option<&str>, project_root: Option<&Path>) -> String {
+    match project {
+        Some(p) => format!(
+            "prod_read is not configured for project {p}: its policy file `{}` has no `prod_read:` block. {} \
+             adds one (engine: postgres, host, port, database, user, sslmode, env_file + password_var or \
+             password_file, statement_timeout_ms), or propose the values with `prod_read_configure` (one \
+             approval card).",
+            absolute(&project_policy_path(data_dir, p, project_root)).display(),
+            capitalized(WHO_FILLS)
+        ),
+        None => format!(
+            "prod_read is not configured for this session, which has no project: {} adds a `prod_read:` block \
+             to the general policy `{}`.",
+            capitalized(WHO_FILLS),
+            absolute(&super::general_policy_path(data_dir)).display()
+        ),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// The project's blueprint path, as `Policy::resolve_at_root` reads it.
 pub fn project_policy_path(data_dir: &Path, project: &str, project_root: Option<&Path>) -> PathBuf {
     match project_root {

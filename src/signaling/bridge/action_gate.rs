@@ -8260,6 +8260,44 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert!(err.starts_with(SignalingBridge::CL_WRITE_CONFLICT) && err.contains("nothing was written"), "{err}");
     }
 
+    /// Stage B (c): for a project, the refusal names the project's file, the
+    /// block's lines and fields, who fills them, and the one-card way on.
+    #[tokio::test]
+    async fn the_prod_read_refusal_says_where_who_and_what_next() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let project = repo.path().file_name().unwrap().to_str().unwrap().to_string();
+        bridge.register_session("s1".into(), Some(project.clone())).await;
+        let dir = data.path().join("library/projects").join(&project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.yaml");
+        let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with(&format!(
+                "prod_read is not configured for project {project}: its policy file `{}` has no `prod_read:` block. \
+                 The user — the person at this Mac, not a teammate — adds one",
+                file.display()
+            )) && err.to_string().ends_with("or propose the values with `prod_read_configure` (one approval card)."),
+            "{err}"
+        );
+        std::fs::write(
+            &file,
+            "push_gate: ask\n\nprod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: <database login>\n  password_file: /pw\n",
+        )
+        .unwrap();
+        let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "prod_read is not ready: `{}` (lines 3–8) still holds placeholders for database, user. The user — \
+                 the person at this Mac, not a teammate — fills them, or propose the values with \
+                 `prod_read_configure` (one approval card).",
+                file.display()
+            )
+        );
+    }
+
     /// prod_read refuses before anything parks: no config, a write.
     #[tokio::test]
     async fn prod_read_refuses_without_config_and_on_a_write() {
@@ -8267,7 +8305,15 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let repo = tempdir().unwrap();
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
         let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
-        assert!(err.to_string().contains("not configured"), "{err}");
+        let general = data.path().join("config/general-policy.yaml");
+        assert!(
+            err.to_string().contains(&format!(
+                "prod_read is not configured for this session, which has no project: The user — the person at \
+                 this Mac, not a teammate — adds a `prod_read:` block to the general policy `{}`.",
+                general.display()
+            )),
+            "{err}"
+        );
         std::fs::create_dir_all(data.path().join("config")).unwrap();
         std::fs::write(
             data.path().join("config/general-policy.yaml"),
@@ -8283,14 +8329,19 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         // time, naming them (EYES, s-3158eb35).
         std::fs::write(
             data.path().join("config/general-policy.yaml"),
-            "prod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: <read-only user>\n  \
+            "prod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: <database login>\n  \
              env_file: <absolute path>\n  password_var: <variable>\n",
         )
         .unwrap();
         let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
-        assert!(
-            err.to_string().contains("still has placeholders: database, user, env_file, password_var"),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "prod_read is not ready: `{}` (lines 1–7) still holds placeholders for database, user, env_file, \
+                 password_var. The user — the person at this Mac, not a teammate — fills them (`prod_read_configure` \
+                 writes a project's policy.yaml, and this session has no project).",
+                general.display()
+            )
         );
         std::fs::write(
             data.path().join("config/general-policy.yaml"),
