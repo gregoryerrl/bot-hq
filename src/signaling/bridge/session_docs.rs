@@ -599,6 +599,26 @@ impl SignalingBridge {
         Ok(id)
     }
 
+    /// Tell controllers that a `user_action` document was written (Stage B
+    /// (d)): read AFTER the write and its kind are stored, so the event names
+    /// a document that is already there and already marked. An ordinary doc,
+    /// or an archived version, says nothing.
+    pub(crate) async fn note_user_action_write(&self, session_id: &str, slug: &str, writer: &str) {
+        if is_archive_slug(slug) {
+            return;
+        }
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let Ok(Some(doc)) = storage.session_document_by_slug(session_id, slug).await else { return };
+        if doc.kind.as_deref() != Some(crate::storage::DOC_KIND_USER_ACTION) {
+            return;
+        }
+        let _ = self.event_tx.send(SignalingEvent::UserActionWritten {
+            session_id: session_id.to_string(),
+            slug: slug.to_string(),
+            writer: writer.to_string(),
+        });
+    }
+
     /// Tell the UI a session's documents changed — the doc pane refetches —
     /// when the change did not come through the bridge's own document write.
     pub fn notify_doc_changed(&self, session_id: &str) {
@@ -822,6 +842,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
         });
+        self.note_user_action_write(session_id, slug, USER_WRITER).await;
         Ok(id)
     }
 
@@ -1084,6 +1105,9 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
         });
+        if !writer.is_empty() {
+            self.note_user_action_write(session_id, slug, writer).await;
+        }
         Ok(DocEdit {
             id,
             slug: slug.to_string(),

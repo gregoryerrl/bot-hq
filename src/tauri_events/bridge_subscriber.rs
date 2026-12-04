@@ -72,7 +72,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
     match ev {
         // For controllers' watches alone (the control-event journal): the window hears of the
         // planner from the area itself.
-        SignalingEvent::NativeTurnEnd { .. } | SignalingEvent::RingRecovered { .. } => {}
+        SignalingEvent::NativeTurnEnd { .. } | SignalingEvent::RingRecovered { .. } | SignalingEvent::UserActionWritten { .. } => {}
         SignalingEvent::ConfigurationChanged => {
             emit_event(crate::tauri_events::types::MODEL_CHANGED, Value::Null);
             emit_event("configuration:changed", Value::Null);

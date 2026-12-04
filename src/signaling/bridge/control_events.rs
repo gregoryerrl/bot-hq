@@ -315,6 +315,17 @@ impl ControlEventJournal {
                     ..Default::default()
                 }
             }
+            SignalingEvent::UserActionWritten { session_id, slug, writer } => NewControlEvent {
+                session_id: session_id.clone(),
+                kind: "user_action".into(),
+                agent: Some(writer.clone()),
+                ref_id: Some(slug.clone()),
+                detail: Some(cut(&format!(
+                    "session {session_id}: the FOR YOU document `{slug}` was written by {writer}. app_control \
+                     document {{session_id, slug}} reads it; action_items lists every open one."
+                ))),
+                ..Default::default()
+            },
             SignalingEvent::DocChanged { session_id } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "doc_changed".into(),
@@ -501,6 +512,30 @@ mod tests {
         };
         assert_eq!((pending(&named).await, pending(&every).await), (Some(rows[0].id), Some(rows[0].id)));
         assert_eq!((pending(&default).await, pending(&other).await), (None, None));
+    }
+
+    /// Stage B (d): a FOR YOU document's write is journaled as `user_action`
+    /// (writer as agent, slug as ref_id, both named in the detail) and wakes
+    /// only a watch that names the kind, never a default one.
+    #[tokio::test]
+    async fn a_for_you_write_is_journaled_and_only_a_watch_that_names_it_takes_it() {
+        let (bridge, storage, journal) = fixture().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let named = bridge.control_watch_upsert(&storage, &actor, "fyi", None, Some(vec!["user_action".into()]), false).await.unwrap();
+        let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
+        journal.record(&SignalingEvent::UserActionWritten { session_id: "t".into(), slug: "rule-block".into(), writer: "hands".into() }).await;
+        let rows = rows(&storage).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].session_id.as_str(), rows[0].kind.as_str(), rows[0].agent.as_deref(), rows[0].ref_id.as_deref()), ("t", "user_action", Some("hands"), Some("rule-block")));
+        let detail = rows[0].detail.as_deref().unwrap();
+        assert!(detail.starts_with("session t: the FOR YOU document `rule-block` was written by hands."), "{detail}");
+        let pending = |id: &str| {
+            let (storage, id) = (storage.clone(), id.to_string());
+            async move { storage.control_watch(actor.participant_id, &id).await.unwrap().unwrap().pending_since }
+        };
+        assert_eq!(pending(&named.request_id).await, Some(rows[0].id));
+        assert_eq!(pending(&default.request_id).await, None);
     }
 
     /// Every journaled variant lands as its kind with the fields a controller

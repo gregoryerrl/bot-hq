@@ -1663,6 +1663,9 @@ async fn call_tool(
                         }
                         note = Some(USER_ACTION_NOTE);
                     }
+                    // After the body AND the kind are stored: a write of a
+                    // doc already marked counts too (Stage B (d)).
+                    bridge.note_user_action_write(&caller.session_id, &slug, &caller.agent).await;
                     Ok(ToolCallResult::text(doc_write_reply(id, &slug, redacted, note)))
                 }
             }
@@ -2545,6 +2548,7 @@ mod tests {
             json!({"action":"message_status","session_id":"target","message_id":1}),
             json!({"action":"answer","choice_id":"choice","picked":"Approve","expected_choice_sha256":"hash","confirm_stale":true}),
             json!({"action":"sessions","before_id":"target","include_closed":true}),
+            json!({"action":"action_items","before_id":40}),
             json!({"action":"session","session_id":"target"}),
             json!({"action":"history","session_id":"target","query":{"source":"channel","message_id":1,"limit":5}}),
             json!({"action":"tray","session_id":"target","before_id":10}),
@@ -2685,6 +2689,86 @@ mod tests {
         assert!(!crate::signaling::protocol::ALWAYS_LOADED_TOOLS.contains(&"app_control"));
         assert!(!CapabilitySet::preset_hands().allows_tool("app_control"));
         assert!(!CapabilitySet::preset_eyes().allows_tool("app_control"));
+    }
+
+    /// Stage B (d): `action_items` lists the FOR YOU documents of every open
+    /// session — newest first, 20 a page, ordinary docs, closed and archived
+    /// sessions left out, the first non-empty line cut at 200 bytes — and a
+    /// write of such a doc by an agent, its edit and the user's save each say
+    /// `UserActionWritten` once the kind is stored; an ordinary doc says
+    /// nothing.
+    #[tokio::test]
+    async fn action_items_lists_open_for_you_docs_and_their_writes_are_announced() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let (bridge, storage) = two_role_session().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 's1' AND slug = 'hands'").execute(storage.pool()).await.unwrap();
+        let mut driver = caller();
+        driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
+        let mut events = bridge.subscribe();
+        let mut announced = move || {
+            let mut out = Vec::new();
+            while let Ok(e) = events.try_recv() {
+                if let SignalingEvent::UserActionWritten { session_id, slug, writer } = e {
+                    out.push((session_id, slug, writer));
+                }
+            }
+            out
+        };
+        for (sid, title) in [("worker", "the worker"), ("closed", "closed one"), ("archived", "archived one")] {
+            storage.create_session(sid, title, None).await.unwrap();
+            storage.ensure_session_roster(sid, 2).await.unwrap();
+        }
+        let mut worker = caller();
+        worker.session_id = "worker".into();
+        let wrote = tool(&bridge, worker.clone(), "session_doc_write", json!({"slug":"rule-block","body":"\n\n   prod_read:\n  database: app\n","kind":"user_action"})).await.unwrap();
+        assert!(wrote.contains("action items"), "{wrote}");
+        assert_eq!(announced(), [("worker".to_string(), "rule-block".to_string(), "hands".to_string())]);
+        tool(&bridge, worker.clone(), "session_doc_write", json!({"slug":"notes","body":"scratch"})).await.unwrap();
+        assert!(announced().is_empty(), "an ordinary doc says nothing");
+        // A rewrite of a doc already marked counts, without repeating the kind.
+        tool(&bridge, worker.clone(), "session_doc_write", json!({"slug":"rule-block","body":"prod_read:\n  database: app2\n"})).await.unwrap();
+        assert_eq!(announced().len(), 1);
+        tool(&bridge, worker.clone(), "session_doc_edit", json!({"slug":"rule-block","old_string":"app2","new_string":"app3"})).await.unwrap();
+        assert_eq!(announced(), [("worker".to_string(), "rule-block".to_string(), "hands".to_string())]);
+        tool(&bridge, worker.clone(), "session_doc_edit", json!({"slug":"notes","old_string":"scratch","new_string":"more"})).await.unwrap();
+        assert!(announced().is_empty());
+        bridge.session_doc_save_custom("worker", "rule-block", "prod_read:\n  database: app4\n").await.unwrap();
+        assert_eq!(announced(), [("worker".to_string(), "rule-block".to_string(), "user".to_string())]);
+        let long = format!("{}\nsecond", "é".repeat(150));
+        for (sid, slug, body) in [("closed", "c", "closed"), ("archived", "a", "archived"), ("s1", "long", long.as_str())] {
+            storage.upsert_session_document(sid, slug, body, None).await.unwrap();
+            storage.set_session_document_kind(sid, slug, Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();
+        }
+        storage.close_session("closed", false).await.unwrap();
+        storage.close_session("archived", false).await.unwrap();
+        storage.archive_session("archived").await.unwrap();
+        let reply = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"action_items"})).await.unwrap());
+        let items = reply["result"]["action_items"].as_array().unwrap().clone();
+        assert_eq!(items.iter().map(|i| (i["session_id"].as_str().unwrap(), i["slug"].as_str().unwrap())).collect::<Vec<_>>(), [("s1", "long"), ("worker", "rule-block")]);
+        assert_eq!(items[1]["title"], "the worker");
+        assert_eq!(items[1]["first_line"], "prod_read:");
+        assert_eq!(items[1]["done"], false);
+        let first = items[0]["first_line"].as_str().unwrap();
+        assert!(first.len() <= 200 && first.chars().all(|c| c == 'é'), "{first}");
+        assert_eq!(reply["result"]["next_before_id"], Value::Null);
+        // Paging: 21 more items make a full page and a cursor to the rest.
+        for n in 0..21 {
+            let slug = format!("item-{n}");
+            storage.upsert_session_document("worker", &slug, "x", None).await.unwrap();
+            storage.set_session_document_kind("worker", &slug, Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();
+        }
+        let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"action_items"})).await.unwrap());
+        assert_eq!(page["result"]["action_items"].as_array().unwrap().len(), 20);
+        assert_eq!(page["result"]["action_items"][0]["slug"], "item-20");
+        let cursor = page["result"]["next_before_id"].as_i64().unwrap();
+        assert_eq!(page["result"]["action_items"][19]["id"].as_i64().unwrap(), cursor);
+        let rest = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"action_items","before_id":cursor})).await.unwrap());
+        assert_eq!(rest["result"]["action_items"].as_array().unwrap().iter().map(|i| i["slug"].as_str().unwrap()).collect::<Vec<_>>(), ["item-0", "long", "rule-block"]);
+        assert_eq!(rest["result"]["next_before_id"], Value::Null);
+        // Without the grant it is refused like every other read.
+        assert!(tool(&bridge, caller(), "app_control", json!({"action":"action_items"})).await.unwrap().contains("refused"));
+        assert_eq!(storage.control_audit_page(None, None).await.unwrap()[0].operation, "action_items");
     }
 
     /// Plan 5c-1 (Driver event watch): `app_control events` pages the durable

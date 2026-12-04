@@ -1019,7 +1019,11 @@ Unchecking or archiving the role revokes new calls, as do removal, session closu
 and human Pause. Each accepted operation has a durable source/target/outcome audit
 (0108); a started record without a finish is not proof it is still running.
 The initial routes read cross-session inventory, state, history, documents, tray
-summaries/choice chunks and the audit. `answer` uses the existing core/bridge
+summaries/choice chunks and the audit. `action_items` lists the `user_action`
+(FOR YOU) documents of every open, unarchived session — newest document id
+first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
+slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, which
+the current build never sets); `document` reads one whole. `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated
 credential plus source/target Pause generations. A Pause followed by Resume
@@ -1081,7 +1085,11 @@ event a controller may care about — a non-tool message row (a delegated messag
 names its controller as `source_session`/`source_slug`), a decision parked or
 resolved, a halt declared or cleared, a session closed, a participant's health,
 an activity transition (a repeated state once), an urgent gate, a phase vote, a
-document/findings/roster change — and nothing for configuration, context meters,
+document/findings/roster change, a `user_action` row when a FOR YOU document is
+written, rewritten or edited by an agent or saved by the user
+(`SignalingEvent::UserActionWritten`, sent once the body and the kind are
+stored: writer as `agent`, slug as `ref_id`; like `native_turn_end`, it wakes
+only a watch that names it) — and nothing for configuration, context meters,
 attention toggles or staging plumbing (`signaling::bridge::control_events`). The
 read is forward by id with `sessions`/`kinds` filters applied to the returned
 rows only: `next_since_id` is the last id SCANNED so a filtered page still

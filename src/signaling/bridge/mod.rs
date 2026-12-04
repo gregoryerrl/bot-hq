@@ -194,6 +194,10 @@ impl std::fmt::Debug for McpTokenProof {
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
     RingRecovered { session_id: String, slug: String, notice_id: Option<i64>, reason: String },
+    /// A `user_action` document (FOR YOU) was written, replaced or edited —
+    /// by a participant (its slug) or by the user (`user`): journaled for
+    /// controllers as `user_action`, woken only by a watch that names it.
+    UserActionWritten { session_id: String, slug: String, writer: String },
     /// A native task's session ended a turn that the planner tells of
     /// (`native::area::TurnEndSeen`): journaled for controllers as
     /// `native_turn_end` under the session id `native:<project>`, and of no

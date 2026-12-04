@@ -49,6 +49,11 @@ pub(crate) enum AppControlRequest {
     Session {
         session_id: String,
     },
+    /// Stage B (d): the FOR YOU (`user_action`) documents of every open
+    /// session, newest first, paged by document id.
+    ActionItems {
+        before_id: Option<i64>,
+    },
     History {
         session_id: String,
         #[serde(default)]
@@ -127,6 +132,7 @@ impl AppControlRequest {
             Self::MessageStatus { session_id, .. } => ("message_status", Some(session_id)),
             Self::Answer { .. } => ("answer", None),
             Self::Sessions { .. } => ("sessions", None),
+            Self::ActionItems { .. } => ("action_items", None),
             Self::Session { session_id } => ("session", Some(session_id)),
             Self::History { session_id, .. } => ("history", Some(session_id)),
             Self::Tray { session_id, .. } => ("tray", Some(session_id)),
@@ -443,6 +449,35 @@ impl SignalingBridge {
                 .await?;
                 let next = (rows.len() == 20).then(|| rows.last().unwrap().0.clone());
                 json!({"sessions": rows.into_iter().map(|(id,title,closed_at,archived)| json!({"id":id,"title":title,"closed_at":closed_at,"archived":archived})).collect::<Vec<_>>(), "next_before_id": next})
+            }
+            ActionItems { before_id } => {
+                const PAGE: usize = 20;
+                let rows: Vec<(i64, String, String, String, String, bool, String)> = sqlx::query_as(
+                    "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL, d.body \
+                     FROM session_documents d JOIN sessions s ON s.id = d.session_id \
+                     WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND (? IS NULL OR d.id < ?) \
+                     ORDER BY d.id DESC LIMIT ?",
+                )
+                .bind(crate::storage::DOC_KIND_USER_ACTION)
+                .bind(before_id)
+                .bind(before_id)
+                .bind(PAGE as i64 + 1)
+                .fetch_all(storage.pool())
+                .await?;
+                let more = rows.len() > PAGE;
+                let rows: Vec<_> = rows.into_iter().take(PAGE).collect();
+                let next = more.then(|| rows.last().map(|r| r.0)).flatten();
+                let items: Vec<Value> = rows
+                    .into_iter()
+                    .filter(|r| !super::session_docs::is_archive_slug(&r.3))
+                    .map(|(id, session_id, title, slug, updated_at, done, body)| {
+                        let first = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                        let first_line = &first[..crate::text::floor_char_boundary(first, 200)];
+                        json!({"id": id, "session_id": session_id, "title": title, "slug": slug,
+                            "updated_at": updated_at, "done": done, "first_line": first_line})
+                    })
+                    .collect();
+                json!({"action_items": items, "next_before_id": next})
             }
             Session { session_id } => {
                 let session = storage

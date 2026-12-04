@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **A refused `prod_read` says where, who and what next.** When a project has no `prod_read:` block, or its block still holds `<…>` placeholders, the refusal now names the policy file's absolute path, the block's lines and the fields left to fill, says that you — the person at this Mac, not a teammate — fill them, and points to `prod_read_configure` for a one-card proposal. When the block that applies is the session's own (its policy taken at start, which differs from the project's now), the refusal points to that file or a new session instead, since a project card would not change it; when a project inherits the general policy's unfinished block, it says a project card takes a whole block. The tool's description and the agents' production-data rules now say the read-only transaction is the guard, so the login need not be a dedicated read-only role (that role stays the stronger boundary and your choice); drafted blocks use `<database login>`.
 
+**A worker's FOR YOU document reaches the controller.** A delegated controller can list, with `app_control` `{"action":"action_items"}`, the FOR YOU documents of every open session — newest first, 20 a page, each with its session, title, slug, time and first line — and read one with `document`. A watch that names the new event kind `user_action` wakes the controller when such a document is written, rewritten or edited by an agent, or saved by you; a watch that names no kinds is not woken by it.
+
 **Machine and account state in one read.** A delegated controller can use
 `app_control` with `{"action":"machine_state"}` to see the running build,
 disk and load, account expiry and limit observations, open sessions and
