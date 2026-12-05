@@ -25,7 +25,9 @@ name: test
 
 on:
   push:
-    branches: [main]
+    # `ci/green` is a temporary work branch (no pull request) for making this
+    # workflow green; it is removed again before the work reaches main.
+    branches: [main, ci/green]
     paths-ignore:
       - "docs/**"
       - "site/**"
@@ -82,17 +84,27 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Frontend deps + dist (cargo test needs frontend/dist)
+        id: frontend
         working-directory: frontend
         run: |
           npm ci
           npm run build
+      # --no-fail-fast: without it the first failing test binary stops the
+      # run, and every later binary (the integration tests after `--lib`)
+      # goes unrun and unreported.
       - name: Backend tests
-        run: cargo test
-      - name: Frontend tests + typecheck
+        run: cargo test --no-fail-fast
+      # The frontend steps run even when the backend step failed, as long as
+      # the frontend build itself succeeded, and each on its own, so one red
+      # run reports every failing suite.
+      - name: Frontend tests
+        if: ${{ !cancelled() && steps.frontend.outcome == 'success' }}
         working-directory: frontend
-        run: |
-          npx vitest run
-          npx tsc --noEmit
+        run: npx vitest run
+      - name: Frontend typecheck
+        if: ${{ !cancelled() && steps.frontend.outcome == 'success' }}
+        working-directory: frontend
+        run: npx tsc --noEmit
 
   windows:
     runs-on: windows-latest
@@ -115,15 +127,20 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Frontend deps + dist
+        id: frontend
         working-directory: frontend
         run: |
           npm ci
           npm run build
+      # --no-fail-fast reaches both of the script's cargo passes (@args).
       - name: Full Windows suite (PowerShell, fail-closed)
         shell: pwsh
-        run: .\scripts\test-windows.ps1
-      - name: Frontend tests + typecheck
+        run: .\scripts\test-windows.ps1 --no-fail-fast
+      - name: Frontend tests
+        if: ${{ !cancelled() && steps.frontend.outcome == 'success' }}
         working-directory: frontend
-        run: |
-          npx vitest run
-          npx tsc --noEmit
+        run: npx vitest run
+      - name: Frontend typecheck
+        if: ${{ !cancelled() && steps.frontend.outcome == 'success' }}
+        working-directory: frontend
+        run: npx tsc --noEmit
