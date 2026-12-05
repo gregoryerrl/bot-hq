@@ -2583,7 +2583,17 @@ impl SignalingBridge {
         // session that keeps dealing turns under a failed write is the worse of
         // the two — but a halt nobody can recover is not allowed to look
         // identical to one that persisted.
+        //
+        // **A restart-linked halt is LINKED before it is published** (#190).
+        // Its id is minted here and handed to `link` (the restart's wake debt
+        // records it) before the slot shows it, so no reader — a watch's
+        // admission above all — ever sees the slot without its link. A link
+        // that fails declares nothing.
         let minted = uuid::Uuid::new_v4().to_string();
+        let linked = link.is_some();
+        if let Some(link) = link {
+            link(&minted)?;
+        }
         let mut halt_id = None;
         let recorded = {
             let storage = self.storage.lock().await.clone();
@@ -2616,9 +2626,13 @@ impl SignalingBridge {
                             session_id,
                             "halt declare refused: the session is closed"
                         );
-                        if link.is_some() { anyhow::bail!("restart recipient session is closed"); }
+                        if linked { anyhow::bail!("restart recipient session is closed"); }
                         return Ok(None);
                     }
+                    // A linked halt that could not be written is an ERROR to
+                    // its caller, which restores the link it replaced: the
+                    // restart halt it would have replaced still stands.
+                    Err(e) if linked => return Err(e.context("restart halt could not be recorded")),
                     Err(e) => {
                         tracing::warn!(?e, session_id, "declare_session_halt failed");
                         false
@@ -2626,19 +2640,10 @@ impl SignalingBridge {
                 },
                 // No storage at all is the test/bootstrap shape, not a failure
                 // to report to a user who has no session to read it in.
+                None if linked => anyhow::bail!("restart halt could not be recorded"),
                 None => true,
             }
         };
-        if let Some(link) = link {
-            use anyhow::Context as _;
-            let id=halt_id.as_deref().context("restart halt could not be recorded")?;
-            if let Err(e)=link(id) {
-                if let Some(storage)=self.storage_handle().await {
-                    storage.clear_session_halt_if_owned(&session_id,id,&agent).await?;
-                }
-                return Err(e);
-            }
-        }
         self.set_session_awaiting(&session_id, &agent, halt_ring).await;
         if !recorded {
             // Best-effort, and on the same storage that just failed — but the
@@ -2681,13 +2686,32 @@ impl SignalingBridge {
             let request=record.request()?;
             let to=std::iter::once(&request.requested_by).chain(request.also_wake.iter())
                 .find(|to|to.session==session && to.slug==agent).context("this participant is not a recipient of the restart")?;
+            // The debt's lock is held for the whole step (link, publish, and
+            // a rollback): a watch probing it meanwhile defers (#190).
             let mut receipt=crate::restart::wake::LockedDebt::get(&record,to).await?;
             anyhow::ensure!(crate::restart::status::outcome(&record.milestones()?).is_none(),"restart already finished; read restart_status");
             let wake=after.map(|d|(chrono::Utc::now()+chrono::Duration::from_std(d).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
             let prior=if after.is_none(){self.pending_halt_prompt(session,agent).await}else{None};
-            let halt_id=self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
+            // The link this declaration replaces — a restart halt that may
+            // still stand. If the new halt is not published, the debt goes
+            // back to naming it, so it stays linked: watches keep deferring
+            // and the restart's own wake still releases it.
+            let previous=receipt.debt.associated_halt.clone();
+            let published=self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
                 receipt.debt.associated_halt=Some(stamp.to_owned());receipt.save()
-            }))).await?;
+            }))).await;
+            let halt_id=match published {
+                Ok(id)=>id,
+                Err(e)=>{
+                    if receipt.debt.associated_halt!=previous {
+                        receipt.debt.associated_halt=previous;
+                        if let Err(restore)=receipt.save() {
+                            tracing::warn!(error=%restore,session,"the restart link could not be restored after a failed halt");
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(at)=wake { self.arm_temporary_halt(session.into(),agent.into(),at,halt_id); }
             Ok(prior)
         }
@@ -4924,10 +4948,13 @@ mod tests {
             .next()
             .expect("a split always yields a first part");
         // The stamped writer (Plan 5c-1): the slot write that also hands the
-        // banner event the halt's declared-at identity.
+        // banner event the halt's declared-at identity — under the id minted
+        // before it, so a restart link is recorded first (#190).
         let write = body
             .find("declare_session_halt_as(")
             .expect("the halt is written");
+        let link = body.find("link(&minted)").expect("a restart link is recorded");
+        assert!(link < write, "a restart-linked halt is linked BEFORE the slot shows it (#190)");
         let stop = body
             .find("set_session_awaiting(")
             .expect("the halt stops the session");

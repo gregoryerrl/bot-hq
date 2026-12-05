@@ -698,3 +698,184 @@ async fn a_stalled_shutdown_is_cancelled_before_the_incumbent_accepts_work() {
 async fn an_incumbent_whose_image_was_replaced_reopens_within_a_bound() {
     scheduled_handover(Finish::StopMismatched).await;
 }
+
+/// A target session for a watch: not a controller, with one parked question
+/// whose `decision_pending` event the journal can record.
+async fn watch_target(f: &Fixture, choice: &str) -> crate::signaling::SignalingEvent {
+    let storage = &f.state.storage;
+    if storage.get_session("t").await.unwrap().is_none() {
+        storage.create_session("t", "target", None).await.unwrap();
+        storage.ensure_session_roster("t", 2).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 't'")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+    }
+    let yes_no = ["yes".to_string(), "no".to_string()];
+    storage
+        .insert_tray_entry("t", choice, "hands", crate::storage::QuestionKind::Choice, "Deploy?", Some(&yes_no), None, None)
+        .await
+        .unwrap();
+    crate::signaling::SignalingEvent::PendingChoice(crate::signaling::PendingChoice {
+        choice_id: choice.into(),
+        session_id: "t".into(),
+        agent: "hands".into(),
+        question: "Deploy?".into(),
+        options: yes_no.to_vec(),
+        approval: None,
+    })
+}
+
+/// #190: a controller's halt tied to a restart is not released by a watch
+/// wake while the restart's wake is owed. The matching event stays pending
+/// and unclaimed, no wake row is written and the halt stands; the restart's
+/// own wake releases the halt and deals its notice; when that turn ends the
+/// pending event wakes the controller exactly once.
+#[tokio::test]
+async fn a_watch_wake_waits_for_the_restart_that_holds_the_controllers_halt() {
+    let mut f = driver_fixture(true).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    let slug = f.rows[0].slug.clone();
+    let actor = storage.controller_actor("s1", &slug).await.unwrap();
+    bridge.control_watch_upsert(&storage, &actor, "w1", None, None, true).await.unwrap();
+    let journal = bridge.control_event_journal_for_tests();
+    let r = restart_wake_record(&f, f.rows[0].id).await;
+    bridge.halt_for_restart("s1", &slug, "installing".into(), &r.id, None).await.unwrap();
+    let halt = storage.session_halt_id("s1").await.unwrap().expect("the restart halt");
+
+    journal.record(&watch_target(&f, "q1").await).await;
+    bridge.retry_all_watches().await;
+    let w = storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap();
+    assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
+    assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(halt.as_str()), "the restart halt stands");
+    let woke = |rows: &[crate::storage::Message]| rows.iter().filter(|m| m.content.contains("watch w1 woke")).count();
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 0, "no wake row");
+    assert!(f.seats[0].input.try_recv().is_err(), "nothing dealt");
+
+    // The restart settles: its own wake releases the halt and deals.
+    r.mark("old-window-passed", "").unwrap();
+    bridge.reconcile_restarts(&mut std::collections::HashSet::new()).await.unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains(&r.id), "the restart's notice is the turn");
+    assert!(storage.session_halt("s1").await.unwrap().is_none());
+    bridge.retry_all_watches().await;
+    assert!(
+        storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap().woke_for.is_none(),
+        "the restart's turn is live: the watch still waits"
+    );
+
+    // That turn ends, and the ring's own next turns: the event wakes the
+    // controller, once.
+    let (state, ring, ids) = (f.state.clone(), f.ring.clone(), [f.rows[0].id, f.rows[1].id]);
+    let slugs = [f.rows[0].slug.clone(), f.rows[1].slug.clone()];
+    let end_turn = |i: usize| {
+        let (state, ring, slug) = (state.clone(), ring.clone(), slugs[i].clone());
+        async move {
+            // As a pump does at its turn's end: idle first, then the ring.
+            let epoch = {
+                let sessions = state.sessions.lock().await;
+                sessions["s1"].activity.set_busy_slug(&slug, false);
+                sessions["s1"].participants[i].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+            };
+            let ending = crate::core::sequencer::TurnEnding::Passed;
+            ring.send(SequencerCommand::TurnComplete { participant_id: ids[i], epoch, ending }).await.unwrap();
+        }
+    };
+    end_turn(0).await;
+    let woken = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            bridge.retry_all_watches().await;
+            if let Ok(turn) = f.seats[0].input.try_recv() {
+                if turn.message.content.contains("watch w1 woke") {
+                    break turn;
+                }
+                end_turn(0).await;
+            }
+            if f.seats[1].input.try_recv().is_ok() {
+                end_turn(1).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the pending event wakes the controller after the restart's turn");
+    assert!(woken.message.content.contains("watch w1 woke"), "{}", woken.message.content);
+    for _ in 0..5 {
+        bridge.retry_all_watches().await;
+    }
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 1, "once");
+    f.end().await;
+}
+
+/// #190, the link's own edges. While the debt's lock is held with the debt
+/// already naming a new halt B and the slot still holding A (a publisher
+/// between its two writes), a watch defers. A replacement whose write fails
+/// leaves A standing and still linked — the watch keeps waiting and the
+/// restart's wake still releases A. A debt of the controller's that cannot be
+/// read defers too; an unrelated record whose request cannot be read does not.
+#[tokio::test]
+async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacement() {
+    use crate::restart::wake::{halt_awaits_restart, HaltLink};
+    let mut f = driver_fixture(true).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    let local = f.state.paths.local_dir.clone();
+    let slug = f.rows[0].slug.clone();
+    let actor = storage.controller_actor("s1", &slug).await.unwrap();
+    bridge.control_watch_upsert(&storage, &actor, "w1", None, None, true).await.unwrap();
+    let journal = bridge.control_event_journal_for_tests();
+    let r = restart_wake_record(&f, f.rows[0].id).await;
+    bridge.halt_for_restart("s1", &slug, "installing".into(), &r.id, None).await.unwrap();
+    let a = storage.session_halt_id("s1").await.unwrap().expect("halt A");
+    assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held);
+    assert_eq!(halt_awaits_restart(&local, "s1", "another-halt"), HaltLink::Free);
+
+    // A publisher between "debt → B" and "publish B": the lock is held.
+    let to = r.request().unwrap().requested_by;
+    {
+        let mut held = crate::restart::wake::LockedDebt::get(&r, &to).await.unwrap();
+        held.debt.associated_halt = Some("halt-b".into());
+        held.save().unwrap();
+        assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held, "a held lock defers");
+        journal.record(&watch_target(&f, "q1").await).await;
+        bridge.retry_all_watches().await;
+        assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(a.as_str()), "A was not cleared");
+        held.debt.associated_halt = Some(a.clone());
+        held.save().unwrap();
+    }
+
+    // A replacement B whose slot write fails: A stands, still linked.
+    sqlx::query(
+        "CREATE TRIGGER fail_b BEFORE UPDATE OF halt_reason ON sessions \
+         WHEN NEW.halt_reason LIKE '%replacement%' BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    let err = bridge.halt_for_restart("s1", &slug, "replacement".into(), &r.id, None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("injected"), "{err:#}");
+    assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(a.as_str()), "A stands");
+    let debt = r.dir.join("wake").join(format!("{}.json", to.participant));
+    let named: serde_json::Value = serde_json::from_slice(&std::fs::read(&debt).unwrap()).unwrap();
+    assert_eq!(named["associated_halt"], serde_json::json!(a), "the debt still names A: {named}");
+    assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held);
+    bridge.retry_all_watches().await;
+    assert!(storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap().woke_for.is_none(), "still waiting");
+
+    // An unrelated record whose request cannot be read is skipped …
+    let junk = local.join("restarts").join("r00000000T000000000Z-junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    assert_eq!(halt_awaits_restart(&local, "s1", "another-halt"), HaltLink::Free);
+    // … but the controller's own debt that cannot be read is unknown.
+    let kept = std::fs::read(&debt).unwrap();
+    std::fs::write(&debt, b"{not json").unwrap();
+    assert!(matches!(halt_awaits_restart(&local, "s1", &a), HaltLink::Unknown(_)));
+    std::fs::write(&debt, kept).unwrap();
+
+    // The restart's wake still releases A.
+    r.mark("old-window-passed", "").unwrap();
+    bridge.reconcile_restarts(&mut std::collections::HashSet::new()).await.unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains(&r.id));
+    assert!(storage.session_halt("s1").await.unwrap().is_none());
+    f.end().await;
+}

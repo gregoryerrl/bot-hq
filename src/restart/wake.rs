@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Debt {
@@ -83,6 +83,87 @@ impl LockedDebt {
     pub(crate) fn save(&self) -> Result<()> {
         write_json(&self.path, &self.debt, false)
     }
+}
+
+/// Whether a session's standing halt is held for a restart (#190).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HaltLink {
+    /// A restart's wake debt names this halt and is not settled: only the
+    /// restart's own wake (or the halt's countdown) releases it.
+    Held,
+    /// No unsettled debt names it.
+    Free,
+    /// The link could not be checked; why.
+    Unknown(String),
+}
+
+/// Is `halt_id` — the session's standing halt — the `associated_halt` of a
+/// restart wake debt that is not yet `delivered` or `dropped`? Read by a
+/// watch's admission, so it never blocks: for each recipient of each restart
+/// that is in `session`, it tries the debt's existing lock WITHOUT waiting —
+/// held by someone (a halt being linked or replaced, the receipt worker) is
+/// `Held` — and reads the debt while holding it. Never creates a lock or a
+/// debt. History it cannot attribute (a record or a request it cannot read)
+/// is skipped; a debt of a recipient in this session that cannot be read is
+/// `Unknown` — it may be the link that names this halt.
+pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) -> HaltLink {
+    let root = local.join("restarts");
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HaltLink::Free,
+        Err(e) => return HaltLink::Unknown(format!("restart history unreadable: {e}")),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return HaltLink::Unknown(format!("restart history unreadable: {e}")),
+        };
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if !id.starts_with('r') || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let request = match Record::open(local, &id).and_then(|r| Ok((r.request()?, r))) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(restart = %id, error = %e, "a restart record could not be read; skipped for the watch's halt check");
+                continue;
+            }
+        };
+        let (request, record) = request;
+        for to in std::iter::once(&request.requested_by)
+            .chain(request.also_wake.iter())
+            .filter(|to| to.session == session)
+        {
+            let dir = record.dir.join("wake");
+            let lock = match private_file(&dir.join(format!("{}.lock", to.participant)), false) {
+                Ok(lock) => Some(lock),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return HaltLink::Unknown(format!("restart {id}: wake lock unreadable: {e}")),
+            };
+            if let Some(lock) = &lock {
+                match exclusive(lock, false) {
+                    Ok(true) => {}
+                    Ok(false) => return HaltLink::Held,
+                    Err(e) => return HaltLink::Unknown(format!("restart {id}: wake lock failed: {e}")),
+                }
+            }
+            let path = dir.join(format!("{}.json", to.participant));
+            // Read while the lock is held (EYES, Apply note): a debt being
+            // rewritten is never read half-way through its change.
+            let debt: Debt = match read_json(&path) {
+                Ok(debt) => debt,
+                Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => continue,
+                Err(e) => return HaltLink::Unknown(format!("restart {id}: wake debt unreadable: {e}")),
+            };
+            drop(lock);
+            if debt.associated_halt.as_deref() == Some(halt_id)
+                && !matches!(debt.state.as_str(), "delivered" | "dropped")
+            {
+                return HaltLink::Held;
+            }
+        }
+    }
+    HaltLink::Free
 }
 
 /// A replacement participant gets its own notice even if its starting

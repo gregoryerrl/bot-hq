@@ -26,7 +26,11 @@
 //! failure keeps it pending); the session must have a ring; the tracker must
 //! not be paused (the user's Pause is never released by a wake) and must not
 //! be busy (a working controller reads its events itself); no approval gate
-//! may be pending in the controller's session; and its session must not be in
+//! may be pending in the controller's session; the controller's halt must
+//! not be held by a restart (#190: a halt declared with a `restart_id` whose
+//! wake is not settled is released only by that restart's wake or its own
+//! countdown — the event waits, pending, and wakes the controller after); and
+//! its session must not be in
 //! a temporary halt's handoff — the timer's clear of the slot up to the ring's
 //! deal of the declarer's turn — so a wake never lands ahead of that turn. A refused fire stays pending
 //! and is retried when the controller's own session changes (its halt is
@@ -385,6 +389,24 @@ impl WatchEngine {
             Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
             None => DecidedHalt::None,
         };
+        // #190: a halt a restart holds — its id the link of a restart's
+        // unsettled wake debt — is the restart's to release (its completion
+        // wake) or its countdown's; a watch's event waits for that.
+        #[cfg(unix)]
+        if let (DecidedHalt::Id(id), Some(data)) = (&halt, bridge.data_dir()) {
+            let (local, session, id) = (data.join(".local"), watch.session_id.clone(), id.clone());
+            let link = tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id))
+                .await
+                .unwrap_or_else(|e| crate::restart::wake::HaltLink::Unknown(e.to_string()));
+            match link {
+                crate::restart::wake::HaltLink::Free => {}
+                crate::restart::wake::HaltLink::Held => return Admission::Defer("restart halt"),
+                crate::restart::wake::HaltLink::Unknown(why) => {
+                    tracing::warn!(watch = watch.id, session = %watch.session_id, %why, "the restart link of the controller's halt could not be checked; the wake waits");
+                    return Admission::Defer("restart link unreadable");
+                }
+            }
+        }
         // Read AFTER the slot, and BEFORE the activity: a slot a temporary
         // halt's timer has just emptied is seen either with the session still
         // in its handoff, or after the deal with the declarer's turn live —
