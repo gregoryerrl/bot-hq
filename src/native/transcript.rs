@@ -979,11 +979,14 @@ pub fn failed_turn_stretch(path: &Path, session_id: &str) -> Stretch {
         return unknown("the session's record ends inside a row");
     }
     let rows: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-    // The prompt each row belongs to, as Facts keeps it: the last of the session's own user rows.
+    // The prompt each turn end answered: the last of the session's own user rows since the turn
+    // end before it. Never carried past a turn end, and lost at a row that cannot be read, which
+    // could be anybody's prompt (EYES 99e86e4a): a turn end must have its own prompt to be bound.
     let mut prompt: Option<String> = None;
     let mut last_end: Option<(usize, Option<String>)> = None;
     for (at, row) in rows.iter().enumerate() {
         let Ok(head) = serde_json::from_str::<serde_json::Value>(row) else {
+            prompt = None;
             continue;
         };
         let own = head["sessionId"].as_str() == Some(session_id) && head["isSidechain"].as_bool() != Some(true);
@@ -992,7 +995,7 @@ pub fn failed_turn_stretch(path: &Path, session_id: &str) -> Stretch {
         }
         match (head["type"].as_str(), head["subtype"].as_str()) {
             (Some("user"), _) => prompt = head["promptId"].as_str().filter(|id| crate::native::hook::is_prompt_id(id)).map(str::to_string),
-            (Some("system"), Some("turn_duration")) => last_end = Some((at, prompt.clone())),
+            (Some("system"), Some("turn_duration")) => last_end = Some((at, prompt.take())),
             _ => {}
         }
     }
@@ -2200,6 +2203,25 @@ mod tests {
         bytes.splice(0..0, b"\xff\xfe\n".iter().copied());
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(failed_turn_stretch(&path, SESSION), Stretch::Unknown(why) if why.contains("no text")));
+        // EYES 99e86e4a. A turn whose prompt cannot be read, that ran a tool and ended with no hook
+        // heard, between the turn end said "at rest" and the failed turn: the later turn end has
+        // no prompt of its own, and the earlier one's is not carried over to it.
+        let gap = [
+            before.clone(),
+            vec![
+                "{\"type\":\"user\",\"promptId\":".to_string(),
+                ask_row(SESSION, "2026-11-24T11:40:00.000Z", "toolu_9", "Which?", &["A", "B"]),
+                turn_end_row(SESSION, "2026-11-24T11:45:00.000Z"),
+                prompt_row(SESSION, "2026-11-24T12:00:00.000Z", "Go on."),
+                error.clone(),
+            ],
+        ]
+        .concat();
+        assert!(unknown(&gap, "").contains("last ordinary turn end"));
+        // So too with the unreadable row's place taken by a prompt naming no prompt id.
+        let unnamed = with(base(SESSION, "2026-11-24T11:39:00.000Z"), json!({"type": "user", "message": {"role": "user", "content": "Run it."}}));
+        let gap = [before.clone(), vec![unnamed, ask_row(SESSION, "2026-11-24T11:40:00.000Z", "toolu_9", "Which?", &["A", "B"]), turn_end_row(SESSION, "2026-11-24T11:45:00.000Z"), prompt_row(SESSION, "2026-11-24T12:00:00.000Z", "Go on."), error.clone()]].concat();
+        assert!(unknown(&gap, "").contains("last ordinary turn end"));
         // No ordinary turn end before the error.
         let alone = vec![prompt_row(SESSION, "2026-11-24T12:00:00.000Z", "Go on."), error.clone()];
         assert!(unknown(&alone, "").contains("last ordinary turn end"));
