@@ -1007,7 +1007,23 @@ config:  /Users/x/.claude/daemon.json\nlog:     /Users/x/.claude/daemon.log\n\nb
                 // macOS takes about 200 ms, and far longer under load, to
                 // start a program file it has not seen before (measured). Paid
                 // here once, so a test's time limit measures the command.
-                assert!(std::process::Command::new(&program).arg("warm-up").status().unwrap().success());
+                //
+                // On Linux a child another test forked while the file was
+                // being written holds a copy of its write descriptor until it
+                // execs, and the file cannot be run meanwhile (`ExecutableFileBusy`).
+                // Once one start succeeds no such copy is left, so only this
+                // first start waits for it.
+                let mut tries = 0;
+                let warmed = loop {
+                    match std::process::Command::new(&program).arg("warm-up").status() {
+                        Err(busy) if busy.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                            tries += 1;
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        started => break started.unwrap(),
+                    }
+                };
+                assert!(warmed.success());
                 let app_env = [
                     ("HOME", dir.path().to_str().unwrap()),
                     ("PATH", "/usr/bin:/bin"),
