@@ -403,7 +403,14 @@ Claude Code echoes the page's UUID and emits `session_state_changed: idle`.
 The pump orders those reports behind normal results. Subsequent input, active
 work and runtime replacement invalidate earlier evidence. Only confirmed idle
 can release the holder. The system notice and the watchable `ring_recovered`
-event name the participant and reason. A recovery earns no vote.
+event name the participant and reason. A recovery earns no vote. The
+retirement wakes the participant's pump, which drops that turn's state at once
+unless a newer turn is already bound (an atomic tool whose result never came
+included), so a participant change at the released boundary does not wait for
+a provider event a quiet stream may never send. The flag does not cover a
+command bot-hq runs itself (`action_gate`) that is still in its interrupt
+grace. A recovery on the runtime's idle report ends that turn's commands,
+which stop within that grace whether or not a participant change follows.
 
 At a staged boundary the ring reserves delivery until the stage worker's
 outcome reaches its command queue. A watch wake during that handoff is withheld

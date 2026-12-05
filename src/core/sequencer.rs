@@ -14588,6 +14588,77 @@ mod tests {
         pump.abort();
     }
 
+    /// The Codex reviewer's note on dbe8d8b: a holder released on confirmed
+    /// idle whose atomic tool never reported its result. The pump applies the
+    /// ring's retirement, the atomic flag's turn-end cleanup included, only
+    /// once another provider event arrives. While the stream stays quiet the
+    /// stale flag must not hold a participant change at the released boundary.
+    #[tokio::test]
+    async fn a_recovered_holder_with_a_lost_atomic_result_does_not_hold_a_roster_change() {
+        use crate::agents::{AgentEvent, incarnation::Incarnation, turn_status::RuntimeTurns};
+        use crate::core::pump::{pump_agent, PumpConfig};
+        use crate::core::roster_boundary::RosterBoundary;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let (mut deps, storage, mut seats) = ring(&[("worker", "active")]).await;
+        let session = deps.session_id.clone();
+        let id = seats[0].id;
+        let cell = Arc::new(AtomicU64::new(0));
+        deps.epochs.insert(id, cell.clone());
+        let atomic = Arc::new(AtomicBool::new(false));
+        deps.in_atomic_tool = atomic.clone();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(bridge);
+        let (tx, rx) = mpsc::channel(16);
+        let mut cfg = PumpConfig::new(session.clone(), "worker",
+            Arc::new(AtomicU64::new(crate::agents::NO_INTERRUPT_EPOCH)), Incarnation::new(),
+            deps.inputs[&id].recovered_epoch());
+        cfg.participant_id = Some(id);
+        cfg.turn_epoch = Some(cell);
+        cfg.sequencer_tx = Some(tx.clone());
+        cfg.in_atomic_tool = Some(atomic.clone());
+        let (events, stream) = mpsc::channel(8);
+        let pump = tokio::spawn(pump_agent(cfg, stream, storage.clone(), Default::default()));
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        post(&storage, "user", None, "commit the work").await;
+        send(&tx, user_message()).await;
+        let page = tokio::time::timeout(DEADLINE, seats[0].rx.recv()).await.unwrap().unwrap();
+        let mut runtime = RuntimeTurns::default();
+        runtime.input(page.page, true);
+        events.send(AgentEvent::ToolUse {
+            id: "commit".into(), name: "Bash".into(),
+            input: serde_json::json!({"command": "git commit -m work"}),
+        }).await.unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while !atomic.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.expect("the commit is flagged atomic");
+        // While the turn is live, the change waits.
+        let mut change = tokio::spawn(RosterBoundary::acquire(tx.clone(), "add".into()));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut change).await.is_err(),
+            "no change during a live turn");
+
+        // Its tool result and the turn's result never arrive; the runtime
+        // reports idle, and the ring releases the holder.
+        events.send(AgentEvent::RuntimeIdle(runtime.idle().unwrap())).await.unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while !notices(&storage).await.iter().any(|n| n.contains("runtime reported idle")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the ring recovered the idle holder");
+
+        let boundary = tokio::time::timeout(DEADLINE, change)
+            .await
+            .expect("a participant change waited for another provider event")
+            .unwrap()
+            .unwrap();
+        assert!(!atomic.load(Ordering::Acquire), "the recovered turn's atomic flag is cleared");
+        boundary.release().await.unwrap();
+        task.abort();
+        pump.abort();
+        drop(events);
+    }
+
     async fn wait_for_text(storage: &Storage, session: &str, text: &str) {
         tokio::time::timeout(DEADLINE, async {
             loop {

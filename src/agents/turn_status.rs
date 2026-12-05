@@ -76,6 +76,32 @@ impl TurnPage {
     }
 }
 
+/// The last epoch the ring retired for one installed input, and a wake for
+/// that input's pump: a retirement is applied when the ring commits it, not
+/// at the provider's next event, which a quiet stream may never send.
+#[derive(Debug, Default)]
+pub struct Recovered {
+    epoch: std::sync::atomic::AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl Recovered {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self, epoch: u64) {
+        self.epoch.fetch_max(epoch, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// Resolves after a retirement since the last wake (spurious wakes are
+    /// harmless: the pump compares epochs).
+    pub(crate) async fn retired(&self) {
+        self.wake.notified().await
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeIdle {
     pub(crate) epoch: u64,

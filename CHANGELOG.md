@@ -583,6 +583,12 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   output was tied to now ends that tie, so later turns no longer carry the
   older number.
 
+- After the ring releases a participant whose runtime reported idle, adding or
+  changing a participant no longer waits for that participant's next event.
+  An atomic step it started (a commit, push or migration) whose result never
+  arrived held such a change until that participant's runtime sent anything
+  further.
+
 - **Settings → Notifications no longer reads a test as shown.** bot-hq can
   request a notification but cannot see whether it was displayed:
   macOS drops it while bot-hq's permission there is off, and the permission

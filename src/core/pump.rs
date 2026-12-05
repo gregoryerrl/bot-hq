@@ -201,8 +201,9 @@ pub struct PumpConfig {
     /// when the line was deleted — so deleting it compiled, and every interrupt
     /// counted as an error again (finding `3de92589`).
     pub interrupted_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// The last epoch the ring recovered for this participant's installed input.
-    pub(crate) recovered_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The last epoch the ring recovered for this participant's installed
+    /// input; its wake applies a retirement without waiting for an event.
+    pub(crate) recovered_epoch: Arc<crate::agents::turn_status::Recovered>,
     /// True while this participant is ORIENTING rather than holding a turn
     /// (rc3 **D21**). Set before the primer goes out, cleared before the ring
     /// hands out turn one.
@@ -265,7 +266,7 @@ impl PumpConfig {
         slug: impl Into<Arc<str>>,
         interrupted_epoch: Arc<std::sync::atomic::AtomicU64>,
         incarnation: Arc<crate::agents::incarnation::Incarnation>,
-        recovered_epoch: Arc<std::sync::atomic::AtomicU64>,
+        recovered_epoch: Arc<crate::agents::turn_status::Recovered>,
     ) -> Self {
         Self {
             incarnation,
@@ -1413,13 +1414,19 @@ pub async fn pump_agent(
 
     let mut applied_recovery = 0;
     loop {
-        let event = event_rx.recv().await;
+        // A retirement wakes the pump on its own: a quiet stream may send no
+        // further event, and turn-local state (an atomic tool's flag whose
+        // result never came) would otherwise hold a participant change.
+        let event = tokio::select! {
+            event = event_rx.recv() => Some(event),
+            () = cfg.recovered_epoch.retired() => None,
+        };
         let Some(_incarnation_lease) = cfg.incarnation.enter().await else { return };
 
         // Only a retirement committed by the ring may discard turn-local
         // state. Its store precedes the next deal. An idle observation can
         // already be obsolete while a later page of the SAME epoch is queued.
-        let retired = cfg.recovered_epoch.load(Ordering::Acquire);
+        let retired = cfg.recovered_epoch.epoch();
         if retired > applied_recovery {
             applied_recovery = retired;
             if last_completed_epoch.is_none_or(|last| last < retired)
@@ -1443,6 +1450,8 @@ pub async fn pump_agent(
                 }
             }
         }
+        // A wake carries no event: applying the retirement was its work.
+        let Some(event) = event else { continue };
         let Some(event) = event else { break };
         if let AgentEvent::RuntimeIdle(report) = event {
             if let (Some(tx), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
