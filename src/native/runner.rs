@@ -249,10 +249,12 @@ pub struct Waits {
     /// measured on 2.1.328). A start keeps the project's turn for this long
     /// at most: see [`Runner::until_placed`].
     pub placed: Duration,
-    /// Between two tries to settle a session Claude Code's service retired
-    /// ([`Runner::settle_retired`]), after one that did not settle it: a
-    /// stop that cannot be run (the service is down) is not asked for again
-    /// at every look.
+    /// The unit of the schedules that settle a session Claude Code's service
+    /// retired ([`Runner::settle_retired`]): the first wait after a try that
+    /// did not settle it ([`SETTLE_STEPS`] times this between tries), and of
+    /// the looks for what became of a stop whose answer is not known
+    /// ([`SETTLE_LOOKS`] times this after it). A stop that cannot be run (the
+    /// service is down) is not asked for again at every look.
     pub settle_again: Duration,
 }
 
@@ -264,9 +266,99 @@ impl Default for Waits {
             poll: Duration::from_millis(500),
             settle: Duration::from_secs(15),
             placed: Duration::from_secs(10),
-            settle_again: Duration::from_secs(300),
+            settle_again: Duration::from_secs(60),
         }
     }
+}
+
+/// How many stops bot-hq sends by itself to settle a session Claude Code's
+/// service retired, since the last one that settled it or the last that
+/// Deliver now asked for (#185). Then it stops trying; Deliver now tries at
+/// once, whenever it is asked.
+pub const SETTLE_TRIES: usize = 7;
+
+/// The waits between those tries, in [`Waits::settle_again`]: after the
+/// first try one, after the second two, and so on; the last stands for every
+/// later one.
+const SETTLE_STEPS: [u32; 6] = [1, 2, 4, 8, 15, 30];
+
+/// When bot-hq looks at Claude Code's list again for what became of a stop
+/// sent to settle a retired session whose answer is not known, in
+/// [`Waits::settle_again`] after that stop ended: seven looks, then none.
+const SETTLE_LOOKS: [u32; 7] = [1, 2, 4, 8, 15, 30, 60];
+
+/// What a settle stop's outcome code says of it: whether `claude stop` was
+/// sent. The others were refused before it was (the row was no longer the
+/// one a retirement leaves, the short id was in doubt, the program could not
+/// be run): they pace the next try, and are not counted as one.
+fn settle_sent(code: &str) -> bool {
+    !matches!(code, "not_attempted" | "not_run" | "registry_unreadable" | "not_the_runs_own")
+}
+
+/// What is said wherever a Deliver now gives up a settle stop whose answer is
+/// not known ([`Runner::deliver_now_of`]): in its answer, in the board's
+/// confirmation and in the tools' help.
+pub const GIVEN_UP_STOP: &str = "if it still arrives, it stops the session again";
+
+/// A time as the words say it: `HH:MM:SS UTC`.
+fn at_utc(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%H:%M:%S UTC").to_string()
+}
+
+/// A stop sent to settle a retired session whose answer is not known, as
+/// the one operation of its run that is not settled
+/// ([`Runner::lone_settle_unknown`]).
+#[derive(Debug, Clone)]
+struct UnknownSettle {
+    id: i64,
+    /// Its outcome as written down (`outcome_unknown: <words>`).
+    outcome: String,
+    /// When its command ended: the schedule of looks is anchored there.
+    ended: chrono::DateTime<chrono::Utc>,
+}
+
+/// Where the looks into an [`UnknownSettle`] stand ([`Runner::settle_look`]).
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// A look is due now.
+    due: bool,
+    /// How many of [`SETTLE_LOOKS`] are behind it, the one due now included
+    /// once it is made.
+    done: usize,
+    /// When the last look was made, if one was.
+    last: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What the list shows that settles an [`UnknownSettle`]
+/// ([`Runner::settle_evidence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// The session's row is the stopped row, its short id the run's own
+    /// beyond doubt: it has no process now.
+    Stopped,
+    /// Claude Code's service is not running, with no worker in its roster,
+    /// and the row is still the one a retirement leaves: the stop reached
+    /// nobody, and the session can be woken as it is.
+    Down,
+    /// Nothing that settles it.
+    Nothing,
+}
+
+/// A settle stop as [`Runner::settle_tries`] reads it: its state, outcome,
+/// end, beginning, and whether Deliver now asked for it.
+type SettleRow = (String, Option<String>, Option<String>, Option<String>, bool);
+
+/// An unsettled operation as [`Runner::lone_settle_unknown`] reads it: its
+/// id, kind, state, whether it settles a retired session, outcome, end and
+/// beginning.
+type OpenOp = (i64, String, String, bool, Option<String>, Option<String>, Option<String>);
+
+/// The settle tries of a run that count ([`SETTLE_TRIES`]): how many were
+/// sent, when the last of them (sent or not) ended, and what it came to.
+#[derive(Debug, Default)]
+struct SettleTries {
+    sent: usize,
+    last: Option<(chrono::DateTime<chrono::Utc>, String)>,
 }
 
 /// How an operation ended.
@@ -982,6 +1074,11 @@ pub struct Runner {
     /// The app's saved model rows, as far as a start may name one
     /// ([`crate::native::models::Models`]). No rows until it is given the app's.
     models: Arc<dyn Models>,
+    /// The looks for what became of a settle stop whose answer is not known
+    /// ([`SETTLE_LOOKS`]), by its operation: how many of the schedule's
+    /// looks are done, and when the last was made. In memory: after a
+    /// restart the look that is due is made once, and none is caught up.
+    settle_looks: std::sync::Mutex<HashMap<i64, (usize, chrono::DateTime<chrono::Utc>)>>,
     /// For the tests: when set, a delivery at rest says so on the first once
     /// its try is written down, and waits at the second before it asks its
     /// last question and stops anything.
@@ -1011,6 +1108,7 @@ impl Runner {
             detach: Default::default(),
             reports,
             models: Arc::new(crate::native::models::NoModels),
+            settle_looks: Default::default(),
             #[cfg(test)]
             after_the_journal: Default::default(),
             #[cfg(test)]
@@ -2578,8 +2676,14 @@ impl Runner {
                 _ => Report::nothing("nothing_waiting", "no message is waiting"),
             });
         }
+        // A stop sent to settle a retired session whose answer is not known is the one unsettled
+        // operation that bot-hq looks into by itself (#185): what the list shows may settle it.
+        let mut unknown_settle = None;
         if let Some(what) = self.lifecycle_unsettled(run.id, within).await? {
-            return Ok(Report::nothing("operation_unsettled", Self::not_settled(what)));
+            match self.lone_settle_unknown(run.id, within).await? {
+                Some(stop) => unknown_settle = Some(stop),
+                None => return Ok(Report::nothing("operation_unsettled", Self::not_settled(what))),
+            }
         }
         if task.hold {
             return Ok(Report::nothing("held", "the task is on hold"));
@@ -2623,6 +2727,31 @@ impl Runner {
             if sight.is_alive() {
                 self.caught_up(&run).await?;
             }
+            // A settle stop whose answer is not known: looked into when its look is due, and
+            // settled only on what the list shows now. Nothing is sent to the session meanwhile.
+            if let Some(stop) = unknown_settle.take() {
+                let look = self.settle_look(&stop);
+                if !look.due {
+                    return Ok(self.settle_unknown_waits(&stop, &look));
+                }
+                match self.settle_evidence(stop.id, &run, &session, &listed).await? {
+                    // The list read above shows it with no process: what is done now is decided on it.
+                    Evidence::Stopped => settled = true,
+                    Evidence::Down => {
+                        if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
+                            let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
+                            return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
+                        }
+                        let fresh = self.listed_for(&task.project, &[run.folder()]).await?;
+                        let woke = self.wake(task_id, &task, &run, &session, &project, &fresh, true).await?;
+                        return self.came_to(at_rest, &run, woke).await;
+                    }
+                    Evidence::Nothing => {
+                        let look = self.looked(&stop, look);
+                        return Ok(self.settle_unknown_waits(&stop, &look));
+                    }
+                }
+            }
             // The row a retirement leaves says nothing a wake could be made on. It is settled
             // first, with Claude Code's own stop; what the list shows then decides the rest.
             if !settled && retired_row(&listed, &run, &session) {
@@ -2634,7 +2763,8 @@ impl Runner {
                     return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
                 }
                 let by = self.first_waiting_from(run.id).await?;
-                match self.settle_retired(task_id, &run, &session, &by, json!({"message": true})).await? {
+                // Deliver now (`within`) settles at once; a pump by itself keeps to the schedule.
+                match self.settle_retired(task_id, &run, &session, &by, json!({"message": true}), within.is_some()).await? {
                     Settled::NoProcess => continue,
                     Settled::ServiceDown => {
                         let fresh = self.listed_for(&task.project, &[run.folder()]).await?;
@@ -2747,9 +2877,15 @@ impl Runner {
     /// asked [`Self::lifecycle_unsettled`]. On record as a `stop` under `by`
     /// (`user` or `driver`: whoever's request it serves), told apart by its
     /// payload, `{"trigger": "settle_retired", "for": …}`. It puts no hold
-    /// on the task. One that did not settle the session is not tried again
-    /// before [`Waits::settle_again`] has passed.
-    async fn settle_retired(&self, task_id: i64, run: &Run, session: &str, by: &str, for_what: serde_json::Value) -> Result<Settled> {
+    /// on the task.
+    ///
+    /// One that did not settle the session is tried again on a schedule
+    /// ([`SETTLE_STEPS`] after each), and bot-hq stops trying by itself after
+    /// [`SETTLE_TRIES`] stops sent ([`Self::settle_tries`]); the words say
+    /// when the next try is. `forced` (Deliver now): at once, whatever the
+    /// schedule says, and on record as such (`"forced": true`): the schedule
+    /// begins again from it.
+    async fn settle_retired(&self, task_id: i64, run: &Run, session: &str, by: &str, for_what: serde_json::Value, forced: bool) -> Result<Settled> {
         const KEPT: &str = "The session is left as it is, and what waits for it waits";
         let not = |code: &'static str, text: String| Ok(Settled::Not(Report::nothing(code, text)));
         if run.attached {
@@ -2764,25 +2900,28 @@ impl Runner {
         if self.going(run).await? != Going::No {
             return not("just_set_going", format!("the session was started or woken a moment ago, and Claude Code's list may not show its process yet. {KEPT}"));
         }
-        // Not again so soon after a try that did not settle it.
-        let last: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT COALESCE(finished_at, started_at, ''), outcome FROM ops
-              WHERE run_id = ? AND kind = 'stop' AND state = 'failed' AND json_valid(payload) AND json_extract(payload, '$.trigger') = 'settle_retired' ORDER BY id DESC LIMIT 1",
-        )
-        .bind(run.id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        if let Some((at, outcome)) = last {
-            let lately = chrono::DateTime::parse_from_rfc3339(&at).is_ok_and(|at| chrono::Utc::now().signed_duration_since(at).to_std().map_or(true, |since| since < self.waits.settle_again));
-            if lately {
-                let text = format!(
-                    "Claude Code's service retired this session, and a try to settle it with a stop did not ({}). It is tried again in time. {KEPT}",
-                    outcome.as_deref().and_then(|outcome| outcome.lines().next()).unwrap_or("its outcome was not written")
-                );
-                return not(registry::RETIRED, text);
+        // Not again so soon after a try that did not settle it, and not by itself after the last try.
+        if !forced {
+            let tries = self.settle_tries(run.id).await?;
+            if let Some((at, outcome)) = &tries.last {
+                let did_not = format!("Claude Code's service retired this session, and a try to settle it with a stop did not ({outcome})");
+                if tries.sent >= SETTLE_TRIES {
+                    let text = format!("{did_not}. bot-hq stopped trying after {SETTLE_TRIES} tries, the last ending at {}. Deliver now tries again at once. {KEPT}", at_utc(*at));
+                    return not(registry::RETIRED, text);
+                }
+                let step = SETTLE_STEPS[tries.sent.saturating_sub(1).min(SETTLE_STEPS.len() - 1)];
+                let next = *at + chrono::Duration::from_std(self.waits.settle_again * step).unwrap_or_else(|_| chrono::Duration::zero());
+                if chrono::Utc::now() < next {
+                    let text = format!("{did_not}. bot-hq tries again at {} (try {} of {SETTLE_TRIES}). Deliver now tries at once. {KEPT}", at_utc(next), tries.sent + 1);
+                    return not(registry::RETIRED, text);
+                }
             }
         }
-        let op = self.begin(task_id, Some(run.id), "stop", by, json!({"trigger": "settle_retired", "for": for_what})).await?;
+        let mut payload = json!({"trigger": "settle_retired", "for": for_what});
+        if forced {
+            payload["forced"] = json!(true);
+        }
+        let op = self.begin(task_id, Some(run.id), "stop", by, payload).await?;
         self.journaled().await;
         // Read anew, right before the stop: everything above took its time.
         let listed = self.listed_in(run.folder()).await;
@@ -2830,6 +2969,129 @@ impl Runner {
                 self.finish(op, Some(run.id), State::Failed, unseen.code(), text).await?
             }
         }))
+    }
+
+    /// The tries to settle the run's retired session that count toward
+    /// [`SETTLE_TRIES`]: those since the last that settled it, or since the
+    /// last that Deliver now asked for (which counts itself). Every settled
+    /// try paces the next ([`SETTLE_STEPS`] after it); only those that sent a
+    /// stop ([`settle_sent`]) are counted. A time that cannot be read is taken
+    /// as long ago. Read from the operations, so the count and the time hold
+    /// across a restart of the app.
+    async fn settle_tries(&self, run: i64) -> Result<SettleTries> {
+        let rows: Vec<SettleRow> = sqlx::query_as(
+            "SELECT state, outcome, finished_at, started_at, COALESCE(json_extract(payload, '$.forced'), 0) = 1 FROM ops
+              WHERE run_id = ? AND kind = 'stop' AND state IN ('succeeded', 'failed') AND json_valid(payload) AND json_extract(payload, '$.trigger') = 'settle_retired' ORDER BY id",
+        )
+        .bind(run)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut tries = SettleTries::default();
+        for (state, outcome, finished, started, forced) in rows {
+            if state == "succeeded" {
+                tries = SettleTries::default();
+                continue;
+            }
+            if forced {
+                tries = SettleTries::default();
+            }
+            let outcome = outcome.unwrap_or_default();
+            let code = outcome.split(':').next().unwrap_or_default().trim().to_string();
+            if settle_sent(&code) {
+                tries.sent += 1;
+            }
+            let at = finished.or(started).and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok()).map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |at| at.with_timezone(&chrono::Utc));
+            let said = outcome.lines().next().filter(|line| !line.is_empty()).unwrap_or("its outcome was not written").to_string();
+            tries.last = Some((at, said));
+        }
+        Ok(tries)
+    }
+
+    /// The run's one unsettled operation, when it is a stop sent to settle
+    /// its retired session whose answer is not known (other than `within`,
+    /// the caller's own). With any other operation unsettled beside it, or
+    /// instead of it, `None`: those fence the session as they always have.
+    async fn lone_settle_unknown(&self, run: i64, within: Option<i64>) -> Result<Option<UnknownSettle>> {
+        let open: Vec<OpenOp> = sqlx::query_as(
+            "SELECT id, kind, state, COALESCE(json_valid(payload) AND json_extract(payload, '$.trigger') = 'settle_retired', 0), outcome, finished_at, started_at FROM ops
+              WHERE run_id = ?1 AND kind IN ('stop', 'remove', 'deliver_now') AND state IN ('running', 'unknown') AND (?2 IS NULL OR id != ?2)",
+        )
+        .bind(run)
+        .bind(within)
+        .fetch_all(self.db.pool())
+        .await?;
+        let [(id, kind, state, settles, outcome, finished, started)] = open.as_slice() else {
+            return Ok(None);
+        };
+        if kind != "stop" || state != "unknown" || !settles {
+            return Ok(None);
+        }
+        // A time that cannot be read is taken as long ago: the look that is due then is the last.
+        let ended = finished.as_deref().or(started.as_deref()).and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |at| at.with_timezone(&chrono::Utc));
+        Ok(Some(UnknownSettle { id: *id, outcome: outcome.clone().unwrap_or_default(), ended }))
+    }
+
+    /// Whether a look into `stop` is due ([`SETTLE_LOOKS`], from when its
+    /// command ended): one is, when a time of the schedule has passed since
+    /// the last look this app made. After a restart the one that is due is
+    /// made once; none is caught up.
+    fn settle_look(&self, stop: &UnknownSettle) -> Look {
+        let since = chrono::Utc::now().signed_duration_since(stop.ended).to_std().unwrap_or_default();
+        let passed = SETTLE_LOOKS.iter().filter(|times| self.waits.settle_again * **times <= since).count();
+        let (done, last) = self.settle_looks.lock().unwrap().get(&stop.id).map_or((0, None), |(done, at)| (*done, Some(*at)));
+        if passed > done {
+            Look { due: true, done: passed, last }
+        } else {
+            Look { due: false, done, last }
+        }
+    }
+
+    /// A look that settled nothing is behind `stop`: kept, and said.
+    fn looked(&self, stop: &UnknownSettle, look: Look) -> Look {
+        let now = chrono::Utc::now();
+        self.settle_looks.lock().unwrap().insert(stop.id, (look.done, now));
+        Look { due: false, done: look.done, last: Some(now) }
+    }
+
+    /// Why a message waits behind a settle stop whose answer is not known,
+    /// and when bot-hq looks again: `settle_unknown`, asked again at every
+    /// look of the watcher (the schedule is the pump's); once the looks are
+    /// behind it, `operation_unsettled`, which only a change to the run asks
+    /// about again.
+    fn settle_unknown_waits(&self, stop: &UnknownSettle, look: &Look) -> Report {
+        let how = stop.outcome.split_once("is not known: ").map(|(_, how)| how.split(". ").next().unwrap_or(how)).unwrap_or("its answer is not known");
+        let opening = format!("a stop sent to settle this retired session has no known outcome ({how}). It may still arrive, so the session is not woken and nothing is sent to it.");
+        let remedies = "Deliver now gives that stop up and settles the session again at once; Give it up only gives it up";
+        if look.done >= SETTLE_LOOKS.len() {
+            let last = look.last.map(|at| format!(", the last at {}", at_utc(at))).unwrap_or_default();
+            return Report::nothing("operation_unsettled", format!("{opening} bot-hq has stopped looking at the list for it ({} looks{last}). {remedies}", SETTLE_LOOKS.len()));
+        }
+        let next = stop.ended + chrono::Duration::from_std(self.waits.settle_again * SETTLE_LOOKS[look.done]).unwrap_or_else(|_| chrono::Duration::zero());
+        Report::nothing("settle_unknown", format!("{opening} bot-hq looks at the list again at {} (look {} of {}). {remedies}", at_utc(next), look.done + 1, SETTLE_LOOKS.len()))
+    }
+
+    /// Settle the stop `op`, whose answer is not known, on what `listed`
+    /// shows now ([`Evidence`]); anything else leaves it as it is. A row
+    /// that is still retired, or alive, and the time that has passed prove
+    /// nothing about a stop a running service may still hold. The stopped
+    /// row proves that the session is stopped now, not that this stop did
+    /// it: the words say so.
+    async fn settle_evidence(&self, op: i64, run: &Run, session: &str, listed: &Lists) -> Result<Evidence> {
+        if registry::sight_in(Some(listed), run.folder(), session) == Sight::NoProcess && own_short(Some(listed), run).is_ok() {
+            let text = "the list shows the session stopped now; whether this stop did it, or something else did, is not known, and if it is still on its way it would stop the session again. \
+                        Its run, its worktree and its conversation are kept: it can be woken";
+            self.finish(op, Some(run.id), State::Succeeded, "stopped_since", text).await?;
+            self.settle_looks.lock().unwrap().remove(&op);
+            return Ok(Evidence::Stopped);
+        }
+        if retired_row(listed, run, session) && self.service_is_down(run.folder()).await && self.listed_in(run.folder()).await.as_ref().is_some_and(|listed| retired_row(listed, run, session)) {
+            let text = "Claude Code's background service is not running, and its roster holds no worker: the stop reached nobody, none is on its way, and no background session has a process. \
+                        Its run, its worktree and its conversation are kept: it can be woken, and a wake starts the service again";
+            self.finish(op, Some(run.id), State::Succeeded, "service_down", text).await?;
+            self.settle_looks.lock().unwrap().remove(&op);
+            return Ok(Evidence::Down);
+        }
+        Ok(Evidence::Nothing)
     }
 
     /// The words for a stop that reached nobody because Claude Code's
@@ -3395,10 +3657,44 @@ impl Runner {
         }
         // Not while something else that was begun for the session is not
         // settled: asked before the session is stopped, not only before it
-        // is woken.
+        // is woken. One stop sent to settle the retired session, whose answer
+        // is not known, is the exception (#185): settled on what the list
+        // shows now, or else given up on this word, as Give it up gives it
+        // up, and the session is settled again at once.
+        let mut gave_up = false;
         if let Some(what) = self.lifecycle_unsettled(run.id, Some(op)).await? {
-            return self.finish(op, Some(run.id), State::Failed, "operation_unsettled", Self::not_settled(what)).await;
+            let Some(stop) = self.lone_settle_unknown(run.id, Some(op)).await? else {
+                let text = format!("{}. Give it up gives up everything that is not settled; Deliver now then settles the session at once", Self::not_settled(what));
+                return self.finish(op, Some(run.id), State::Failed, "operation_unsettled", text).await;
+            };
+            let listed = self.listed_in(run.folder()).await;
+            let found = match &listed {
+                Some(listed) => self.settle_evidence(stop.id, &run, &session, listed).await?,
+                None => Evidence::Nothing,
+            };
+            if found == Evidence::Nothing {
+                let given_up = sqlx::query("UPDATE ops SET state = 'failed', outcome = ?, finished_at = ? WHERE id = ? AND state = 'unknown'")
+                    .bind(format!("released: given up by Deliver now ({})", by.word()))
+                    .bind(now())
+                    .bind(stop.id)
+                    .execute(self.db.pool())
+                    .await?;
+                self.settle_looks.lock().unwrap().remove(&stop.id);
+                gave_up = given_up.rows_affected() == 1;
+            }
         }
+        let report = self.deliver_now_on(op, task_id, &run, &session).await?;
+        if !gave_up {
+            return Ok(report);
+        }
+        // What it gave up is said with whatever it came to.
+        let told = format!(" It gave up an earlier stop that had no known outcome: {GIVEN_UP_STOP}");
+        sqlx::query("UPDATE ops SET outcome = outcome || ? WHERE id = ? AND outcome IS NOT NULL").bind(&told).bind(op).execute(self.db.pool()).await?;
+        Ok(Report { text: format!("{}{told}", report.text), ..report })
+    }
+
+    /// The rest of [`Self::deliver_now_of`], once nothing unsettled stands in its way.
+    async fn deliver_now_on(&self, op: i64, task_id: i64, run: &Run, session: &str) -> Result<Report> {
         if self.wake_unsettled(run.id).await? {
             let text = "an earlier wake of this session was begun and is not settled: it may still be on its way";
             return self.finish(op, Some(run.id), State::Failed, "wake_unsettled", text).await;
@@ -3435,6 +3731,16 @@ impl Runner {
             }
         }
         let woke = self.pump_one(task_id, Some(op)).await?;
+        // A stop or a wake it sent, whose answer is not known, is that operation's own to settle:
+        // this one ends failed, so that one command is not fenced twice.
+        if woke.state == State::Unknown {
+            if let Some(other) = woke.op.filter(|other| *other != op) {
+                let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM ops WHERE id = ?").bind(other).fetch_optional(self.db.pool()).await?;
+                let what = if kind.as_deref() == Some("resume") { "wake" } else { "stop" };
+                let text = format!("{} The {what} it sent is what is not settled", woke.text);
+                return self.finish(op, Some(run.id), State::Failed, woke.code, text).await;
+            }
+        }
         self.finish(op, Some(run.id), if woke.state == State::Nothing { State::Failed } else { woke.state }, woke.code, woke.text).await
     }
 
@@ -3739,7 +4045,7 @@ impl Runner {
         // settled as a message would have it settled: Claude Code's own stop, and its row seen
         // stopped, or its service's own word that it is down with no worker left.
         if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) {
-            return Ok(match self.settle_retired(task_id, &run, &session, by.word(), json!({"pause": true})).await? {
+            return Ok(match self.settle_retired(task_id, &run, &session, by.word(), json!({"pause": true}), false).await? {
                 Settled::NoProcess => confirmed("no_process", false, "Claude Code had retired its worker; it was settled with Claude Code's own stop, and has no process".into()),
                 Settled::ServiceDown => confirmed("no_process", false, "Claude Code had retired its worker, and its background service is not running: no worker is there".into()),
                 Settled::Not(kept) => came_to(Some(run.id), "not_confirmed", false, format!("Claude Code had retired its worker, and that could not be settled: {}", kept.text)),
@@ -4353,7 +4659,7 @@ impl Runner {
         // as it wakes any session that has no process.
         let mut service_down = false;
         if retired_row(&listed, &run, &session) {
-            match self.settle_retired(task_id, &run, &session, "user", json!({"terminal": true})).await? {
+            match self.settle_retired(task_id, &run, &session, "user", json!({"terminal": true}), false).await? {
                 Settled::NoProcess => {}
                 Settled::ServiceDown => service_down = true,
                 Settled::Not(kept) => return Ok(Err(Report { text: format!("{} Its terminal was not opened", kept.text), ..kept })),
@@ -7997,7 +8303,7 @@ mod tests {
         assert_eq!(word(&report), (State::Failed, "not_run"), "{report:?}");
         let again = patient.pump(w.task).await.unwrap();
         assert_eq!(word(&again), (State::Nothing, "session_retired"), "{again:?}");
-        assert!(again.text.contains("did not (not_run") && again.text.contains("It is tried again in time"), "{}", again.text);
+        assert!(again.text.contains("did not (not_run") && again.text.contains("bot-hq tries again at ") && again.text.contains("(try 1 of 7). Deliver now tries at once"), "{}", again.text);
         assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "it was tried again at once");
         assert_eq!(w.states().await, ["queued 0"]);
         // Once its time has passed it is tried again, and settles.
@@ -8034,6 +8340,264 @@ mod tests {
             assert!(report.text.contains(seen), "{stop:?}: {}", report.text);
             assert_eq!((w.fake.commands(), w.states().await), (vec![format!("stop {}", short(SESSIONS[0]))], vec!["queued 0".to_string()]), "{stop:?}");
         }
+    }
+
+    impl World {
+        /// A runner over this world whose settle schedules count in hours: nothing is due
+        /// before the test says that its time has passed ([`World::stops_ended_ago`]).
+        fn hourly(&self) -> Runner {
+            self.with_waits(Waits { stopped: Duration::from_millis(100), listed: Duration::from_millis(100), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::from_secs(3600) })
+        }
+
+        /// As if every stop had ended `hours` hours and a second ago.
+        async fn stops_ended_ago(&self, hours: u32) {
+            let at = chrono::Utc::now() - chrono::Duration::hours(i64::from(hours)) - chrono::Duration::seconds(1);
+            sqlx::query("UPDATE ops SET finished_at = ? WHERE kind = 'stop'").bind(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).execute(self.db.pool()).await.unwrap();
+        }
+
+        /// A retired session with a message waiting for it.
+        async fn retired_with_a_message() -> World {
+            let w = started().await;
+            w.long_ago().await;
+            w.show_retired(SESSIONS[0]);
+            w.queue.enqueue(1, "Read this.", Sender::User).await.unwrap();
+            w
+        }
+    }
+
+    /// #185: a stop sent to settle a retired session whose answer is not
+    /// known holds the message back, and bot-hq looks at the list for what
+    /// became of it on a schedule it names: the stopped row settles it, and
+    /// the message goes; so does a service that is not running. Otherwise it
+    /// looks seven times, never sends a second stop and never wakes the
+    /// session, and then says that it has stopped looking.
+    #[tokio::test]
+    async fn a_settle_stop_whose_answer_is_not_known_is_looked_into_on_a_schedule_and_never_sent_again() {
+        let stop = format!("stop {}", short(SESSIONS[0]));
+        // The list comes to show the session stopped.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        let waits = hourly.pump(w.task).await.unwrap();
+        assert_eq!(word(&waits), (State::Nothing, "settle_unknown"), "{waits:?}");
+        assert!(
+            waits.text.contains("has no known outcome (it ended with an error") && waits.text.contains("bot-hq looks at the list again at ") && waits.text.contains(" UTC (look 1 of 7)"),
+            "{}",
+            waits.text
+        );
+        assert!(waits.text.ends_with("Deliver now gives that stop up and settles the session again at once; Give it up only gives it up"), "{}", waits.text);
+        assert_eq!(w.fake.commands(), std::slice::from_ref(&stop), "something was sent before the look was due");
+        w.show(SESSIONS[0], Shown::NoProcess);
+        w.stops_ended_ago(1).await;
+        let woke = hourly.pump(w.task).await.unwrap();
+        assert_eq!(word(&woke), (State::Succeeded, "woke"), "{woke:?}");
+        let commands = w.fake.commands();
+        assert!(commands.len() == 2 && commands[0] == stop && commands[1].starts_with(&format!("resume {} in ", SESSIONS[0])), "{commands:?}");
+        assert_eq!(w.ops().await[1..], ["stop user succeeded stopped_since", "resume user succeeded woke"]);
+        let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'stop'").await;
+        assert!(outcome.contains("whether this stop did it, or something else did, is not known"), "{outcome}");
+
+        // The list goes on showing the row a retirement leaves, and the service runs: seven looks, and nothing more.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        for (look, hours) in SETTLE_LOOKS.into_iter().enumerate() {
+            w.stops_ended_ago(hours).await;
+            let services = w.fake.calls().iter().filter(|call| call.starts_with("service")).count();
+            let waits = hourly.pump(w.task).await.unwrap();
+            assert_eq!(w.fake.calls().iter().filter(|call| call.starts_with("service")).count(), services + 1, "look {}: the service was not asked", look + 1);
+            if look + 1 < SETTLE_LOOKS.len() {
+                assert_eq!(word(&waits), (State::Nothing, "settle_unknown"), "{waits:?}");
+                assert!(waits.text.contains(&format!("(look {} of 7)", look + 2)), "{}", waits.text);
+            } else {
+                assert_eq!(word(&waits), (State::Nothing, "operation_unsettled"), "{waits:?}");
+                assert!(waits.text.contains("bot-hq has stopped looking at the list for it (7 looks, the last at "), "{}", waits.text);
+            }
+            // Asked again before the next look is due: nothing is looked at.
+            let again = hourly.pump(w.task).await.unwrap();
+            assert_eq!(w.fake.calls().iter().filter(|call| call.starts_with("service")).count(), services + 1, "look {} was made twice", look + 1);
+            assert_eq!(again.code, waits.code);
+        }
+        assert_eq!(w.fake.commands(), std::slice::from_ref(&stop), "a second stop or a wake was sent");
+        assert_eq!((w.ops().await[1..].to_vec(), w.states().await), (vec!["stop user unknown outcome_unknown".to_string()], vec!["queued 0".to_string()]));
+        // An app started again makes the look that is due once, and catches none up.
+        let restarted = w.hourly();
+        let services = w.fake.calls().iter().filter(|call| call.starts_with("service")).count();
+        assert_eq!(restarted.pump(w.task).await.unwrap().code, "operation_unsettled");
+        assert_eq!(restarted.pump(w.task).await.unwrap().code, "operation_unsettled");
+        assert_eq!(w.fake.calls().iter().filter(|call| call.starts_with("service")).count(), services + 1);
+        assert_eq!(w.fake.commands(), std::slice::from_ref(&stop));
+
+        // The service is not running, and its roster holds no worker: the stop reached nobody, and the message goes.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+        w.stops_ended_ago(1).await;
+        let woke = hourly.pump(w.task).await.unwrap();
+        assert_eq!(word(&woke), (State::Succeeded, "woke"), "{woke:?}");
+        assert_eq!(w.ops().await[1..], ["stop user succeeded service_down", "resume user succeeded woke"]);
+        assert_eq!(w.fake.commands().len(), 2);
+    }
+
+    /// #185: a settle stop that was sent and did not settle the session is
+    /// tried again on a schedule the words name, seven times, and then no
+    /// more by itself; Deliver now tries at once, whenever it is asked. A
+    /// try refused before its stop was sent paces the next, and is not
+    /// counted.
+    #[tokio::test]
+    async fn a_settle_stop_that_did_not_settle_is_tried_again_seven_times_and_deliver_now_tries_at_once() {
+        // Three that did not, and the fourth settles it: the message goes.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        for try_ in 1..=3 {
+            w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+            assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Failed, "stop_unconfirmed"), "try {try_}");
+            let waits = hourly.pump(w.task).await.unwrap();
+            assert_eq!(word(&waits), (State::Nothing, "session_retired"), "{waits:?}");
+            assert!(waits.text.contains(&format!(" UTC (try {} of 7). Deliver now tries at once.", try_ + 1)) && waits.text.contains("did not (stop_unconfirmed"), "{}", waits.text);
+            assert_eq!(w.fake.commands().len(), try_, "tried again before its time");
+            w.stops_ended_ago(SETTLE_STEPS[try_ - 1]).await;
+        }
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+        assert_eq!(w.fake.commands().len(), 5);
+        assert_eq!(w.states().await, ["claimed 1"]);
+
+        // Seven that did not: bot-hq stops trying, and Deliver now tries at once and is honoured.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        for _ in 0..7 {
+            w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+            assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Failed, "stop_unconfirmed"));
+            w.stops_ended_ago(30).await;
+        }
+        let waits = hourly.pump(w.task).await.unwrap();
+        assert_eq!(word(&waits), (State::Nothing, "session_retired"), "{waits:?}");
+        assert!(waits.text.contains("bot-hq stopped trying after 7 tries, the last ending at ") && waits.text.contains("Deliver now tries again at once"), "{}", waits.text);
+        assert_eq!(w.fake.commands().len(), 7);
+        let delivered = hourly.deliver_now(w.task, Actor::Controller).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        let payload: String = w.one("SELECT payload FROM ops WHERE kind = 'stop' ORDER BY id DESC LIMIT 1").await;
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap()["forced"], json!(true));
+        assert_eq!(w.fake.commands().len(), 9);
+
+        // A forced try begins the schedule again: one that did not settle is tried by itself after its step.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        for _ in 0..7 {
+            w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+            hourly.pump(w.task).await.unwrap();
+            w.stops_ended_ago(30).await;
+        }
+        w.fake.stops.lock().unwrap().push_back(Stop::ChangesNothing);
+        assert_eq!(word(&hourly.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "stop_unconfirmed"));
+        let waits = hourly.pump(w.task).await.unwrap();
+        assert!(waits.text.contains("(try 2 of 7)"), "{}", waits.text);
+        w.stops_ended_ago(1).await;
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+
+        // Refused before the stop was sent: paced, never counted.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        for _ in 0..9 {
+            w.fake.stops.lock().unwrap().push_back(Stop::NeverRuns);
+            assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Failed, "not_run"));
+            let waits = hourly.pump(w.task).await.unwrap();
+            assert!(waits.text.contains("(try 1 of 7)"), "{}", waits.text);
+            w.stops_ended_ago(1).await;
+        }
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
+    }
+
+    /// #185: Deliver now on a session whose settle stop has no known answer
+    /// looks at the list first; then gives that stop up, as Give it up
+    /// does, says so, and settles the session again at once. A stop it sends
+    /// whose answer is lost is that stop's alone to settle: the Deliver now
+    /// ends failed, and the next one gives that stop up in turn, so a
+    /// controller always has its move. A session that is alive is stopped
+    /// and woken, as Deliver now does for any. Everything else that is not
+    /// settled still refuses it, and the words name Give it up.
+    #[tokio::test]
+    async fn deliver_now_gives_up_a_settle_stop_with_no_known_answer_and_settles_at_once() {
+        let gave_up = format!("It gave up an earlier stop that had no known outcome: {GIVEN_UP_STOP}");
+        // The settle stop of a Deliver now loses its answer: that stop alone is not settled.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        let lost = hourly.deliver_now(w.task, Actor::Controller).await.unwrap();
+        assert_eq!(word(&lost), (State::Failed, "outcome_unknown"), "{lost:?}");
+        assert!(lost.text.ends_with("The stop it sent is what is not settled"), "{}", lost.text);
+        assert_eq!(w.ops().await[1..], ["deliver_now driver failed outcome_unknown", "stop user unknown outcome_unknown"]);
+        // Its answer lost again, twice: each Deliver now gives the last up and tries once more.
+        for _ in 0..2 {
+            w.fake.stops.lock().unwrap().push_back(Stop::TimesOutAndTheSessionGoesOn);
+            let again = hourly.deliver_now(w.task, Actor::Controller).await.unwrap();
+            assert_eq!(word(&again), (State::Failed, "outcome_unknown"), "{again:?}");
+            assert!(again.text.ends_with(&gave_up), "{}", again.text);
+        }
+        let delivered = hourly.deliver_now(w.task, Actor::Controller).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        assert!(delivered.text.ends_with(&gave_up), "{}", delivered.text);
+        let outcome: String = w.one("SELECT outcome FROM ops WHERE kind = 'deliver_now' ORDER BY id DESC LIMIT 1").await;
+        assert!(outcome.ends_with(&gave_up), "{outcome}");
+        let given_up: Vec<String> = sqlx::query_scalar("SELECT outcome FROM ops WHERE kind = 'stop' AND outcome LIKE 'released:%' ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(given_up, ["released: given up by Deliver now (driver)"; 3]);
+        let commands = w.fake.commands();
+        assert!(commands.len() == 5 && commands[..4].iter().all(|c| c.starts_with("stop ")) && commands[4].starts_with("resume "), "{commands:?}");
+
+        // The list shows the stopped row: the stop is settled by it, nothing is given up, and the message goes.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        hourly.pump(w.task).await.unwrap();
+        w.show(SESSIONS[0], Shown::NoProcess);
+        let delivered = hourly.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        assert!(!delivered.text.contains("It gave up"), "{}", delivered.text);
+        assert_eq!(w.ops().await[1..], ["stop user succeeded stopped_since", "deliver_now user succeeded woke", "resume user succeeded woke"]);
+
+        // Alive once it is given up: stopped and woken, as Deliver now does for any session that is alive.
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        hourly.pump(w.task).await.unwrap();
+        w.show(SESSIONS[0], Shown::Idle);
+        let delivered = hourly.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(word(&delivered), (State::Succeeded, "woke"), "{delivered:?}");
+        assert!(delivered.text.ends_with(&gave_up), "{}", delivered.text);
+        let commands = w.fake.commands();
+        assert!(commands.len() == 3 && commands[1].starts_with("stop ") && commands[2].starts_with("resume "), "{commands:?}");
+
+        // Anything else that is not settled still refuses it, and the words name the way past it.
+        for (kind, payload) in [("stop", "{}"), ("remove", "{}"), ("deliver_now", "{}")] {
+            let w = World::retired_with_a_message().await;
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, ?, 'user', ?, 'unknown', 'then')").bind(kind).bind(payload).execute(w.db.pool()).await.unwrap();
+            let refused = w.runner.deliver_now(w.task, Actor::User).await.unwrap();
+            assert_eq!(word(&refused), (State::Failed, "operation_unsettled"), "{kind}: {refused:?}");
+            assert!(refused.text.ends_with("Give it up gives up everything that is not settled; Deliver now then settles the session at once"), "{}", refused.text);
+            assert_eq!(w.fake.commands(), [] as [String; 0], "{kind}");
+        }
+        // As written down by an earlier build: a Deliver now left not known beside its settle stop. Both
+        // fence the session until they are given up; then Deliver now settles it at once.
+        let w = World::retired_with_a_message().await;
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'deliver_now', 'user', '{}', 'unknown', 'then')").execute(w.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at, finished_at) VALUES (1, 1, 'stop', 'user', '{\"trigger\":\"settle_retired\",\"for\":{\"message\":true}}', 'unknown', 'then', 'then')")
+            .execute(w.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "operation_unsettled"));
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "operation_unsettled"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
+        assert_eq!(word(&w.runner.release(w.task, Actor::User).await.unwrap()), (State::Succeeded, "released"));
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"));
+        // A wake or an opening that is not settled refuses it as before.
+        let w = World::retired_with_a_message().await;
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'resume', 'user', '{\"tag\":\"fu-000000000000\"}', 'unknown', 'then')").execute(w.db.pool()).await.unwrap();
+        assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Failed, "wake_unsettled"));
+        assert_eq!(w.fake.commands(), [] as [String; 0]);
     }
 
     /// The user's Stop and a terminal on a session Claude Code retired:
