@@ -1489,8 +1489,11 @@ mod chain {
             let (end, screen) = (read["end"].as_u64().unwrap(), read["screen"].as_str().unwrap().to_string());
             let Some(last) = screen.lines().rev().find_map(|line| line.strip_prefix('L').filter(|digits| digits.len() == 9).and_then(|digits| digits.parse::<u64>().ok())) else { continue };
             reads += 1;
-            // Line n ends at byte 12n: the end is in the line after the last whole one, or at its start.
-            assert!((12 * last..12 * (last + 1)).contains(&end), "the screen ends with line {last}, and its end is said to be {end}");
+            // Line n ends at byte 12n (its `\r\n` from the terminal included): the end is in the
+            // line after the last one with all its digits, or at its start. That line's digits can
+            // be on the screen before its `\r\n` has come, so the end may also be 1 or 2 bytes
+            // short of 12n (seen on Linux: 12n - 2).
+            assert!((12 * last - 2..12 * (last + 1)).contains(&end), "the screen ends with line {last}, and its end is said to be {end}");
             moving += usize::from(end != before);
             before = end;
         }
