@@ -650,7 +650,7 @@ async fn a_tasks_read_keeps_the_files_room_in_the_worst_case_with_a_capped_archi
                 row.problem = Some(wide_500.clone());
                 row.undecided = 9;
                 row.hold = true;
-                row.unsettled = (0..6).map(|op| UnsettledView { op, kind: wide_500.clone(), state: wide_500.clone(), run: Some(run), started_at: None }).collect();
+                row.unsettled = (0..6).map(|op| UnsettledView { op, kind: wide_500.clone(), state: wide_500.clone(), run: Some(run), started_at: None, settles_retired: false }).collect();
                 row.run.as_mut().map(worst);
                 for one in &mut page.detail.runs {
                     worst(&mut one.run);
