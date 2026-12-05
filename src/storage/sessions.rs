@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// The standing halt as one row ([`Storage::session_halt_snapshot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaltSnapshot {
+    /// `None` for a halt an older build wrote, before halts had ids.
+    pub halt_id: Option<String>,
+    pub by: String,
+    pub reason: String,
+    pub at: String,
+    /// The TEMPORARY halt's wake instant (RFC 3339 Z), `None` for a plain one.
+    pub wake_at: Option<String>,
+}
+
 /// The `sessions` columns every `query_as::<_, Session>` SELECT must list, in
 /// `Session` field order (also the flattened prefix for `SessionWithPreview`).
 /// Centralized so adding a column is one edit, not four — a missing column
@@ -134,8 +146,22 @@ impl Storage {
         agent: &str,
         reason: &str,
     ) -> Result<Option<String>> {
+        self.declare_session_halt_as(session_id, agent, reason, &uuid::Uuid::new_v4().to_string()).await
+    }
+
+    /// [`Self::declare_session_halt_stamped`] under a `halt_id` the caller
+    /// minted — a restart-linked halt records its id in the restart's wake
+    /// debt BEFORE the slot shows it (#190), so no reader ever sees the slot
+    /// without its link.
+    pub async fn declare_session_halt_as(
+        &self,
+        session_id: &str,
+        agent: &str,
+        reason: &str,
+        halt_id: &str,
+    ) -> Result<Option<String>> {
         let at = now_utc();
-        let halt_id = uuid::Uuid::new_v4().to_string();
+        let halt_id = halt_id.to_string();
         // An ordinary halt replaces a temporary one's wake time too: one slot.
         // `closed_at IS NULL`: a CLOSED session refuses the declare (round 13).
         // The live specimen: teardown's kill reached the pump before the row
@@ -182,8 +208,22 @@ impl Storage {
         reason: &str,
         wake_at: &str,
     ) -> Result<Option<String>> {
+        self.declare_temporary_session_halt_as(session_id, agent, reason, wake_at, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    /// [`Self::declare_temporary_session_halt_stamped`] under a caller-minted
+    /// `halt_id` (see [`Self::declare_session_halt_as`]).
+    pub async fn declare_temporary_session_halt_as(
+        &self,
+        session_id: &str,
+        agent: &str,
+        reason: &str,
+        wake_at: &str,
+        halt_id: &str,
+    ) -> Result<Option<String>> {
         let at = now_utc();
-        let halt_id = uuid::Uuid::new_v4().to_string();
+        let halt_id = halt_id.to_string();
         // Same closed-row refusal as `declare_session_halt` (round 13).
         sqlx::query(
             "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?,              halt_declared_at = ?, halt_wake_at = ?, halt_id = ?              WHERE id = ? AND closed_at IS NULL",
@@ -209,6 +249,30 @@ impl Storage {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.and_then(|(w,)| w))
+    }
+
+    /// The whole standing halt in ONE row read — its id, declarer, reason,
+    /// declaration time and wake instant — or `None` when no halt stands. A
+    /// check that decides on what a halt IS (a provider-limit hold, a
+    /// restart-bound halt, a timer's own halt) must see all of them from the
+    /// same declaration, never mix two reads across a replacement.
+    pub async fn session_halt_snapshot(&self, session_id: &str) -> Result<Option<HaltSnapshot>> {
+        type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let row: Option<Row> =
+            sqlx::query_as(
+                "SELECT halt_id, halt_declared_by, halt_reason, halt_declared_at, halt_wake_at \
+                 FROM sessions WHERE id = ? AND halt_reason IS NOT NULL",
+            )
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(halt_id, by, reason, at, wake_at)| HaltSnapshot {
+            halt_id,
+            by: by.unwrap_or_else(|| "system".into()),
+            reason: reason.unwrap_or_default(),
+            at: at.unwrap_or_default(),
+            wake_at,
+        }))
     }
 
     /// The open sessions holding a TEMPORARY halt (a wake instant), oldest

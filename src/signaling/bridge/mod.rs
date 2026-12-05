@@ -518,6 +518,13 @@ pub struct SignalingBridge {
     /// Serialize identical gate preparations, including hook/MCP retries.
     /// Weak entries keep an in-flight lock stable without retaining commands.
     gate_preparations: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
+    /// Sessions whose temporary halt's timer is handing the session over
+    /// (the slot cleared by id, the release on its way to the ring), with
+    /// when the handoff began. A watch defers while its controller's session
+    /// is in here, so no watch notice lands between the clear and the deal
+    /// (#198, EYES's plan review). Left when the deal is seen or after
+    /// [`tray::HALT_HANDOFF_HOLD`].
+    halt_handoffs: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// The bridge's own handle, for a `&self` path that must call an
     /// `Arc<Self>` method (an approved `prod_read_configure` write goes
     /// through the library's guarded write, which pushes the library after).
@@ -872,6 +879,7 @@ impl SignalingBridge {
             session_awaiting: Mutex::new(HashMap::new()),
             session_sequencer: Mutex::new(HashMap::new()),
             gate_preparations: Mutex::new(HashMap::new()),
+            halt_handoffs: std::sync::Mutex::new(HashMap::new()),
             participant_controls: Mutex::new(HashMap::new()),
             session_activity: Mutex::new(HashMap::new()),
             work_hold_locks: std::sync::Mutex::new(HashMap::new()),
@@ -1706,6 +1714,7 @@ impl SignalingBridge {
         // entries are also pruned whenever another preparation starts.
         self.gate_preparations.lock().await.retain(|(sid, _), lock| sid != session_id || lock.strong_count() > 0);
         self.session_projects.lock().await.remove(session_id);
+        self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.session_awaiting.lock().await.remove(session_id);
         self.session_activity.lock().await.remove(session_id);
         // The work-hold ordering lock goes with the session unless a hold

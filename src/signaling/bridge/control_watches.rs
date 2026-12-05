@@ -26,7 +26,9 @@
 //! failure keeps it pending); the session must have a ring; the tracker must
 //! not be paused (the user's Pause is never released by a wake) and must not
 //! be busy (a working controller reads its events itself); no approval gate
-//! may be pending in the controller's session. A refused fire stays pending
+//! may be pending in the controller's session; and its session must not be in
+//! a temporary halt's handoff — the timer's clear of the slot up to the ring's
+//! deal of the declarer's turn — so a wake never lands ahead of that turn. A refused fire stays pending
 //! and is retried when the controller's own session changes (its halt is
 //! declared, a gate resolves, activity drops) and when its ring registers; a
 //! boot respawns a dormant controller whose pending event is an attention
@@ -363,32 +365,43 @@ impl WatchEngine {
         if !bridge.session_sequencer.lock().await.contains_key(&watch.session_id) {
             return Admission::Defer("no ring");
         }
-        if let Some(tracker) = bridge.session_activity.lock().await.get(&watch.session_id).and_then(Weak::upgrade) {
-            if tracker.holds_wakes() {
-                return Admission::Defer("paused");
-            }
-            if matches!(tracker.current(), crate::core::activity::SessionActivity::Busy | crate::core::activity::SessionActivity::Cancelling) {
-                return Admission::Defer("busy");
-            }
+        let tracker = bridge.session_activity.lock().await.get(&watch.session_id).and_then(Weak::upgrade);
+        if tracker.as_ref().is_some_and(|t| t.holds_wakes()) {
+            return Admission::Defer("paused");
         }
         match storage.pending_gate_ids(&watch.session_id).await {
             Ok(gates) if !gates.is_empty() => return Admission::Defer("gate pending"),
             Ok(_) => {}
             Err(_) => return Admission::Defer("gate read failed"),
         }
-        let halt_id = match storage.session_halt_id(&watch.session_id).await {
-            Ok(id) => id,
-            Err(_) => return Admission::Defer("halt read failed"),
-        };
-        let standing_halt = match storage.session_halt(&watch.session_id).await {
+        // The halt in ONE row read: its id, reason and instant belong to the
+        // same declaration.
+        let standing_halt = match storage.session_halt_snapshot(&watch.session_id).await {
             Ok(h) => h,
             Err(_) => return Admission::Defer("halt read failed"),
         };
-        let halt = match (halt_id, standing_halt) {
-            (Some(id), _) => DecidedHalt::Id(id),
-            (None, Some((by, reason, at))) => DecidedHalt::Legacy { by, reason, at },
-            (None, None) => DecidedHalt::None,
+        let halt = match standing_halt {
+            Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => DecidedHalt::Id(id),
+            Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
+            None => DecidedHalt::None,
         };
+        // Read AFTER the slot, and BEFORE the activity: a slot a temporary
+        // halt's timer has just emptied is seen either with the session still
+        // in its handoff, or after the deal with the declarer's turn live —
+        // never as a free idle controller whose notice would ride ahead of the
+        // turn the timer is dealing.
+        let busy = tracker.as_ref().is_some_and(|t| {
+            matches!(t.current(), crate::core::activity::SessionActivity::Busy | crate::core::activity::SessionActivity::Cancelling)
+        });
+        // The deal is seen as any participant's busy flag, whatever the
+        // derived state says (an awaiting flag masks Busy in `current`).
+        let dealt = busy || tracker.as_ref().is_some_and(|t| t.any_busy());
+        if bridge.halt_handoff_in_flight(&watch.session_id, dealt) {
+            return Admission::Defer("halt handoff");
+        }
+        if busy {
+            return Admission::Defer("busy");
+        }
         Admission::Admit { actor, halt, attempt: current.wake_attempt_at }
     }
 
@@ -1353,6 +1366,50 @@ mod tests {
         assert_eq!(r.storage.control_watches_for(r.hands).await.unwrap().len(), 1);
         assert!(r.bridge.control_watch_remove(&r.storage, &actor, "w1").await.unwrap());
         assert!(r.storage.control_watches_for(r.hands).await.unwrap().is_empty());
+    }
+
+    /// #198, EYES's plan review: between a temporary halt's timer clearing the
+    /// controller's slot and the ring dealing the declarer's turn, a watch
+    /// must not write its notice (it would ride ahead of, or on, the reset
+    /// turn). The timer's real fire is run with the release left undealt in
+    /// the ring's queue: the watch's event stays pending and unclaimed, no
+    /// wake row; the deal (a busy participant) ends the handoff; after that
+    /// turn the event wakes the controller once.
+    #[tokio::test]
+    async fn a_watch_waits_out_a_temporary_halts_handoff() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "w1", None, None, true).await.unwrap();
+        let engine = r.journal.watches();
+        let watch_id = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap().id;
+        let wake_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let id = r.storage.declare_temporary_session_halt_stamped("c", "hands", "limit", &wake_at).await.unwrap().unwrap();
+        // The event lands while the halt is busy being ended: the session is
+        // Paused only so the event arms without firing.
+        r.tracker.set_paused(true);
+        park_decision(&r.storage, "t", "q1").await;
+        r.journal.record(&decision("t", "q1")).await;
+        r.tracker.set_paused(false);
+        drain(&mut r.rx);
+        r.bridge.fire_temporary_halt("c", "hands", &wake_at, Some(&id)).await;
+        assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the timer cleared its halt");
+        // The release sits in the ring's queue, undealt: the handoff.
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("halt handoff"));
+        let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
+        assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert!(!rows.iter().any(|m| m.content.contains("watch w1 woke")), "no wake row during the handoff");
+        assert!(rows.iter().any(|m| m.content.contains("temporary halt ended")), "the reset turn's row");
+        // The deal: the declarer's turn is live.
+        r.tracker.set_busy_slug("hands", true);
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("busy"));
+        // That turn ends: the event wakes the controller, once.
+        r.tracker.set_busy_slug("hands", false);
+        drain(&mut r.rx);
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Released);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert_eq!(rows.iter().filter(|m| m.content.contains("watch w1 woke")).count(), 1);
     }
 
     /// Every refusal at the release boundary keeps the event pending and

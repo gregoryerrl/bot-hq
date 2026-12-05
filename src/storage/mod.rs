@@ -60,6 +60,7 @@ mod tray;
 mod user_words;
 
 pub use account_marks::AccountMark;
+pub use sessions::HaltSnapshot;
 pub use codex_hook_trust::CodexHookTrustRow;
 pub use cl_atoms::{Atom, RetrievedAtom};
 pub use context_readings::ContextReading;

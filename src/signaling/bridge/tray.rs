@@ -101,6 +101,19 @@ pub fn is_scheduled(row: &crate::storage::SessionTrayEntry) -> bool {
 /// the wall clock and the halt slot (see `arm_temporary_halt`).
 pub const HALT_WAIT_CHUNK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a temporary halt's handoff (its timer's clear of the slot up to
+/// the ring's deal) holds watch wakes back at most — the bound for a deal the
+/// ring did not make (a Pause that landed in between); a deal that happened is
+/// seen sooner, as the declarer's live turn.
+pub const HALT_HANDOFF_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether the standing halt is the temporary halt a timer was armed for: the
+/// same instant and, when the timer knows it, the same id.
+fn temporary_halt_is(current: &crate::storage::HaltSnapshot, wake_at: &str, halt_id: Option<&str>) -> bool {
+    current.wake_at.as_deref() == Some(wake_at)
+        && halt_id.is_none_or(|id| current.halt_id.as_deref() == Some(id))
+}
+
 /// How long the temporary-halt timer waits next, at wall-clock `now` for a
 /// halt due at `wake`: the time left, capped at `chunk` ([`HALT_WAIT_CHUNK`]
 /// in production); `None` once the instant has passed, which is the signal to
@@ -2530,9 +2543,13 @@ impl SignalingBridge {
         text: String,
         halt_ring: bool,
         wake_at: Option<String>,
-    ) {
-        if let Err(e)=self.emit_linked_halt(session_id,agent,text,halt_ring,wake_at,None).await {
-            tracing::warn!(?e,"could not declare halt");
+    ) -> Option<String> {
+        match self.emit_linked_halt(session_id,agent,text,halt_ring,wake_at,None).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(?e,"could not declare halt");
+                None
+            }
         }
     }
 
@@ -2544,8 +2561,7 @@ impl SignalingBridge {
         halt_ring: bool,
         wake_at: Option<String>,
         link: Option<Box<dyn FnOnce(&str) -> Result<()> + Send + '_>>,
-    ) -> Result<()> {
-        use anyhow::Context as _;
+    ) -> Result<Option<String>> {
         // F10: a halt reason is agent (or host) text — a recap often quotes a
         // command — so it is redacted once, here, and the stored slot and the
         // banner event carry the same string. Every halt path ends here:
@@ -2567,6 +2583,7 @@ impl SignalingBridge {
         // session that keeps dealing turns under a failed write is the worse of
         // the two — but a halt nobody can recover is not allowed to look
         // identical to one that persisted.
+        let minted = uuid::Uuid::new_v4().to_string();
         let mut halt_id = None;
         let recorded = {
             let storage = self.storage.lock().await.clone();
@@ -2576,10 +2593,10 @@ impl SignalingBridge {
                     // the same slot; the banner counts down to it.
                     Some(wake) => {
                         storage
-                            .declare_temporary_session_halt_stamped(&session_id, &agent, &text, wake)
+                            .declare_temporary_session_halt_as(&session_id, &agent, &text, wake, &minted)
                             .await
                     }
-                    None => storage.declare_session_halt_stamped(&session_id, &agent, &text).await,
+                    None => storage.declare_session_halt_as(&session_id, &agent, &text, &minted).await,
                 } {
                     Ok(Some(id)) => {
                         halt_id = Some(id);
@@ -2600,7 +2617,7 @@ impl SignalingBridge {
                             "halt declare refused: the session is closed"
                         );
                         if link.is_some() { anyhow::bail!("restart recipient session is closed"); }
-                        return Ok(());
+                        return Ok(None);
                     }
                     Err(e) => {
                         tracing::warn!(?e, session_id, "declare_session_halt failed");
@@ -2613,6 +2630,7 @@ impl SignalingBridge {
             }
         };
         if let Some(link) = link {
+            use anyhow::Context as _;
             let id=halt_id.as_deref().context("restart halt could not be recorded")?;
             if let Err(e)=link(id) {
                 if let Some(storage)=self.storage_handle().await {
@@ -2646,9 +2664,9 @@ impl SignalingBridge {
             session_id,
             agent,
             reason: text,
-            halt_id,
+            halt_id: halt_id.clone(),
         });
-        Ok(())
+        Ok(halt_id)
     }
 
     pub(crate) async fn halt_for_restart(self:&Arc<Self>, session:&str, agent:&str, reason:String,
@@ -2667,10 +2685,10 @@ impl SignalingBridge {
             anyhow::ensure!(crate::restart::status::outcome(&record.milestones()?).is_none(),"restart already finished; read restart_status");
             let wake=after.map(|d|(chrono::Utc::now()+chrono::Duration::from_std(d).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
             let prior=if after.is_none(){self.pending_halt_prompt(session,agent).await}else{None};
-            self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
+            let halt_id=self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
                 receipt.debt.associated_halt=Some(stamp.to_owned());receipt.save()
             }))).await?;
-            if let Some(at)=wake { self.arm_temporary_halt(session.into(),agent.into(),at); }
+            if let Some(at)=wake { self.arm_temporary_halt(session.into(),agent.into(),at,halt_id); }
             Ok(prior)
         }
     }
@@ -2721,25 +2739,35 @@ impl SignalingBridge {
         reason: String,
         wake_after: std::time::Duration,
     ) -> Option<String> {
-        let wake_at = (chrono::Utc::now() + chrono::Duration::from_std(wake_after).unwrap_or_default())
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.emit_halt_row(
-            session_id.clone(),
-            agent.clone(),
-            reason,
-            true,
-            Some(wake_at.clone()),
-        )
-        .await;
-        self.arm_temporary_halt(session_id, agent, wake_at);
+        let wake_at = chrono::Utc::now() + chrono::Duration::from_std(wake_after).unwrap_or_default();
+        self.declare_temporary_halt_at(session_id, agent, reason, wake_at).await;
         None
     }
 
+    /// The temporary halt at an INSTANT (the agent's tool passes a duration;
+    /// the pump's provider-limit resume passes the reset, #198): declare it and
+    /// arm its timer under the id the declaration minted. Returns that id.
+    pub(crate) async fn declare_temporary_halt_at(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: String,
+        reason: String,
+        wake_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        let wake_at = wake_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let halt_id = self
+            .emit_halt_row(session_id.clone(), agent.clone(), reason, true, Some(wake_at.clone()))
+            .await;
+        self.arm_temporary_halt(session_id, agent, wake_at, halt_id.clone());
+        halt_id
+    }
+
     /// Spawn the timer for a temporary halt: wait until `wake_at` (or fire now
-    /// if it is past), then [`Self::fire_temporary_halt`]. Keyed by the instant,
-    /// not the session — a later declaration writes a different instant, and
-    /// the fire re-reads the slot and no-ops on a mismatch, so a replaced halt
-    /// simply lets its old timer expire into nothing.
+    /// if it is past), then [`Self::fire_temporary_halt`]. Keyed by the halt's
+    /// id AND its instant (#198): a later declaration — even one with the same
+    /// instant, two participants limited in one provider window — has another
+    /// id, so a replaced halt simply lets its old timer expire into nothing;
+    /// `halt_id` is `None` only for a halt an older build wrote.
     ///
     /// The wait is in chunks of at most [`HALT_WAIT_CHUNK`], each recomputed
     /// from the WALL clock (EYES S8/P13, s-079dec53): one `tokio::time::sleep`
@@ -2748,7 +2776,7 @@ impl SignalingBridge {
     /// woke 30 minutes after it reopened. Re-reading `Utc::now()` each chunk
     /// bounds that drift to one chunk, and re-reading the slot each chunk lets
     /// a replaced halt's timer end early instead of idling to its instant.
-    fn arm_temporary_halt(self: &Arc<Self>, session_id: String, agent: String, wake_at: String) {
+    fn arm_temporary_halt(self: &Arc<Self>, session_id: String, agent: String, wake_at: String, halt_id: Option<String>) {
         let bridge = Arc::clone(self);
         let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
             tracing::warn!(session_id, "temporary halt armed outside a runtime; it will not wake");
@@ -2762,10 +2790,10 @@ impl SignalingBridge {
                 .map(|t| t.with_timezone(&chrono::Utc))
                 .unwrap_or_else(chrono::Utc::now);
             if bridge
-                .wait_until_halt_instant(&session_id, &wake_at, wake, HALT_WAIT_CHUNK, &chrono::Utc::now)
+                .wait_until_halt_instant(&session_id, &wake_at, halt_id.as_deref(), wake, HALT_WAIT_CHUNK, &chrono::Utc::now)
                 .await
             {
-                bridge.fire_temporary_halt(&session_id, &agent, &wake_at).await;
+                bridge.fire_temporary_halt(&session_id, &agent, &wake_at, halt_id.as_deref()).await;
             }
         });
     }
@@ -2786,11 +2814,12 @@ impl SignalingBridge {
         &self,
         session_id: &str,
         wake_at: &str,
+        halt_id: Option<&str>,
         wake: chrono::DateTime<chrono::Utc>,
         chunk: std::time::Duration,
         now: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
     ) -> bool {
-        self.wait_until_halt_instant_counting(session_id, wake_at, wake, chunk, now).await.0
+        self.wait_until_halt_instant_counting(session_id, wake_at, halt_id, wake, chunk, now).await.0
     }
 
     /// [`Self::wait_until_halt_instant`] with the number of successful slot reads.
@@ -2798,6 +2827,7 @@ impl SignalingBridge {
         &self,
         session_id: &str,
         wake_at: &str,
+        halt_id: Option<&str>,
         wake: chrono::DateTime<chrono::Utc>,
         chunk: std::time::Duration,
         now: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
@@ -2807,8 +2837,8 @@ impl SignalingBridge {
             tokio::time::sleep(chunk).await;
             let storage = self.storage.lock().await.clone();
             if let Some(storage) = storage {
-                match storage.session_halt_wake_at(session_id).await {
-                    Ok(Some(current)) if current == wake_at => reads_ok += 1,
+                match storage.session_halt_snapshot(session_id).await {
+                    Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => reads_ok += 1,
                     Ok(_) => {
                         tracing::debug!(session_id, wake_at, "temporary halt replaced or released mid-wait; its timer ends");
                         return (false, reads_ok + 1);
@@ -2822,17 +2852,42 @@ impl SignalingBridge {
         (true, reads_ok)
     }
 
-    /// The temporary halt's wake. Re-reads the slot first: if the session's
-    /// `halt_wake_at` is no longer THIS instant (the halt was replaced, or the
-    /// user's message cleared it) nothing happens. A paused session does not
-    /// wake (the pause is the user's). A session with an approval gate pending
-    /// does not wake yet either (EYES F18 — clearing the slot would leave a
-    /// stopped session bannerless): it re-checks every 30 s, up to ten times,
-    /// then leaves the halt standing and says so in a row. Otherwise: a system
-    /// row, the slot cleared, the awaiting flag dropped, and the ring released
-    /// WITH A SUMMONS for the declarer — the next turn is theirs, the rotation
-    /// resumes from where it was (rc3 D17).
-    pub async fn fire_temporary_halt(&self, session_id: &str, agent: &str, wake_at: &str) {
+    /// Whether a temporary halt's timer, if it ran now, would hand this
+    /// session over — the watch admission defers while it does (#198): the
+    /// window between the timer's clear of the slot and the ring's deal, where
+    /// a watch would otherwise see a free idle controller and write its notice
+    /// ahead of the reset turn. Ends when the deal is seen (`dealt`) or after
+    /// [`HALT_HANDOFF_HOLD`], so a deal the ring held (a Pause landing just
+    /// then) never blocks watches for good.
+    pub(crate) fn halt_handoff_in_flight(&self, session_id: &str, dealt: bool) -> bool {
+        let mut handoffs = self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner());
+        match handoffs.get(session_id) {
+            Some(began) if !dealt && began.elapsed() < HALT_HANDOFF_HOLD => true,
+            Some(_) => {
+                handoffs.remove(session_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The temporary halt's wake. Re-reads the slot first: if it no longer
+    /// holds THIS halt (its id and instant — the halt was replaced, even by
+    /// one with the same instant, or the user's message cleared it) nothing
+    /// happens. A paused session does not wake (the pause is the user's). A
+    /// session with an approval gate pending does not wake yet either (EYES
+    /// F18 — clearing the slot would leave a stopped session bannerless): it
+    /// re-checks every 30 s, up to ten times, then leaves the halt standing
+    /// and says so in a row. Otherwise the slot is cleared **by id** — a
+    /// second timer for the same halt (a ring re-registration re-arms while
+    /// the first still runs) or a release that won the race finds nothing to
+    /// clear and wakes nobody — and only then: a system row, the awaiting flag
+    /// dropped, and the ring released WITH A SUMMONS for the declarer — the
+    /// next turn is theirs, the rotation resumes from where it was (rc3 D17).
+    /// From the clear to the deal the session is in the handoff set, so a
+    /// watch waits for the declarer's turn instead of writing its own notice
+    /// first.
+    pub async fn fire_temporary_halt(&self, session_id: &str, agent: &str, wake_at: &str, halt_id: Option<&str>) {
         let Some(storage) = self.storage.lock().await.clone() else {
             return;
         };
@@ -2844,14 +2899,14 @@ impl SignalingBridge {
             return;
         }
         let mut gate_waits = 0u32;
-        loop {
-            match storage.session_halt_wake_at(session_id).await {
-                Ok(Some(current)) if current == wake_at => {}
+        let declared = loop {
+            let declared = match storage.session_halt_snapshot(session_id).await {
+                Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => current,
                 _ => {
                     tracing::debug!(session_id, wake_at, "temporary halt no longer current; no wake");
                     return;
                 }
-            }
+            };
             let paused = self
                 .session_activity
                 .lock()
@@ -2872,7 +2927,7 @@ impl SignalingBridge {
             }
             let gates = storage.pending_gate_ids(session_id).await.unwrap_or_default();
             if gates.is_empty() {
-                break;
+                break declared;
             }
             gate_waits += 1;
             if gate_waits > 10 {
@@ -2893,16 +2948,33 @@ impl SignalingBridge {
             }
             tracing::debug!(session_id, gate_waits, "temporary halt expired behind an open gate; re-checking in 30 s");
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        }
+        };
         let Ok(_admission) = self.restart_barrier.admit() else {return;};
-        if storage.session_halt_wake_at(session_id).await.ok().flatten().as_deref()!=Some(wake_at) {return;}
-        let declared = storage
-            .session_halt(session_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, reason, at)| (reason, at))
-            .unwrap_or_default();
+        // The handoff begins BEFORE the slot is cleared, so a watch never sees
+        // the empty slot outside it.
+        self.halt_handoffs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.to_string(), std::time::Instant::now());
+        let cleared = match declared.halt_id.as_deref() {
+            Some(id) => storage.clear_session_halt_if_id(session_id, id).await,
+            // A halt an older build wrote has no id: the instant was matched
+            // above, and the slot is cleared as it always was.
+            None => storage.clear_session_halt(session_id).await,
+        };
+        match cleared {
+            Ok(true) => {}
+            Ok(false) => {
+                self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+                tracing::debug!(session_id, wake_at, "temporary halt replaced or released at its wake; no wake");
+                return;
+            }
+            Err(e) => {
+                self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+                tracing::warn!(?e, session_id, "clear_session_halt failed on a temporary halt's wake");
+                return;
+            }
+        }
         let now = crate::storage::now_utc();
         crate::core::post_system_notice(
             &storage,
@@ -2911,16 +2983,11 @@ impl SignalingBridge {
             crate::storage::MessageKind::SystemNotice,
             format!(
                 "[System: temporary halt ended — {} (declared {}, woke {now}). {agent} takes the next turn.]",
-                declared.0, declared.1
+                declared.reason, declared.at
             ),
             None,
         )
         .await;
-        match storage.clear_session_halt(session_id).await {
-            Ok(true) => self.notify_halts_cleared(session_id.to_string()),
-            Ok(false) => {}
-            Err(e) => tracing::warn!(?e, session_id, "clear_session_halt failed on a temporary halt's wake"),
-        }
         self.clear_session_awaiting(session_id).await;
         let mentions = match storage.participant_by_slug(session_id, agent).await {
             Ok(Some(p)) => vec![p.id],
@@ -2930,6 +2997,9 @@ impl SignalingBridge {
         // Targeted at the declarer via the mention; `true` keeps the pre-flag
         // reset fallback if the slug lookup missed (see watchdog's wake).
         self.notify_ring_user_message(session_id, mentions, true, Vec::new()).await;
+        // Told AFTER the release is queued to the ring: a watch retry this
+        // prompts finds the session in the handoff set (or its turn live).
+        self.notify_halts_cleared(session_id.to_string());
     }
 
     /// Re-arm ONE session's temporary halt when its ring registers (timers are
@@ -2941,23 +3011,17 @@ impl SignalingBridge {
         let Some(storage) = self.storage.lock().await.clone() else {
             return;
         };
-        let wake_at = match storage.session_halt_wake_at(session_id).await {
-            Ok(Some(w)) => w,
+        let halt = match storage.session_halt_snapshot(session_id).await {
+            Ok(Some(halt)) => halt,
             Ok(None) => return,
             Err(e) => {
                 tracing::warn!(?e, session_id, "could not read the session's temporary halt");
                 return;
             }
         };
-        let agent = storage
-            .session_halt(session_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(by, _, _)| by)
-            .unwrap_or_else(|| "system".to_string());
+        let Some(wake_at) = halt.wake_at else { return };
         tracing::info!(session_id, %wake_at, "re-arming a temporary halt for a ring that came up");
-        self.arm_temporary_halt(session_id.to_string(), agent, wake_at);
+        self.arm_temporary_halt(session_id.to_string(), halt.by, wake_at, halt.halt_id);
     }
 
     /// **A halt the HOST declares under an agent's slug** — the provider-limit
@@ -3997,7 +4061,7 @@ mod tests {
             }
         };
         let started = std::time::Instant::now();
-        let (fire, slot_reads) = bridge.wait_until_halt_instant_counting("s1", &wake_at, wake, chunk, &clock).await;
+        let (fire, slot_reads) = bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &clock).await;
         assert!(fire, "the instant passed with the slot still ours: fire");
         // Three chunk waits (one per `t0` read), then the fourth read sees the
         // jump and the wait ends: the clock is consulted every chunk, the slot
@@ -4012,7 +4076,7 @@ mod tests {
         storage.declare_temporary_session_halt("s1", "hands", "CI again", &other).await.unwrap();
         let steady = || t0;
         assert_eq!(
-            bridge.wait_until_halt_instant_counting("s1", &wake_at, wake, chunk, &steady).await,
+            bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &steady).await,
             (false, 1),
             "replaced: no fire"
         );
@@ -4026,7 +4090,7 @@ mod tests {
             if n < 2 { t0 } else { wake }
         };
         assert_eq!(
-            bridge.wait_until_halt_instant_counting("s1", &wake_at, wake, chunk, &clock).await,
+            bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &clock).await,
             (true, 0),
             "errors logged, then fired on time"
         );
@@ -4100,6 +4164,102 @@ mod tests {
             !rows.iter().any(|m| m.content.contains("temporary halt ended")),
             "no wake row was posted"
         );
+    }
+
+    /// #198 / EYES plan review: a temporary halt's timer wakes only the halt
+    /// it was armed for, by id. A newer halt with the SAME instant (two
+    /// participants limited in one provider window) is not the first timer's
+    /// to release; two timers for one halt (a ring re-registration re-arms
+    /// while the first still runs) wake it once; a slot released between the
+    /// instant and the fire wakes nobody.
+    #[tokio::test]
+    async fn a_temporary_halts_wake_is_fenced_to_its_own_halt_id() {
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicBool;
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        let eyes_id = storage.participant_by_slug("s1", "eyes").await.unwrap().unwrap().id;
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let wakes = |rx: &mut tokio::sync::mpsc::Receiver<SequencerCommand>| {
+            let mut out = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let SequencerCommand::UserMessage { mentions, .. } = cmd {
+                    out.push(mentions);
+                }
+            }
+            out
+        };
+        let ended = |rows: &[crate::storage::Message]| {
+            rows.iter().filter(|m| m.content.contains("temporary halt ended")).map(|m| m.content.clone()).collect::<Vec<_>>()
+        };
+
+        // The same instant, a newer halt by another declarer: one wake, eyes's.
+        let at = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+        let first = bridge.declare_temporary_halt_at("s1".into(), "hands".into(), "limit A".into(), at).await.unwrap();
+        let second = bridge.declare_temporary_halt_at("s1".into(), "eyes".into(), "limit B".into(), at).await.unwrap();
+        assert_ne!(first, second);
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!(wakes(&mut rx), vec![vec![eyes_id]], "only the standing halt's declarer is woken");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        let rows = ended(&rows);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("limit B") && rows[0].contains("eyes takes the next turn"), "{rows:?}");
+
+        // Two timers for one halt: the declaration's own and a re-arm.
+        let at = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+        bridge.declare_temporary_halt_at("s1".into(), "eyes".into(), "limit C".into(), at).await.unwrap();
+        bridge.rearm_temporary_halt_for("s1").await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!(wakes(&mut rx).len(), 1, "one halt, one wake");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        assert_eq!(ended(&rows).iter().filter(|r| r.contains("limit C")).count(), 1);
+
+        // Released between the instant and the fire: nothing.
+        let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let wake_at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let id = storage.declare_temporary_session_halt_stamped("s1", "eyes", "limit D", &wake_at).await.unwrap().unwrap();
+        storage.clear_session_halt("s1").await.unwrap();
+        bridge.fire_temporary_halt("s1", "eyes", &wake_at, Some(&id)).await;
+        assert!(wakes(&mut rx).is_empty());
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        assert!(!ended(&rows).iter().any(|r| r.contains("limit D")));
+        assert!(!bridge.halt_handoff_in_flight("s1", false), "a fire that cleared nothing leaves no handoff");
+    }
+
+    /// The handoff: the timer enters it BEFORE it clears the slot and stays in
+    /// it until the deal is seen, so a watch never finds the emptied slot with
+    /// an idle controller (EYES's plan review). Read here at the moment the
+    /// release sits in the ring's queue, undealt.
+    #[tokio::test]
+    async fn a_temporary_halts_wake_holds_the_handoff_until_the_deal() {
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicBool;
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        assert!(!bridge.halt_handoff_in_flight("s1", false));
+        let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let wake_at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let id = storage.declare_temporary_session_halt_stamped("s1", "hands", "CI", &wake_at).await.unwrap().unwrap();
+        bridge.fire_temporary_halt("s1", "hands", &wake_at, Some(&id)).await;
+        assert!(storage.session_halt("s1").await.unwrap().is_none(), "cleared");
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, SequencerCommand::UserMessage { .. })),
+            "the release is queued to the ring"
+        );
+        assert!(bridge.halt_handoff_in_flight("s1", false), "undealt: the handoff stands");
+        assert!(!bridge.halt_handoff_in_flight("s1", true), "the deal ends it");
+        assert!(!bridge.halt_handoff_in_flight("s1", false), "and it stays ended");
     }
 
     #[tokio::test]
@@ -4766,7 +4926,7 @@ mod tests {
         // The stamped writer (Plan 5c-1): the slot write that also hands the
         // banner event the halt's declared-at identity.
         let write = body
-            .find("declare_session_halt_stamped(")
+            .find("declare_session_halt_as(")
             .expect("the halt is written");
         let stop = body
             .find("set_session_awaiting(")
