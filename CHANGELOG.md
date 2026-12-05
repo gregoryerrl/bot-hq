@@ -529,7 +529,8 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   The count of resumes starts again when bot-hq is relaunched; each try is
   still made only at a reset the provider names. A limit turn no longer
   counts toward the "two errors in a row" halt, which used to replace the
-  limit's own. A Paused session is not resumed.
+  limit's own. A session you Paused is not resumed while bot-hq runs; a
+  Pause is not kept across a relaunch, so a relaunch can resume it.
 - **A watch no longer wakes a controller out of a halt it should keep.**
   A halt declared with a `restart_id` stays until the restart's own wake (or
   its countdown) releases it, and a provider-limit halt stays until its
