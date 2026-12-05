@@ -124,12 +124,13 @@ pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>
 mod tests {
     use super::*;
 
+    // Full paths on the system the tests run on: `/…` is not absolute on Windows.
     fn exe() -> &'static Path {
-        Path::new("/Applications/bot-hq.app/Contents/MacOS/bot-hq")
+        Path::new(if cfg!(windows) { "C:/Applications/bot-hq.app/Contents/MacOS/bot-hq" } else { "/Applications/bot-hq.app/Contents/MacOS/bot-hq" })
     }
 
     fn socket() -> &'static Path {
-        Path::new("/Users/someone/.bot-hq/.local/native/hook.sock")
+        Path::new(if cfg!(windows) { "C:/Users/someone/.bot-hq/.local/native/hook.sock" } else { "/Users/someone/.bot-hq/.local/native/hook.sock" })
     }
 
     fn ours(run: i64) -> Value {
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn the_hook_command_is_one_a_shell_reads_back_exactly() {
         assert_eq!(
-            stop_hook_command(exe(), socket(), 7),
+            stop_hook_command(Path::new("/Applications/bot-hq.app/Contents/MacOS/bot-hq"), Path::new("/Users/someone/.bot-hq/.local/native/hook.sock"), 7),
             "/Applications/bot-hq.app/Contents/MacOS/bot-hq native-hook turn-end --socket /Users/someone/.bot-hq/.local/native/hook.sock --run 7"
         );
         // Paths with blanks and quotes are one word each.

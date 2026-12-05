@@ -637,10 +637,15 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
+    /// A full path on the system the tests run on: `/…` is not absolute on Windows.
+    fn full(unix: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { format!("C:{unix}") } else { unix.to_string() })
+    }
+
     #[test]
     fn selected_model_and_effort_precede_the_literal_prompt() {
         let selection=TaskSelection {model:Some("opus".into()),effort:Some("high".into()),model_id:None};
-        let argv=argv_launch_selected("task",Path::new("/settings"),"--user supplied", &selection).unwrap();
+        let argv=argv_launch_selected("task",&full("/settings"),"--user supplied", &selection).unwrap();
         assert_eq!(strings(&argv)[7..],["--model","opus","--effort","high","--","--user supplied"]);
         for invalid in ["--help","x y","x\nmore",""] {
             assert!(TaskSelection{model:Some(invalid.into()),effort:None,model_id:None}.validate().is_err());
@@ -661,7 +666,7 @@ mod tests {
         for bad in ["", "  ", &"x".repeat(129)] {
             assert!(TaskSelection { model: None, effort: None, model_id: Some(bad.into()) }.validate().is_err(), "{bad:?}");
         }
-        assert!(argv_launch_selected("task", Path::new("/settings"), "do", &row).unwrap_err().contains("resolved"));
+        assert!(argv_launch_selected("task", &full("/settings"), "do", &row).unwrap_err().contains("resolved"));
         let old: TaskSelection = serde_json::from_str(r#"{"model":"opus","effort":null}"#).unwrap();
         assert_eq!(old, TaskSelection { model: Some("opus".into()), effort: None, model_id: None });
         assert_eq!(serde_json::to_string(&TaskSelection::default()).unwrap(), r#"{"model":null,"effort":null}"#);
@@ -701,7 +706,7 @@ mod tests {
 
     #[test]
     fn the_prompt_is_the_last_argument_after_a_double_dash() {
-        let settings = Path::new("/data/.local/native/runs/7/settings.json");
+        let settings = &full("/data/.local/native/runs/7/settings.json");
         let args = argv_launch("bhq-pilot-t12-r1-a1b2", settings, "Fix the export button.\n\nDone means: a CSV downloads.").unwrap();
         assert_eq!(
             strings(&args),
@@ -710,7 +715,7 @@ mod tests {
                 "-n",
                 "bhq-pilot-t12-r1-a1b2",
                 "--settings",
-                "/data/.local/native/runs/7/settings.json",
+                settings.to_str().unwrap(),
                 // The session's worktree is named as the session is.
                 "-w",
                 "bhq-pilot-t12-r1-a1b2",

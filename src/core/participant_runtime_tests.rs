@@ -1201,7 +1201,7 @@ async fn driver_create_uses_dialog_picks_and_native_start_without_human_authorsh
     assert_eq!(result["result"]["session"]["multi_participant"], true);
     assert_eq!(result["result"]["session"]["base_repo_path"], repo.to_str().unwrap());
     let working = result["result"]["session"]["working_repo_path"].as_str().unwrap();
-    assert!(working.contains("worktrees/created/example"), "{working}");
+    assert!(std::path::Path::new(working).ends_with("worktrees/created/example"), "{working}");
     let _input = receivers.recv().await.unwrap();
     let rows = f.state.storage.participants_for_session("created").await.unwrap();
     assert_eq!(rows.len(), 2);

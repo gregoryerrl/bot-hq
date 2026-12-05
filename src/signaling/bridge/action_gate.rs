@@ -5151,7 +5151,7 @@ mod tests {
                 "urgent" => request.urgent_reason = Some("fixture incident".into()),
                 "window" => request.run_window = Some(validate_run_window(chrono::Utc::now(), None,
                     &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()).unwrap()),
-                "listed" => std::fs::write(data.path().join("config/general-policy.yaml"), "production_reads:\n  - gh issue create\n").unwrap(),
+                "listed" => std::fs::write(data.path().join("config").join("general-policy.yaml"), "production_reads:\n  - gh issue create\n").unwrap(),
                 _ => unreachable!(),
             }
             bridge.action_gate_request("s1".into(), "hands".into(), request).await.unwrap();
@@ -7749,7 +7749,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         std::fs::write(&pw, "s3cret\n").unwrap();
         std::fs::create_dir_all(data.join("config")).unwrap();
         std::fs::write(
-            data.join("config/general-policy.yaml"),
+            data.join("config").join("general-policy.yaml"),
             format!(
                 "prod_read:\n  engine: postgres\n  host: db.example\n  database: main\n  user: ro\n  password_file: {}\n  psql: {}\n",
                 pw.display(),
@@ -7909,7 +7909,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let out = bridge.prod_read("s1".into(), "hands".into(), "select 'old card';".into(), None, None).await.unwrap();
         let stale = gate_id_in(&out);
         // The block changes: another login, another password file.
-        let general = data.path().join("config/general-policy.yaml");
+        let general = data.path().join("config").join("general-policy.yaml");
         let text = std::fs::read_to_string(&general).unwrap();
         let other_pw = repo.path().join("pw2");
         std::fs::write(&other_pw, "n3w\n").unwrap();
@@ -7937,7 +7937,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
     ) -> (String, std::path::PathBuf) {
         prod_read_fixture(data, secrets);
         let project = repo.file_name().unwrap().to_str().unwrap().to_string();
-        let dir = data.join("library/projects").join(&project);
+        let dir = data.join("library").join("projects").join(&project);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("policy.yaml");
         std::fs::write(
@@ -7958,7 +7958,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
     /// The snapshot a spawn seeds: the resolved general + project policy.
     #[cfg(unix)]
     fn seed_snapshot(data: &std::path::Path, project: &str, session: &str) {
-        let root = data.join("library/projects").join(project);
+        let root = data.join("library").join("projects").join(project);
         let policy = crate::policy::Policy::resolve_at_root(data, Some(project), Some(&root), None).unwrap();
         let sp = crate::policy::SessionPolicy { policy, tool_gate: tool_gate::load(data) };
         crate::policy::session_policy::write_session_policy(data, session, &sp).unwrap();
@@ -8269,7 +8269,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
         let project = repo.path().file_name().unwrap().to_str().unwrap().to_string();
         bridge.register_session("s1".into(), Some(project.clone())).await;
-        let dir = data.path().join("library/projects").join(&project);
+        let dir = data.path().join("library").join("projects").join(&project);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("policy.yaml");
         let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
@@ -8312,7 +8312,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
         let project = repo.path().file_name().unwrap().to_str().unwrap().to_string();
         bridge.register_session("s1".into(), Some(project.clone())).await;
-        let dir = data.path().join("library/projects").join(&project);
+        let dir = data.path().join("library").join("projects").join(&project);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("policy.yaml");
         let snapshot = crate::policy::session_policy::session_policy_path(data.path(), "s1");
@@ -8355,7 +8355,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&snapshot).unwrap();
         std::fs::create_dir_all(data.path().join("config")).unwrap();
-        let general = data.path().join("config/general-policy.yaml");
+        let general = data.path().join("config").join("general-policy.yaml");
         std::fs::write(&general, "prod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: u\n  password_file: /pw\n").unwrap();
         let err = ask().await.unwrap_err().to_string();
         assert!(
@@ -8375,7 +8375,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let repo = tempdir().unwrap();
         let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
         let err = bridge.prod_read("s1".into(), "hands".into(), "select 1".into(), None, None).await.unwrap_err();
-        let general = data.path().join("config/general-policy.yaml");
+        let general = data.path().join("config").join("general-policy.yaml");
         assert!(
             err.to_string().contains(&format!(
                 "prod_read is not configured for this session, which has no project: The user — the person at \
@@ -8387,7 +8387,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         );
         std::fs::create_dir_all(data.path().join("config")).unwrap();
         std::fs::write(
-            data.path().join("config/general-policy.yaml"),
+            data.path().join("config").join("general-policy.yaml"),
             "prod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n  password_file: /nonexistent\n",
         )
         .unwrap();
@@ -8399,7 +8399,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         // A drafted block's `<placeholders>` count as unset: refused at call
         // time, naming them (EYES, s-3158eb35).
         std::fs::write(
-            data.path().join("config/general-policy.yaml"),
+            data.path().join("config").join("general-policy.yaml"),
             "prod_read:\n  engine: postgres\n  host: h\n  database: <database>\n  user: <database login>\n  \
              env_file: <absolute path>\n  password_var: <variable>\n",
         )
@@ -8416,7 +8416,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             )
         );
         std::fs::write(
-            data.path().join("config/general-policy.yaml"),
+            data.path().join("config").join("general-policy.yaml"),
             "prod_read:\n  engine: postgres\n  host: h\n  database: d\n  user: u\n  password_file: /nonexistent\n",
         )
         .unwrap();
