@@ -438,7 +438,7 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
         // A turn's end the planner tells of is said to the bridge too, for controllers' watches.
         let journal = Arc::clone(&bridge);
-        let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals);
+        let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals, Some(&wanted));
         config.models = Arc::new(storage);
         config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
         let area = Native::bring_up(config, wanted.clone()).await?;

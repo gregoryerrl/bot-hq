@@ -696,6 +696,31 @@ mod tests {
         assert_eq!(ended.load(Ordering::SeqCst), 1);
     }
 
+    /// #197: the closing word that the area's start was given comes as the
+    /// ending begins, before it waits for a command that was let in: what
+    /// such a command waits on (a `claude` read the word ends) is ended by it,
+    /// and the command lets go in time.
+    #[tokio::test]
+    async fn the_closing_word_comes_before_the_ending_waits_for_the_commands_let_in() {
+        let handle = Handle::<Stand>::new();
+        let given = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&given);
+        handle.begin(move |wanted| async move {
+            *keep.lock().unwrap() = Some(wanted);
+            Ok(Stand::default())
+        });
+        eventually("the area is up", || handle.standing() == Standing::Ready).await;
+        let wanted = given.lock().unwrap().clone().expect("the start was given the word");
+        // A command that waits on what only the closing word ends.
+        let admitted = handle.admit().expect("the area is up");
+        let command = tokio::spawn(async move {
+            wanted.no_longer().await;
+            drop(admitted);
+        });
+        assert_eq!(in_time("the ending", handle.shut_down(Duration::from_secs(1))).await, Ok(clean()));
+        in_time("the command", command).await.unwrap();
+    }
+
     /// Running out of time is not a clean end, and what the ending said then
     /// stays what it said. A command that does not let go in time leaves the
     /// area as it is for the moment; the area is ended all the same once the

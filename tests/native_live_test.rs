@@ -177,7 +177,7 @@ impl Live {
         let config = match stand_in {
             None => {
                 let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-                Config::real(dir.join("local"), exe, home, library, Arc::new(TerminalRegistry::new()))
+                Config::real(dir.join("local"), exe, home, library, Arc::new(TerminalRegistry::new()), None)
             }
             Some(claude) => {
                 let reads = library.clone();

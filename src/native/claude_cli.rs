@@ -499,6 +499,28 @@ pub struct RealClaude {
     /// Claude Code settings of its own.
     neutral_dir: PathBuf,
     limits: Limits,
+    /// The app's word that it is closing ([`crate::native::handle::Wanted`]),
+    /// when the commands are to hear it: a command that only reads (the
+    /// list, the service's status) is ended at that word, so that none
+    /// outlives the app (#197). `None`: nothing is ended for it.
+    closing: Option<crate::native::handle::Wanted>,
+}
+
+/// What a command that is ended because the app is closing says, beside
+/// [`Ran::TimedOut`]: what it would have shown is not known.
+pub const ENDED_AT_CLOSE: &str = "ended: bot-hq is closing";
+
+/// Whether a command is ended when the app closes ([`RealClaude::closing_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtClose {
+    /// It only reads: ended, and not begun once the app is closing.
+    Ends,
+    /// It hands something on to Claude Code's service (a start, a wake, a
+    /// stop, a removal): it runs to its end, or to its own time limit, as a
+    /// process of its own. Ended midway, what it had handed on would be
+    /// left unknown; run to its end, the next start of the app settles it
+    /// from Claude Code's list (the DRIVER's word, 2026-12-05).
+    RunsOn,
 }
 
 impl RealClaude {
@@ -513,7 +535,16 @@ impl RealClaude {
         neutral_dir: PathBuf,
         limits: Limits,
     ) -> Self {
-        Self { program: program.as_ref().to_os_string(), env: task_env(app_env), neutral_dir, limits }
+        Self { program: program.as_ref().to_os_string(), env: task_env(app_env), neutral_dir, limits, closing: None }
+    }
+
+    /// The same, with the commands that only read ended when `wanted` says
+    /// the app is closing. That word is said before the app waits for
+    /// anything to end, so a command that holds the area's end up is ended
+    /// at its beginning.
+    pub fn closing_on(mut self, wanted: crate::native::handle::Wanted) -> Self {
+        self.closing = Some(wanted);
+        self
     }
 
     /// What a terminal is given to run `claude attach <short id>`: the
@@ -536,11 +567,15 @@ impl RealClaude {
 
     /// Run the program once, in `cwd`, within `limit`, under the folder
     /// `account` when there is one.
-    async fn run(&self, cwd: &Path, args: Result<Vec<OsString>, String>, limit: Duration, account: Option<&str>) -> CliReply {
+    async fn run(&self, cwd: &Path, args: Result<Vec<OsString>, String>, limit: Duration, account: Option<&str>, at_close: AtClose) -> CliReply {
         let args = match args {
             Ok(args) => args,
             Err(why) => return CliReply::not_started(why),
         };
+        let closing = self.closing.as_ref().filter(|_| at_close == AtClose::Ends);
+        if closing.is_some_and(|wanted| !wanted.still()) {
+            return CliReply::not_started(format!("{ENDED_AT_CLOSE}: the command was not begun"));
+        }
         let env = self.env_under(account);
         // Files, not pipes: see the module's notes. The command's handle is
         // opened on its own and appends; a clone of the reader's handle would
@@ -566,6 +601,9 @@ impl RealClaude {
             .stderr(std::process::Stdio::from(child_err));
         #[cfg(unix)]
         cmd.process_group(0);
+        // A command that only reads is this process and no other: dropped unfinished (its caller
+        // was ended), it is killed, never its group, which can hold Claude Code's service.
+        cmd.kill_on_drop(at_close == AtClose::Ends);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -573,18 +611,30 @@ impl RealClaude {
                 return CliReply::not_started(format!("{program} could not be started in {}: {e}", cwd.display()));
             }
         };
-        let ran = match tokio::time::timeout(limit, child.wait()).await {
-            Ok(Ok(status)) => Ran::Finished { code: status.code() },
+        let closed = match closing {
+            Some(wanted) => wanted.no_longer(),
+            None => Box::pin(std::future::pending()),
+        };
+        let waited = tokio::select! {
+            waited = tokio::time::timeout(limit, child.wait()) => Some(waited),
+            () = closed => None,
+        };
+        let ran = match waited {
+            Some(Ok(Ok(status))) => Ran::Finished { code: status.code() },
             // The wait itself failed: the command's end was not seen.
-            Ok(Err(_)) => Ran::Finished { code: None },
-            Err(_) => {
-                // This process and no other: never its group.
+            Some(Ok(Err(_))) => Ran::Finished { code: None },
+            // At its time limit, or at the app's closing: this process and no other, never its group.
+            Some(Err(_)) | None => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 Ran::TimedOut
             }
         };
-        CliReply { ran, stdout: read_back(out.path(), 4 * 1024 * 1024), stderr: read_back(err.path(), 256 * 1024) }
+        let mut stderr = read_back(err.path(), 256 * 1024);
+        if waited.is_none() {
+            stderr = if stderr.is_empty() { ENDED_AT_CLOSE.to_string() } else { format!("{ENDED_AT_CLOSE}\n{stderr}") };
+        }
+        CliReply { ran, stdout: read_back(out.path(), 4 * 1024 * 1024), stderr }
     }
 }
 
@@ -601,31 +651,31 @@ fn read_back(path: &Path, cap: u64) -> String {
 
 impl ClaudeCli for RealClaude {
     fn launch_selected<'a>(&'a self,cwd:&'a Path,name:&'a str,settings:&'a Path,prompt:&'a str,selection:&'a TaskSelection,account:Option<&'a str>)->BoxFuture<'a,CliReply> {
-        Box::pin(self.run(cwd,argv_launch_selected(name,settings,prompt,selection),self.limits.start,account))
+        Box::pin(self.run(cwd,argv_launch_selected(name,settings,prompt,selection),self.limits.start,account,AtClose::RunsOn))
     }
 
     fn launch<'a>(&'a self, cwd: &'a Path, name: &'a str, settings: &'a Path, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start, account))
+        Box::pin(self.run(cwd, argv_launch(name, settings, prompt), self.limits.start, account, AtClose::RunsOn))
     }
 
     fn resume<'a>(&'a self, cwd: &'a Path, session_id: &'a str, prompt: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(cwd, argv_resume(session_id, prompt), self.limits.start, account))
+        Box::pin(self.run(cwd, argv_resume(session_id, prompt), self.limits.start, account, AtClose::RunsOn))
     }
 
     fn agents<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, Ok(argv_agents()), self.limits.agents, account))
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_agents()), self.limits.agents, account, AtClose::Ends))
     }
 
     fn stop<'a>(&'a self, short_id: &'a str, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop, account))
+        Box::pin(self.run(&self.neutral_dir, argv_stop(short_id), self.limits.stop, account, AtClose::RunsOn))
     }
 
     fn service<'a>(&'a self, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents, account))
+        Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents, account, AtClose::Ends))
     }
 
     fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
-        Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove, account))
+        Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove, account, AtClose::RunsOn))
     }
 }
 
@@ -1230,6 +1280,78 @@ exec sleep 300"#,
             let theirs = s.pid("group");
             assert!(!theirs.is_empty() && !ours.is_empty());
             assert_ne!(theirs, ours, "the command shares the app's process group");
+        }
+
+        /// Whether the process `pid` is gone (or only waits to be reaped).
+        fn gone(pid: &str) -> bool {
+            let shown = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+            let stat = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+            stat.is_empty() || stat.starts_with('Z')
+        }
+
+        /// #197: at the app's closing word, a command that only reads is
+        /// ended at once (its own process, nothing else), one asked after
+        /// it is not begun, and one that hands something on to Claude
+        /// Code's service runs to its end. A read whose caller goes away
+        /// takes its process with it.
+        #[tokio::test]
+        async fn a_read_is_ended_when_the_app_closes_and_a_stop_runs_to_its_end() {
+            let script = r#"case "$1" in
+  stop) sleep 1; echo "stopped $2"; exit 0;;
+  *) echo $$ > "$HERE/pid"; exec sleep 30;;
+esac"#;
+            let StandIn { dir, claude } = StandIn::new(script, Duration::from_secs(60));
+            let (word, wanted) = crate::native::handle::Wanted::to_be_told();
+            let claude = std::sync::Arc::new(claude.closing_on(wanted));
+            let pid_file = dir.path().join("pid");
+            let pid = || async {
+                let limit = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(&pid_file).ok().filter(|pid| pid.ends_with('\n')) {
+                        return pid.trim().to_string();
+                    }
+                    assert!(Instant::now() < limit, "the stand-in never began");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+
+            // A read whose caller goes away: its process goes with it.
+            assert!(tokio::time::timeout(Duration::from_millis(500), claude.agents(None)).await.is_err());
+            let dropped = pid().await;
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !gone(&dropped) {
+                assert!(Instant::now() < limit, "the read's process outlived its caller");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::fs::remove_file(&pid_file).unwrap();
+
+            // A read under way, and a stop under way, when the app closes.
+            let reading = tokio::spawn({
+                let claude = std::sync::Arc::clone(&claude);
+                async move { claude.agents(None).await }
+            });
+            let read_pid = pid().await;
+            let stopping = tokio::spawn({
+                let claude = std::sync::Arc::clone(&claude);
+                async move { claude.stop("2db186c2", None).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let began = Instant::now();
+            word.send_replace(true);
+            let read = reading.await.unwrap();
+            assert!(began.elapsed() < Duration::from_secs(2), "the read took {:?} to end", began.elapsed());
+            assert_eq!(read.ran, Ran::TimedOut);
+            assert!(read.stderr.starts_with(ENDED_AT_CLOSE), "{read:?}");
+            assert!(gone(&read_pid), "the read's process outlived the app's closing");
+            let stopped = stopping.await.unwrap();
+            assert!(stopped.succeeded() && stopped.stdout.contains("stopped 2db186c2"), "a stop under way was ended at the closing: {stopped:?}");
+
+            // Asked after the word: not begun.
+            std::fs::remove_file(&pid_file).unwrap();
+            let late = claude.service(None).await;
+            assert_eq!(late.ran, Ran::NotStarted);
+            assert!(late.stderr.starts_with(ENDED_AT_CLOSE), "{late:?}");
+            assert!(!pid_file.exists(), "a read was begun after the app's closing");
         }
     }
 }

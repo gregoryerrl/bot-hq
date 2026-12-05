@@ -129,8 +129,14 @@ pub type TurnEnds = Arc<dyn Fn(TurnEndSeen) + Send + Sync>;
 
 impl Config {
     /// The area as the app runs it: the real `claude`, and the usual waits.
-    pub fn real(local_dir: PathBuf, exe: PathBuf, home: PathBuf, library: Library, terminals: Arc<TerminalRegistry>) -> Self {
-        let claude = Arc::new(RealClaude::new(native_dir(&local_dir).join(NEUTRAL)));
+    /// `wanted`: the app's word that it is closing, which ends the `claude`
+    /// commands that only read ([`RealClaude::closing_on`]); `None` ends none.
+    pub fn real(local_dir: PathBuf, exe: PathBuf, home: PathBuf, library: Library, terminals: Arc<TerminalRegistry>, wanted: Option<&Wanted>) -> Self {
+        let claude = RealClaude::new(native_dir(&local_dir).join(NEUTRAL));
+        let claude = Arc::new(match wanted {
+            Some(wanted) => claude.closing_on(wanted.clone()),
+            None => claude,
+        });
         let library = Arc::new(library);
         let reads = Arc::clone(&library);
         Self {
