@@ -131,10 +131,12 @@ pub enum HaltWakeOutcome {
 pub const HALT_WAKE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the standing halt is the temporary halt a timer was armed for: the
-/// same instant and, when the timer knows it, the same id.
+/// same instant and the same id (none for none).
 pub fn temporary_halt_is(current: &crate::storage::HaltSnapshot, wake_at: &str, halt_id: Option<&str>) -> bool {
-    current.wake_at.as_deref() == Some(wake_at)
-        && halt_id.is_none_or(|id| current.halt_id.as_deref() == Some(id))
+    // The identity is exact: a timer with no id (a halt an older build wrote)
+    // matches only a slot with no id, never a stamped halt that replaced it
+    // at the same instant.
+    current.wake_at.as_deref() == Some(wake_at) && current.halt_id.as_deref() == halt_id
 }
 
 /// How long the temporary-halt timer waits next, at wall-clock `now` for a
@@ -3032,9 +3034,9 @@ impl SignalingBridge {
         }
         let mut gate_waits = 0u32;
         loop {
-            let declared = loop {
-                let declared = match storage.session_halt_snapshot(session_id).await {
-                    Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => current,
+            loop {
+                match storage.session_halt_snapshot(session_id).await {
+                    Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => {}
                     _ => {
                         tracing::debug!(session_id, wake_at, "temporary halt no longer current; no wake");
                         return;
@@ -3060,7 +3062,7 @@ impl SignalingBridge {
                 }
                 let gates = storage.pending_gate_ids(session_id).await.unwrap_or_default();
                 if gates.is_empty() {
-                    break declared;
+                    break;
                 }
                 gate_waits += 1;
                 if gate_waits > 10 {
@@ -3092,7 +3094,7 @@ impl SignalingBridge {
             };
             let (reply, answer) = tokio::sync::oneshot::channel();
             let wake = crate::core::sequencer::SequencerCommand::HaltWake {
-                halt_id: declared.halt_id.clone(),
+                halt_id: halt_id.map(str::to_owned),
                 wake_at: wake_at.to_string(),
                 agent: agent.to_string(),
                 reply,
@@ -4236,7 +4238,7 @@ mod tests {
         let t0 = chrono::Utc.with_ymd_and_hms(2026, 10, 12, 8, 0, 0).unwrap();
         let wake = t0 + chrono::Duration::hours(2);
         let wake_at = wake.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        storage.declare_temporary_session_halt("s1", "hands", "CI", &wake_at).await.unwrap();
+        let id = storage.declare_temporary_session_halt_stamped("s1", "hands", "CI", &wake_at).await.unwrap().unwrap();
         let chunk = std::time::Duration::from_millis(5);
         // The clock: `t0` for the first three reads, then two hours and a
         // second later — the Mac slept through the instant.
@@ -4249,7 +4251,7 @@ mod tests {
             }
         };
         let started = std::time::Instant::now();
-        let (fire, slot_reads) = bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &clock).await;
+        let (fire, slot_reads) = bridge.wait_until_halt_instant_counting("s1", &wake_at, Some(&id), wake, chunk, &clock).await;
         assert!(fire, "the instant passed with the slot still ours: fire");
         // Three chunk waits (one per `t0` read), then the fourth read sees the
         // jump and the wait ends: the clock is consulted every chunk, the slot
@@ -4264,13 +4266,13 @@ mod tests {
         storage.declare_temporary_session_halt("s1", "hands", "CI again", &other).await.unwrap();
         let steady = || t0;
         assert_eq!(
-            bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &steady).await,
+            bridge.wait_until_halt_instant_counting("s1", &wake_at, Some(&id), wake, chunk, &steady).await,
             (false, 1),
             "replaced: no fire"
         );
         // A read error is not a replacement: the wait goes on, with no read
         // succeeding, until the clock passes the instant.
-        storage.declare_temporary_session_halt("s1", "hands", "CI", &wake_at).await.unwrap();
+        let id = storage.declare_temporary_session_halt_stamped("s1", "hands", "CI", &wake_at).await.unwrap().unwrap();
         storage.pool().close().await;
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let clock = move || {
@@ -4278,7 +4280,7 @@ mod tests {
             if n < 2 { t0 } else { wake }
         };
         assert_eq!(
-            bridge.wait_until_halt_instant_counting("s1", &wake_at, None, wake, chunk, &clock).await,
+            bridge.wait_until_halt_instant_counting("s1", &wake_at, Some(&id), wake, chunk, &clock).await,
             (true, 0),
             "errors logged, then fired on time"
         );
@@ -4417,6 +4419,27 @@ mod tests {
         let rows = storage.messages_for_session("s1", None).await.unwrap();
         assert!(!ended(&rows).iter().any(|r| r.contains("limit D")));
         assert!(!bridge.halt_handoff_in_flight("s1"), "a fire that cleared nothing leaves no handoff");
+
+        // A timer with no id (armed for a halt an older build wrote) never
+        // wakes a stamped halt that replaced it at the same instant (EYES
+        // `1a492129`)…
+        let hands_id = storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id;
+        let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let wake_at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        storage.declare_temporary_session_halt_stamped("s1", "hands", "legacy E", &wake_at).await.unwrap().unwrap();
+        sqlx::query("UPDATE sessions SET halt_id = NULL WHERE id = 's1'").execute(storage.pool()).await.unwrap();
+        let replacement = storage.declare_temporary_session_halt_stamped("s1", "eyes", "limit F", &wake_at).await.unwrap().unwrap();
+        bridge.fire_temporary_halt("s1", "hands", &wake_at, None).await;
+        assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(replacement.as_str()), "F stands");
+        assert!(wakes(&mut rx).is_empty(), "nobody is woken");
+        // …and still wakes the legacy halt it was armed for.
+        storage.clear_session_halt("s1").await.unwrap();
+        storage.declare_temporary_session_halt_stamped("s1", "hands", "legacy G", &wake_at).await.unwrap().unwrap();
+        sqlx::query("UPDATE sessions SET halt_id = NULL WHERE id = 's1'").execute(storage.pool()).await.unwrap();
+        bridge.fire_temporary_halt("s1", "hands", &wake_at, None).await;
+        assert!(storage.session_halt("s1").await.unwrap().is_none(), "the legacy halt is woken");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(wakes(&mut rx), vec![vec![hands_id]]);
     }
 
     /// The ring owns the release (EYES `3078b766`): until a ring answers
