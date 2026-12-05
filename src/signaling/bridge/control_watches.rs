@@ -30,9 +30,9 @@
 //! not be held by a restart (#190: a halt declared with a `restart_id` whose
 //! wake is not settled is released only by that restart's wake or its own
 //! countdown — the event waits, pending, and wakes the controller after); and
-//! its session must not be in
-//! a temporary halt's handoff — the timer's clear of the slot up to the ring's
-//! deal of the declarer's turn — so a wake never lands ahead of that turn. A refused fire stays pending
+//! its session must not be in a halt handoff — the ring's clear of a halt for
+//! that halt's own wake (a temporary halt's countdown, a restart's wake) up to
+//! its deal of that turn — so a wake never rides on that turn. A refused fire stays pending
 //! and is retried when the controller's own session changes (its halt is
 //! declared, a gate resolves, activity drops) and when its ring registers; a
 //! boot respawns a dormant controller whose pending event is an attention
@@ -407,20 +407,16 @@ impl WatchEngine {
                 }
             }
         }
-        // Read AFTER the slot, and BEFORE the activity: a slot a temporary
-        // halt's timer has just emptied is seen either with the session still
-        // in its handoff, or after the deal with the declarer's turn live —
-        // never as a free idle controller whose notice would ride ahead of the
-        // turn the timer is dealing.
+        // Read AFTER the slot: a slot the ring has just emptied for a halt's
+        // own wake (a temporary halt's countdown, a restart's wake) is seen
+        // inside that handoff, which the ring ends only after its deal — never
+        // as a free idle controller whose notice would ride on that turn.
+        if bridge.halt_handoff_in_flight(&watch.session_id) {
+            return Admission::Defer("halt handoff");
+        }
         let busy = tracker.as_ref().is_some_and(|t| {
             matches!(t.current(), crate::core::activity::SessionActivity::Busy | crate::core::activity::SessionActivity::Cancelling)
         });
-        // The deal is seen as any participant's busy flag, whatever the
-        // derived state says (an awaiting flag masks Busy in `current`).
-        let dealt = busy || tracker.as_ref().is_some_and(|t| t.any_busy());
-        if bridge.halt_handoff_in_flight(&watch.session_id, dealt) {
-            return Admission::Defer("halt handoff");
-        }
         if busy {
             return Admission::Defer("busy");
         }
@@ -1390,13 +1386,14 @@ mod tests {
         assert!(r.storage.control_watches_for(r.hands).await.unwrap().is_empty());
     }
 
-    /// #198, EYES's plan review: between a temporary halt's timer clearing the
-    /// controller's slot and the ring dealing the declarer's turn, a watch
-    /// must not write its notice (it would ride ahead of, or on, the reset
-    /// turn). The timer's real fire is run with the release left undealt in
-    /// the ring's queue: the watch's event stays pending and unclaimed, no
-    /// wake row; the deal (a busy participant) ends the handoff; after that
-    /// turn the event wakes the controller once.
+    /// #198, EYES's plan review: between the ring clearing a temporary
+    /// halt's slot for its wake and dealing the declarer's turn, a watch must
+    /// not write its notice (it would ride on the reset turn). The ring's half
+    /// of the wake is run without its deal: the watch's event stays pending
+    /// and unclaimed, no wake row. The handoff is its owner's: another
+    /// handoff of the session ending leaves it standing (EYES `62f3d768`).
+    /// The ring ends it after its deal; after that turn the event wakes the
+    /// controller once.
     #[tokio::test]
     async fn a_watch_waits_out_a_temporary_halts_handoff() {
         let mut r = rig().await;
@@ -1406,24 +1403,30 @@ mod tests {
         let watch_id = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap().id;
         let wake_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let id = r.storage.declare_temporary_session_halt_stamped("c", "hands", "limit", &wake_at).await.unwrap().unwrap();
-        // The event lands while the halt is busy being ended: the session is
-        // Paused only so the event arms without firing.
+        // The event lands while the halt stands: the session is Paused only
+        // so the event arms without firing.
         r.tracker.set_paused(true);
         park_decision(&r.storage, "t", "q1").await;
         r.journal.record(&decision("t", "q1")).await;
         r.tracker.set_paused(false);
         drain(&mut r.rx);
-        r.bridge.fire_temporary_halt("c", "hands", &wake_at, Some(&id)).await;
-        assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the timer cleared its halt");
-        // The release sits in the ring's queue, undealt: the handoff.
+        let (token, mentions) = r.bridge.release_temporary_halt("c", "hands", &wake_at, Some(&id)).await.unwrap();
+        assert_eq!(mentions, vec![r.hands], "the declarer is summoned");
+        assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the ring cleared the halt");
+        // Cleared, not yet dealt: the handoff.
         assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("halt handoff"));
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
         assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
         let rows = r.storage.messages_for_session("c", None).await.unwrap();
         assert!(!rows.iter().any(|m| m.content.contains("watch w1 woke")), "no wake row during the handoff");
         assert!(rows.iter().any(|m| m.content.contains("temporary halt ended")), "the reset turn's row");
-        // The deal: the declarer's turn is live.
+        // A losing timer's own handoff ending leaves the winner's standing.
+        let loser = r.bridge.begin_halt_handoff("c");
+        r.bridge.end_halt_handoff("c", loser);
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("halt handoff"));
+        // The deal, then the ring ends its handoff: the declarer's turn is live.
         r.tracker.set_busy_slug("hands", true);
+        r.bridge.end_halt_handoff("c", token);
         assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("busy"));
         // That turn ends: the event wakes the controller, once.
         r.tracker.set_busy_slug("hands", false);

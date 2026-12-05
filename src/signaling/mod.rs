@@ -45,7 +45,7 @@ pub mod web_search;
 mod webview_js;
 
 pub use bridge::{
-    gate_age_secs, is_scheduled, GateDecision, LibraryPushKind, LibraryPushSeen, PendingChoice, ResolveOutcome, SignalingBridge, SignalingEvent,
+    gate_age_secs, is_scheduled, GateDecision, HaltWakeOutcome, temporary_halt_is, LibraryPushKind, LibraryPushSeen, PendingChoice, ResolveOutcome, SignalingBridge, SignalingEvent,
     WorkHoldDelivery, RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS, WORK_HOLD_DELIVERY_TIMEOUT,
 };
 

@@ -726,6 +726,42 @@ async fn watch_target(f: &Fixture, choice: &str) -> crate::signaling::SignalingE
     })
 }
 
+/// End the turns the ring deals (as each pump would: idle first, then the
+/// completion), until a turn to the controller carries watch `w1`'s wake;
+/// returns that turn's text.
+async fn until_watch_wake(f: &mut Fixture) -> String {
+    let (state, ring) = (f.state.clone(), f.ring.clone());
+    let seats: Vec<(i64, String)> = f.rows.iter().map(|r| (r.id, r.slug.clone())).collect();
+    let end_turn = |i: usize| {
+        let (state, ring, (id, slug)) = (state.clone(), ring.clone(), seats[i].clone());
+        async move {
+            let epoch = {
+                let sessions = state.sessions.lock().await;
+                sessions["s1"].activity.set_busy_slug(&slug, false);
+                sessions["s1"].participants[i].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+            };
+            let ending = crate::core::sequencer::TurnEnding::Passed;
+            ring.send(SequencerCommand::TurnComplete { participant_id: id, epoch, ending }).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            state.bridge.retry_all_watches().await;
+            for i in 0..f.seats.len() {
+                if let Ok(turn) = f.seats[i].input.try_recv() {
+                    if i == 0 && turn.message.content.contains("watch w1 woke") {
+                        return turn.message.content;
+                    }
+                    end_turn(i).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the pending event wakes the controller")
+}
+
 /// #190: a controller's halt tied to a restart is not released by a watch
 /// wake while the restart's wake is owed. The matching event stays pending
 /// and unclaimed, no wake row is written and the halt stands; the restart's
@@ -752,11 +788,26 @@ async fn a_watch_wake_waits_for_the_restart_that_holds_the_controllers_halt() {
     assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 0, "no wake row");
     assert!(f.seats[0].input.try_recv().is_err(), "nothing dealt");
 
-    // The restart settles: its own wake releases the halt and deals.
+    // The restart settles: its own wake releases the halt and deals. The
+    // ring is stopped between its clear and its deal, and a watch tries
+    // there: the restart's handoff holds it (EYES `06e0b236`).
+    let (entered, release) = crate::core::sequencer::halt_clear_pause::install(&bridge, "s1");
     r.mark("old-window-passed", "").unwrap();
-    bridge.reconcile_restarts(&mut std::collections::HashSet::new()).await.unwrap();
+    let reconcile = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.reconcile_restarts(&mut std::collections::HashSet::new()).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(3), entered).await.unwrap().unwrap();
+    assert!(storage.session_halt("s1").await.unwrap().is_none(), "cleared, not yet dealt");
+    bridge.retry_all_watches().await;
+    let w = storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap();
+    assert!(w.pending_since.is_some() && w.woke_for.is_none(), "the handoff holds the watch: {w:?}");
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 0, "no wake row in the handoff");
+    release.send(()).unwrap();
+    reconcile.await.unwrap();
     let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
     assert!(turn.message.content.contains(&r.id), "the restart's notice is the turn");
+    assert!(!turn.message.content.contains("watch w1 woke"), "no watch notice rides on the restart's turn");
     assert!(storage.session_halt("s1").await.unwrap().is_none());
     bridge.retry_all_watches().await;
     assert!(
@@ -766,40 +817,18 @@ async fn a_watch_wake_waits_for_the_restart_that_holds_the_controllers_halt() {
 
     // That turn ends, and the ring's own next turns: the event wakes the
     // controller, once.
-    let (state, ring, ids) = (f.state.clone(), f.ring.clone(), [f.rows[0].id, f.rows[1].id]);
-    let slugs = [f.rows[0].slug.clone(), f.rows[1].slug.clone()];
-    let end_turn = |i: usize| {
-        let (state, ring, slug) = (state.clone(), ring.clone(), slugs[i].clone());
-        async move {
-            // As a pump does at its turn's end: idle first, then the ring.
-            let epoch = {
-                let sessions = state.sessions.lock().await;
-                sessions["s1"].activity.set_busy_slug(&slug, false);
-                sessions["s1"].participants[i].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
-            };
-            let ending = crate::core::sequencer::TurnEnding::Passed;
-            ring.send(SequencerCommand::TurnComplete { participant_id: ids[i], epoch, ending }).await.unwrap();
-        }
-    };
-    end_turn(0).await;
-    let woken = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            bridge.retry_all_watches().await;
-            if let Ok(turn) = f.seats[0].input.try_recv() {
-                if turn.message.content.contains("watch w1 woke") {
-                    break turn;
-                }
-                end_turn(0).await;
-            }
-            if f.seats[1].input.try_recv().is_ok() {
-                end_turn(1).await;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the pending event wakes the controller after the restart's turn");
-    assert!(woken.message.content.contains("watch w1 woke"), "{}", woken.message.content);
+    f.seats[0].input.try_recv().ok();
+    {
+        let epoch = {
+            let sessions = f.state.sessions.lock().await;
+            sessions["s1"].activity.set_busy_slug(&slug, false);
+            sessions["s1"].participants[0].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+        };
+        let ending = crate::core::sequencer::TurnEnding::Passed;
+        f.ring.send(SequencerCommand::TurnComplete { participant_id: f.rows[0].id, epoch, ending }).await.unwrap();
+    }
+    let woken = until_watch_wake(&mut f).await;
+    assert!(woken.contains("watch w1 woke"), "{woken}");
     for _ in 0..5 {
         bridge.retry_all_watches().await;
     }
@@ -877,5 +906,67 @@ async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacem
     let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
     assert!(turn.message.content.contains(&r.id));
     assert!(storage.session_halt("s1").await.unwrap().is_none());
+    f.end().await;
+}
+
+/// #198 with the real ring (EYES `3078b766`, `62f3d768`): a temporary halt's
+/// wake is the ring's. The ring is stopped between its clear and its deal:
+/// a watch's event arriving there stays pending and unclaimed, with no wake
+/// row; a second timer's wake for the same halt, queued behind it, finds the
+/// halt gone and wakes nobody. Released, the ring deals the declarer's turn
+/// with the "temporary halt ended" row; after that turn the event wakes the
+/// controller once.
+#[tokio::test]
+async fn a_temporary_halts_wake_is_dealt_by_the_ring_under_its_handoff() {
+    let mut f = driver_fixture(true).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    let slug = f.rows[0].slug.clone();
+    let actor = storage.controller_actor("s1", &slug).await.unwrap();
+    bridge.control_watch_upsert(&storage, &actor, "w1", None, None, true).await.unwrap();
+    let journal = bridge.control_event_journal_for_tests();
+    let (entered, release) = crate::core::sequencer::halt_clear_pause::install(&bridge, "s1");
+    let at = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+    let id = bridge.declare_temporary_halt_at("s1".into(), slug.clone(), "limit".into(), at).await.expect("declared");
+    let wake_at = storage.session_halt_snapshot("s1").await.unwrap().unwrap().wake_at.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
+    assert!(storage.session_halt("s1").await.unwrap().is_none(), "cleared by the ring");
+    assert!(f.seats[0].input.try_recv().is_err(), "not dealt yet");
+    // A second timer for the same halt, as a ring re-registration arms one.
+    let (reply, loser) = tokio::sync::oneshot::channel();
+    let wake = SequencerCommand::HaltWake { halt_id: Some(id.clone()), wake_at: wake_at.clone(), agent: slug.clone(), reply };
+    f.ring.send(wake).await.unwrap();
+    // The event lands in the handoff.
+    journal.record(&watch_target(&f, "q1").await).await;
+    bridge.retry_all_watches().await;
+    let w = storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap();
+    assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
+    let woke = |rows: &[crate::storage::Message]| rows.iter().filter(|m| m.content.contains("watch w1 woke")).count();
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 0);
+    release.send(()).unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains("temporary halt ended"), "{}", turn.message.content);
+    assert!(!turn.message.content.contains("watch w1 woke"), "no watch notice rides on the reset turn");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), loser).await.unwrap().unwrap(),
+        crate::signaling::HaltWakeOutcome::NotCurrent,
+        "the second timer wakes nobody"
+    );
+    let ended = storage.messages_for_session("s1", None).await.unwrap().iter().filter(|m| m.content.contains("temporary halt ended")).count();
+    assert_eq!(ended, 1, "one halt, one wake row");
+    {
+        let epoch = {
+            let sessions = f.state.sessions.lock().await;
+            sessions["s1"].activity.set_busy_slug(&slug, false);
+            sessions["s1"].participants[0].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+        };
+        let ending = crate::core::sequencer::TurnEnding::Passed;
+        f.ring.send(SequencerCommand::TurnComplete { participant_id: f.rows[0].id, epoch, ending }).await.unwrap();
+    }
+    let woken = until_watch_wake(&mut f).await;
+    assert!(woken.contains("watch w1 woke"), "{woken}");
+    for _ in 0..5 {
+        bridge.retry_all_watches().await;
+    }
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 1, "once");
     f.end().await;
 }

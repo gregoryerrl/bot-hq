@@ -1011,6 +1011,18 @@ pub enum SequencerCommand {
     CheckStalled { slug: String, epoch: u64 },
     #[cfg(unix)]
     RestartWake { participant_id:i64, notice:i64, halt:Option<(String,String)> },
+    /// A temporary halt's countdown has passed (the bridge's timer). The ring
+    /// owns the release: it clears the slot — only if it still holds THIS
+    /// halt — only when it can deal at once, and deals the declarer's turn as
+    /// a user message with a summons would, under a halt handoff that holds
+    /// watch wakes back until that deal. Every outcome is answered on `reply`;
+    /// the halt stands on every one but `Released`.
+    HaltWake {
+        halt_id: Option<String>,
+        wake_at: String,
+        agent: String,
+        reply: tokio::sync::oneshot::Sender<crate::signaling::HaltWakeOutcome>,
+    },
     RestartDrain(tokio::sync::oneshot::Sender<bool>),
     RestartOpen,
     /// Host lifecycle shutdown, acknowledged after the ring stops dealing.
@@ -1480,6 +1492,11 @@ impl HeldRelease {
 #[derive(Default)]
 struct RingState {
     restart_pending: Option<(bool,bool)>,
+    /// The halt handoff this ring began for a halt's own wake (a temporary
+    /// halt's countdown, a restart's wake), ended at the top of the next
+    /// iteration — after the deal that wake made, or after it found it could
+    /// not deal.
+    halt_handoff: Option<u64>,
     boundary: Option<BoundaryState>,
     /// The turn in flight. `None` is "the cycle has not started", which is also
     /// what `next_active_participant` reads as "reset to the front".
@@ -2178,6 +2195,9 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
     // stash, cleared by a pause (either reading) or by the stash leaving.
     let mut grace_deadline: Option<tokio::time::Instant> = None;
     loop {
+        if let (Some(token), Some(bridge)) = (state.halt_handoff.take(), deps.bridge.as_ref()) {
+            bridge.end_halt_handoff(&deps.session_id, token);
+        }
         poll_roster_boundary(&deps, &mut state).await;
         // **The one place this loop waits with a clock** (round 10, B1): while a
         // release is held for a halted holder's completion, `recv` is bounded by
@@ -2358,6 +2378,10 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             if !state.open_gates.is_empty() || !matches!(deps.storage.pending_gate_ids(&deps.session_id).await,Ok(gates) if gates.is_empty())
                 || !matches!(deps.storage.participant_by_id(participant_id).await,Ok(Some(p)) if p.enabled && p.session_id==deps.session_id.as_ref())
                 || crate::restart::wake::received(&deps.storage,participant_id,notice).await.unwrap_or(true) {continue;}
+            // From here to the deal the session is in a halt handoff, so a
+            // watch cannot write its notice into the restart's turn (EYES
+            // `06e0b236`); the next iteration's top ends it.
+            if let Some(bridge)=&deps.bridge { state.halt_handoff=Some(bridge.begin_halt_handoff(&deps.session_id)); }
             match deps.storage.session_halt_owner(&deps.session_id).await {
                 Ok(Some((Some(current),by))) if halt.as_ref()==Some(&(current.clone(),by.clone())) => {
                     if !deps.storage.clear_session_halt_if_owned(&deps.session_id,&current,&by).await.unwrap_or(false) {continue;}
@@ -2366,6 +2390,8 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     if let Some(bridge)=&deps.bridge {
                         bridge.notify_halts_cleared(deps.session_id.to_string());
                         bridge.clear_session_awaiting(&deps.session_id).await;
+                        #[cfg(test)]
+                        halt_clear_pause::hit(bridge, &deps.session_id).await;
                     }
                 }
                 Ok(None) if !state.halted_pending_user=>(),
@@ -2377,6 +2403,22 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             advance_turn(&deps,&mut rx,&mut state,false,false).await;
             continue;
         }
+        let cmd = if let SequencerCommand::HaltWake { halt_id, wake_at, agent, reply } = cmd {
+            match halt_wake(&deps, &mut state, halt_id.as_deref(), &wake_at, &agent).await {
+                // Dealt below as the user message with a summons the bridge
+                // used to send — every hold that path knows still applies.
+                Ok(mentions) => {
+                    let _ = reply.send(crate::signaling::HaltWakeOutcome::Released);
+                    SequencerCommand::UserMessage { mentions, restarts_rotation: true, answers_for: Vec::new() }
+                }
+                Err(outcome) => {
+                    let _ = reply.send(outcome);
+                    continue;
+                }
+            }
+        } else {
+            cmd
+        };
         if let SequencerCommand::RestartDrain(ack) = cmd {
             // A staged response handed to the app is in flight until its
             // release returns, before its worker holds an admission.
@@ -2447,6 +2489,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             SequencerCommand::RestartDrain(_) => unreachable!("handled before holds"),
             #[cfg(unix)]
             SequencerCommand::RestartWake {..} => unreachable!("handled before holds"),
+            SequencerCommand::HaltWake { .. } => unreachable!("handled before holds"),
             SequencerCommand::RestartOpen => {
                 if let Some((user, reset)) = state.restart_pending.take() {
                     advance_turn(&deps, &mut rx, &mut state, user, reset).await;
@@ -3366,6 +3409,91 @@ async fn release_ring(
 /// sent, so a release the ring never hears cannot leave a hidden hold that no
 /// banner shows (EYES-1, EYES-2 b211990a). The ring's own copy answers only
 /// when there is no tracker.
+/// The ring's side of a temporary halt's wake (`SequencerCommand::HaltWake`):
+/// whether it can deal now, and if so the release under a handoff. Read
+/// before the pause gate, so a paused ring answers too. On `Ok` the slot is
+/// cleared, the handoff is the ring's (`state.halt_handoff`), and the caller
+/// deals the returned summons in this same iteration.
+async fn halt_wake(
+    deps: &SequencerDeps,
+    state: &mut RingState,
+    halt_id: Option<&str>,
+    wake_at: &str,
+    agent: &str,
+) -> Result<Vec<i64>, crate::signaling::HaltWakeOutcome> {
+    use crate::signaling::HaltWakeOutcome as Outcome;
+    let Some(bridge) = deps.bridge.clone() else { return Err(Outcome::Skipped("no bridge")) };
+    // A wake for a halt that no longer stands ends here, whatever the ring is
+    // doing (a second timer for a halt already woken).
+    match deps.storage.session_halt_snapshot(&deps.session_id).await {
+        Ok(Some(current)) if crate::signaling::temporary_halt_is(&current, wake_at, halt_id) => {}
+        Ok(_) => return Err(Outcome::NotCurrent),
+        Err(_) => return Err(Outcome::Deferred("halt read failed")),
+    }
+    // The pause and the meeting hold are the user's; their own release
+    // re-arms the halt (Pause: the user's message; work hold: Resume work).
+    if state.paused || deps.activity.as_ref().is_some_and(|a| a.is_paused() || a.holds_wakes()) {
+        return Err(Outcome::Skipped("paused"));
+    }
+    if work_held(deps, state) {
+        return Err(Outcome::Skipped("work held"));
+    }
+    state.reseed_gates_if_needed(deps).await;
+    if !state.open_gates.is_empty() || !matches!(deps.storage.pending_gate_ids(&deps.session_id).await, Ok(gates) if gates.is_empty()) {
+        return Err(Outcome::GatePending);
+    }
+    // Only when the deal can follow the clear at once: anything that would
+    // hold the summons keeps the halt standing instead, and the timer asks
+    // again.
+    if state.boot_hold || state.has_live_turn() || state.winding_down.is_some() || state.boundary.is_some()
+        || state.pause_releases_pending != 0 || state.staged_pending.delivering()
+        || bridge.restart_barrier.deals_parked()
+    {
+        return Err(Outcome::Deferred("the ring cannot deal yet"));
+    }
+    let (token, mentions) = bridge.release_temporary_halt(&deps.session_id, agent, wake_at, halt_id).await?;
+    state.halt_handoff = Some(token);
+    #[cfg(test)]
+    halt_clear_pause::hit(&bridge, &deps.session_id).await;
+    bridge.notify_halts_cleared(deps.session_id.to_string());
+    Ok(mentions)
+}
+
+/// Tests stop the ring between its clear of a halt and its deal, to run
+/// watch admissions in exactly that interval. Keyed by the bridge, so tests
+/// that share a session name do not meet.
+#[cfg(test)]
+pub(crate) mod halt_clear_pause {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    type Key = (usize, String);
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static PAUSES: Mutex<Option<HashMap<Key, Pause>>> = Mutex::new(None);
+
+    fn key(bridge: &Arc<crate::signaling::SignalingBridge>, session: &str) -> Key {
+        (Arc::as_ptr(bridge) as usize, session.to_string())
+    }
+
+    /// Stop the ring at its next clear-to-deal point in `session`: the first
+    /// receiver fires when it stops there, the sender lets it go on.
+    pub(crate) fn install(bridge: &Arc<crate::signaling::SignalingBridge>, session: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        PAUSES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key(bridge, session), (entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) async fn hit(bridge: &Arc<crate::signaling::SignalingBridge>, session: &str) {
+        let pause = PAUSES.lock().unwrap().as_mut().and_then(|m| m.remove(&key(bridge, session)));
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+}
+
 fn work_held(deps: &SequencerDeps, state: &RingState) -> bool {
     deps.activity.as_ref().map_or(state.work_hold, |a| a.is_work_held())
 }

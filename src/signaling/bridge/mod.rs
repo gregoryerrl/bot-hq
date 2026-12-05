@@ -74,7 +74,7 @@ pub(crate) use session_docs::{
 };
 mod tray;
 mod turn_digest;
-pub use tray::{gate_age_secs, is_scheduled, Withdrawal, STALE_GATE_MAX_AGE_SECS};
+pub use tray::{gate_age_secs, is_scheduled, temporary_halt_is, HaltWakeOutcome, Withdrawal, STALE_GATE_MAX_AGE_SECS};
 mod util;
 
 /// What `queue_close_card` did with an agent's close (feedback #73 (2)).
@@ -524,7 +524,7 @@ pub struct SignalingBridge {
     /// is in here, so no watch notice lands between the clear and the deal
     /// (#198, EYES's plan review). Left when the deal is seen or after
     /// [`tray::HALT_HANDOFF_HOLD`].
-    halt_handoffs: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    halt_handoffs: std::sync::Mutex<HashMap<String, Vec<(u64, std::time::Instant)>>>,
     /// The bridge's own handle, for a `&self` path that must call an
     /// `Arc<Self>` method (an approved `prod_read_configure` write goes
     /// through the library's guarded write, which pushes the library after).

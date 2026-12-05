@@ -101,15 +101,38 @@ pub fn is_scheduled(row: &crate::storage::SessionTrayEntry) -> bool {
 /// the wall clock and the halt slot (see `arm_temporary_halt`).
 pub const HALT_WAIT_CHUNK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long a temporary halt's handoff (its timer's clear of the slot up to
-/// the ring's deal) holds watch wakes back at most — the bound for a deal the
-/// ring did not make (a Pause that landed in between); a deal that happened is
-/// seen sooner, as the declarer's live turn.
+/// How long a halt handoff (the ring's clear of the slot up to its deal)
+/// holds watch wakes back at most. The ring ends each handoff it begins right
+/// after its deal; the bound only covers a ring that stopped in between.
 pub const HALT_HANDOFF_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The handoff tokens' source: each handoff is owned by the one that began it.
+static HALT_HANDOFF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What the ring did with a temporary halt's wake (`SequencerCommand::HaltWake`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaltWakeOutcome {
+    /// The ring cleared the halt and deals the declarer's turn.
+    Released,
+    /// The slot no longer holds the halt the timer was armed for.
+    NotCurrent,
+    /// Not now and not by this timer: Pause or a work hold (their own release
+    /// re-arms it), or no storage.
+    Skipped(&'static str),
+    /// An approval gate is pending; the timer re-checks on its gate clock.
+    GatePending,
+    /// The ring cannot deal right now (a live turn, boot, a roster boundary, a
+    /// restart's parked deals, a failed read); the halt stands and the timer
+    /// asks again shortly.
+    Deferred(&'static str),
+}
+
+/// How often a timer whose wake the ring deferred asks again.
+pub const HALT_WAKE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the standing halt is the temporary halt a timer was armed for: the
 /// same instant and, when the timer knows it, the same id.
-fn temporary_halt_is(current: &crate::storage::HaltSnapshot, wake_at: &str, halt_id: Option<&str>) -> bool {
+pub fn temporary_halt_is(current: &crate::storage::HaltSnapshot, wake_at: &str, halt_id: Option<&str>) -> bool {
     current.wake_at.as_deref() == Some(wake_at)
         && halt_id.is_none_or(|id| current.halt_id.as_deref() == Some(id))
 }
@@ -2876,127 +2899,86 @@ impl SignalingBridge {
         (true, reads_ok)
     }
 
-    /// Whether a temporary halt's timer, if it ran now, would hand this
-    /// session over — the watch admission defers while it does (#198): the
-    /// window between the timer's clear of the slot and the ring's deal, where
-    /// a watch would otherwise see a free idle controller and write its notice
-    /// ahead of the reset turn. Ends when the deal is seen (`dealt`) or after
-    /// [`HALT_HANDOFF_HOLD`], so a deal the ring held (a Pause landing just
-    /// then) never blocks watches for good.
-    pub(crate) fn halt_handoff_in_flight(&self, session_id: &str, dealt: bool) -> bool {
-        let mut handoffs = self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner());
-        match handoffs.get(session_id) {
-            Some(began) if !dealt && began.elapsed() < HALT_HANDOFF_HOLD => true,
-            Some(_) => {
-                handoffs.remove(session_id);
-                false
-            }
-            None => false,
-        }
-    }
-
-    /// The temporary halt's wake. Re-reads the slot first: if it no longer
-    /// holds THIS halt (its id and instant — the halt was replaced, even by
-    /// one with the same instant, or the user's message cleared it) nothing
-    /// happens. A paused session does not wake (the pause is the user's). A
-    /// session with an approval gate pending does not wake yet either (EYES
-    /// F18 — clearing the slot would leave a stopped session bannerless): it
-    /// re-checks every 30 s, up to ten times, then leaves the halt standing
-    /// and says so in a row. Otherwise the slot is cleared **by id** — a
-    /// second timer for the same halt (a ring re-registration re-arms while
-    /// the first still runs) or a release that won the race finds nothing to
-    /// clear and wakes nobody — and only then: a system row, the awaiting flag
-    /// dropped, and the ring released WITH A SUMMONS for the declarer — the
-    /// next turn is theirs, the rotation resumes from where it was (rc3 D17).
-    /// From the clear to the deal the session is in the handoff set, so a
-    /// watch waits for the declarer's turn instead of writing its own notice
-    /// first.
-    pub async fn fire_temporary_halt(&self, session_id: &str, agent: &str, wake_at: &str, halt_id: Option<&str>) {
-        let Some(storage) = self.storage.lock().await.clone() else {
-            return;
-        };
-        // No ring registered = the session is not live (closed, or not yet
-        // respawned after a relaunch): nothing to deal to, so the halt stands
-        // and `register_session_sequencer` re-arms it when the ring comes up.
-        if !self.session_sequencer.lock().await.contains_key(session_id) {
-            tracing::debug!(session_id, wake_at, "temporary halt expired on a session with no ring; it re-arms when one registers");
-            return;
-        }
-        let mut gate_waits = 0u32;
-        let declared = loop {
-            let declared = match storage.session_halt_snapshot(session_id).await {
-                Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => current,
-                _ => {
-                    tracing::debug!(session_id, wake_at, "temporary halt no longer current; no wake");
-                    return;
-                }
-            };
-            let paused = self
-                .session_activity
-                .lock()
-                .await
-                .get(session_id)
-                .and_then(|w| w.upgrade())
-                .is_some_and(|t| t.is_paused());
-            if paused {
-                tracing::debug!(session_id, "temporary halt expired on a PAUSED session; the pause is the user's — no wake");
-                return;
-            }
-            // A meeting work hold DEFERS the wake: the halt and its instant
-            // stand, and Resume work re-arms it (`set_work_hold`), so a past
-            // instant fires then. Never dropped, never dealt under the hold.
-            if self.work_held(session_id).await {
-                tracing::debug!(session_id, "temporary halt expired while the work is held for a meeting; it fires at Resume work");
-                return;
-            }
-            let gates = storage.pending_gate_ids(session_id).await.unwrap_or_default();
-            if gates.is_empty() {
-                break declared;
-            }
-            gate_waits += 1;
-            if gate_waits > 10 {
-                crate::core::post_system_notice(
-                    &storage,
-                    Some(self),
-                    session_id,
-                    crate::storage::MessageKind::SystemNotice,
-                    format!(
-                        "[System: {agent}'s temporary halt expired, but an approval gate has been \
-                         pending for five minutes — the wake was skipped; the halt stands until \
-                         the gate is answered.]"
-                    ),
-                    None,
-                )
-                .await;
-                return;
-            }
-            tracing::debug!(session_id, gate_waits, "temporary halt expired behind an open gate; re-checking in 30 s");
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        };
-        let Ok(_admission) = self.restart_barrier.admit() else {return;};
-        // The handoff begins BEFORE the slot is cleared, so a watch never sees
-        // the empty slot outside it.
+    /// Begin a halt handoff for this session: from just before the ring
+    /// clears a halt to just after it deals the turn that halt was waiting
+    /// for (a temporary halt's wake, a restart's wake). Watch admission defers
+    /// while any handoff of the session stands, so a watch never sees the
+    /// empty slot of a halt whose own wake has not been dealt yet and writes
+    /// its notice ahead of that turn (#190, #198). The token is the owner's:
+    /// only [`Self::end_halt_handoff`] with it removes it.
+    pub(crate) fn begin_halt_handoff(&self, session_id: &str) -> u64 {
+        let token = HALT_HANDOFF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.halt_handoffs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(session_id.to_string(), std::time::Instant::now());
+            .entry(session_id.to_string())
+            .or_default()
+            .push((token, std::time::Instant::now()));
+        token
+    }
+
+    /// End the handoff `token` began; another owner's handoff stands.
+    pub(crate) fn end_halt_handoff(&self, session_id: &str, token: u64) {
+        let mut handoffs = self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(owned) = handoffs.get_mut(session_id) {
+            owned.retain(|(t, _)| *t != token);
+            if owned.is_empty() {
+                handoffs.remove(session_id);
+            }
+        }
+    }
+
+    /// Whether a handoff of this session stands (one older than
+    /// [`HALT_HANDOFF_HOLD`] is dropped: its ring stopped before ending it).
+    pub(crate) fn halt_handoff_in_flight(&self, session_id: &str) -> bool {
+        let mut handoffs = self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(owned) = handoffs.get_mut(session_id) else { return false };
+        owned.retain(|(_, began)| began.elapsed() < HALT_HANDOFF_HOLD);
+        if owned.is_empty() {
+            handoffs.remove(session_id);
+            return false;
+        }
+        true
+    }
+
+    /// The ring's half of a temporary halt's wake, run inside the ring once
+    /// it has found it can deal now: begin the handoff, clear the slot only if
+    /// it still holds THIS halt (by id; a halt an older build wrote, with no
+    /// id, only by its exact legacy row), post the row saying so and drop the
+    /// awaiting flag. Returns the handoff token, which the ring ends after its
+    /// deal, and the declarer to summon.
+    pub(crate) async fn release_temporary_halt(
+        &self,
+        session_id: &str,
+        agent: &str,
+        wake_at: &str,
+        halt_id: Option<&str>,
+    ) -> std::result::Result<(u64, Vec<i64>), HaltWakeOutcome> {
+        let Some(storage) = self.storage.lock().await.clone() else {
+            return Err(HaltWakeOutcome::Skipped("no storage"));
+        };
+        let declared = match storage.session_halt_snapshot(session_id).await {
+            Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => current,
+            Ok(_) => return Err(HaltWakeOutcome::NotCurrent),
+            Err(_) => return Err(HaltWakeOutcome::Deferred("halt read failed")),
+        };
+        // The handoff begins BEFORE the slot is cleared, so a watch never sees
+        // the empty slot outside it.
+        let token = self.begin_halt_handoff(session_id);
         let cleared = match declared.halt_id.as_deref() {
             Some(id) => storage.clear_session_halt_if_id(session_id, id).await,
-            // A halt an older build wrote has no id: the instant was matched
-            // above, and the slot is cleared as it always was.
-            None => storage.clear_session_halt(session_id).await,
+            None => storage.clear_session_halt_if_legacy(session_id, &declared.by, &declared.reason, &declared.at).await,
         };
         match cleared {
             Ok(true) => {}
             Ok(false) => {
-                self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
-                tracing::debug!(session_id, wake_at, "temporary halt replaced or released at its wake; no wake");
-                return;
+                self.end_halt_handoff(session_id, token);
+                return Err(HaltWakeOutcome::NotCurrent);
             }
             Err(e) => {
-                self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
-                tracing::warn!(?e, session_id, "clear_session_halt failed on a temporary halt's wake");
-                return;
+                self.end_halt_handoff(session_id, token);
+                tracing::warn!(?e, session_id, "clearing a temporary halt at its wake failed; the halt stands");
+                return Err(HaltWakeOutcome::Deferred("clear failed"));
             }
         }
         let now = crate::storage::now_utc();
@@ -3018,12 +3000,147 @@ impl SignalingBridge {
             _ => Vec::new(),
         };
         tracing::info!(session_id, agent, wake_at, "temporary halt ended; waking the declarer");
-        // Targeted at the declarer via the mention; `true` keeps the pre-flag
-        // reset fallback if the slug lookup missed (see watchdog's wake).
-        self.notify_ring_user_message(session_id, mentions, true, Vec::new()).await;
-        // Told AFTER the release is queued to the ring: a watch retry this
-        // prompts finds the session in the handoff set (or its turn live).
-        self.notify_halts_cleared(session_id.to_string());
+        Ok((token, mentions))
+    }
+
+    /// The temporary halt's wake. Re-reads the slot first: if it no longer
+    /// holds THIS halt (its id and instant — the halt was replaced, even by
+    /// one with the same instant, or the user's message cleared it) nothing
+    /// happens. A paused session does not wake (the pause is the user's). A
+    /// session with an approval gate pending does not wake yet either (EYES
+    /// F18 — clearing the slot would leave a stopped session bannerless): it
+    /// re-checks every 30 s, up to ten times, then leaves the halt standing
+    /// and says so in a row. Otherwise the wake goes to the RING
+    /// (`SequencerCommand::HaltWake`), which owns the release: it clears the
+    /// slot **by id** only when it can deal at once, under a handoff that
+    /// holds watch wakes back until its deal — a system row, the awaiting flag
+    /// dropped, and the declarer summoned for the next turn, the rotation
+    /// resuming from where it was (rc3 D17). A second timer for the same halt
+    /// finds nothing to clear and wakes nobody. A ring that is gone, or that
+    /// ends before answering, leaves the halt standing for the ring that comes
+    /// up next; a ring that cannot deal yet is asked again shortly.
+    pub async fn fire_temporary_halt(&self, session_id: &str, agent: &str, wake_at: &str, halt_id: Option<&str>) {
+        let Some(storage) = self.storage.lock().await.clone() else {
+            return;
+        };
+        // No ring registered = the session is not live (closed, or not yet
+        // respawned after a relaunch): nothing to deal to, so the halt stands
+        // and `register_session_sequencer` re-arms it when the ring comes up.
+        if !self.session_sequencer.lock().await.contains_key(session_id) {
+            tracing::debug!(session_id, wake_at, "temporary halt expired on a session with no ring; it re-arms when one registers");
+            return;
+        }
+        let mut gate_waits = 0u32;
+        loop {
+            let declared = loop {
+                let declared = match storage.session_halt_snapshot(session_id).await {
+                    Ok(Some(current)) if temporary_halt_is(&current, wake_at, halt_id) => current,
+                    _ => {
+                        tracing::debug!(session_id, wake_at, "temporary halt no longer current; no wake");
+                        return;
+                    }
+                };
+                let paused = self
+                    .session_activity
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|t| t.is_paused());
+                if paused {
+                    tracing::debug!(session_id, "temporary halt expired on a PAUSED session; the pause is the user's — no wake");
+                    return;
+                }
+                // A meeting work hold DEFERS the wake: the halt and its instant
+                // stand, and Resume work re-arms it (`set_work_hold`), so a past
+                // instant fires then. Never dropped, never dealt under the hold.
+                if self.work_held(session_id).await {
+                    tracing::debug!(session_id, "temporary halt expired while the work is held for a meeting; it fires at Resume work");
+                    return;
+                }
+                let gates = storage.pending_gate_ids(session_id).await.unwrap_or_default();
+                if gates.is_empty() {
+                    break declared;
+                }
+                gate_waits += 1;
+                if gate_waits > 10 {
+                    crate::core::post_system_notice(
+                        &storage,
+                        Some(self),
+                        session_id,
+                        crate::storage::MessageKind::SystemNotice,
+                        format!(
+                            "[System: {agent}'s temporary halt expired, but an approval gate has been \
+                             pending for five minutes — the wake was skipped; the halt stands until \
+                             the gate is answered.]"
+                        ),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+                tracing::debug!(session_id, gate_waits, "temporary halt expired behind an open gate; re-checking in 30 s");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            };
+            // The ring owns the release: it clears the slot only when it can deal
+            // at once, under its own handoff. Until it says so the halt stands —
+            // a ring that is gone or never answers leaves it for the next ring,
+            // which re-arms it when it registers.
+            let Some(ring) = self.session_sequencer.lock().await.get(session_id).cloned() else {
+                tracing::debug!(session_id, wake_at, "temporary halt expired on a session with no ring; it re-arms when one registers");
+                return;
+            };
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let wake = crate::core::sequencer::SequencerCommand::HaltWake {
+                halt_id: declared.halt_id.clone(),
+                wake_at: wake_at.to_string(),
+                agent: agent.to_string(),
+                reply,
+            };
+            if ring.send(wake).await.is_err() {
+                tracing::debug!(session_id, wake_at, "the ring stopped before a temporary halt's wake; the halt stands");
+                return;
+            }
+            match answer.await {
+                Ok(HaltWakeOutcome::Released) => return,
+                Ok(HaltWakeOutcome::NotCurrent) => {
+                    tracing::debug!(session_id, wake_at, "temporary halt replaced or released at its wake; no wake");
+                    return;
+                }
+                Ok(HaltWakeOutcome::Skipped(why)) => {
+                    tracing::debug!(session_id, why, "temporary halt's wake skipped; its own release re-arms it");
+                    return;
+                }
+                Ok(HaltWakeOutcome::GatePending) => {
+                    gate_waits += 1;
+                    if gate_waits > 10 {
+                        crate::core::post_system_notice(
+                            &storage,
+                            Some(self),
+                            session_id,
+                            crate::storage::MessageKind::SystemNotice,
+                            format!(
+                                "[System: {agent}'s temporary halt expired, but an approval gate has been \
+                                 pending for five minutes — the wake was skipped; the halt stands until \
+                                 the gate is answered.]"
+                            ),
+                            None,
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+                Ok(HaltWakeOutcome::Deferred(why)) => {
+                    tracing::debug!(session_id, why, "the ring deferred a temporary halt's wake; asking again");
+                    tokio::time::sleep(HALT_WAKE_RETRY).await;
+                }
+                Err(_) => {
+                    tracing::debug!(session_id, wake_at, "the ring ended before answering a temporary halt's wake; the halt stands");
+                    return;
+                }
+            }
+        }
     }
 
     /// Re-arm ONE session's temporary halt when its ring registers (timers are
@@ -3943,6 +4060,51 @@ mod tests {
         );
     }
 
+    /// A stand-in ring for the bridge's temporary-halt tests: forwards every
+    /// command, and serves a `HaltWake` as the real ring does once it can deal
+    /// (the ring-state holds are the sequencer's own tests): the release
+    /// under a handoff, the reply, the halts-cleared event, the handoff ended
+    /// at the deal, and the summons forwarded as the `UserMessage` the ring
+    /// deals.
+    fn fake_ring(
+        bridge: &Arc<SignalingBridge>,
+        cap: usize,
+    ) -> (
+        tokio::sync::mpsc::Sender<crate::core::sequencer::SequencerCommand>,
+        tokio::sync::mpsc::Receiver<crate::core::sequencer::SequencerCommand>,
+    ) {
+        use crate::core::sequencer::SequencerCommand;
+        let (tx, mut inner) = tokio::sync::mpsc::channel(cap);
+        let (out, rx) = tokio::sync::mpsc::channel(cap);
+        let bridge = Arc::clone(bridge);
+        tokio::spawn(async move {
+            while let Some(cmd) = inner.recv().await {
+                let cmd = match cmd {
+                    SequencerCommand::HaltWake { halt_id, wake_at, agent, reply } => {
+                        let session = bridge.session_sequencer.lock().await.keys().next().cloned().unwrap_or_default();
+                        match bridge.release_temporary_halt(&session, &agent, &wake_at, halt_id.as_deref()).await {
+                            Ok((token, mentions)) => {
+                                let _ = reply.send(HaltWakeOutcome::Released);
+                                bridge.notify_halts_cleared(session.clone());
+                                bridge.end_halt_handoff(&session, token);
+                                SequencerCommand::UserMessage { mentions, restarts_rotation: true, answers_for: Vec::new() }
+                            }
+                            Err(outcome) => {
+                                let _ = reply.send(outcome);
+                                continue;
+                            }
+                        }
+                    }
+                    cmd => cmd,
+                };
+                if out.send(cmd).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (tx, rx)
+    }
+
     /// A temporary halt that expires while the work is held for a meeting is
     /// DEFERRED, never dropped and never dealt under the hold: the halt and
     /// its instant stand, the ring hears nothing; Resume work re-arms it and
@@ -3958,7 +4120,7 @@ mod tests {
         let tracker = crate::core::ActivityTracker::new(
             "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into(), "eyes".into()]);
         bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (tx, mut rx) = fake_ring(&bridge, 16);
         bridge.register_session_sequencer("s1".into(), tx).await;
         tracker.set_work_hold(true);
         bridge.mark_temporary_halt("s1".into(), "hands".into(), "CI".into(), std::time::Duration::from_millis(100)).await;
@@ -3975,6 +4137,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(woke, "the deferred halt fired at Resume");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut seen = Vec::new();
         while let Ok(cmd) = rx.try_recv() { seen.push(cmd); }
         let release = seen.iter().position(|c| matches!(c, SequencerCommand::WorkHold { on: false }));
@@ -4002,7 +4165,7 @@ mod tests {
         bridge
             .register_session_awaiting("s1".into(), Arc::clone(&awaiting))
             .await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = fake_ring(&bridge, 8);
         bridge.register_session_sequencer("s1".into(), tx).await;
         let mut events = bridge.subscribe();
 
@@ -4021,6 +4184,7 @@ mod tests {
         let wake = storage.session_halt_wake_at("s1").await.unwrap().expect("a wake instant");
         assert!(wake.ends_with('Z'), "RFC3339-Z: {wake}");
         assert!(awaiting.load(Ordering::SeqCst), "a temporary halt halts");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(matches!(rx.try_recv(), Ok(SequencerCommand::HaltDeclared { .. })));
 
         // It expires: the slot clears, a row says so, the ring is released with
@@ -4154,7 +4318,7 @@ mod tests {
         bridge
             .register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false)))
             .await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (tx, mut rx) = fake_ring(&bridge, 16);
         bridge.register_session_sequencer("s1".into(), tx).await;
 
         // Replaced: an ordinary halt declared over the temporary one owns the
@@ -4207,7 +4371,7 @@ mod tests {
         storage.ensure_session_roster("s1", 2).await.unwrap();
         let eyes_id = storage.participant_by_slug("s1", "eyes").await.unwrap().unwrap().id;
         bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (tx, mut rx) = fake_ring(&bridge, 32);
         bridge.register_session_sequencer("s1".into(), tx).await;
         let wakes = |rx: &mut tokio::sync::mpsc::Receiver<SequencerCommand>| {
             let mut out = Vec::new();
@@ -4252,15 +4416,18 @@ mod tests {
         assert!(wakes(&mut rx).is_empty());
         let rows = storage.messages_for_session("s1", None).await.unwrap();
         assert!(!ended(&rows).iter().any(|r| r.contains("limit D")));
-        assert!(!bridge.halt_handoff_in_flight("s1", false), "a fire that cleared nothing leaves no handoff");
+        assert!(!bridge.halt_handoff_in_flight("s1"), "a fire that cleared nothing leaves no handoff");
     }
 
-    /// The handoff: the timer enters it BEFORE it clears the slot and stays in
-    /// it until the deal is seen, so a watch never finds the emptied slot with
-    /// an idle controller (EYES's plan review). Read here at the moment the
-    /// release sits in the ring's queue, undealt.
+    /// The ring owns the release (EYES `3078b766`): until a ring answers
+    /// `Released`, the halt stands. A ring that is gone (its receiver
+    /// dropped), or that ends before answering, leaves the halt and its
+    /// instant in the slot, with no row and no handoff, for the ring that
+    /// registers next; a ring that defers is asked again and then releases.
+    /// Handoffs are owned: one owner ending its own leaves another's standing
+    /// (EYES `62f3d768`).
     #[tokio::test]
-    async fn a_temporary_halts_wake_holds_the_handoff_until_the_deal() {
+    async fn a_temporary_halts_wake_stands_until_a_ring_releases_it() {
         use crate::core::sequencer::SequencerCommand;
         use std::sync::atomic::AtomicBool;
         let bridge = SignalingBridge::new();
@@ -4269,21 +4436,71 @@ mod tests {
         storage.create_session("s1", "t", None).await.unwrap();
         storage.ensure_session_roster("s1", 2).await.unwrap();
         bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        bridge.register_session_sequencer("s1".into(), tx).await;
-        assert!(!bridge.halt_handoff_in_flight("s1", false));
         let at = chrono::Utc::now() - chrono::Duration::seconds(1);
         let wake_at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let id = storage.declare_temporary_session_halt_stamped("s1", "hands", "CI", &wake_at).await.unwrap().unwrap();
+        let ended = |rows: &[crate::storage::Message]| rows.iter().any(|m| m.content.contains("temporary halt ended"));
+
+        // A ring whose receiver is gone: the send fails, the halt stands.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(rx);
+        bridge.register_session_sequencer("s1".into(), tx).await;
         bridge.fire_temporary_halt("s1", "hands", &wake_at, Some(&id)).await;
-        assert!(storage.session_halt("s1").await.unwrap().is_none(), "cleared");
-        assert!(
-            std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, SequencerCommand::UserMessage { .. })),
-            "the release is queued to the ring"
-        );
-        assert!(bridge.halt_handoff_in_flight("s1", false), "undealt: the handoff stands");
-        assert!(!bridge.halt_handoff_in_flight("s1", true), "the deal ends it");
-        assert!(!bridge.halt_handoff_in_flight("s1", false), "and it stays ended");
+        assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(id.as_str()), "the halt stands");
+        assert_eq!(storage.session_halt_wake_at("s1").await.unwrap().as_deref(), Some(wake_at.as_str()));
+        assert!(!ended(&storage.messages_for_session("s1", None).await.unwrap()));
+        assert!(!bridge.halt_handoff_in_flight("s1"));
+
+        // A ring that takes the command and ends without answering: the same.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let drop_it = tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if matches!(cmd, SequencerCommand::HaltWake { .. }) {
+                    return; // the reply sender drops with it
+                }
+            }
+        });
+        bridge.fire_temporary_halt("s1", "hands", &wake_at, Some(&id)).await;
+        drop_it.await.unwrap();
+        assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(id.as_str()), "the halt stands");
+        assert!(!ended(&storage.messages_for_session("s1", None).await.unwrap()));
+
+        // A ring that defers once, then releases.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let ring = {
+            let bridge = Arc::clone(&bridge);
+            tokio::spawn(async move {
+                let mut asked = 0;
+                while let Some(cmd) = rx.recv().await {
+                    if let SequencerCommand::HaltWake { halt_id, wake_at, agent, reply } = cmd {
+                        asked += 1;
+                        if asked == 1 {
+                            let _ = reply.send(HaltWakeOutcome::Deferred("a live turn"));
+                            continue;
+                        }
+                        let (token, _) = bridge.release_temporary_halt("s1", &agent, &wake_at, halt_id.as_deref()).await.unwrap();
+                        let _ = reply.send(HaltWakeOutcome::Released);
+                        bridge.end_halt_handoff("s1", token);
+                        return asked;
+                    }
+                }
+                asked
+            })
+        };
+        bridge.fire_temporary_halt("s1", "hands", &wake_at, Some(&id)).await;
+        assert_eq!(ring.await.unwrap(), 2, "asked again after the deferral");
+        assert!(storage.session_halt("s1").await.unwrap().is_none(), "released by the ring");
+        assert!(ended(&storage.messages_for_session("s1", None).await.unwrap()));
+
+        // Owned handoffs.
+        let a = bridge.begin_halt_handoff("s1");
+        let b = bridge.begin_halt_handoff("s1");
+        bridge.end_halt_handoff("s1", b);
+        assert!(bridge.halt_handoff_in_flight("s1"), "another owner's ending leaves this one");
+        bridge.end_halt_handoff("s1", a);
+        assert!(!bridge.halt_handoff_in_flight("s1"));
     }
 
     #[tokio::test]
@@ -4343,7 +4560,7 @@ mod tests {
         assert!(s2.session_halt("s9").await.unwrap().is_some(), "no ring, no wake — the halt stands");
         assert!(s2.session_halt_wake_at("s9").await.unwrap().is_some());
         // …and registering a ring re-arms it: a past instant fires now.
-        let (tx9, mut rx9) = tokio::sync::mpsc::channel(8);
+        let (tx9, mut rx9) = fake_ring(&b2, 8);
         b2.register_session_sequencer("s9".into(), tx9).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(s2.session_halt("s9").await.unwrap().is_none(), "the ring that came up took the wake");
