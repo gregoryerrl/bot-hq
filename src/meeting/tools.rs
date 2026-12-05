@@ -92,10 +92,22 @@ pub fn repo_exclusion() -> ExcludeFn {
 
 /// The CL exclusion: credential-class paths AND the files hidden from agents.
 /// Compared case-insensitively (EYES-1 81643d81): this Mac's file system
-/// ignores case, so `DIARY.md` opens a hidden `diary.md`.
+/// ignores case, so `DIARY.md` opens a hidden `diary.md`. Compared by the
+/// path's parts, not its text: the index keys `tasks/b.md`, and a path built
+/// part by part on Windows reads `tasks\b.md`.
 pub fn cl_exclusion(hidden: HashSet<PathBuf>) -> ExcludeFn {
-    let hidden: HashSet<String> = hidden.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
-    Arc::new(move |p: &Path| credential_path(p) || hidden.contains(&p.to_string_lossy().to_lowercase()))
+    let hidden: HashSet<String> = hidden.iter().map(|p| exclusion_key(p)).collect();
+    Arc::new(move |p: &Path| credential_path(p) || hidden.contains(&exclusion_key(p)))
+}
+
+/// A path's parts joined by `/`, lowercased: one key for every spelling of
+/// one path on this system.
+fn exclusion_key(path: &Path) -> String {
+    path.components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn clip(text: &str) -> String {
@@ -651,6 +663,18 @@ mod tests {
         let c = Arc::clone(&ctx);
         let bad = tokio::task::spawn_blocking(move || c.call("session_messages", &json!({"limit": 500}))).await.unwrap();
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn a_hidden_file_is_refused_however_its_path_was_built() {
+        let refused = cl_exclusion(HashSet::from([PathBuf::from("tasks/002-b.md")]));
+        let mut built = PathBuf::new();
+        built.push("tasks");
+        built.push("002-B.md");
+        for asked in [Path::new("tasks/002-b.md"), Path::new("./tasks//002-b.md"), built.as_path()] {
+            assert!(refused(asked), "{asked:?}");
+        }
+        assert!(!refused(Path::new("tasks/002-b.md.bak")) && !refused(Path::new("tasks")));
     }
 
     #[test]
