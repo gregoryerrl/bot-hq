@@ -574,6 +574,15 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   and a watch wake at the same boundary now share a delivery, and an empty
   deal can no longer leave the next completion carrying its turn number.
 
+- A Codex participant that is dealt a new turn while its interrupted turn is
+  still ending no longer loses the new turn's ending. The interrupted turn's
+  completion is reported under its own turn number before the new page starts,
+  so the new turn steps the ring as usual instead of ending in a recovery
+  notice; if the new turn cannot start, it ends as a failed turn. For either
+  connector, an interrupt stamped for a newer deal than the turn a participant's
+  output was tied to now ends that tie, so later turns no longer carry the
+  older number.
+
 - **Settings → Notifications no longer reads a test as shown.** bot-hq can
   request a notification but cannot see whether it was displayed:
   macOS drops it while bot-hq's permission there is off, and the permission

@@ -33,6 +33,11 @@ impl TurnPage {
         }
     }
 
+    /// The ring turn this page was dealt in.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub(crate) fn set_probe(&self, tx: &tokio::sync::mpsc::Sender<Uuid>) {
         let _ = self.probe.set(tx.downgrade());
     }

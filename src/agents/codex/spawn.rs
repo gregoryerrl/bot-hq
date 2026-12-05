@@ -689,13 +689,19 @@ impl Driver {
         // running turn completes), and a completion is reported only once
         // nothing is queued: the sequencer committed those rows when the
         // handle took them, so a page is never dropped (EYES e264a387) and
-        // the ring dealt ONE turn (plan-eyes P2).
+        // the ring dealt ONE turn (plan-eyes P2). The one exception: an
+        // INTERRUPTED turn whose queued pages belong to a newer ring turn
+        // reports its own ending first (advisory 9badd39a).
         let mut turns = crate::agents::turn_status::RuntimeTurns::default();
         let (probe, mut probes) = mpsc::channel(1);
         let mut reads = tokio::task::JoinSet::new();
         let mut started = false;
         let mut active_turn: Option<String> = None;
         let mut queued: Vec<String> = Vec::new();
+        // The newest ring turn among the pages the running provider turn
+        // carries, and among the queued pages (`None`: no numbered page).
+        let mut active_epoch: Option<u64> = None;
+        let mut queued_epoch: Option<u64> = None;
         let mut inputs_open = true;
         let mut controls_open = true;
         // The commands running right now, and whether each is an atomic
@@ -751,6 +757,7 @@ impl Driver {
                             // Retire the provider id here. A delayed terminal
                             // for it cannot be relabelled by a subsequent deal.
                             active_turn = None;
+                            active_epoch = None;
                             started = false;
                             if let Some(report) = turns.idle() {
                                 if event_tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() { return; }
@@ -761,16 +768,19 @@ impl Driver {
                 msg = input_rx.recv(), if inputs_open => {
                     let Some(msg) = msg else { inputs_open = false; continue };
                     if let Some(page) = &msg.page { page.set_probe(&probe); }
+                    let page_epoch = msg.page.as_ref().map(|page| page.epoch());
                     turns.input(msg.page, false);
                     let text = msg.message.content;
                     match &active_turn {
                         None => {
                             queued.push(text);
+                            queued_epoch = queued_epoch.max(page_epoch);
                             match self.start_queued(&mut queued).await {
                                 Ok(turn_id) => {
                                     turns.accepted();
                                     started = false;
                                     active_turn = Some(turn_id);
+                                    active_epoch = queued_epoch.take();
                                 }
                                 Err(e) => {
                                     // The pages stay queued; the ring hears a failed
@@ -785,12 +795,16 @@ impl Driver {
                             }
                         }
                         Some(turn_id) => match self.steer(turn_id, &text).await {
-                            Ok(()) => turns.accepted(),
+                            Ok(()) => {
+                                turns.accepted();
+                                active_epoch = active_epoch.max(page_epoch);
+                            }
                             // The server REFUSED the steer (the turn was ending):
                             // the page is this participant's to read next.
                             Err(RequestFailure::Rpc { error, .. }) => {
                                 warn!(agent = %self.agent_name, %error, "turn/steer refused; queued for the next turn");
                                 queued.push(text);
+                                queued_epoch = queued_epoch.max(page_epoch);
                             }
                             // Nothing heard: the server may have applied it. Not
                             // re-sent (a duplicate page would be read twice) and
@@ -804,6 +818,7 @@ impl Driver {
                             Err(e @ RequestFailure::Closed { .. }) => {
                                 warn!(agent = %self.agent_name, %e, "turn/steer: the server is gone");
                                 queued.push(text);
+                                queued_epoch = queued_epoch.max(page_epoch);
                             }
                         },
                     }
@@ -956,17 +971,48 @@ impl Driver {
                             active_turn = None;
                             deadline = None;
                             running.clear();
+                            let ended_epoch = active_epoch.take();
                             if !queued.is_empty() {
+                                // An interrupted turn with a queued page of a
+                                // NEWER ring turn: the ring dealt that page
+                                // while this turn was ending (a held release
+                                // replayed to a halted holder whose interrupt
+                                // Codex had not finished). This ending is the
+                                // older ring turn's, and the pump labels it by
+                                // the interrupt's own stamp, so it is reported
+                                // now; the queued turn ends on its own
+                                // (advisory 9badd39a). Any other ending keeps
+                                // the one-completion rule: the pump may have
+                                // bound it to the newer turn already.
+                                let interrupted = matches!(&ev, AgentEvent::TurnComplete { stop_reason: Some(reason), .. } if reason == "interrupted");
+                                let newer = interrupted
+                                    && queued_epoch.zip(ended_epoch).is_some_and(|(queued, ended)| queued > ended);
+                                if newer && event_tx.send(ev.clone()).await.is_err() { return; }
                                 match self.start_queued(&mut queued).await {
                                     Ok(turn_id) => {
                                         turns.accepted();
                                         started = false;
                                         active_turn = Some(turn_id);
-                                        // Not reported: the dealt turn goes on.
+                                        // A swallowed ending's turn goes on in
+                                        // this one: it keeps that turn's number.
+                                        active_epoch = if newer { queued_epoch.take() } else { ended_epoch.max(queued_epoch.take()) };
+                                        // Otherwise not reported: the dealt turn goes on.
                                         continue;
                                     }
                                     Err(e) => {
                                         let _ = event_tx.send(AgentEvent::Notice(format!("{}: {e:#}", self.agent_name))).await;
+                                        if newer {
+                                            // The newer ring turn hears a failed
+                                            // turn, as a page whose start fails
+                                            // at the input does; its pages stay queued.
+                                            let failed = AgentEvent::TurnComplete {
+                                                stop_reason: Some("failed".into()), subtype: Some("failed".into()),
+                                                is_error: true, api_error_status: None,
+                                                context: crate::agents::spawn::ContextReport::none(crate::agents::spawn::ContextVerdict::NoUsage),
+                                            };
+                                            if event_tx.send(failed).await.is_err() { return; }
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -1544,6 +1590,18 @@ mod tests {
             self.h.fake.turn_completed(&number.to_string()).await;
         }
 
+        /// The provider ends turn `number` as interrupted.
+        pub(crate) async fn end_interrupted(&mut self, number: u32) {
+            self.h.fake.turn_interrupted(&number.to_string()).await;
+        }
+
+        /// The server refuses the next steer: the running turn is ending.
+        pub(crate) async fn refuse_steer(&mut self) {
+            let request = self.h.fake.read().await;
+            assert_eq!(request["method"], "turn/steer");
+            self.h.fake.write(json!({"id": request["id"], "error": {"code": -32600, "message": "turn is not active"}})).await;
+        }
+
         pub(crate) async fn finish(&mut self) {
             self.end(self.number).await;
             assert!(matches!(next_event(&mut self.h).await, AgentEvent::TurnComplete { .. }));
@@ -1696,6 +1754,104 @@ mod tests {
         assert!(matches!(next_event(&mut h).await, AgentEvent::Text(t) if t == "done"), "no completion before the queued page ran");
         assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { .. }));
         assert!(h.events.try_recv().is_err(), "exactly one completion for the dealt turn");
+    }
+
+    fn numbered(text: &str, epoch: Option<u64>) -> OutgoingUserMessage {
+        let mut msg = OutgoingUserMessage::text(text);
+        msg.page = epoch.map(crate::agents::turn_status::TurnPage::new);
+        msg
+    }
+
+    /// The running turn `id` refuses the next page's steer and then ends,
+    /// interrupted or not.
+    async fn refuse_then_end(h: &mut Harness, page: OutgoingUserMessage, id: &str, interrupted: bool) {
+        h.input.send(page).await.unwrap();
+        let steer = h.fake.read().await;
+        assert_eq!(steer["method"], "turn/steer");
+        h.fake.write(json!({"id": steer["id"], "error": {"code": -32600, "message": "turn is not active"}})).await;
+        if interrupted { h.fake.turn_interrupted(id).await } else { h.fake.turn_completed(id).await }
+    }
+
+    async fn start_as(h: &mut Harness, id: &str) {
+        h.fake.hooks_armed().await;
+        let start = h.fake.read().await;
+        assert_eq!(start["method"], "turn/start");
+        h.fake.answer(&start, json!({"turn": {"id": id, "status": "inProgress", "items": []}})).await;
+    }
+
+    /// The stop reasons of the completions reported until provider idle.
+    async fn endings_until_idle(h: &mut Harness) -> Vec<Option<String>> {
+        let mut endings = Vec::new();
+        loop {
+            match next_event(h).await {
+                AgentEvent::TurnComplete { stop_reason, .. } => endings.push(stop_reason),
+                AgentEvent::RuntimeIdle(_) => return endings,
+                AgentEvent::Notice(_) => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+    }
+
+    /// 9badd39a, at the driver: a refused page of the SAME ring turn still
+    /// rides the next provider turn with one completion for the ring turn; a
+    /// refused page of a NEWER ring turn behind an INTERRUPTED turn gets that
+    /// turn's completion reported first, so each ring turn hears its own
+    /// ending. Any other ending keeps the one-completion rule.
+    #[tokio::test]
+    async fn a_refused_page_of_a_newer_ring_turn_reports_the_interrupted_turn_first() {
+        let interrupted = || Some("interrupted".to_string());
+        let completed = || Some("completed".to_string());
+        for (second, ends_interrupted, expected) in [
+            (1, true, vec![completed()]),
+            (2, true, vec![interrupted(), completed()]),
+            (2, false, vec![completed()]),
+        ] {
+            let mut h = harness();
+            h.input.send(numbered("page 1", Some(1))).await.unwrap();
+            start_as(&mut h, "t1").await;
+            refuse_then_end(&mut h, numbered("page 2", Some(second)), "t1", ends_interrupted).await;
+            start_as(&mut h, "t2").await;
+            h.fake.turn_completed("t2").await;
+            assert_eq!(endings_until_idle(&mut h).await, expected, "second page in ring turn {second}, interrupted: {ends_interrupted}");
+        }
+    }
+
+    /// A provider turn that goes on after a swallowed ending keeps the ring
+    /// turn it was carrying, even when the page it took on had no number.
+    #[tokio::test]
+    async fn a_turn_continued_by_an_unnumbered_page_keeps_its_ring_turn() {
+        let mut h = harness();
+        h.input.send(numbered("page 1", Some(1))).await.unwrap();
+        start_as(&mut h, "t1").await;
+        refuse_then_end(&mut h, numbered("unnumbered", None), "t1", false).await;
+        start_as(&mut h, "t2").await;
+        refuse_then_end(&mut h, numbered("page 2", Some(2)), "t2", true).await;
+        start_as(&mut h, "t3").await;
+        h.fake.turn_completed("t3").await;
+        assert_eq!(endings_until_idle(&mut h).await, [Some("interrupted".to_string()), Some("completed".to_string())]);
+    }
+
+    /// The newer ring turn whose start fails hears a failed turn, as it would
+    /// had its page arrived with nothing running.
+    #[tokio::test]
+    async fn a_newer_ring_turn_that_cannot_start_hears_a_failed_turn() {
+        let mut h = harness();
+        h.input.send(numbered("page 1", Some(1))).await.unwrap();
+        start_as(&mut h, "t1").await;
+        refuse_then_end(&mut h, numbered("page 2", Some(2)), "t1", true).await;
+        let req = h.fake.read().await;
+        assert_eq!(req["method"], "hooks/list");
+        h.fake.answer(&req, json!({"data": [{"cwd": "/tmp/repo", "hooks": [], "warnings": [], "errors": []}]})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(r), is_error: false, .. } if r == "interrupted"));
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("not listed")));
+        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(r), is_error: true, .. } if r == "failed"));
+        // The page is still queued: the next page carries it.
+        h.input.send(numbered("page 3", Some(3))).await.unwrap();
+        h.fake.hooks_armed().await;
+        let start = h.fake.read().await;
+        assert_eq!(start["method"], "turn/start");
+        let text = start["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("page 2") && text.contains("page 3"), "{text}");
     }
 
     /// G7/M10: the hooks file is writable by the participant and Codex skips

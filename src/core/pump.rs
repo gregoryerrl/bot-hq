@@ -1583,7 +1583,11 @@ pub async fn pump_agent(
                 // none bound, do not invent ownership of a newer generation.
                 turn_epoch.unwrap_or(0)
             };
-            if turn_epoch.is_some_and(|bound| bound != interrupted) {
+            // Only a turn bound to a NEWER deal than the stamp is separate.
+            // A binding older than the stamp is this turn's own (its ending
+            // never reached the pump); keeping it would label every later
+            // turn with a retired number (advisory 9badd39a).
+            if turn_epoch.is_some_and(|bound| bound > interrupted) {
                 // Already seeing the new turn's output: preserve its buffer,
                 // tools and flags. Only report the old completion to the ring
                 // so a pending wind-down can finish; it cannot settle a review.
@@ -3038,6 +3042,104 @@ mod tests {
             drop(events);
             pump.await.unwrap();
         }
+    }
+
+    /// Advisory 9badd39a: a page of a newer ring turn reaches the Codex
+    /// driver while an interrupted provider turn is still ending, and the
+    /// server refuses its steer. The interrupted turn's completion belongs to
+    /// the older ring turn; the newer page's own turn must end under its own
+    /// epoch, not under the one the pump bound for the interrupted turn.
+    #[tokio::test]
+    async fn a_newer_page_queued_behind_an_interrupted_codex_turn_keeps_its_own_epoch() {
+        use crate::agents::codex::spawn::ScriptedTurn;
+        use crate::agents::spawn::PageEpoch;
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicU64;
+
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring) = cfg_with_ring("worker");
+        let cell = Arc::new(AtomicU64::new(0));
+        cfg.turn_epoch = Some(cell.clone());
+        let stamp = cfg.interrupted_epoch.clone();
+        let session = cfg.session_id.clone();
+        let (input, mut runtime) = ScriptedTurn::new(&session);
+        cfg.recovered_epoch = input.recovered_epoch();
+        let deal = |body: &'static str, number: u64| {
+            let (storage, session, input, cell) = (storage.clone(), session.clone(), &input, &cell);
+            async move {
+                let row = storage.post_to_channel(session, "user", None, MessageKind::Text.as_str(), body, None).await.unwrap();
+                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number, cell: Some(cell) })).await);
+            }
+        };
+
+        deal("first task", 1).await;
+        runtime.start().await;
+        let pump = tokio::spawn(pump_agent(cfg, runtime.take_events(), storage.clone(), state));
+        runtime.say("working on the first task").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !storage.messages_for_session(&session, None).await.unwrap().iter()
+                .any(|m| m.content == "working on the first task") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the pump bound turn 1");
+        // The ring halts the holder: turn 1 is interrupted. Before Codex has
+        // ended it, the held release is replayed as turn 2, whose steer the
+        // ending turn refuses.
+        stamp.store(1, Ordering::Release);
+        deal("second task", 2).await;
+        runtime.refuse_steer().await;
+        runtime.end_interrupted(1).await;
+        runtime.start().await;
+        runtime.say("working on the second task").await;
+        runtime.end(2).await;
+
+        let mut completions = Vec::new();
+        loop {
+            match next_wire(&mut ring).await {
+                SequencerCommand::TurnComplete { epoch, .. } => completions.push(epoch),
+                SequencerCommand::RuntimeIdle { .. } => break,
+                other => panic!("unexpected wire {other:?}"),
+            }
+        }
+        assert_eq!(completions, [1, 2], "each provider turn ends under the ring turn whose page started it");
+        pump.abort();
+    }
+
+    /// The pump's half of 9badd39a: an interrupt stamped for a NEWER deal than
+    /// the turn the pump bound is that turn's own ending. Only a bound turn
+    /// newer than the stamp is a separate turn to preserve; an older binding
+    /// kept alive here labels every later turn with a retired number.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_interrupt_newer_than_the_bound_turn_retires_that_binding() {
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        cfg.turn_epoch = Some(cell.clone());
+        let stamp = cfg.interrupted_epoch.clone();
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        // Bound to turn 1, whose own ending never reached the pump.
+        ev_tx.send(AgentEvent::Text("bound to the first deal".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !storage.messages_for_session("s1", None).await.unwrap().iter()
+                .any(|m| m.content == "bound to the first deal") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the pump bound turn 1");
+        cell.store(2, Ordering::Release);
+        stamp.store(2, Ordering::Release);
+        let mut interrupted = turn_end();
+        if let AgentEvent::TurnComplete { stop_reason, .. } = &mut interrupted {
+            *stop_reason = Some("interrupted".into());
+        }
+        ev_tx.send(interrupted).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 2, "the interrupted turn is the one stamped");
+        cell.store(3, Ordering::Release);
+        ev_tx.send(AgentEvent::Text("the next deal".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 3, "the next turn binds its own deal, not the retired one");
+        drop(ev_tx);
+        task.await.unwrap();
     }
 
     /// A plain end-of-turn event.
