@@ -15,6 +15,7 @@ import type {
 import {
   DELIVER_NOW_WORDS,
   GIVES_UP_A_STOP_WORDS,
+  MAY_GIVE_UP_A_STOP_WORDS,
   deliverNowWords,
   actionsFor,
   failureOf,
@@ -624,14 +625,15 @@ describe("what was begun for a task and is not settled", () => {
 });
 
 describe("what a Deliver now is confirmed with", () => {
-  it("says that it gives up a settle stop whose outcome is not known, of the live run alone", () => {
-    expect(deliverNowWords(task({ run: run(), unsettled: [] }))).toBe(DELIVER_NOW_WORDS);
+  it("says that it gives up a settle stop whose outcome is not known, of the live run alone, and that it may otherwise", () => {
+    const may = `${DELIVER_NOW_WORDS} ${MAY_GIVE_UP_A_STOP_WORDS}`;
+    expect(deliverNowWords(task({ run: run(), unsettled: [] }))).toBe(may);
     expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown", 1, true)] }))).toBe(`${DELIVER_NOW_WORDS} ${GIVES_UP_A_STOP_WORDS}`);
-    // Another stop, one still under way, or one of an earlier run: nothing more is said.
-    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown")] }))).toBe(DELIVER_NOW_WORDS);
-    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "running", 1, true)] }))).toBe(DELIVER_NOW_WORDS);
-    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown", 7, true)] }))).toBe(DELIVER_NOW_WORDS);
-    expect(deliverNowWords(null)).toBe(DELIVER_NOW_WORDS);
+    // Another stop, one still under way, or one of an earlier run: the stop may still become one.
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown")] }))).toBe(may);
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "running", 1, true)] }))).toBe(may);
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown", 7, true)] }))).toBe(may);
+    expect(deliverNowWords(null)).toBe(may);
   });
 });
 
