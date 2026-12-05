@@ -4631,7 +4631,7 @@ mod tests {
             }
             super::super::MIGRATOR.run(&pool).await.unwrap();
             let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
-            assert_eq!(version, 118, "the database did not reach 0118");
+            assert!(version >= 118, "the database did not reach 0118 (it is at {version})");
             for (slug, prose_before) in &before {
                 let (prose, caps): (String, String) =
                     sqlx::query_as("SELECT description_prompt, capabilities FROM roles WHERE slug = ?").bind(slug).fetch_one(&pool).await.unwrap();

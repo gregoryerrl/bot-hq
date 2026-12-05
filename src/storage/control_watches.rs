@@ -50,6 +50,45 @@ pub fn native_event_session(project: &str) -> String {
 /// How many watches one controller may hold.
 pub const MAX_WATCHES_PER_CONTROLLER: usize = 8;
 
+/// The kinds a condition watch's end is journaled as (B3.1). Never nameable
+/// in a watch's `kinds`: only the condition watch that wrote one matches it.
+pub const CONDITION_KINDS: &[&str] = &["condition_met", "condition_expired", "condition_failed"];
+
+/// The prefix of the pseudo-session a condition's end is journaled under
+/// (`condition:<request_id>`).
+pub const CONDITION_EVENT_PREFIX: &str = "condition:";
+
+/// The session id a condition watch's ending event carries.
+pub fn condition_event_session(request_id: &str) -> String {
+    format!("{CONDITION_EVENT_PREFIX}{request_id}")
+}
+
+/// A condition event's `ref_id`: the watch's row id and its owner's
+/// participant id — the owner stays known after the row is gone.
+pub fn condition_event_ref(watch_id: i64, participant_id: i64) -> String {
+    format!("{watch_id}:{participant_id}")
+}
+
+/// The owner participant a condition event's `ref_id` names.
+pub fn condition_event_owner(ref_id: Option<&str>) -> Option<i64> {
+    ref_id?.split_once(':')?.1.parse().ok()
+}
+
+/// A new condition watch, as the bridge prepared it.
+pub struct NewConditionWatch<'a> {
+    pub session_id: &'a str,
+    pub participant_id: i64,
+    pub slug: &'a str,
+    pub request_id: &'a str,
+    pub condition: &'a serde_json::Value,
+    pub base: &'a serde_json::Value,
+    pub every_secs: i64,
+    pub deadline: &'a str,
+    pub next_check_at: &'a str,
+    pub wake: bool,
+    pub initial_cursor: i64,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ControlWatch {
     pub id: i64,
@@ -69,6 +108,19 @@ pub struct ControlWatch {
     pub wake_delivered_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// A condition watch's normalized condition (`{"kind": …}`); `None` for
+    /// an event watch.
+    pub condition: Option<serde_json::Value>,
+    /// What the host read at registration: a ref's commit, a path's stat, a
+    /// process's start time.
+    pub condition_base: Option<serde_json::Value>,
+    pub every_secs: Option<i64>,
+    pub deadline: Option<String>,
+    pub next_check_at: Option<String>,
+    pub probe_errors: i64,
+    /// `met`, `expired` or `failed` once the condition's one event is written.
+    pub ended: Option<String>,
+    pub ended_event: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -90,6 +142,14 @@ struct WatchRow {
     wake_delivered_at: Option<String>,
     created_at: String,
     updated_at: String,
+    condition: Option<String>,
+    condition_base: Option<String>,
+    every_secs: Option<i64>,
+    deadline: Option<String>,
+    next_check_at: Option<String>,
+    probe_errors: i64,
+    ended: Option<String>,
+    ended_event: Option<i64>,
 }
 
 impl TryFrom<WatchRow> for ControlWatch {
@@ -116,11 +176,20 @@ impl TryFrom<WatchRow> for ControlWatch {
             wake_delivered_at: r.wake_delivered_at,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            condition: r.condition.map(|t| serde_json::from_str(&t).context("a watch's condition is not JSON")).transpose()?,
+            condition_base: r.condition_base.map(|t| serde_json::from_str(&t).context("a watch's baseline is not JSON")).transpose()?,
+            every_secs: r.every_secs,
+            deadline: r.deadline,
+            next_check_at: r.next_check_at,
+            probe_errors: r.probe_errors,
+            ended: r.ended,
+            ended_event: r.ended_event,
         })
     }
 }
 
-const COLS: &str = "id, session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, pending_since, pending_kind, woke_for, woke_at, wake_attempt_at, wake_delivered_at, created_at, updated_at";
+const COLS: &str = "id, session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, pending_since, pending_kind, woke_for, woke_at, wake_attempt_at, wake_delivered_at, created_at, updated_at, \
+    condition, condition_base, every_secs, deadline, next_check_at, probe_errors, ended, ended_event";
 
 /// How long one delivery attempt owns the wake before another may resume it.
 pub const WAKE_ATTEMPT_LEASE_SECS: i64 = 60;
@@ -131,6 +200,12 @@ impl Storage {
     /// retry returns the watch as it stands (eyes-2, Plan 5c review). A new
     /// watch starts at `initial_cursor` — the journal's current end, so no
     /// history wakes it.
+    ///
+    /// The cap ([`MAX_WATCHES_PER_CONTROLLER`], event and condition watches
+    /// counted together) and the rule that an id names one kind of watch are
+    /// the statements' own: an existing event watch is updated without the
+    /// cap, a new one is inserted only while the controller holds fewer, and
+    /// an id a condition watch holds is refused.
     pub async fn upsert_control_watch(
         &self,
         session_id: &str,
@@ -145,26 +220,237 @@ impl Storage {
         let targets_json = targets.map(serde_json::to_string).transpose()?;
         let kinds_json = kinds.map(serde_json::to_string).transpose()?;
         let now = now_utc();
-        sqlx::query(
-            "INSERT INTO control_watches (session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(participant_id, request_id) DO UPDATE SET targets = excluded.targets, kinds = excluded.kinds, \
-             wake = excluded.wake, updated_at = excluded.updated_at",
-        )
-        .bind(session_id)
-        .bind(participant_id)
-        .bind(slug)
-        .bind(request_id)
-        .bind(targets_json)
-        .bind(kinds_json)
-        .bind(wake as i64)
-        .bind(initial_cursor)
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .context("saving a control watch")?;
+        let update = || {
+            sqlx::query(
+                "UPDATE control_watches SET targets = ?, kinds = ?, wake = ?, updated_at = ? \
+                 WHERE participant_id = ? AND request_id = ? AND condition IS NULL",
+            )
+            .bind(&targets_json)
+            .bind(&kinds_json)
+            .bind(wake as i64)
+            .bind(&now)
+            .bind(participant_id)
+            .bind(request_id)
+        };
+        if update().execute(&self.pool).await.context("saving a control watch")?.rows_affected() == 0 {
+            let inserted = sqlx::query(
+                "INSERT INTO control_watches (session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, created_at, updated_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE (SELECT COUNT(*) FROM control_watches WHERE participant_id = ?) < ? \
+                 AND NOT EXISTS (SELECT 1 FROM control_watches WHERE participant_id = ? AND request_id = ?)",
+            )
+            .bind(session_id)
+            .bind(participant_id)
+            .bind(slug)
+            .bind(request_id)
+            .bind(&targets_json)
+            .bind(&kinds_json)
+            .bind(wake as i64)
+            .bind(initial_cursor)
+            .bind(&now)
+            .bind(&now)
+            .bind(participant_id)
+            .bind(MAX_WATCHES_PER_CONTROLLER as i64)
+            .bind(participant_id)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .context("saving a control watch")?
+            .rows_affected();
+            if inserted == 0 {
+                match self.control_watch(participant_id, request_id).await? {
+                    None => anyhow::bail!("a controller holds at most {MAX_WATCHES_PER_CONTROLLER} watches, event and condition watches together; unwatch one first"),
+                    Some(w) if w.condition.is_some() => anyhow::bail!(
+                        "watch {request_id} is a condition watch: an id names one watch; unwatch it first to use the id for an event watch"
+                    ),
+                    // Created by a concurrent call under the same id: this call is its retry.
+                    Some(_) => {
+                        update().execute(&self.pool).await.context("saving a control watch")?;
+                    }
+                }
+            }
+        }
         self.control_watch(participant_id, request_id).await?.context("the watch just saved is missing")
+    }
+
+    /// Create a condition watch, or answer a retry of one (B3.1). An existing
+    /// row under the id is a retry only when its condition, check interval and
+    /// deadline are the ones asked and it has not ended; its `wake` follows the
+    /// retry. Anything else under the id — an event watch, another
+    /// condition, an ended one — is refused: unwatch first. The cap counts
+    /// both kinds and binds new rows only.
+    pub async fn upsert_condition_watch(&self, w: &NewConditionWatch<'_>) -> Result<ControlWatch> {
+        let condition = serde_json::to_string(w.condition)?;
+        let base = serde_json::to_string(w.base)?;
+        let now = now_utc();
+        let retry = || {
+            sqlx::query(
+                "UPDATE control_watches SET wake = ?, updated_at = ? \
+                 WHERE participant_id = ? AND request_id = ? AND condition = ? AND every_secs = ? AND deadline = ? AND ended IS NULL",
+            )
+            .bind(w.wake as i64)
+            .bind(&now)
+            .bind(w.participant_id)
+            .bind(w.request_id)
+            .bind(&condition)
+            .bind(w.every_secs)
+            .bind(w.deadline)
+        };
+        if retry().execute(&self.pool).await.context("saving a condition watch")?.rows_affected() == 0 {
+            let inserted = sqlx::query(
+                "INSERT INTO control_watches (session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, created_at, updated_at, \
+                 condition, condition_base, every_secs, deadline, next_check_at) \
+                 SELECT ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE (SELECT COUNT(*) FROM control_watches WHERE participant_id = ?) < ? \
+                 AND NOT EXISTS (SELECT 1 FROM control_watches WHERE participant_id = ? AND request_id = ?)",
+            )
+            .bind(w.session_id)
+            .bind(w.participant_id)
+            .bind(w.slug)
+            .bind(w.request_id)
+            .bind(w.wake as i64)
+            .bind(w.initial_cursor)
+            .bind(&now)
+            .bind(&now)
+            .bind(&condition)
+            .bind(&base)
+            .bind(w.every_secs)
+            .bind(w.deadline)
+            .bind(w.next_check_at)
+            .bind(w.participant_id)
+            .bind(MAX_WATCHES_PER_CONTROLLER as i64)
+            .bind(w.participant_id)
+            .bind(w.request_id)
+            .execute(&self.pool)
+            .await
+            .context("saving a condition watch")?
+            .rows_affected();
+            if inserted == 0 {
+                match self.control_watch(w.participant_id, w.request_id).await? {
+                    None => anyhow::bail!("a controller holds at most {MAX_WATCHES_PER_CONTROLLER} watches, event and condition watches together; unwatch one first"),
+                    Some(existing) => {
+                        // A concurrent create of this same request is this call's retry.
+                        if retry().execute(&self.pool).await.context("saving a condition watch")?.rows_affected() == 0 {
+                            let what = match (&existing.condition, &existing.ended) {
+                                (None, _) => "an event watch".to_string(),
+                                (Some(_), Some(ended)) => format!("a condition watch that has ended ({ended})"),
+                                (Some(_), None) => "a condition watch with another condition, interval or deadline".to_string(),
+                            };
+                            anyhow::bail!("watch {} is {what}: an id names one watch; unwatch it first", w.request_id);
+                        }
+                    }
+                }
+            }
+        }
+        self.control_watch(w.participant_id, w.request_id).await?.context("the watch just saved is missing")
+    }
+
+    /// The condition watches due for a check at `now`, `time` ones first (no
+    /// subprocess: a short time watch never waits behind another
+    /// controller's `gh`), then by controller and due time.
+    pub async fn due_condition_watches(&self, now: &str) -> Result<Vec<ControlWatch>> {
+        let rows: Vec<WatchRow> = sqlx::query_as(&format!(
+            "SELECT {COLS} FROM control_watches WHERE condition IS NOT NULL AND ended IS NULL AND next_check_at <= ? \
+             ORDER BY (json_extract(condition, '$.kind') = 'time') DESC, participant_id, next_check_at, id"
+        ))
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ControlWatch::try_from).collect()
+    }
+
+    /// A check that did not end the watch: when to look next, and the
+    /// consecutive probe errors so far (0 after a probe that answered).
+    pub async fn reschedule_condition_watch(&self, id: i64, next_check_at: &str, probe_errors: i64) -> Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE control_watches SET next_check_at = ?, probe_errors = ?, updated_at = ? WHERE id = ? AND ended IS NULL AND condition IS NOT NULL",
+        )
+        .bind(next_check_at)
+        .bind(probe_errors)
+        .bind(now_utc())
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// End a condition watch: its ONE control event and the watch's `ended`
+    /// mark in one transaction, the mark guarded by `ended IS NULL` — so two
+    /// passes, or a crash between them, write one event. `None` when the
+    /// watch had already ended or is gone (nothing written).
+    pub async fn end_condition_watch(&self, id: i64, outcome: &str, event: &super::NewControlEvent) -> Result<Option<super::ControlEvent>> {
+        let at = now_utc();
+        let mut tx = self.pool.begin().await?;
+        let event_id = sqlx::query(
+            "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&at)
+        .bind(&event.session_id)
+        .bind(&event.kind)
+        .bind(&event.agent)
+        .bind(&event.ref_id)
+        .bind(&event.detail)
+        .bind(&event.source_session)
+        .bind(&event.source_slug)
+        .execute(&mut *tx)
+        .await
+        .context("journaling a condition's end")?
+        .last_insert_rowid();
+        let marked = sqlx::query(
+            "UPDATE control_watches SET ended = ?, ended_event = ?, next_check_at = NULL, updated_at = ? \
+             WHERE id = ? AND ended IS NULL AND condition IS NOT NULL",
+        )
+        .bind(outcome)
+        .bind(event_id)
+        .bind(&at)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if marked == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(super::ControlEvent {
+            id: event_id,
+            at,
+            session_id: event.session_id.clone(),
+            kind: event.kind.clone(),
+            agent: event.agent.clone(),
+            ref_id: event.ref_id.clone(),
+            detail: event.detail.clone(),
+            source_session: event.source_session.clone(),
+            source_slug: event.source_slug.clone(),
+        }))
+    }
+
+    /// Waking condition watches that have ended and whose wake is not
+    /// delivered — the controllers a tick starts when they have no ring.
+    pub async fn ended_undelivered_condition_watches(&self) -> Result<Vec<ControlWatch>> {
+        let rows: Vec<WatchRow> = sqlx::query_as(&format!(
+            "SELECT w.{} FROM control_watches w JOIN sessions s ON s.id = w.session_id \
+             WHERE w.condition IS NOT NULL AND w.ended IS NOT NULL AND w.wake <> 0 AND w.pending_since IS NOT NULL \
+             AND (w.woke_for IS NULL OR w.woke_for <> w.pending_since OR w.wake_delivered_at IS NULL) \
+             AND s.closed_at IS NULL AND s.archived = 0 ORDER BY w.id",
+            COLS.replace(", ", ", w.")
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ControlWatch::try_from).collect()
+    }
+
+    /// One-shot removal: a condition watch whose ending event the cursor
+    /// covers is deleted (the journal row stays).
+    pub async fn remove_acknowledged_condition_watch(&self, id: i64) -> Result<bool> {
+        Ok(sqlx::query("DELETE FROM control_watches WHERE id = ? AND ended_event IS NOT NULL AND cursor >= ended_event")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            > 0)
     }
 
     pub async fn control_watch(&self, participant_id: i64, request_id: &str) -> Result<Option<ControlWatch>> {
@@ -564,7 +850,8 @@ impl Storage {
     /// relaunch). Reads the kind kept on the watch, so a pending row retention
     /// swept still counts.
     pub async fn sessions_with_pending_attention_watch(&self) -> Result<Vec<String>> {
-        let placeholders = ATTENTION_KINDS.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let kinds: Vec<&str> = ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect();
+        let placeholders = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!(
             "SELECT DISTINCT w.session_id FROM control_watches w \
              JOIN sessions s ON s.id = w.session_id \
@@ -573,8 +860,8 @@ impl Storage {
              AND s.closed_at IS NULL AND w.pending_kind IN ({placeholders}) ORDER BY w.session_id"
         );
         let mut query = sqlx::query_as::<_, (String,)>(&sql);
-        for kind in ATTENTION_KINDS {
-            query = query.bind(*kind);
+        for kind in kinds {
+            query = query.bind(kind);
         }
         Ok(query.fetch_all(&self.pool).await?.into_iter().map(|(id,)| id).collect())
     }

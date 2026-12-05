@@ -1,0 +1,1136 @@
+//! Condition watches (Stage B item 3, B3.1): a watch on a condition the host
+//! checks itself, so a controller waiting on a CI run, a ref, a path, a
+//! process or a time is woken when it holds instead of guessing a countdown.
+//!
+//! **What a condition is.** `app_control watch {request_id, condition,
+//! deadline, every_secs?, wake?}` with one of `ci_run {repo_path, run_id}`,
+//! `git_ref {repo_path, ref, from?}`, `path {path, until}`, `process {pid}`,
+//! `time {at}`. The host reads it with commands it builds itself from typed
+//! fields (`gh run view <u64> --repo <owner/name resolved from origin>`,
+//! `git rev-parse --verify --quiet <ref>^{commit}` on a ref that cannot be an
+//! option, a stat, the kernel's start time of a pid): nothing the controller
+//! passes runs as a command. A registration reads what it needs once (the
+//! repository, the ref's commit, the path's stat, the pid's start) and a
+//! read that fails refuses it, so nothing is created.
+//!
+//! **How it ends.** The scheduler tick (`spawn_scheduled_gate_runner`) starts
+//! a pass when none runs; a pass checks every due watch in turn, `time` first
+//! (no subprocess). Each check reads the clock afresh. A `time` watch is met
+//! once `at` has come — whenever that is observed, `at` being at or before the
+//! deadline. Any other kind past its deadline ends `expired` without a probe:
+//! a late probe cannot tell when its condition became true. A probe that
+//! errs is retried at `every_secs`; three in a row end the watch `failed`,
+//! and a probe that answers resets the count. The end is ONE control event
+//! (`condition_met` / `condition_expired` / `condition_failed`) under
+//! `condition:<request_id>`, written in one transaction with the watch's
+//! `ended` mark, then handed to the wake engine, which wakes the controller
+//! exactly as an event watch does (`control_watches`). Its `ref_id` is
+//! `<watch id>:<owner participant id>`; only that watch matches it, and only
+//! its owner reads it through `events` and `audit`.
+//!
+//! **A dormant controller.** A condition can end while its controller's
+//! session has no ring (after a restart, or a session that went dormant).
+//! The boot respawn counts pending `condition_*` events as attention; after
+//! boot each pass starts the session of a waking watch whose ending is not
+//! delivered and that has no ring — rechecking its grant and Pause at that
+//! moment, at most once a minute per watch and for 30 minutes after the
+//! ending (then the next boot's scan).
+
+use super::*;
+use crate::storage::{condition_event_ref, condition_event_session, ControlActor, ControlWatch, NewConditionWatch, NewControlEvent};
+use anyhow::Context;
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::Duration;
+
+/// The least check interval, in seconds; `ci_run` has its own.
+pub const MIN_EVERY_SECS: u64 = 30;
+/// The least check interval of a `ci_run` watch (one `gh` call each).
+pub const MIN_CI_EVERY_SECS: u64 = 60;
+/// The greatest check interval.
+pub const MAX_EVERY_SECS: u64 = 3600;
+/// The interval when none is asked.
+pub const DEFAULT_EVERY_SECS: u64 = 60;
+/// How far ahead a deadline may be.
+pub const MAX_DEADLINE_HOURS: i64 = 48;
+/// Consecutive probe errors that end a watch `failed`.
+pub const PROBE_ERRORS_TO_FAIL: i64 = 3;
+/// How much of an ending's detail is journaled.
+const DETAIL_BYTES: usize = 1000;
+/// A dormant controller's start is tried at most this often per watch…
+const START_RETRY: Duration = Duration::from_secs(60);
+/// …and for at most this long after the ending.
+const START_GIVE_UP_MINUTES: i64 = 30;
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathUntil {
+    Exists,
+    Gone,
+    Changed,
+}
+
+/// A condition as asked, with its paths made canonical. Stored as JSON on
+/// the watch; a retry is compared against it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Condition {
+    CiRun {
+        repo_path: String,
+        run_id: u64,
+    },
+    GitRef {
+        repo_path: String,
+        #[serde(rename = "ref")]
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    Path {
+        path: String,
+        until: PathUntil,
+    },
+    Process {
+        pid: u32,
+    },
+    Time {
+        at: String,
+    },
+}
+
+impl Condition {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::CiRun { .. } => "ci_run",
+            Self::GitRef { .. } => "git_ref",
+            Self::Path { .. } => "path",
+            Self::Process { .. } => "process",
+            Self::Time { .. } => "time",
+        }
+    }
+}
+
+/// A path's state as a probe sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stat {
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<u64>,
+}
+
+/// What the host read at registration, and the commands it runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Baseline {
+    /// A `ci_run`'s `owner/name`, from the repository's `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<Stat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// The exact reads, as the audit records them.
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+/// A CI run as `gh run view` answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiRun {
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub jobs: Vec<(String, Option<String>)>,
+}
+
+/// What reads a condition's world. The host's own is [`HostProbe`]; a test
+/// puts a fake on the bridge.
+pub trait ConditionProbe: Send + Sync {
+    /// `owner/name` of the repository's GitHub `origin`, with `gh` present.
+    fn github_repo<'a>(&'a self, repo_dir: &'a Path) -> BoxFuture<'a, Result<String>>;
+    fn ci_run<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, run_id: u64) -> BoxFuture<'a, Result<CiRun>>;
+    fn rev_parse<'a>(&'a self, repo_dir: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>>;
+    fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>>;
+    /// The process's start time, `None` when the pid runs nothing.
+    fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>>;
+}
+
+/// The host's reads.
+pub struct HostProbe;
+
+fn first_line(text: &str) -> String {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
+impl ConditionProbe for HostProbe {
+    fn github_repo<'a>(&'a self, repo_dir: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let github = crate::meeting::github::resolve(repo_dir)
+                .await
+                .context("the repository's origin is not a GitHub repository, or gh is not installed")?;
+            Ok(format!("{}/{}", github.owner, github.name))
+        })
+    }
+
+    fn ci_run<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, run_id: u64) -> BoxFuture<'a, Result<CiRun>> {
+        Box::pin(async move {
+            let gh = crate::meeting::github::find_gh().context("gh is not installed")?;
+            let mut cmd = crate::process::tokio_command(&gh);
+            cmd.current_dir(repo_dir).args(["run", "view", &run_id.to_string(), "--repo", repo, "--json", "status,conclusion,jobs"]);
+            let out = crate::meeting::external::run_bounded(cmd, 1024 * 1024, GH_TIMEOUT).await.context("gh run view")?;
+            anyhow::ensure!(out.code == Some(0), "gh run view failed: {}", first_line(&out.stderr));
+            let value: serde_json::Value = serde_json::from_slice(&out.stdout).context("gh run view answered no JSON")?;
+            let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            Ok(CiRun {
+                status: text(&value["status"]).context("gh run view answered no status")?,
+                conclusion: text(&value["conclusion"]),
+                jobs: value["jobs"]
+                    .as_array()
+                    .map(|jobs| jobs.iter().map(|j| (text(&j["name"]).unwrap_or_default(), text(&j["conclusion"]))).collect())
+                    .unwrap_or_default(),
+            })
+        })
+    }
+
+    fn rev_parse<'a>(&'a self, repo_dir: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let mut cmd = crate::meeting::history::git(repo_dir);
+            cmd.args(["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")]);
+            let out = crate::meeting::external::run_bounded(cmd, 4096, GIT_TIMEOUT).await.context("git rev-parse")?;
+            anyhow::ensure!(out.code == Some(0), "{reference} does not resolve to a commit in {}", repo_dir.display());
+            let rev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            anyhow::ensure!(!rev.is_empty(), "git rev-parse answered nothing for {reference}");
+            Ok(rev)
+        })
+    }
+
+    fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>> {
+        Box::pin(async move {
+            match tokio::fs::metadata(path).await {
+                Ok(meta) => Ok(Stat {
+                    exists: true,
+                    size: Some(meta.len()),
+                    mtime_ns: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64),
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stat { exists: false, size: None, mtime_ns: None }),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("{} could not be read", path.display()))),
+            }
+        })
+    }
+
+    fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            {
+                tokio::task::spawn_blocking(move || crate::restart::procs::observe(pid))
+                    .await
+                    .context("the process read did not finish")?
+                    .map(|seen| seen.map(|(process, _)| process.start))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                anyhow::bail!("process conditions are unavailable on this platform")
+            }
+        })
+    }
+}
+
+/// An RFC 3339 instant, in UTC with milliseconds.
+fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn parse_instant(field: &str, text: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .with_context(|| format!("{field} must be an RFC 3339 instant such as 2026-12-06T01:30:00Z"))
+}
+
+/// A ref the host may pass to `git rev-parse`: never an option, no space or
+/// control character.
+fn valid_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 200
+        && !reference.starts_with('-')
+        && !reference.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn cut(text: &str) -> String {
+    let redacted = crate::policy::secret_scan::redact(text);
+    let end = crate::text::floor_char_boundary(&redacted, DETAIL_BYTES.min(redacted.len()));
+    redacted[..end].to_string()
+}
+
+/// What one check found.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Met(String),
+    NotMet,
+    Expired,
+    ProbeError(String),
+}
+
+/// A condition's absolute path, as the host reads it.
+async fn canonical_repo(field: &str, repo_path: &str) -> Result<PathBuf> {
+    let path = Path::new(repo_path);
+    anyhow::ensure!(path.is_absolute(), "{field} must be an absolute path");
+    tokio::fs::canonicalize(path).await.with_context(|| format!("{field} {repo_path} cannot be read"))
+}
+
+impl SignalingBridge {
+    /// The condition clock: now, shifted by a test.
+    pub(crate) fn condition_now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::seconds(self.condition_clock_offset_secs.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn condition_probe(&self) -> Arc<dyn ConditionProbe> {
+        Arc::clone(self.condition_probe.get_or_init(|| Arc::new(HostProbe)))
+    }
+
+    /// `app_control watch` with a `condition`: validate, read what the
+    /// condition needs once, recheck the caller's claim (`recheck`) right
+    /// before the write, and save it — or answer a retry. `audit` is the
+    /// call's audit row: its detail records the exact reads beside the
+    /// request id.
+    pub(crate) async fn control_condition_watch_upsert(
+        &self,
+        storage: &Storage,
+        actor: &ControlActor,
+        request_id: &str,
+        condition: Condition,
+        deadline: Option<String>,
+        every_secs: Option<u64>,
+        wake: bool,
+        recheck: &(dyn Fn() -> Result<()> + Send + Sync),
+        audit: Option<i64>,
+    ) -> Result<ControlWatch> {
+        anyhow::ensure!(!request_id.trim().is_empty() && request_id.len() <= 120, "request_id must be 1–120 characters");
+        let now = self.condition_now();
+        let deadline = parse_instant("deadline", deadline.as_deref().context("a condition watch needs a deadline (RFC 3339 UTC, at most 48 hours ahead)")?)?;
+        anyhow::ensure!(deadline > now, "the deadline {} has passed", stamp(deadline));
+        anyhow::ensure!(deadline <= now + chrono::Duration::hours(MAX_DEADLINE_HOURS), "the deadline is more than {MAX_DEADLINE_HOURS} hours ahead");
+        let least = if matches!(condition, Condition::CiRun { .. }) { MIN_CI_EVERY_SECS } else { MIN_EVERY_SECS };
+        let every = every_secs.unwrap_or(DEFAULT_EVERY_SECS.max(least));
+        anyhow::ensure!((least..=MAX_EVERY_SECS).contains(&every), "every_secs must be {least}–{MAX_EVERY_SECS} for a {} condition", condition.kind());
+        let probe = self.condition_probe();
+        let mut base = Baseline::default();
+        let (condition, next) = match condition {
+            Condition::CiRun { repo_path, run_id } => {
+                anyhow::ensure!(run_id > 0, "run_id must be a positive whole number");
+                let repo_dir = canonical_repo("repo_path", &repo_path).await?;
+                let repo = probe.github_repo(&repo_dir).await?;
+                base.commands.push(format!("gh run view {run_id} --repo {repo} --json status,conclusion,jobs (in {})", repo_dir.display()));
+                base.repo = Some(repo);
+                (Condition::CiRun { repo_path: repo_dir.display().to_string(), run_id }, now)
+            }
+            Condition::GitRef { repo_path, reference, from } => {
+                anyhow::ensure!(valid_reference(&reference), "ref must be 1–200 characters, not start with '-', and hold no space or control character");
+                if let Some(from) = &from {
+                    anyhow::ensure!(!from.trim().is_empty() && from.len() <= 200, "from must be 1–200 characters");
+                }
+                let repo_dir = canonical_repo("repo_path", &repo_path).await?;
+                let rev = probe.rev_parse(&repo_dir, &reference).await?;
+                base.commands.push(format!("git -C {} rev-parse --verify --quiet {reference}^{{commit}}", repo_dir.display()));
+                base.rev = Some(rev);
+                (Condition::GitRef { repo_path: repo_dir.display().to_string(), reference, from }, now)
+            }
+            Condition::Path { path, until } => {
+                anyhow::ensure!(Path::new(&path).is_absolute(), "path must be an absolute path");
+                base.stat = Some(probe.stat(Path::new(&path)).await?);
+                base.commands.push(format!("stat {path}"));
+                (Condition::Path { path, until }, now)
+            }
+            Condition::Process { pid } => {
+                anyhow::ensure!(cfg!(unix), "process conditions are unavailable on this platform");
+                anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "pid must be a positive process id");
+                let start = probe.process_start(pid).await?.with_context(|| format!("process {pid} is not running"))?;
+                base.commands.push(format!("the start time of process {pid} (proc_pidinfo)"));
+                base.start = Some(start);
+                (Condition::Process { pid }, now + chrono::Duration::seconds(every as i64))
+            }
+            Condition::Time { at } => {
+                let at = parse_instant("at", &at)?;
+                anyhow::ensure!(at > now, "at {} has passed", stamp(at));
+                anyhow::ensure!(at <= deadline, "at must be at or before the deadline");
+                (Condition::Time { at: stamp(at) }, at)
+            }
+        };
+        // The claim may have changed while the reads above ran: a Pause, a
+        // replaced runtime or a revoked grant wins over this write.
+        recheck()?;
+        let condition_json = serde_json::to_value(&condition)?;
+        let base_json = serde_json::to_value(&base)?;
+        let watch = storage
+            .upsert_condition_watch(&NewConditionWatch {
+                session_id: &actor.session_id,
+                participant_id: actor.participant_id,
+                slug: &actor.slug,
+                request_id,
+                condition: &condition_json,
+                base: &base_json,
+                every_secs: every as i64,
+                deadline: &stamp(deadline),
+                next_check_at: &stamp(next),
+                wake,
+                initial_cursor: storage.max_control_event_id().await?,
+            })
+            .await?;
+        if let Some(audit) = audit {
+            let detail = json!({"request_id": request_id, "condition": condition_json, "deadline": watch.deadline, "every_secs": every, "commands": base.commands});
+            let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'")
+                .bind(detail.to_string())
+                .bind(audit)
+                .execute(storage.pool())
+                .await;
+        }
+        Ok(watch)
+    }
+
+    /// The scheduler tick's half: start a condition pass unless one runs.
+    pub fn spawn_condition_pass(self: &Arc<Self>) {
+        if self.conditions_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let bridge = Arc::clone(self);
+        tokio::spawn(async move {
+            struct Done(Arc<SignalingBridge>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.conditions_running.store(false, Ordering::Release);
+                }
+            }
+            let done = Done(bridge);
+            done.0.run_condition_pass().await;
+        });
+    }
+
+    /// One pass: every due condition watch checked in turn, then the
+    /// dormant controllers of undelivered endings started.
+    pub(crate) async fn run_condition_pass(&self) {
+        let Some(storage) = self.storage_handle().await else { return };
+        match storage.due_condition_watches(&stamp(self.condition_now())).await {
+            Ok(due) => {
+                for watch in due {
+                    self.check_condition(&storage, watch).await;
+                }
+            }
+            Err(e) => tracing::warn!(?e, "could not list the due condition watches"),
+        }
+        self.start_dormant_condition_controllers(&storage).await;
+    }
+
+    async fn check_condition(&self, storage: &Storage, watch: ControlWatch) {
+        let actor = match storage.controller_actor(&watch.session_id, &watch.slug).await {
+            Ok(actor) => actor,
+            Err(e) => {
+                let text = e.to_string();
+                if super::control_watches::confirmed_loss(&text) {
+                    super::control_watches::WatchEngine::new().drop_watch(storage, &watch, &text).await;
+                }
+                return;
+            }
+        };
+        let parsed = watch
+            .condition
+            .clone()
+            .context("no condition")
+            .and_then(|c| serde_json::from_value::<Condition>(c).context("the stored condition cannot be read"))
+            .and_then(|c| {
+                let base = serde_json::from_value::<Baseline>(watch.condition_base.clone().unwrap_or_default()).context("the stored baseline cannot be read")?;
+                let deadline = parse_instant("deadline", watch.deadline.as_deref().unwrap_or(""))?;
+                Ok((c, base, deadline))
+            });
+        let (condition, base, deadline) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.end_condition(storage, &watch, &actor, &Baseline::default(), "failed", &format!("{e:#}")).await;
+                return;
+            }
+        };
+        // A fresh clock for each row: the rows before it may have waited on `gh`.
+        let now = self.condition_now();
+        let verdict = self.evaluate(&condition, &base, deadline, now).await;
+        let every = chrono::Duration::seconds(watch.every_secs.unwrap_or(DEFAULT_EVERY_SECS as i64).max(1));
+        let next = match &condition {
+            Condition::Time { at } => parse_instant("at", at).unwrap_or(now + every),
+            _ => (now + every).min(deadline),
+        };
+        match verdict {
+            Verdict::Met(detail) => self.end_condition(storage, &watch, &actor, &base, "met", &detail).await,
+            Verdict::Expired => {
+                let detail = format!("the deadline {} passed without the condition (last look {})", stamp(deadline), stamp(now));
+                self.end_condition(storage, &watch, &actor, &base, "expired", &detail).await
+            }
+            Verdict::NotMet => {
+                if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), 0).await {
+                    tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
+                }
+            }
+            Verdict::ProbeError(line) => {
+                let errors = watch.probe_errors + 1;
+                if errors >= PROBE_ERRORS_TO_FAIL {
+                    let detail = format!("{errors} consecutive probe errors; last: {line}");
+                    self.end_condition(storage, &watch, &actor, &base, "failed", &detail).await;
+                } else {
+                    tracing::info!(watch = watch.id, errors, %line, "a condition probe failed; retried at the next check");
+                    if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), errors).await {
+                        tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
+                    }
+                }
+            }
+        }
+    }
+
+    /// One look at a condition. A `time` watch is met once `at` has come,
+    /// whenever that is seen; any other kind past its deadline is expired
+    /// without a probe.
+    async fn evaluate(&self, condition: &Condition, base: &Baseline, deadline: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Verdict {
+        if let Condition::Time { at } = condition {
+            return match parse_instant("at", at) {
+                Ok(at) if now >= at => Verdict::Met(format!("the time {} came (seen {})", stamp(at), stamp(now))),
+                Ok(_) => Verdict::NotMet,
+                Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
+            };
+        }
+        if now > deadline {
+            return Verdict::Expired;
+        }
+        let probe = self.condition_probe();
+        let looked: Result<Option<String>> = async {
+            Ok(match condition {
+                Condition::CiRun { repo_path, run_id } => {
+                    let repo = base.repo.as_deref().context("the run's repository was not recorded")?;
+                    let run = probe.ci_run(Path::new(repo_path), repo, *run_id).await?;
+                    (run.status == "completed").then(|| {
+                        let jobs: Vec<String> =
+                            run.jobs.iter().map(|(name, conclusion)| format!("{name} {}", conclusion.as_deref().unwrap_or("none"))).collect();
+                        format!(
+                            "CI run {run_id} of {repo} completed: {}; jobs: {}",
+                            run.conclusion.as_deref().unwrap_or("none"),
+                            if jobs.is_empty() { "none".to_string() } else { jobs.join(", ") }
+                        )
+                    })
+                }
+                Condition::GitRef { repo_path, reference, from } => {
+                    let old = from.clone().or_else(|| base.rev.clone()).context("the ref's first commit was not recorded")?;
+                    let new = probe.rev_parse(Path::new(repo_path), reference).await?;
+                    (new != old).then(|| format!("{reference} in {repo_path} moved: {old} -> {new}"))
+                }
+                Condition::Path { path, until } => {
+                    let seen = probe.stat(Path::new(path)).await?;
+                    match until {
+                        PathUntil::Exists => seen.exists.then(|| format!("{path} exists")),
+                        PathUntil::Gone => (!seen.exists).then(|| format!("{path} is gone")),
+                        PathUntil::Changed => (Some(&seen) != base.stat.as_ref()).then(|| match (base.stat.as_ref().is_some_and(|s| s.exists), seen.exists) {
+                            (false, true) => format!("{path} appeared"),
+                            (true, false) => format!("{path} is gone"),
+                            _ => format!("{path} changed (size {} bytes)", seen.size.unwrap_or(0)),
+                        }),
+                    }
+                }
+                Condition::Process { pid } => match probe.process_start(*pid).await? {
+                    None => Some(format!("process {pid} has ended")),
+                    Some(start) if Some(&start) != base.start.as_ref() => Some(format!("process {pid} has ended; the pid now runs another process")),
+                    Some(_) => None,
+                },
+                Condition::Time { .. } => None,
+            })
+        }
+        .await;
+        match looked {
+            Ok(Some(detail)) => Verdict::Met(detail),
+            Ok(None) => Verdict::NotMet,
+            Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
+        }
+    }
+
+    /// Write the ending's one event (with the watch's `ended` mark), record
+    /// it in the audit, and hand it to the wake engine.
+    async fn end_condition(&self, storage: &Storage, watch: &ControlWatch, actor: &ControlActor, base: &Baseline, outcome: &str, detail: &str) {
+        let event = NewControlEvent {
+            session_id: condition_event_session(&watch.request_id),
+            kind: format!("condition_{outcome}"),
+            agent: Some(watch.slug.clone()),
+            ref_id: Some(condition_event_ref(watch.id, watch.participant_id)),
+            detail: Some(cut(detail)),
+            source_session: Some(watch.session_id.clone()),
+            source_slug: None,
+        };
+        let written = match storage.end_condition_watch(watch.id, outcome, &event).await {
+            Ok(Some(written)) => written,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(?e, watch = watch.id, "a condition's end could not be written; the next pass looks again");
+                return;
+            }
+        };
+        tracing::info!(watch = watch.id, session = %watch.session_id, request_id = %watch.request_id, outcome, "condition watch ended");
+        if let Ok(audit) = storage.start_control_audit(actor, None, &event.kind).await {
+            let detail = json!({"request_id": watch.request_id, "event": written.id, "commands": base.commands, "detail": event.detail});
+            let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'")
+                .bind(detail.to_string())
+                .bind(audit)
+                .execute(storage.pool())
+                .await;
+            let _ = storage.finish_control_audit(audit, None).await;
+        }
+        super::control_watches::WatchEngine::new().on_event(self, storage, &written).await;
+    }
+
+    /// Start the dormant controller of a waking condition watch whose ending
+    /// is not delivered, as the boot respawn does — rechecked at the moment:
+    /// the session open (the query), the grant, no Pause; at most once a
+    /// minute per watch and for 30 minutes after the ending. A refusal (the
+    /// restart barrier, a close under way) is tried again at a later pass.
+    async fn start_dormant_condition_controllers(&self, storage: &Storage) {
+        let rows = match storage.ended_undelivered_condition_watches().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(?e, "could not list the undelivered condition endings");
+                return;
+            }
+        };
+        if let Ok(mut starts) = self.condition_starts.lock() {
+            starts.retain(|id, _| rows.iter().any(|w| w.id == *id));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let Some(core) = self.app_state.get().and_then(Weak::upgrade) else { return };
+        let now = self.condition_now();
+        for watch in rows {
+            if self.session_sequencer.lock().await.contains_key(&watch.session_id) {
+                continue;
+            }
+            let Some(ended) = watch.ended_event else { continue };
+            let ended_at = match storage.control_event_by_id(ended).await {
+                Ok(Some(event)) => event.at,
+                _ => continue,
+            };
+            if parse_instant("at", &ended_at).is_ok_and(|at| now - at > chrono::Duration::minutes(START_GIVE_UP_MINUTES)) {
+                continue;
+            }
+            {
+                let Ok(mut starts) = self.condition_starts.lock() else { continue };
+                if starts.get(&watch.id).is_some_and(|tried| tried.elapsed() < START_RETRY) {
+                    continue;
+                }
+                starts.insert(watch.id, std::time::Instant::now());
+            }
+            if storage.controller_actor(&watch.session_id, &watch.slug).await.is_err() {
+                continue;
+            }
+            let paused = self.session_activity.lock().await.get(&watch.session_id).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
+            if paused {
+                continue;
+            }
+            match core.ensure_session_started(&watch.session_id).await {
+                Ok(()) => tracing::info!(session_id = %watch.session_id, watch = watch.id, "started a dormant controller for its condition's ending"),
+                Err(e) => tracing::warn!(session_id = %watch.session_id, watch = watch.id, ?e, "a dormant controller did not start for its condition's ending; tried again later"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::core::sequencer::SequencerCommand;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex as StdMutex;
+
+    /// A stand-in for the host's reads: each answers what the test set, and
+    /// a queued error answers the next probe of any kind.
+    #[derive(Default)]
+    pub(crate) struct FakeProbe {
+        pub(crate) errors: StdMutex<VecDeque<String>>,
+        pub(crate) ci: StdMutex<Option<CiRun>>,
+        pub(crate) revs: StdMutex<HashMap<String, String>>,
+        pub(crate) stats: StdMutex<HashMap<String, Stat>>,
+        pub(crate) procs: StdMutex<HashMap<u32, Option<String>>>,
+        pub(crate) calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeProbe {
+        fn next_error(&self) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.errors.lock().unwrap().pop_front() {
+                Some(e) => Err(anyhow::anyhow!(e)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl ConditionProbe for FakeProbe {
+        fn github_repo<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Ok("owner/repo".to_string()) })
+        }
+        fn ci_run<'a>(&'a self, _: &'a Path, _: &'a str, _: u64) -> BoxFuture<'a, Result<CiRun>> {
+            Box::pin(async move {
+                self.next_error()?;
+                Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), conclusion: None, jobs: vec![] }))
+            })
+        }
+        fn rev_parse<'a>(&'a self, _: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                self.next_error()?;
+                self.revs.lock().unwrap().get(reference).cloned().with_context(|| format!("{reference} does not resolve"))
+            })
+        }
+        fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>> {
+            Box::pin(async move {
+                self.next_error()?;
+                Ok(self.stats.lock().unwrap().get(&path.display().to_string()).cloned().unwrap_or(Stat { exists: false, size: None, mtime_ns: None }))
+            })
+        }
+        fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move {
+                self.next_error()?;
+                Ok(self.procs.lock().unwrap().get(&pid).cloned().flatten())
+            })
+        }
+    }
+
+    pub(crate) struct Rig {
+        pub(crate) bridge: Arc<SignalingBridge>,
+        pub(crate) storage: Storage,
+        pub(crate) rx: tokio::sync::mpsc::Receiver<SequencerCommand>,
+        #[allow(dead_code)]
+        pub(crate) tracker: Arc<crate::core::activity::ActivityTracker>,
+        pub(crate) probe: Arc<FakeProbe>,
+        pub(crate) actor: ControlActor,
+        pub(crate) repo: String,
+    }
+
+    /// Controller session `c` (hands granted, ring registered, tracker idle)
+    /// beside a target session `t`, over `storage`; the probe is a fake.
+    pub(crate) async fn rig_on(storage: Storage, fresh: bool) -> Rig {
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        if fresh {
+            for (id, title) in [("c", "controller"), ("t", "target"), ("d", "other controller")] {
+                storage.create_session(id, title, None).await.unwrap();
+                storage.ensure_session_roster(id, 2).await.unwrap();
+            }
+            sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+            sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id IN ('c', 'd') AND slug = 'hands'")
+                .execute(storage.pool())
+                .await
+                .unwrap();
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        bridge.register_session_sequencer("c".into(), tx).await;
+        let awaiting = Arc::new(AtomicBool::new(false));
+        bridge.register_session_awaiting("c".into(), Arc::clone(&awaiting)).await;
+        let tracker = crate::core::activity::ActivityTracker::new("c", awaiting, bridge.clone(), vec!["hands".into(), "eyes".into()]);
+        bridge.register_session_activity("c".into(), Arc::downgrade(&tracker)).await;
+        bridge.watch_min_gap_secs.store(0, Ordering::Relaxed);
+        let probe = Arc::new(FakeProbe::default());
+        let _ = bridge.condition_probe.set(probe.clone());
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let repo = std::env::temp_dir().canonicalize().unwrap().display().to_string();
+        Rig { bridge, storage, rx, tracker, probe, actor, repo }
+    }
+
+    pub(crate) async fn rig() -> Rig {
+        rig_on(Storage::memory().await.unwrap(), true).await
+    }
+
+    pub(crate) fn ahead(r: &Rig, secs: i64) -> String {
+        stamp(r.bridge.condition_now() + chrono::Duration::seconds(secs))
+    }
+
+    pub(crate) fn shift(r: &Rig, secs: i64) {
+        r.bridge.condition_clock_offset_secs.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    fn ok() -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) async fn register(r: &Rig, request_id: &str, condition: serde_json::Value, deadline: &str, every: Option<u64>, wake: bool) -> Result<ControlWatch> {
+        let condition: Condition = serde_json::from_value(condition)?;
+        r.bridge
+            .control_condition_watch_upsert(&r.storage, &r.actor, request_id, condition, Some(deadline.to_string()), every, wake, &ok, None)
+            .await
+    }
+
+    pub(crate) async fn watch(r: &Rig, request_id: &str) -> Option<ControlWatch> {
+        r.storage.control_watch(r.actor.participant_id, request_id).await.unwrap()
+    }
+
+    /// The condition rows the journal holds.
+    pub(crate) async fn endings(r: &Rig) -> Vec<crate::storage::ControlEvent> {
+        r.storage
+            .control_events_page(0, None, None, 100)
+            .await
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|e| e.session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX))
+            .collect()
+    }
+
+    pub(crate) fn host_wakes(rx: &mut tokio::sync::mpsc::Receiver<SequencerCommand>) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let SequencerCommand::HostWake { watch_id, pending, .. } = cmd {
+                out.push((watch_id, pending));
+            }
+        }
+        out
+    }
+
+    /// Each kind is met by what it names, the ending is ONE event under
+    /// `condition:<request_id>` that wakes the controller, and the detail says
+    /// what happened.
+    #[tokio::test]
+    async fn every_kind_is_met_by_what_it_names_and_wakes_its_controller_once() {
+        let mut r = rig().await;
+        let deadline = ahead(&r, 3600);
+        // ci_run: in progress, then completed with its jobs.
+        let ci = register(&r, "ci", json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47}), &deadline, None, true).await.unwrap();
+        assert_eq!(ci.every_secs, Some(60));
+        r.bridge.run_condition_pass().await;
+        assert!(endings(&r).await.is_empty(), "in progress: not met");
+        assert!(watch(&r, "ci").await.unwrap().next_check_at > ci.next_check_at, "rescheduled");
+        *r.probe.ci.lock().unwrap() = Some(CiRun {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            jobs: vec![("ubuntu".into(), Some("success".into())), ("macos".into(), Some("success".into()))],
+        });
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.len(), 1, "{ended:#?}");
+        assert_eq!((ended[0].session_id.as_str(), ended[0].kind.as_str()), ("condition:ci", "condition_met"));
+        assert_eq!(ended[0].detail.as_deref(), Some("CI run 47 of owner/repo completed: success; jobs: ubuntu success, macos success"));
+        assert_eq!(ended[0].ref_id, Some(format!("{}:{}", ci.id, r.actor.participant_id)));
+        let w = watch(&r, "ci").await.unwrap();
+        assert_eq!((w.ended.as_deref(), w.ended_event, w.pending_since), (Some("met"), Some(ended[0].id), Some(ended[0].id)));
+        assert_eq!(host_wakes(&mut r.rx), vec![(ci.id, ended[0].id)], "one wake for the ending");
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert!(rows.iter().any(|m| m.content.contains("watch ci woke hands") && m.content.contains("condition_met in condition:ci")), "the notice");
+        // A second pass writes nothing more.
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.len(), 1);
+
+        // git_ref from its first commit, and from an explicit `from`.
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "ref", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &deadline, Some(30), true).await.unwrap();
+        register(&r, "from", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main", "from": "zzz"}), &deadline, Some(30), true).await.unwrap();
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(), ["condition:ci", "condition:from"], "an explicit from differs at once");
+        assert!(ended[1].detail.as_deref().unwrap().ends_with("moved: zzz -> aaa"));
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        let moved = endings(&r).await.into_iter().find(|e| e.session_id == "condition:ref").expect("moved");
+        assert!(moved.detail.as_deref().unwrap().ends_with("moved: aaa -> bbb"), "{moved:?}");
+
+        // path: exists / gone / changed.
+        let file = "/nowhere/report.md";
+        register(&r, "exists", json!({"kind": "path", "path": file, "until": "exists"}), &deadline, Some(30), true).await.unwrap();
+        r.probe.stats.lock().unwrap().insert("/nowhere/kept".into(), Stat { exists: true, size: Some(4), mtime_ns: Some(1) });
+        register(&r, "gone", json!({"kind": "path", "path": "/nowhere/kept", "until": "gone"}), &deadline, Some(30), true).await.unwrap();
+        register(&r, "changed", json!({"kind": "path", "path": "/nowhere/kept", "until": "changed"}), &deadline, Some(30), true).await.unwrap();
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        assert!(!endings(&r).await.iter().any(|e| ["condition:exists", "condition:gone", "condition:changed"].contains(&e.session_id.as_str())));
+        r.probe.stats.lock().unwrap().insert(file.into(), Stat { exists: true, size: Some(10), mtime_ns: Some(2) });
+        r.probe.stats.lock().unwrap().insert("/nowhere/kept".into(), Stat { exists: true, size: Some(5), mtime_ns: Some(3) });
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        let detail = |s: &str| ended.iter().find(|e| e.session_id == s).and_then(|e| e.detail.clone());
+        assert_eq!(detail("condition:exists").as_deref(), Some("/nowhere/report.md exists"));
+        assert_eq!(detail("condition:changed").as_deref(), Some("/nowhere/kept changed (size 5 bytes)"));
+        assert_eq!(detail("condition:gone"), None, "still there");
+        r.probe.stats.lock().unwrap().remove("/nowhere/kept");
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.iter().find(|e| e.session_id == "condition:gone").and_then(|e| e.detail.clone()).as_deref(), Some("/nowhere/kept is gone"));
+    }
+
+    /// A process watch is met when its pid is gone or runs another process;
+    /// a time watch when its instant comes.
+    #[tokio::test]
+    async fn a_process_ends_by_exit_or_pid_reuse_and_a_time_by_its_instant() {
+        let r = rig().await;
+        let deadline = ahead(&r, 3600);
+        r.probe.procs.lock().unwrap().insert(41, Some("100.1".into()));
+        r.probe.procs.lock().unwrap().insert(42, Some("200.2".into()));
+        let p = register(&r, "p41", json!({"kind": "process", "pid": 41}), &deadline, Some(30), true).await.unwrap();
+        assert!(p.next_check_at.unwrap() > stamp(r.bridge.condition_now()), "alive now: the first look is one interval away");
+        register(&r, "p42", json!({"kind": "process", "pid": 42}), &deadline, Some(30), true).await.unwrap();
+        let at = ahead(&r, 120);
+        let t = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        assert_eq!(t.next_check_at.as_deref(), Some(at.as_str()), "a time watch looks at its instant");
+        assert!(register(&r, "dead", json!({"kind": "process", "pid": 43}), &deadline, Some(30), true).await.unwrap_err().to_string().contains("not running"));
+        r.probe.procs.lock().unwrap().insert(41, None);
+        r.probe.procs.lock().unwrap().insert(42, Some("300.3".into()));
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| (e.session_id.clone(), e.detail.clone().unwrap())).collect::<Vec<_>>(), [
+            ("condition:p41".to_string(), "process 41 has ended".to_string()),
+            ("condition:p42".to_string(), "process 42 has ended; the pid now runs another process".to_string()),
+        ]);
+        shift(&r, 90);
+        r.bridge.run_condition_pass().await;
+        let time = endings(&r).await.into_iter().find(|e| e.session_id == "condition:t").expect("the time came");
+        assert_eq!(time.kind, "condition_met");
+        assert!(time.detail.unwrap().starts_with(&format!("the time {at} came")));
+    }
+
+    /// The deadline: a time watch whose instant IS the deadline, seen late
+    /// (after a restart), is met; another kind past its deadline is expired
+    /// without a probe; a check never waits past the deadline.
+    #[tokio::test]
+    async fn a_late_time_is_met_and_a_late_probe_is_expired_without_running() {
+        let r = rig().await;
+        let deadline = ahead(&r, 600);
+        register(&r, "t", json!({"kind": "time", "at": deadline}), &deadline, None, true).await.unwrap();
+        *r.probe.ci.lock().unwrap() = Some(CiRun { status: "completed".into(), conclusion: Some("success".into()), jobs: vec![] });
+        let ci = register(&r, "ci", json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 9}), &deadline, Some(3600), true).await.unwrap();
+        assert_eq!(ci.every_secs, Some(3600));
+        // The first look is due now, then never later than the deadline.
+        *r.probe.ci.lock().unwrap() = None;
+        r.bridge.run_condition_pass().await;
+        assert_eq!(watch(&r, "ci").await.unwrap().next_check_at.as_deref(), Some(deadline.as_str()), "rescheduled to the deadline, not an hour on");
+        *r.probe.ci.lock().unwrap() = Some(CiRun { status: "completed".into(), conclusion: Some("success".into()), jobs: vec![] });
+        shift(&r, 900);
+        let calls = r.probe.calls.load(Ordering::SeqCst);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(r.probe.calls.load(Ordering::SeqCst), calls, "no probe after the deadline");
+        let ended = endings(&r).await;
+        let kind = |s: &str| ended.iter().find(|e| e.session_id == s).map(|e| e.kind.clone());
+        assert_eq!(kind("condition:t").as_deref(), Some("condition_met"), "at == deadline, seen late: met");
+        assert_eq!(kind("condition:ci").as_deref(), Some("condition_expired"), "a late positive probe proves nothing: expired");
+        assert!(ended.iter().find(|e| e.session_id == "condition:ci").unwrap().detail.as_deref().unwrap().starts_with(&format!("the deadline {deadline} passed")));
+    }
+
+    /// Probe errors: retried at every_secs; three in a row end the watch
+    /// `failed` with the count and the last line; an answering probe resets
+    /// the count; an error streak that reaches the deadline is expired.
+    #[tokio::test]
+    async fn three_probe_errors_in_a_row_fail_a_watch_and_an_answer_resets_the_count() {
+        let r = rig().await;
+        let deadline = ahead(&r, 3600);
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        // Two errors, then met → met.
+        register(&r, "two", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &deadline, Some(30), true).await.unwrap();
+        for n in 1..=2 {
+            r.probe.errors.lock().unwrap().push_back(format!("network blip {n}\nmore"));
+            r.bridge.run_condition_pass().await;
+            assert_eq!(watch(&r, "two").await.unwrap().probe_errors, n);
+            shift(&r, 31);
+        }
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.last().map(|e| e.kind.clone()).as_deref(), Some("condition_met"));
+        // Two errors, an answer that leaves it pending, two more errors → still pending, count 2.
+        register(&r, "reset", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &deadline, Some(30), true).await.unwrap();
+        let pass = |errs: usize| {
+            let r = &r;
+            async move {
+                for _ in 0..errs {
+                    r.probe.errors.lock().unwrap().push_back("blip".into());
+                }
+                r.bridge.run_condition_pass().await;
+                shift(r, 31);
+            }
+        };
+        pass(1).await;
+        pass(1).await;
+        assert_eq!(watch(&r, "reset").await.unwrap().probe_errors, 2);
+        pass(0).await;
+        assert_eq!(watch(&r, "reset").await.unwrap().probe_errors, 0, "an answer resets the count");
+        pass(1).await;
+        pass(1).await;
+        let w = watch(&r, "reset").await.unwrap();
+        assert_eq!((w.probe_errors, w.ended), (2, None), "two since the reset: still pending");
+        // A third in a row → failed, with the count and the last line.
+        r.probe.errors.lock().unwrap().push_back("gh: HTTP 502\nbody".into());
+        r.bridge.run_condition_pass().await;
+        let failed = endings(&r).await.into_iter().find(|e| e.session_id == "condition:reset").unwrap();
+        assert_eq!((failed.kind.as_str(), failed.detail.as_deref()), ("condition_failed", Some("3 consecutive probe errors; last: gh: HTTP 502")));
+        // An error streak that reaches the deadline is expired.
+        let near = ahead(&r, 60);
+        register(&r, "streak", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &near, Some(30), true).await.unwrap();
+        r.probe.errors.lock().unwrap().push_back("blip".into());
+        r.bridge.run_condition_pass().await;
+        r.probe.errors.lock().unwrap().push_back("blip".into());
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        shift(&r, 60);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.into_iter().find(|e| e.session_id == "condition:streak").map(|e| e.kind).as_deref(), Some("condition_expired"));
+    }
+
+    /// One-shot: the ack that covers the ending removes the watch; unwatch
+    /// removes one before its end and nothing is journaled; an ended watch
+    /// writes nothing twice even when its end is attempted again.
+    #[tokio::test]
+    async fn an_ack_covering_the_end_removes_the_watch_and_unwatch_writes_nothing() {
+        let mut r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let at = ahead(&r, 60);
+        let w = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        register(&r, "gone", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        assert!(r.bridge.control_watch_remove(&r.storage, &r.actor, "gone").await.unwrap());
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.len(), 1, "the unwatched one wrote nothing: {ended:#?}");
+        // A second end of the same watch writes nothing.
+        let again = NewControlEvent { session_id: "condition:t".into(), kind: "condition_met".into(), ..Default::default() };
+        assert!(r.storage.end_condition_watch(w.id, "met", &again).await.unwrap().is_none());
+        assert_eq!(endings(&r).await.len(), 1);
+        host_wakes(&mut r.rx);
+        let before = r.bridge.control_watch_ack(&r.storage, &r.actor, "t", ended[0].id - 1).await.unwrap();
+        assert!(watch(&r, "t").await.is_some(), "an ack short of the end keeps it: {before:?}");
+        let acked = r.bridge.control_watch_ack(&r.storage, &r.actor, "t", ended[0].id).await.unwrap();
+        assert_eq!((acked.cursor, acked.ended_event), (ended[0].id, Some(ended[0].id)));
+        assert!(watch(&r, "t").await.is_none(), "removed by the ack that covers its end");
+        assert_eq!(endings(&r).await.len(), 1, "the journal row stays");
+    }
+
+    /// Registration refuses what it cannot check, and the cap counts event
+    /// and condition watches together on new rows only.
+    #[tokio::test]
+    async fn registration_refusals_and_the_shared_cap() {
+        let r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let refused = |c: serde_json::Value, deadline: String, every: Option<u64>| {
+            let r = &r;
+            async move { register(r, "x", c, &deadline, every, true).await.unwrap_err().to_string() }
+        };
+        let ci = json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 1});
+        assert!(refused(ci.clone(), deadline.clone(), Some(30)).await.contains("every_secs must be 60–3600"));
+        assert!(refused(json!({"kind": "path", "path": "/a", "until": "exists"}), deadline.clone(), Some(29)).await.contains("every_secs must be 30–3600"));
+        assert!(refused(ci.clone(), ahead(&r, -1), None).await.contains("has passed"));
+        assert!(refused(ci.clone(), ahead(&r, 48 * 3600 + 60), None).await.contains("more than 48 hours"));
+        assert!(refused(json!({"kind": "path", "path": "relative/x", "until": "gone"}), deadline.clone(), None).await.contains("absolute"));
+        assert!(refused(json!({"kind": "ci_run", "repo_path": "relative", "run_id": 1}), deadline.clone(), None).await.contains("absolute"));
+        assert!(refused(json!({"kind": "git_ref", "repo_path": r.repo, "ref": "--output=/tmp/x"}), deadline.clone(), None).await.contains("not start with '-'"));
+        assert!(refused(json!({"kind": "git_ref", "repo_path": r.repo, "ref": "nope"}), deadline.clone(), None).await.contains("does not resolve"));
+        assert!(refused(json!({"kind": "time", "at": ahead(&r, 7200)}), deadline.clone(), None).await.contains("at or before the deadline"));
+        assert!(refused(json!({"kind": "time", "at": ahead(&r, -5)}), deadline.clone(), None).await.contains("has passed"));
+        assert!(serde_json::from_value::<Condition>(json!({"kind": "time", "at": deadline, "command": "rm"})).is_err(), "no unknown field");
+        assert!(r.storage.control_watches_for(r.actor.participant_id).await.unwrap().is_empty(), "nothing created by a refusal");
+        // A retry is answered; a changed condition under the id is refused.
+        let at = ahead(&r, 60);
+        let first = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        let retry = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, false).await.unwrap();
+        assert_eq!((retry.id, retry.wake), (first.id, false), "a retry, its wake following it");
+        assert!(register(&r, "t", json!({"kind": "time", "at": ahead(&r, 90)}), &deadline, None, true).await.unwrap_err().to_string().contains("another condition"));
+        assert!(r.bridge.control_watch_upsert(&r.storage, &r.actor, "t", None, None, true).await.unwrap_err().to_string().contains("is a condition watch"));
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "e", Some(vec!["t".into()]), None, true).await.unwrap();
+        assert!(register(&r, "e", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap_err().to_string().contains("is an event watch"));
+        // Fill to eight: two above, six more of both kinds.
+        for n in 0..3 {
+            register(&r, &format!("c{n}"), json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+            r.bridge.control_watch_upsert(&r.storage, &r.actor, &format!("e{n}"), Some(vec!["t".into()]), None, false).await.unwrap();
+        }
+        assert_eq!(r.storage.control_watches_for(r.actor.participant_id).await.unwrap().len(), 8);
+        assert!(register(&r, "ninth", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap_err().to_string().contains("at most 8"));
+        assert!(r.bridge.control_watch_upsert(&r.storage, &r.actor, "ninth", None, None, true).await.unwrap_err().to_string().contains("at most 8"));
+        // At capacity, a retry or an update of one of the eight passes.
+        register(&r, "c0", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "e0", Some(vec!["t".into()]), Some(vec!["message".into()]), true).await.unwrap();
+    }
+
+    /// Two controllers sharing a request id never cross; an event watch never
+    /// matches a condition's end; only the owner reads it through `events`
+    /// and `audit`.
+    #[tokio::test]
+    async fn a_conditions_end_is_its_owners_alone() {
+        let mut r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let other = r.storage.controller_actor("d", "hands").await.unwrap();
+        let at = ahead(&r, 60);
+        let mine = register(&r, "same", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        let theirs = r
+            .bridge
+            .control_condition_watch_upsert(&r.storage, &other, "same", Condition::Time { at: ahead(&r, 600) }, Some(deadline.clone()), None, true, &ok, None)
+            .await
+            .unwrap();
+        // An every-session watch of the other controller with every kind it may name.
+        let kinds: Vec<String> = crate::storage::WATCHABLE_KINDS.iter().map(|k| k.to_string()).collect();
+        r.bridge.control_watch_upsert(&r.storage, &other, "all", None, Some(kinds), false).await.unwrap();
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.len(), 1);
+        assert_eq!(watch(&r, "same").await.unwrap().pending_since, Some(ended[0].id));
+        let theirs = r.storage.control_watch_by_id(theirs.id).await.unwrap().unwrap();
+        assert_eq!((theirs.pending_since, theirs.ended), (None, None), "the other controller's same id is not armed by it");
+        assert_eq!(r.storage.control_watch(other.participant_id, "all").await.unwrap().unwrap().pending_since, None, "no event watch matches it");
+        assert!(!host_wakes(&mut r.rx).is_empty());
+        assert!(super::super::application_control::condition_row_visible(&ended[0], &r.actor));
+        assert!(!super::super::application_control::condition_row_visible(&ended[0], &other), "events hides it from another controller");
+        let _ = mine;
+        // The audit: the ending's row is withheld from another controller.
+        let audit = r.storage.control_audit_page(None, None).await.unwrap();
+        let row = audit.iter().find(|a| a.operation == "condition_met").expect("the ending's audit row");
+        assert!(row.detail.as_deref().unwrap().contains("\"request_id\":\"same\""));
+        let shown = super::super::application_control::audit_rows_shown(audit, &other);
+        let row = shown.iter().find(|a| a["operation"] == "condition_met").unwrap();
+        assert_eq!((row["detail"].clone(), row["detail_withheld"].is_string()), (serde_json::Value::Null, true));
+        let shown = super::super::application_control::audit_rows_shown(r.storage.control_audit_page(None, None).await.unwrap(), &r.actor);
+        assert!(shown.iter().find(|a| a["operation"] == "condition_met").unwrap()["detail"].is_string(), "the owner reads it");
+    }
+
+    /// The wake gap does not hold a condition watch's one wake: it has never
+    /// woken.
+    #[tokio::test]
+    async fn the_wake_gap_does_not_delay_a_conditions_one_wake() {
+        let mut r = rig().await;
+        r.bridge.watch_min_gap_secs.store(60, Ordering::Relaxed);
+        let deadline = ahead(&r, 3600);
+        register(&r, "t", json!({"kind": "time", "at": ahead(&r, 60)}), &deadline, None, true).await.unwrap();
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(host_wakes(&mut r.rx).len(), 1);
+    }
+
+    /// A pending condition watch survives a restart: a new bridge on the same
+    /// database finds it at its first pass and checks it.
+    #[tokio::test]
+    async fn a_pending_condition_survives_a_restart_and_the_first_pass_checks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bot-hq.db");
+        let storage = Storage::open(&db).await.unwrap();
+        // The example pair, as the in-memory test database installs it.
+        storage.install_role_preset().await.unwrap();
+        sqlx::query("UPDATE roles SET archived = 1 WHERE slug = 'agent'").execute(storage.pool()).await.unwrap();
+        let r = rig_on(storage, true).await;
+        let deadline = ahead(&r, 3600);
+        let at = ahead(&r, 60);
+        let w = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        let offset = r.bridge.condition_clock_offset_secs.load(Ordering::SeqCst);
+        drop(r);
+        let mut r = rig_on(Storage::open(&db).await.unwrap(), false).await;
+        r.bridge.condition_clock_offset_secs.store(offset + 61, Ordering::SeqCst);
+        assert_eq!(watch(&r, "t").await.unwrap().id, w.id, "the row survived");
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.len(), 1, "checked at the first pass");
+        assert_eq!(host_wakes(&mut r.rx).len(), 1);
+        // Not yet delivered: the boot respawn counts a condition's pending end
+        // as attention, so a dormant controller is started for it.
+        assert_eq!(r.storage.sessions_with_pending_attention_watch().await.unwrap(), vec!["c".to_string()]);
+    }
+}

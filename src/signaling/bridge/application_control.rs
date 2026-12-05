@@ -94,8 +94,13 @@ pub(crate) enum AppControlRequest {
         request_id: String,
         sessions: Option<Vec<String>>,
         kinds: Option<Vec<String>>,
-        #[serde(default)]
-        wake: bool,
+        /// Absent: false for an event watch, true for a condition watch.
+        wake: Option<bool>,
+        /// Stage B item 3: a condition the host checks itself, in place of
+        /// `sessions`/`kinds` (`bridge::control_conditions`).
+        condition: Option<super::control_conditions::Condition>,
+        deadline: Option<String>,
+        every_secs: Option<u64>,
     },
     /// The explicit, per-watch, monotonic acknowledgement — the only thing
     /// that moves a watch's cursor and re-arms its wake.
@@ -151,6 +156,43 @@ impl AppControlRequest {
             Self::RestartCancel {..} => ("restart_cancel",None),
         }
     }
+}
+
+/// Whether a journal row may be shown to `actor`: every row but a
+/// condition's end, which only its owner sees.
+pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor: &ControlActor) -> bool {
+    !event.session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX)
+        || (crate::storage::condition_event_owner(event.ref_id.as_deref()) == Some(actor.participant_id)
+            && event.source_session.as_deref() == Some(actor.session_id.as_str()))
+}
+
+/// Audit rows as `actor` reads them: a condition watch's reads and
+/// diagnostics are its owner's alone — another controller sees that the row
+/// exists, not its detail (B3.1).
+pub(crate) fn audit_rows_shown(rows: Vec<crate::storage::ControlAudit>, actor: &ControlActor) -> Vec<Value> {
+    rows.into_iter()
+        .map(|row| {
+            let withheld = row.source_participant != actor.participant_id && audit_detail_is_conditional(&row);
+            let mut shown = serde_json::to_value(&row).unwrap_or(Value::Null);
+            if withheld {
+                shown["detail"] = Value::Null;
+                shown["detail_withheld"] = json!("a condition watch's reads are its owner's alone");
+            }
+            shown
+        })
+        .collect()
+}
+
+/// Whether an audit row carries a condition watch's reads: its ending's row,
+/// or the `watch` call that registered one.
+fn audit_detail_is_conditional(row: &crate::storage::ControlAudit) -> bool {
+    row.operation.starts_with("condition_")
+        || (row.operation == "watch"
+            && row
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                .is_some_and(|d| d.get("condition").is_some()))
 }
 
 impl SignalingBridge {
@@ -312,9 +354,22 @@ impl SignalingBridge {
                     .await
             }
             // No `?` in these arms: a refusal must still reach the audit finish below.
-            AppControlRequest::Watch { request_id, sessions, kinds, wake } => match claim.as_ref().unwrap().check(self) {
+            AppControlRequest::Watch { request_id, condition: Some(condition), sessions, kinds, wake, deadline, every_secs } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),
-                Ok(()) => self.control_watch_upsert(&storage, &actor, &request_id, sessions, kinds, wake).await.map(|watch| {
+                Ok(()) if sessions.is_some() || kinds.is_some() => Err(anyhow::anyhow!("a condition watch takes no sessions or kinds: it wakes on its own condition's end")),
+                Ok(()) => {
+                    let claim = claim.as_ref().unwrap();
+                    let recheck = || claim.check(self);
+                    self.control_condition_watch_upsert(&storage, &actor, &request_id, condition, deadline, every_secs, wake.unwrap_or(true), &recheck, Some(audit))
+                        .await
+                        .map(|watch| json!({"status": "watching", "watch": watch,
+                            "note": "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."}))
+                }
+            },
+            AppControlRequest::Watch { request_id, sessions, kinds, wake, deadline, every_secs, condition: None } => match claim.as_ref().unwrap().check(self) {
+                Err(e) => Err(e),
+                Ok(()) if deadline.is_some() || every_secs.is_some() => Err(anyhow::anyhow!("deadline and every_secs belong to a condition watch; name a condition, or omit them")),
+                Ok(()) => self.control_watch_upsert(&storage, &actor, &request_id, sessions, kinds, wake.unwrap_or(false)).await.map(|watch| {
                     json!({"status":"watching", "watch": watch,
                         "note":"cursor is the last acknowledged journal id; pending_since the first unacknowledged matching event, recorded with or without wake (the wake, if asked, fires once for it when you are idle, unpaused, ungated and still granted); a retry or a wake change keeps it and its receipts, a filter change re-derives it; ack {request_id, up_to} moves the cursor forward and re-arms. sessions omitted = every other session without a controller; kinds omitted = decision_pending, halt_declared, gate_urgent, session_closed, and health only when a runtime is dead (name health in kinds to receive every transition: running, stalled, retrying, dead)."})
                 }),
@@ -324,7 +379,10 @@ impl SignalingBridge {
                 Ok(()) => self
                     .control_watch_ack(&storage, &actor, &request_id, up_to)
                     .await
-                    .map(|watch| json!({"status":"acknowledged", "watch": watch})),
+                    .map(|watch| {
+                        let removed = watch.ended_event.is_some_and(|ended| watch.cursor >= ended);
+                        json!({"status": if removed {"acknowledged_and_removed"} else {"acknowledged"}, "removed": removed, "watch": watch})
+                    }),
             },
             AppControlRequest::Unwatch { request_id } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),
@@ -560,15 +618,18 @@ impl SignalingBridge {
                     .control_audit_page(session_id.as_deref(), before_id)
                     .await?;
                 let next = (rows.len() == 20).then(|| rows.last().unwrap().id);
+                let rows = audit_rows_shown(rows, actor);
                 json!({"rows":rows,"next_before_id":next})
             }
             Watch { .. } | Ack { .. } | Unwatch { .. } | Watches => anyhow::bail!("watch operations are routed by the facade"),
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");
-                let page = storage
+                let mut page = storage
                     .control_events_page(since_id, sessions.as_deref(), kinds.as_deref(), limit.unwrap_or(50))
                     .await?;
+                // A condition's end is its owner's alone (B3.1).
+                page.events.retain(|e| condition_row_visible(e, actor));
                 json!({"events": page.events, "scanned": page.scanned, "next_since_id": page.next_since_id, "truncated": page.truncated, "markers": page.markers,
                     "note": "A read: no cursor moved, nothing delivered. next_since_id is the last journal id scanned, so a filtered page still progresses; truncated means rows between since_id and the oldest retained row were swept; markers lists the journal_restart / journal_gap rows among the scanned ones whatever the filters — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
             }

@@ -2558,6 +2558,7 @@ mod tests {
             json!({"action":"events","since_id":50,"limit":5,"sessions":["target"],"kinds":["decision_pending"]}),
             json!({"action":"watch","request_id":"watch","sessions":["target"],"kinds":["decision_pending"],"wake":true}),
             json!({"action":"watch","request_id":"default","wake":false}),
+            json!({"action":"watch","request_id":"ci","condition":{"kind":"ci_run","repo_path":"/tmp/bench","run_id":47},"deadline":"2026-12-06T01:00:00Z","every_secs":120,"wake":true}),
             json!({"action":"ack","request_id":"watch","up_to":55}),
             json!({"action":"unwatch","request_id":"watch"}),
             json!({"action":"watches"}),

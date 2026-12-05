@@ -54,7 +54,7 @@
 //! choice the controller made.
 
 use super::*;
-use crate::storage::{default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, MAX_WATCHES_PER_CONTROLLER, WATCHABLE_KINDS};
+use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, CONDITION_EVENT_PREFIX, CONDITION_KINDS, WATCHABLE_KINDS};
 use anyhow::Context;
 
 /// How long the controller-session list is trusted.
@@ -69,7 +69,7 @@ pub const WAKE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(60)
 
 /// Whether a failed grant check is a CONFIRMED loss of control (the watch is
 /// dropped) rather than a read that failed (nothing decided).
-fn confirmed_loss(text: &str) -> bool {
+pub(crate) fn confirmed_loss(text: &str) -> bool {
     text.contains("not granted") || text.contains("revoked") || text.contains("no longer an enabled participant")
 }
 
@@ -85,6 +85,18 @@ fn wake_lease_cutoff() -> String {
 /// are the open sessions holding a controller, excluded from a `targets: null`
 /// watch.
 pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sessions: &[String]) -> bool {
+    // A condition watch matches its own ending and nothing else: the event
+    // under `condition:<its request_id>` whose `ref_id` names this row and
+    // its owner (two controllers sharing a request_id never cross). An event
+    // watch never matches a condition's ending.
+    if watch.condition.is_some() {
+        return event.session_id == condition_event_session(&watch.request_id)
+            && event.ref_id.as_deref() == Some(condition_event_ref(watch.id, watch.participant_id).as_str())
+            && CONDITION_KINDS.contains(&event.kind.as_str());
+    }
+    if event.session_id.starts_with(CONDITION_EVENT_PREFIX) {
+        return false;
+    }
     if event.session_id == watch.session_id {
         return false;
     }
@@ -436,7 +448,7 @@ impl WatchEngine {
     }
 
     /// Drop the watch on a confirmed loss of control, journaling why.
-    async fn drop_watch(&self, storage: &Storage, watch: &ControlWatch, why: &str) {
+    pub(crate) async fn drop_watch(&self, storage: &Storage, watch: &ControlWatch, why: &str) {
         let _ = storage.delete_control_watch_by_id(watch.id).await;
         let _ = storage
             .insert_control_event(&NewControlEvent {
@@ -744,8 +756,11 @@ impl WatchEngine {
 
 impl SignalingBridge {
     /// `app_control watch`: create or update a watch of the caller's. Refuses
-    /// the caller's own session as a target, unknown kinds, and more than
-    /// [`MAX_WATCHES_PER_CONTROLLER`] watches. A new watch starts at the
+    /// the caller's own session as a target, unknown kinds, and — in the
+    /// storage write itself — more than
+    /// [`crate::storage::MAX_WATCHES_PER_CONTROLLER`] watches (event and
+    /// condition watches together) or an id a condition watch holds. A new
+    /// watch starts at the
     /// journal's end; an update keeps the cursor and re-arms against its new
     /// filters.
     pub(crate) async fn control_watch_upsert(
@@ -781,10 +796,6 @@ impl SignalingBridge {
             }
         }
         let existing = storage.control_watch(actor.participant_id, request_id).await?;
-        if existing.is_none() {
-            let count = storage.control_watches_for(actor.participant_id).await?.len();
-            anyhow::ensure!(count < MAX_WATCHES_PER_CONTROLLER, "a controller holds at most {MAX_WATCHES_PER_CONTROLLER} watches; unwatch one first");
-        }
         let end = storage.max_control_event_id().await?;
         let watch = storage
             .upsert_control_watch(&actor.session_id, actor.participant_id, &actor.slug, request_id, targets.as_deref(), kinds.as_deref(), wake, end)
@@ -814,7 +825,14 @@ impl SignalingBridge {
         anyhow::ensure!(up_to >= 0, "up_to must be a journal id");
         let end = storage.max_control_event_id().await?;
         storage.ack_control_watch(watch.id, up_to, end).await?.context("the watch vanished")?;
-        WatchEngine::new().rearm_from_cursor(self, storage, watch.id).await?.context("the watch vanished")
+        let watch = WatchEngine::new().rearm_from_cursor(self, storage, watch.id).await?.context("the watch vanished")?;
+        // One-shot (B3.1): a condition watch whose ending this ack covers is
+        // removed; the answer is the row as it stood (`cursor >= ended_event`
+        // says so). The journal row stays.
+        if watch.ended_event.is_some_and(|ended| watch.cursor >= ended) {
+            storage.remove_acknowledged_condition_watch(watch.id).await?;
+        }
+        Ok(watch)
     }
 
     pub(crate) async fn control_watch_remove(&self, storage: &Storage, actor: &ControlActor, request_id: &str) -> Result<bool> {
@@ -897,6 +915,14 @@ mod tests {
             wake_delivered_at: None,
             created_at: String::new(),
             updated_at: String::new(),
+            condition: None,
+            condition_base: None,
+            every_secs: None,
+            deadline: None,
+            next_check_at: None,
+            probe_errors: 0,
+            ended: None,
+            ended_event: None,
         }
     }
 

@@ -2364,6 +2364,10 @@ impl SignalingBridge {
                 // Plan 5c-2: a watch wake deferred for busyness, a gate or the
                 // rate limit fires here once nothing else prompts it.
                 bridge.retry_all_watches().await;
+                // Stage B item 3: condition watches are checked in a pass of
+                // their own, started here unless one runs (a slow `gh` never
+                // delays this loop).
+                bridge.spawn_condition_pass();
             }
         });
     }

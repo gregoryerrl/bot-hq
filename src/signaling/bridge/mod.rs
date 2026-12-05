@@ -40,6 +40,7 @@ pub(crate) mod application_admin;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;
+pub(crate) mod control_conditions;
 mod native_control;
 mod machine_state;
 mod restart_control;
@@ -753,6 +754,17 @@ pub struct SignalingBridge {
     /// Plan 5c-2: the least time between two wakes of one watch, in seconds
     /// (`control_watches::WAKE_MIN_GAP`); a test shortens it.
     pub(crate) watch_min_gap_secs: std::sync::atomic::AtomicU64,
+    /// Stage B item 3: what reads a condition watch's world (`gh`, `git`, a
+    /// path, a process) — the host's own unless a test put a fake here.
+    pub(crate) condition_probe: std::sync::OnceLock<Arc<dyn control_conditions::ConditionProbe>>,
+    /// One condition pass at a time: a pass still running is not doubled, so
+    /// a slow `gh` never stacks passes or delays the gate runner.
+    pub(crate) conditions_running: AtomicBool,
+    /// A test's shift of the condition clock, in seconds (0 in the app).
+    pub(crate) condition_clock_offset_secs: std::sync::atomic::AtomicI64,
+    /// When the tick last tried to start a dormant controller for an ended
+    /// condition watch (by watch id): at most once a minute each.
+    pub(crate) condition_starts: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
     /// Plan Batch 6: the least time between two relays from one participant
     /// to one target session, in seconds (default 60); a test shortens it.
     pub(crate) relay_min_gap_secs: std::sync::atomic::AtomicU64,
@@ -889,6 +901,10 @@ impl SignalingBridge {
             violations,
             data_dir,
             watch_min_gap_secs: std::sync::atomic::AtomicU64::new(control_watches::WAKE_MIN_GAP.as_secs()),
+            condition_probe: std::sync::OnceLock::new(),
+            conditions_running: AtomicBool::new(false),
+            condition_clock_offset_secs: std::sync::atomic::AtomicI64::new(0),
+            condition_starts: std::sync::Mutex::new(HashMap::new()),
             relay_min_gap_secs: std::sync::atomic::AtomicU64::new(peer_relay::RELAY_MIN_GAP.as_secs()),
             session_projects: Mutex::new(HashMap::new()),
             doc_seen: Mutex::new(HashMap::new()),
