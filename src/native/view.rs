@@ -1170,7 +1170,6 @@ mod tests {
     async fn the_end_of_an_old_terminal_leaves_a_newer_view_as_it_is() {
         let w = World::new("sleep 0.2").await;
         w.shows(true);
-        let mut ends = w.views.ends();
         let first = w.open().await;
         let old = w.terminal().await;
         // The client leaves. Nothing here lets go of the thread until the task is opened again,
@@ -1180,6 +1179,11 @@ mod tests {
         }
         *w.script.lock().unwrap() = "sleep 30";
         let second = w.open().await;
+        // Listened for from here on. While the opening waited (its write of the old end goes to
+        // the database), the waiter may have written that end first, while the old terminal was
+        // still the run's, and said so then: that is its due. Its word follows its write with no
+        // wait between, so it cannot come after this.
+        let mut ends = w.views.ends();
         assert_eq!(second.view, first.view + 1);
         let new = w.terminals.get_live(&key(1)).await.expect("no new terminal");
         assert!(!Arc::ptr_eq(&old, &new), "a terminal whose client had ended was shown again");
