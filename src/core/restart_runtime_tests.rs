@@ -845,6 +845,20 @@ async fn a_watch_wake_waits_for_the_restart_that_holds_the_controllers_halt() {
 #[tokio::test]
 async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacement() {
     use crate::restart::wake::{halt_awaits_restart, HaltLink};
+    // The bridge's restart-wake worker takes a debt's lock on its own schedule, and a check
+    // made while it holds that lock answers `Held` by design. An answer expected to be other
+    // than `Held` is therefore asked again while it is `Held`, for a bounded time, and the
+    // answer that comes then is the one asserted.
+    async fn settled_link(local: &std::path::Path, session: &str, halt: &str) -> HaltLink {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let link = halt_awaits_restart(local, session, halt);
+            if link != HaltLink::Held || std::time::Instant::now() >= until {
+                return link;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     let mut f = driver_fixture(true).await;
     let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
     let local = f.state.paths.local_dir.clone();
@@ -856,7 +870,7 @@ async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacem
     bridge.halt_for_restart("s1", &slug, "installing".into(), &r.id, None).await.unwrap();
     let a = storage.session_halt_id("s1").await.unwrap().expect("halt A");
     assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held);
-    assert_eq!(halt_awaits_restart(&local, "s1", "another-halt"), HaltLink::Free);
+    assert_eq!(settled_link(&local, "s1", "another-halt").await, HaltLink::Free);
 
     // A publisher between "debt → B" and "publish B": the lock is held.
     let to = r.request().unwrap().requested_by;
@@ -893,11 +907,11 @@ async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacem
     // An unrelated record whose request cannot be read is skipped …
     let junk = local.join("restarts").join("r00000000T000000000Z-junk");
     std::fs::create_dir_all(&junk).unwrap();
-    assert_eq!(halt_awaits_restart(&local, "s1", "another-halt"), HaltLink::Free);
+    assert_eq!(settled_link(&local, "s1", "another-halt").await, HaltLink::Free);
     // … but the controller's own debt that cannot be read is unknown.
     let kept = std::fs::read(&debt).unwrap();
     std::fs::write(&debt, b"{not json").unwrap();
-    assert!(matches!(halt_awaits_restart(&local, "s1", &a), HaltLink::Unknown(_)));
+    assert!(matches!(settled_link(&local, "s1", &a).await, HaltLink::Unknown(_)));
     std::fs::write(&debt, kept).unwrap();
 
     // The restart's wake still releases A.
