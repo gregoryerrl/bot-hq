@@ -4472,6 +4472,8 @@ mod tests {
             w.list.probes_answer.store(answers, std::sync::atomic::Ordering::SeqCst);
             w.follow_ups.api_checks().set_unit(Duration::from_millis(1));
             let failed_at = from_now(-1000);
+            // The app was running when the turn failed.
+            w.follow_ups.api_checks().began_at(chrono::Utc::now() - chrono::Duration::seconds(1001));
             // The turn end before the failure said "at rest", for its prompt.
             let place = w.follow_ups.rests().asking(1);
             assert!(w.follow_ups.rests().publish_for(place, crate::native::rest::Word::AtRest, Some("33333333-0000-4000-8000-000000000000")));

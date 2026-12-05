@@ -287,6 +287,30 @@ const SETTLE_STEPS: [u32; 6] = [1, 2, 4, 8, 15, 30];
 /// [`Waits::settle_again`] after that stop ended: seven looks, then none.
 const SETTLE_LOOKS: [u32; 7] = [1, 2, 4, 8, 15, 30, 60];
 
+/// What shows that bot-hq may act on a pass of the API check
+/// ([`Runner::may_act_on_pass`]): the prompt of the turn end before the
+/// failure, and the error row's time and id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassProof {
+    prompt: String,
+    error_at: chrono::DateTime<chrono::Utc>,
+    error_uuid: Option<String>,
+}
+
+/// A pass of the API check that bot-hq acts on ([`Runner::deliver_on_pass`]).
+struct Pass {
+    /// What was found, as the words begin.
+    said: String,
+    /// The failure that was checked (`runs.failed_turn_at`).
+    failed_at: String,
+    /// Where the watcher read the session's record.
+    record: Option<PathBuf>,
+    /// What the record showed.
+    proof: PassProof,
+    /// The run's generation before anything was proven.
+    generation: u64,
+}
+
 /// Why bot-hq does not act on a pass of the API check
 /// ([`Runner::may_act_on_pass`]).
 enum Hold {
@@ -1671,6 +1695,25 @@ impl Runner {
     /// when that client left by itself ([`Self::close_view`]), or by the
     /// user's word ([`Self::release`]). By nothing the list shows, and not
     /// by another opening.
+    /// What keeps a session from being woken, or settled to be, while
+    /// something begun for it may still set it going: an opening or a wake
+    /// that is not settled, or a start or wake made a moment ago. The same
+    /// guards as [`Self::settle_retired`] (EYES aa3e7da9): asked too before a
+    /// wake on the word that the service is down, and before Deliver now
+    /// gives up a settle stop. Its code and words.
+    async fn wake_held_back(&self, run: &Run) -> Result<Option<(&'static str, &'static str)>> {
+        if self.attach_unsettled(run.id).await? {
+            return Ok(Some(("operation_unsettled", "an opening of this session in a terminal is not settled: its client may still wake the session")));
+        }
+        if self.wake_unsettled(run.id).await? {
+            return Ok(Some(("wake_unsettled", "an earlier wake of this session was begun and is not settled: it may still be on its way")));
+        }
+        if self.going(run).await? != Going::No {
+            return Ok(Some(("just_set_going", "the session was started or woken a moment ago, and Claude Code's list may not show its process yet")));
+        }
+        Ok(None)
+    }
+
     async fn attach_unsettled(&self, run: i64) -> Result<bool> {
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'attach' AND state IN ('running', 'unknown')").bind(run).fetch_one(self.db.pool()).await?;
         Ok(open > 0)
@@ -2747,6 +2790,10 @@ impl Runner {
                     // The list read above shows it with no process: what is done now is decided on it.
                     Evidence::Stopped => settled = true,
                     Evidence::Down => {
+                        // The stop is settled; the session is woken only as any retired one would be.
+                        if let Some((code, why)) = self.wake_held_back(&run).await? {
+                            return Ok(Report::nothing(code, format!("{why}. The message waits")));
+                        }
                         if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
                             let waits = if not_now.code == "checkout_in_use" { "The message waits until the checkout is free." } else { "The message waits." };
                             return Ok(Report::nothing(not_now.code, format!("{} {waits}", not_now.text)));
@@ -2904,14 +2951,8 @@ impl Runner {
         if run.attached {
             return not("open_in_a_view", format!("the task's session is open in a task view. {KEPT}"));
         }
-        if self.attach_unsettled(run.id).await? {
-            return not("operation_unsettled", format!("an opening of this session in a terminal is not settled: its client may still wake the session. {KEPT}"));
-        }
-        if self.wake_unsettled(run.id).await? {
-            return not("wake_unsettled", format!("an earlier wake of this session was begun and is not settled: it may still be on its way. {KEPT}"));
-        }
-        if self.going(run).await? != Going::No {
-            return not("just_set_going", format!("the session was started or woken a moment ago, and Claude Code's list may not show its process yet. {KEPT}"));
+        if let Some((code, why)) = self.wake_held_back(run).await? {
+            return not(code, format!("{why}. {KEPT}"));
         }
         // Not again so soon after a try that did not settle it, and not by itself after the last try.
         if !forced {
@@ -3126,7 +3167,11 @@ impl Runner {
                 format!("{}{why}; Deliver now delivers", last.unwrap_or_else(|| "The API answered bot-hq's check".into()))
             }
             (false, Some(next)) => format!("bot-hq checks whether the API answers again at {next} (check {} of {all}){}", view.done + 1, last.map(|last| format!(". {last}")).unwrap_or_default()),
-            (false, None) => format!("bot-hq has made its {all} checks of whether the API answers again{}; Deliver now delivers", last.map(|last| format!(". {last}")).unwrap_or_default()),
+            (false, None) => format!(
+                "the {all} times at which bot-hq checks whether the API answers again have passed (this app made {} of the checks){}; Deliver now delivers",
+                view.made,
+                last.map(|last| format!(". {last}")).unwrap_or_default()
+            ),
         }))
     }
 
@@ -3185,8 +3230,13 @@ impl Runner {
         }
         let _one = self.one_at_a_time(task_id).await;
         crate::native::asked::still().await?;
-        let report = match self.may_act_on_pass(task_id, run.id, &failed_at, record.as_deref()).await? {
-            Ok(()) => self.deliver_on_pass(task_id, &format!("the API answers again (checked at {at} {model_words})")).await?,
+        // Read before anything is proven: whatever happens to the run after this keeps the act back.
+        let generation = self.follow_ups.rests().generation(run.id);
+        let report = match self.may_act_on_pass(task_id, run.id, &failed_at, record.as_deref(), None).await? {
+            Ok(proof) => {
+                let pass = Pass { said: format!("the API answers again (checked at {at} {model_words})"), failed_at: failed_at.clone(), record: record.clone(), proof, generation };
+                self.deliver_on_pass(task_id, &pass).await?
+            }
             Err(Hold::Guard(waits)) => waits,
             Err(Hold::Proof(because)) => {
                 let task = self.task(task_id).await?;
@@ -3224,8 +3274,11 @@ impl Runner {
     ///    task runs and is not held, the project is not paused, no view is
     ///    open, nothing is unsettled, and a message waits.
     ///
-    /// 1 or 2 not shown: [`Hold::Proof`]; 3: [`Hold::Guard`].
-    async fn may_act_on_pass(&self, task_id: i64, run_id: i64, failed_at: &str, record: Option<&Path>) -> Result<Result<(), Hold>> {
+    /// 1 or 2 not shown: [`Hold::Proof`]; 3: [`Hold::Guard`]. Shown: what
+    /// shows it, the turn end's prompt and the error row's identity. Asked
+    /// again right before the stop with `same` (EYES b7d979d5): the record
+    /// must then show exactly that again.
+    async fn may_act_on_pass(&self, task_id: i64, run_id: i64, failed_at: &str, record: Option<&Path>, same: Option<(&PassProof, i64)>) -> Result<Result<PassProof, Hold>> {
         let task = self.task(task_id).await?;
         let guard = |code: &'static str, text: &str| Ok(Err(Hold::Guard(Report::nothing(code, format!("the API answers again, and {text}. The message waits")))));
         let Some(run) = self.live_run(task_id).await?.filter(|run| run.id == run_id) else {
@@ -3244,7 +3297,8 @@ impl Runner {
         if run.attached {
             return guard("open_in_a_view", "the task's session is open in a view");
         }
-        if self.lifecycle_unsettled(run.id, None).await?.is_some() || self.wake_unsettled(run.id).await? || self.attach_unsettled(run.id).await? {
+        // Asked again under its own try (`same`): that try is no other's unsettled operation.
+        if self.lifecycle_unsettled(run.id, same.map(|(_, op)| op)).await?.is_some() || self.wake_unsettled(run.id).await? || self.attach_unsettled(run.id).await? {
             return guard("operation_unsettled", "something begun for the session is not settled");
         }
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
@@ -3266,7 +3320,13 @@ impl Runner {
             crate::native::transcript::Stretch::Clean { prompt, .. } if prompt != rested => {
                 Err(Hold::Proof("the turn end before the failure is not the one bot-hq heard say \"at rest\"".into()))
             }
-            crate::native::transcript::Stretch::Clean { .. } => Ok(()),
+            crate::native::transcript::Stretch::Clean { prompt, error_at, error_uuid } => {
+                let proof = PassProof { prompt, error_at, error_uuid };
+                match same {
+                    Some((same, _)) if *same != proof => Err(Hold::Proof("the session's record changed after the check".into())),
+                    _ => Ok(proof),
+                }
+            }
         })
     }
 
@@ -3278,7 +3338,14 @@ impl Runner {
     /// nothing has happened to the run since that list was asked for; it is
     /// woken only on a list read after the stop that shows it with no
     /// process. The caller holds the task.
-    async fn deliver_on_pass(&self, task_id: i64, passed: &str) -> Result<Report> {
+    ///
+    /// Right before the stop, once the list has been read and the try written
+    /// down, [`Self::may_act_on_pass`] is asked again (EYES b7d979d5): the
+    /// same failure, the same eligibility, and the record showing exactly what
+    /// it showed; and nothing may have happened to the run since before the
+    /// first proof (`pass.generation`).
+    async fn deliver_on_pass(&self, task_id: i64, pass: &Pass) -> Result<Report> {
+        let passed = pass.said.as_str();
         let task = self.task(task_id).await?;
         let (run, session) = self.session_of(task_id).await?;
         let project = self.project(&task.project).await?.with_context(|| format!("the project `{}` is not known", task.project))?;
@@ -3289,7 +3356,6 @@ impl Runner {
         let (tag, by): (String, String) = (first.try_get("tag")?, first.try_get("from_actor")?);
         let _activating = self.one_activation_in(&task.project).await;
         crate::native::asked::still().await?;
-        let generation = self.follow_ups.rests().generation(run.id);
         let listed = self.listed_for(&task.project, &[run.folder()]).await?;
         let sight = registry::sight_in(Some(&listed), run.folder(), &session);
         if sight != Sight::Idle {
@@ -3304,8 +3370,17 @@ impl Runner {
         }
         let op = self.begin(task_id, Some(run.id), "deliver_now", &by, json!({"trigger": "api_answers", "message": tag})).await?;
         self.journaled().await;
+        // Everything that allowed it, asked again now that the list and the journal were waited for.
+        match self.may_act_on_pass(task_id, run.id, &pass.failed_at, pass.record.as_deref(), Some((&pass.proof, op))).await? {
+            Ok(_) => {}
+            Err(Hold::Guard(waits)) => return self.finish(op, Some(run.id), State::Failed, waits.code, format!("{} Nothing was stopped", waits.text)).await,
+            Err(Hold::Proof(because)) => {
+                let text = format!("{passed}; bot-hq does not stop the session because {because}. Nothing was stopped; the message waits, and Deliver now delivers");
+                return self.finish(op, Some(run.id), State::Failed, "not_shown", text).await;
+            }
+        }
         // The last asking, and the run's moving on, in one step: nothing is waited for between it and the stop.
-        if !self.follow_ups.rests().move_if(run.id, generation) {
+        if !self.follow_ups.rests().move_if(run.id, pass.generation) {
             let text = format!("{passed}; something happened to the session while this was being prepared. Nothing was stopped; the message waits");
             return self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await;
         }
@@ -3903,6 +3978,11 @@ impl Runner {
                 let text = format!("{}. Give it up gives up everything that is not settled; Deliver now then settles the session at once", Self::not_settled(what));
                 return self.finish(op, Some(run.id), State::Failed, "operation_unsettled", text).await;
             };
+            // Not while an opening or a wake may still set the session going: the stop is kept, and nothing is sent.
+            if let Some((code, why)) = self.wake_held_back(&run).await? {
+                let text = format!("{why}. The earlier stop that has no known outcome is kept, and nothing was stopped or woken");
+                return self.finish(op, Some(run.id), State::Failed, code, text).await;
+            }
             let listed = self.listed_in(run.folder()).await;
             let found = match &listed {
                 Some(listed) => self.settle_evidence(stop.id, &run, &session, listed).await?,
@@ -5289,11 +5369,12 @@ impl Runner {
         let _one = self.one_at_a_time(task_id).await;
         // Whoever asked may have lost the word to while this waited.
         crate::native::asked::still().await?;
-        let now_open = sqlx::query("SELECT run_id, kind, requested_by, state, payload FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
+        let now_open = sqlx::query("SELECT run_id, kind, requested_by, state, payload, outcome FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
         let Some(row) = now_open else {
             // Settled while this waited its turn.
             return Ok(None);
         };
+        let (state, outcome): (String, Option<String>) = (row.try_get("state")?, row.try_get("outcome")?);
         let (run_id, kind, by): (Option<i64>, String, String) = (row.try_get("run_id")?, row.try_get("kind")?, row.try_get("requested_by")?);
         let run = match run_id {
             Some(run_id) => {
@@ -5337,6 +5418,15 @@ impl Runner {
                 Self::attach_not_known(self.db.pool(), op, text).await?;
                 Report { op: Some(op), run: Some(run.id), state: State::Unknown, code: "outcome_unknown", text: text.into() }
             }
+            // Not known already: its words and its time are kept as they are (EYES 93d43bc8). The time
+            // is what a settle stop's looks are counted from, and the words say why it is not known.
+            (_, run) if state == "unknown" => Report {
+                op: Some(op),
+                run: run.map(|run| run.id),
+                state: State::Unknown,
+                code: "outcome_unknown",
+                text: outcome.unwrap_or_default(),
+            },
             (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
         };
         Ok(Some(report))
@@ -8908,7 +8998,8 @@ mod tests {
             "an API error (server_error) ended its last turn",
             "bot-hq does not stop the session for the message, except once its check finds that the API answers again and the session's record shows that nothing of its own is left running",
             "Else it goes with a wake once Claude Code retires the idle session by itself",
-            "bot-hq checks whether the API answers again at 2026-11-24T12:03:27Z (check 1 of 7)",
+            // A failure from before this app began: its check times are passed over.
+            "the 7 times at which bot-hq checks whether the API answers again have passed (this app made 0 of the checks)",
             "a Stop holds the task: the message then goes after the hold is released",
             "Deliver now, which ends any work the session still has running",
         ] {
@@ -8976,6 +9067,63 @@ mod tests {
         assert_eq!((w.ops().await[1..].to_vec(), w.states().await), (vec!["deliver_now user failed not_attempted".to_string()], vec!["queued 0".to_string()]));
     }
 
+    /// EYES 93d43bc8. A settle stop whose answer was not known when the app
+    /// went away is kept as it is at the next start: its time, which its
+    /// looks are counted from, and its words.
+    #[tokio::test]
+    async fn a_start_of_the_app_keeps_a_settle_stop_that_is_not_known_as_it_was() {
+        let w = World::retired_with_a_message().await;
+        let hourly = w.hourly();
+        w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+        assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Unknown, "outcome_unknown"));
+        w.stops_ended_ago(2).await;
+        let row = || async { sqlx::query_as::<_, (String, String, Option<String>)>("SELECT state, outcome, finished_at FROM ops WHERE kind = 'stop'").fetch_one(w.db.pool()).await.unwrap() };
+        let before = row().await;
+        let restarted = w.hourly();
+        let (settled, later) = restarted.reconcile_at_boot().await.unwrap();
+        assert!(later.is_empty());
+        assert_eq!(row().await, before, "{settled:?}");
+        assert!(before.1.contains("it ended with an error"), "{}", before.1);
+        // Its looks go on from its own time: two hours after it ended, the second look is due.
+        let waits = restarted.pump(w.task).await.unwrap();
+        assert_eq!(word(&waits), (State::Nothing, "settle_unknown"), "{waits:?}");
+        assert!(waits.text.contains("(look 3 of 7)"), "{}", waits.text);
+    }
+
+    /// EYES aa3e7da9. A wake or an opening that is not settled keeps a
+    /// retired session from being woken on the word that the service is
+    /// down, and keeps Deliver now from giving up a settle stop.
+    #[tokio::test]
+    async fn an_unsettled_wake_or_opening_keeps_a_settled_retired_session_from_a_second_wake() {
+        for (kind, code) in [("resume", "wake_unsettled"), ("attach", "operation_unsettled")] {
+            let w = World::retired_with_a_message().await;
+            let hourly = w.hourly();
+            w.fake.stops.lock().unwrap().push_back(Stop::ExitsWithAnError);
+            assert_eq!(word(&hourly.pump(w.task).await.unwrap()), (State::Unknown, "outcome_unknown"));
+            let run = w.run().await;
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, ?, ?, 'user', 'unknown', ?)")
+                .bind(w.task)
+                .bind(run)
+                .bind(kind)
+                .bind(now())
+                .execute(w.db.pool())
+                .await
+                .unwrap();
+            // Deliver now keeps the earlier stop, and sends nothing.
+            let refused = hourly.deliver_now(w.task, Actor::User).await.unwrap();
+            assert_eq!(word(&refused), (State::Failed, code), "{kind}: {refused:?}");
+            assert!(refused.text.contains("The earlier stop that has no known outcome is kept"), "{}", refused.text);
+            let stop: String = w.one("SELECT state FROM ops WHERE kind = 'stop'").await;
+            assert_eq!(stop, "unknown", "{kind}");
+            // The service is down: the stop is settled by it, and nothing is woken.
+            *w.fake.service.lock().unwrap() = Some(ServiceSays::DownWithNoWorkers);
+            w.stops_ended_ago(1).await;
+            let waits = hourly.pump(w.task).await.unwrap();
+            assert_eq!(word(&waits), (State::Nothing, code), "{kind}: {waits:?}");
+            assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "{kind}: a wake was sent");
+        }
+    }
+
     /// The prompt the recorded rows name ([`crate::native::transcript::recorded`]).
     const RECORDED_PROMPT: &str = "33333333-0000-4000-8000-000000000000";
 
@@ -8991,7 +9139,10 @@ mod tests {
         let run = w.run().await;
         let place = w.queue.rests().asking(run);
         assert!(w.queue.rests().publish_for(place, Word::AtRest, rested));
-        let failed_at = (chrono::Utc::now() - chrono::Duration::seconds(1000)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let failed = chrono::Utc::now() - chrono::Duration::seconds(1000);
+        let failed_at = failed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // The app was running when the turn failed: none of its check times is passed over.
+        w.queue.api_checks().began_at(failed - chrono::Duration::seconds(1));
         sqlx::query("UPDATE runs SET failed_turn_at = ?, failed_turn_error = 'server_error' WHERE id = ?").bind(&failed_at).bind(run).execute(w.db.pool()).await.unwrap();
         let (_, report) = w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
         assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
@@ -9088,7 +9239,7 @@ mod tests {
         assert_eq!(probes(&w).len(), 7);
         assert_eq!(w.queue.api_checks().view(run, &failed_at).next_at, None);
         let waits = w.runner.pump(w.task).await.unwrap();
-        assert!(waits.text.contains("bot-hq has made its 7 checks of whether the API answers again"), "{}", waits.text);
+        assert!(waits.text.contains("the 7 times at which bot-hq checks whether the API answers again have passed (this app made 7 of the checks)"), "{}", waits.text);
         assert!(w.fake.commands().iter().all(|call| call.starts_with("probe")), "{:?}", w.fake.commands());
     }
 
@@ -9138,6 +9289,47 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "api_answers"), "{report:?}");
         assert!(report.text.contains("the session's record was not found"), "{}", report.text);
         assert_eq!(w.fake.commands(), ["probe default"]);
+    }
+
+    /// EYES b7d979d5. The pass is asked again once the list has been read
+    /// and the try written down, right before the stop: a turn that went on
+    /// in the record, a hold or a pause meanwhile stops nothing, with the
+    /// session still shown idle and the failure still on the run.
+    #[tokio::test]
+    async fn a_pass_is_asked_again_right_before_the_stop() {
+        use crate::native::transcript::recorded::*;
+        for (change, code) in [("record", "not_shown"), ("hold", "held"), ("pause", "project_paused")] {
+            let (w, run, record, failed_at) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+            checks_passed(&w, 1);
+            let (reached, go_on) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+            *w.runner.after_the_journal.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go_on)));
+            let checking = tokio::spawn({
+                let (runner, task, record) = (Arc::clone(&w.runner), w.task, record.clone());
+                async move { runner.api_check(task, Some(record)).await.unwrap() }
+            });
+            reached.acquire().await.unwrap().forget();
+            match change {
+                "record" => {
+                    let rows = [prompt_row(SESSIONS[0], "2026-11-24T13:00:00.000Z", "Go on."), ask_row(SESSIONS[0], "2026-11-24T13:00:10.000Z", "toolu_2", "Which?", &["A", "B"])];
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&record).unwrap();
+                    std::io::Write::write_all(&mut file, format!("{}\n", rows.join("\n")).as_bytes()).unwrap();
+                }
+                "hold" => {
+                    sqlx::query("UPDATE tasks SET hold = 1").execute(w.db.pool()).await.unwrap();
+                }
+                _ => {
+                    sqlx::query("UPDATE projects_native SET paused_at = '2026-12-05T16:00:00.000Z', paused_by = 'user'").execute(w.db.pool()).await.unwrap();
+                }
+            }
+            go_on.add_permits(1);
+            let report = checking.await.unwrap().expect("a check was due");
+            assert_eq!(word(&report), (State::Failed, code), "{change}: {report:?}");
+            assert!(report.text.contains("Nothing was stopped"), "{}", report.text);
+            assert_eq!(w.fake.commands(), ["probe default"], "{change}: the session was stopped");
+            let stands: String = w.one(&format!("SELECT failed_turn_at FROM runs WHERE id = {run}")).await;
+            assert_eq!(stands, failed_at);
+            assert_eq!(w.ops().await.last().unwrap(), &format!("deliver_now user failed {code}"));
+        }
     }
 
     /// #189. What holds a message back is asked again after the check, right

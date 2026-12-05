@@ -1108,7 +1108,7 @@ fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::follo
                 .await
                 .ok()
                 .flatten()
-                .and_then(|failed_at| checks.first_at(&failed_at)),
+                .and_then(|failed_at| checks.next_at(run, &failed_at)),
             };
             match named {
                 Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, failed, first_check }),
@@ -1717,8 +1717,11 @@ mod tests {
         counted(1).await;
         // With a message waiting, the first check of whether the API answers again is named; on hold, it is not.
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (1, 'm-1', 'go on', 'user', 'queued', 't')").execute(area.db.pool()).await.unwrap();
-        sqlx::query("UPDATE runs SET turn_ends = 6 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        // A failure while this app runs (one from before it began has its check times passed over).
+        let failed = chrono::Utc::now();
+        sqlx::query("UPDATE runs SET turn_ends = 6, failed_turn_at = ? WHERE id = 1").bind(failed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).execute(area.db.pool()).await.unwrap();
         counted(1).await;
+        let first = (failed + chrono::Duration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         sqlx::query("UPDATE tasks SET hold = 1 WHERE id = 1").execute(area.db.pool()).await.unwrap();
         sqlx::query("UPDATE runs SET turn_ends = 7 WHERE id = 1").execute(area.db.pool()).await.unwrap();
         counted(1).await;
@@ -1733,7 +1736,7 @@ mod tests {
         };
         assert_eq!(
             *also.lock().unwrap(),
-            [seen(4, None, None), seen(5, Some("server_error"), None), seen(6, Some("server_error"), Some("2026-11-24T12:03:27Z")), seen(7, Some("server_error"), None)]
+            [seen(4, None, None), seen(5, Some("server_error"), None), seen(6, Some("server_error"), Some(first.as_str())), seen(7, Some("server_error"), None)]
         );
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }

@@ -1044,6 +1044,8 @@ pub struct ApiChecksView {
     /// How many of [`API_CHECKS`] are behind (made, or passed over while
     /// nothing could be checked, as after a restart of the app).
     pub done: usize,
+    /// How many checks this app made: the requests that were sent.
+    pub made: usize,
     /// When the last check was made, and what it came to: `answers`,
     /// `fails: <word>` or `not_known: <why>`.
     pub last: Option<(String, String)>,
@@ -1062,6 +1064,7 @@ struct ApiCheck {
     /// The failure they are for (`runs.failed_turn_at`).
     failed_at: String,
     done: usize,
+    made: usize,
     last: Option<(chrono::DateTime<chrono::Utc>, String)>,
     passed: bool,
     in_flight: bool,
@@ -1077,11 +1080,15 @@ pub type ApiAnswersTold = Arc<dyn Fn(crate::native::area::ApiAnswersSeen) + Send
 
 /// The checks of whether the API answers again after a turn that a passing
 /// API error ended, by run: the schedule ([`API_CHECKS`], from the
-/// failure's own time) and what each came to. In memory: after a restart of
-/// the app the check that is due then is made once, and none is caught up,
-/// so a restart never adds a check to a failure. Clones share them.
+/// failure's own time) and what each came to. In memory, and so never more
+/// than the schedule across restarts of the app (EYES ea84a513): the times
+/// that passed before this app began are passed over, never caught up, and
+/// the first check this app makes for such a failure is at the next time
+/// still ahead. A restart never adds a check to a failure. Clones share them.
 #[derive(Clone)]
 pub struct ApiChecks {
+    /// When this app's checks began: what was due before is passed over.
+    began: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
     runs: Arc<std::sync::Mutex<std::collections::HashMap<i64, ApiCheck>>>,
     unit: Arc<std::sync::Mutex<std::time::Duration>>,
     told: Arc<std::sync::Mutex<Option<ApiAnswersTold>>>,
@@ -1089,7 +1096,7 @@ pub struct ApiChecks {
 
 impl Default for ApiChecks {
     fn default() -> Self {
-        Self { runs: Arc::default(), unit: Arc::new(std::sync::Mutex::new(std::time::Duration::from_secs(60))), told: Arc::default() }
+        Self { began: Arc::new(std::sync::Mutex::new(chrono::Utc::now())), runs: Arc::default(), unit: Arc::new(std::sync::Mutex::new(std::time::Duration::from_secs(60))), told: Arc::default() }
     }
 }
 
@@ -1111,6 +1118,12 @@ impl ApiChecks {
         *self.unit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = unit;
     }
 
+    /// As if this app had begun at `at`: in the tests.
+    #[cfg(test)]
+    pub fn began_at(&self, at: chrono::DateTime<chrono::Utc>) {
+        *self.began.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = at;
+    }
+
     /// Who is told of a pass bot-hq may not act on.
     pub fn tell_with(&self, told: ApiAnswersTold) {
         *self.told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(told);
@@ -1121,18 +1134,28 @@ impl ApiChecks {
         failed_at + chrono::Duration::from_std(self.unit() * API_CHECKS[index]).unwrap_or_else(|_| chrono::Duration::zero())
     }
 
-    /// How many of the schedule's times have passed since the failure.
-    fn passed(&self, failed_at: chrono::DateTime<chrono::Utc>) -> usize {
-        let now = chrono::Utc::now();
+    /// How many of the schedule's times have passed since the failure, by `now`.
+    fn passed_by(&self, failed_at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> usize {
         (0..API_CHECKS.len()).filter(|index| self.due_at(failed_at, *index) <= now).count()
     }
 
+    fn passed(&self, failed_at: chrono::DateTime<chrono::Utc>) -> usize {
+        self.passed_by(failed_at, chrono::Utc::now())
+    }
+
+    /// How many of the failure's times had passed when this app's checks began.
+    fn before_began(&self, failed_at: &str) -> usize {
+        let began = *self.began.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        time_of(failed_at).map_or(0, |at| self.passed_by(at, began))
+    }
+
     /// The entry of the failure at `failed_at`: a new one when the run's
-    /// last was for another failure.
-    fn entry<'a>(runs: &'a mut std::collections::HashMap<i64, ApiCheck>, run: i64, failed_at: &str) -> &'a mut ApiCheck {
+    /// last was for another failure, with the times that passed before this
+    /// app began behind it.
+    fn entry<'a>(&self, runs: &'a mut std::collections::HashMap<i64, ApiCheck>, run: i64, failed_at: &str) -> &'a mut ApiCheck {
         let check = runs.entry(run).or_default();
         if check.failed_at != failed_at {
-            *check = ApiCheck { failed_at: failed_at.to_string(), ..ApiCheck::default() };
+            *check = ApiCheck { failed_at: failed_at.to_string(), done: self.before_began(failed_at), ..ApiCheck::default() };
         }
         check
     }
@@ -1146,7 +1169,7 @@ impl ApiChecks {
         };
         let passed = self.passed(at);
         self.with(|runs| {
-            let check = Self::entry(runs, run, failed_at);
+            let check = self.entry(runs, run, failed_at);
             !check.in_flight && !check.passed && passed > check.done
         })
     }
@@ -1159,11 +1182,12 @@ impl ApiChecks {
         };
         let passed = self.passed(at);
         self.with(|runs| {
-            let check = Self::entry(runs, run, failed_at);
+            let check = self.entry(runs, run, failed_at);
             if check.in_flight || check.passed || passed <= check.done {
                 return false;
             }
             (check.in_flight, check.done) = (true, passed);
+            check.made += 1;
             true
         })
     }
@@ -1171,7 +1195,7 @@ impl ApiChecks {
     /// What the check that was taken came to.
     pub fn made(&self, run: i64, failed_at: &str, result: String, passed: bool) {
         self.with(|runs| {
-            let check = Self::entry(runs, run, failed_at);
+            let check = self.entry(runs, run, failed_at);
             check.in_flight = false;
             check.last = Some((chrono::Utc::now(), result));
             check.passed |= passed;
@@ -1182,7 +1206,7 @@ impl ApiChecks {
     /// why, for what shows the checks.
     pub fn tell_once(&self, seen: crate::native::area::ApiAnswersSeen) {
         let first = self.with(|runs| {
-            let check = Self::entry(runs, seen.run, &seen.failed_at);
+            let check = self.entry(runs, seen.run, &seen.failed_at);
             check.not_acted = Some(seen.because.clone());
             !std::mem::replace(&mut check.told, true)
         });
@@ -1196,13 +1220,16 @@ impl ApiChecks {
     pub fn view(&self, run: i64, failed_at: &str) -> ApiChecksView {
         let at = time_of(failed_at);
         self.with(|runs| {
-            let check = runs.get(&run).filter(|check| check.failed_at == failed_at).cloned().unwrap_or_default();
+            // Not looked at yet: as its entry will be.
+            let check = runs.get(&run).filter(|check| check.failed_at == failed_at).cloned().unwrap_or_else(|| ApiCheck { done: self.before_began(failed_at), ..ApiCheck::default() });
+            // A time that has passed is due now: never said as before now.
             let next = match at {
-                Some(at) if !check.passed && check.done < API_CHECKS.len() => Some(self.due_at(at, check.done).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                Some(at) if !check.passed && check.done < API_CHECKS.len() => Some(self.due_at(at, check.done).max(chrono::Utc::now()).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
                 _ => None,
             };
             ApiChecksView {
                 done: check.done,
+                made: check.made,
                 last: check.last.map(|(at, result)| (at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), result)),
                 next_at: next,
                 passed: check.passed,
@@ -1211,9 +1238,10 @@ impl ApiChecks {
         })
     }
 
-    /// When the first check of a failure at `failed_at` is due.
-    pub fn first_at(&self, failed_at: &str) -> Option<String> {
-        time_of(failed_at).map(|at| self.due_at(at, 0).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    /// When the next check of the run's failure at `failed_at` is due (now,
+    /// if a time has passed), as [`Self::view`] says it; `None` when none is.
+    pub fn next_at(&self, run: i64, failed_at: &str) -> Option<String> {
+        self.view(run, failed_at).next_at
     }
 }
 
@@ -3586,5 +3614,42 @@ mod tests {
             assert_eq!(state(&f, &tag).await, "claimed");
             drop(caller);
         }
+    }
+
+    /// EYES ea84a513. The checks' schedule is never more than seven across
+    /// starts of the app: times that passed before an app began are passed
+    /// over, never caught up, and what is shown tells times passed over from
+    /// checks made.
+    #[test]
+    fn an_app_started_again_passes_over_the_check_times_before_it_and_adds_no_check() {
+        let secs = |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let failed = chrono::Utc::now() - chrono::Duration::seconds(150);
+        let at = failed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // The app that saw it fail: its checks at 1 and 2 minutes, taken together at one look.
+        let first = ApiChecks::default();
+        first.began_at(failed - chrono::Duration::seconds(1));
+        assert!(first.due(1, &at) && first.take(1, &at));
+        first.made(1, &at, "fails: 529".into(), false);
+        let seen = first.view(1, &at);
+        assert_eq!((seen.done, seen.made, seen.next_at.clone()), (2, 1, Some(secs(failed + chrono::Duration::minutes(4)))));
+        // Started again, twice, before the next time: nothing is due, nothing is taken.
+        for _ in 0..2 {
+            let again = ApiChecks::default();
+            assert!(!again.due(1, &at) && !again.take(1, &at));
+            let seen = again.view(1, &at);
+            assert_eq!((seen.done, seen.made, seen.next_at), (2, 0, Some(secs(failed + chrono::Duration::minutes(4)))));
+            assert_eq!(again.next_at(1, &at), Some(secs(failed + chrono::Duration::minutes(4))));
+        }
+        // Started again after the last time: none is ever due.
+        let old = (chrono::Utc::now() - chrono::Duration::minutes(50)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let late = ApiChecks::default();
+        assert!(!late.due(1, &old) && !late.take(1, &old));
+        let seen = late.view(1, &old);
+        assert_eq!((seen.done, seen.made, seen.next_at), (7, 0, None));
+        // A time that passed while this app ran and was not checked yet is said as now, never before.
+        let running = ApiChecks::default();
+        running.began_at(failed - chrono::Duration::seconds(1));
+        let next = running.next_at(2, &at).unwrap();
+        assert!(next >= secs(chrono::Utc::now() - chrono::Duration::seconds(1)), "{next}");
     }
 }

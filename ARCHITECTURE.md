@@ -2904,8 +2904,9 @@ folder; its runs are in the Context Library's notes, not here.
   in Claude Code's list are settled beside the open planner by a worker of
   their own (`Runner::reconcile_starts`), from one reading of each folder's
   list taken for all of them, each under its task's turn; the area's end
-  ends that worker first, before the database closes. `Ends::end` ends them in the
-  reverse order (what tries the waiting starts, watcher, that worker, hook
+  ends that worker first, before the database closes. `Ends::end` ends that
+  worker first and then the rest in the reverse order of their start (what
+  tries the waiting starts, watcher, the worker that passes changes on, hook
   server, views, database), each within the one deadline. A part that has not ended in time stops the ending there,
   before the database is closed, and the ending is `Ended::Incomplete`,
   never clean. `Incomplete` is no proof that the database is still open: the
@@ -3440,7 +3441,10 @@ folder; its runs are in the Context Library's notes, not here.
     wake once Claude Code retires the idle worker about an hour later
     (settled as any retired session), at the session's next turn end if work
     of its own brings one, at once with the user's Deliver now, or once the
-    API answers again, below.
+    API answers again, below. The
+    user's Stop is no delivery: it holds the task, and a message goes after
+    the hold is released. A failure is seen at the look after its row is
+    written, not at the instant.
   - **Once the API answers again** (#189, 2026-12-05; the DRIVER's decision
     under the user's rule that a session is stopped for a message only at
     rest). For a failure whose error passes (`server_error`, `overloaded`,
@@ -3454,8 +3458,10 @@ folder; its runs are in the Context Library's notes, not here.
     kept but whether it was an error and the error's word). The checks are
     at 1, 2, 4, 8, 15, 30 and 45 minutes after the error, seven at most for
     a failure, made by the watcher (`watch::Kind::Probe`) and kept in memory
-    (`FollowUps::api_checks`): after a restart of the app the check that is
-    due then is made once, none is caught up. **Cost:** each check is one
+    (`FollowUps::api_checks`): the times that passed before an app began are
+    passed over, never caught up, so a restart of the app never adds a check
+    to a failure; `task_read` tells the times behind (`done`) from the
+    checks this app made (`made`). **Cost:** each check is one
     request of the task's own account, about $0.0075 on Opus when measured
     (December 5), so at most about seven times that for a failed turn. On a
     pass, under the task's turn and right before the act, bot-hq stops the
@@ -3470,15 +3476,16 @@ folder; its runs are in the Context Library's notes, not here.
     the message back: the same failure stands, the task runs and is not
     held, the project is not paused, no view is open, nothing is unsettled,
     a message waits, and the list read anew shows the session idle under its
-    own short id, as for a delivery at rest. When (1) or (2) is not shown,
+    own short id, as for a delivery at rest. All of it is asked again once
+    that list is read and the try written down, right before the stop: the
+    record must show the same turn end and the same error row (time and id)
+    again, and nothing may have happened to the run since before the first
+    proof. When (1) or (2) is not shown,
     nothing is stopped: the wait words and `task_read`
     (`last_turn_failed.api_checks`) say so and why, Deliver now delivers,
     and a controller is told once for the failure (`native_api_answers`,
     below). A counted turn end names the first check in its detail when one
-    is due. The
-    user's Stop is no delivery: it holds the task, and a message goes after
-    the hold is released. A failure is seen at the look after its row is
-    written, not at the instant.
+    is due.
   - **A message of bot-hq's own.** A follow-up that nobody typed, stored
     with its reason (`follow_ups.by_bot_hq`: `resume_after_pause`,
     `continue_after_api_error`) under whoever asked for what led to it (the
@@ -3727,8 +3734,12 @@ folder; its runs are in the Context Library's notes, not here.
   everything back as any stop does, and is never sent again: bot-hq looks
   at the list for what became of it 1, 2, 4, 8, 15, 30 and 60 minutes after
   it ended, and settles it when the list shows the session stopped since
-  (`stopped_since`) or the service down (`service_down`). Deliver now gives
-  such a stop up (after the same look) and settles the session at once; its
+  (`stopped_since`) or the service down (`service_down`); a session is
+  woken on the service's word only as any retired one would be (no opening
+  or wake unsettled, none made a moment ago). The stop's time and words
+  are kept as they are when the app starts again, so its looks go on from
+  it. Deliver now gives such a stop up (after the same look, and not while
+  an opening or a wake is unsettled) and settles the session at once; its
   confirmation in the window and its answer say that a stop given up, if it
   still arrives, stops the session again (`GIVEN_UP_STOP`). An operation of
   another kind that is not settled is still refused, with the way out

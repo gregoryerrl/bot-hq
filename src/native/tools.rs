@@ -636,7 +636,7 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
         // bot-hq's checks of whether the API answers again, as this app has made them (#189).
         if let Some(checks) = failed.api_checks.as_ref().filter(|_| failed.passing) {
             let (last_at, last_result) = checks.last.clone().unzip();
-            said["api_checks"] = json!({"done": checks.done, "of": crate::native::followups::API_CHECKS.len(), "last_at": last_at, "last_result": last_result, "next_at": checks.next_at, "passed": checks.passed});
+            said["api_checks"] = json!({"done": checks.done, "made": checks.made, "of": crate::native::followups::API_CHECKS.len(), "last_at": last_at, "last_result": last_result, "next_at": checks.next_at, "passed": checks.passed});
             if let Some(because) = &checks.not_acted {
                 said["api_checks"]["not_acted_because"] = json!(short(because, WORD_BYTES));
             }
@@ -1713,6 +1713,7 @@ mod tests {
         // Where bot-hq's checks of whether the API answers again stand.
         failed.failed_turn.as_mut().unwrap().api_checks = Some(crate::native::followups::ApiChecksView {
             done: 2,
+            made: 1,
             last: Some(("2026-11-24T12:04:28Z".into(), "fails: overloaded".into())),
             next_at: Some("2026-11-24T12:06:27Z".into()),
             passed: false,
@@ -1721,7 +1722,7 @@ mod tests {
         let session = run_shown(&failed, false, PREVIEWS[0]);
         assert_eq!(
             session["last_turn_failed"]["api_checks"],
-            json!({"done": 2, "of": 7, "last_at": "2026-11-24T12:04:28Z", "last_result": "fails: overloaded", "next_at": "2026-11-24T12:06:27Z", "passed": false}),
+            json!({"done": 2, "made": 1, "of": 7, "last_at": "2026-11-24T12:04:28Z", "last_result": "fails: overloaded", "next_at": "2026-11-24T12:06:27Z", "passed": false}),
             "{session}"
         );
         // The list could not be read: removing its session is refused too.
