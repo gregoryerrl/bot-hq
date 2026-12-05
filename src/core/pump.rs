@@ -1804,9 +1804,14 @@ pub async fn pump_agent(
                 {
                     warn!(agent = %cfg.slug, "persisting a CLI notice failed");
                 }
-                if limit_line.is_none() {
-                    limit_line = detect_cli_limit_notice(&text).or_else(|| detect_provider_limit(&text));
-                    limit_from_notice = limit_line.is_some();
+                // The CLI's own line wins over a candidate from the agent's
+                // prose earlier in the turn (#198, EYES `097c050a`): only it
+                // can name a reset bot-hq resumes at, or mark the account.
+                if !limit_from_notice {
+                    if let Some(line) = detect_cli_limit_notice(&text).or_else(|| detect_provider_limit(&text)) {
+                        limit_line = Some(line);
+                        limit_from_notice = true;
+                    }
                 }
                 buffer.push_str(&text);
                 buffer.push('\n');
@@ -6804,6 +6809,52 @@ mod tests {
         limit_turn(ev_tx.clone(), line()).await;
         let reason = serve(&bridge, &mut wake_rx, hands).await;
         assert!(reason.contains("(resume 1 of 3)"), "{reason}");
+        drop(ev_tx);
+        task.await.unwrap();
+    }
+
+    /// EYES `097c050a`: the agent's prose matching a limit phrase earlier in
+    /// the turn does not mask the CLI's own notice: the notice's reset arms
+    /// the resume.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cli_limit_notice_wins_over_earlier_prose_in_the_turn() {
+        use crate::core::sequencer::SequencerCommand;
+        use chrono::Timelike;
+        let (storage, state) = setup().await;
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        let hands = storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        cfg.participant_id = Some(hands);
+        cfg.limit_resume_margin = -chrono::Duration::seconds(120);
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (wake_tx, mut wake_rx) = mpsc::channel(8);
+        bridge.register_session_sequencer("s1".into(), wake_tx).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        let next = chrono::Local::now() + chrono::Duration::seconds(60);
+        let (pm, hour) = next.hour12();
+        let line = format!(
+            "You've hit your 5-hour limit \u{b7} resets {hour}:{:02}{} ({})",
+            next.minute(),
+            if pm { "pm" } else { "am" },
+            host_zone()
+        );
+        ev_tx.send(AgentEvent::Text("quota exceeded".into())).await.unwrap();
+        ev_tx.send(AgentEvent::Notice(line.clone())).await.unwrap();
+        ev_tx.send(turn_complete(true)).await.unwrap();
+        let reason = loop {
+            let cmd = tokio::time::timeout(Duration::from_secs(5), wake_rx.recv()).await.expect("the resume is armed").unwrap();
+            if let SequencerCommand::HaltWake { reply, .. } = cmd {
+                let reason = storage.session_halt_snapshot("s1").await.unwrap().unwrap().reason;
+                let _ = reply.send(crate::signaling::HaltWakeOutcome::Skipped("test"));
+                break reason;
+            }
+        };
+        assert!(reason.contains(&line) && reason.contains("(resume 1 of 3)"), "{reason}");
+        assert!(wait_turn_end(&mut ring_rx).await.is_some());
         drop(ev_tx);
         task.await.unwrap();
     }
