@@ -381,8 +381,9 @@ fn read_whole(root: &Path, rel: &Path, rule: Rule) -> Result<Option<String>> {
     }
     #[cfg(not(unix))]
     {
-        // The pinned reader needs Unix: here each part is checked, then opened.
-        let _ = rule;
+        // The pinned reader needs Unix: here each part is checked, then opened,
+        // after the same rule the pinned reader asks first.
+        ensure!(!rule(rel), "'{}' is refused: that path is a credential-class or hidden file", rel.display());
         read_inside(root, rel)
     }
 }
