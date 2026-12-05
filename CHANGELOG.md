@@ -517,6 +517,30 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **A participant stopped by a provider limit resumes at the reset the limit
+  names.** When Claude Code's own limit message names a reset this Mac can
+  read (for example `resets 12:40pm (Asia/Manila)`), the halt is now a
+  temporary one: its banner names the reset in UTC, and bot-hq resumes the
+  participant one minute after it, with a row saying the halt ended. A
+  message from you still releases it sooner. A resumed turn that meets the
+  limit again is re-armed with its own row; after three resumed turns bot-hq
+  stops and leaves the session to you, and says so. A limit message with no
+  readable reset, or one whose reset has already passed, halts as before.
+  The count of resumes starts again when bot-hq is relaunched; each try is
+  still made only at a reset the provider names. A limit turn no longer
+  counts toward the "two errors in a row" halt, which used to replace the
+  limit's own. A Paused session is not resumed.
+- **A watch no longer wakes a controller out of a halt it should keep.**
+  A halt declared with a `restart_id` stays until the restart's own wake (or
+  its countdown) releases it, and a provider-limit halt stays until its
+  reset wake or you release it; a matching watch event waits and wakes the
+  controller once, after that. A watch notice also no longer rides on the
+  turn a temporary halt's countdown or a restart's wake deals.
+- **A temporary halt's countdown wakes only the halt it was set for.** A
+  newer halt that replaced it, even one ending at the same moment, is left
+  alone; two countdowns for one halt wake it once; and the wake is no longer
+  lost if the session's turn order could not take it at that moment — the
+  halt stays until it can.
 - **Native tasks: a config folder whose list of sessions cannot be read no
   longer stops the tasks of other folders.** A task's own operations (Stop,
   drop, Pause, Resume's continue, removal, Deliver now's stop, and seeing a
