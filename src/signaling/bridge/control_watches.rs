@@ -27,6 +27,8 @@
 //! not be paused (the user's Pause is never released by a wake) and must not
 //! be busy (a working controller reads its events itself); no approval gate
 //! may be pending in the controller's session; the controller's halt must
+//! not be a provider limit's (#198: it is released by the limit's reset wake
+//! or by the user, and the event waits for that); the controller's halt must
 //! not be held by a restart (#190: a halt declared with a `restart_id` whose
 //! wake is not settled is released only by that restart's wake or its own
 //! countdown — the event waits, pending, and wakes the controller after); and
@@ -384,6 +386,16 @@ impl WatchEngine {
             Ok(h) => h,
             Err(_) => return Admission::Defer("halt read failed"),
         };
+        // #198: a provider limit's halt — timed to its reset, or left to the
+        // user after bot-hq stopped resuming — is that limit's to release (its
+        // reset wake, or the user). A watch wake would deal a turn into the
+        // limit, or undo "stopped resuming"; its event waits, pending.
+        if standing_halt
+            .as_ref()
+            .is_some_and(|h| h.reason.starts_with(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX))
+        {
+            return Admission::Defer("provider limit");
+        }
         let halt = match standing_halt {
             Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => DecidedHalt::Id(id),
             Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
@@ -1430,6 +1442,44 @@ mod tests {
         assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("busy"));
         // That turn ends: the event wakes the controller, once.
         r.tracker.set_busy_slug("hands", false);
+        drain(&mut r.rx);
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Released);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert_eq!(rows.iter().filter(|m| m.content.contains("watch w1 woke")).count(), 1);
+    }
+
+    /// #198: a controller's provider-limit halt holds its watch events —
+    /// timed to a reset that is already due while its timer has not fired
+    /// (or is held back), and as the user's halt after bot-hq stopped
+    /// resuming. The events stay pending and unclaimed with no wake row; once
+    /// the halt's owner clears it, the event wakes the controller once.
+    #[tokio::test]
+    async fn a_provider_limit_halt_holds_the_controllers_watch() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "w1", None, None, true).await.unwrap();
+        let engine = r.journal.watches();
+        let watch_id = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap().id;
+        let prefix = crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+        let due = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let reason = format!("{prefix} \"You've hit your 5-hour limit\" — the limit names a reset at 12:40 UTC; bot-hq resumes hands at 12:41 UTC by itself (resume 1 of 3). A message from you releases it sooner.");
+        r.storage.declare_temporary_session_halt_stamped("c", "hands", &reason, &due).await.unwrap().unwrap();
+        drain(&mut r.rx);
+        park_decision(&r.storage, "t", "q1").await;
+        r.journal.record(&decision("t", "q1")).await;
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("provider limit"), "due, timer not fired");
+        let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
+        assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
+        // bot-hq stopped resuming: the user's halt, still the limit's.
+        let plain = format!("{prefix} \"You've hit your 5-hour limit\" — the agent can't continue until it resets. Send any message (e.g. 'proceed') once it's resumable.");
+        r.storage.declare_session_halt_stamped("c", "hands", &plain).await.unwrap().unwrap();
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Deferred("provider limit"));
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert!(!rows.iter().any(|m| m.content.contains("watch w1 woke")), "no wake row");
+        assert!(r.storage.session_halt("c").await.unwrap().is_some(), "the halt stands");
+        // Its owner clears it: the event wakes the controller, once.
+        r.storage.clear_session_halt("c").await.unwrap();
         drain(&mut r.rx);
         assert_eq!(engine.try_fire(&r.bridge, &r.storage, watch_id).await, FireOutcome::Released);
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);

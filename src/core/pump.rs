@@ -248,6 +248,10 @@ pub struct PumpConfig {
     /// back-to-back halt. Production passes [`RETRY_LADDER`]; tests pass
     /// milliseconds.
     pub retry_ladder: Vec<std::time::Duration>,
+    /// How long after the reset a provider limit names bot-hq resumes the
+    /// participant (#198): [`LIMIT_RESUME_MARGIN`] in production; tests pass
+    /// a negative margin so the wake is due at once.
+    pub limit_resume_margin: chrono::Duration,
 }
 
 impl PumpConfig {
@@ -288,6 +292,7 @@ impl PumpConfig {
             boot_done: None,
             orienting: None,
             retry_ladder: RETRY_LADDER.to_vec(),
+            limit_resume_margin: chrono::Duration::seconds(LIMIT_RESUME_MARGIN_SECS),
         }
     }
 
@@ -1100,6 +1105,80 @@ fn host_zone() -> String {
     iana_time_zone::get_timezone().unwrap_or_default()
 }
 
+/// Seconds after a provider-named reset that bot-hq resumes the participant
+/// (#198): the provider's clock and ours need not agree to the second.
+pub const LIMIT_RESUME_MARGIN_SECS: i64 = 60;
+
+/// How many automated resumes bot-hq arms for one participant before it stops
+/// and leaves the session to the user (#198). Counted since the participant's
+/// last clean turn, in memory: a relaunch starts the count again (each further
+/// try is still made only at a reset the provider names).
+pub const LIMIT_RESUMES_MAX: u32 = 3;
+
+/// A clock-only reset (`resets 12:40pm`, the 5-hour window's shape) further
+/// ahead than this was rolled to tomorrow by [`parse_reset_time`]: the reset
+/// it names has already passed.
+const CLOCK_RESET_HORIZON: chrono::Duration = chrono::Duration::hours(6);
+
+/// A dated reset (`resets Oct 5 at 2pm`, the weekly shape) further ahead than
+/// this was rolled to next year: it has already passed.
+const DATED_RESET_HORIZON: chrono::Duration = chrono::Duration::days(8);
+
+/// What bot-hq does about a provider limit (#198).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitResume {
+    /// Resume the participant by itself at `wake_at` (the reset + margin):
+    /// the `n`th automated resume.
+    Resume { reset: chrono::DateTime<chrono::Utc>, wake_at: chrono::DateTime<chrono::Utc>, n: u32 },
+    /// [`LIMIT_RESUMES_MAX`] resumed turns met the limit: the user resumes.
+    GiveUp,
+    /// No reset bot-hq can trust (prose, another zone, no reset, a reset that
+    /// already passed): the user resumes, as before.
+    Unknown,
+}
+
+/// The decision, pure: only the CLI's own line (`from_notice`) whose reset
+/// [`parse_reset_time`] reads in the host zone, at a plausible distance for
+/// its shape; never a guessed window.
+pub(crate) fn limit_resume(
+    line: &str,
+    from_notice: bool,
+    now_local: chrono::DateTime<chrono::Local>,
+    zone: &str,
+    resumes_so_far: u32,
+    margin: chrono::Duration,
+) -> LimitResume {
+    if !from_notice {
+        return LimitResume::Unknown;
+    }
+    let Some(reset) = parse_reset_time(line, now_local, zone) else {
+        return LimitResume::Unknown;
+    };
+    let lower = line.to_lowercase();
+    let dated = lower.find("resets ").is_some_and(|at| {
+        let rest = &lower[at..];
+        rest[..rest.find('(').unwrap_or(rest.len())].contains(" at ")
+    });
+    let horizon = if dated { DATED_RESET_HORIZON } else { CLOCK_RESET_HORIZON };
+    if reset - now_local.with_timezone(&chrono::Utc) > horizon {
+        return LimitResume::Unknown;
+    }
+    if resumes_so_far >= LIMIT_RESUMES_MAX {
+        return LimitResume::GiveUp;
+    }
+    LimitResume::Resume { reset, wake_at: reset + margin, n: resumes_so_far + 1 }
+}
+
+/// An instant for the provider-limit texts: `HH:MM UTC`, with the date in
+/// front when it is not today (UTC).
+fn limit_clock(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
+    if at.date_naive() == now.date_naive() {
+        at.format("%H:%M UTC").to_string()
+    } else {
+        at.format("%b %-d %H:%M UTC").to_string()
+    }
+}
+
 /// Mark the participant's ACCOUNT + MODEL limited (0091): the dir and the
 /// organisation answering at this spawn, and the model it runs. Advisory —
 /// read by the next spawn onto that pair and the Models list, never a
@@ -1246,6 +1325,11 @@ pub async fn pump_agent(
     // quoting the wording must not mark its account limited for a week.
     let mut limit_from_notice = false;
     let mut last_limit_notice: Option<std::time::Instant> = None;
+    // #198: automated resumes armed since this participant's last clean
+    // turn (see `LIMIT_RESUMES_MAX`), and whether THIS turn met a limit — its
+    // halt is the limit's, so the errored-turn streak does not count it.
+    let mut limit_resumes: u32 = 0;
+    let mut limit_halted_turn = false;
     // When this turn opened, so a clean completion can tell whether it
     // started after an account mark (and may clear it) or before (and may
     // not).
@@ -2030,62 +2114,116 @@ pub async fn pump_agent(
                     // The ACCOUNT mark (0091): from the CLI's own message only,
                     // for a subscription-billed participant only — a gateway's
                     // balance error names no Claude account.
-                    if std::mem::take(&mut limit_from_notice) && cfg.bills_subscription {
+                    let from_notice = std::mem::take(&mut limit_from_notice);
+                    if from_notice && cfg.bills_subscription {
                         mark_account_limited(&storage, &cfg, &line).await;
                     }
+                    limit_halted_turn = true;
+                    // #198: resume at the reset the provider names, when it
+                    // names one bot-hq can trust.
+                    let now = chrono::Utc::now();
+                    let decision = limit_resume(
+                        &line,
+                        from_notice,
+                        now.with_timezone(&chrono::Local),
+                        &host_zone(),
+                        limit_resumes,
+                        cfg.limit_resume_margin,
+                    );
+                    let resumed_turn = limit_resumes > 0;
                     let deduped = last_limit_notice
                         .is_some_and(|t| t.elapsed() < LIMIT_NOTICE_DEDUPE);
-                    if !deduped {
-                        last_limit_notice = Some(std::time::Instant::now());
-                        warn!(agent = %cfg.slug, %line, "provider limit detected; pausing session on the user");
-                        let notice = format!(
-                            "⚠ [bot-hq] {} hit a provider limit and is paused: \
+                    let slug = &cfg.slug;
+                    // The rows: the first notice of an incident (deduped), or
+                    // — for a turn bot-hq itself resumed — the re-arm or the
+                    // give-up row, never deduped.
+                    let row = match (&decision, resumed_turn) {
+                        (LimitResume::Resume { wake_at, n, .. }, true) => Some(format!(
+                            "⚠ [bot-hq] {slug}'s resumed turn met the provider limit again: \"{line}\". \
+                             bot-hq resumes it at {} (resume {n} of {LIMIT_RESUMES_MAX}).",
+                            limit_clock(*wake_at, now)
+                        )),
+                        (LimitResume::GiveUp, _) => Some(format!(
+                            "⚠ [bot-hq] bot-hq stopped resuming {slug} after three resumed turns met the \
+                             limit: \"{line}\". The session waits on the user to resume."
+                        )),
+                        _ if deduped => None,
+                        (LimitResume::Resume { wake_at, .. }, false) => Some(format!(
+                            "⚠ [bot-hq] {slug} hit a provider limit and is paused: \
+                             \"{line}\". Do not expect replies from them, and do \
+                             not take over their work — bot-hq resumes them at {}, \
+                             when the limit resets.",
+                            limit_clock(*wake_at, now)
+                        )),
+                        _ => Some(format!(
+                            "⚠ [bot-hq] {slug} hit a provider limit and is paused: \
                              \"{line}\". Do not expect replies from them, and do \
                              not take over their work — the session waits on the \
-                             user to resume.",
-                            &cfg.slug
-                        );
-                        // Host-authored, so the row posts as `system` with a NULL
-                        // participant like the other host injections. The ring
-                        // delivers it to every peer off its cursor — no separate
-                        // wire copy, and none of the hold/drop ladder the router
-                        // used to put between this row and the peer reading it.
-                        // A lost row (the helper warns) gates nothing: the
-                        // health mark and the tray halt below tell the USER the
-                        // session is parked, which stays true either way.
+                             user to resume."
+                        )),
+                    };
+                    if !deduped {
+                        last_limit_notice = Some(std::time::Instant::now());
+                        warn!(agent = %cfg.slug, %line, ?decision, "provider limit detected; halting the participant");
+                    }
+                    // Host-authored, so the row posts as `system` with a NULL
+                    // participant like the other host injections. The ring
+                    // delivers it to every peer off its cursor. A lost row
+                    // (the helper warns) gates nothing: the health mark and
+                    // the halt below tell the USER the session is parked.
+                    if let Some(row) = row {
                         crate::core::post_system_notice(
                             &storage,
                             cfg.bridge.as_deref(),
                             &cfg.session_id,
                             MessageKind::SystemNotice,
-                            notice.as_str(),
+                            row,
                             None,
                         )
                         .await;
-                        if let Some(bridge) = &cfg.bridge {
-                            bridge.notify_agent_health(
-                                cfg.session_id.to_string(),
-                                &cfg.slug,
-                                "stalled",
-                            );
-                            // Host-initiated halt: discard the repeat-halt hint.
-                            // That warning is for an AGENT yielding twice on one
-                            // state; a provider-limit stall is the host parking
-                            // the session and there is no agent turn to advise.
-                            let _ = bridge
-                                .mark_awaiting_user_for_incarnation(
-                                    cfg.session_id.to_string(),
-                                    cfg.slug.to_string(),
-                                    format!(
-                                        "{prefix} \"{line}\" — the agent can't \
-                                         continue until it resets. Send any message (e.g. \
-                                         'proceed') once it's resumable.",
-                                        prefix =
-                                            crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX,
-                                    ),
-                                    &cfg.incarnation,
-                                )
-                                .await;
+                    }
+                    if let Some(bridge) = &cfg.bridge {
+                        if !deduped {
+                            bridge.notify_agent_health(cfg.session_id.to_string(), &cfg.slug, "stalled");
+                        }
+                        // A halt on EVERY limit turn (a deduped repeat used to
+                        // declare nothing, and the errored-turn streak halt took
+                        // over). Host-initiated: the repeat-halt hint is
+                        // discarded — it is for an AGENT yielding twice.
+                        let prefix = crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+                        match decision {
+                            LimitResume::Resume { reset, wake_at, n } => {
+                                limit_resumes = n;
+                                let _ = bridge
+                                    .mark_temporary_halt_at_for_incarnation(
+                                        cfg.session_id.to_string(),
+                                        cfg.slug.to_string(),
+                                        format!(
+                                            "{prefix} \"{line}\" — the limit names a reset at {}; \
+                                             bot-hq resumes {slug} at {} by itself (resume {n} of \
+                                             {LIMIT_RESUMES_MAX}). A message from you releases it sooner.",
+                                            limit_clock(reset, now),
+                                            limit_clock(wake_at, now),
+                                        ),
+                                        wake_at,
+                                        &cfg.incarnation,
+                                    )
+                                    .await;
+                            }
+                            LimitResume::GiveUp | LimitResume::Unknown => {
+                                let _ = bridge
+                                    .mark_awaiting_user_for_incarnation(
+                                        cfg.session_id.to_string(),
+                                        cfg.slug.to_string(),
+                                        format!(
+                                            "{prefix} \"{line}\" — the agent can't \
+                                             continue until it resets. Send any message (e.g. \
+                                             'proceed') once it's resumable."
+                                        ),
+                                        &cfg.incarnation,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -2115,6 +2253,12 @@ pub async fn pump_agent(
                         clear_account_mark_after(&storage, &cfg, started).await;
                     }
                 }
+                // A clean completed turn that met no limit: the participant
+                // works again, so the resumes start over (#198).
+                if !is_error && !interrupted_completion && current_completion && !limit_halted_turn {
+                    limit_resumes = 0;
+                }
+                let limit_halted = std::mem::take(&mut limit_halted_turn);
                 turn_started_at = None;
                 let ending = if is_error {
                     crate::core::sequencer::TurnEnding::Spoke
@@ -2168,7 +2312,13 @@ pub async fn pump_agent(
                     .take(200)
                     .collect();
                     let mut retried = false;
-                    if host_interrupted {
+                    if limit_halted {
+                        // The provider limit's own halt (above) stands — timed
+                        // or the user's — and this turn is not an error streak
+                        // strike: counting it let the streak halt replace the
+                        // timed one (#198).
+                        debug!(agent = %cfg.slug, "errored turn met a provider limit; not counted as an error");
+                    } else if host_interrupted {
                         debug!(
                             agent = %cfg.slug,
                             epoch = ?this_turn,
@@ -2807,6 +2957,7 @@ mod tests {
             boot_done: None,
             orienting: None,
             retry_ladder: vec![std::time::Duration::from_millis(30); 3],
+            limit_resume_margin: chrono::Duration::seconds(LIMIT_RESUME_MARGIN_SECS),
         }
     }
 
@@ -6165,6 +6316,65 @@ mod tests {
         assert_eq!(parse_clock("11:59pm"), Some((23, 59)));
     }
 
+    /// #198, the measured texts: the limit lines of December 3 and 5 are the
+    /// CLI's own notice, and their reset parses in the host zone (the zone the
+    /// machine printed, substituted by this host's).
+    #[test]
+    fn the_measured_limit_lines_are_caught_and_their_reset_parsed() {
+        use chrono::TimeZone;
+        let zone = host_zone();
+        for (text, h, m) in [
+            ("You've hit your 5-hour limit \u{b7} resets 1:40am (Asia/Manila)", 1, 40),
+            ("You've hit your 5-hour limit \u{b7} resets 12:40pm (Asia/Manila)", 12, 40),
+        ] {
+            assert_eq!(detect_cli_limit_notice(text).as_deref(), Some(text), "caught: {text}");
+            let line = text.replace("Asia/Manila", &zone);
+            let now = chrono::Local.with_ymd_and_hms(2026, 12, 5, 0, 30, 0).single().unwrap();
+            let reset = parse_reset_time(&line, now, &zone).expect("parsed");
+            assert_eq!(reset, chrono::Local.with_ymd_and_hms(2026, 12, 5, h, m, 0).single().unwrap().with_timezone(&chrono::Utc));
+        }
+    }
+
+    /// #198, the decision: only the CLI's line with a reset this host can read
+    /// at a plausible distance for its shape; the wake is the reset plus the
+    /// margin; three resumes, then the user.
+    #[test]
+    fn a_provider_limit_resumes_only_at_a_reset_it_names() {
+        use chrono::TimeZone;
+        let zone = host_zone();
+        let margin = chrono::Duration::seconds(60);
+        let local = |mo: u32, d: u32, h: u32, mi: u32| chrono::Local.with_ymd_and_hms(2026, mo, d, h, mi, 0).single().unwrap();
+        let now = local(12, 5, 10, 0);
+        let five = |at: &str| format!("You've hit your 5-hour limit \u{b7} resets {at} ({zone})");
+        let weekly = |at: &str| format!("You've hit your weekly limit \u{b7} resets {at} ({zone})");
+        let reset = local(12, 5, 12, 40).with_timezone(&chrono::Utc);
+        assert_eq!(
+            limit_resume(&five("12:40pm"), true, now, &zone, 0, margin),
+            LimitResume::Resume { reset, wake_at: reset + margin, n: 1 }
+        );
+        assert_eq!(
+            limit_resume(&five("12:40pm"), true, now, &zone, 2, margin),
+            LimitResume::Resume { reset, wake_at: reset + margin, n: 3 }
+        );
+        assert_eq!(limit_resume(&five("12:40pm"), true, now, &zone, 3, margin), LimitResume::GiveUp, "the fourth");
+        // The participant's prose, not the CLI's line.
+        assert_eq!(limit_resume(&five("12:40pm"), false, now, &zone, 0, margin), LimitResume::Unknown);
+        // Another zone, no reset, junk.
+        let other = "You've hit your 5-hour limit \u{b7} resets 12:40pm (Mars/Olympus)";
+        assert_eq!(limit_resume(other, true, now, &zone, 0, margin), LimitResume::Unknown);
+        assert_eq!(limit_resume("You're out of usage credits.", true, now, &zone, 0, margin), LimitResume::Unknown);
+        // A clock-only reset that already passed (rolled to tomorrow).
+        assert_eq!(limit_resume(&five("9:40am"), true, now, &zone, 0, margin), LimitResume::Unknown);
+        // A dated weekly reset days ahead is fine; one that passed is not.
+        let week = local(12, 9, 14, 0).with_timezone(&chrono::Utc);
+        assert_eq!(
+            limit_resume(&weekly("Dec 9 at 2pm"), true, now, &zone, 0, margin),
+            LimitResume::Resume { reset: week, wake_at: week + margin, n: 1 }
+        );
+        assert_eq!(limit_resume(&weekly("Dec 4 at 2pm"), true, now, &zone, 0, margin), LimitResume::Unknown);
+        assert_eq!(limit_resume(&weekly("Dec 5 at 9am"), true, now, &zone, 0, margin), LimitResume::Unknown);
+    }
+
     /// B4: the CLI's `apiKeySource` on `init` is the billing proof. A
     /// subscription participant that reports `none` (measured) is fine; one
     /// that reports an API credential source gets one notice naming it; a
@@ -6489,6 +6699,113 @@ mod tests {
             !tray.iter().any(|q| q.kind == "halt"),
             "nothing writes halt ROWS any more: {tray:?}"
         );
+    }
+
+    /// #198 end to end through the pump and the bridge, with a stand-in ring
+    /// on the bridge serving the timer's `HaltWake` as the ring does: a limit
+    /// whose reset is moments away halts the participant with a timed halt
+    /// naming the reset in UTC; at the instant the halt ends by itself with
+    /// its row, and the participant is summoned. A resumed turn meeting the
+    /// limit again re-arms with its own row (resume 2, then 3); the fourth
+    /// stops resuming: the plain halt and the "stopped resuming" row. No
+    /// limit turn is an error-streak strike. A clean turn starts the count
+    /// over.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_limit_resumes_its_participant_at_the_reset() {
+        use crate::core::sequencer::SequencerCommand;
+        use chrono::Timelike;
+        let (storage, state) = setup().await;
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        let hands = storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        cfg.participant_id = Some(hands);
+        // The wake is due at once: the reset is under a minute away.
+        cfg.limit_resume_margin = -chrono::Duration::seconds(120);
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (wake_tx, mut wake_rx) = mpsc::channel(8);
+        bridge.register_session_sequencer("s1".into(), wake_tx).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        let zone = host_zone();
+        let line = || {
+            let next = chrono::Local::now() + chrono::Duration::seconds(60);
+            let (pm, hour) = next.hour12();
+            format!(
+                "You've hit your 5-hour limit \u{b7} resets {hour}:{:02}{} ({zone})",
+                next.minute(),
+                if pm { "pm" } else { "am" }
+            )
+        };
+        let rows = |storage: Storage| async move {
+            storage.messages_for_session("s1", None).await.unwrap().into_iter().map(|m| m.content).collect::<Vec<_>>()
+        };
+        // The ring's half of the wake, served: returns the reason it ended.
+        async fn serve(bridge: &Arc<SignalingBridge>, rx: &mut mpsc::Receiver<SequencerCommand>, hands: i64) -> String {
+            loop {
+                let cmd = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a wake").unwrap();
+                if let SequencerCommand::HaltWake { halt_id, wake_at, agent, reply } = cmd {
+                    let storage = bridge.storage_handle().await.unwrap();
+                    let reason = storage.session_halt_snapshot("s1").await.unwrap().unwrap().reason;
+                    let (token, mentions) = bridge.release_temporary_halt("s1", &agent, &wake_at, halt_id.as_deref()).await.unwrap();
+                    assert_eq!(mentions, vec![hands], "the participant is summoned");
+                    let _ = reply.send(crate::signaling::HaltWakeOutcome::Released);
+                    bridge.end_halt_handoff("s1", token);
+                    return reason;
+                }
+            }
+        }
+        let limit_turn = |ev_tx: mpsc::Sender<AgentEvent>, line: String| async move {
+            ev_tx.send(AgentEvent::Notice(line)).await.unwrap();
+            ev_tx.send(turn_complete(true)).await.unwrap();
+        };
+
+        for n in 1..=3u32 {
+            limit_turn(ev_tx.clone(), line()).await;
+            let reason = serve(&bridge, &mut wake_rx, hands).await;
+            assert!(reason.starts_with(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX), "{reason}");
+            assert!(reason.contains("the limit names a reset at ") && reason.contains(" UTC; bot-hq resumes hands at "), "{reason}");
+            assert!(reason.contains(&format!("by itself (resume {n} of 3). A message from you releases it sooner.")), "{reason}");
+            assert!(storage.session_halt("s1").await.unwrap().is_none(), "the halt ended by itself");
+            assert!(wait_turn_end(&mut ring_rx).await.is_some(), "the limit turn reports its end");
+            let rows = rows(storage.clone()).await;
+            assert_eq!(rows.iter().filter(|r| r.contains("temporary halt ended")).count(), n as usize, "{rows:#?}");
+            if n == 1 {
+                assert!(rows.iter().any(|r| r.contains("hit a provider limit and is paused") && r.contains(" UTC, when the limit resets.")), "{rows:#?}");
+            } else {
+                assert!(
+                    rows.iter().any(|r| r.contains("hands's resumed turn met the provider limit again") && r.contains(&format!("(resume {n} of 3)."))),
+                    "{rows:#?}"
+                );
+            }
+        }
+        // The fourth: bot-hq stops resuming.
+        limit_turn(ev_tx.clone(), line()).await;
+        assert!(wait_turn_end(&mut ring_rx).await.is_some());
+        let halt = storage.session_halt_snapshot("s1").await.unwrap().expect("the user's halt");
+        assert!(halt.wake_at.is_none() && halt.reason.contains("the agent can't continue until it resets"), "{halt:?}");
+        let rows = rows(storage.clone()).await;
+        assert!(rows.iter().any(|r| r.contains("bot-hq stopped resuming hands after three resumed turns met the limit")), "{rows:#?}");
+        // No limit turn was an error-streak strike.
+        assert!(!rows.iter().any(|r| r.contains("turn ended in")), "{rows:#?}");
+        assert!(!halt.reason.contains(crate::core::close_learnings::ERROR_STREAK_HALT_MARKER));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !std::iter::from_fn(|| wake_rx.try_recv().ok()).any(|c| matches!(c, SequencerCommand::HaltWake { .. })),
+            "no timer for the fourth"
+        );
+        // A clean turn starts the count over.
+        storage.clear_session_halt("s1").await.unwrap();
+        ev_tx.send(AgentEvent::Text("back to work".into())).await.unwrap();
+        ev_tx.send(turn_complete(false)).await.unwrap();
+        assert!(wait_turn_end(&mut ring_rx).await.is_some());
+        limit_turn(ev_tx.clone(), line()).await;
+        let reason = serve(&bridge, &mut wake_rx, hands).await;
+        assert!(reason.contains("(resume 1 of 3)"), "{reason}");
+        drop(ev_tx);
+        task.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

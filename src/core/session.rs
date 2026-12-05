@@ -1156,6 +1156,7 @@ async fn spawn_session_handle(
             boot_done: Some(boot_done_tx.clone()),
             orienting: Some(Arc::clone(&orienting)),
             retry_ladder: crate::core::pump::RETRY_LADDER.to_vec(),
+            limit_resume_margin: chrono::Duration::seconds(crate::core::pump::LIMIT_RESUME_MARGIN_SECS),
             // The pump identifies its participant by `slug`, and always did
             // (rc3 D10). This used to also pass a two-party `Author`
             // discriminant — slot 0 the `Brian` side of `core::router`'s

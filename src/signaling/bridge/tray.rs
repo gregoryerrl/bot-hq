@@ -3193,6 +3193,24 @@ impl SignalingBridge {
     /// Pump-origin halt, called under the pump's incarnation write lease.
     /// Once persisted the halt is SESSION state and must still latch the ring;
     /// only the deferred process interrupt belongs to this incarnation.
+    /// The provider-limit resume's halt (#198): a temporary halt at
+    /// `wake_at` under the incarnation guard of
+    /// [`Self::mark_awaiting_user_for_incarnation`] — a retired incarnation
+    /// declares nothing — with the same self-interrupt acknowledgement.
+    pub(crate) async fn mark_temporary_halt_at_for_incarnation(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: String,
+        reason: String,
+        wake_at: chrono::DateTime<chrono::Utc>,
+        incarnation: &Arc<crate::agents::incarnation::Incarnation>,
+    ) -> Option<String> {
+        if !incarnation.is_active() { return None; }
+        let id = self.declare_temporary_halt_at(session_id.clone(), agent.clone(), reason, wake_at).await;
+        self.notify_incarnation_halt_acked(&session_id, &agent, incarnation, false);
+        id
+    }
+
     pub(crate) async fn mark_awaiting_user_for_incarnation(
         &self,
         session_id: String,
@@ -4440,6 +4458,54 @@ mod tests {
         assert!(storage.session_halt("s1").await.unwrap().is_none(), "the legacy halt is woken");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(wakes(&mut rx), vec![vec![hands_id]]);
+    }
+
+    /// #198, Pause and closed: a user-Paused session's due provider-limit
+    /// halt does not wake (the Pause is the user's); a closed session gets no
+    /// halt at all; a retired incarnation declares nothing.
+    #[tokio::test]
+    async fn a_provider_limit_resume_skips_a_paused_or_closed_session() {
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicBool;
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let tracker = crate::core::ActivityTracker::new(
+            "s1", Arc::new(AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into(), "eyes".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let (tx, mut rx) = fake_ring(&bridge, 16);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let incarnation = crate::agents::incarnation::Incarnation::new();
+        tracker.set_paused(true);
+        let due = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let id = bridge
+            .mark_temporary_halt_at_for_incarnation("s1".into(), "hands".into(), "⚠ Provider limit: \"x\"".into(), due, &incarnation)
+            .await;
+        assert!(id.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(storage.session_halt_id("s1").await.unwrap(), id, "paused: the halt stands");
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(!matches!(cmd, SequencerCommand::UserMessage { .. }), "no wake while paused: {cmd:?}");
+        }
+        // Closed: nothing is declared.
+        storage.create_session("s2", "t", None).await.unwrap();
+        storage.close_session("s2", false).await.unwrap();
+        let none = bridge
+            .mark_temporary_halt_at_for_incarnation("s2".into(), "hands".into(), "⚠ Provider limit: \"x\"".into(), due, &incarnation)
+            .await;
+        assert!(none.is_none() && storage.session_halt("s2").await.unwrap().is_none(), "a closed session gets no halt");
+        // A retired incarnation declares nothing.
+        tracker.set_paused(false);
+        storage.clear_session_halt("s1").await.unwrap();
+        let retired = crate::agents::incarnation::Incarnation::new();
+        retired.retire().await;
+        let none = bridge
+            .mark_temporary_halt_at_for_incarnation("s1".into(), "hands".into(), "⚠ Provider limit: \"x\"".into(), due, &retired)
+            .await;
+        assert!(none.is_none() && storage.session_halt("s1").await.unwrap().is_none());
     }
 
     /// The ring owns the release (EYES `3078b766`): until a ring answers
