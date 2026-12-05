@@ -2898,7 +2898,13 @@ folder; its runs are in the Context Library's notes, not here.
   often; it runs as a task of its own. `Native::bring_up` builds in a fixed
   order: the database, the runner, the views, then what the last run of the
   app left is put right, then the hook's server listens, then the worker that
-  passes changes on, then the watcher looks. `Ends::end` ends them in the
+  passes changes on, then the watcher looks. Putting right asks no `claude`
+  command before the planner opens (#197, 2026-12-05): the operations that
+  need none are settled at once, and the starts whose sessions are looked for
+  in Claude Code's list are settled beside the open planner by a worker of
+  their own (`Runner::reconcile_starts`), from one reading of each folder's
+  list taken for all of them, each under its task's turn; the area's end
+  ends that worker first, before the database closes. `Ends::end` ends them in the
   reverse order (what tries the waiting starts, watcher, that worker, hook
   server, views, database), each within the one deadline. A part that has not ended in time stops the ending there,
   before the database is closed, and the ending is `Ended::Incomplete`,
@@ -3045,7 +3051,14 @@ folder; its runs are in the Context Library's notes, not here.
   process group of its own; one that overruns its time limit is killed alone,
   never its group (the first `claude --bg` starts Claude Code's background
   service, which owns the user's own sessions too); its output goes to files,
-  not pipes. A reply is evidence: `read_reply` knows the shapes recorded on
+  not pipes. **At the app's close** (#197): a command that only reads (the
+  list, `claude daemon status`, the API check below) is ended at the area's
+  closing word, its own process alone, and answers as one that ran out of
+  time; one asked after the word is not begun. A start, a wake, a stop and a
+  removal are not ended: each runs to its end as a process of its own, and
+  the next start of the app settles it. bot-hq's own time limit bounds such
+  a command only while the app runs; once the app has gone, nothing of
+  bot-hq's bounds it (no limit after the app's exit is built). A reply is evidence: `read_reply` knows the shapes recorded on
   Claude Code 2.1.322 (`Backgrounded`, `Woke`, `Copy`, `NotTrusted`) and
   calls everything else `Other`, and the list says what happened. The
   feature is a research preview, which is why its commands and texts live in
@@ -3426,7 +3439,43 @@ folder; its runs are in the Context Library's notes, not here.
     delivery at rest again. The message waits and says so; it goes with a
     wake once Claude Code retires the idle worker about an hour later
     (settled as any retired session), at the session's next turn end if work
-    of its own brings one, or at once with the user's Deliver now. The
+    of its own brings one, at once with the user's Deliver now, or once the
+    API answers again, below.
+  - **Once the API answers again** (#189, 2026-12-05; the DRIVER's decision
+    under the user's rule that a session is stopped for a message only at
+    rest). For a failure whose error passes (`server_error`, `overloaded`,
+    `rate_limit`), with the task running and not held, its project not
+    paused, no view open and a message waiting, bot-hq checks whether the
+    API answers (`ClaudeCli::probe`, `claude_cli::argv_probe`: `claude -p
+    --safe-mode --no-session-persistence --tools "" --output-format json`,
+    one fixed one-word prompt, on the task's own account and on the model
+    its record last reported, else the one its start asked, else the
+    account's default; it writes no session and nothing of its reply is
+    kept but whether it was an error and the error's word). The checks are
+    at 1, 2, 4, 8, 15, 30 and 45 minutes after the error, seven at most for
+    a failure, made by the watcher (`watch::Kind::Probe`) and kept in memory
+    (`FollowUps::api_checks`): after a restart of the app the check that is
+    due then is made once, none is caught up. **Cost:** each check is one
+    request of the task's own account, about $0.0075 on Opus when measured
+    (December 5), so at most about seven times that for a failed turn. On a
+    pass, under the task's turn and right before the act, bot-hq stops the
+    session and wakes it with the message (a `deliver_now` of the message's
+    sender, payload `{"trigger": "api_answers"}`) only if (1) the last
+    ordinary turn end before the failure said "at rest", as this app heard
+    it, bound to that turn by its prompt (`Rests::rested`); (2) the
+    session's record, read strictly (`transcript::failed_turn_stretch`, its
+    last 8 MiB), holds nothing from that turn end to the error row but
+    prompts, hook reasons and retry notes, and still ends at the error that
+    was checked: the failed turn used no tool; and (3) nothing else holds
+    the message back: the same failure stands, the task runs and is not
+    held, the project is not paused, no view is open, nothing is unsettled,
+    a message waits, and the list read anew shows the session idle under its
+    own short id, as for a delivery at rest. When (1) or (2) is not shown,
+    nothing is stopped: the wait words and `task_read`
+    (`last_turn_failed.api_checks`) say so and why, Deliver now delivers,
+    and a controller is told once for the failure (`native_api_answers`,
+    below). A counted turn end names the first check in its detail when one
+    is due. The
     user's Stop is no delivery: it holds the task, and a message goes after
     the hold is released. A failure is seen at the look after its row is
     written, not at the instant.
@@ -3669,9 +3718,21 @@ folder; its runs are in the Context Library's notes, not here.
   goes on from a list read anew: the stopped row is woken as any is. It is
   asked only of that exact row under a short id beyond doubt, read again
   right before the stop, and not while a view, an opening, a wake or a
-  start made a moment ago may be setting the session going; a try that did
-  not settle it is not repeated for five minutes; a stop whose answer is
-  not known holds everything back as any stop does. What is left to chance
+  start made a moment ago may be setting the session going. **The tries
+  are on a schedule** (#185, 2026-12-05): a try that did not settle it is
+  made again 1, 2, 4, 8, 15 and 30 minutes after the one before it,
+  seven tries at most (`SETTLE_TRIES`), and the wait words say when the next
+  is and which it is; then bot-hq stops trying, and Deliver now tries at
+  once whenever it is asked. A stop whose answer is not known holds
+  everything back as any stop does, and is never sent again: bot-hq looks
+  at the list for what became of it 1, 2, 4, 8, 15, 30 and 60 minutes after
+  it ended, and settles it when the list shows the session stopped since
+  (`stopped_since`) or the service down (`service_down`). Deliver now gives
+  such a stop up (after the same look) and settles the session at once; its
+  confirmation in the window and its answer say that a stop given up, if it
+  still arrives, stops the session again (`GIVEN_UP_STOP`). An operation of
+  another kind that is not settled is still refused, with the way out
+  (Give it up). What is left to chance
   is a terminal attached to the session from outside bot-hq at that
   moment, which is cut off. **When the service is not running.** It runs on
   demand and, in its own help's words, "exits once no client is connected
@@ -3908,9 +3969,17 @@ project, …}`; an operation that is not in that file's table is refused.
   and the control-event journal keeps it as kind `native_turn_end` under
   the pseudo-session `native:<project>`, one row for each count of a run
   (`ref_id` `run-<run>-turn-<count>`), with the task's two numbers and the
-  API error on record for the run's last turn in its detail. A watch takes
+  API error on record for the run's last turn in its detail, and, after a
+  failure whose API check is due, when bot-hq first checks whether the API
+  answers again. A watch takes
   it only when it names the kind; its `sessions` may name `native:<project>`.
-  It is never among a watch's default kinds.
+  It is never among a watch's default kinds. **`native_api_answers`**
+  (#189) is journaled the same way, once for a run's failure (`ref_id`
+  `run-<run>-failed-<time>`), when a check found that the API answers again
+  and bot-hq did not stop the session to deliver (its detail says that
+  `task_read` says why and Deliver now delivers); it too wakes only a watch
+  that names it (`SignalingBridge::native_api_answers`,
+  `SignalingEvent::NativeApiAnswers`, `Config::api_answers`).
 - **Terminals.** `terminal_open` opens a task's view (`Native::view_open`,
   the same terminal the planner's window shows under `native:run:<run>`)
   and waits for what the client draws first; `terminal_read` renders the
