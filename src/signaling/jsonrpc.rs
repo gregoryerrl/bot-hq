@@ -739,6 +739,16 @@ async fn declare_halt(
     reason: String,
     wake_after: Option<std::time::Duration>,
 ) -> Result<Option<String>, JsonRpcError> {
+    if let Some(raw) = args.get("hold_for") {
+        let id = raw.as_str().filter(|id| !id.trim().is_empty()).ok_or_else(||
+            JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "hold_for must be the request_id of one of your watches")
+        )?;
+        if args.get("restart_id").is_some() {
+            return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "hold_for and restart_id are one or the other: a halt is held by one thing"));
+        }
+        return bridge.halt_for_watch(&caller.session_id, &caller.agent, reason, id, wake_after)
+            .await.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()));
+    }
     if let Some(raw) = args.get("restart_id") {
         let id = raw.as_str().ok_or_else(||
             JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "restart_id must be a string")

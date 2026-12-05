@@ -836,6 +836,142 @@ async fn a_watch_wake_waits_for_the_restart_that_holds_the_controllers_halt() {
     f.end().await;
 }
 
+/// B3.2, end to end: a controller's halt held for its condition watch is
+/// not released by another watch's event — pending, unclaimed, no wake row,
+/// the halt standing. The condition's end wakes it (its own notice is the
+/// turn); when that turn ends the other event wakes the controller once. The
+/// MCP `halt` refuses `hold_for` beside `restart_id`.
+#[tokio::test]
+async fn a_held_halt_waits_for_its_watch_and_the_other_event_wakes_after() {
+    let mut f = driver_fixture(false).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    let slug = f.rows[0].slug.clone();
+    let actor = storage.controller_actor("s1", &slug).await.unwrap();
+    bridge.control_watch_upsert(&storage, &actor, "w1", None, None, true).await.unwrap();
+    let at = (bridge.condition_now() + chrono::Duration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let deadline = (bridge.condition_now() + chrono::Duration::seconds(3600)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    driver_rpc(&f.state, serde_json::json!({"action":"watch","request_id":"ci","condition":{"kind":"time","at":at},"deadline":deadline}))
+        .await
+        .unwrap();
+    // `hold_for` with `restart_id` is refused before anything is declared.
+    let call = |args: serde_json::Value| {
+        let addr = f.state.signaling_addr;
+        async move {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"halt","arguments":args}});
+            let text = reqwest::Client::new()
+                .post(format!("http://{addr}/sessions/s1/hands/mcp"))
+                .header("x-bot-hq-mcp-token", "token-hands")
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+    let refused = call(serde_json::json!({"reason":"x","hold_for":"ci","restart_id":"r"})).await;
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("one or the other"), "{refused}");
+    let refused = call(serde_json::json!({"reason":"x","hold_for":"nope"})).await;
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("Your watches: w1, ci") || refused["error"]["message"].as_str().unwrap_or_default().contains("Your watches: ci, w1"), "{refused}");
+    assert!(storage.session_halt_id("s1").await.unwrap().is_none(), "nothing declared");
+
+    bridge.halt_for_watch("s1", &slug, "waiting on CI".into(), "ci", None).await.unwrap();
+    let halt = storage.session_halt_id("s1").await.unwrap().expect("the held halt");
+    let journal = bridge.control_event_journal_for_tests();
+    journal.record(&watch_target(&f, "q1").await).await;
+    bridge.retry_all_watches().await;
+    let w = storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap();
+    assert!(w.pending_since.is_some() && w.woke_for.is_none(), "pending, unclaimed: {w:?}");
+    assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(halt.as_str()), "the held halt stands");
+    let woke = |rows: &[crate::storage::Message], id: &str| rows.iter().filter(|m| m.content.contains(&format!("watch {id} woke"))).count();
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap(), "w1"), 0, "no wake row");
+    assert!(f.seats[0].input.try_recv().is_err(), "nothing dealt");
+
+    // The condition comes: its own wake releases the halt and is the turn.
+    bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
+    bridge.run_condition_pass().await;
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(turn.message.content.contains("watch ci woke"), "{}", turn.message.content);
+    assert!(!turn.message.content.contains("watch w1 woke"), "no other notice rides on it");
+    assert!(storage.session_halt("s1").await.unwrap().is_none(), "released");
+    bridge.retry_all_watches().await;
+    assert!(storage.control_watch(f.rows[0].id, "w1").await.unwrap().unwrap().woke_for.is_none(), "the condition's turn is live: w1 waits");
+    {
+        let epoch = {
+            let sessions = f.state.sessions.lock().await;
+            sessions["s1"].activity.set_busy_slug(&slug, false);
+            sessions["s1"].participants[0].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+        };
+        let ending = crate::core::sequencer::TurnEnding::Passed;
+        f.ring.send(SequencerCommand::TurnComplete { participant_id: f.rows[0].id, epoch, ending }).await.unwrap();
+    }
+    let woken = until_watch_wake(&mut f).await;
+    assert!(woken.contains("watch w1 woke"), "{woken}");
+    for _ in 0..5 {
+        bridge.retry_all_watches().await;
+    }
+    assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap(), "w1"), 1, "once");
+    f.end().await;
+}
+
+/// B3.1, the dormant controller: a condition that ends while its
+/// controller's session runs no ring starts that session — rechecked each
+/// pass (the grant), at most once a minute per watch, and for 30 minutes
+/// after the ending; after that the boot scan still counts it. A session
+/// that runs a ring is never started.
+#[tokio::test]
+async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
+    let f = driver_fixture(false).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    storage.create_session("dorm", "dormant controller", None).await.unwrap();
+    storage.ensure_session_roster("dorm", 2).await.unwrap();
+    let grant = |on: bool| {
+        let pool = storage.pool().clone();
+        async move {
+            let caps = if on { "[\"read_channel\",\"control_bot_hq\"]" } else { "[\"read_channel\"]" };
+            sqlx::query("UPDATE session_participants SET capabilities = ? WHERE session_id = 'dorm' AND slug = 'hands'").bind(caps).execute(&pool).await.unwrap();
+        }
+    };
+    grant(true).await;
+    let actor = storage.controller_actor("dorm", "hands").await.unwrap();
+    bridge.time_watch_for_tests(&storage, &actor, "t", 60).await.unwrap();
+    // The ring-running controller s1 has one too: never started.
+    let own = storage.controller_actor("s1", &f.rows[0].slug).await.unwrap();
+    bridge.time_watch_for_tests(&storage, &own, "t", 60).await.unwrap();
+    let starts: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = starts.clone();
+    f.state.set_session_starter(Arc::new(move |id| {
+        seen.lock().unwrap().push(id);
+        Box::pin(async { anyhow::bail!("fixture could not start") })
+    }));
+    let count = || starts.lock().unwrap().len();
+    let a_minute_passes = || bridge.condition_starts.lock().unwrap().clear();
+    bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
+    bridge.run_condition_pass().await;
+    assert_eq!(starts.lock().unwrap().clone(), vec!["dorm".to_string()], "the dormant one, once");
+    bridge.run_condition_pass().await;
+    assert_eq!(count(), 1, "not again within the minute");
+    a_minute_passes();
+    bridge.run_condition_pass().await;
+    assert_eq!(count(), 2, "a failed start is tried again a minute on");
+    // The grant is rechecked at each attempt.
+    grant(false).await;
+    a_minute_passes();
+    bridge.run_condition_pass().await;
+    assert_eq!(count(), 2, "no grant, no start");
+    grant(true).await;
+    // Thirty minutes after the ending: no more starts; the boot scan counts it.
+    bridge.condition_clock_offset_secs.fetch_add(31 * 60, Ordering::SeqCst);
+    a_minute_passes();
+    bridge.run_condition_pass().await;
+    assert_eq!(count(), 2, "given up after 30 minutes");
+    assert!(storage.sessions_with_pending_attention_watch().await.unwrap().contains(&"dorm".to_string()));
+    f.end().await;
+}
+
 /// #190, the link's own edges. While the debt's lock is held with the debt
 /// already naming a new halt B and the slot still holding A (a publisher
 /// between its two writes), a watch defers. A replacement whose write fails

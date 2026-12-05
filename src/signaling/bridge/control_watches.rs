@@ -431,6 +431,22 @@ impl WatchEngine {
                 }
             }
         }
+        // B3.2: a halt declared with `hold_for` is that watch's to release (its
+        // own wake), or its countdown's, or the user's. Another watch's event
+        // waits, pending. The hold counts only for the halt it was written
+        // with, and only while its holder can still wake: a holder that is
+        // gone or no longer wakes leaves the halt to every watch, as before.
+        if let DecidedHalt::Id(id) = &halt {
+            match storage.session_halt_hold(&watch.session_id).await {
+                Ok(Some((held, holder))) if held == *id && holder != watch.id => match storage.control_watch_by_id(holder).await {
+                    Ok(Some(holder)) if holder.wake => return Admission::Defer("held for a watch"),
+                    Ok(_) => {}
+                    Err(_) => return Admission::Defer("hold read failed"),
+                },
+                Ok(_) => {}
+                Err(_) => return Admission::Defer("hold read failed"),
+            }
+        }
         // Read AFTER the slot: a slot the ring has just emptied for a halt's
         // own wake (a temporary halt's countdown, a restart's wake) is seen
         // inside that handoff, which the ring ends only after its deal — never

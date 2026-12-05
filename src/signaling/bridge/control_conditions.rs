@@ -643,6 +643,18 @@ impl SignalingBridge {
 }
 
 #[cfg(test)]
+impl SignalingBridge {
+    /// A waking time watch `secs` ahead with its deadline an hour on, for
+    /// tests outside this module (the condition types are the bridge's own).
+    pub(crate) async fn time_watch_for_tests(&self, storage: &Storage, actor: &ControlActor, request_id: &str, secs: i64) -> Result<ControlWatch> {
+        let now = self.condition_now();
+        let at = stamp(now + chrono::Duration::seconds(secs));
+        let deadline = stamp(now + chrono::Duration::seconds(3600));
+        self.control_condition_watch_upsert(storage, actor, request_id, Condition::Time { at }, Some(deadline), None, true, &|| Ok(()), None).await
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::core::sequencer::SequencerCommand;
@@ -1105,6 +1117,106 @@ pub(crate) mod tests {
         shift(&r, 61);
         r.bridge.run_condition_pass().await;
         assert_eq!(host_wakes(&mut r.rx).len(), 1);
+    }
+
+    /// `hold_for` (B3.2): the halt is its watch's alone to release while that
+    /// watch can wake; another watch's event waits, pending and unclaimed. A
+    /// newer halt held for the same watch keeps the hold; a plain newer halt,
+    /// an unwatch of the holder or its `wake: false` ends it. The declaration
+    /// refuses an unknown id (listing the caller's), a passive watch, and a
+    /// holder that has delivered a wake it has not acknowledged — until the
+    /// ack.
+    #[tokio::test]
+    async fn a_halt_held_for_one_watch_defers_every_other_until_the_hold_ends() {
+        use super::super::control_watches::{FireOutcome, WatchEngine};
+        let mut r = rig().await;
+        let mut rx = std::mem::replace(&mut r.rx, tokio::sync::mpsc::channel(1).1);
+        let r = r;
+        let deadline = ahead(&r, 3600);
+        let cond = register(&r, "ci", json!({"kind": "time", "at": ahead(&r, 600)}), &deadline, None, true).await.unwrap();
+        let e = r.bridge.control_watch_upsert(&r.storage, &r.actor, "e", Some(vec!["t".into()]), Some(vec!["health".into()]), true).await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "quiet", Some(vec!["t".into()]), None, false).await.unwrap();
+        let hold = |id: &'static str| {
+            let r = &r;
+            async move { r.bridge.halt_for_watch("c", "hands", format!("waiting on {id}"), id, None).await }
+        };
+        let err = hold("nope").await.unwrap_err().to_string();
+        assert!(err.contains("no watch of yours is named nope") && err.contains("Your watches: ") && err.contains("ci") && err.contains("quiet"), "{err}");
+        assert!(hold("quiet").await.unwrap_err().to_string().contains("wake false"));
+        assert!(r.storage.session_halt_id("c").await.unwrap().is_none(), "a refusal declares nothing");
+        let dead = || {
+            let r = &r;
+            async move {
+                r.storage
+                    .insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "health".into(), agent: Some("eyes".into()), detail: Some("dead".into()), ..Default::default() })
+                    .await
+                    .unwrap()
+            }
+        };
+        let woke = |id: i64| {
+            let r = &r;
+            async move { r.storage.control_watch_by_id(id).await.unwrap().unwrap().woke_for }
+        };
+        // Held: the event waits, pending and unclaimed; the halt stands.
+        hold("ci").await.unwrap();
+        let h1 = r.storage.session_halt_id("c").await.unwrap().expect("declared");
+        assert_eq!(r.storage.session_halt_hold("c").await.unwrap(), Some((h1.clone(), cond.id)));
+        let first = dead().await;
+        r.bridge.retry_all_watches().await;
+        let w = r.storage.control_watch_by_id(e.id).await.unwrap().unwrap();
+        assert_eq!((w.pending_since, w.woke_for), (Some(first), None), "{w:?}");
+        assert_eq!(WatchEngine::new().try_fire(&r.bridge, &r.storage, e.id).await, FireOutcome::Deferred("held for a watch"));
+        assert_eq!(r.storage.session_halt_id("c").await.unwrap().as_deref(), Some(h1.as_str()));
+        assert!(!r.storage.messages_for_session("c", None).await.unwrap().iter().any(|m| m.content.contains("watch e woke")), "no notice");
+        // A newer halt held for the same watch: still held.
+        hold("ci").await.unwrap();
+        let h2 = r.storage.session_halt_id("c").await.unwrap().unwrap();
+        assert_ne!(h1, h2);
+        r.bridge.retry_all_watches().await;
+        assert_eq!(woke(e.id).await, None, "held again");
+        // A plain newer halt voids the hold: the event wakes.
+        r.bridge.mark_awaiting_user("c".into(), "hands".into(), "AFK".into()).await;
+        r.bridge.retry_all_watches().await;
+        assert_eq!(woke(e.id).await, Some(first), "a plain halt is any watch's");
+        host_wakes(&mut rx);
+        let end = r.storage.max_control_event_id().await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "e", end).await.unwrap();
+        // The holder unwatched: the hold ends with it.
+        hold("ci").await.unwrap();
+        let second = dead().await;
+        r.bridge.retry_all_watches().await;
+        assert_ne!(woke(e.id).await, Some(second));
+        assert!(r.bridge.control_watch_remove(&r.storage, &r.actor, "ci").await.unwrap());
+        r.bridge.retry_all_watches().await;
+        assert_eq!(woke(e.id).await, Some(second), "a gone holder holds nothing");
+        host_wakes(&mut rx);
+        let end = r.storage.max_control_event_id().await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "e", end).await.unwrap();
+        // The holder set to wake false: the hold ends.
+        let at = ahead(&r, 600);
+        register(&r, "ci2", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
+        hold("ci2").await.unwrap();
+        let third = dead().await;
+        r.bridge.retry_all_watches().await;
+        assert_ne!(woke(e.id).await, Some(third));
+        register(&r, "ci2", json!({"kind": "time", "at": at}), &deadline, None, false).await.unwrap();
+        r.bridge.retry_all_watches().await;
+        assert_eq!(woke(e.id).await, Some(third), "a holder that never wakes holds nothing");
+        // A holder whose delivered wake is unacknowledged cannot hold: it
+        // could never wake again. After its ack it can.
+        let pending = host_wakes(&mut rx).into_iter().find(|(w, _)| *w == e.id).map(|(_, p)| p).expect("the wake");
+        let w = r.storage.control_watch_by_id(e.id).await.unwrap().unwrap();
+        let notice = r.storage.wake_notice_message_id(&w, pending).await.unwrap().expect("its notice");
+        r.storage.commit_delivery(r.actor.participant_id, &[(notice, None)]).await.unwrap();
+        r.bridge.watch_wake_consumed("c", e.id, pending).await;
+        assert!(r.storage.control_watch_by_id(e.id).await.unwrap().unwrap().wake_delivered_at.is_some());
+        let before = r.storage.session_halt_id("c").await.unwrap();
+        assert!(hold("e").await.unwrap_err().to_string().contains("until you ack it"));
+        assert_eq!(r.storage.session_halt_id("c").await.unwrap(), before, "the refusal left the slot as it was");
+        let end = r.storage.max_control_event_id().await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "e", end).await.unwrap();
+        hold("e").await.unwrap();
+        assert_eq!(r.storage.session_halt_hold("c").await.unwrap().map(|(_, w)| w), Some(e.id));
     }
 
     /// A pending condition watch survives a restart: a new bridge on the same

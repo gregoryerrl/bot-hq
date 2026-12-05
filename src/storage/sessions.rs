@@ -240,6 +240,87 @@ impl Storage {
         .map(|r| (r.rows_affected() > 0).then_some(halt_id))
     }
 
+    /// A halt HELD for one watch's wake (B3.2, `hold_for`): the slot and its
+    /// hold (`halt_held_for` = `"<halt_id> <watch id>"`) in ONE statement, so
+    /// a halt never shows without its hold, and a halt it replaces — held for
+    /// the same watch or not — is never free in between. The holder is
+    /// checked in the same statement: the caller's own watch, waking, and not
+    /// holding a delivered wake it has not acknowledged (it cannot wake again
+    /// before its `ack`). `wake_at` makes it a temporary halt. `Ok(None)`: the
+    /// session is closed (or gone); an open session whose watch cannot hold
+    /// is an error saying why.
+    pub async fn declare_held_session_halt(
+        &self,
+        session_id: &str,
+        agent: &str,
+        reason: &str,
+        wake_at: Option<&str>,
+        halt_id: &str,
+        watch_id: i64,
+        participant_id: i64,
+    ) -> Result<Option<String>> {
+        let at = now_utc();
+        let held = sqlx::query(
+            "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?, halt_declared_at = ?, halt_wake_at = ?, halt_id = ?, \
+             halt_held_for = ? WHERE id = ? AND closed_at IS NULL \
+             AND EXISTS (SELECT 1 FROM control_watches w WHERE w.id = ? AND w.participant_id = ? AND w.session_id = ? AND w.wake <> 0 \
+                 AND NOT (w.pending_since IS NOT NULL AND w.woke_for IS w.pending_since AND w.wake_delivered_at IS NOT NULL))",
+        )
+        .bind(agent)
+        .bind(reason)
+        .bind(&at)
+        .bind(wake_at)
+        .bind(halt_id)
+        .bind(format!("{halt_id} {watch_id}"))
+        .bind(session_id)
+        .bind(watch_id)
+        .bind(participant_id)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("declaring a held halt for session {session_id}"))?
+        .rows_affected();
+        if held > 0 {
+            return Ok(Some(halt_id.to_string()));
+        }
+        let open: Option<bool> = sqlx::query_scalar("SELECT closed_at IS NULL FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if open != Some(true) {
+            return Ok(None);
+        }
+        let watch: Option<(i64, Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT wake, pending_since, woke_for, wake_delivered_at FROM control_watches WHERE id = ? AND participant_id = ? AND session_id = ?",
+        )
+        .bind(watch_id)
+        .bind(participant_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match watch {
+            None => anyhow::bail!("hold_for: the watch is gone; nothing was declared"),
+            Some((0, ..)) => anyhow::bail!("hold_for: the watch has wake false and never wakes you; nothing was declared"),
+            Some(_) => anyhow::bail!(
+                "hold_for: the watch has woken you for its pending event and cannot wake again until you ack it; nothing was declared"
+            ),
+        }
+    }
+
+    /// The standing hold, as written: `(halt_id, watch id)`. Meaningful only
+    /// while the slot's `halt_id` is that id — any later declaration voids it
+    /// without touching the column.
+    pub async fn session_halt_hold(&self, session_id: &str) -> Result<Option<(String, i64)>> {
+        let held: Option<Option<String>> = sqlx::query_scalar("SELECT halt_held_for FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(held.flatten().and_then(|text| {
+            let (halt, watch) = text.split_once(' ')?;
+            Some((halt.to_string(), watch.parse().ok()?))
+        }))
+    }
+
     /// The wake instant of the session's TEMPORARY halt, or `None` for no halt
     /// / an ordinary one.
     pub async fn session_halt_wake_at(&self, session_id: &str) -> Result<Option<String>> {

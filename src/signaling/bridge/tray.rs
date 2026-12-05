@@ -2573,7 +2573,7 @@ impl SignalingBridge {
         halt_ring: bool,
         wake_at: Option<String>,
     ) -> Option<String> {
-        match self.emit_linked_halt(session_id,agent,text,halt_ring,wake_at,None).await {
+        match self.emit_linked_halt(session_id,agent,text,halt_ring,wake_at,None,None).await {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!(?e,"could not declare halt");
@@ -2590,6 +2590,7 @@ impl SignalingBridge {
         halt_ring: bool,
         wake_at: Option<String>,
         link: Option<Box<dyn FnOnce(&str) -> Result<()> + Send + '_>>,
+        hold: Option<(i64, i64)>,
     ) -> Result<Option<String>> {
         // F10: a halt reason is agent (or host) text — a recap often quotes a
         // command — so it is redacted once, here, and the stored slot and the
@@ -2618,8 +2619,13 @@ impl SignalingBridge {
         // records it) before the slot shows it, so no reader — a watch's
         // admission above all — ever sees the slot without its link. A link
         // that fails declares nothing.
+        //
+        // **A halt held for a watch (`hold`: its watch id and the caller's
+        // participant id, B3.2) is written with its hold in ONE statement**,
+        // which also checks that the watch can still wake the caller; a hold
+        // refused declares nothing and the refusal is the caller's error.
         let minted = uuid::Uuid::new_v4().to_string();
-        let linked = link.is_some();
+        let linked = link.is_some() || hold.is_some();
         if let Some(link) = link {
             link(&minted)?;
         }
@@ -2628,6 +2634,12 @@ impl SignalingBridge {
             let storage = self.storage.lock().await.clone();
             match storage {
                 Some(storage) => match match wake_at.as_deref() {
+                    _ if hold.is_some() => {
+                        let (watch, participant) = hold.unwrap_or_default();
+                        storage
+                            .declare_held_session_halt(&session_id, &agent, &text, wake_at.as_deref(), &minted, watch, participant)
+                            .await
+                    }
                     // A TEMPORARY halt (round 12) carries its wake instant in
                     // the same slot; the banner counts down to it.
                     Some(wake) => {
@@ -2655,12 +2667,15 @@ impl SignalingBridge {
                             session_id,
                             "halt declare refused: the session is closed"
                         );
+                        if hold.is_some() { anyhow::bail!("the session is closed; nothing was declared"); }
                         if linked { anyhow::bail!("restart recipient session is closed"); }
                         return Ok(None);
                     }
                     // A linked halt that could not be written is an ERROR to
                     // its caller, which restores the link it replaced: the
                     // restart halt it would have replaced still stands.
+                    // A refused or failed hold says why, as it is.
+                    Err(e) if hold.is_some() => return Err(e),
                     Err(e) if linked => return Err(e.context("restart halt could not be recorded")),
                     Err(e) => {
                         tracing::warn!(?e, session_id, "declare_session_halt failed");
@@ -2669,7 +2684,7 @@ impl SignalingBridge {
                 },
                 // No storage at all is the test/bootstrap shape, not a failure
                 // to report to a user who has no session to read it in.
-                None if linked => anyhow::bail!("restart halt could not be recorded"),
+                None if linked => anyhow::bail!("{} halt could not be recorded", if hold.is_some() { "the held" } else { "restart" }),
                 None => true,
             }
         };
@@ -2728,7 +2743,7 @@ impl SignalingBridge {
             let previous=receipt.debt.associated_halt.clone();
             let published=self.emit_linked_halt(session.into(),agent.into(),reason,true,wake.clone(),Some(Box::new(|stamp|{
                 receipt.debt.associated_halt=Some(stamp.to_owned());receipt.save()
-            }))).await;
+            })),None).await;
             let halt_id=match published {
                 Ok(id)=>id,
                 Err(e)=>{
@@ -2744,6 +2759,35 @@ impl SignalingBridge {
             if let Some(at)=wake { self.arm_temporary_halt(session.into(),agent.into(),at,halt_id); }
             Ok(prior)
         }
+    }
+
+    /// `hold_for` (Stage B item 3, B3.2): a halt that only the named watch of
+    /// the caller releases — its wake — beside its countdown and the user. The
+    /// watch must be the caller's and wake; the hold is written with the halt
+    /// in one statement (`Storage::declare_held_session_halt`), and admission
+    /// in `control_watches` defers every other watch's wake while it stands.
+    pub(crate) async fn halt_for_watch(self: &Arc<Self>, session: &str, agent: &str, reason: String, request_id: &str, after: Option<std::time::Duration>) -> Result<Option<String>> {
+        use anyhow::Context as _;
+        let storage = self.storage_handle().await.context("storage is unavailable")?;
+        let participant = storage
+            .participant_by_slug(session, agent)
+            .await?
+            .context("hold_for: you are not a participant of this session; nothing was declared")?;
+        let Some(watch) = storage.control_watch(participant.id, request_id).await? else {
+            let ids: Vec<String> = storage.control_watches_for(participant.id).await?.into_iter().map(|w| w.request_id).collect();
+            anyhow::bail!(
+                "hold_for: no watch of yours is named {request_id}; nothing was declared. Your watches: {}",
+                if ids.is_empty() { "none".to_string() } else { ids.join(", ") }
+            );
+        };
+        anyhow::ensure!(watch.wake, "hold_for: watch {request_id} has wake false and never wakes you; nothing was declared");
+        let wake = after.map(|d| (chrono::Utc::now() + chrono::Duration::from_std(d).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let prior = if after.is_none() { self.pending_halt_prompt(session, agent).await } else { None };
+        let halt_id = self.emit_linked_halt(session.into(), agent.into(), reason, true, wake.clone(), None, Some((watch.id, participant.id))).await?;
+        if let Some(at) = wake {
+            self.arm_temporary_halt(session.into(), agent.into(), at, halt_id);
+        }
+        Ok(prior)
     }
 
     /// Called by the MCP `tools/call` handler for `mark_awaiting_user` and
