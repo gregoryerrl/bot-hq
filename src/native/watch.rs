@@ -289,6 +289,9 @@ enum Kind {
     Pump,
     /// Look again for the session of a start that is not settled.
     Start,
+    /// Check whether the API answers again after a turn that a passing API
+    /// error ended, when a check is due ([`crate::native::followups::ApiChecks`]).
+    Probe,
 }
 
 #[derive(Debug)]
@@ -302,6 +305,8 @@ struct Ask {
     /// What was stored for why the run's message waits, before this
     /// (`<code>: <words>`).
     said: Option<String>,
+    /// Where the session's record was read, for a [`Kind::Probe`].
+    record: Option<PathBuf>,
     /// Held from the look that found this to do until it has its answer,
     /// or is let go of unasked.
     _under_way: UnderWay,
@@ -755,6 +760,15 @@ impl Watcher {
         // to be queued for it: what kept it back (a hold, a pause, a message of somebody's) may be gone.
         for run in runs.iter().filter(|run| run.failed_turn_at.is_some()) {
             self.continue_after_failure(run, &mut changes).await?;
+            // Whether the API answers again, when a check of it is due (#189). The runner asks
+            // whether the run is one to check now; the schedule alone says when.
+            let failed_at = run.failed_turn_at.as_deref().unwrap_or_default();
+            if self.follow_ups.api_checks().due(run.id, failed_at) {
+                if let Some(under_way) = self.due(Kind::Probe, run.id, failed_at, true) {
+                    let record = kept.records.get(&run.id).and_then(|record| record.follow.path().map(Path::to_path_buf));
+                    to_do.asks.push(Ask { kind: Kind::Probe, project: run.project.clone(), task: run.task, run: run.id, was: failed_at.to_string(), said: None, record, _under_way: under_way });
+                }
+            }
         }
         if let Some(listed) = &listed {
             for (folder, local) in listed.each() {
@@ -862,6 +876,7 @@ impl Watcher {
         let answer = match ask.kind {
             Kind::Pump => self.runner.pump(ask.task).await.map(Some),
             Kind::Start => self.runner.look_again(ask.task).await,
+            Kind::Probe => self.runner.api_check(ask.task, ask.record.clone()).await,
         };
         let code = match &answer {
             Ok(Some(report)) => report.code,
@@ -892,10 +907,21 @@ impl Watcher {
             // of the session's rest), which the window shows as they are.
             (Kind::Pump, Ok(Some(_))) => (stored.as_deref() != ask.said.as_deref()).then_some(What::Waits),
             (Kind::Start, Ok(Some(report))) if report.state == State::Succeeded => Some(What::Start(report.code)),
+            // A check was made: what it came to is shown with why the message waits, and a delivery is news.
+            (Kind::Probe, Ok(Some(report))) if report.state != State::Nothing => Some(What::Wake(report.code)),
+            (Kind::Probe, Ok(Some(_))) => Some(What::Waits),
             _ => None,
         };
         let Ask { kind, project, task, run, was, _under_way: under_way, .. } = ask;
-        self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, run), Tried { was, at: Instant::now(), code, said: stored });
+        {
+            let mut tried = self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            tried.insert((kind, run), Tried { was, at: Instant::now(), code, said: stored });
+            // A check was made: the pump is asked again at the next look, so that why the message
+            // waits, as stored, says where the checks stand now.
+            if kind == Kind::Probe && code != "nothing_to_do" {
+                tried.remove(&(Kind::Pump, run));
+            }
+        }
         // Its answer is on record: the run may be found to need asking again.
         drop(under_way);
         let change = Change::Run { project, task, run, what: what? };
@@ -974,7 +1000,7 @@ impl Watcher {
                 sessions.sort_unstable();
                 let was = sessions.join(",");
                 if let Some(under_way) = self.due(Kind::Start, run, &was, false) {
-                    to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None, _under_way: under_way });
+                    to_do.asks.push(Ask { kind: Kind::Start, project, task, run, was, said: None, record: None, _under_way: under_way });
                 }
                 continue;
             }
@@ -1075,7 +1101,7 @@ impl Watcher {
             let at_odds = at_odds_with_the_look(said.as_deref(), &doubt, shown);
             let another_wrote = self.tried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(Kind::Pump, id)).is_some_and(|last| last.said != said);
             if let Some(under_way) = self.due(Kind::Pump, id, &was, at_odds || another_wrote) {
-                to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, _under_way: under_way });
+                to_do.asks.push(Ask { kind: Kind::Pump, project: run.project.clone(), task: run.task, run: id, was, said, record: None, _under_way: under_way });
             } else {
                 // Being asked right now, or held back by what may change by itself.
                 soon |= counted.contains(&id)
@@ -1523,13 +1549,15 @@ impl Watcher {
                 // A failure is no routine progress: what was held back of the run is told with it.
                 self.follow_ups.release_hold(run.id);
                 self.say(changes, run.change(What::FailedTurn(true)));
+                // At once, not a look later; and before the turn end is said, which names the first
+                // check of whether the API answers again only when a message waits.
+                let continued = self.continue_after_failure(run, changes).await;
                 if counts {
                     if let Some(counted) = &self.counted {
                         counted(run.id).await;
                     }
                 }
-                // At once, not a look later.
-                self.continue_after_failure(run, changes).await?;
+                continued?;
             }
         }
         Ok(())
@@ -1710,6 +1738,10 @@ mod tests {
         wake_gate_for: Mutex<Option<&'static str>>,
         /// When set, a read of the list waits here.
         list_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Every check of whether the API answers: the model it named.
+        probed: Mutex<Vec<String>>,
+        /// Whether those checks are answered.
+        probes_answer: std::sync::atomic::AtomicBool,
         /// From the read of each number on, the list shows the rows given with it (`None`: it cannot be read).
         from_read: Mutex<std::collections::VecDeque<(usize, Option<Vec<Value>>)>>,
     }
@@ -1805,6 +1837,13 @@ mod tests {
         }
         fn remove<'a>(&'a self, _: &'a str, _: Option<&'a str>, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
             Box::pin(async { never() })
+        }
+        fn probe<'a>(&'a self, _account: Option<&'a str>, model: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.probed.lock().unwrap().push(model.unwrap_or("default").to_string());
+                let stdout = if self.probes_answer.load(std::sync::atomic::Ordering::SeqCst) { r#"{"is_error":false}"# } else { r#"{"is_error":true,"api_error_status":529}"# };
+                CliReply { ran: Ran::Finished { code: Some(i32::from(!self.probes_answer.load(std::sync::atomic::Ordering::SeqCst))) }, stdout: stdout.into(), stderr: String::new() }
+            })
         }
     }
 
@@ -4417,6 +4456,52 @@ mod tests {
         assert!(said_so(&telling(&w, AT_ONCE).0.tick().await.unwrap(), true));
         assert_eq!(failed().await, (Some("2026-11-24T15:13:30.000Z".to_string()), Some("overloaded_error".to_string()), 2, Some("2026-11-24T16:00:00.000Z".to_string())));
         assert_eq!(told.lock().unwrap().clone(), vec![1, 1]);
+    }
+
+    /// #189. A look that finds a failed turn whose check of whether the API
+    /// answers again is due asks the runner to make it, with where it read
+    /// the session's record; a check is not asked again before the next time
+    /// of its schedule. Asked for a run with no message waiting, nothing is
+    /// checked.
+    #[tokio::test]
+    async fn a_look_has_the_api_checked_when_a_check_of_a_failed_turn_is_due() {
+        use crate::native::transcript::recorded::{api_error_row, turn_end_row};
+        for answers in [false, true] {
+            let w = World::new().await;
+            w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
+            w.list.probes_answer.store(answers, std::sync::atomic::Ordering::SeqCst);
+            w.follow_ups.api_checks().set_unit(Duration::from_millis(1));
+            let failed_at = from_now(-1000);
+            // The turn end before the failure said "at rest", for its prompt.
+            let place = w.follow_ups.rests().asking(1);
+            assert!(w.follow_ups.rests().publish_for(place, crate::native::rest::Word::AtRest, Some("33333333-0000-4000-8000-000000000000")));
+            w.writes(SESSIONS[0], &[prompt_row(SESSIONS[0], &from_now(-1200), FIRST_PROMPT), turn_end_row(SESSIONS[0], &from_now(-1100)), prompt_row(SESSIONS[0], &from_now(-1050), "Go on.")]);
+            w.writes(SESSIONS[0], &[api_error_row(SESSIONS[0], &failed_at, json!("server_error"))]);
+            // No message waits (none is queued by bot-hq for a task that is not running): nothing is checked.
+            w.run("UPDATE tasks SET status = 'idea'").await;
+            w.tick().await;
+            assert!(w.list.probed.lock().unwrap().is_empty());
+            w.run("UPDATE tasks SET status = 'running'").await;
+            w.follow_ups.enqueue(1, TEXT, Sender::User).await.unwrap();
+            let watcher = w.begun_again(AT_ONCE);
+            let changes = watcher.tick().await.unwrap();
+            assert_eq!(*w.list.probed.lock().unwrap(), ["default"]);
+            let state: (String,) = sqlx::query_as("SELECT kind || ' ' || state || ' ' || COALESCE(outcome, '-') FROM ops WHERE kind = 'deliver_now'")
+                .fetch_optional(w.db.pool())
+                .await
+                .unwrap()
+                .unwrap_or_else(|| ("none".into(),));
+            if answers {
+                // Acted on with the record it read (this stand-in cannot stop a session).
+                assert!(state.0.starts_with("deliver_now failed not_run:"), "{state:?} {changes:?}");
+                assert!(changes.iter().any(|change| matches!(change, Change::Run { run: 1, what: What::Wake(_), .. })), "{changes:?}");
+            } else {
+                assert_eq!(state.0, "none");
+                assert!(changes.iter().any(|change| matches!(change, Change::Run { run: 1, what: What::Waits, .. })), "{changes:?}");
+            }
+            watcher.tick().await.unwrap();
+            assert_eq!(w.list.probed.lock().unwrap().len(), 1, "checked again before the next time of its schedule");
+        }
     }
 
     /// EYES-2 6f5d2f46: the look that reads a failed turn takes away what was

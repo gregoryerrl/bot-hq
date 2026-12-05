@@ -438,6 +438,78 @@ pub fn argv_service() -> Vec<OsString> {
     vec!["daemon".into(), "status".into()]
 }
 
+/// Whether the API answers (#189): one print-mode request that writes no
+/// session, reads no settings, hooks, MCP servers or CLAUDE.md
+/// (`--safe-mode`), offers no tools, and asks for one word. Measured by hand
+/// on Claude Code 2.1.334, December 5: about 3.6 s, about $0.0075 on Opus
+/// 5.5. `model`: the model to ask, a plain model id or alias; `None` is the
+/// account's default.
+pub fn argv_probe(model: Option<&str>) -> Result<Vec<OsString>, String> {
+    let mut args: Vec<OsString> = ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--system-prompt", "Answer with the single word ok.", "--output-format", "json"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    if let Some(model) = model {
+        let plain = (1..=100).contains(&model.len()) && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@/[]".contains(&b));
+        if !plain {
+            return Err(format!("`{model}` is no model id the check can name"));
+        }
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    args.push("--".into());
+    args.push("ok".into());
+    Ok(args)
+}
+
+/// What a check of whether the API answers came to ([`read_probe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// It answered: `claude` ended well, and its JSON says no error.
+    Answers,
+    /// It did not: the error's word as Claude Code's JSON names it, or that
+    /// it did not answer in time.
+    Fails(String),
+    /// Nothing that says either: why.
+    NotKnown(String),
+}
+
+impl Probe {
+    /// As task_read and the words show it.
+    pub fn words(&self) -> String {
+        match self {
+            Probe::Answers => "answers".into(),
+            Probe::Fails(word) => format!("fails: {word}"),
+            Probe::NotKnown(why) => format!("not_known: {why}"),
+        }
+    }
+}
+
+/// Read a check's reply ([`argv_probe`]). Only `is_error`, `subtype` and
+/// `api_error_status` are read: none of the reply's text is kept.
+pub fn read_probe(reply: &CliReply) -> Probe {
+    let word = |value: &serde_json::Value| value.as_str().filter(|w| (1..=64).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))).map(str::to_string);
+    match reply.ran {
+        Ran::NotStarted => return Probe::NotKnown("the check could not be run".into()),
+        Ran::TimedOut => return Probe::Fails("no answer in time".into()),
+        Ran::Finished { .. } => {}
+    }
+    let Ok(said) = serde_json::from_str::<serde_json::Value>(reply.stdout.trim()) else {
+        return match &reply.ran {
+            Ran::Finished { code: Some(0) } => Probe::NotKnown("its answer could not be read".into()),
+            _ => Probe::NotKnown("it ended with an error and no answer that could be read".into()),
+        };
+    };
+    match (said["is_error"].as_bool(), &reply.ran) {
+        (Some(false), Ran::Finished { code: Some(0) }) => Probe::Answers,
+        (Some(true), _) => {
+            let status = said["api_error_status"].as_u64().map(|status| status.to_string());
+            Probe::Fails(status.or_else(|| word(&said["subtype"])).unwrap_or_else(|| "error".into()))
+        }
+        _ => Probe::NotKnown("its answer says neither".into()),
+    }
+}
+
 pub fn argv_attach(short_id: &str) -> Result<Vec<OsString>, String> {
     Ok(vec!["attach".into(), checked_short_id(short_id)?.into()])
 }
@@ -468,6 +540,11 @@ pub trait ClaudeCli: Send + Sync {
     /// does not ask says nothing, which is read as not known.
     fn service<'a>(&'a self, _account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(async { CliReply::not_started("this Claude connector does not ask after the background service") })
+    }
+    /// Check whether the API answers, under the folder's account, on `model`
+    /// ([`argv_probe`]). A connector that cannot check says nothing.
+    fn probe<'a>(&'a self, _account: Option<&'a str>, _model: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(async { CliReply::not_started("this Claude connector does not check the API") })
     }
 }
 
@@ -676,6 +753,11 @@ impl ClaudeCli for RealClaude {
         Box::pin(self.run(&self.neutral_dir, Ok(argv_service()), self.limits.agents, account, AtClose::Ends))
     }
 
+    /// A read like the list: ended when the app closes.
+    fn probe<'a>(&'a self, account: Option<&'a str>, model: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+        Box::pin(self.run(&self.neutral_dir, argv_probe(model), self.limits.stop, account, AtClose::Ends))
+    }
+
     fn remove<'a>(&'a self, short_id: &'a str, discard: Option<&'a str>, account: Option<&'a str>) -> BoxFuture<'a, CliReply> {
         Box::pin(self.run(&self.neutral_dir, argv_remove(short_id, discard), self.limits.remove, account, AtClose::RunsOn))
     }
@@ -788,6 +870,33 @@ mod tests {
                 assert_eq!(args.iter().filter(|a| *a == "--").count(), if prompt == "--" { 2 } else { 1 }, "{args:?}");
             }
         }
+    }
+
+    /// #189. The check of whether the API answers: one prompt, no tools, no
+    /// session written, the model named only when it is a plain id; and its
+    /// reading keeps only the error's word.
+    #[test]
+    fn the_api_check_writes_no_session_and_reads_only_whether_it_was_answered() {
+        let plain = ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--system-prompt", "Answer with the single word ok.", "--output-format", "json"];
+        assert_eq!(strings(&argv_probe(None).unwrap()), [&plain[..], &["--", "ok"]].concat());
+        assert_eq!(strings(&argv_probe(Some("claude-opus-5-5[1m]")).unwrap()), [&plain[..], &["--model", "claude-opus-5-5[1m]", "--", "ok"]].concat());
+        for model in ["", "-p", "opus; rm", "a b", &"m".repeat(101)] {
+            assert!(argv_probe(Some(model)).is_err(), "{model:?}");
+        }
+        let reply = |ran: Ran, stdout: &str| CliReply { ran, stdout: stdout.into(), stderr: String::new() };
+        let done = Ran::Finished { code: Some(0) };
+        assert_eq!(read_probe(&reply(done.clone(), r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#)), Probe::Answers);
+        let failed = read_probe(&reply(Ran::Finished { code: Some(1) }, r#"{"type":"result","subtype":"error_during_execution","is_error":true,"api_error_status":529,"result":"Overloaded"}"#));
+        assert_eq!((failed.clone(), failed.words()), (Probe::Fails("529".into()), "fails: 529".to_string()));
+        assert_eq!(read_probe(&reply(Ran::Finished { code: Some(1) }, r#"{"is_error":true,"subtype":"error_during_execution"}"#)), Probe::Fails("error_during_execution".into()));
+        assert_eq!(read_probe(&reply(Ran::Finished { code: Some(1) }, r#"{"is_error":true,"subtype":"no word here!"}"#)), Probe::Fails("error".into()));
+        assert_eq!(read_probe(&reply(Ran::TimedOut, "")), Probe::Fails("no answer in time".into()));
+        assert!(matches!(read_probe(&reply(Ran::NotStarted, "")), Probe::NotKnown(_)));
+        assert!(matches!(read_probe(&reply(done.clone(), "not json")), Probe::NotKnown(_)));
+        assert!(matches!(read_probe(&reply(Ran::Finished { code: Some(2) }, "")), Probe::NotKnown(_)));
+        // No error said, but no clean exit either: not taken as an answer.
+        assert!(matches!(read_probe(&reply(Ran::Finished { code: Some(1) }, r#"{"is_error":false}"#)), Probe::NotKnown(_)));
+        assert!(matches!(read_probe(&reply(done, r#"{"result":"ok"}"#)), Probe::NotKnown(_)));
     }
 
     #[test]

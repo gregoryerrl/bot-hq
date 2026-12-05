@@ -247,10 +247,14 @@ impl ControlEventJournal {
             // One row for each turn end of a run, however often its count is said: the run and
             // the count are its identity. The session id is the project's own pseudo-session, which
             // a watch may name; no real session has a colon in its id's first six characters.
-            SignalingEvent::NativeTurnEnd { project, task, number, run, count, failed } => {
+            SignalingEvent::NativeTurnEnd { project, task, number, run, count, failed, first_check } => {
                 let how = match failed {
                     Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
                     None => String::new(),
+                };
+                let how = match first_check.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) {
+                    Some(at) => format!("{how}; bot-hq checks whether the API answers again at {} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S")),
+                    None => how,
                 };
                 return self
                     .insert_once(&storage, NewControlEvent {
@@ -258,6 +262,21 @@ impl ControlEventJournal {
                         kind: "native_turn_end".into(),
                         ref_id: Some(format!("run-{run}-turn-{count}")),
                         detail: Some(cut(&format!("task {number} (task id {task}, run {run}) of `{project}` has ended a turn (its turn end {count}){how}. app_control native task_read shows what it last said."))),
+                        ..Default::default()
+                    })
+                    .await;
+            }
+            // One row for each failure of a run: the run and the failure's time are its identity.
+            SignalingEvent::NativeApiAnswers { project, task, number, run, failed_at, checked_at, model: _, because } => {
+                let checked = chrono::DateTime::parse_from_rfc3339(checked_at).map(|at| format!("{} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S"))).unwrap_or_else(|_| checked_at.clone());
+                return self
+                    .insert_once(&storage, NewControlEvent {
+                        session_id: crate::storage::native_event_session(project),
+                        kind: "native_api_answers".into(),
+                        ref_id: Some(format!("run-{run}-failed-{failed_at}")),
+                        detail: Some(cut(&format!(
+                            "task {number} (task id {task}, run {run}) of `{project}`: the API answers again (checked at {checked}), and bot-hq did not deliver by itself: task_read says why. Deliver now delivers. {because}"
+                        ))),
                         ..Default::default()
                     })
                     .await;
@@ -495,23 +514,78 @@ mod tests {
             let refused = bridge.control_watch_upsert(&storage, &actor, "bad", Some(vec![bad.into()]), None, false).await.unwrap_err().to_string();
             assert!(refused.contains("does not exist"), "{bad}: {refused}");
         }
-        let ended = |count: i64, failed: Option<&str>| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 33, count, failed: failed.map(str::to_string) };
-        for event in [ended(4, None), ended(4, None), ended(5, Some("server_error"))] {
+        let ended = |count: i64, failed: Option<&str>| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 33, count, failed: failed.map(str::to_string), first_check: None };
+        let checked = SignalingEvent::NativeTurnEnd {
+            project: "pilot".into(),
+            task: 31,
+            number: 11,
+            run: 33,
+            count: 6,
+            failed: Some("overloaded".into()),
+            first_check: Some("2026-11-24T12:03:27Z".into()),
+        };
+        for event in [ended(4, None), ended(4, None), ended(5, Some("server_error")), checked] {
             journal.record(&event).await;
         }
         let rows = rows(&storage).await;
-        assert_eq!(rows.iter().map(|r| (r.session_id.as_str(), r.kind.as_str(), r.ref_id.as_deref())).collect::<Vec<_>>(), [("native:pilot", "native_turn_end", Some("run-33-turn-4")), ("native:pilot", "native_turn_end", Some("run-33-turn-5"))]);
-        let (first, second) = (rows[0].detail.as_deref().unwrap(), rows[1].detail.as_deref().unwrap());
+        assert_eq!(
+            rows.iter().map(|r| (r.session_id.as_str(), r.kind.as_str(), r.ref_id.as_deref())).collect::<Vec<_>>(),
+            [("native:pilot", "native_turn_end", Some("run-33-turn-4")), ("native:pilot", "native_turn_end", Some("run-33-turn-5")), ("native:pilot", "native_turn_end", Some("run-33-turn-6"))]
+        );
+        let (first, second, third) = (rows[0].detail.as_deref().unwrap(), rows[1].detail.as_deref().unwrap(), rows[2].detail.as_deref().unwrap());
         assert!(first.starts_with("task 11 (task id 31, run 33) of `pilot` has ended a turn (its turn end 4).") && !first.contains("API error"), "{first}");
-        assert!(second.contains("was ended by an API error (server_error)"), "{second}");
+        assert!(second.contains("was ended by an API error (server_error)") && !second.contains("checks"), "{second}");
+        assert!(third.contains("(overloaded); bot-hq checks whether the API answers again at 12:03:27 UTC."), "{third}");
         let page = storage.control_events_page(0, Some(&["native:pilot".to_string()]), Some(&["native_turn_end".to_string()]), 10).await.unwrap();
-        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events.len(), 3);
         let pending = |watch: &crate::storage::ControlWatch| {
             let (storage, id) = (storage.clone(), watch.request_id.clone());
             async move { storage.control_watch(actor.participant_id, &id).await.unwrap().unwrap().pending_since }
         };
         assert_eq!((pending(&named).await, pending(&every).await), (Some(rows[0].id), Some(rows[0].id)));
         assert_eq!((pending(&default).await, pending(&other).await), (None, None));
+    }
+
+    /// #189: a pass of the check of whether the API answers again that
+    /// bot-hq may not act on is journaled as `native_api_answers`, once for a
+    /// failure, and wakes only a watch that names the kind.
+    #[tokio::test]
+    async fn an_api_answers_again_is_one_row_for_each_failure_and_only_a_watch_that_names_it_takes_it() {
+        let (bridge, storage, journal) = fixture().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let named = bridge.control_watch_upsert(&storage, &actor, "answers", Some(vec!["native:pilot".into()]), Some(vec!["native_api_answers".into()]), false).await.unwrap();
+        let turns = bridge.control_watch_upsert(&storage, &actor, "turns", None, Some(vec!["native_turn_end".into()]), false).await.unwrap();
+        let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
+        let answers = |failed_at: &str| SignalingEvent::NativeApiAnswers {
+            project: "pilot".into(),
+            task: 31,
+            number: 11,
+            run: 33,
+            failed_at: failed_at.into(),
+            checked_at: "2026-11-24T12:04:28Z".into(),
+            model: "on opus, as its start asked".into(),
+            because: "whether the failed turn used a tool is not known: the failed turn holds a tool's call or result".into(),
+        };
+        for event in [answers("2026-11-24T12:02:27.164Z"), answers("2026-11-24T12:02:27.164Z"), answers("2026-11-24T13:00:00.000Z")] {
+            journal.record(&event).await;
+        }
+        let rows = rows(&storage).await;
+        assert_eq!(
+            rows.iter().map(|r| (r.session_id.as_str(), r.kind.as_str(), r.ref_id.as_deref())).collect::<Vec<_>>(),
+            [("native:pilot", "native_api_answers", Some("run-33-failed-2026-11-24T12:02:27.164Z")), ("native:pilot", "native_api_answers", Some("run-33-failed-2026-11-24T13:00:00.000Z"))]
+        );
+        let detail = rows[0].detail.as_deref().unwrap();
+        // What the controller needs first; the reason last, where the journal's cut may shorten it (task_read has it whole).
+        assert!(
+            detail.starts_with("task 11 (task id 31, run 33) of `pilot`: the API answers again (checked at 12:04:28 UTC), and bot-hq did not deliver by itself: task_read says why. Deliver now delivers. whether"),
+            "{detail}"
+        );
+        let pending = |watch: &crate::storage::ControlWatch| {
+            let (storage, id) = (storage.clone(), watch.request_id.clone());
+            async move { storage.control_watch(actor.participant_id, &id).await.unwrap().unwrap().pending_since }
+        };
+        assert_eq!((pending(&named).await, pending(&turns).await, pending(&default).await), (Some(rows[0].id), None, None));
     }
 
     /// Stage B (d): a FOR YOU document's write is journaled as `user_action`

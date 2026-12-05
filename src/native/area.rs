@@ -107,12 +107,36 @@ pub struct Config {
     /// Who is told of a turn's end that was counted on a run: the app's own
     /// journal for controllers. `None`: nobody, and no turn end is held back.
     pub turn_ends: Option<TurnEnds>,
+    /// Who is told of a pass of the API check bot-hq may not act on (#189):
+    /// the app's own journal for controllers (`native_api_answers`).
+    /// `None`: nobody.
+    pub api_answers: Option<crate::native::followups::ApiAnswersTold>,
+}
+
+/// The API answers again after a turn a passing API error ended, and bot-hq
+/// does not stop the session to deliver what waits (#189): said outside the
+/// area once for the failure. `failed_at` is the failure's time; `checked_at`
+/// and `model` say the check; `because` why bot-hq does not act on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiAnswersSeen {
+    pub project: String,
+    pub task: i64,
+    pub number: i64,
+    pub run: i64,
+    pub failed_at: String,
+    pub checked_at: String,
+    pub model: String,
+    pub because: String,
 }
 
 /// A turn's end that was counted on a run, as it is said outside the area:
 /// read from the area's own records when the count was said. `count` is how
 /// many turn ends the run has by then; `failed` is the API error that ended
-/// the run's last turn, when the run's record has one.
+/// the run's last turn, when the run's record has one; `first_check`, when
+/// bot-hq is to check whether the API answers again after that error
+/// ([`crate::native::followups::ApiChecks`]): only when the run is one to
+/// check as it stands then (an error that passes, the task running and not
+/// held, its project not paused, no view open, a message waiting).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEndSeen {
     pub project: String,
@@ -121,6 +145,7 @@ pub struct TurnEndSeen {
     pub run: i64,
     pub count: i64,
     pub failed: Option<String>,
+    pub first_check: Option<String>,
 }
 
 /// Whoever is told of a turn's end outside the area. It is called from the
@@ -155,6 +180,7 @@ impl Config {
             watch_pace: watch::Pace::default(),
             view_pace: view::Pace::default(),
             turn_ends: None,
+            api_answers: None,
         }
     }
 }
@@ -271,6 +297,9 @@ impl Native {
         let dir = native_dir(&config.local_dir);
         let db = NativeDb::open(&NativeDb::file_under(&config.local_dir)).await.map_err(said)?;
         let follow_ups = FollowUps::new(db.clone()).holding_for(config.watch_pace.turn_ends_held);
+        if let Some(told) = config.api_answers.clone() {
+            follow_ups.api_checks().tell_with(told);
+        }
         let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
         let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits));
@@ -278,7 +307,7 @@ impl Native {
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's
         // server counted is, and so is a run whose hold has run out.
-        let told = counted_by(db.clone(), config.turn_ends.clone());
+        let told = counted_by(db.clone(), config.turn_ends.clone(), follow_ups.api_checks().clone());
         let watcher =
             Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace).telling(told));
         let tasks = Arc::new(Tasks::new(db.clone(), config.files));
@@ -348,7 +377,7 @@ impl Native {
         }
         // Every turn's end the hook's server counts is said to whoever the app named
         // ([`Config::turn_ends`]), once its question is answered.
-        let counted = counted_by(self.db.clone(), self.turn_ends.clone());
+        let counted = counted_by(self.db.clone(), self.turn_ends.clone(), self.follow_ups.api_checks().clone());
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind_with(socket, self.follow_ups.clone(), counted).await?));
         // Making the server waited: the word may have come meanwhile. Asked again, so that
         // nothing is set to look for an app that is closing.
@@ -480,9 +509,15 @@ impl Native {
     /// read: for whoever may revise the task, and has to say what it saw of
     /// the file ([`Self::revise`]). No text when the file is not shown.
     pub async fn page_with_text(&self, task: i64) -> anyhow::Result<Option<(TaskPage, Option<String>)>> {
-        let Some(detail) = board::detail(&self.db, task).await? else {
+        let Some(mut detail) = board::detail(&self.db, task).await? else {
             return Ok(None);
         };
+        // Where the checks of whether the API answers again stand: the area's own, in memory.
+        if let Some(run) = detail.task.run.as_mut() {
+            if let Some(failed) = run.failed_turn.as_mut() {
+                failed.api_checks = Some(self.follow_ups.api_checks().view(run.id, &failed.at));
+            }
+        }
         // A file that cannot be shown does not take the rest of the page with it.
         let (file, file_problem, text) = match self.tasks.read_with_text(task).await? {
             Ok((file, text)) => (Some(file), None, Some(text)),
@@ -1037,10 +1072,10 @@ impl Ends for Native {
 /// be said more than once: whoever is told keeps what it has by the run and
 /// the count. `None` when there is nobody to tell.
 #[cfg(unix)]
-fn counted_by(db: NativeDb, also: Option<TurnEnds>) -> Option<Counted> {
+fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::followups::ApiChecks) -> Option<Counted> {
     let also = also?;
     Some(Arc::new(move |run: i64| {
-        let (db, also) = (db.clone(), also.clone());
+        let (db, also, checks) = (db.clone(), also.clone(), checks.clone());
         Box::pin(async move {
             let said: Result<Option<(i64, i64, Option<String>)>, _> = sqlx::query_as(
                 "UPDATE runs SET told_turn_ends = MAX(told_turn_ends, turn_ends) WHERE id = ? AND turn_ends > 0
@@ -1059,8 +1094,24 @@ fn counted_by(db: NativeDb, also: Option<TurnEnds>) -> Option<Counted> {
             };
             let named: Result<Option<(String, i64)>, _> =
                 sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await;
+            // The first check of whether the API answers again, where the run is one to check now.
+            let first_check = match failed.as_deref().filter(|error| crate::native::followups::PASSING_ERRORS.contains(error)) {
+                None => None,
+                Some(_) => sqlx::query_scalar::<_, String>(
+                    "SELECT r.failed_turn_at FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
+                      WHERE r.id = ? AND r.ended_at IS NULL AND r.failed_turn_at IS NOT NULL AND r.attached = 0
+                        AND t.status = 'running' AND t.hold = 0 AND p.paused_at IS NULL
+                        AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')",
+                )
+                .bind(run)
+                .fetch_optional(db.pool())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|failed_at| checks.first_at(&failed_at)),
+            };
             match named {
-                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, failed }),
+                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, failed, first_check }),
                 Ok(None) => tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said"),
                 Err(error) => tracing::warn!(run, task, "a counted turn end's task could not be read, and it is not said: {error:#}"),
             }
@@ -1362,6 +1413,7 @@ mod tests {
                 // No long wait for a client that does not leave.
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
                 turn_ends: None,
+                api_answers: None,
             }
         }
 
@@ -1467,7 +1519,7 @@ mod tests {
             })
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
 
         // Three turn ends with a command still running: each answered at once, counted, and not said.
         let began = std::time::Instant::now();
@@ -1581,7 +1633,7 @@ mod tests {
                 String::from_utf8(out).unwrap()
             })
         };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
 
         // Turn end 1 leaves a build in flight: held, for longer than this app lives.
         let area = Native::bring_up(config(Duration::from_secs(60)), Wanted::told(false)).await.expect("the area starts");
@@ -1625,7 +1677,7 @@ mod tests {
             }
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
 
         // A turn ended ten minutes ago, and no hook reported it.
         writes(&[prompt_row(SESSION, &from_now(-1200), "Fix the export button."), turn_end_row(SESSION, &from_now(-600))]);
@@ -1652,9 +1704,9 @@ mod tests {
         let w = World::new();
         let area = w.up().await;
         w.a_running_task(&area).await;
-        assert!(counted_by(area.db.clone(), None).is_none());
+        assert!(counted_by(area.db.clone(), None, area.follow_ups.api_checks().clone()).is_none());
         let (also, sink) = listening();
-        let counted = counted_by(area.db.clone(), Some(sink)).expect("somebody is told");
+        let counted = counted_by(area.db.clone(), Some(sink), area.follow_ups.api_checks().clone()).expect("somebody is told");
         counted(1).await;
         counted(7).await;
         assert_eq!(*also.lock().unwrap(), [], "a run with no turn end, or no run at all, was said");
@@ -1663,8 +1715,26 @@ mod tests {
         counted(1).await;
         sqlx::query("UPDATE runs SET turn_ends = 5, failed_turn_at = '2026-11-24T12:02:27.164Z', failed_turn_error = 'server_error' WHERE id = 1").execute(area.db.pool()).await.unwrap();
         counted(1).await;
-        let seen = |count: i64, failed: Option<&str>| TurnEndSeen { project: "pilot".into(), task: 1, number: 11, run: 1, count, failed: failed.map(str::to_string) };
-        assert_eq!(*also.lock().unwrap(), [seen(4, None), seen(5, Some("server_error"))]);
+        // With a message waiting, the first check of whether the API answers again is named; on hold, it is not.
+        sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (1, 'm-1', 'go on', 'user', 'queued', 't')").execute(area.db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET turn_ends = 6 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        counted(1).await;
+        sqlx::query("UPDATE tasks SET hold = 1 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET turn_ends = 7 WHERE id = 1").execute(area.db.pool()).await.unwrap();
+        counted(1).await;
+        let seen = |count: i64, failed: Option<&str>, first_check: Option<&str>| TurnEndSeen {
+            project: "pilot".into(),
+            task: 1,
+            number: 11,
+            run: 1,
+            count,
+            failed: failed.map(str::to_string),
+            first_check: first_check.map(str::to_string),
+        };
+        assert_eq!(
+            *also.lock().unwrap(),
+            [seen(4, None, None), seen(5, Some("server_error"), None), seen(6, Some("server_error"), Some("2026-11-24T12:03:27Z")), seen(7, Some("server_error"), None)]
+        );
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

@@ -287,6 +287,15 @@ const SETTLE_STEPS: [u32; 6] = [1, 2, 4, 8, 15, 30];
 /// [`Waits::settle_again`] after that stop ended: seven looks, then none.
 const SETTLE_LOOKS: [u32; 7] = [1, 2, 4, 8, 15, 30, 60];
 
+/// Why bot-hq does not act on a pass of the API check
+/// ([`Runner::may_act_on_pass`]).
+enum Hold {
+    /// What waits is held back as it is for any message: its words.
+    Guard(Report),
+    /// What lets bot-hq stop the session is not shown: why.
+    Proof(String),
+}
+
 /// What a settle stop's outcome code says of it: whether `claude stop` was
 /// sent. The others were refused before it was (the row was no longer the
 /// one a retirement leaves, the short id was in doubt, the program could not
@@ -2811,7 +2820,11 @@ impl Runner {
                     Sight::NoProcess => None,
                     Sight::Idle if resting => None,
                     Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                        let (code, text) = Self::waits_alive(&sight, stands.word, doubt.as_ref(), run.failed_turn.as_deref());
+                        let (code, mut text) = Self::waits_alive(&sight, stands.word, doubt.as_ref(), run.failed_turn.as_deref());
+                        // Where bot-hq's checks of whether the API answers again stand (#189).
+                        if let Some(checks) = self.api_check_words(run.id, run.failed_turn.as_deref()).await? {
+                            text = format!("{text}. {checks}");
+                        }
                         Some(Report::nothing(code, text))
                     }
                     Sight::Gone => Some(Report::nothing("session_gone", "Claude Code no longer lists the session")),
@@ -3094,6 +3107,220 @@ impl Runner {
         Ok(Evidence::Nothing)
     }
 
+    /// Where bot-hq's checks of whether the API answers again stand, for a
+    /// run whose last turn a passing API error ended (`error`): said with
+    /// why its message waits. `None` for any other run.
+    async fn api_check_words(&self, run: i64, error: Option<&str>) -> Result<Option<String>> {
+        if !error.is_some_and(|error| crate::native::followups::PASSING_ERRORS.contains(&error)) {
+            return Ok(None);
+        }
+        let Some(failed_at) = sqlx::query_scalar::<_, Option<String>>("SELECT failed_turn_at FROM runs WHERE id = ?").bind(run).fetch_one(self.db.pool()).await? else {
+            return Ok(None);
+        };
+        let view = self.follow_ups.api_checks().view(run, &failed_at);
+        let all = crate::native::followups::API_CHECKS.len();
+        let last = view.last.as_ref().map(|(at, result)| format!("The last check, at {at}, {}", if result == "answers" { "was answered".to_string() } else { format!("came to `{result}`") }));
+        Ok(Some(match (view.passed, view.next_at) {
+            (true, _) => {
+                let why = view.not_acted.as_deref().map(|because| format!("; bot-hq did not stop the session because {because}")).unwrap_or_default();
+                format!("{}{why}; Deliver now delivers", last.unwrap_or_else(|| "The API answered bot-hq's check".into()))
+            }
+            (false, Some(next)) => format!("bot-hq checks whether the API answers again at {next} (check {} of {all}){}", view.done + 1, last.map(|last| format!(". {last}")).unwrap_or_default()),
+            (false, None) => format!("bot-hq has made its {all} checks of whether the API answers again{}; Deliver now delivers", last.map(|last| format!(". {last}")).unwrap_or_default()),
+        }))
+    }
+
+    /// Check whether the API answers again after the turn a passing API
+    /// error ended (#189), when a check is due ([`crate::native::followups::ApiChecks`]),
+    /// and deliver what waits when it does and the record proves that bot-hq
+    /// may ([`Self::deliver_on_pass`]). `None`: nothing was due, or the run
+    /// is not one to check now (no such failure stands, its task is not
+    /// running or is held, its project is paused, its view is open, or no
+    /// message waits). `record`: where the watcher found the session's record.
+    ///
+    /// The check is a request of the run's own account
+    /// ([`crate::native::claude_cli::argv_probe`]), on the model the
+    /// session's record last reported, else the one its start asked, else
+    /// the account's default: it never writes to the session.
+    pub async fn api_check(&self, task_id: i64, record: Option<PathBuf>) -> Result<Option<Report>> {
+        let Some(run) = self.live_run(task_id).await? else {
+            return Ok(None);
+        };
+        let eligible: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT r.failed_turn_at, r.model_seen, r.model_asked FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
+              WHERE r.id = ? AND r.claude_session_id IS NOT NULL AND r.failed_turn_at IS NOT NULL AND r.attached = 0
+                AND t.status = 'running' AND t.hold = 0 AND p.paused_at IS NULL
+                AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')",
+        )
+        .bind(run.id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((failed_at, seen, asked)) = eligible.filter(|_| run.failed_turn.as_deref().is_some_and(|error| crate::native::followups::PASSING_ERRORS.contains(&error))) else {
+            return Ok(None);
+        };
+        let checks = self.follow_ups.api_checks();
+        if !checks.take(run.id, &failed_at) {
+            return Ok(None);
+        }
+        let (model, on) = match (seen, asked) {
+            (Some(model), _) => (Some(model), "as its record last reported"),
+            (None, Some(model)) => (Some(model), "as its start asked"),
+            (None, None) => (None, "the account's default model"),
+        };
+        let model_words = match &model {
+            Some(model) => format!("on {model}, {on}"),
+            None => format!("on {on}"),
+        };
+        let probe = crate::native::claude_cli::read_probe(&self.claude.probe(run.folder(), model.as_deref()).await);
+        let at = at_utc(chrono::Utc::now());
+        let passed = probe == crate::native::claude_cli::Probe::Answers;
+        checks.made(run.id, &failed_at, probe.words(), passed);
+        if !passed {
+            let view = checks.view(run.id, &failed_at);
+            let next = match view.next_at {
+                Some(next) => format!("bot-hq checks again at {next}"),
+                None => "that was bot-hq's last check for this failure".to_string(),
+            };
+            return Ok(Some(Report::nothing("api_still_fails", format!("the API did not answer bot-hq's check at {at} ({model_words}: {}). {next}. Deliver now delivers", probe.words()))));
+        }
+        let _one = self.one_at_a_time(task_id).await;
+        crate::native::asked::still().await?;
+        let report = match self.may_act_on_pass(task_id, run.id, &failed_at, record.as_deref()).await? {
+            Ok(()) => self.deliver_on_pass(task_id, &format!("the API answers again (checked at {at} {model_words})")).await?,
+            Err(Hold::Guard(waits)) => waits,
+            Err(Hold::Proof(because)) => {
+                let task = self.task(task_id).await?;
+                checks.tell_once(crate::native::area::ApiAnswersSeen {
+                    project: task.project.clone(),
+                    task: task_id,
+                    number: task.number,
+                    run: run.id,
+                    failed_at: failed_at.clone(),
+                    checked_at: at.clone(),
+                    model: model_words.clone(),
+                    because: because.clone(),
+                });
+                Report::nothing("api_answers", format!("the API answers again (checked at {at} {model_words}); bot-hq does not stop the session because {because}. Deliver now delivers"))
+            }
+        };
+        Ok(Some(report))
+    }
+
+    /// Whether bot-hq may stop the session and wake it with what waits, now
+    /// that the API answers again (the DRIVER's decision of December 5,
+    /// within the user's rule of November 14 that a session is stopped for
+    /// a message only at rest with no background work of its own). Asked
+    /// under the task's turn, right before the act:
+    ///
+    /// 1. the last ordinary turn end before the failure said "at rest" (both
+    ///    of the Stop hook's lists empty, nothing handed over), as this app
+    ///    heard it ([`crate::native::rest::Rests::rested`]), bound to that
+    ///    turn by its prompt;
+    /// 2. the failed turn used no tool: the record, read strictly
+    ///    ([`crate::native::transcript::failed_turn_stretch`]), holds nothing
+    ///    from that turn end to the error row but prompts, hook reasons and
+    ///    retry notes, and still ends at the error that was checked;
+    /// 3. nothing else holds the message back: the same failure stands, the
+    ///    task runs and is not held, the project is not paused, no view is
+    ///    open, nothing is unsettled, and a message waits.
+    ///
+    /// 1 or 2 not shown: [`Hold::Proof`]; 3: [`Hold::Guard`].
+    async fn may_act_on_pass(&self, task_id: i64, run_id: i64, failed_at: &str, record: Option<&Path>) -> Result<Result<(), Hold>> {
+        let task = self.task(task_id).await?;
+        let guard = |code: &'static str, text: &str| Ok(Err(Hold::Guard(Report::nothing(code, format!("the API answers again, and {text}. The message waits")))));
+        let Some(run) = self.live_run(task_id).await?.filter(|run| run.id == run_id) else {
+            return guard("run_changed", "the task has another run now");
+        };
+        let stands: Option<String> = sqlx::query_scalar("SELECT failed_turn_at FROM runs WHERE id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
+        if stands.as_deref() != Some(failed_at) {
+            return guard("turn_moved_on", "the failure that was checked no longer ends the session's record");
+        }
+        if task.status != "running" || task.hold {
+            return guard("held", "the task is not running, or is on hold");
+        }
+        if self.paused(&task.project).await?.is_some() {
+            return guard("project_paused", "the project is paused");
+        }
+        if run.attached {
+            return guard("open_in_a_view", "the task's session is open in a view");
+        }
+        if self.lifecycle_unsettled(run.id, None).await?.is_some() || self.wake_unsettled(run.id).await? || self.attach_unsettled(run.id).await? {
+            return guard("operation_unsettled", "something begun for the session is not settled");
+        }
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
+        if waiting == 0 {
+            return guard("nothing_waiting", "no message waits any more");
+        }
+        let Some(rested) = self.follow_ups.rests().rested(run.id) else {
+            return Ok(Err(Hold::Proof("what the turn end before the failure said of the session's rest is not known here (it did not say \"at rest\", or bot-hq did not hear it, or bot-hq was started again since)".into())));
+        };
+        let (Some(path), Some(session)) = (record.map(Path::to_path_buf), run.session.clone()) else {
+            return Ok(Err(Hold::Proof("the session's record was not found, so whether the failed turn used a tool is not known".into())));
+        };
+        let stretch = tokio::task::spawn_blocking(move || crate::native::transcript::failed_turn_stretch(&path, &session)).await?;
+        // As the watcher writes the failure's time (`runs.failed_turn_at`): the record row's own, to the millisecond.
+        let same_failure = |error_at: &chrono::DateTime<chrono::Utc>| error_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) == failed_at;
+        Ok(match stretch {
+            crate::native::transcript::Stretch::Unknown(why) => Err(Hold::Proof(format!("whether the failed turn used a tool is not known: {why}"))),
+            crate::native::transcript::Stretch::Clean { error_at, .. } if !same_failure(&error_at) => Err(Hold::Proof("the session's record no longer ends in the failure that was checked".into())),
+            crate::native::transcript::Stretch::Clean { prompt, .. } if prompt != rested => {
+                Err(Hold::Proof("the turn end before the failure is not the one bot-hq heard say \"at rest\"".into()))
+            }
+            crate::native::transcript::Stretch::Clean { .. } => Ok(()),
+        })
+    }
+
+    /// Stop the session and wake it with what waits, once
+    /// [`Self::may_act_on_pass`] allowed it: on record as a `deliver_now`
+    /// under the sender of the message that would go first, told apart by
+    /// its payload (`"trigger": "api_answers"`). The session is stopped only
+    /// if the list read anew shows it idle under the run's own short id, and
+    /// nothing has happened to the run since that list was asked for; it is
+    /// woken only on a list read after the stop that shows it with no
+    /// process. The caller holds the task.
+    async fn deliver_on_pass(&self, task_id: i64, passed: &str) -> Result<Report> {
+        let task = self.task(task_id).await?;
+        let (run, session) = self.session_of(task_id).await?;
+        let project = self.project(&task.project).await?.with_context(|| format!("the project `{}` is not known", task.project))?;
+        let first = sqlx::query("SELECT tag, from_actor FROM follow_ups WHERE run_id = ? AND state = 'queued' ORDER BY COALESCE(in_place_of, id), id LIMIT 1").bind(run.id).fetch_optional(self.db.pool()).await?;
+        let Some(first) = first else {
+            return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
+        };
+        let (tag, by): (String, String) = (first.try_get("tag")?, first.try_get("from_actor")?);
+        let _activating = self.one_activation_in(&task.project).await;
+        crate::native::asked::still().await?;
+        let generation = self.follow_ups.rests().generation(run.id);
+        let listed = self.listed_for(&task.project, &[run.folder()]).await?;
+        let sight = registry::sight_in(Some(&listed), run.folder(), &session);
+        if sight != Sight::Idle {
+            return Ok(Report::nothing("not_idle", format!("{passed}; the session is not shown idle (what the list shows of it: {}), so it is not stopped. The message waits", sight.as_str())));
+        }
+        let short = match own_short(Some(&listed), &run) {
+            Ok(short) => short,
+            Err((code, why)) => return Ok(Report::nothing(code, format!("{passed}; {why}. Nothing was stopped; the message waits"))),
+        };
+        if let Some(not_now) = self.not_set_going(&task, &run, &session, &project, &listed).await? {
+            return Ok(Report::nothing(not_now.code, format!("{passed}; {} The message waits.", not_now.text)));
+        }
+        let op = self.begin(task_id, Some(run.id), "deliver_now", &by, json!({"trigger": "api_answers", "message": tag})).await?;
+        self.journaled().await;
+        // The last asking, and the run's moving on, in one step: nothing is waited for between it and the stop.
+        if !self.follow_ups.rests().move_if(run.id, generation) {
+            let text = format!("{passed}; something happened to the session while this was being prepared. Nothing was stopped; the message waits");
+            return self.finish(op, Some(run.id), State::Failed, "not_attempted", text).await;
+        }
+        if let Some(ended) = self.stop_and_see(op, &run, &session, &short).await? {
+            return Ok(ended);
+        }
+        drop(_activating);
+        let woke = self.pump_one(task_id, Some(op)).await?;
+        let text = format!("{passed}; the session was idle after a turn that used no tool and after a turn end at rest, and it was stopped to be woken with its message; then: {}", woke.text);
+        if woke.state == State::Unknown && woke.op.is_some_and(|other| other != op) {
+            return self.finish(op, Some(run.id), State::Failed, woke.code, format!("{text} The wake it sent is what is not settled")).await;
+        }
+        self.finish(op, Some(run.id), if woke.state == State::Nothing { State::Failed } else { woke.state }, woke.code, text).await
+    }
+
     /// The words for a stop that reached nobody because Claude Code's
     /// background service is not running.
     fn nobody_to_stop(short: &str, stopped: &CliReply) -> String {
@@ -3184,8 +3411,17 @@ impl Runner {
         // for such a turn, so there is nothing to say that a stop would end none (EYES-2,
         // 2026-11-24). What lets the message go is said.
         if let Some(error) = failed {
-            let goes = "bot-hq does not stop the session for the message. It goes with a wake once Claude Code retires the idle session by itself, about an hour after the error \
-                        (a Stop holds the task: the message then goes after the hold is released)";
+            // For an error that passes, bot-hq checks whether the API answers again (#189), and may then.
+            let except = if crate::native::followups::PASSING_ERRORS.contains(&error) {
+                ", except once its check finds that the API answers again and the session's record shows that nothing of its own is left running \
+                 (the turn before the error ended at rest, and the failed turn used no tool). Else it"
+            } else {
+                ". It"
+            };
+            let goes = format!(
+                "bot-hq does not stop the session for the message{except} goes with a wake once Claude Code retires the idle session by itself, about an hour after the error \
+                 (a Stop holds the task: the message then goes after the hold is released)"
+            );
             return match doubt {
                 Some(IdentityDoubt::ShortId(words)) => (
                     "short_id_in_doubt",
@@ -3700,12 +3936,12 @@ impl Runner {
             return self.finish(op, Some(run.id), State::Failed, "wake_unsettled", text).await;
         }
         let listed = self.listed_in(run.folder()).await;
-        let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
+        let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), session);
         match sight {
             Sight::NoProcess => {}
             Sight::Working | Sight::Idle | Sight::Waiting(_) => {
-                self.caught_up(&run).await?;
-                let short = match own_short(listed.as_ref(), &run) {
+                self.caught_up(run).await?;
+                let short = match own_short(listed.as_ref(), run) {
                     Ok(short) => short,
                     Err((code, why)) => {
                         // Alive, and so not woken: the message goes as for any session that is alive.
@@ -3714,13 +3950,13 @@ impl Runner {
                     }
                 };
                 self.follow_ups.rests().moved(run.id);
-                if let Some(ended) = self.stop_and_see(op, &run, &session, &short).await? {
+                if let Some(ended) = self.stop_and_see(op, run, session, &short).await? {
                     return Ok(ended);
                 }
             }
             Sight::Gone => return self.finish(op, Some(run.id), State::Failed, "session_gone", "Claude Code no longer lists the session").await,
             // The row a retirement leaves: the pump below settles it first, and wakes it then.
-            Sight::Unknown if listed.as_ref().is_some_and(|listed| retired_row(listed, &run, &session)) => {}
+            Sight::Unknown if listed.as_ref().is_some_and(|listed| retired_row(listed, run, session)) => {}
             Sight::Unknown => {
                 let (code, why) = Self::cannot_tell(unclear.as_ref());
                 // As for the message the pump keeps (`kept_unclear`): a turn end's claim does not look at the list.
@@ -5324,6 +5560,10 @@ mod tests {
         timed_out_in: Kept<Vec<String>>,
         /// The default folder's list alone cannot be read.
         default_unreadable: AtomicBool,
+        /// What the checks of whether the API answers come to, in turn; an answer when none is left.
+        probes: Kept<VecDeque<CliReply>>,
+        /// A change made to the database while a check is under way.
+        probe_then: Kept<Option<&'static str>>,
     }
 
     /// The stand-in's own mark of the folder a row is listed under: absent for
@@ -5397,6 +5637,8 @@ mod tests {
                 stalls_in: Default::default(),
                 timed_out_in: Default::default(),
                 default_unreadable: AtomicBool::new(false),
+                probes: Default::default(),
+                probe_then: Default::default(),
             }
         }
 
@@ -5710,6 +5952,18 @@ mod tests {
                     Stop::ExitsWithAnError => failed("error: the service could not be reached\n"),
                     Stop::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "`claude` was not found\n".to_string() },
                 }
+            })
+        }
+
+        fn probe<'a>(&'a self, account: Option<&'a str>, model: Option<&'a str>) -> BoxFuture<'a, CliReply> {
+            Box::pin(async move {
+                self.note(under(format!("probe {}", model.unwrap_or("default")), account), false).await;
+                let then = self.probe_then.lock().unwrap().take();
+                if let Some(change) = then {
+                    sqlx::query(change).execute(self.db.pool()).await.unwrap();
+                }
+                let reply = self.probes.lock().unwrap().pop_front();
+                reply.unwrap_or_else(|| ok(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#.to_string()))
             })
         }
 
@@ -8652,7 +8906,9 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
         for said in [
             "an API error (server_error) ended its last turn",
-            "bot-hq does not stop the session for the message. It goes with a wake once Claude Code retires the idle session by itself",
+            "bot-hq does not stop the session for the message, except once its check finds that the API answers again and the session's record shows that nothing of its own is left running",
+            "Else it goes with a wake once Claude Code retires the idle session by itself",
+            "bot-hq checks whether the API answers again at 2026-11-24T12:03:27Z (check 1 of 7)",
             "a Stop holds the task: the message then goes after the hold is released",
             "Deliver now, which ends any work the session still has running",
         ] {
@@ -8718,6 +8974,222 @@ mod tests {
         assert!(report.text.contains("its record showed a turn that an API error ended"), "{}", report.text);
         assert_eq!(w.fake.commands(), [] as [String; 0], "a session whose last turn failed was stopped on a word from before it");
         assert_eq!((w.ops().await[1..].to_vec(), w.states().await), (vec!["deliver_now user failed not_attempted".to_string()], vec!["queued 0".to_string()]));
+    }
+
+    /// The prompt the recorded rows name ([`crate::native::transcript::recorded`]).
+    const RECORDED_PROMPT: &str = "33333333-0000-4000-8000-000000000000";
+
+    /// #189: a session whose last turn an API error (server_error) ended
+    /// 1000 seconds ago, whose turn end before that said "at rest" for the
+    /// prompt `rested` names, with a message waiting, and its record, whose
+    /// failed turn holds `middle` between its prompt and the error. Returns
+    /// the world, the run, the record's path and the failure's time.
+    async fn failed_after_rest(rested: Option<&str>, middle: Vec<String>) -> (World, i64, PathBuf, String) {
+        use crate::native::transcript::recorded::*;
+        let w = started().await;
+        w.show(SESSIONS[0], Shown::Idle);
+        let run = w.run().await;
+        let place = w.queue.rests().asking(run);
+        assert!(w.queue.rests().publish_for(place, Word::AtRest, rested));
+        let failed_at = (chrono::Utc::now() - chrono::Duration::seconds(1000)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE runs SET failed_turn_at = ?, failed_turn_error = 'server_error' WHERE id = ?").bind(&failed_at).bind(run).execute(w.db.pool()).await.unwrap();
+        let (_, report) = w.runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
+        assert_eq!(word(&report), (State::Nothing, "waits_for_the_turn_end"), "{report:?}");
+        let session = SESSIONS[0];
+        let rows = [
+            vec![prompt_row(session, "2026-11-24T11:00:00.000Z", "Do the task."), said_row(session, "2026-11-24T11:30:00.000Z", "Done."), turn_end_row(session, "2026-11-24T11:30:01.000Z")],
+            vec![prompt_row(session, "2026-11-24T12:00:00.000Z", "Go on.")],
+            middle,
+            vec![api_error_row(session, &failed_at, json!("server_error"))],
+        ]
+        .concat();
+        let record = w.path("record.jsonl");
+        std::fs::write(&record, format!("{}\n", rows.join("\n"))).unwrap();
+        w.fake.calls.lock().unwrap().clear();
+        (w, run, record, failed_at)
+    }
+
+    /// Set the checks' schedule so that, for a failure 1000 seconds ago,
+    /// exactly `n` of its times have passed.
+    fn checks_passed(w: &World, n: usize) {
+        let unit = 1000.0 / f64::from(crate::native::followups::API_CHECKS[n - 1]) * 0.98;
+        w.queue.api_checks().set_unit(Duration::from_secs_f64(unit));
+    }
+
+    fn probe_fails() -> CliReply {
+        CliReply { ran: Ran::Finished { code: Some(1) }, stdout: r#"{"type":"result","is_error":true,"api_error_status":529}"#.into(), stderr: String::new() }
+    }
+
+    fn probes(w: &World) -> Vec<String> {
+        w.fake.calls().into_iter().filter(|call| call.starts_with("probe")).collect()
+    }
+
+    /// #189, the DRIVER's B (December 5). The API is checked on a schedule;
+    /// while it fails, nothing is sent and the words say when it is checked
+    /// again. Once it answers, a session whose turn before the error ended
+    /// at rest and whose failed turn used no tool is stopped and woken with
+    /// its message, once, on record as a delivery of bot-hq's own for the
+    /// message's sender; no check follows a pass.
+    #[tokio::test]
+    async fn a_session_is_woken_once_the_api_answers_again_after_a_turn_that_used_no_tool() {
+        let (w, run, record, failed_at) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+        // No time of the schedule has passed: nothing is checked.
+        w.queue.api_checks().set_unit(Duration::from_secs(3600));
+        assert!(w.runner.api_check(w.task, Some(record.clone())).await.unwrap().is_none());
+        assert!(probes(&w).is_empty());
+
+        checks_passed(&w, 1);
+        w.fake.probes.lock().unwrap().push_back(probe_fails());
+        let report = w.runner.api_check(w.task, Some(record.clone())).await.unwrap().expect("a check was due");
+        assert_eq!(word(&report), (State::Nothing, "api_still_fails"), "{report:?}");
+        assert!(report.text.contains("fails: 529") && report.text.contains("bot-hq checks again at") && report.text.contains("Deliver now delivers"), "{}", report.text);
+        assert_eq!(w.fake.commands(), ["probe default"]);
+        // Not due again until the next time of the schedule.
+        assert!(w.runner.api_check(w.task, Some(record.clone())).await.unwrap().is_none());
+        // Why the message waits says where the checks stand.
+        let waits = w.runner.pump(w.task).await.unwrap();
+        assert!(waits.text.contains("(check 2 of 7). The last check, at") && waits.text.contains("came to `fails: 529`"), "{}", waits.text);
+
+        checks_passed(&w, 2);
+        let report = w.runner.api_check(w.task, Some(record.clone())).await.unwrap().expect("a check was due");
+        assert_eq!(word(&report), (State::Succeeded, "woke"), "{report:?}");
+        assert!(report.text.starts_with("the API answers again (checked at") && report.text.contains("used no tool"), "{}", report.text);
+        let tag: String = w.one("SELECT tag FROM follow_ups").await;
+        assert_eq!(
+            w.fake.commands()[1..],
+            ["probe default".to_string(), format!("stop {}", short(SESSIONS[0])), format!("resume {} in {}: [follow-up {tag} from the user, through bot-hq] Go on.", SESSIONS[0], w.checkout().display())]
+        );
+        let payload: String = w.one("SELECT payload FROM ops WHERE kind = 'deliver_now'").await;
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap()["trigger"], "api_answers");
+        assert_eq!(w.ops().await[1..], ["deliver_now user succeeded woke", "resume user succeeded woke"]);
+        assert!(w.queue.api_checks().view(run, &failed_at).passed);
+        // Nothing more is checked for this failure.
+        checks_passed(&w, 7);
+        assert!(w.runner.api_check(w.task, Some(record)).await.unwrap().is_none());
+        assert_eq!(probes(&w).len(), 2);
+    }
+
+    /// #189. A failed turn is checked 7 times at most, whatever the checks
+    /// come to; the last says it was the last.
+    #[tokio::test]
+    async fn the_api_is_checked_seven_times_for_a_failed_turn_and_no_more() {
+        let (w, run, record, failed_at) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+        for n in 1..=7 {
+            checks_passed(&w, n);
+            w.fake.probes.lock().unwrap().push_back(if n == 4 { CliReply { ran: Ran::TimedOut, stdout: String::new(), stderr: String::new() } } else { probe_fails() });
+            let report = w.runner.api_check(w.task, Some(record.clone())).await.unwrap().expect("a check was due");
+            assert_eq!(word(&report), (State::Nothing, "api_still_fails"), "{report:?}");
+            assert_eq!(report.text.contains("that was bot-hq's last check for this failure"), n == 7, "{}", report.text);
+            if n == 4 {
+                assert!(report.text.contains("fails: no answer in time"), "{}", report.text);
+            }
+        }
+        assert!(w.runner.api_check(w.task, Some(record)).await.unwrap().is_none());
+        assert_eq!(probes(&w).len(), 7);
+        assert_eq!(w.queue.api_checks().view(run, &failed_at).next_at, None);
+        let waits = w.runner.pump(w.task).await.unwrap();
+        assert!(waits.text.contains("bot-hq has made its 7 checks of whether the API answers again"), "{}", waits.text);
+        assert!(w.fake.commands().iter().all(|call| call.starts_with("probe")), "{:?}", w.fake.commands());
+    }
+
+    /// #189, the DRIVER's two conditions. A pass bot-hq may not act on stops
+    /// nothing, is said with why, and is told once to the app's journal: the
+    /// failed turn used a tool; no turn end before it is known to have said
+    /// "at rest" (as after a restart of the app); the one that did is not the
+    /// turn end before the failure.
+    #[tokio::test]
+    async fn a_pass_stops_nothing_when_the_failed_turn_used_a_tool_or_its_rest_is_not_shown() {
+        use crate::native::transcript::recorded::*;
+        let tool = vec![
+            ask_row(SESSIONS[0], "2026-11-24T12:00:10.000Z", "toolu_1", "Which?", &["A", "B"]),
+            result_row(SESSIONS[0], "2026-11-24T12:00:20.000Z", "toolu_1", "A"),
+        ];
+        for (rested, middle, because) in [
+            (Some(RECORDED_PROMPT), tool, "whether the failed turn used a tool is not known"),
+            (None, Vec::new(), "what the turn end before the failure said of the session's rest is not known here"),
+            (Some("44444444-0000-4000-8000-000000000000"), Vec::new(), "the turn end before the failure is not the one bot-hq heard say \"at rest\""),
+        ] {
+            let (w, run, record, failed_at) = failed_after_rest(rested, middle).await;
+            let told: Arc<std::sync::Mutex<Vec<crate::native::area::ApiAnswersSeen>>> = Arc::default();
+            w.queue.api_checks().tell_with(Arc::new({
+                let told = Arc::clone(&told);
+                move |seen| told.lock().unwrap().push(seen)
+            }));
+            checks_passed(&w, 1);
+            let report = w.runner.api_check(w.task, Some(record.clone())).await.unwrap().expect("a check was due");
+            assert_eq!(word(&report), (State::Nothing, "api_answers"), "{report:?}");
+            assert!(report.text.contains(because) && report.text.ends_with("Deliver now delivers"), "{}", report.text);
+            assert_eq!(w.fake.commands(), ["probe default"]);
+            let seen = told.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1);
+            assert_eq!((seen[0].run, seen[0].task, seen[0].failed_at.as_str(), seen[0].project.as_str()), (run, w.task, failed_at.as_str(), "pilot"));
+            assert!(seen[0].because.contains(because), "{}", seen[0].because);
+            // The words say it; the user's Deliver now delivers.
+            let waits = w.runner.pump(w.task).await.unwrap();
+            assert!(waits.text.contains("The last check, at") && waits.text.contains(&format!("was answered; bot-hq did not stop the session because {because}")), "{}", waits.text);
+            assert!(waits.text.ends_with("; Deliver now delivers"), "{}", waits.text);
+            assert!(w.queue.api_checks().view(run, &failed_at).not_acted.is_some_and(|why| why.contains(because)));
+            assert_eq!(word(&w.runner.deliver_now(w.task, Actor::User).await.unwrap()), (State::Succeeded, "woke"));
+        }
+        // With no record found, nothing is stopped either.
+        let (w, _, _, _) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+        checks_passed(&w, 1);
+        let report = w.runner.api_check(w.task, None).await.unwrap().expect("a check was due");
+        assert_eq!(word(&report), (State::Nothing, "api_answers"), "{report:?}");
+        assert!(report.text.contains("the session's record was not found"), "{}", report.text);
+        assert_eq!(w.fake.commands(), ["probe default"]);
+    }
+
+    /// #189. What holds a message back is asked again after the check, right
+    /// before the act: a hold, an open view, another failure, a session no
+    /// longer idle. And a run that is not one to check now is not checked:
+    /// on hold, or with no message waiting. The check asks the model the
+    /// session last reported, else the one its start asked for.
+    #[tokio::test]
+    async fn a_pass_is_acted_on_only_as_things_stand_right_before_the_act() {
+        for (change, code) in [
+            ("UPDATE tasks SET hold = 1", "held"),
+            ("UPDATE runs SET attached = 1", "open_in_a_view"),
+            ("UPDATE runs SET failed_turn_at = '2026-11-24T13:00:00.000Z'", "turn_moved_on"),
+            ("UPDATE follow_ups SET state = 'cancelled'", "nothing_waiting"),
+        ] {
+            let (w, _, record, _) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+            checks_passed(&w, 1);
+            *w.fake.probe_then.lock().unwrap() = Some(change);
+            let report = w.runner.api_check(w.task, Some(record)).await.unwrap().expect("a check was due");
+            assert_eq!(word(&report), (State::Nothing, code), "{change}: {report:?}");
+            assert_eq!(w.fake.commands(), ["probe default"], "{change}");
+        }
+        let (w, _, record, _) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+        checks_passed(&w, 1);
+        w.show(SESSIONS[0], Shown::Working);
+        let report = w.runner.api_check(w.task, Some(record)).await.unwrap().expect("a check was due");
+        assert_eq!(word(&report), (State::Nothing, "not_idle"), "{report:?}");
+        assert_eq!(w.fake.commands(), ["probe default"]);
+
+        // Not one to check now.
+        for change in ["UPDATE tasks SET hold = 1", "UPDATE follow_ups SET state = 'cancelled'", "UPDATE runs SET failed_turn_error = 'billing_error'"] {
+            let (w, _, record, _) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+            checks_passed(&w, 1);
+            sqlx::query(change).execute(w.db.pool()).await.unwrap();
+            assert!(w.runner.api_check(w.task, Some(record)).await.unwrap().is_none(), "{change}");
+            assert!(probes(&w).is_empty(), "{change}");
+        }
+
+        // The model the check asks.
+        let (w, run, record, failed_at) = failed_after_rest(Some(RECORDED_PROMPT), Vec::new()).await;
+        sqlx::query("UPDATE runs SET model_asked = 'opus' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        for (n, seen) in [(1, None), (2, Some("claude-opus-5-5"))] {
+            if let Some(seen) = seen {
+                sqlx::query("UPDATE runs SET model_seen = ? WHERE id = ?").bind(seen).bind(run).execute(w.db.pool()).await.unwrap();
+            }
+            checks_passed(&w, n);
+            w.fake.probes.lock().unwrap().push_back(probe_fails());
+            let report = w.runner.api_check(w.task, Some(record.clone())).await.unwrap().expect("a check was due");
+            assert!(report.text.contains(if seen.is_some() { "on claude-opus-5-5, as its record last reported" } else { "on opus, as its start asked" }), "{}", report.text);
+        }
+        assert_eq!(probes(&w), ["probe opus", "probe claude-opus-5-5"]);
+        assert_eq!(w.queue.api_checks().view(run, &failed_at).done, 2);
     }
 
     /// A world with three tasks whose sessions are working, idle and waiting

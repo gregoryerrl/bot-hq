@@ -438,9 +438,12 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         let home = crate::paths::home_dir().map_err(|failed| format!("the home folder could not be told: {failed:#}"))?;
         // A turn's end the planner tells of is said to the bridge too, for controllers' watches.
         let journal = Arc::clone(&bridge);
+        let answers = Arc::clone(&bridge);
         let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals, Some(&wanted));
         config.models = Arc::new(storage);
         config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
+        // A pass of the check of whether the API answers again that bot-hq may not act on, likewise.
+        config.api_answers = Some(Arc::new(move |seen| answers.native_api_answers(seen)));
         let area = Native::bring_up(config, wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
         if wanted.still() {

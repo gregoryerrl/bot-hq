@@ -209,6 +209,24 @@ pub enum SignalingEvent {
         run: i64,
         count: i64,
         failed: Option<String>,
+        /// When bot-hq first checks whether the API answers again after
+        /// that error, when it is to (`native::area::TurnEndSeen`).
+        first_check: Option<String>,
+    },
+    /// bot-hq's check found that the API answers again after a native
+    /// task's turn an API error ended, and bot-hq may not stop the session
+    /// to deliver what waits (`native::area::ApiAnswersSeen`): journaled for
+    /// controllers as `native_api_answers` under `native:<project>`, woken
+    /// only by a watch that names it.
+    NativeApiAnswers {
+        project: String,
+        task: i64,
+        number: i64,
+        run: i64,
+        failed_at: String,
+        checked_at: String,
+        model: String,
+        because: String,
     },
     /// Configuration saved outside the desktop editor.
     ConfigurationChanged,

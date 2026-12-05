@@ -929,6 +929,112 @@ impl Follow {
     }
 }
 
+/// How much of a session's record [`failed_turn_stretch`] reads at most:
+/// its end, where the failed turn and the turn end before it are.
+pub const STRETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// What the record says of the turn an API error ended, read strictly
+/// ([`failed_turn_stretch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stretch {
+    /// From the last ordinary turn end to the error row, at the record's end,
+    /// nothing but prompts, hook reasons and Claude Code's retry notes: no
+    /// tool was used. `prompt` is that turn end's prompt; `error_at` and
+    /// `error_uuid` name the error row.
+    Clean { prompt: String, error_at: DateTime<Utc>, error_uuid: Option<String> },
+    /// Anything else, and why: no stop may be made on it.
+    Unknown(String),
+}
+
+/// Read the end of a session's record (at most [`STRETCH_BYTES`]) for the
+/// turn an API error ended (#189), strictly, unlike [`Facts`]: the record
+/// must end at that turn's error row; the last ordinary turn end before it
+/// must be in what was read, its prompt known; and every row between the
+/// two must be one of the shapes a turn that ran no tool leaves: the
+/// session's own prompt or a hook's reason (a `user` row whose content is
+/// text), Claude Code's note of a retry (`system`, `api_error`), or a file
+/// snapshot that names no session. A tool's call or result, a subagent's
+/// row, another session's row, a row of another shape, a row that cannot be
+/// read, or bytes that are no UTF-8: [`Stretch::Unknown`].
+pub fn failed_turn_stretch(path: &Path, session_id: &str) -> Stretch {
+    use std::io::{Read, Seek, SeekFrom};
+    let unknown = |why: &str| Stretch::Unknown(why.to_string());
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return unknown("the session's record could not be opened");
+    };
+    let Ok(length) = file.seek(SeekFrom::End(0)) else {
+        return unknown("the session's record could not be read");
+    };
+    let from = length.saturating_sub(STRETCH_BYTES);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(from)).is_err() || file.take(STRETCH_BYTES).read_to_end(&mut bytes).is_err() {
+        return unknown("the session's record could not be read");
+    }
+    // A reading that begins inside the file begins inside a row: that row is not read.
+    let start = if from > 0 { bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| at + 1) } else { 0 };
+    let Ok(text) = std::str::from_utf8(&bytes[start..]) else {
+        return unknown("the end of the session's record holds bytes that are no text");
+    };
+    if !text.ends_with('\n') {
+        return unknown("the session's record ends inside a row");
+    }
+    let rows: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    // The prompt each row belongs to, as Facts keeps it: the last of the session's own user rows.
+    let mut prompt: Option<String> = None;
+    let mut last_end: Option<(usize, Option<String>)> = None;
+    for (at, row) in rows.iter().enumerate() {
+        let Ok(head) = serde_json::from_str::<serde_json::Value>(row) else {
+            continue;
+        };
+        let own = head["sessionId"].as_str() == Some(session_id) && head["isSidechain"].as_bool() != Some(true);
+        if !own {
+            continue;
+        }
+        match (head["type"].as_str(), head["subtype"].as_str()) {
+            (Some("user"), _) => prompt = head["promptId"].as_str().filter(|id| crate::native::hook::is_prompt_id(id)).map(str::to_string),
+            (Some("system"), Some("turn_duration")) => last_end = Some((at, prompt.clone())),
+            _ => {}
+        }
+    }
+    let Some((end, Some(prompt))) = last_end else {
+        return unknown("the last ordinary turn end before the error, with its prompt, is not in the end of the record that was read");
+    };
+    let stretch = &rows[end + 1..];
+    let Some((last, before)) = stretch.split_last() else {
+        return unknown("the record does not end in a turn an API error ended");
+    };
+    for row in before {
+        let Ok(head) = serde_json::from_str::<serde_json::Value>(row) else {
+            return unknown("a row of the failed turn could not be read");
+        };
+        if head["isSidechain"].as_bool() == Some(true) {
+            return unknown("the failed turn holds a subagent's row");
+        }
+        match (head["sessionId"].as_str(), head["type"].as_str(), head["subtype"].as_str()) {
+            (None, Some("file-history-snapshot"), _) => {}
+            (Some(id), _, _) if id != session_id => return unknown("the failed turn holds another session's row"),
+            (Some(_), Some("system"), Some("api_error")) => {}
+            (Some(_), Some("user"), _) => {
+                let content = &head["message"]["content"];
+                let text_only = content.is_string() || content.as_array().is_some_and(|blocks| blocks.iter().all(|block| block["type"].as_str() == Some("text")));
+                if head["message"]["role"].as_str() != Some("user") || !text_only {
+                    return unknown("the failed turn holds a tool's call or result, or a row of a shape not recorded");
+                }
+            }
+            _ => return unknown("the failed turn holds a row of a shape not recorded"),
+        }
+    }
+    let Ok(error) = serde_json::from_str::<serde_json::Value>(last) else {
+        return unknown("the record's last row could not be read");
+    };
+    let is_error = error["sessionId"].as_str() == Some(session_id) && error["type"].as_str() == Some("assistant") && error["isApiErrorMessage"].as_bool() == Some(true);
+    let content_is_text = error["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().all(|block| block["type"].as_str() == Some("text")));
+    let Some(error_at) = error["timestamp"].as_str().and_then(time).filter(|_| is_error && content_is_text) else {
+        return unknown("the record does not end in the row of an API error");
+    };
+    Stretch::Clean { prompt, error_at, error_uuid: error["uuid"].as_str().map(str::to_string) }
+}
+
 /// Rows shaped like the ones Claude Code 2.1.322 wrote, with made-up ids:
 /// for the tests here, and for those of whoever reads a session's record.
 #[cfg(test)]
@@ -2040,5 +2146,69 @@ mod tests {
         let stored = queue.for_run(run).await.unwrap();
         assert_eq!(stored.iter().map(|m| (m.tag.as_str(), m.state.as_str())).collect::<Vec<_>>(), [(tag.as_str(), "accepted")]);
         db.close().await;
+    }
+
+    /// #189. The end of a record that a turn an API error ended, read
+    /// strictly: clean only when nothing but prompts, hook reasons and retry
+    /// notes lie between the last ordinary turn end and the error row, which
+    /// is the record's last; anything else is unknown, with why.
+    #[test]
+    fn a_failed_turn_is_clean_only_when_its_record_shows_no_tool_and_ends_at_the_error() {
+        const PROMPT: &str = "33333333-0000-4000-8000-000000000000";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.jsonl");
+        let read = |rows: &[String], tail: &str| {
+            std::fs::write(&path, format!("{}\n{tail}", rows.join("\n"))).unwrap();
+            failed_turn_stretch(&path, SESSION)
+        };
+        let retry = with(base(SESSION, "2026-11-24T12:02:10.000Z"), json!({"type": "system", "subtype": "api_error", "retryAttempt": 1, "maxRetries": 10}));
+        let snapshot = json!({"type": "file-history-snapshot", "messageId": "m", "snapshot": {}, "isSnapshotUpdate": false}).to_string();
+        let error = api_error_row(SESSION, "2026-11-24T12:02:27.164Z", json!("server_error"));
+        let before = vec![prompt_row(SESSION, "2026-11-24T11:00:00.000Z", "Do the task."), said_row(SESSION, "2026-11-24T11:30:00.000Z", "Done."), turn_end_row(SESSION, "2026-11-24T11:30:01.000Z")];
+        let turn = |middle: &[String]| [before.clone(), vec![prompt_row(SESSION, "2026-11-24T12:00:00.000Z", "Go on.")], middle.to_vec(), vec![error.clone()]].concat();
+        let at = time("2026-11-24T12:02:27.164Z").unwrap();
+        let clean = Stretch::Clean { prompt: PROMPT.into(), error_at: at, error_uuid: Some("22222222-0000-4000-8000-000000000000".into()) };
+        assert_eq!(read(&turn(&[retry.clone(), snapshot.clone()]), ""), clean);
+        assert_eq!(read(&turn(&[feedback_row(SESSION, "2026-11-24T12:01:00.000Z", "a hook's reason")]), ""), clean);
+        let unknown = |rows: &[String], tail: &str| match read(rows, tail) {
+            Stretch::Unknown(why) => why,
+            clean => panic!("taken as clean: {clean:?}"),
+        };
+        // A tool's call, or its result, in the failed turn.
+        let call = ask_row(SESSION, "2026-11-24T12:01:00.000Z", "toolu_1", "Which?", &["A", "B"]);
+        assert!(unknown(&turn(&[call]), "").contains("row of a shape not recorded"));
+        let result = result_row(SESSION, "2026-11-24T12:01:00.000Z", "toolu_1", "done");
+        assert!(unknown(&turn(&[result]), "").contains("a tool's call or result"));
+        // A reply the API answered within the turn: no shape of a turn that ran no tool.
+        assert!(unknown(&turn(&[said_row(SESSION, "2026-11-24T12:01:00.000Z", "Working.")]), "").contains("shape not recorded"));
+        // Another session's row, and a subagent's.
+        assert!(unknown(&turn(&[prompt_row("another", "2026-11-24T12:01:00.000Z", "Hi.")]), "").contains("another session's row"));
+        let side = with(base(SESSION, "2026-11-24T12:01:00.000Z"), json!({"isSidechain": true, "type": "user", "message": {"role": "user", "content": "Hi."}}));
+        assert!(unknown(&turn(&[side]), "").contains("subagent"));
+        // The record goes on after the error, or ends inside a row, or holds bytes that are no text.
+        let mut after = turn(&[]);
+        after.push(prompt_row(SESSION, "2026-11-24T12:05:00.000Z", "Another prompt."));
+        // (The error row is then inside the stretch, where an assistant's row is no shape of it.)
+        assert!(unknown(&after, "").contains("shape not recorded"));
+        let mut ends_elsewhere = turn(&[]);
+        ends_elsewhere.pop();
+        ends_elsewhere.push(retry.clone());
+        assert!(unknown(&ends_elsewhere, "").contains("does not end in the row of an API error"));
+        std::fs::write(&path, format!("{}\n{{\"type\":", turn(&[]).join("\n"))).unwrap();
+        assert!(matches!(failed_turn_stretch(&path, SESSION), Stretch::Unknown(why) if why.contains("ends inside a row")));
+        let mut bytes = format!("{}\n", turn(&[]).join("\n")).into_bytes();
+        bytes.splice(0..0, b"\xff\xfe\n".iter().copied());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(failed_turn_stretch(&path, SESSION), Stretch::Unknown(why) if why.contains("no text")));
+        // No ordinary turn end before the error.
+        let alone = vec![prompt_row(SESSION, "2026-11-24T12:00:00.000Z", "Go on."), error.clone()];
+        assert!(unknown(&alone, "").contains("last ordinary turn end"));
+        // A record longer than what is read: the row the reading begins inside is not read, and
+        // what is read from there on decides.
+        let long = prompt_row(SESSION, "2026-11-24T10:00:00.000Z", &"x".repeat(STRETCH_BYTES as usize));
+        assert_eq!(read(&[vec![long], turn(&[])].concat(), ""), clean);
+        // A turn end beyond what is read cannot be found.
+        let far = [before.clone(), vec![prompt_row(SESSION, "2026-11-24T12:00:00.000Z", &"y".repeat(STRETCH_BYTES as usize)), error.clone()]].concat();
+        assert!(unknown(&far, "").contains("last ordinary turn end"));
     }
 }

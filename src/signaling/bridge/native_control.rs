@@ -352,7 +352,31 @@ impl SignalingBridge {
     /// the control-event journal keeps it for controllers' watches. It never
     /// waits, and nobody listening is no failure.
     pub fn native_turn_end(&self, seen: crate::native::area::TurnEndSeen) {
-        let _ = self.event_tx.send(SignalingEvent::NativeTurnEnd { project: seen.project, task: seen.task, number: seen.number, run: seen.run, count: seen.count, failed: seen.failed });
+        let _ = self.event_tx.send(SignalingEvent::NativeTurnEnd {
+            project: seen.project,
+            task: seen.task,
+            number: seen.number,
+            run: seen.run,
+            count: seen.count,
+            failed: seen.failed,
+            first_check: seen.first_check,
+        });
+    }
+
+    /// Say that the API answers again after a native task's failed turn and
+    /// bot-hq may not deliver by itself, for controllers' watches
+    /// (`native_api_answers`). It never waits.
+    pub fn native_api_answers(&self, seen: crate::native::area::ApiAnswersSeen) {
+        let _ = self.event_tx.send(SignalingEvent::NativeApiAnswers {
+            project: seen.project,
+            task: seen.task,
+            number: seen.number,
+            run: seen.run,
+            failed_at: seen.failed_at,
+            checked_at: seen.checked_at,
+            model: seen.model,
+            because: seen.because,
+        });
     }
 
     pub(super) fn native_owner(&self) -> Result<Arc<NativeHandle>> {
@@ -1058,6 +1082,7 @@ mod chain {
             watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
             view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
             turn_ends: None,
+            api_answers: None,
         };
         owner.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         for _ in 0..1000 {

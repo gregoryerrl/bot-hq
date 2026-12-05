@@ -632,14 +632,26 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
             (true, false) => "bot-hq queues a continue of its own for this kind of error unless the task is held, its project paused, or a message for the session is already on its way",
             (false, _) => "bot-hq queues nothing by itself for this kind of error",
         };
-        shown.insert("last_turn_failed".into(), json!({"error": short(&failed.error, WORD_BYTES), "at": failed.at, "means": LAST_TURN_FAILED, "bot_hq": own}));
+        let mut said = json!({"error": short(&failed.error, WORD_BYTES), "at": failed.at, "means": LAST_TURN_FAILED, "bot_hq": own});
+        // bot-hq's checks of whether the API answers again, as this app has made them (#189).
+        if let Some(checks) = failed.api_checks.as_ref().filter(|_| failed.passing) {
+            let (last_at, last_result) = checks.last.clone().unzip();
+            said["api_checks"] = json!({"done": checks.done, "of": crate::native::followups::API_CHECKS.len(), "last_at": last_at, "last_result": last_result, "next_at": checks.next_at, "passed": checks.passed});
+            if let Some(because) = &checks.not_acted {
+                said["api_checks"]["not_acted_because"] = json!(short(because, WORD_BYTES));
+            }
+        }
+        shown.insert("last_turn_failed".into(), said);
     }
 }
 
 /// What a failed last turn means for whoever follows the task, in these
 /// tools' terms.
 const LAST_TURN_FAILED: &str = "an API error ended the session's last turn and nothing has followed in its record. The session is idle with its process, and no turn end comes by itself \
-    unless work of its own brings one. A message sent with task_follow_up waits, and bot-hq does not stop the session for it: it goes with a wake once Claude Code retires the idle \
+    unless work of its own brings one. A message sent with task_follow_up waits. For an error that passes (server_error, overloaded, rate_limit) bot-hq checks whether the API \
+    answers again, 1, 2, 4, 8, 15, 30 and 45 minutes after the error, with a request of the task's own account that writes nothing to the session (api_checks says where they \
+    stand); when it does, bot-hq stops the session and wakes it with the message, but only if the turn before the error ended at rest and the failed turn used no tool, and \
+    otherwise says so (the control event native_api_answers). Else the message goes with a wake once Claude Code retires the idle \
     session by itself, about an hour after the error, or at once with the user's Deliver now, which stops the session and ends work it may still have running. \
     The user's Stop is no delivery: it puts the task on hold, and a message goes only after the hold is released. \
     An error that waiting does not cure (authentication_failed, billing_error, invalid_request, model_not_found) needs the user";
@@ -1688,14 +1700,30 @@ mod tests {
         // Its last turn was ended by an API error: the error's word, when, and what that means for
         // a message, in these tools' own terms (they have no Deliver now and no Stop).
         let mut failed = alive.clone();
-        failed.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: false, continues: 0 });
+        failed.failed_turn = Some(crate::native::board::FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: false, continues: 0, api_checks: None });
         for session in [run_shown(&failed, false, PREVIEWS[0]), row_shown(&task_with(failed.clone()), false)["run"].clone()] {
             assert_eq!((session["sight"].as_str(), session["last_turn_failed"]["error"].as_str(), session["last_turn_failed"]["at"].as_str()), (Some("idle"), Some("server_error"), Some("2026-11-24T12:02:27.164Z")), "{session}");
             let means = session["last_turn_failed"]["means"].as_str().unwrap();
-            assert!(means.contains("task_follow_up waits, and bot-hq does not stop the session for it") && means.contains("at once with the user's Deliver now") && !means.contains("  "), "{means}");
+            assert!(means.contains("task_follow_up waits. For an error that passes") && means.contains("at once with the user's Deliver now") && !means.contains("  "), "{means}");
+            assert!(means.contains("only if the turn before the error ended at rest and the failed turn used no tool") && means.contains("native_api_answers"), "{means}");
+            assert!(session["last_turn_failed"].get("api_checks").is_none(), "no checks made: none shown: {session}");
             assert!(means.contains("The user's Stop is no delivery: it puts the task on hold"), "{means}");
             assert!(session["last_turn_failed"]["bot_hq"].as_str().is_some_and(|own| own.starts_with("bot-hq queues a continue of its own for this kind of error unless")), "{session}");
         }
+        // Where bot-hq's checks of whether the API answers again stand.
+        failed.failed_turn.as_mut().unwrap().api_checks = Some(crate::native::followups::ApiChecksView {
+            done: 2,
+            last: Some(("2026-11-24T12:04:28Z".into(), "fails: overloaded".into())),
+            next_at: Some("2026-11-24T12:06:27Z".into()),
+            passed: false,
+            not_acted: None,
+        });
+        let session = run_shown(&failed, false, PREVIEWS[0]);
+        assert_eq!(
+            session["last_turn_failed"]["api_checks"],
+            json!({"done": 2, "of": 7, "last_at": "2026-11-24T12:04:28Z", "last_result": "fails: overloaded", "next_at": "2026-11-24T12:06:27Z", "passed": false}),
+            "{session}"
+        );
         // The list could not be read: removing its session is refused too.
         let mut unread = run.clone();
         unread.unknown_because = Some("registry_unreadable: Claude Code's list of sessions could not be read".into());

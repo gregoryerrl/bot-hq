@@ -286,6 +286,11 @@ pub struct FailedTurnView {
     /// turn end of the ordinary kind; at
     /// [`crate::native::followups::CONTINUES_IN_A_ROW`] it queues no more.
     pub continues: i64,
+    /// Where bot-hq's checks of whether the API answers again stand (#189),
+    /// when the area filled it in: kept in memory, not in the database. Not
+    /// sent to the planner's window.
+    #[serde(skip)]
+    pub api_checks: Option<crate::native::followups::ApiChecksView>,
 }
 
 /// A project with its tasks, by number.
@@ -562,6 +567,7 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
                     continues: row.try_get("retries")?,
                     at,
                     error,
+                    api_checks: None,
                 })
             }
             _ => None,
@@ -861,7 +867,7 @@ mod tests {
                 turn_ends: 5,
                 told_turn_ends: 2,
                 told_unsure: Some(3),
-                failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: true, continues: 2 }),
+                failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: true, continues: 2, api_checks: None }),
             }
         );
         assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));

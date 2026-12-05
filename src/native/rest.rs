@@ -157,6 +157,10 @@ struct State {
     /// When the word that stands, or that was taken and not acted on yet,
     /// was kept: bot-hq's clock at [`Rests::publish`].
     said_at: Option<DateTime<Utc>>,
+    /// The prompt of the last turn end whose word was kept, when that word
+    /// was "at rest" and the hook named its prompt: history, not what
+    /// stands. Nothing but a later kept word changes it ([`Rests::rested`]).
+    rested: Option<String>,
 }
 
 impl State {
@@ -197,6 +201,13 @@ impl Rests {
     /// is kept only if nothing has happened to the run since the question
     /// came in. Says whether it was kept.
     pub fn publish(&self, token: Token, word: Word) -> bool {
+        self.publish_for(token, word, None)
+    }
+
+    /// [`Self::publish`], for the turn that answers `prompt` (the hook's
+    /// `prompt_id`): a word "at rest" kept with its prompt is remembered as
+    /// that turn's ([`Self::rested`]), whatever happens to the run after it.
+    pub fn publish_for(&self, token: Token, word: Word, prompt: Option<&str>) -> bool {
         self.with(token.run, |state| {
             if state.generation != token.generation {
                 return false;
@@ -205,7 +216,30 @@ impl Rests {
             // this is older than the word, and changes nothing of it.
             state.move_on();
             (state.word, state.said, state.said_at) = (Some(word), state.generation, Some(Utc::now()));
+            state.rested = prompt.filter(|_| word == Word::AtRest).map(str::to_string);
             true
+        })
+    }
+
+    /// The prompt of the run's last turn end whose word was kept, when that
+    /// word was "at rest" (#189): what was known of the session's rest at
+    /// THAT turn's end, which is no word of what stands now. Whoever acts on
+    /// it binds it to a turn of the session's record by that prompt. In
+    /// memory, like everything here: gone at a restart of the app.
+    pub fn rested(&self, run: i64) -> Option<String> {
+        self.with(run, |state| state.rested.clone())
+    }
+
+    /// Move the run on now, only if nothing has happened to it since
+    /// `generation` was read: the last asking before an act that no word
+    /// stands for, and the act's own moving on, in one step.
+    pub fn move_if(&self, run: i64, generation: u64) -> bool {
+        self.with(run, |state| {
+            let stands = state.generation == generation;
+            if stands {
+                state.move_on();
+            }
+            stands
         })
     }
 

@@ -267,6 +267,10 @@ pub struct FollowUps {
     holds: Arc<std::sync::Mutex<std::collections::HashMap<i64, Hold>>>,
     /// How long such turn ends are held back at most ([`TURN_ENDS_HELD`]).
     held_for: std::time::Duration,
+    /// The checks of whether the API answers again after a turn that a
+    /// passing API error ended ([`ApiChecks`]), shared by the watcher, the
+    /// runner and whoever shows a task.
+    api_checks: ApiChecks,
     /// For the tests: when set, a turn-end question says so on the first
     /// and waits at the second before it is looked up whose question it is.
     #[cfg(test)]
@@ -281,6 +285,7 @@ impl FollowUps {
             rests: Rests::default(),
             holds: Arc::default(),
             held_for: TURN_ENDS_HELD,
+            api_checks: ApiChecks::default(),
             #[cfg(test)]
             before_the_lookup: Arc::default(),
         }
@@ -374,6 +379,11 @@ impl FollowUps {
     /// a session.
     pub fn rests(&self) -> &Rests {
         &self.rests
+    }
+
+    /// The checks of whether the API answers again ([`ApiChecks`]).
+    pub fn api_checks(&self) -> &ApiChecks {
+        &self.api_checks
     }
 
     /// Hear of each turn end the hook reports for a run's own session.
@@ -1022,6 +1032,191 @@ struct Hold {
 /// two were read in that program, not seen.
 pub const PASSING_ERRORS: [&str; 3] = ["server_error", "overloaded", "rate_limit"];
 
+/// When bot-hq checks whether the API answers again after a turn that a
+/// passing API error ended, in [`ApiChecks`]' unit (a minute) after the
+/// failure: seven checks for one failed turn, then none (#189).
+pub const API_CHECKS: [u32; 7] = [1, 2, 4, 8, 15, 30, 45];
+
+/// What a failed turn's checks have come to, as task_read and the waits
+/// words show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiChecksView {
+    /// How many of [`API_CHECKS`] are behind (made, or passed over while
+    /// nothing could be checked, as after a restart of the app).
+    pub done: usize,
+    /// When the last check was made, and what it came to: `answers`,
+    /// `fails: <word>` or `not_known: <why>`.
+    pub last: Option<(String, String)>,
+    /// When the next is due; `None` once one passed or the last is behind.
+    pub next_at: Option<String>,
+    /// A check passed.
+    pub passed: bool,
+    /// Why bot-hq did not stop the session on that pass, when it did not
+    /// because what lets it was not shown ([`ApiChecks::tell_once`]).
+    pub not_acted: Option<String>,
+}
+
+/// One failed turn's checks.
+#[derive(Debug, Clone, Default)]
+struct ApiCheck {
+    /// The failure they are for (`runs.failed_turn_at`).
+    failed_at: String,
+    done: usize,
+    last: Option<(chrono::DateTime<chrono::Utc>, String)>,
+    passed: bool,
+    in_flight: bool,
+    /// A pass bot-hq could not act on was told ([`crate::native::area::ApiAnswersSeen`]).
+    told: bool,
+    /// Why it could not.
+    not_acted: Option<String>,
+}
+
+/// Who is told of a pass bot-hq may not act on: the app's journal for
+/// controllers (`native_api_answers`). It must not wait.
+pub type ApiAnswersTold = Arc<dyn Fn(crate::native::area::ApiAnswersSeen) + Send + Sync>;
+
+/// The checks of whether the API answers again after a turn that a passing
+/// API error ended, by run: the schedule ([`API_CHECKS`], from the
+/// failure's own time) and what each came to. In memory: after a restart of
+/// the app the check that is due then is made once, and none is caught up,
+/// so a restart never adds a check to a failure. Clones share them.
+#[derive(Clone)]
+pub struct ApiChecks {
+    runs: Arc<std::sync::Mutex<std::collections::HashMap<i64, ApiCheck>>>,
+    unit: Arc<std::sync::Mutex<std::time::Duration>>,
+    told: Arc<std::sync::Mutex<Option<ApiAnswersTold>>>,
+}
+
+impl Default for ApiChecks {
+    fn default() -> Self {
+        Self { runs: Arc::default(), unit: Arc::new(std::sync::Mutex::new(std::time::Duration::from_secs(60))), told: Arc::default() }
+    }
+}
+
+fn time_of(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&chrono::Utc))
+}
+
+impl ApiChecks {
+    fn with<T>(&self, change: impl FnOnce(&mut std::collections::HashMap<i64, ApiCheck>) -> T) -> T {
+        change(&mut self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn unit(&self) -> std::time::Duration {
+        *self.unit.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The schedule's unit: a minute, and less in the tests.
+    pub fn set_unit(&self, unit: std::time::Duration) {
+        *self.unit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = unit;
+    }
+
+    /// Who is told of a pass bot-hq may not act on.
+    pub fn tell_with(&self, told: ApiAnswersTold) {
+        *self.told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(told);
+    }
+
+    /// When check `index` (from 0) of the failure at `failed_at` is due.
+    fn due_at(&self, failed_at: chrono::DateTime<chrono::Utc>, index: usize) -> chrono::DateTime<chrono::Utc> {
+        failed_at + chrono::Duration::from_std(self.unit() * API_CHECKS[index]).unwrap_or_else(|_| chrono::Duration::zero())
+    }
+
+    /// How many of the schedule's times have passed since the failure.
+    fn passed(&self, failed_at: chrono::DateTime<chrono::Utc>) -> usize {
+        let now = chrono::Utc::now();
+        (0..API_CHECKS.len()).filter(|index| self.due_at(failed_at, *index) <= now).count()
+    }
+
+    /// The entry of the failure at `failed_at`: a new one when the run's
+    /// last was for another failure.
+    fn entry<'a>(runs: &'a mut std::collections::HashMap<i64, ApiCheck>, run: i64, failed_at: &str) -> &'a mut ApiCheck {
+        let check = runs.entry(run).or_default();
+        if check.failed_at != failed_at {
+            *check = ApiCheck { failed_at: failed_at.to_string(), ..ApiCheck::default() };
+        }
+        check
+    }
+
+    /// Whether a check of the failure at `failed_at` is due now, and none is
+    /// under way: a time of the schedule passed since the last check this
+    /// app made, and none passed. A time that cannot be read is never due.
+    pub fn due(&self, run: i64, failed_at: &str) -> bool {
+        let Some(at) = time_of(failed_at) else {
+            return false;
+        };
+        let passed = self.passed(at);
+        self.with(|runs| {
+            let check = Self::entry(runs, run, failed_at);
+            !check.in_flight && !check.passed && passed > check.done
+        })
+    }
+
+    /// Take the check that is due, to make it: `false` when none is (another
+    /// took it, or it is not due).
+    pub fn take(&self, run: i64, failed_at: &str) -> bool {
+        let Some(at) = time_of(failed_at) else {
+            return false;
+        };
+        let passed = self.passed(at);
+        self.with(|runs| {
+            let check = Self::entry(runs, run, failed_at);
+            if check.in_flight || check.passed || passed <= check.done {
+                return false;
+            }
+            (check.in_flight, check.done) = (true, passed);
+            true
+        })
+    }
+
+    /// What the check that was taken came to.
+    pub fn made(&self, run: i64, failed_at: &str, result: String, passed: bool) {
+        self.with(|runs| {
+            let check = Self::entry(runs, run, failed_at);
+            check.in_flight = false;
+            check.last = Some((chrono::Utc::now(), result));
+            check.passed |= passed;
+        });
+    }
+
+    /// Tell, once for a failure, of a pass bot-hq may not act on; and keep
+    /// why, for what shows the checks.
+    pub fn tell_once(&self, seen: crate::native::area::ApiAnswersSeen) {
+        let first = self.with(|runs| {
+            let check = Self::entry(runs, seen.run, &seen.failed_at);
+            check.not_acted = Some(seen.because.clone());
+            !std::mem::replace(&mut check.told, true)
+        });
+        let told = self.told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        if let (true, Some(told)) = (first, told) {
+            told(seen);
+        }
+    }
+
+    /// Where the checks of the failure at `failed_at` stand.
+    pub fn view(&self, run: i64, failed_at: &str) -> ApiChecksView {
+        let at = time_of(failed_at);
+        self.with(|runs| {
+            let check = runs.get(&run).filter(|check| check.failed_at == failed_at).cloned().unwrap_or_default();
+            let next = match at {
+                Some(at) if !check.passed && check.done < API_CHECKS.len() => Some(self.due_at(at, check.done).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                _ => None,
+            };
+            ApiChecksView {
+                done: check.done,
+                last: check.last.map(|(at, result)| (at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), result)),
+                next_at: next,
+                passed: check.passed,
+                not_acted: check.not_acted,
+            }
+        })
+    }
+
+    /// When the first check of a failure at `failed_at` is due.
+    pub fn first_at(&self, failed_at: &str) -> Option<String> {
+        time_of(failed_at).map(|at| self.due_at(at, 0).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+}
+
 /// How many continues bot-hq queues for a run in a row, between two turn
 /// ends of the ordinary kind. They go about an hour apart at the soonest
 /// (Claude Code's retirement of the idle session), so this is hours.
@@ -1322,7 +1517,7 @@ mod socket {
         // nothing newer known of the run. An exchange that was refused, cut
         // short by a stop, or lost its hook says nothing.
         if let (None, Some(place), true) = (&claimed, place, written) {
-            follow_ups.rests().publish(place, Word::of(asked.in_flight, asked.scheduled));
+            follow_ups.rests().publish_for(place, Word::of(asked.in_flight, asked.scheduled), asked.prompt.as_deref());
         }
         // The turn's end is on its run, and its question is answered: whoever is told of
         // counted turn ends hears of it now.
