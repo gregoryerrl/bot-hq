@@ -316,14 +316,25 @@ impl Record {
             exclusive(&guard, wait)?,
             "could not lock restart milestones"
         );
-        let mut state = self.milestones()?;
-        let detail = crate::policy::secret_scan::redact(detail);
-        state.push(Milestone {
-            step: step.into(),
-            at: crate::storage::now_utc(),
-            detail: detail.chars().take(1024).collect(),
-        });
-        write_json(&self.dir.join("state"), &state, false)
+        #[cfg(test)]
+        tests::keep_a_fork_copy(&guard);
+        let appended = (|| {
+            let mut state = self.milestones()?;
+            let detail = crate::policy::secret_scan::redact(detail);
+            state.push(Milestone {
+                step: step.into(),
+                at: crate::storage::now_utc(),
+                detail: detail.chars().take(1024).collect(),
+            });
+            write_json(&self.dir.join("state"), &state, false)
+        })();
+        // Released here, not by the close: a child forked meanwhile holds a
+        // copy of this descriptor until it execs, and a flock belongs to the
+        // open file description, so the close alone would leave it locked
+        // and the next non-blocking `try_mark` would fail.
+        let released = unlock(&guard);
+        appended?;
+        Ok(released?)
     }
 }
 
@@ -447,6 +458,36 @@ pub(super) mod tests {
         assert_eq!(successor.file.metadata().unwrap().ino(), inode);
         drop(fork_copy);
         assert!(Owner::is_held(local.path()).unwrap());
+    }
+
+    thread_local! {
+        static FORK_COPY: std::cell::RefCell<Option<Option<File>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// When a test asked for it: a copy of the milestones lock's descriptor,
+    /// as a child forked while it is held has one until it execs.
+    pub(super) fn keep_a_fork_copy(guard: &File) {
+        FORK_COPY.with(|copy| {
+            if let Some(slot @ None) = copy.borrow_mut().as_mut() {
+                *slot = Some(guard.try_clone().unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn a_forked_copy_of_the_milestones_lock_does_not_keep_it_locked() {
+        let local = tempfile::tempdir().unwrap();
+        let owner = Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&request()).unwrap();
+        FORK_COPY.with(|copy| *copy.borrow_mut() = Some(None));
+        record.try_mark("first", "while a child holds a copy").unwrap();
+        let child = FORK_COPY.with(|copy| copy.borrow_mut().take()).flatten();
+        assert!(child.is_some(), "no copy was taken");
+        // The copy is still open: the next writer is not kept out by it.
+        record.try_mark("second", "the copy is still open").unwrap();
+        drop(child);
+        let steps: Vec<_> = record.milestones().unwrap().into_iter().map(|m| m.step).collect();
+        assert_eq!(steps[steps.len() - 2..], ["first", "second"]);
     }
 
     #[test]

@@ -289,8 +289,8 @@ fn claim(record: &Record) -> Result<Option<File>> {
 // The durable claim prevents a second sender. Once it exists, loss of
 // ordinary history must not disable the independent emergency observer.
 fn report(record: &Record, step: &str, detail: &str) {
-    if record.try_mark(step, detail).is_err() {
-        eprintln!("restart watch could not persist {step}");
+    if let Err(error) = record.try_mark(step, detail) {
+        eprintln!("restart watch could not persist {step}: {error:#}");
     }
 }
 
