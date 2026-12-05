@@ -1830,7 +1830,10 @@ mod tests {
         assert!(notice.contains("hook timed out after 30s"), "{notice}");
         assert!(notice.contains("Codex gave the hook up after 30.0 s"), "{notice}");
         assert!(notice.contains("one bot-hq hook record overlaps that run (ownership unconfirmed: the two carry no shared invocation id)"), "{notice}");
-        assert!(notice.contains(&format!("pid {pid} started +1.5 s, turn t1, last recorded phase fetch-posture, its process is gone")), "{notice}");
+        // Whether the record's process runs is asked of the system on Unix only
+        // (`hook_phases::process_alive`); elsewhere the notice says it could not be checked.
+        let state = if cfg!(unix) { "its process is gone" } else { "its process state could not be checked" };
+        assert!(notice.contains(&format!("pid {pid} started +1.5 s, turn t1, last recorded phase fetch-posture, {state}")), "{notice}");
         assert!(notice.contains("recorded phases read-payload 90 ms → fetch-posture entered 28.4 s before Codex gave up"), "{notice}");
         assert!(path.exists(), "the record is evidence the notice does not destroy");
         h.fake.turn_interrupted("t1").await;

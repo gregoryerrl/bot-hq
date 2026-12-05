@@ -452,10 +452,19 @@ mod tests {
         std::fs::remove_file(&a).unwrap();
         write_record(&dir, t0 + 100, std::process::id(), Some("t1"), &[]);
         let text = diagnose(local.path(), "s-1", "hands", &run, Some("t1"), t0 + 31_000);
+        // `process_alive` asks the system on Unix only: elsewhere the state is unknown.
+        #[cfg(unix)]
         assert!(text.contains("a process with its pid is still running") && text.contains("ownership unconfirmed"), "{text}");
+        #[cfg(not(unix))]
+        assert!(text.contains("its process state could not be checked") && text.contains("ownership unconfirmed"), "{text}");
         write_record(&dir, t0 + 200, i32::MAX as u32, Some("t1"), &[]);
         let text = diagnose(local.path(), "s-1", "hands", &run, Some("t1"), t0 + 31_000);
-        assert!(text.contains("2 bot-hq hook records overlap") && text.contains("its process is gone") && text.contains("still running"), "{text}");
+        assert!(text.contains("2 bot-hq hook records overlap"), "{text}");
+        // The real oracle exists on Unix only (`process_alive`): elsewhere both read as unknown.
+        #[cfg(unix)]
+        assert!(text.contains("its process is gone") && text.contains("still running"), "{text}");
+        #[cfg(not(unix))]
+        assert!(!text.contains("its process is gone") && text.contains("its process state could not be checked"), "{text}");
     }
 
     /// No record in the window: the evidence is missing — the hook may not
