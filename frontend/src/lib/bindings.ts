@@ -4287,7 +4287,13 @@ kind: string; state: string;
 /**
  * The run it was begun for, once it has one.
  */
-run: number | null; started_at: string | null }
+run: number | null; started_at: string | null; 
+/**
+ * A stop bot-hq sent to settle a session Claude Code's service retired:
+ * a Deliver now gives it up when its outcome is not known, and says so
+ * before it is asked for (#185).
+ */
+settles_retired: boolean }
 /**
  * Update status reported to the frontend. snake_case fields (mirrors the
  * `SessionInfo` return-type convention) — the React side reads these names.

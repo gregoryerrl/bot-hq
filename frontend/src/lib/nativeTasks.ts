@@ -797,6 +797,19 @@ export const STOP_WORDS =
 export const DELIVER_NOW_WORDS =
   "This stops the session and wakes it with the message that waits. If it is in the middle of a turn, that turn is cut off, and what it had not finished is not finished.";
 
+/** What a Deliver now gives up beside its own work (#185): a stop bot-hq
+ *  sent to settle the run's retired session, whose outcome is not known. */
+export const GIVES_UP_A_STOP_WORDS =
+  "This gives up an earlier stop that has no known outcome: if it still arrives, it stops the session again.";
+
+/** The words a Deliver now is confirmed with, for this task: with
+ *  `GIVES_UP_A_STOP_WORDS` when its run has such a stop. */
+export function deliverNowWords(task: TaskView | null | undefined): string {
+  const live = task?.run ?? null;
+  const givesUp = live !== null && (task?.unsettled ?? []).some((one) => one.run === live.id && one.state === "unknown" && one.settles_retired);
+  return givesUp ? `${DELIVER_NOW_WORDS} ${GIVES_UP_A_STOP_WORDS}` : DELIVER_NOW_WORDS;
+}
+
 // ---------------------------------------------------------------------------
 // A message, in its place in line.
 // ---------------------------------------------------------------------------

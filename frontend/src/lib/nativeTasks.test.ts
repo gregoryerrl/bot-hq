@@ -13,6 +13,9 @@ import type {
   UnsettledView,
 } from "./bindings";
 import {
+  DELIVER_NOW_WORDS,
+  GIVES_UP_A_STOP_WORDS,
+  deliverNowWords,
   actionsFor,
   failureOf,
   archiveEventWords,
@@ -128,8 +131,8 @@ function task(over: Partial<TaskView> = {}): TaskView {
 }
 
 /** Something not settled that was begun for run `of` (the fixtures' live run is 1). */
-function unsettled(kind: string, state: string, of: number | null = 1): UnsettledView {
-  return { op: 5, kind, state, run: of, started_at: "2026-11-12T00:30:00Z" };
+function unsettled(kind: string, state: string, of: number | null = 1, settlesRetired = false): UnsettledView {
+  return { op: 5, kind, state, run: of, started_at: "2026-11-12T00:30:00Z", settles_retired: settlesRetired };
 }
 
 function report(state: string, code: string, text: string): ReportView {
@@ -617,6 +620,18 @@ describe("what was begun for a task and is not settled", () => {
     const over = task({ status: "running", run: null, unsettled: [unsettled("resume", "unknown", 1)] });
     expect(unsettledNotes(over)).toEqual({ notes: [], canGiveUp: false, underWay: false, earlier: 1 });
     expect(actionsFor(over)).toEqual(["start"]);
+  });
+});
+
+describe("what a Deliver now is confirmed with", () => {
+  it("says that it gives up a settle stop whose outcome is not known, of the live run alone", () => {
+    expect(deliverNowWords(task({ run: run(), unsettled: [] }))).toBe(DELIVER_NOW_WORDS);
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown", 1, true)] }))).toBe(`${DELIVER_NOW_WORDS} ${GIVES_UP_A_STOP_WORDS}`);
+    // Another stop, one still under way, or one of an earlier run: nothing more is said.
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown")] }))).toBe(DELIVER_NOW_WORDS);
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "running", 1, true)] }))).toBe(DELIVER_NOW_WORDS);
+    expect(deliverNowWords(task({ run: run(), unsettled: [unsettled("stop", "unknown", 7, true)] }))).toBe(DELIVER_NOW_WORDS);
+    expect(deliverNowWords(null)).toBe(DELIVER_NOW_WORDS);
   });
 });
 

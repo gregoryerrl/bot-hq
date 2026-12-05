@@ -421,7 +421,7 @@ describe("ProjectPlanner", () => {
           number: 3,
           status: "running",
           run: run(),
-          unsettled: [{ op: 5, kind: "resume", state: "unknown", run: 1, started_at: "2026-11-12T00:30:00Z" }],
+          unsettled: [{ op: 5, kind: "resume", state: "unknown", run: 1, started_at: "2026-11-12T00:30:00Z", settles_retired: false }],
         }),
       ]),
       native_task_stop: { op: 9, run: 1, state: "failed", code: "not_run", text: "the stop could not be run. The task is on hold." },

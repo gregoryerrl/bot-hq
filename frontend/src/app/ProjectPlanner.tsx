@@ -19,7 +19,7 @@ import type {
   TaskView,
 } from "../lib/bindings";
 import {
-  DELIVER_NOW_WORDS,
+  deliverNowWords,
   GIVE_UP_WORDS,
   STOP_WORDS,
   actionsFor,
@@ -350,7 +350,7 @@ function ProjectPlannerOf() {
         }
         message={
           asking?.kind === "deliver_now"
-            ? DELIVER_NOW_WORDS
+            ? deliverNowWords(asking.task)
             : asking?.kind === "stop"
               ? STOP_WORDS
               : GIVE_UP_WORDS

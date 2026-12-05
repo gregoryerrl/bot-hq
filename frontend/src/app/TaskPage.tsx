@@ -25,6 +25,7 @@ import type {
 } from "../lib/bindings";
 import {
   DELIVER_NOW_WORDS,
+  deliverNowWords,
   GIVE_UP_UNDER_WAY_WORDS,
   GIVE_UP_WORDS,
   MARK_LABEL,
@@ -817,6 +818,8 @@ function TaskPageOf() {
                 {asking.message.text}
               </pre>
             </>
+          ) : asking?.kind === "deliver_now" ? (
+            deliverNowWords(row)
           ) : asking ? (
             ASKING[asking.kind].words
           ) : (

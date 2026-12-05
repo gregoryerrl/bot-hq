@@ -136,12 +136,13 @@ function message(over: Partial<MessageView> = {}): MessageView {
   };
 }
 
-const unsettled = (kind: string, state: string, of: number | null = 1): UnsettledView => ({
+const unsettled = (kind: string, state: string, of: number | null = 1, settlesRetired = false): UnsettledView => ({
   op: 5,
   kind,
   state,
   run: of,
   started_at: "2026-11-12T00:30:00Z",
+  settles_retired: settlesRetired,
 });
 
 /** A task's page: the task, its runs (the task's own run first, when it has one), and its file. */

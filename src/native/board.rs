@@ -121,6 +121,10 @@ pub struct UnsettledView {
     /// The run it was begun for, once it has one.
     pub run: Option<i64>,
     pub started_at: Option<String>,
+    /// A stop bot-hq sent to settle a session Claude Code's service retired:
+    /// a Deliver now gives it up when its outcome is not known, and says so
+    /// before it is asked for (#185).
+    pub settles_retired: bool,
 }
 
 /// One task of a project.
@@ -425,7 +429,9 @@ const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_as
         (SELECT COUNT(*) FROM copies c WHERE c.run_id = r.id) AS copies
    FROM runs r JOIN tasks t ON t.id = r.task_id";
 
-const UNSETTLED: &str = "SELECT o.id, o.task_id, o.kind, o.state, o.run_id, o.started_at FROM ops o JOIN tasks t ON t.id = o.task_id WHERE o.state IN ('running', 'unknown')";
+const UNSETTLED: &str = "SELECT o.id, o.task_id, o.kind, o.state, o.run_id, o.started_at,
+    COALESCE(o.kind = 'stop' AND json_valid(o.payload) AND json_extract(o.payload, '$.trigger') = 'settle_retired', 0) AS settles_retired
+    FROM ops o JOIN tasks t ON t.id = o.task_id WHERE o.state IN ('running', 'unknown')";
 
 /// Which tasks a read is for.
 #[derive(Clone, Copy)]
@@ -574,7 +580,14 @@ async fn tasks_of(read: &mut SqliteConnection, which: Which<'_>) -> Result<Vec<(
     for row in which.given(&format!("{UNSETTLED} AND {condition} ORDER BY o.id")).fetch_all(&mut *read).await? {
         let task: i64 = row.try_get("task_id")?;
         if let Some((_, of)) = tasks.iter_mut().find(|(_, of)| of.id == task) {
-            of.unsettled.push(UnsettledView { op: row.try_get("id")?, kind: row.try_get("kind")?, state: row.try_get("state")?, run: row.try_get("run_id")?, started_at: row.try_get("started_at")? });
+            of.unsettled.push(UnsettledView {
+                op: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                state: row.try_get("state")?,
+                run: row.try_get("run_id")?,
+                started_at: row.try_get("started_at")?,
+                settles_retired: row.try_get("settles_retired")?,
+            });
         }
     }
     let mut open = which
@@ -1028,7 +1041,7 @@ mod tests {
         );
         sqlx::query("UPDATE projects_native SET paused_at = NULL, paused_by = NULL").execute(db.pool()).await.unwrap();
         sqlx::query("UPDATE runs SET sight = 'waiting', resume_owed = 0 WHERE id = 2").execute(db.pool()).await.unwrap();
-        assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2"}));
+        assert_eq!(sent["tasks"][0]["unsettled"][0], json!({"op": 2, "kind": "resume", "state": "unknown", "run": 2, "started_at": "s2", "settles_retired": false}));
         assert_eq!((&sent["tasks"][0]["run"]["on_their_way"], &sent["tasks"][0]["run"]["waits_because"], &sent["tasks"][1]["run"]), (&json!(1), &json!("held: the task is on hold"), &json!(null)));
         let whole = serde_json::to_value(detail(&db, 1).await.unwrap().unwrap()).unwrap();
         assert_eq!(whole["runs"][0]["messages"][1], json!({"id": 7, "tag": "fu-0000000000a2", "text": "A", "from": "user", "state": "queued", "route": null, "offers": 0, "created_at": "m7", "claimed_at": null, "accepted_at": null, "sent_again": true}));
