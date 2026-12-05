@@ -41,6 +41,9 @@ on:
       - "README.md"
       - "PRIVACY.md"
       - "SECURITY.md"
+  # A run on any branch, on request (`workflow run test.yml --ref <branch>`
+  # with the GitHub CLI), e.g. a branch before it is installed.
+  workflow_dispatch:
 
 permissions:
   contents: read

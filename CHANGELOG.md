@@ -39,7 +39,7 @@ credential fields.
 
 **A restart records its alarm outcome even while the app starts other programs.** A restart's milestone lock could stay held for a moment by a program the app was just starting, so an alarm's outcome (sent, failed, or not confirmed) could go unrecorded in `restart_status`. The lock is now released as soon as each milestone is written, and the watch logs the reason when one still cannot be.
 
-**Tests run in full on every platform in CI.** The `test` workflow now runs every test binary when one fails (`--no-fail-fast`, also through `scripts/test-windows.ps1`), and runs the frontend tests and type check as separate steps whenever the frontend build succeeded, so a red run reports everything that fails.
+**Tests run in full on every platform in CI.** The `test` workflow now runs every test binary when one fails (`--no-fail-fast`, also through `scripts/test-windows.ps1`), and runs the frontend tests and type check as separate steps whenever the frontend build succeeded, so a red run reports everything that fails. It can also be started by hand on any branch (`workflow_dispatch`), for example on a branch before it is installed.
 
 **Release builds.** Set `CARGO_TARGET_DIR` to an isolated directory to build with `scripts/build-release.sh` while the app is running. The executable reports its compiled commit, profile and database schema versions with `bot-hq build-info --json`. `bot-hq export-bindings [output-file]` can write the generated bindings to a temporary file for comparison.
 
