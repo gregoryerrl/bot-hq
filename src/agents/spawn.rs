@@ -222,6 +222,14 @@ pub enum AgentEvent {
     /// [`Self::Compacted`] it belongs to. `has_doc` is false when the file was
     /// the "you have no handoff doc" text.
     HandoffInjected { has_doc: bool },
+    /// The NEXT completion ends this ring turn, as the connector knows it: an
+    /// interrupted Codex turn reported ahead of a queued newer turn. The driver
+    /// sends it right before that completion; the supervisor may forward its
+    /// own `Health` between the two, so the pump keeps it until a completion
+    /// takes it. The interrupt stamp may already name the newer turn (a Pause
+    /// after its page was published), so it is not the completion's owner
+    /// here (review cad2bba9). State, not speech.
+    EndedTurnEpoch(u64),
     /// The second post-compaction hook printed the user's own words since this
     /// participant's handoff doc was last written (`agents::handoff::
     /// render_user_words`), recognised by its marker; `count` is how many

@@ -987,7 +987,13 @@ impl Driver {
                                 let interrupted = matches!(&ev, AgentEvent::TurnComplete { stop_reason: Some(reason), .. } if reason == "interrupted");
                                 let newer = interrupted
                                     && queued_epoch.zip(ended_epoch).is_some_and(|(queued, ended)| queued > ended);
-                                if newer && event_tx.send(ev.clone()).await.is_err() { return; }
+                                if let (true, Some(ended)) = (newer, ended_epoch) {
+                                    // Owned by the turn that ended, not by the
+                                    // interrupt stamp, which a Pause after the
+                                    // newer page may have set (review cad2bba9).
+                                    if event_tx.send(AgentEvent::EndedTurnEpoch(ended)).await.is_err() { return; }
+                                    if event_tx.send(ev.clone()).await.is_err() { return; }
+                                }
                                 match self.start_queued(&mut queued).await {
                                     Ok(turn_id) => {
                                         turns.accepted();
@@ -1779,12 +1785,14 @@ mod tests {
         h.fake.answer(&start, json!({"turn": {"id": id, "status": "inProgress", "items": []}})).await;
     }
 
-    /// The stop reasons of the completions reported until provider idle.
+    /// The stop reasons of the completions reported until provider idle, and
+    /// `ends turn N` for each ring turn the driver names ahead of one.
     async fn endings_until_idle(h: &mut Harness) -> Vec<Option<String>> {
         let mut endings = Vec::new();
         loop {
             match next_event(h).await {
                 AgentEvent::TurnComplete { stop_reason, .. } => endings.push(stop_reason),
+                AgentEvent::EndedTurnEpoch(n) => endings.push(Some(format!("ends turn {n}"))),
                 AgentEvent::RuntimeIdle(_) => return endings,
                 AgentEvent::Notice(_) => {}
                 other => panic!("unexpected event {other:?}"),
@@ -1801,9 +1809,10 @@ mod tests {
     async fn a_refused_page_of_a_newer_ring_turn_reports_the_interrupted_turn_first() {
         let interrupted = || Some("interrupted".to_string());
         let completed = || Some("completed".to_string());
+        let ends = |n: u64| Some(format!("ends turn {n}"));
         for (second, ends_interrupted, expected) in [
             (1, true, vec![completed()]),
-            (2, true, vec![interrupted(), completed()]),
+            (2, true, vec![ends(1), interrupted(), completed()]),
             (2, false, vec![completed()]),
         ] {
             let mut h = harness();
@@ -1828,7 +1837,7 @@ mod tests {
         refuse_then_end(&mut h, numbered("page 2", Some(2)), "t2", true).await;
         start_as(&mut h, "t3").await;
         h.fake.turn_completed("t3").await;
-        assert_eq!(endings_until_idle(&mut h).await, [Some("interrupted".to_string()), Some("completed".to_string())]);
+        assert_eq!(endings_until_idle(&mut h).await, [Some("ends turn 1".to_string()), Some("interrupted".to_string()), Some("completed".to_string())]);
     }
 
     /// The newer ring turn whose start fails hears a failed turn, as it would
@@ -1842,6 +1851,7 @@ mod tests {
         let req = h.fake.read().await;
         assert_eq!(req["method"], "hooks/list");
         h.fake.answer(&req, json!({"data": [{"cwd": "/tmp/repo", "hooks": [], "warnings": [], "errors": []}]})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::EndedTurnEpoch(1)));
         assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(r), is_error: false, .. } if r == "interrupted"));
         assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("not listed")));
         assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(r), is_error: true, .. } if r == "failed"));

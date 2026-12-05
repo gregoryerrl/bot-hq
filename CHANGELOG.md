@@ -578,10 +578,11 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
   still ending no longer loses the new turn's ending. The interrupted turn's
   completion is reported under its own turn number before the new page starts,
   so the new turn steps the ring as usual instead of ending in a recovery
-  notice; if the new turn cannot start, it ends as a failed turn. For either
-  connector, an interrupt stamped for a newer deal than the turn a participant's
-  output was tied to now ends that tie, so later turns no longer carry the
-  older number.
+  notice; if the new turn cannot start, it ends as a failed turn. A Pause in
+  that moment can no longer make the interrupted turn's ending close the new
+  turn before it has started. For either connector, an interrupt stamped for a
+  newer deal than the turn a participant's output was tied to now ends that
+  tie, so later turns no longer carry the older number.
 
 - After the ring releases a participant whose runtime reported idle, adding or
   changing a participant no longer waits for that participant's next event.

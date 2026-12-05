@@ -424,10 +424,12 @@ that deal. Busy marks also belong to an epoch, so an old completion or an empty
 read clears only its own mark. Interrupted, stale, or failed reviewer turns do
 not settle queued publishes; the next successful current turn can do so.
 A Codex page of a newer deal that waits behind an INTERRUPTED turn (its steer
-refused) has that turn's completion reported first; the pump labels it by the
-host's interrupt stamp when there is one (the older deal in the halt replay
-this covers), else by its bound turn. Any other ending keeps the rule of one
-completion per dealt turn. A pump bound to a deal older than the interrupt
+refused) has that turn's completion reported first, named by the driver as the
+ring turn that turn carried (`AgentEvent::EndedTurnEpoch`). The pump labels it
+so, not by the interrupt stamp: a Pause after the newer page was published
+sets the stamp to the newer deal, and the pump leaves that stamp untouched;
+the newer turn still starts, as that Pause's interrupt does not reach it. Any
+other ending keeps the rule of one completion per dealt turn. A pump bound to a deal older than the interrupt
 stamp ends that binding with the stamped completion, so no later turn inherits
 the retired number; only a binding newer than the stamp is kept as a separate
 turn.

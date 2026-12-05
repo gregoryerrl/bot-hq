@@ -1413,6 +1413,9 @@ pub async fn pump_agent(
     let mut turn_opened_at = std::time::Instant::now();
 
     let mut applied_recovery = 0;
+    // The ring turn the connector says the NEXT completion ends
+    // (`AgentEvent::EndedTurnEpoch`); taken by that completion.
+    let mut ended_turn: Option<u64> = None;
     loop {
         // A retirement wakes the pump on its own: a quiet stream may send no
         // further event, and turn-local state (an atomic tool's flag whose
@@ -1458,6 +1461,10 @@ pub async fn pump_agent(
                 let command = crate::core::sequencer::SequencerCommand::RuntimeIdle { participant_id, report };
                 if tx.send(command.from_incarnation(&cfg.incarnation)).await.is_err() { return; }
             }
+            continue;
+        }
+        if let AgentEvent::EndedTurnEpoch(epoch) = event {
+            ended_turn = Some(epoch);
             continue;
         }
         if let AgentEvent::EffortObserved { current, acknowledged } = event {
@@ -1568,6 +1575,10 @@ pub async fn pump_agent(
             AgentEvent::TurnComplete { stop_reason: Some(reason), .. }
                 if matches!(reason.as_str(), "interrupted" | "aborted_streaming" | "aborted_tools")
         );
+        // The marker belongs to the next completion. The driver sends the two
+        // back to back, but the supervisor may put a `Health` between them
+        // after a transient retry, so only a completion takes it.
+        let named_turn = if matches!(&event, AgentEvent::TurnComplete { .. }) { ended_turn.take() } else { None };
         if interrupted_completion && !cfg.is_booting() {
             // An interrupted thinking turn can produce its FIRST event after
             // a newer deal. The interrupt was stamped before that deal, so its
@@ -1575,7 +1586,20 @@ pub async fn pump_agent(
             let stamp = cfg.interrupted_epoch.load(Ordering::Acquire);
             let pending_stamp = stamp != crate::agents::NO_INTERRUPT_EPOCH
                 && last_completed_epoch.is_none_or(|last| stamp > last);
-            let interrupted = if pending_stamp {
+            let interrupted = if let Some(ended) = named_turn {
+                // The connector named the turn this completion ends. A stamp
+                // for a newer deal (a Pause after that deal's page was
+                // published) belongs to that deal and stays (review cad2bba9).
+                if pending_stamp && stamp <= ended {
+                    let _ = cfg.interrupted_epoch.compare_exchange(
+                        stamp,
+                        crate::agents::NO_INTERRUPT_EPOCH,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                ended
+            } else if pending_stamp {
                 // One interrupt completion consumes this stamp. Do not let a
                 // later connector-internal abort inherit an older host preempt;
                 // CAS leaves a newer concurrent interrupt untouched.
@@ -1757,6 +1781,7 @@ pub async fn pump_agent(
         match event {
             // Handled before the turn logic, which they must never reach.
             AgentEvent::RuntimeIdle(_)
+            | AgentEvent::EndedTurnEpoch(_)
             | AgentEvent::EffortObserved { .. }
             | AgentEvent::BackgroundTasks { .. }
             | AgentEvent::AssistantUsage { .. }
@@ -3060,6 +3085,55 @@ mod tests {
     /// epoch, not under the one the pump bound for the interrupted turn.
     #[tokio::test]
     async fn a_newer_page_queued_behind_an_interrupted_codex_turn_keeps_its_own_epoch() {
+        assert_eq!(newer_page_behind_an_interrupted_turn(true, false).await, [1, 2],
+            "each provider turn ends under the ring turn whose page started it");
+    }
+
+    /// Review cad2bba9: a Pause or preempt after the newer page was published
+    /// stamps the interrupt with the NEWER turn's number before the older
+    /// provider turn ends. The early completion still ends only the older
+    /// turn, whether or not the pump had bound it: one provider turn must not
+    /// retire the next deal.
+    #[tokio::test]
+    async fn an_overwritten_interrupt_stamp_cannot_end_the_queued_turn() {
+        for spoke in [true, false] {
+            assert_eq!(newer_page_behind_an_interrupted_turn(spoke, true).await, [1, 2],
+                "the first turn spoke before the interrupt: {spoke}");
+        }
+    }
+
+    /// The named turn owns the completion, even with the supervisor's
+    /// `Health` between the two; the stamp is consumed only when it is that
+    /// turn's own, and a newer deal's stamp is left as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_named_completion_leaves_a_newer_deals_stamp_pending() {
+        for (stamped, left) in [(2, 2), (1, crate::agents::NO_INTERRUPT_EPOCH)] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(2)));
+            let stamp = cfg.interrupted_epoch.clone();
+            stamp.store(stamped, Ordering::Release);
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage, state));
+            let mut interrupted = turn_end();
+            if let AgentEvent::TurnComplete { stop_reason, .. } = &mut interrupted {
+                *stop_reason = Some("interrupted".into());
+            }
+            ev_tx.send(AgentEvent::EndedTurnEpoch(1)).await.unwrap();
+            // The supervisor's recovery signal after a transient retry.
+            ev_tx.send(AgentEvent::Health(AgentHealth::Running)).await.unwrap();
+            ev_tx.send(interrupted).await.unwrap();
+            assert_eq!(next_epoch(&mut ring_rx).await, 1, "the named turn, stamped {stamped}");
+            assert_eq!(stamp.load(Ordering::Acquire), left, "stamped {stamped}");
+            drop(ev_tx);
+            task.await.unwrap();
+        }
+    }
+
+    /// The real Codex driver and the real pump: turn 1 is interrupted, turn
+    /// 2's page is refused while it ends, then turn 2 runs to its end. Returns
+    /// the epochs the ring heard.
+    async fn newer_page_behind_an_interrupted_turn(spoke: bool, stamp_overwritten: bool) -> Vec<u64> {
         use crate::agents::codex::spawn::ScriptedTurn;
         use crate::agents::spawn::PageEpoch;
         use crate::core::sequencer::SequencerCommand;
@@ -3084,19 +3158,25 @@ mod tests {
         deal("first task", 1).await;
         runtime.start().await;
         let pump = tokio::spawn(pump_agent(cfg, runtime.take_events(), storage.clone(), state));
-        runtime.say("working on the first task").await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !storage.messages_for_session(&session, None).await.unwrap().iter()
-                .any(|m| m.content == "working on the first task") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.expect("the pump bound turn 1");
+        if spoke {
+            runtime.say("working on the first task").await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !storage.messages_for_session(&session, None).await.unwrap().iter()
+                    .any(|m| m.content == "working on the first task") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("the pump bound turn 1");
+        }
         // The ring halts the holder: turn 1 is interrupted. Before Codex has
         // ended it, the held release is replayed as turn 2, whose steer the
         // ending turn refuses.
         stamp.store(1, Ordering::Release);
         deal("second task", 2).await;
         runtime.refuse_steer().await;
+        if stamp_overwritten {
+            // A Pause or preempt now: the live deal is turn 2.
+            stamp.store(2, Ordering::Release);
+        }
         runtime.end_interrupted(1).await;
         runtime.start().await;
         runtime.say("working on the second task").await;
@@ -3110,8 +3190,8 @@ mod tests {
                 other => panic!("unexpected wire {other:?}"),
             }
         }
-        assert_eq!(completions, [1, 2], "each provider turn ends under the ring turn whose page started it");
         pump.abort();
+        completions
     }
 
     /// The pump's half of 9badd39a: an interrupt stamped for a NEWER deal than
