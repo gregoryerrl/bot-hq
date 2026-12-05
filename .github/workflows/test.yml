@@ -25,9 +25,7 @@ name: test
 
 on:
   push:
-    # `ci/green` is a temporary work branch (no pull request) for making this
-    # workflow green; it is removed again before the work reaches main.
-    branches: [main, ci/green]
+    branches: [main]
     paths-ignore:
       - "docs/**"
       - "site/**"
