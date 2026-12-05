@@ -241,6 +241,12 @@ pub struct Native {
     /// finds, and a view's own end. It reads the database, so it is the
     /// area's until it has been seen to end.
     passing_on: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The worker that settles, beside the open planner, the starts the last
+    /// run of the app left unsettled whose sessions are looked for in Claude
+    /// Code's list ([`Runner::reconcile_starts`]): the planner does not wait
+    /// on `claude` to open (#197). It writes to the database, so it is the
+    /// area's until it has been seen to end.
+    reconciling: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Called by that worker before it reads whose project a view's end is,
     /// when set.
     #[cfg(test)]
@@ -279,6 +285,7 @@ impl Native {
             last_push,
             library_pace,
             passing_on: tokio::sync::Mutex::new(None),
+            reconciling: tokio::sync::Mutex::new(None),
             #[cfg(test)]
             before_a_view_end_is_passed_on: Arc::default(),
         };
@@ -306,8 +313,26 @@ impl Native {
         // The app that had the views open is gone, and so are its terminals. Put right while
         // nothing can open a view and nothing yet asks whether one is open.
         self.follow_ups.clear_attached().await?;
-        // What was under way when the app went: looked at again, never run again.
-        self.runner.reconcile().await?;
+        // What was under way when the app went: looked at again, never run again. What can be
+        // settled without asking `claude` is settled now; a start whose session is looked for in
+        // Claude Code's list is settled beside the open planner, on one reading of each folder's
+        // list (#197): a `claude` that hangs holds no first read of the planner.
+        let (_, starts) = self.runner.reconcile_at_boot().await?;
+        if !starts.is_empty() {
+            let (runner, changes) = (Arc::clone(&self.runner), self.changes.clone());
+            let worker = tokio::spawn(async move {
+                // Whose project the task is would be one more read of the database, beside its
+                // closing: every project is read again instead (nobody listening is no failure).
+                let told = |_task: i64| {
+                    let _ = changes.send(Changed { project: None });
+                };
+                match runner.reconcile_starts(starts, told).await {
+                    Ok(settled) => tracing::info!(target: "native", settled = settled.len(), "the starts the last run of the app left were settled"),
+                    Err(failed) => tracing::warn!(target: "native", "the starts the last run of the app left could not all be settled; they are asked again at the next start: {failed:#}"),
+                }
+            });
+            *self.reconciling.get_mut() = Some(worker);
+        }
         if !wanted.still() {
             return Ok(());
         }
@@ -955,6 +980,17 @@ impl Ends for Native {
             if let Some(watching) = &self.watching {
                 watching.stop(left()).await.map_err(|_| "the watcher was still at work when the time for ending was up".to_string())?;
             }
+            // The starts the last run left, settled beside the open planner: written to the
+            // database, so ended before it is closed. One cut short here stays open on record and
+            // is settled at the next start, as before.
+            {
+                let mut reconciling = self.reconciling.lock().await;
+                if let Some(worker) = reconciling.as_mut() {
+                    worker.abort();
+                    let _ended = tokio::time::timeout(left(), &mut *worker).await.map_err(|_| "the starts the last run of the app left were still being settled when the time for ending was up".to_string())?;
+                    *reconciling = None;
+                }
+            }
             // The worker that passes changes on reads the database. It is told to end and seen
             // to have ended before the database is closed. Until it has, it stays the area's: an
             // end that is asked for again waits for it again.
@@ -1451,6 +1487,52 @@ mod tests {
         let mut said = heard.lock().unwrap().clone();
         said.dedup();
         assert_eq!(said, [seen(3), seen(4), seen(5)]);
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+    }
+
+    /// #197: the planner answers its first read while `claude` hangs and
+    /// three starts the last run of the app left wait for its list; the
+    /// starts are settled beside it once the list answers, and the area's
+    /// end then ends with nothing left at work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_planner_opens_while_the_list_hangs_and_its_unsettled_starts_settle_beside_it() {
+        let w = World::new();
+        let area = w.up().await;
+        let pool = area.db.pool();
+        sqlx::query("INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/x/user/pilot', '/x/native/pilot', 'git@example.invalid:pilot.git', 'then')").execute(pool).await.unwrap();
+        let sessions = [SESSION, SECOND, THIRD];
+        for n in 1..=3_i64 {
+            sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (?, 'pilot', ?, ?, 'A', 'agreed', 'then', 'then')")
+                .bind(n).bind(n).bind(format!("tasks/{n:03}-a.md")).execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO runs (id, task_id, name_tag, launch_settings_path, started_at) VALUES (?, ?, ?, '/x/settings.json', 'then')")
+                .bind(n).bind(n).bind(format!("bhq-pilot-t{n}-r1-boot")).execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, ?, 'start', 'user', 'running', 'then')").bind(n).bind(n).execute(pool).await.unwrap();
+        }
+        assert_eq!(area.end(soon()).await, Ok(vec![]));
+
+        // `claude agents` does not answer: the planner opens and answers all the same.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let began = std::time::Instant::now();
+        let area = tokio::time::timeout(Duration::from_secs(5), w.up()).await.expect("the planner opened while `claude` hung");
+        assert_eq!(area.projects().await.unwrap().len(), 1);
+        assert!(began.elapsed() < Duration::from_secs(2), "the planner took {:?} to open and answer", began.elapsed());
+        let open = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ops WHERE kind = 'start' AND state = 'running'").fetch_one(area.db.pool()).await.unwrap()
+        };
+        assert_eq!(open().await, 3, "a start was settled without the list");
+
+        // The list answers, and shows each start's session: each is settled, as the run's.
+        *w.list.rows.lock().unwrap() = sessions
+            .iter()
+            .zip(1..=3)
+            .map(|(session, n)| json!({"id": &session[..8], "sessionId": session, "name": format!("bhq-pilot-t{n}-r1-boot"), "kind": "background", "pid": 4242,
+                "cwd": format!("/x/native/pilot/.claude/worktrees/t{n}"), "status": "busy", "state": "working", "startedAt": 1}))
+            .collect();
+        gate.add_permits(1000);
+        eventually_async("the starts are settled", || async { open().await == 0 }).await;
+        let found: Vec<Option<String>> = sqlx::query_scalar("SELECT claude_session_id FROM runs ORDER BY id").fetch_all(area.db.pool()).await.unwrap();
+        assert_eq!(found, sessions.map(|session| Some(session.to_string())));
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

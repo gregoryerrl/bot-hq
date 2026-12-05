@@ -2306,6 +2306,14 @@ impl Runner {
     /// Say how a start ended, from its reply (when there is one) and from
     /// Claude Code's list, where the session is looked for by the run's name.
     async fn settle_start(&self, op: i64, task: &Task, run: i64, name: &str, by: &str, reply: Option<&CliReply>, identity: Option<&Identity>) -> Result<Report> {
+        self.settle_start_on(op, task, run, name, by, reply, identity, None).await
+    }
+
+    /// [`Self::settle_start`], on `listed` when it is given: lists read once
+    /// for several starts whose reply is not known ([`Self::reconcile_starts`]),
+    /// looked at once and not read again.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_start_on(&self, op: i64, task: &Task, run: i64, name: &str, by: &str, reply: Option<&CliReply>, identity: Option<&Identity>, listed: Option<&Lists>) -> Result<Report> {
         // A start recovered across the schema-8 upgrade can still have its request in its
         // operation alone. Older runs always used the default config folder.
         let chosen: Chosen = sqlx::query_as(
@@ -2324,13 +2332,17 @@ impl Runner {
         }
         let never_ran = matches!(reply.map(|reply| &reply.ran), Some(Ran::NotStarted));
         let deadline = Instant::now() + if never_ran || reply.is_none() { Duration::ZERO } else { self.waits.listed };
-        let listed = loop {
-            let listed = self.listed_in(folder).await;
-            let found = listed.as_ref().and_then(|lists| lists.in_folder(folder)).is_some_and(|local| !background_named(local, name).is_empty());
-            if found || Instant::now() >= deadline {
-                break listed;
-            }
-            tokio::time::sleep(self.waits.poll).await;
+        let pre_read = listed;
+        let listed = match pre_read {
+            Some(lists) => lists.in_folder(folder).is_some().then(|| lists.clone()),
+            None => loop {
+                let listed = self.listed_in(folder).await;
+                let found = listed.as_ref().and_then(|lists| lists.in_folder(folder)).is_some_and(|local| !background_named(local, name).is_empty());
+                if found || Instant::now() >= deadline {
+                    break listed;
+                }
+                tokio::time::sleep(self.waits.poll).await;
+            },
         };
         let Some(local) = listed.as_ref().and_then(|lists| lists.in_folder(folder)) else {
             return self.finish(op, Some(run), State::Unknown, "outcome_unknown", "Claude Code's list of sessions cannot be read, so whether the session started is not known").await;
@@ -4600,63 +4612,152 @@ impl Runner {
     /// Settle every operation that is still written down as under way, or as
     /// unknown, by looking at Claude Code's list. Nothing is run again.
     pub async fn reconcile(&self) -> Result<Vec<Report>> {
-        // Only which operations to look at is taken from this first reading.
-        // An operation that is under way goes on while its turn is waited
-        // for: a start gets its run, and may end. So everything about an
-        // operation is read once the task is this look's own.
-        let open: Vec<(i64, i64)> = sqlx::query_as("SELECT id, task_id FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(self.db.pool()).await?;
+        let open = Self::open_ops(&self.db).await?;
         let mut settled = Vec::new();
         for (op, task_id) in open {
-            let _one = self.one_at_a_time(task_id).await;
-            // Whoever asked may have lost the word to while this waited.
-            crate::native::asked::still().await?;
-            let now_open = sqlx::query("SELECT run_id, kind, requested_by, state, payload FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
-            let Some(row) = now_open else {
-                // Settled while this waited its turn.
-                continue;
-            };
-            let (run_id, kind, by): (Option<i64>, String, String) = (row.try_get("run_id")?, row.try_get("kind")?, row.try_get("requested_by")?);
-            let run = match run_id {
-                Some(run_id) => {
-                    let sql = format!("{} WHERE r.id = ?", Self::RUNS);
-                    sqlx::query(&sql).bind(run_id).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()?
-                }
-                None => None,
-            };
-            let report = match (kind.as_str(), run) {
-                ("start", None) => self.finish(op, None, State::Failed, "not_started", "the start was written down and never made").await?,
-                ("start", Some(run)) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
-                ("start", Some(run)) if run.settings.is_none() => {
-                    // The app went away before the launch was made.
-                    self.end_run(run.id).await?;
-                    self.finish(op, Some(run.id), State::Failed, "not_started", "the run was written down and the launch never made").await?
-                }
-                ("start", Some(run)) => {
-                    let task = self.task(task_id).await?;
-                    let by = if by == "driver" { "driver" } else { "user" };
-                    self.settle_start(op, &task, run.id, &run.name, by, None, None).await?
-                }
-                ("resume", Some(run)) => {
-                    // That the session is alive now would not say that this wake arrived.
-                    // Its message in the session's record does: see `wake_not_known`.
-                    let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
-                    self.wake_not_known(op, run.id, text.to_string()).await?
-                }
-                ("attach", Some(run)) => {
-                    // Its client was this app's own, and went with the app:
-                    // nobody saw it leave. Nothing the list shows now says
-                    // what it had asked for.
-                    let text = "the app went away while this opening was under way: what became of its client is not known. \
-                                The session is not woken a second time, keeps its place in the project, and is not opened again, until you give this up";
-                    Self::attach_not_known(self.db.pool(), op, text).await?;
-                    Report { op: Some(op), run: Some(run.id), state: State::Unknown, code: "outcome_unknown", text: text.into() }
-                }
-                (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
-            };
-            settled.push(report);
+            if let Some(report) = self.settle_open(op, task_id, Defer::Nothing, None).await? {
+                settled.push(report);
+            }
         }
         Ok(settled)
     }
+
+    /// [`Self::reconcile`] at the app's start, in two halves, so that the
+    /// planner does not wait on `claude` (#197). This half settles, at once,
+    /// every operation that needs no `claude` command to settle, and gives
+    /// back the starts that do (a start whose launch was made and whose
+    /// session is not recorded: it is looked for in Claude Code's list), for
+    /// [`Self::reconcile_starts`] to settle beside the open planner.
+    ///
+    /// Which operations are looked at is read here, once, before the area
+    /// opens: an operation begun by this run of the app is never taken for
+    /// one the last run left.
+    pub async fn reconcile_at_boot(&self) -> Result<(Vec<Report>, Vec<(i64, i64)>)> {
+        let open = Self::open_ops(&self.db).await?;
+        let (mut settled, mut later) = (Vec::new(), Vec::new());
+        for (op, task_id) in open {
+            match self.settle_open(op, task_id, Defer::ListedStarts, None).await? {
+                Some(report) => settled.push(report),
+                None => later.push((op, task_id)),
+            }
+        }
+        // What was put off is asked again when it is settled: one that was settled meanwhile is passed over there.
+        let later = {
+            let mut kept = Vec::new();
+            for (op, task_id) in later {
+                let still: Option<i64> = sqlx::query_scalar("SELECT id FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
+                if still.is_some() {
+                    kept.push((op, task_id));
+                }
+            }
+            kept
+        };
+        Ok((settled, later))
+    }
+
+    /// The starts [`Self::reconcile_at_boot`] put off: each folder's list is
+    /// read once, for all of them, and each start is settled on that one
+    /// reading, as [`Self::settle_start`] settles a start whose reply is not
+    /// known. Each start is still settled under its task's turn, and read
+    /// again there: one that was settled meanwhile (a look again, a release)
+    /// is passed over. `told` is told of each task once its start is settled.
+    pub async fn reconcile_starts(&self, starts: Vec<(i64, i64)>, told: impl Fn(i64)) -> Result<Vec<Report>> {
+        if starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ops: Vec<i64> = starts.iter().map(|(op, _)| *op).collect();
+        let mut folders: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT DISTINCT r.account_dir FROM ops o JOIN runs r ON r.id = o.run_id WHERE o.id IN (SELECT value FROM json_each(?)) ORDER BY r.account_dir",
+        )
+        .bind(serde_json::to_string(&ops)?)
+        .fetch_all(self.db.pool())
+        .await?;
+        folders.dedup();
+        let lists = Lists::of(self.claude.as_ref(), folders).await;
+        let mut settled = Vec::new();
+        for (op, task_id) in starts {
+            if let Some(report) = self.settle_open(op, task_id, Defer::Nothing, Some(&lists)).await? {
+                settled.push(report);
+                told(task_id);
+            }
+        }
+        Ok(settled)
+    }
+
+    /// The operations that are written down as under way, or as unknown:
+    /// `(op, task)`, oldest first.
+    async fn open_ops(db: &NativeDb) -> Result<Vec<(i64, i64)>> {
+        Ok(sqlx::query_as("SELECT id, task_id FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(db.pool()).await?)
+    }
+
+    /// Settle one operation [`Self::reconcile`] found open, under its task's
+    /// turn. `None`: it was settled meanwhile, or it is a start `defer` puts
+    /// off. `listed`: the lists to settle a start on, read once for several
+    /// (`None`: the start reads its folder's list itself).
+    async fn settle_open(&self, op: i64, task_id: i64, defer: Defer, listed: Option<&Lists>) -> Result<Option<Report>> {
+        // Only which operations to look at is taken from the first reading.
+        // An operation that is under way goes on while its turn is waited
+        // for: a start gets its run, and may end. So everything about an
+        // operation is read once the task is this look's own.
+        let _one = self.one_at_a_time(task_id).await;
+        // Whoever asked may have lost the word to while this waited.
+        crate::native::asked::still().await?;
+        let now_open = sqlx::query("SELECT run_id, kind, requested_by, state, payload FROM ops WHERE id = ? AND state IN ('running', 'unknown')").bind(op).fetch_optional(self.db.pool()).await?;
+        let Some(row) = now_open else {
+            // Settled while this waited its turn.
+            return Ok(None);
+        };
+        let (run_id, kind, by): (Option<i64>, String, String) = (row.try_get("run_id")?, row.try_get("kind")?, row.try_get("requested_by")?);
+        let run = match run_id {
+            Some(run_id) => {
+                let sql = format!("{} WHERE r.id = ?", Self::RUNS);
+                sqlx::query(&sql).bind(run_id).fetch_optional(self.db.pool()).await?.as_ref().map(Self::run_of).transpose()?
+            }
+            None => None,
+        };
+        let report = match (kind.as_str(), run) {
+            ("start", None) => self.finish(op, None, State::Failed, "not_started", "the start was written down and never made").await?,
+            ("start", Some(run)) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
+            ("start", Some(run)) if run.settings.is_none() => {
+                // The app went away before the launch was made.
+                self.end_run(run.id).await?;
+                self.finish(op, Some(run.id), State::Failed, "not_started", "the run was written down and the launch never made").await?
+            }
+            // Looked for in Claude Code's list: put off, when the caller says so.
+            ("start", Some(_)) if defer == Defer::ListedStarts => return Ok(None),
+            ("start", Some(run)) => {
+                let task = self.task(task_id).await?;
+                let by = if by == "driver" { "driver" } else { "user" };
+                self.settle_start_on(op, &task, run.id, &run.name, by, None, None, listed).await?
+            }
+            ("resume", Some(run)) => {
+                // That the session is alive now would not say that this wake arrived.
+                // Its message in the session's record does: see `wake_not_known`.
+                let text = "whether the wake went out is not known. Its message is not sent again on a guess, and the session is not woken again until this is settled";
+                self.wake_not_known(op, run.id, text.to_string()).await?
+            }
+            ("attach", Some(run)) => {
+                // Its client was this app's own, and went with the app:
+                // nobody saw it leave. Nothing the list shows now says
+                // what it had asked for.
+                let text = "the app went away while this opening was under way: what became of its client is not known. \
+                            The session is not woken a second time, keeps its place in the project, and is not opened again, until you give this up";
+                Self::attach_not_known(self.db.pool(), op, text).await?;
+                Report { op: Some(op), run: Some(run.id), state: State::Unknown, code: "outcome_unknown", text: text.into() }
+            }
+            (_, run) => self.finish(op, run.map(|run| run.id), State::Unknown, "outcome_unknown", "the operation was cut short; look at the task").await?,
+        };
+        Ok(Some(report))
+    }
+}
+
+/// What [`Runner::settle_open`] puts off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Defer {
+    /// Nothing: every operation is settled now.
+    Nothing,
+    /// A start that is looked for in Claude Code's list.
+    ListedStarts,
 }
 
 #[cfg(test)]
@@ -13029,6 +13130,46 @@ mod tests {
         let launched = w.runner.try_waiting(1, |_task: i64| async { Ok(AtLaunch::Brief("brief".into())) }).await.unwrap();
         assert!(matches!(&launched, Tried::Launched(report) if word(report) == (State::Succeeded, "started")), "{launched:?}");
         assert!(w.fake.commands().iter().all(|call| !call.starts_with("stop ")), "{:?}", w.fake.commands());
+    }
+
+    /// #197: at the app's start, a start whose session is looked for in
+    /// Claude Code's list is put off, and settled beside the open planner;
+    /// everything else is settled at once, with no `claude` command. The
+    /// starts put off are settled on one reading of their folder's list,
+    /// however many there are, each under its task's turn, and each task is
+    /// told of; one settled meanwhile is passed over.
+    #[tokio::test]
+    async fn the_starts_the_last_app_left_are_settled_beside_the_planner_on_one_reading_of_the_list() {
+        let w = World::new().await;
+        let mut started = Vec::new();
+        for n in 0..4 {
+            let task = if n == 0 { w.task } else { w.new_task(10 + n, "agreed").await };
+            let name = format!("bhq-pilot-t{task}-r1-boot");
+            let run = sqlx::query("INSERT INTO runs (task_id, name_tag, launch_settings_path, started_at) VALUES (?, ?, '/x/settings.json', 'then')")
+                .bind(task).bind(&name).execute(w.db.pool()).await.unwrap().last_insert_rowid();
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, ?, 'start', 'user', 'running', 'then')")
+                .bind(task).bind(run).execute(w.db.pool()).await.unwrap();
+            started.push((task, name));
+        }
+        // A stop the last run left under way: settled at once, as before, with nothing asked of `claude`.
+        sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, 1, 'stop', 'user', 'running', 'then')").bind(w.task).execute(w.db.pool()).await.unwrap();
+        let (settled, later) = w.runner.reconcile_at_boot().await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")], "{settled:?}");
+        assert_eq!(later.len(), 4, "{later:?}");
+        assert!(w.fake.calls().is_empty(), "the planner's start asked `claude`: {:?}", w.fake.calls());
+        // The fourth is settled meanwhile (the user gave it up): passed over.
+        sqlx::query("UPDATE ops SET state = 'failed' WHERE task_id = ? AND kind = 'start'").bind(started[3].0).execute(w.db.pool()).await.unwrap();
+        for (n, (_, name)) in started.iter().take(3).enumerate() {
+            w.fake.show(SESSIONS[n], Some(name), Shown::Working, &w.checkout());
+        }
+        let told = Kept::new(Vec::new());
+        let settled = w.runner.reconcile_starts(later, |task| told.lock().unwrap().push(task)).await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "started"); 3], "{settled:?}");
+        assert_eq!(*told.lock().unwrap(), started.iter().take(3).map(|(task, _)| *task).collect::<Vec<_>>());
+        assert_eq!(w.fake.calls().iter().filter(|call| call.starts_with("agents")).count(), 1, "{:?}", w.fake.calls());
+        assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
+        let sessions: Vec<Option<String>> = sqlx::query_scalar("SELECT claude_session_id FROM runs ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(sessions, [Some(SESSIONS[0].to_string()), Some(SESSIONS[1].to_string()), Some(SESSIONS[2].to_string()), None]);
     }
 
 }
