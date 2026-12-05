@@ -1,0 +1,529 @@
+//! `app_control since` (Stage B item 3, B3.3): ONE read of what changed in a
+//! session — or a native project's pseudo-session `native:<project>` — since
+//! a mark, in at most [`SINCE_MAX_BYTES`]. A pure read: no cursor moves.
+//!
+//! **One frontier.** The journal's newest id `F` is read once, first; every
+//! part derived from the journal covers `(mark, F]` and `next_since_id` is
+//! `F`, so a row journaled during the read is in the next one, never lost
+//! between two. Messages come from the journal's `message` rows (their
+//! `ref_id` is the message id), so a message persisted before the mark but
+//! journaled after it is in. Documents and findings have no journal identity:
+//! they are read from their tables by `updated_at` after the mark's time
+//! (`documents_by: "updated_at"` says so), their journal counts are exact.
+use super::*;
+use crate::storage::ControlActor;
+use anyhow::Context;
+use serde_json::{json, Map, Value};
+
+/// The most a `since` result takes, serialized.
+pub const SINCE_MAX_BYTES: usize = 4096;
+/// The default mark when the caller has no watch on the session: before
+/// the session's last this-many journal rows.
+const LAST_ROWS: i64 = 100;
+const MESSAGES: i64 = 20;
+const MESSAGE_BYTES: usize = 120;
+const DOCUMENTS: usize = 10;
+const DECISIONS: i64 = 10;
+const DECISION_BYTES: usize = 120;
+const HALT_REASON_BYTES: usize = 200;
+const TASKS: usize = 5;
+const LAST_SAID_BYTES: usize = 300;
+
+/// Where a `since` read starts, as asked.
+pub(crate) enum SinceFrom {
+    Id(i64),
+    At(String),
+    Default,
+}
+
+/// `text` on one line, cut to `bytes` at a character boundary (`…` when cut).
+fn line(text: &str, bytes: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.len() <= bytes {
+        return flat;
+    }
+    format!("{}…", &flat[..crate::text::floor_char_boundary(&flat, bytes)])
+}
+
+/// The first non-empty line of `text`, cut to `bytes`.
+fn first_line(text: &str, bytes: usize) -> String {
+    line(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), bytes)
+}
+
+/// The task id a native journal row names: its writers say `(task id N, run R)`.
+pub(crate) fn native_task_of(detail: &str) -> Option<i64> {
+    let rest = &detail[detail.find("(task id ")? + "(task id ".len()..];
+    rest[..rest.find(',')?].trim().parse().ok()
+}
+
+impl SignalingBridge {
+    /// The `since` read, against the journal's newest id now.
+    pub(crate) async fn control_since(&self, storage: &Storage, actor: &ControlActor, session_id: &str, from: SinceFrom) -> Result<Value> {
+        let frontier: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM control_events").fetch_one(storage.pool()).await?;
+        self.since_upto(storage, actor, session_id, from, frontier).await
+    }
+
+    /// [`Self::control_since`] up to a frontier read before (a test stands a
+    /// row journaled after it, "during the read", there).
+    pub(crate) async fn since_upto(&self, storage: &Storage, actor: &ControlActor, session_id: &str, from: SinceFrom, frontier: i64) -> Result<Value> {
+        anyhow::ensure!(
+            !session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX),
+            "a condition's end is read with events (its owner's alone), not since"
+        );
+        let native = session_id.strip_prefix(crate::storage::NATIVE_EVENT_PREFIX);
+        if native.is_none() {
+            storage.get_session(session_id).await?.context("session does not exist")?;
+        }
+        let (mark, mark_at, source) = self.since_mark(storage, actor, session_id, from, frontier).await?;
+        let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM control_events").fetch_one(storage.pool()).await?;
+        let counts: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT kind, COUNT(*) FROM control_events WHERE session_id = ? AND id > ? AND id <= ? GROUP BY kind ORDER BY kind",
+        )
+        .bind(session_id)
+        .bind(mark)
+        .bind(frontier)
+        .fetch_all(storage.pool())
+        .await?;
+        let markers: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT kind, COUNT(*), MIN(id), MAX(id) FROM control_events WHERE session_id = ? AND id > ? AND id <= ? GROUP BY kind ORDER BY kind",
+        )
+        .bind(crate::storage::JOURNAL_SESSION)
+        .bind(mark)
+        .bind(frontier)
+        .fetch_all(storage.pool())
+        .await?;
+        let mut reply = json!({
+            "session_id": session_id,
+            "mark": {"since_id": mark, "at": mark_at, "source": source},
+            "next_since_id": frontier,
+            "truncated": oldest.is_some_and(|oldest| mark.saturating_add(1) < oldest),
+            "markers": markers.into_iter().map(|(kind, count, first, last)| (kind, json!({"count": count, "first_id": first, "last_id": last}))).collect::<Map<_, _>>(),
+            "events": counts.into_iter().map(|(kind, count)| (kind, json!(count))).collect::<Map<_, _>>(),
+        });
+        match native {
+            Some(project) => self.since_native(storage, actor, project, mark, frontier, &mut reply).await?,
+            None => self.since_session(storage, session_id, mark, mark_at.as_deref(), frontier, &mut reply).await?,
+        }
+        reply["cut"] = json!(false);
+        fit(&mut reply);
+        let bytes = serde_json::to_vec(&reply)?.len();
+        anyhow::ensure!(bytes <= SINCE_MAX_BYTES, "the since read came to {bytes} bytes after every list was cut; read events instead");
+        Ok(reply)
+    }
+
+    /// The mark: `since_id`; else the last journal id before `since_at`; else
+    /// the lowest cursor of the caller's event watches covering the session;
+    /// else before the session's last [`LAST_ROWS`] journal rows. Returns
+    /// `(id, its time, its source)`.
+    async fn since_mark(&self, storage: &Storage, actor: &ControlActor, session_id: &str, from: SinceFrom, frontier: i64) -> Result<(i64, Option<String>, String)> {
+        let (mark, source, at) = match from {
+            SinceFrom::Id(id) => {
+                anyhow::ensure!((0..=frontier).contains(&id), "since_id must be 0 to {frontier}, the journal's newest id");
+                (id, "since_id".to_string(), None)
+            }
+            SinceFrom::At(text) => {
+                let at = chrono::DateTime::parse_from_rfc3339(&text)
+                    .context("since_at must be an RFC 3339 instant such as 2026-12-06T01:30:00Z")?
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM control_events WHERE id <= ? AND at < ?")
+                    .bind(frontier)
+                    .bind(&at)
+                    .fetch_one(storage.pool())
+                    .await?;
+                (id, "since_at".to_string(), Some(at))
+            }
+            SinceFrom::Default => {
+                let watch = storage
+                    .control_watches_for(actor.participant_id)
+                    .await?
+                    .into_iter()
+                    .filter(|w| w.condition.is_none())
+                    .filter(|w| match &w.targets {
+                        Some(targets) => targets.iter().any(|t| t == session_id),
+                        None => session_id != actor.session_id,
+                    })
+                    .min_by_key(|w| w.cursor);
+                match watch {
+                    Some(w) => (w.cursor.min(frontier), format!("watch:{}", w.request_id), None),
+                    None => {
+                        let nth: Option<i64> = sqlx::query_scalar("SELECT id FROM control_events WHERE session_id = ? AND id <= ? ORDER BY id DESC LIMIT 1 OFFSET ?")
+                            .bind(session_id)
+                            .bind(frontier)
+                            .bind(LAST_ROWS - 1)
+                            .fetch_optional(storage.pool())
+                            .await?;
+                        (nth.map_or(0, |id| id - 1), format!("last_{LAST_ROWS}"), None)
+                    }
+                }
+            }
+        };
+        let at = match at {
+            Some(at) => Some(at),
+            None => sqlx::query_scalar("SELECT at FROM control_events WHERE id <= ? ORDER BY id DESC LIMIT 1")
+                .bind(mark)
+                .fetch_optional(storage.pool())
+                .await?,
+        };
+        Ok((mark, at, source))
+    }
+
+    async fn since_session(&self, storage: &Storage, session_id: &str, mark: i64, mark_at: Option<&str>, frontier: i64, reply: &mut Value) -> Result<()> {
+        let runtime = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
+        reply["activity"] = json!(runtime.as_ref().map(|a| a.current().as_str()));
+        reply["paused"] = json!(runtime.as_ref().is_some_and(|a| a.is_paused()));
+        reply["halt"] = match storage.session_halt_snapshot(session_id).await? {
+            None => Value::Null,
+            Some(halt) => {
+                let mut shown = json!({"by": halt.by, "at": halt.at, "reason": line(&halt.reason, HALT_REASON_BYTES)});
+                if let Some(wake) = halt.wake_at {
+                    shown["wakes_at"] = json!(wake);
+                }
+                if let (Some(id), Some((held, watch))) = (&halt.halt_id, storage.session_halt_hold(session_id).await?) {
+                    if *id == held {
+                        if let Some(watch) = storage.control_watch_by_id(watch).await? {
+                            shown["held_for"] = json!(watch.request_id);
+                        }
+                    }
+                }
+                shown
+            }
+        };
+        let decisions: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT choice_id, kind, prompt FROM session_tray WHERE session_id = ? AND status = 'pending' ORDER BY id DESC LIMIT ?")
+                .bind(session_id)
+                .bind(DECISIONS)
+                .fetch_all(storage.pool())
+                .await?;
+        reply["decisions"] = json!(decisions
+            .into_iter()
+            .map(|(id, kind, prompt)| json!({"choice_id": id, "kind": kind, "first_line": first_line(&prompt, DECISION_BYTES)}))
+            .collect::<Vec<_>>());
+        let messages: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT m.id, m.author, m.created_at, m.content FROM control_events e JOIN messages m ON m.id = CAST(e.ref_id AS INTEGER) \
+             WHERE e.session_id = ? AND e.kind = 'message' AND e.id > ? AND e.id <= ? ORDER BY e.id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(mark)
+        .bind(frontier)
+        .bind(MESSAGES)
+        .fetch_all(storage.pool())
+        .await?;
+        reply["messages"] = json!(messages
+            .into_iter()
+            .map(|(id, author, at, text)| json!({"id": id, "author": author, "at": at, "text": line(&text, MESSAGE_BYTES)}))
+            .collect::<Vec<_>>());
+        let documents: Vec<(String, i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT slug, length(CAST(body AS BLOB)), last_writer, updated_at FROM session_documents \
+             WHERE session_id = ? AND (? IS NULL OR updated_at > ?) ORDER BY updated_at DESC, id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(mark_at)
+        .bind(mark_at)
+        .bind((DOCUMENTS * 4) as i64)
+        .fetch_all(storage.pool())
+        .await?;
+        reply["documents"] = json!(documents
+            .into_iter()
+            .filter(|d| !super::session_docs::is_archive_slug(&d.0))
+            .take(DOCUMENTS)
+            .map(|(slug, bytes, by, at)| json!({"slug": slug, "bytes": bytes, "by": by, "at": at}))
+            .collect::<Vec<_>>());
+        reply["documents_by"] = json!("updated_at");
+        let (opened, changed, open): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(? IS NULL OR created_at > ?), 0), COALESCE(SUM(? IS NOT NULL AND created_at <= ? AND updated_at > ?), 0), \
+             COALESCE(SUM(status = 'open'), 0) FROM findings WHERE session_id = ?",
+        )
+        .bind(mark_at)
+        .bind(mark_at)
+        .bind(mark_at)
+        .bind(mark_at)
+        .bind(mark_at)
+        .bind(session_id)
+        .fetch_one(storage.pool())
+        .await?;
+        reply["findings"] = json!({"opened": opened, "changed": changed, "open": open});
+        let epoch = storage.phase_epoch(session_id).await?;
+        let fingerprint = storage.phase_artifact_fingerprint(session_id).await?;
+        let votes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.slug, v.target_phase FROM phase_votes v JOIN session_participants p ON p.id = v.participant_id \
+             WHERE v.session_id = ? AND v.phase_epoch = ? AND v.artifact_fingerprint = ? AND v.retracted_at IS NULL ORDER BY v.created_at",
+        )
+        .bind(session_id)
+        .bind(epoch)
+        .bind(&fingerprint)
+        .fetch_all(storage.pool())
+        .await?;
+        reply["phase"] = json!({
+            "current": storage.persisted_ipav_phase(session_id).await?,
+            "votes": votes.into_iter().map(|(agent, target)| json!({"agent": agent, "target": target})).collect::<Vec<_>>(),
+        });
+        Ok(())
+    }
+
+    /// A native project: the tasks its journal rows since the mark name
+    /// (newest first, at most [`TASKS`]), each as the planner's own
+    /// `task_read` shows it, read-only.
+    async fn since_native(&self, storage: &Storage, actor: &ControlActor, project: &str, mark: i64, frontier: i64, reply: &mut Value) -> Result<()> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT detail FROM control_events WHERE session_id = ? AND id > ? AND id <= ? AND detail IS NOT NULL ORDER BY id DESC",
+        )
+        .bind(crate::storage::native_event_session(project))
+        .bind(mark)
+        .bind(frontier)
+        .fetch_all(storage.pool())
+        .await?;
+        let mut named: Vec<i64> = Vec::new();
+        for (detail,) in rows {
+            if let Some(task) = native_task_of(&detail).filter(|t| !named.contains(t)) {
+                named.push(task);
+                if named.len() == TASKS {
+                    break;
+                }
+            }
+        }
+        if named.is_empty() {
+            reply["tasks"] = json!([]);
+            return Ok(());
+        }
+        if let Err(e) = self.native_owner() {
+            reply["tasks"] = Value::Null;
+            reply["tasks_unavailable"] = json!(line(&e.to_string(), 200));
+            return Ok(());
+        }
+        let mut tasks = Vec::new();
+        for task in named {
+            tasks.push(match self.native_task_for_since(actor, project, task).await {
+                Err(e) => json!({"task": task, "error": line(&format!("{e:#}"), 200)}),
+                Ok(read) if read["did"] != json!(true) => json!({"task": task, "error": line(&read["answer"].to_string(), 200)}),
+                Ok(read) => {
+                    let (answer, run) = (&read["answer"], &read["answer"]["run"]);
+                    let mut shown = json!({"task": task, "status": answer["status"]});
+                    if run.is_object() {
+                        shown["run"] = run["run"].clone();
+                        shown["sight"] = run["sight"].clone();
+                        if let Some(said) = run["last_said"].as_str() {
+                            shown["last_said"] = json!(line(said, LAST_SAID_BYTES));
+                        }
+                        let report = &run["report"];
+                        if report.is_object() {
+                            shown["report"] = json!({"state": report["state"], "revision": report["revision"], "bytes": report["bytes"]});
+                        }
+                        shown["messages_waiting"] = json!(run["messages_waiting"].as_i64().unwrap_or(0));
+                    }
+                    shown
+                }
+            });
+        }
+        reply["tasks"] = json!(tasks);
+        Ok(())
+    }
+}
+
+/// Shrink the lists, oldest entries first, until the result fits:
+/// messages, documents, decisions, then the tasks' `last_said` and the tasks
+/// themselves. `cut` says something was left out.
+fn fit(reply: &mut Value) {
+    let size = |reply: &Value| serde_json::to_vec(reply).map_or(usize::MAX, |b| b.len());
+    while size(reply) > SINCE_MAX_BYTES {
+        reply["cut"] = json!(true);
+        let mut shrunk = false;
+        for list in ["messages", "documents", "decisions"] {
+            if let Some(items) = reply.get_mut(list).and_then(Value::as_array_mut) {
+                if items.pop().is_some() {
+                    shrunk = true;
+                    break;
+                }
+            }
+        }
+        if !shrunk {
+            if let Some(tasks) = reply.get_mut("tasks").and_then(Value::as_array_mut) {
+                match tasks.iter_mut().rev().find(|t| t.get("last_said").is_some()) {
+                    Some(task) => {
+                        task.as_object_mut().map(|t| t.remove("last_said"));
+                        shrunk = true;
+                    }
+                    None => shrunk = tasks.pop().is_some(),
+                }
+            }
+        }
+        if !shrunk {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::control_conditions::tests::rig;
+    use super::*;
+    use crate::storage::NewControlEvent;
+
+    async fn since(r: &super::super::control_conditions::tests::Rig, session: &str, from: SinceFrom) -> Value {
+        r.bridge.control_since(&r.storage, &r.actor, session, from).await.unwrap()
+    }
+
+    async fn journal(r: &super::super::control_conditions::tests::Rig, session: &str, kind: &str, ref_id: Option<String>) -> i64 {
+        r.storage
+            .insert_control_event(&NewControlEvent { session_id: session.into(), kind: kind.into(), ref_id, ..Default::default() })
+            .await
+            .unwrap()
+    }
+
+    async fn message(r: &super::super::control_conditions::tests::Rig, session: &str, author: &str, text: &str) -> i64 {
+        sqlx::query("INSERT INTO messages (session_id, participant_id, origin, kind, content, author, created_at) VALUES (?, NULL, 'participant', 'text', ?, ?, ?)")
+            .bind(session)
+            .bind(text)
+            .bind(author)
+            .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .execute(r.storage.pool())
+            .await
+            .unwrap()
+            .last_insert_rowid()
+    }
+
+    /// The classic digest: the mark (default, id, instant), counts by kind,
+    /// the halt with its hold, pending decisions, messages (newest first,
+    /// one line each), documents by whom, findings, the phase; and
+    /// `next_since_id` the frontier.
+    #[tokio::test]
+    async fn the_classic_digest_reads_what_changed_since_the_mark() {
+        let r = rig().await;
+        // Nothing journaled: the default mark is 0, from the last 100.
+        let empty = since(&r, "t", SinceFrom::Default).await;
+        assert_eq!((empty["mark"]["since_id"].clone(), empty["mark"]["source"].clone(), empty["next_since_id"].clone()), (json!(0), json!("last_100"), json!(0)));
+        let before = journal(&r, "t", "activity", None).await;
+        let m1 = message(&r, "t", "eyes", "First finding\nsecond line").await;
+        journal(&r, "t", "message", Some(m1.to_string())).await;
+        let m2 = message(&r, "t", "user", "Go").await;
+        journal(&r, "t", "message", Some(m2.to_string())).await;
+        r.storage.insert_tray_entry("t", "q1", "hands", crate::storage::QuestionKind::Choice, "Deploy now?\nmore", Some(&["yes".to_string(), "no".to_string()]), None, None).await.unwrap();
+        journal(&r, "t", "decision_pending", Some("q1".into())).await;
+        r.storage.upsert_session_document("t", "plan", "body!", Some("plan")).await.unwrap();
+        r.storage.set_session_document_writer("t", "plan", "hands").await.unwrap();
+        journal(&r, "t", "doc_changed", None).await;
+        r.storage.declare_session_halt("t", "hands", "waiting on\nthe user").await.unwrap();
+        let read = since(&r, "t", SinceFrom::Id(before)).await;
+        assert_eq!(read["mark"], json!({"since_id": before, "at": read["mark"]["at"], "source": "since_id"}));
+        assert_eq!(read["events"], json!({"decision_pending": 1, "doc_changed": 1, "message": 2}));
+        assert_eq!(read["messages"].as_array().unwrap().iter().map(|m| (m["author"].clone(), m["text"].clone())).collect::<Vec<_>>(), [
+            (json!("user"), json!("Go")),
+            (json!("eyes"), json!("First finding second line")),
+        ]);
+        assert_eq!(read["decisions"], json!([{"choice_id": "q1", "kind": "choice", "first_line": "Deploy now?"}]));
+        assert_eq!((read["documents"][0]["slug"].clone(), read["documents"][0]["bytes"].clone(), read["documents"][0]["by"].clone()), (json!("plan"), json!(5), json!("hands")));
+        assert_eq!((read["halt"]["by"].clone(), read["halt"]["reason"].clone()), (json!("hands"), json!("waiting on the user")));
+        assert_eq!(read["next_since_id"], json!(r.storage.last_control_event().await.unwrap().unwrap().0));
+        assert_eq!((read["truncated"].clone(), read["cut"].clone()), (json!(false), json!(false)));
+        // From the frontier: nothing new.
+        let again = since(&r, "t", SinceFrom::Id(read["next_since_id"].as_i64().unwrap())).await;
+        assert_eq!((again["events"].clone(), again["messages"].clone()), (json!({}), json!([])));
+        // An instant: the last journal id before it.
+        let at = r.storage.control_event_by_id(before + 1).await.unwrap().unwrap().at;
+        sqlx::query("UPDATE control_events SET at = '2000-01-01T00:00:00.000Z' WHERE id <= ?").bind(before).execute(r.storage.pool()).await.unwrap();
+        let by_time = since(&r, "t", SinceFrom::At("2001-01-01T00:00:00Z".into())).await;
+        assert_eq!((by_time["mark"]["since_id"].clone(), by_time["mark"]["source"].clone()), (json!(before), json!("since_at")));
+        assert!(at.as_str() > "2001", "{at}");
+        // A watch of the caller's on the session: its cursor is the default mark.
+        let w = r.bridge.control_watch_upsert(&r.storage, &r.actor, "w", Some(vec!["t".into()]), None, false).await.unwrap();
+        journal(&r, "t", "activity", None).await;
+        let by_watch = since(&r, "t", SinceFrom::Default).await;
+        assert_eq!((by_watch["mark"]["since_id"].clone(), by_watch["mark"]["source"].clone()), (json!(w.cursor), json!("watch:w")));
+        assert_eq!(by_watch["events"], json!({"activity": 1}), "what came after its cursor");
+        // A held halt says what holds it.
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "w", Some(vec!["t".into()]), None, true).await.unwrap();
+        let held = r.bridge.halt_for_watch("c", "hands", "CI".into(), "w", None).await;
+        assert!(held.is_ok(), "{held:?}");
+        assert_eq!(since(&r, "c", SinceFrom::Id(0)).await["halt"]["held_for"], json!("w"));
+        // Refusals.
+        assert!(r.bridge.control_since(&r.storage, &r.actor, "nope", SinceFrom::Default).await.unwrap_err().to_string().contains("does not exist"));
+        assert!(r.bridge.control_since(&r.storage, &r.actor, "t", SinceFrom::Id(1 << 40)).await.unwrap_err().to_string().contains("since_id must be"));
+        assert!(r.bridge.control_since(&r.storage, &r.actor, "condition:x", SinceFrom::Default).await.unwrap_err().to_string().contains("read with events"));
+    }
+
+    /// The frontier: a message persisted before the mark but journaled after
+    /// it is in; rows of one clock tick split by id; a row journaled after
+    /// the frontier (during the read) is in the next read, not this one.
+    #[tokio::test]
+    async fn one_frontier_bounds_every_part_and_the_next_read_has_the_rest() {
+        let r = rig().await;
+        let early = message(&r, "t", "eyes", "persisted early").await;
+        let mark = journal(&r, "t", "activity", None).await;
+        let delayed = journal(&r, "t", "message", Some(early.to_string())).await;
+        let tick = r.storage.control_event_by_id(delayed).await.unwrap().unwrap().at;
+        let same = journal(&r, "t", "activity", None).await;
+        sqlx::query("UPDATE control_events SET at = ? WHERE id IN (?, ?)").bind(&tick).bind(mark).bind(same).execute(r.storage.pool()).await.unwrap();
+        let frontier = same;
+        let late = message(&r, "t", "eyes", "journaled during the read").await;
+        journal(&r, "t", "message", Some(late.to_string())).await;
+        let read = r.bridge.since_upto(&r.storage, &r.actor, "t", SinceFrom::Id(mark), frontier).await.unwrap();
+        assert_eq!(read["events"], json!({"activity": 1, "message": 1}), "by id, not by time: the row of the mark's own tick after it counts");
+        assert_eq!(read["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect::<Vec<_>>(), [early], "the delayed journal write is in");
+        assert_eq!(read["next_since_id"], json!(frontier));
+        let next = since(&r, "t", SinceFrom::Id(frontier)).await;
+        assert_eq!(next["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect::<Vec<_>>(), [late], "the next read has it");
+    }
+
+    /// The bound: two hundred long multibyte, JSON-escaped messages and many
+    /// documents fit 4096 serialized bytes with `cut`; a range of nothing but
+    /// hundreds of journal gap rows is summarized and fits too.
+    #[tokio::test]
+    async fn the_result_fits_four_kilobytes_whatever_the_range_holds() {
+        let r = rig().await;
+        for n in 0..200 {
+            let id = message(&r, "t", "eyes", &format!("{n} é—\"quoted\"\\ \u{1F600} {}", "ü".repeat(200))).await;
+            journal(&r, "t", "message", Some(id.to_string())).await;
+        }
+        for n in 0..30 {
+            r.storage.upsert_session_document("t", &format!("doc-{n}-{}", "x".repeat(60)), "b", None).await.unwrap();
+        }
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        let bytes = serde_json::to_vec(&read).unwrap().len();
+        assert!(bytes <= SINCE_MAX_BYTES, "{bytes}");
+        assert_eq!(read["cut"], json!(true));
+        assert!(!read["messages"].as_array().unwrap().is_empty(), "the newest messages are kept");
+        assert_eq!(read["events"]["message"], json!(200), "the counts are whole");
+        for m in read["messages"].as_array().unwrap() {
+            assert!(m["text"].as_str().unwrap().len() <= MESSAGE_BYTES + '…'.len_utf8());
+        }
+        // Nothing but markers.
+        let mark = r.storage.last_control_event().await.unwrap().unwrap().0;
+        for _ in 0..400 {
+            r.storage.insert_control_event(&NewControlEvent { session_id: crate::storage::JOURNAL_SESSION.into(), kind: "journal_gap".into(), detail: Some("x".repeat(200)), ..Default::default() }).await.unwrap();
+        }
+        r.storage.insert_control_event(&NewControlEvent { session_id: crate::storage::JOURNAL_SESSION.into(), kind: "journal_restart".into(), ..Default::default() }).await.unwrap();
+        let read = since(&r, "t", SinceFrom::Id(mark)).await;
+        assert!(serde_json::to_vec(&read).unwrap().len() <= SINCE_MAX_BYTES);
+        assert_eq!(read["markers"]["journal_gap"]["count"], json!(400));
+        assert_eq!(read["markers"]["journal_restart"]["count"], json!(1));
+        assert_eq!(read["cut"], json!(false));
+    }
+
+    /// The native task id is read from the journal's own native rows, as its
+    /// writers word them.
+    #[test]
+    fn the_task_id_is_read_as_the_native_writers_say_it() {
+        assert_eq!(native_task_of("task 3 (task id 41, run 7) of `pilot` has ended a turn (its turn end 2)."), Some(41));
+        assert_eq!(native_task_of("task 3 (task id 41, run 7) of `pilot`: the API answers again"), Some(41));
+        assert_eq!(native_task_of("no task here"), None);
+    }
+
+    /// Without the planner a native read says why its tasks are missing.
+    #[tokio::test]
+    async fn a_native_read_without_the_planner_says_so() {
+        let r = rig().await;
+        r.storage
+            .insert_control_event(&NewControlEvent {
+                session_id: crate::storage::native_event_session("pilot"),
+                kind: "native_turn_end".into(),
+                detail: Some("task 1 (task id 9, run 2) of `pilot` has ended a turn (its turn end 1).".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let read = since(&r, "native:pilot", SinceFrom::Id(0)).await;
+        assert_eq!(read["events"], json!({"native_turn_end": 1}));
+        assert_eq!(read["tasks"], Value::Null);
+        assert!(read["tasks_unavailable"].as_str().unwrap().contains("not part of this run"));
+    }
+}

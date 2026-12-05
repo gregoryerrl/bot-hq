@@ -508,6 +508,16 @@ impl SignalingBridge {
         answered
     }
 
+    /// One task as `since` reads it (B3.3): the planner's own `task_read`,
+    /// asked as the controller, read-only and outside any audit of its own.
+    pub(super) async fn native_task_for_since(&self, actor: &ControlActor, project: &str, task: i64) -> Result<Value> {
+        let owner = self.native_owner()?;
+        let mut args = Map::new();
+        args.insert("project".into(), json!(project));
+        args.insert("task".into(), json!(task));
+        self.native_by_tools(actor, "task_read", args, &owner, &mut Map::new(), None).await
+    }
+
     /// An operation the task tools answer, asked as the controller. A
     /// refusal of theirs is an answer here, with `did` false:
     /// it says what the task is and what to do, which an error's one line
@@ -1167,6 +1177,28 @@ mod chain {
 
     fn refused(answer: Result<Value>) -> String {
         format!("{:#}", answer.expect_err("it was not refused"))
+    }
+
+    /// `since` on a native project (B3.3): the tasks its journal rows name
+    /// since the mark, as the journal's own writer words them, each read
+    /// through the planner's `task_read`.
+    #[tokio::test]
+    async fn since_reads_the_tasks_a_native_projects_journal_names() {
+        let w = world().await;
+        w.bridge.bind_native(&w.owner);
+        let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "a task", "brief": "fixture"})).await.unwrap();
+        let task = made["answer"]["task"].as_i64().unwrap();
+        let journal = w.bridge.control_event_journal_for_tests();
+        let mark = w.storage.last_control_event().await.unwrap().map_or(0, |e| e.0);
+        journal
+            .record(&SignalingEvent::NativeTurnEnd { project: "pilot".into(), task, number: 1, run: 5, count: 1, failed: None, first_check: None })
+            .await;
+        let request: AppControlRequest = serde_json::from_value(json!({"action": "since", "session_id": "native:pilot", "since_id": mark})).unwrap();
+        let read = w.bridge.app_control("s1", "hands", request, w.proof.as_ref()).await.unwrap()["result"].clone();
+        assert_eq!(read["events"], json!({"native_turn_end": 1}), "{read}");
+        assert_eq!((read["tasks"][0]["task"].clone(), read["tasks"][0]["status"].clone()), (json!(task), made["answer"]["status"].clone()), "{read}");
+        assert!(read["tasks"][0]["status"].is_string(), "{read}");
+        assert!(serde_json::to_vec(&read).unwrap().len() <= super::super::control_since::SINCE_MAX_BYTES);
     }
 
     #[tokio::test]

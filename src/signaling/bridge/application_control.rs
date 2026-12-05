@@ -112,6 +112,14 @@ pub(crate) enum AppControlRequest {
         request_id: String,
     },
     Watches,
+    /// Stage B item 3 (B3.3): one read of what changed in a session (or
+    /// `native:<project>`) since a mark, at most 4096 bytes
+    /// (`bridge::control_since`).
+    Since {
+        session_id: String,
+        since_id: Option<i64>,
+        since_at: Option<String>,
+    },
     MachineState {},
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
@@ -149,6 +157,7 @@ impl AppControlRequest {
             Self::Ack { .. } => ("ack", None),
             Self::Unwatch { .. } => ("unwatch", None),
             Self::Watches => ("watches", None),
+            Self::Since { session_id, .. } => ("since", Some(session_id)),
             Self::MachineState {} => ("machine_state", None),
             Self::Native { request } => (super::native_control::audit_name(request), None),
             Self::Restart(_) => ("restart",None),
@@ -622,6 +631,15 @@ impl SignalingBridge {
                 json!({"rows":rows,"next_before_id":next})
             }
             Watch { .. } | Ack { .. } | Unwatch { .. } | Watches => anyhow::bail!("watch operations are routed by the facade"),
+            Since { session_id, since_id, since_at } => {
+                let from = match (since_id, since_at) {
+                    (Some(_), Some(_)) => anyhow::bail!("since_id and since_at are one or the other"),
+                    (Some(id), None) => super::control_since::SinceFrom::Id(id),
+                    (None, Some(at)) => super::control_since::SinceFrom::At(at),
+                    (None, None) => super::control_since::SinceFrom::Default,
+                };
+                self.control_since(storage, actor, &session_id, from).await?
+            }
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");
