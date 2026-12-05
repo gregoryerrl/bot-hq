@@ -276,7 +276,8 @@ fn walk_inside(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("opening the library folder {}", root.display())),
     };
-    for part in rel.components() {
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             bail!("a library path stays inside the project's folder: {}", rel.display());
         };
@@ -284,6 +285,11 @@ fn walk_inside(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
         match std::fs::symlink_metadata(&at) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 bail!("'{}' is refused: a symlink is on the way", rel.display())
+            }
+            // A file is no folder to look into. Unix says so by itself (ENOTDIR);
+            // Windows answers "not found" for a path through a file.
+            Ok(meta) if parts.peek().is_some() && !meta.is_dir() => {
+                bail!("'{}' is refused: a part of the way is not a folder", rel.display())
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
