@@ -324,6 +324,10 @@ impl Native {
         // Claude Code's list is settled beside the open planner, on one reading of each folder's
         // list (#197): a `claude` that hangs holds no first read of the planner.
         let (_, starts) = self.runner.reconcile_at_boot().await?;
+        // The word may have come meanwhile: what is left is asked again at the next start.
+        if !wanted.still() {
+            return Ok(());
+        }
         if !starts.is_empty() {
             let (runner, changes) = (Arc::clone(&self.runner), self.changes.clone());
             let worker = tokio::spawn(async move {
@@ -977,18 +981,10 @@ impl Ends for Native {
         Box::pin(async move {
             self.runner.close_setups();
             let left = || deadline.saturating_duration_since(Instant::now());
-            // First what tries the starts that wait: it sets the runner to work. A launch it has
-            // under way is waited for; a request it has not claimed stays pending on record.
-            if let Some(serving) = &self.serving {
-                serving.stop(left()).await.map_err(|_| "a start that waited for room was still being tried when the time for ending was up".to_string())?;
-            }
-            // Then the watcher: it sets the runner to work.
-            if let Some(watching) = &self.watching {
-                watching.stop(left()).await.map_err(|_| "the watcher was still at work when the time for ending was up".to_string())?;
-            }
-            // The starts the last run left, settled beside the open planner: written to the
-            // database, so ended before it is closed. One cut short here stays open on record and
-            // is settled at the next start, as before.
+            // First the starts the last run left, settled beside the open planner: written to the
+            // database, so ended before it is closed, and ended at once, before anything waited
+            // for. One cut short here (a change of its records is written whole or not at all)
+            // stays open on record and is settled at the next start, as before.
             {
                 let mut reconciling = self.reconciling.lock().await;
                 if let Some(worker) = reconciling.as_mut() {
@@ -996,6 +992,15 @@ impl Ends for Native {
                     let _ended = tokio::time::timeout(left(), &mut *worker).await.map_err(|_| "the starts the last run of the app left were still being settled when the time for ending was up".to_string())?;
                     *reconciling = None;
                 }
+            }
+            // Then what tries the starts that wait: it sets the runner to work. A launch it has
+            // under way is waited for; a request it has not claimed stays pending on record.
+            if let Some(serving) = &self.serving {
+                serving.stop(left()).await.map_err(|_| "a start that waited for room was still being tried when the time for ending was up".to_string())?;
+            }
+            // Then the watcher: it sets the runner to work.
+            if let Some(watching) = &self.watching {
+                watching.stop(left()).await.map_err(|_| "the watcher was still at work when the time for ending was up".to_string())?;
             }
             // The worker that passes changes on reads the database. It is told to end and seen
             // to have ended before the database is closed. Until it has, it stays the area's: an
@@ -1151,6 +1156,9 @@ mod tests {
         rows: Mutex<Vec<Value>>,
         reads: AtomicUsize,
         gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// When set, a read that waits at the gate is ended at the app's
+        /// closing word, as a real one is ([`crate::native::claude_cli`]).
+        closing: Mutex<Option<Wanted>>,
         launched: Mutex<Vec<String>>,
     }
 
@@ -1190,7 +1198,17 @@ mod tests {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 let gate = self.gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
-                    gate.acquire().await.unwrap().forget();
+                    let closing = self.closing.lock().unwrap().clone();
+                    let word = async move {
+                        match closing {
+                            Some(wanted) => wanted.no_longer().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        permit = gate.acquire() => permit.unwrap().forget(),
+                        () = word => return CliReply { ran: Ran::TimedOut, stdout: String::new(), stderr: crate::native::claude_cli::ENDED_AT_CLOSE.into() },
+                    }
                 }
                 let rows = self.rows.lock().unwrap().clone();
                 CliReply { ran: Ran::Finished { code: Some(0) }, stdout: Value::Array(rows).to_string(), stderr: String::new() }
@@ -1780,11 +1798,13 @@ mod tests {
         assert!(area.db.pool().is_closed());
     }
 
-    /// The same when the word comes while the start is putting right what
-    /// the last run of the app left: it finishes that, and sets nothing
-    /// going after it.
+    /// A start whose session is looked for in Claude Code's list is looked
+    /// for beside the open planner (#197): when the word comes while the list
+    /// is read, the area ends without waiting for the list, and the start is
+    /// left unsettled (running, or not known), to be looked for at the app's
+    /// next start.
     #[tokio::test]
-    async fn a_start_that_hears_the_app_closing_meanwhile_sets_nothing_going_after_it() {
+    async fn a_start_that_hears_the_app_closing_while_the_list_is_read_leaves_it_for_the_next_start() {
         let w = World::new();
         let area = w.up().await;
         w.a_running_task(&area).await;
@@ -1799,14 +1819,20 @@ mod tests {
         *w.list.gate.lock().unwrap() = Some(gate.clone());
         let reads = w.list.reads.load(Ordering::SeqCst);
         let (word, wanted) = Wanted::to_be_told();
-        let config = w.config();
-        let starting = tokio::spawn(async move { Native::bring_up(config, wanted).await });
-        eventually("the start is looking at what was left", || w.list.reads.load(Ordering::SeqCst) > reads).await;
+        *w.list.closing.lock().unwrap() = Some(wanted.clone());
+        let area = Native::bring_up(w.config(), wanted).await.expect("the planner opened while the list hung");
+        eventually("the start is looked for in the list", || w.list.reads.load(Ordering::SeqCst) > reads).await;
         word.send_replace(true);
-        gate.add_permits(100);
-        let area = starting.await.unwrap().expect("what was built is handed over, not thrown away");
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!w.socket().exists() && area.health().looked_at.is_none(), "a server or a watcher was set going after the app had begun to close");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), area.end(soon())).await, Ok(Ok(vec![])), "the area's end waited for the list");
+        drop(area);
+        // At the next start the list hangs again, and nobody says the word.
+        *w.list.closing.lock().unwrap() = None;
+        let again = Arc::new(tokio::sync::Semaphore::new(0));
+        *w.list.gate.lock().unwrap() = Some(Arc::clone(&again));
+        let area = w.up().await;
+        let open: String = sqlx::query_scalar("SELECT state FROM ops WHERE run_id = 2 AND kind = 'start'").fetch_one(area.db.pool()).await.unwrap();
+        assert!(["running", "unknown"].contains(&open.as_str()), "the start was settled without the list: {open}");
+        again.add_permits(1000);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 

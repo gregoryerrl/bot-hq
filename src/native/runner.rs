@@ -2360,18 +2360,10 @@ impl Runner {
                         return self.finish(op, Some(run), State::Unknown, "outcome_unknown", text).await;
                     }
                 }
-                sqlx::query("UPDATE runs SET claude_session_id = ?, short_id = ? WHERE id = ?").bind(session).bind(short).bind(run).execute(self.db.pool()).await?;
                 // The list may show the session in its own worktree this soon; if not, the watcher's looks will.
                 if let Some(project) = self.project(&task.project).await? {
                     own_worktree_seen(&self.db, run, &project.checkout_path, name, row.cwd.as_deref()).await?;
                 }
-                sqlx::query("UPDATE tasks SET status = 'running', status_by = ?, status_at = ?, updated_at = ? WHERE id = ?")
-                    .bind(by)
-                    .bind(now())
-                    .bind(now())
-                    .bind(task.id)
-                    .execute(self.db.pool())
-                    .await?;
                 let idle = matches!(read, Some(Reply::Backgrounded { waiting_for_prompt: true, .. }));
                 let mut text = if idle { format!("session {short} started with nothing to do: its brief did not reach it") } else { format!("session {short} started as {name}") };
                 // What its commits carry as things stand at this start, on record with it (feedback
@@ -2387,8 +2379,36 @@ impl Runner {
                     text.push(' ');
                     text.push_str(&chosen.description());
                 }
-                self.set_going(run).await?;
-                self.finish(op, Some(run), State::Succeeded, "started", text).await
+                // The session, the task's word, the mark of a session set going a moment ago and the
+                // start's outcome, in one change: a start found later than its launch (at the app's
+                // next start, beside the open planner) is never left half written down (EYES
+                // `43977e28`). A task marked done or dropped while its start was looked for keeps
+                // that mark (EYES `bc3714a0`): the session is the run's all the same.
+                let mut change = self.db.begin_writing().await?;
+                sqlx::query("UPDATE runs SET claude_session_id = ?, short_id = ?, set_going_at = ? WHERE id = ?").bind(session).bind(short).bind(now()).bind(run).execute(&mut *change).await?;
+                let marked = sqlx::query("UPDATE tasks SET status = 'running', status_by = ?, status_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'dropped')")
+                    .bind(by)
+                    .bind(now())
+                    .bind(now())
+                    .bind(task.id)
+                    .execute(&mut *change)
+                    .await?;
+                if marked.rows_affected() == 0 {
+                    let kept: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?").bind(task.id).fetch_optional(&mut *change).await?;
+                    if !text.ends_with('.') {
+                        text.push('.');
+                    }
+                    text.push_str(&format!(" The task stays {}, as it was marked while its start was looked for", kept.as_deref().unwrap_or("as it is")));
+                }
+                sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ?, run_id = COALESCE(?, run_id) WHERE id = ?")
+                    .bind(format!("started: {text}"))
+                    .bind(now())
+                    .bind(run)
+                    .bind(op)
+                    .execute(&mut *change)
+                    .await?;
+                change.commit().await?;
+                Ok(Report { op: Some(op), run: Some(run), state: State::Succeeded, code: "started", text })
             }
             [] => {
                 // Nothing is listed under the run's name. That frees the run
@@ -4584,6 +4604,26 @@ impl Runner {
     /// A start that is under way holds its task, so this waits for it and
     /// then finds it settled.
     pub async fn look_again(&self, task_id: i64) -> Result<Option<Report>> {
+        let found = self.look_again_once(task_id).await?;
+        if found.as_ref().is_some_and(|report| report.code == "started") {
+            self.stop_if_dropped_late(task_id).await?;
+        }
+        Ok(found)
+    }
+
+    /// A start found after its task was dropped (marked while the start was
+    /// looked for): its session is told to stop, as the drop would have told
+    /// it had it been known then (EYES `bc3714a0`), under whoever dropped the
+    /// task. Asked once the task's turn is let go.
+    async fn stop_if_dropped_late(&self, task_id: i64) -> Result<Option<Report>> {
+        let dropped_by = sqlx::query_scalar::<_, Option<String>>("SELECT status_by FROM tasks WHERE id = ? AND status = 'dropped'").bind(task_id).fetch_optional(self.db.pool()).await?;
+        let Some(by) = dropped_by else {
+            return Ok(None);
+        };
+        self.stop_dropped(task_id, if by.as_deref() == Some("driver") { Actor::Driver } else { Actor::User }).await
+    }
+
+    async fn look_again_once(&self, task_id: i64) -> Result<Option<Report>> {
         let _one = self.one_at_a_time(task_id).await;
         // Whoever asked may have lost the word to while this waited.
         crate::native::asked::still().await?;
@@ -4677,6 +4717,11 @@ impl Runner {
         let mut settled = Vec::new();
         for (op, task_id) in starts {
             if let Some(report) = self.settle_open(op, task_id, Defer::Nothing, Some(&lists)).await? {
+                if report.code == "started" {
+                    if let Some(stopped) = self.stop_if_dropped_late(task_id).await? {
+                        tracing::info!(target: "native", task = task_id, code = stopped.code, "a start found after its task was dropped: {}", stopped.text);
+                    }
+                }
                 settled.push(report);
                 told(task_id);
             }
@@ -4717,7 +4762,12 @@ impl Runner {
         };
         let report = match (kind.as_str(), run) {
             ("start", None) => self.finish(op, None, State::Failed, "not_started", "the start was written down and never made").await?,
-            ("start", Some(run)) if run.session.is_some() => self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?,
+            ("start", Some(run)) if run.session.is_some() => {
+                // Written down by a build that recorded the session apart from the task's word: the
+                // word is put right here, unless the task was marked done or dropped since.
+                sqlx::query("UPDATE tasks SET status = 'running', status_at = ?1, updated_at = ?1 WHERE id = ?2 AND status = 'agreed'").bind(now()).bind(task_id).execute(self.db.pool()).await?;
+                self.finish(op, Some(run.id), State::Succeeded, "started", "the session was recorded").await?
+            }
             ("start", Some(run)) if run.settings.is_none() => {
                 // The app went away before the launch was made.
                 self.end_run(run.id).await?;
@@ -12859,8 +12909,9 @@ mod tests {
     }
 
     /// A launch that breaks off in bot-hq after it may have left is not known,
-    /// never made again, and settled by the session's name; one that broke off
-    /// after its session was recorded is started.
+    /// never made again, and settled by the session's name. One whose task's
+    /// word could not be written is written down as nothing at all, its
+    /// session included, and is settled the same way.
     #[tokio::test]
     async fn a_launch_that_breaks_off_after_it_left_is_never_made_again() {
         let w = World::full().await;
@@ -12886,8 +12937,14 @@ mod tests {
         w.room();
         sqlx::query("CREATE TRIGGER no_status BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'the status could not be written'); END").execute(w.db.pool()).await.unwrap();
         assert!(w.runner.try_waiting(1, brief).await.is_err());
+        assert_eq!(w.one::<Option<String>>("SELECT claude_session_id FROM runs ORDER BY id DESC LIMIT 1").await, None, "the session was written down without its task's word");
+        waiting::follow_claims(&w.db).await.unwrap();
+        assert_eq!((w.requests().await, w.launches()), (vec!["1 uncertain -".to_string()], 2));
+        sqlx::query("DROP TRIGGER no_status").execute(w.db.pool()).await.unwrap();
+        assert_eq!(w.runner.look_again(second).await.unwrap().map(|report| report.code), Some("started"));
         waiting::follow_claims(&w.db).await.unwrap();
         assert_eq!((w.requests().await, w.launches()), (vec!["1 settled started".to_string()], 2));
+        assert_eq!(w.one::<String>(&format!("SELECT status FROM tasks WHERE id = {second}")).await, "running");
     }
 
     /// A start that waits for room, or is refused, ends no view: the client
@@ -13170,6 +13227,56 @@ mod tests {
         assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
         let sessions: Vec<Option<String>> = sqlx::query_scalar("SELECT claude_session_id FROM runs ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
         assert_eq!(sessions, [Some(SESSIONS[0].to_string()), Some(SESSIONS[1].to_string()), Some(SESSIONS[2].to_string()), None]);
+    }
+
+    /// EYES `bc3714a0`, `43977e28`: a start the last run left, found beside
+    /// the open planner, keeps a mark the task was given meanwhile (a
+    /// dropped task's late session is told to stop, as the drop would have
+    /// told it), and is written down whole or not at all: a failure between
+    /// its writes leaves the start as it was, to be settled again.
+    #[tokio::test]
+    async fn a_start_found_late_keeps_a_newer_mark_and_is_written_down_whole_or_not_at_all() {
+        let w = World::new().await;
+        let mut started = Vec::new();
+        for n in 0..3 {
+            let task = if n == 0 { w.task } else { w.new_task(20 + n, "agreed").await };
+            let name = format!("bhq-pilot-t{task}-r1-late");
+            let run = sqlx::query("INSERT INTO runs (task_id, name_tag, launch_settings_path, started_at) VALUES (?, ?, '/x/settings.json', 'then')")
+                .bind(task).bind(&name).execute(w.db.pool()).await.unwrap().last_insert_rowid();
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, state, started_at) VALUES (?, ?, 'start', 'user', 'running', 'then')")
+                .bind(task).bind(run).execute(w.db.pool()).await.unwrap();
+            started.push((task, name));
+        }
+        let (_, later) = w.runner.reconcile_at_boot().await.unwrap();
+        assert_eq!(later.len(), 3);
+        // While the list was looked at, the first task was marked done and the second dropped.
+        sqlx::query("UPDATE tasks SET status = 'done', status_by = 'user' WHERE id = ?").bind(started[0].0).execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE tasks SET status = 'dropped', status_by = 'driver' WHERE id = ?").bind(started[1].0).execute(w.db.pool()).await.unwrap();
+        for (n, (_, name)) in started.iter().enumerate() {
+            w.fake.show(SESSIONS[n], Some(name), Shown::Working, &w.checkout());
+        }
+        // The first write of the outcome fails: nothing of that start is written down.
+        sqlx::query("CREATE TRIGGER broken BEFORE UPDATE OF state ON ops WHEN NEW.state = 'succeeded' BEGIN SELECT RAISE(ABORT, 'injected'); END")
+            .execute(w.db.pool()).await.unwrap();
+        let failed = w.runner.reconcile_starts(later.clone(), |_| {}).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("injected"), "{failed:#}");
+        let sessions: Vec<Option<String>> = sqlx::query_scalar("SELECT claude_session_id FROM runs ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(sessions, [None, None, None], "a start was written down in part");
+        assert_eq!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 1").await, None);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM ops WHERE kind = 'start' AND state = 'running'").await, 3);
+        sqlx::query("DROP TRIGGER broken").execute(w.db.pool()).await.unwrap();
+
+        // Settled again: each found, each task's mark as it was given.
+        let settled = w.runner.reconcile_starts(later, |_| {}).await.unwrap();
+        assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Succeeded, "started"); 3], "{settled:?}");
+        assert!(settled[0].text.contains("The task stays done"), "{}", settled[0].text);
+        let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id IN (?, ?, ?) ORDER BY id").bind(started[0].0).bind(started[1].0).bind(started[2].0).fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(statuses, ["done", "dropped", "running"]);
+        assert!(w.one::<Option<String>>("SELECT set_going_at FROM runs WHERE id = 3").await.is_some(), "the mark of a session set going a moment ago was not written");
+        // The dropped task's session, found late, is told to stop under whoever dropped it; the others are not.
+        assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[1]))], "{:?}", w.fake.commands());
+        let stop: (String, String) = sqlx::query_as("SELECT requested_by, json_extract(payload, '$.trigger') FROM ops WHERE kind = 'stop'").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(stop, ("driver".to_string(), "dropped".to_string()));
     }
 
 }
