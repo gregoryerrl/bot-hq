@@ -516,10 +516,12 @@ enum AtClose {
     /// It only reads: ended, and not begun once the app is closing.
     Ends,
     /// It hands something on to Claude Code's service (a start, a wake, a
-    /// stop, a removal): it runs to its end, or to its own time limit, as a
-    /// process of its own. Ended midway, what it had handed on would be
-    /// left unknown; run to its end, the next start of the app settles it
-    /// from Claude Code's list (the DRIVER's word, 2026-12-05).
+    /// stop, a removal): it runs to its end as a process of its own. Ended
+    /// midway, what it had handed on would be left unknown; run to its end,
+    /// the next start of the app settles it from Claude Code's list (the
+    /// DRIVER's word, 2026-12-05). While the app runs, bot-hq's time limit
+    /// bounds it; once the app has gone, nothing of bot-hq does: it ends when
+    /// `claude` ends it, as each of these does once its hand-over is answered.
     RunsOn,
 }
 
