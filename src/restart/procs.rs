@@ -374,6 +374,7 @@ fn relaunch_wrapper(process: &Process, repo: &Path) -> Result<bool> {
             line.strip_prefix(process.program.as_os_str().as_bytes())?
                 .strip_prefix(b" ")
         })
+        .or_else(|| started_through_a_link(line, &process.program))
         .and_then(|s| s.strip_prefix(script.as_os_str().as_bytes()))
         .and_then(|s| s.strip_prefix(b" --detached"));
     ensure!(
@@ -386,6 +387,20 @@ fn relaunch_wrapper(process: &Process, repo: &Path) -> Result<bool> {
         "ancestor changed during inspection"
     );
     Ok(true)
+}
+
+/// The rest of `line` after its first word, when that word is an absolute
+/// path to `program` itself by another name: bash started through a link.
+/// Linux names a process's executable by its real path, and a merged-/usr
+/// system (Ubuntu since 20.04) starts `/bin/bash` as `/usr/bin/bash`, so the
+/// command line and the executable no longer read alike. The first word was
+/// already taken at its word as plain `bash`; this asks more of it, not less.
+fn started_through_a_link<'a>(line: &'a [u8], program: &Path) -> Option<&'a [u8]> {
+    let end = line.iter().position(|b| *b == b' ')?;
+    let word = Path::new(std::ffi::OsStr::from_bytes(&line[..end]));
+    let same = word.is_absolute()
+        && word.canonicalize().ok()? == program.canonicalize().ok()?;
+    same.then(|| &line[end + 1..])
 }
 
 pub fn legacy_ancestors(repo: &Path, app: &Process) -> Result<Vec<Process>> {
@@ -1350,5 +1365,51 @@ mod tests {
         }
         child.wait().unwrap();
         stopped.unwrap();
+    }
+
+    /// Ubuntu 22.04 starts `/bin/bash` as `/usr/bin/bash`: the command line
+    /// names a link, the executable its target. A link of our own makes that
+    /// shape on any system. Another script that is also named relaunch.sh,
+    /// and another executable, are still refused.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_legacy_wrapper_whose_bash_was_started_through_a_link_is_recognised() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join("elsewhere/scripts")).unwrap();
+        let link = repo.join("bash");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+        for wrapper in [repo.join("scripts/relaunch.sh"), repo.join("elsewhere/scripts/relaunch.sh")] {
+            std::fs::write(&wrapper, "read -r -t 15 line\n").unwrap();
+        }
+        let start = |wrapper: &Path| {
+            std::process::Command::new(&link)
+                .arg(wrapper)
+                .arg("--detached")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+
+        let mut other = start(&repo.join("elsewhere/scripts/relaunch.sh"));
+        let elsewhere = observe(other.id()).unwrap().unwrap().0;
+        let refused = relaunch_wrapper(&elsewhere, &repo);
+        let _ = other.kill();
+        other.wait().unwrap();
+        assert!(refused.is_err(), "another relaunch.sh was taken for the repository's");
+
+        let mut child = start(&repo.join("scripts/relaunch.sh"));
+        let process = observe(child.id()).unwrap().unwrap().0;
+        assert_ne!(process.program, link, "the executable is named by its real path");
+        let wrong = Process {
+            program: repo.join("other"),
+            ..process.clone()
+        };
+        let recognised = (relaunch_wrapper(&wrong, &repo), relaunch_wrapper(&process, &repo));
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(recognised.0.is_err(), "another executable was accepted");
+        assert!(recognised.1.unwrap(), "the repository's wrapper started through a link");
     }
 }
